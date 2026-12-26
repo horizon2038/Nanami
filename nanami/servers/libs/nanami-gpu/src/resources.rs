@@ -480,8 +480,11 @@ impl Resources {
                 );
                 Ok((id, 0))
             }
-            IMPORT_RESOURCE if c == 0 => {
+            IMPORT_RESOURCE | IMPORT_FROM if (code == IMPORT_RESOURCE) == (c == 0) => {
                 let from = self.session(a)?;
+                if code == IMPORT_FROM && self.sessions[from].owner != c {
+                    return Err(DENIED);
+                }
                 let e = self.sessions[from].entry(b)?;
                 if !matches!(e.kind, Kind::Export(target) if target == session) {
                     return Err(DENIED);
@@ -519,7 +522,7 @@ impl Resources {
                 );
                 Ok((id, address))
             }
-            CREATE_IMAGE => {
+            CREATE_IMAGE | CREATE_PACKED_IMAGE => {
                 let e = self.sessions[slot].handle(a)?;
                 if !matches!(e.view, View::Buffer) {
                     return Err(Invalid);
@@ -529,13 +532,22 @@ impl Resources {
                 }
                 let (_, bytes) = self.ram(e)?;
                 let descriptor = ImageDescriptor::decode(b, c, bytes).ok_or(Invalid)?;
+                let rights = if code == CREATE_PACKED_IMAGE {
+                    e.require(CPU_MAPPING)?;
+                    if descriptor.packed_bytes() != Some(bytes) {
+                        return Err(Invalid);
+                    }
+                    e.rights & BUFFER_RIGHTS
+                } else {
+                    e.rights & IMAGE_RIGHTS
+                };
                 let id = self.reserve(slot)?;
                 self.retain(
                     slot,
                     Entry {
                         id,
                         view: View::Image(descriptor),
-                        rights: e.rights & IMAGE_RIGHTS,
+                        rights,
                         ..e
                     },
                 );

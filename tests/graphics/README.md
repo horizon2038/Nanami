@@ -445,8 +445,11 @@ After readback the client copies the unmodified BGRA attachment
 using Vulkan. It sends the result to a native Honoka window, held
 for 1.5 seconds outside the benchmark. QEMU checks the diagonal
 and both color regions independently of guest-reported results.
-The software presentation path copies to the logical framebuffer.
-It does not measure scanout latency.
+The native client copies into the inactive one of two packed XRGB
+images registered with Honoka. Require four successful commit replies
+for Vulkan and one for WebGPU. Each reply must advance the per-window
+sequence by one and release exactly the preceding front slot. QEMU also
+checks the visible pixels. This does not measure scanout latency.
 
 The native test now binds its window via VK_NNM_nanami_surface.
 It checks the current extent, support, format and mode, obtains two

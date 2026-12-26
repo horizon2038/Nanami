@@ -596,6 +596,10 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 wait_for(native_frame)
                 print(f"PASS native {api} triangle on Honoka display", flush=True)
                 device = wait_for(native_device)
+                count = 1 if args.native_webgpu else 4
+                if not re.search(rf"\[ *native\.{tag}\] Honoka image commits={count}\n",
+                                 serial.read_text(errors="replace")[start:]):
+                    raise RuntimeError(f"Missing {api} image release receipts")
                 if args.native_webgpu:
                     run = serial.read_text(errors="replace")[start:]
                     if not re.search(r"\[ *native\.webgpu\] driver=llvmpipe type=CPU vendor=0x10005 ", run):

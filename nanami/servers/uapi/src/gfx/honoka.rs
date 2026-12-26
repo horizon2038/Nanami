@@ -39,6 +39,17 @@ pub const HONOKA_REQUEST_SET_WINDOW_OPACITY: Word = 0x700a;
 
 pub const HONOKA_REQUEST_INVALIDATE_LOGICAL_FRAMEBUFFER: Word = 0x7010;
 
+/// Owner-only session discovery for the window's XRGB8888 image pair.
+/// Returns a destination GPU session and the number of available slots.
+pub const HONOKA_REQUEST_IMAGE_SESSION: Word = 0x7013;
+/// Window, producer session, packed image offer, optional WAIT offer on
+/// first attachment. Both offers must belong to the window owner.
+pub const HONOKA_REQUEST_ATTACH_IMAGE: Word = 0x7014;
+/// Window, slot, acquire value, packed damage (zero for full). A zero
+/// sequence means pending. Acceptance releases the previous slot only.
+pub const HONOKA_REQUEST_COMMIT_IMAGE: Word = 0x7015;
+pub const HONOKA_IMAGE_SLOTS: usize = 2;
+
 /// Opt-in wall-time profiling. START returns whether a local clock is used;
 /// STOP returns (render count, fbdev scan count). The three stage queries
 /// return (total nanoseconds, maximum nanoseconds) and do not reset results.

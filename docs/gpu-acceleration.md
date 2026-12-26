@@ -2292,3 +2292,61 @@ readback see its upload. It saves one client wait per pair. The
 single-stream workload remained slower on SMP. These numbers include
 worker dispatch, CPU copies and completion. No physical DMA engine
 participated. Reproduce with --venus-drm sync using the v6 worker.
+
+### Window images and presentation ownership
+
+GPU v1 feature PACKED_IMAGE adds CREATE_PACKED_IMAGE (0x6032) and
+IMPORT_FROM (0x6033). Ordinary image views still strip MAP. The new
+constructor requires READ, WRITE and MAP on the underlying buffer
+because Alpha shares a whole writable allocation. Offset must be zero,
+pitch must equal width times four and the allocation must be exactly
+the page-rounded image size. This grants access to final page padding
+as well. Never keep unrelated data there. IMPORT_FROM verifies the
+expected source PID before consuming a destination-bound, single-use
+offer. Mapping references outlive both exported image and buffer names.
+
+| Honoka owner operation | Inputs after window id | Reply |
+|---|---|---|
+| IMAGE_SESSION (0x7013) | None | Receiving session and slot count (2) |
+| ATTACH_IMAGE (0x7014) | Source session, image token, optional WAIT token on first attach | Slot numbered from 1 |
+| COMMIT_IMAGE (0x7015) | Slot, acquire point, packed damage or zero for full | Sequence and released slot or zero |
+
+Honoka authenticates the window owner and uses it as the source PID
+for both imports. Only tightly packed XRGB8888 images matching the
+content extent and a wait-only timeline are accepted. A pending point
+returns two zero words without blocking the desktop. Accepted points
+increase strictly. With no timeline, producers finish rendering before
+committing with point zero. The first frame is complete. Later damage
+limits repaint work, but every image must remain valid in full until
+release, including when another window moves. Each slot needs distinct
+storage. Release is a cooperative ownership rule, not write protection.
+
+The desktop event loop switches sources before replying. A repaint may
+be deferred or coalesced. No future repaint reads the released slot.
+Window teardown removes the mappings and timeline even after restacking
+or client death. Legacy attachments and image slots are mutually
+exclusive. Native Vulkan and WebGPU reuse the pair, cross-check each
+receipt and stop writing after a lost or inconsistent reply. The
+renderer still uses Lavapipe, the native presenter copies completed
+pixels once into the back slot and Honoka composites on the CPU.
+This does not establish direct scanout or Vulkan composition.
+
+All 28 resource and 61 Honoka host tests passed, including wrong-source
+offers, pending timelines, restacking, exact damage, teardown and stale
+slots. KVM on VirtIO MSI-X at one and four vCPUs passed the independent
+triangle captures and release counts for both native APIs. One initial
+one-vCPU attempt stalled after 43 bytes of firmware output. The retry
+and the other three boots used identical CPU affinity (0,2,4,6,8,10).
+
+| vCPUs | Vulkan 64 render intervals ms | Four WSI intervals ms | WebGPU 64 render intervals ms |
+|---:|---:|---:|---:|
+| 1 | 146.058 | 9.953 | 136.950 |
+| 4 | 257.897 | 17.275 | 308.560 |
+
+These single samples include the synchronous commit inside WSI. The
+WebGPU render column excludes its final presentation. The preceding
+8.472/20.977 ms WSI measurements were from different boots. The change
+secures image ownership without establishing a throughput improvement.
+
+Linux regressions also passed for Venus atomic KMS at one vCPU and
+stock X11 WSI through Xorg at four, including independent pixel checks.

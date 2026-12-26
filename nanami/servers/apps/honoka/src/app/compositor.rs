@@ -15,6 +15,8 @@ use crate::profile::Profile;
 
 #[path = "fbdev_damage.rs"]
 mod fbdev_damage;
+#[path = "images.rs"]
+mod images;
 #[path = "present_windows.rs"]
 mod present_windows;
 #[path = "resize.rs"]
@@ -148,6 +150,7 @@ impl Window {
 
 pub struct Compositor {
     framebuffer: Framebuffer,
+    images: images::Surfaces,
     profile: Profile,
     background: Option<BackgroundCache>,
     info_panel: InfoPanel,
@@ -206,6 +209,7 @@ impl Compositor {
         });
         let mut this = Self {
             framebuffer,
+            images: images::Surfaces::default(),
             profile: Profile::new(timer_port),
             background,
             info_panel,
@@ -551,7 +555,7 @@ impl Compositor {
         window_id: Word,
     ) -> Result<(Word, Word), nanami_runtime::RequestError> {
         let index = self.find_owned_window(owner_pid, window_id)?;
-        if self.windows[index].local_fb != 0 {
+        if self.windows[index].local_fb != 0 || self.images.contains(window_id) {
             return Err(nanami_runtime::RequestError::InvalidArgument);
         }
         let pixel_bytes = self.window_pixel_bytes(index)?;
@@ -588,7 +592,9 @@ impl Compositor {
         polled: bool,
     ) -> Result<(Word, Word), nanami_runtime::RequestError> {
         let index = self.find_owned_window(owner_pid, window_id)?;
-        if target_pid == 0 || self.windows[index].local_fb != 0 || (polled && !self.fbdev_poll_available) {
+        if target_pid == 0 || self.windows[index].local_fb != 0 || self.images.contains(window_id)
+            || (polled && !self.fbdev_poll_available)
+        {
             return Err(nanami_runtime::RequestError::InvalidArgument);
         }
         // Reattaching a Linux fbdev mapping preserves the display mode even
@@ -632,7 +638,9 @@ impl Compositor {
     ) -> Result<(), nanami_runtime::RequestError> {
         let index = self.find_owned_window(owner_pid, window_id)?;
         let window = self.windows[index];
-        if window.damage_queue != 0 || window.local_fb == 0 || window.fb_size == 0 {
+        if self.images.contains(window_id) || window.damage_queue != 0
+            || window.local_fb == 0 || window.fb_size == 0
+        {
             return Err(nanami_runtime::RequestError::InvalidArgument);
         }
         // A transport failure while releasing an alias cannot prove that
@@ -1584,7 +1592,9 @@ impl Compositor {
         if let Some((base, bytes)) = window.retired_fb {
             let _ = nanami_runtime::request_mapping_release(base, bytes);
         }
-        if window.damage_queue != 0 {
+        if self.images.contains(window.id) {
+            self.images.remove(window.id);
+        } else if window.damage_queue != 0 {
             let size = nanami_client::gfx::honoka::HONOKA_DAMAGE_QUEUE_BYTES
                 .saturating_add(window.fb_size);
             let _ = nanami_runtime::request_mapping_release(window.damage_queue, size);

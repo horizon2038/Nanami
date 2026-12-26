@@ -248,3 +248,59 @@ fn failed_import_leaves_escrow_available() {
     receiver.close().unwrap();
     assert_eq!(mock::live(), 0);
 }
+
+#[test]
+fn packed_image_import_checks_full_allocation_owner_and_mapping_grant() {
+    mock::reset();
+    let mut producer = Session::open(20).unwrap();
+    let (buffer, bytes) = producer.buffer(32 * 33 * 4, BUFFER_RIGHTS).unwrap();
+    let desc = ImageDescriptor {
+        width: 32,
+        height: 33,
+        stride: 128,
+        offset: 0,
+        format: XRGB8888,
+        modifier: LINEAR,
+    };
+    for invalid in [
+        ImageDescriptor { offset: 4, ..desc },
+        ImageDescriptor {
+            stride: 132,
+            ..desc
+        },
+        ImageDescriptor { height: 32, ..desc },
+    ] {
+        assert!(producer.packed_image(buffer, invalid).is_err());
+    }
+    let (ro, _) = producer.buffer(bytes, READ | SHARE).unwrap();
+    assert!(producer.packed_image(ro, desc).is_err());
+    let image = producer.packed_image(buffer, desc).unwrap();
+    assert_eq!(producer.layout(image).unwrap(), desc);
+    mock::caller(43);
+    let mut compositor = Session::open(20).unwrap();
+    mock::caller(42);
+    let full = producer
+        .export(image, compositor.id(), CPU_MAPPING)
+        .unwrap();
+    let reduced = producer.export(image, compositor.id(), READ).unwrap();
+    producer.release(image).unwrap();
+    producer.release(buffer).unwrap();
+    mock::caller(43);
+    assert!(compositor.import_from(full, 0).is_err());
+    assert!(compositor.import_from(full, 41).is_err());
+    let (received, rights) = compositor.import_from(full, 42).unwrap();
+    assert_eq!(rights, CPU_MAPPING);
+    assert!(compositor.import_from(full, 42).is_err());
+    let (readonly, _) = compositor.import_from(reduced, 42).unwrap();
+    assert!(compositor.map(readonly, bytes).is_err());
+    let mut mapping = compositor.map(received, bytes).unwrap();
+    compositor.release(received).unwrap();
+    compositor.release(readonly).unwrap();
+    mock::caller(42);
+    producer.close().unwrap();
+    mock::caller(43);
+    assert_eq!(mock::live(), 1);
+    compositor.unmap(&mut mapping).unwrap();
+    compositor.close().unwrap();
+    assert_eq!(mock::live(), 0);
+}

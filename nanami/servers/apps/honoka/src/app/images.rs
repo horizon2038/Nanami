@@ -1,0 +1,225 @@
+//! Retain window images across compositor repaints. A window is identified
+//! by its generation-bearing id, independently of stacking order.
+use super::{Compositor, Rect};
+use alloc::collections::BTreeMap;
+use core::sync::atomic::{fence, Ordering};
+use nanami_client::{
+    gfx::honoka::{
+        HONOKA_IMAGE_SLOTS, HONOKA_REQUEST_ATTACH_IMAGE, HONOKA_REQUEST_COMMIT_IMAGE,
+        HONOKA_REQUEST_IMAGE_SESSION,
+    },
+    gpu::{
+        self,
+        resource::{CPU_MAPPING, TIMELINE, WAIT, XRGB8888},
+        session::{Mapping, Session, Transfer},
+    },
+};
+use nanami_runtime::{RequestError, Word};
+
+type Reply = Result<(Word, Word), RequestError>;
+const INVALID: RequestError = RequestError::InvalidArgument;
+
+#[derive(Default)]
+pub(super) struct Surfaces {
+    session: Option<Session>,
+    windows: BTreeMap<Word, Surface>,
+}
+
+struct Surface {
+    layout: gpu::Layout,
+    slots: [Option<Mapping>; HONOKA_IMAGE_SLOTS],
+    timeline: Option<Word>,
+    acquired: Word,
+    current: Word,
+    sequence: Word,
+}
+
+impl Surfaces {
+    pub(super) fn contains(&self, id: Word) -> bool {
+        self.windows.contains_key(&id)
+    }
+
+    pub(super) fn remove(&mut self, id: Word) {
+        let Some(surface) = self.windows.remove(&id) else {
+            return;
+        };
+        let Some(session) = &self.session else { return };
+        for mut mapping in surface.slots.into_iter().flatten() {
+            if let Err(error) = session.unmap(&mut mapping) {
+                nanami_runtime::println!("[honoka] image unmap failed: {}", error);
+            }
+        }
+        if let Some(sync) = surface.timeline {
+            let _ = session.release(sync);
+        }
+    }
+
+    fn attach(
+        &mut self,
+        owner: Word,
+        id: Word,
+        extent: (Word, Word),
+        image: Transfer,
+        wait: Word,
+    ) -> Reply {
+        let session = self.session.as_ref().ok_or(INVALID)?;
+        let existing = self.windows.get(&id);
+        if existing.is_some() && wait != 0 {
+            return Err(INVALID);
+        }
+        let index = match existing {
+            Some(s) => s.slots.iter().position(Option::is_none).ok_or(INVALID)?,
+            None => 0,
+        };
+        let previous_layout = existing.map(|s| s.layout);
+        let (handle, rights) = session.import_from(image, owner)?;
+        let result = (|| {
+            if rights != CPU_MAPPING {
+                return Err(INVALID);
+            }
+            let desc = session.layout(handle)?;
+            let bytes = desc.packed_bytes().ok_or(INVALID)?;
+            let layout = gpu::Layout {
+                width: desc.width as Word,
+                height: desc.height as Word,
+                stride: desc.stride as Word,
+                bytes,
+            };
+            if desc.format != XRGB8888
+                || previous_layout
+                    .map_or((layout.width, layout.height) != extent, |old| old != layout)
+            {
+                return Err(INVALID);
+            }
+            let timeline = if wait != 0 {
+                let (sync, grant) = session.import_from(
+                    Transfer {
+                        source: image.source,
+                        token: wait,
+                    },
+                    owner,
+                )?;
+                if grant != WAIT || !matches!(session.query(sync), Ok((TIMELINE, WAIT))) {
+                    let _ = session.release(sync);
+                    return Err(INVALID);
+                }
+                Some(sync)
+            } else {
+                None
+            };
+            let mapping = match session.map(handle, bytes) {
+                Ok(mapping) => mapping,
+                Err(e) => {
+                    if let Some(sync) = timeline {
+                        let _ = session.release(sync);
+                    }
+                    return Err(e);
+                }
+            };
+            let surface = self.windows.entry(id).or_insert_with(|| Surface {
+                layout,
+                slots: Default::default(),
+                timeline,
+                acquired: 0,
+                current: 0,
+                sequence: 0,
+            });
+            surface.slots[index] = Some(mapping);
+            Ok((index + 1, 0))
+        })();
+        // The mapping pins the backing independently of the imported name.
+        let _ = session.release(handle);
+        result
+    }
+}
+
+impl Compositor {
+    pub fn image_request(&mut self, owner: Word, code: Word, args: [Word; 4]) -> Reply {
+        let [id, a, b, c] = args;
+        let index = self.find_owned_window(owner, id)?;
+        let window = self.windows[index];
+        if window.local_fb != 0 && !self.images.contains(id) {
+            return Err(INVALID);
+        }
+        let content = window.content_rect();
+        match code {
+            HONOKA_REQUEST_IMAGE_SESSION if [a, b, c] == [0; 3] => {
+                if self.images.session.is_none() {
+                    self.images.session = Some(Session::open(self.framebuffer.display_port())?);
+                }
+                Ok((
+                    self.images.session.as_ref().ok_or(INVALID)?.id(),
+                    HONOKA_IMAGE_SLOTS,
+                ))
+            }
+            HONOKA_REQUEST_ATTACH_IMAGE => self.images.attach(
+                owner,
+                id,
+                (content.width as Word, content.height as Word),
+                Transfer {
+                    source: a,
+                    token: b,
+                },
+                c,
+            ),
+            HONOKA_REQUEST_COMMIT_IMAGE => {
+                let surface = self.images.windows.get_mut(&id).ok_or(INVALID)?;
+                if surface.current == a {
+                    return Err(INVALID);
+                }
+                let mapping = surface
+                    .slots
+                    .get(a.checked_sub(1).ok_or(INVALID)?)
+                    .and_then(Option::as_ref)
+                    .ok_or(INVALID)?;
+                let layout = surface.layout;
+                let damage = if c == 0 {
+                    gpu::Rect {
+                        x: 0,
+                        y: 0,
+                        width: layout.width,
+                        height: layout.height,
+                    }
+                } else {
+                    if surface.current == 0 {
+                        return Err(INVALID);
+                    }
+                    gpu::Rect::decode_packed(layout, c).ok_or(INVALID)?
+                };
+                let sequence = surface.sequence.checked_add(1).ok_or(INVALID)?;
+                if let Some(sync) = surface.timeline {
+                    if b <= surface.acquired {
+                        return Err(INVALID);
+                    }
+                    // Do not park the desktop behind one client's render.
+                    if self.images.session.as_ref().ok_or(INVALID)?.value(sync)? < b {
+                        return Ok((0, 0));
+                    }
+                } else if b != 0 {
+                    return Err(INVALID);
+                }
+                fence(Ordering::Acquire);
+                let previous = surface.current;
+                surface.current = a;
+                surface.acquired = b;
+                surface.sequence = sequence;
+                let window = &mut self.windows[index];
+                window.local_fb = mapping.address();
+                window.fb_width = layout.width;
+                window.fb_height = layout.height;
+                window.fb_size = layout.stride * layout.height;
+                self.mark_dirty(Rect::new(
+                    content.x + damage.x as i32,
+                    content.y + damage.y as i32,
+                    damage.width as i32,
+                    damage.height as i32,
+                ));
+                // Painting and request dispatch share the compositor event
+                // loop. No subsequent repaint can read the previous slot.
+                fence(Ordering::Release);
+                Ok((sequence, previous))
+            }
+            _ => Err(INVALID),
+        }
+    }
+}

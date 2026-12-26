@@ -1306,3 +1306,6 @@ fn damage_dedup_matches_original_queue_with_translucent_windows_and_scanout_mode
         }
     }
 }
+
+#[path = "images.rs"]
+mod images;

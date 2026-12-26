@@ -35,7 +35,7 @@ pub fn request_memory_create(size: Word) -> Result<Word, RequestError> {
     if FAIL_CAPTURE.with(|fail| fail.replace(false)) {
         return Err(RequestError::Transport);
     }
-    request_shared_memory(0, size).map(|(address, _)| address)
+    gpu_mock::create(size)
 }
 pub fn request_shared_memory(_: Word, size: Word) -> Result<(Word, Word), RequestError> {
     if FAIL_ALLOCATION.with(|fail| fail.replace(false)) {
@@ -128,6 +128,6 @@ pub mod font {
     }
 }
 
-pub fn request_mapping_share(_: Word, _: Word, _: Word) -> Result<Word, RequestError> {
-    panic!("unexpected resource mapping")
+pub fn request_mapping_share(pid: Word, local: Word, bytes: Word) -> Result<Word, RequestError> {
+    gpu_mock::share(pid, local, bytes)
 }

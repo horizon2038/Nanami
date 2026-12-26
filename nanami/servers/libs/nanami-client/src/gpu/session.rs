@@ -111,6 +111,17 @@ impl Session {
         self.call(CREATE_IMAGE, buffer, a, b, 5).map(|r| r.0)
     }
 
+    /// Opt in to sharing the complete page-rounded allocation with a
+    /// compositor. Ordinary image views remain unmappable.
+    pub fn packed_image(
+        &self,
+        buffer: Word,
+        descriptor: ImageDescriptor,
+    ) -> Result<Word, RequestError> {
+        let (a, b) = descriptor.words().ok_or(RequestError::InvalidArgument)?;
+        self.call(CREATE_PACKED_IMAGE, buffer, a, b, 5).map(|r| r.0)
+    }
+
     pub fn query(&self, handle: Word) -> Result<(Word, Word), RequestError> {
         self.call(QUERY_RESOURCE, handle, 0, 0, 3)
     }
@@ -147,6 +158,16 @@ impl Session {
 
     pub fn import(&self, transfer: Transfer) -> Result<(Word, Word), RequestError> {
         self.call(IMPORT_RESOURCE, transfer.source, transfer.token, 0, 4)
+    }
+
+    /// Authenticate the transfer source against the sender of an
+    /// independent window request before consuming the one-use offer.
+    pub fn import_from(
+        &self,
+        transfer: Transfer,
+        owner: Word,
+    ) -> Result<(Word, Word), RequestError> {
+        self.call(IMPORT_FROM, transfer.source, transfer.token, owner, 5)
     }
 
     pub fn map(&self, buffer: Word, bytes: Word) -> Result<Mapping, RequestError> {

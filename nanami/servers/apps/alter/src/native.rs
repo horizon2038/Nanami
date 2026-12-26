@@ -72,6 +72,10 @@ pub(super) fn probe(launcher: &AlterClient, pid: Word) -> Result<(), RequestErro
     }?;
     // Keep the test window visible for the independent display capture.
     let mut surface = surface.ok_or(RequestError::Protocol)?;
+    if surface.commits() != report.presented as Word || surface.commits() == 0 {
+        return Err(RequestError::Protocol);
+    }
+    rt::println!("[native.venus] Honoka image commits={}", surface.commits());
     rt::println!("[native.venus] window ready");
     timer::timer_service_sleep_on_notification_milliseconds(timer, 1500, slot)?;
     surface.close()?;
@@ -198,6 +202,10 @@ pub(super) fn webgpu_probe(launcher: &AlterClient, pid: Word) -> Result<(), Requ
         })
     }?;
     let mut surface = surface.ok_or(RequestError::Protocol)?;
+    if surface.commits() != 1 {
+        return Err(RequestError::Protocol);
+    }
+    rt::println!("[native.webgpu] Honoka image commits={}", surface.commits());
     rt::println!("[native.webgpu] window ready");
     timer::timer_service_sleep_on_notification_milliseconds(timer, 1500, wire::NOTIFICATION_SLOT)?;
     surface.close()?;

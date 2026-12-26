@@ -191,7 +191,8 @@ pub fn call(code: Word, args: [Word; 4], words: u8) -> Result<(Word, Word, Word)
         resource::GET_PROTOCOL_INFO | resource::OPEN_SESSION | resource::CLOSE_SESSION => 2,
         resource::QUERY_RESOURCE if args[2] == 0 => 3,
         resource::RELEASE_RESOURCE | resource::UNMAP_RESOURCE | resource::QUERY_SYNC => 3,
-        resource::CREATE_IMAGE | resource::EXPORT_RESOURCE | resource::WAIT_SYNC | resource::ACCEPT_CHANNEL => 5,
+        resource::CREATE_IMAGE | resource::CREATE_PACKED_IMAGE | resource::IMPORT_FROM
+        | resource::EXPORT_RESOURCE | resource::WAIT_SYNC | resource::ACCEPT_CHANNEL => 5,
         resource::CREATE_RESOURCE | resource::CREATE_SYNC | resource::MAP_RESOURCE
         | resource::IMPORT_RESOURCE | resource::QUERY_RESOURCE | resource::SIGNAL_SYNC | resource::CANCEL_WAIT | resource::CREATE_CHANNEL => 4,
         GET_INFO => 1,

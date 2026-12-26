@@ -110,6 +110,10 @@ pub struct Framebuffer {
 }
 
 impl Framebuffer {
+    pub(crate) fn display_port(&self) -> Word {
+        self.display_port
+    }
+
     pub fn new(
         display_port: Word,
         vaddr: Word,

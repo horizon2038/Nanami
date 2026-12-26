@@ -160,8 +160,8 @@ extern "C" fn nn_venus_window(c: &mut Venus<'_, '_>, width: Word, height: Word) 
 }
 
 #[no_mangle]
-extern "C" fn nn_venus_present(c: &Venus<'_, '_>, width: Word, height: Word) -> i32 {
-    let Some(window) = c.connection.surface.as_ref() else {
+extern "C" fn nn_venus_present(c: &mut Venus<'_, '_>, width: Word, height: Word) -> i32 {
+    let Some(window) = c.connection.surface.as_mut() else {
         return -1;
     };
     match window.present(&c.connection.pages, width, height) {

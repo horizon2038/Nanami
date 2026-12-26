@@ -141,7 +141,7 @@ impl Client<'_, '_> {
             **surface = Some(Surface::open(self.width, self.height, b"Nanami WebGPU")?);
         }
         surface
-            .as_ref()
+            .as_mut()
             .ok_or(RequestError::Protocol)?
             .present_strided(&self.connection.pages, self.width, self.height, self.stride)
     }

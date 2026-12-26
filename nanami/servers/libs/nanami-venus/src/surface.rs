@@ -1,33 +1,81 @@
 //! CPU presentation of a completed BGRA transfer.
 //! No renderer-controlled addresses or Vulkan handles cross into Honoka.
-use super::{ipc, rt, wire, RequestError, Word};
-use core::sync::atomic::{fence, Ordering};
-use nanami_client::{gfx::honoka, registry};
+use super::{ipc, wire, RequestError, Word};
+use nanami_client::{
+    gfx::honoka::{self, ImageTarget, HONOKA_IMAGE_SLOTS},
+    gpu::{
+        resource::{BUFFER_RIGHTS, CPU_MAPPING},
+        session::{Mapping, Session},
+    },
+    registry,
+};
 
+const SLOT_DISPLAY: Word = 26;
 const SLOT_HONOKA: Word = 27;
 
 pub struct Surface {
     port: Word,
     window: Word,
-    mapping: Option<honoka::WindowSurface>,
+    target: ImageTarget,
+    session: Session,
+    slots: [Option<Mapping>; HONOKA_IMAGE_SLOTS],
+    front: Option<Word>,
+    sequence: Word,
+    uncertain: bool,
 }
 
 impl Surface {
     pub(super) fn open(width: Word, height: Word, title: &[u8]) -> Result<Self, RequestError> {
         registry::connect_honoka_service_with_pid(SLOT_HONOKA)?;
+        registry::connect_display_service(SLOT_DISPLAY)?;
         let port = ipc::process_slot_descriptor(SLOT_HONOKA);
         let window = honoka::honoka_create_window_with_title(port, 120, 120, width, height, title)?;
+        let setup = (|| {
+            let target = ImageTarget::open(port, window)?;
+            let desc = target.descriptor();
+            if (desc.width as Word, desc.height as Word) != (width, height) {
+                return Err(RequestError::Unsupported);
+            }
+            let session = Session::open(ipc::process_slot_descriptor(SLOT_DISPLAY))?;
+            Ok((target, session))
+        })();
+        let (target, session) = match setup {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = honoka::honoka_destroy_window(port, window);
+                return Err(e);
+            }
+        };
         let mut surface = Self {
             port,
             window,
-            mapping: None,
+            target,
+            session,
+            slots: Default::default(),
+            front: None,
+            sequence: 0,
+            uncertain: false,
         };
-        surface.mapping = Some(honoka::WindowSurface::attach(port, window)?);
+        let desc = surface.target.descriptor();
+        let size = desc.packed_bytes().ok_or(RequestError::Protocol)?;
+        for (index, slot) in surface.slots.iter_mut().enumerate() {
+            let (buffer, bytes) = surface.session.buffer(size, BUFFER_RIGHTS)?;
+            *slot = Some(surface.session.map(buffer, bytes)?);
+            let image = surface.session.packed_image(buffer, desc)?;
+            let offer = surface
+                .session
+                .export(image, surface.target.session(), CPU_MAPPING)?;
+            if surface.target.attach(offer, None)? != index + 1 {
+                return Err(RequestError::Protocol);
+            }
+            surface.session.release(image)?;
+            surface.session.release(buffer)?;
+        }
         Ok(surface)
     }
 
     pub(super) fn present(
-        &self,
+        &mut self,
         pages: &[Word],
         width: Word,
         height: Word,
@@ -37,13 +85,20 @@ impl Surface {
     }
 
     pub(super) fn present_strided(
-        &self,
+        &mut self,
         pages: &[Word],
         width: Word,
         height: Word,
         stride: Word,
     ) -> Result<(), RequestError> {
-        let mapping = self.mapping.as_ref().ok_or(RequestError::Protocol)?;
+        if self.uncertain || self.window == 0 {
+            return Err(RequestError::Protocol);
+        }
+        let slot = if self.front == Some(1) { 2 } else { 1 };
+        let mapping = self.slots[slot - 1]
+            .as_ref()
+            .ok_or(RequestError::Protocol)?;
+        let desc = self.target.descriptor();
         let bytes = width
             .checked_mul(height)
             .and_then(|n| n.checked_mul(4))
@@ -54,10 +109,9 @@ impl Surface {
             .div_ceil(wire::PAGE);
         if bytes == 0
             || stride < width * 4
-            || width != mapping.width
-            || height != mapping.height
-            || mapping.bytes < honoka::HONOKA_DAMAGE_QUEUE_BYTES
-            || mapping.pixel_bytes() < bytes
+            || width != desc.width as Word
+            || height != desc.height as Word
+            || mapping.bytes() < bytes
             || count > pages.len()
             || pages[..count]
                 .iter()
@@ -81,14 +135,31 @@ impl Surface {
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     (pages[source / wire::PAGE] + within) as *const u8,
-                    (mapping.pixels() + offset) as *mut u8,
+                    (mapping.address() + offset) as *mut u8,
                     n,
                 );
             }
             offset += n;
         }
-        fence(Ordering::Release);
-        honoka::honoka_invalidate_logical_framebuffer(self.port, self.window, 0, 0, width, height)
+        // The Vulkan fence or WebGPU map callback already completed.
+        // If the reply is lost, neither slot can be assumed writable.
+        self.uncertain = true;
+        let receipt = self
+            .target
+            .commit(slot, 0, None)?
+            .ok_or(RequestError::Protocol)?;
+        if self.sequence.checked_add(1) != Some(receipt.sequence) || self.front != receipt.released
+        {
+            return Err(RequestError::Protocol);
+        }
+        self.front = Some(slot);
+        self.sequence = receipt.sequence;
+        self.uncertain = false;
+        Ok(())
+    }
+
+    pub fn commits(&self) -> Word {
+        self.sequence
     }
 
     pub fn close(&mut self) -> Result<(), RequestError> {
@@ -96,9 +167,14 @@ impl Surface {
             honoka::honoka_destroy_window(self.port, self.window)?;
             self.window = 0;
         }
-        if let Some(mapping) = self.mapping.as_ref() {
-            rt::request_mapping_release(mapping.base, mapping.bytes)?;
-            self.mapping = None;
+        for slot in &mut self.slots {
+            if let Some(mapping) = slot.as_mut() {
+                self.session.unmap(mapping)?;
+                *slot = None;
+            }
+        }
+        if self.session.id() != 0 {
+            self.session.close()?;
         }
         Ok(())
     }

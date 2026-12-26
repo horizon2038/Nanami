@@ -14,6 +14,8 @@ struct nn_report {
     uint64_t render_ns;
     uint32_t presented, images;
     uint64_t present_ns;
+    uint32_t blends, pixels;
+    uint64_t blend_ns;
 };
 
 int present_frames(const struct nn_venus_device *session, struct nn_report *report, VkImage source);

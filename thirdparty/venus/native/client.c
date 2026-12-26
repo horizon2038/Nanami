@@ -77,20 +77,29 @@ int nn_venus_run(struct connection *connection, uint32_t resource, VkDeviceSize 
     return control(s) ? status : 10;
 }
 
-int nn_venus_read_staging(const struct nn_venus_device *session, size_t offset,
-                          void *dst, size_t bytes) {
-    struct platform *p = platform_of(session->device);
-    if (!p || p->lost || !dst || offset > p->capacity || bytes > p->capacity - offset) return -1;
-    uint8_t *out = dst;
+static int staging_copy(struct platform *p, size_t offset, void *memory, size_t bytes,
+                        bool upload) {
+    if (!p || p->lost || !memory || offset > p->capacity || bytes > p->capacity - offset)
+        return -1;
+    uint8_t *out = memory;
     while (bytes) {
-        const volatile uint32_t *page = nn_venus_page(p->stream->connection, offset / 4096);
+        volatile uint32_t *page = nn_venus_page(p->stream->connection, offset / 4096);
         if (!page) return -1;
         size_t part = 4096 - offset % 4096;
         if (part > bytes) part = bytes;
-        memcpy(out, (const uint8_t *)page + offset % 4096, part);
+        uint8_t *mapped = (uint8_t *)page + offset % 4096;
+        if (upload) memcpy(mapped, out, part);
+        else memcpy(out, mapped, part);
         out += part;
         offset += part;
         bytes -= part;
     }
     return 0;
 }
+
+int nn_venus_read_staging(const struct nn_venus_device *session, size_t offset,
+                          void *dst, size_t bytes) {
+    return staging_copy(platform_of(session->device), offset, dst, bytes, false);
+}
+
+#include "blend.h"

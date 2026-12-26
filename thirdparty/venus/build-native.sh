@@ -25,6 +25,7 @@ compile() {
         -c "$1" -o "$out/$2.o"
     ar rcs "$out/lib$3.a" "$out/$2.o"
 }
+glslangValidator -V -Os -g0 --vn blend_spv -o "$out/compose.h" "$here/native/compose.comp"
 compile "$here/native/client.c" client nanami_venus
 if [[ ${3:-} == --library-only ]]; then exit 0; fi
 

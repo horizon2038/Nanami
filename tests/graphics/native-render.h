@@ -1,3 +1,4 @@
+#include "storage.h"
 // Native Venus exercise with the same GLSL and pixel oracle as vulkan.c.
 // This translation unit has no Linux ABI or host Vulkan loader dependency.
 #include "vert.h"
@@ -73,43 +74,11 @@ static int render_frames(struct stream *s, struct nn_report *report, VkDevice de
     };
     CHECK(36, vkCreateRenderPass, device, &pass_info, NULL, &pass);
     if (!pass) return 36;
-    HANDLE(VkDescriptorSetLayout, set_layout);
-    VkDescriptorSetLayoutCreateInfo set_layout_info = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1,
-        .pBindings = &(VkDescriptorSetLayoutBinding){
-            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1,
-            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
-        },
-    };
-    CHECK(37, vkCreateDescriptorSetLayout, device, &set_layout_info, NULL, &set_layout);
-    if (!set_layout) return 37;
-    HANDLE(VkDescriptorPool, pool);
-    VkDescriptorPoolCreateInfo pool_info = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 1,
-        .pPoolSizes = &(VkDescriptorPoolSize){ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1 },
-    };
-    CHECK(38, vkCreateDescriptorPool, device, &pool_info, NULL, &pool);
-    if (!pool) return 38;
-    HANDLE(VkDescriptorSet, set);
-    VkDescriptorSetAllocateInfo set_info = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = pool,
-        .descriptorSetCount = 1, .pSetLayouts = &set_layout,
-    };
-    CHECK(39, vkAllocateDescriptorSets, device, &set_info, &set);
-    if (!set) return 39;
-    vn_encode_vkUpdateDescriptorSets(begin(s,false), 0, device, 1, &(VkWriteDescriptorSet){
-        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .descriptorCount = 1,
-        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        .pBufferInfo = &(VkDescriptorBufferInfo){out, 0, FRAME_BYTES},
-    }, 0, NULL);
-    if (!execute(s, VK_COMMAND_TYPE_vkUpdateDescriptorSets_EXT, 0)) return 40;
-    HANDLE(VkPipelineLayout, layout);
-    VkPipelineLayoutCreateInfo layout_info = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        .setLayoutCount = 1, .pSetLayouts = &set_layout,
-    };
-    CHECK(41, vkCreatePipelineLayout, device, &layout_info, NULL, &layout);
-    if (!layout) return 41;
+    struct storage_bindings bindings;
+    int setup = bind_storage(s, device, out, FRAME_BYTES, &bindings);
+    if (setup) return setup;
+    VkDescriptorSet set = bindings.set;
+    VkPipelineLayout layout = bindings.layout;
 
     const uint32_t *codes[] = {vert, frag, comp};
     const size_t lengths[] = {sizeof(vert), sizeof(frag), sizeof(comp)};
@@ -255,9 +224,7 @@ static int render_frames(struct stream *s, struct nn_report *report, VkDevice de
     vn_encode_vkDestroyPipeline(enc, 0, device, draw, NULL);
     for (unsigned i = 0; i < 3; ++i)
         vn_encode_vkDestroyShaderModule(enc, 0, device, stages[i].module, NULL);
-    vn_encode_vkDestroyPipelineLayout(enc, 0, device, layout, NULL);
-    vn_encode_vkDestroyDescriptorPool(enc, 0, device, pool, NULL);
-    vn_encode_vkDestroyDescriptorSetLayout(enc, 0, device, set_layout, NULL);
+    release_storage(enc, device, &bindings);
     vn_encode_vkDestroyRenderPass(enc, 0, device, pass, NULL);
     vn_encode_vkDestroyImage(enc, 0, device, image, NULL);
     vn_encode_vkFreeMemory(enc, 0, device, storage, NULL);

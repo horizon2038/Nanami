@@ -38,6 +38,8 @@ static bool benchmark(struct stream *s, VkPhysicalDevice physical,
 
 #include "native-render.h"
 
+#include "native-blend.h"
+
 static int exercise(const struct nn_venus_device *session, void *userdata) {
     struct nn_report *report = userdata;
     VkDevice device = session->device;
@@ -110,6 +112,9 @@ static int exercise(const struct nn_venus_device *session, void *userdata) {
         }
     }
 
+    struct blend_test test = {session, report};
+    int status = nn_venus_with_compositor(session, test_blend, &test);
+    if (status) return status;
     return render_frames(s, report, device, session->memory, queue, buffer, pool, fence, session);
 }
 

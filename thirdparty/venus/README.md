@@ -251,8 +251,9 @@ future display refresh. Use independent streams for independent work.
 
 ### Using the native libraries
 
-Build the driver alone with the following command. Only the optional
-smoke archive needs glslangValidator and the graphics tests.
+Build the driver alone with the following command. Both builds use
+glslangValidator for the compositor shader. Only the optional smoke
+archive needs the graphics tests.
 
 ```sh
 bash thirdparty/venus/build-native.sh out/venus-wsi/source out/venus-native --library-only
@@ -331,3 +332,17 @@ existing wait thread. The old payload returns to the device pool after
 completion without generating a second guest callback. Already completed
 exports keep the original path. The change adds no client wire fields,
 threads or global lock.
+
+### Packed RGB composition
+
+Inside a device callback, call \`nn_venus_with_compositor\` for a sequence
+of damage rectangles. It records the indirect compute dispatch once.
+Each \`nn_venus_blend\` takes two bounded, strided planes starting at the
+clipped top left. The caller owns both spans and must reserve exclusive
+access to the session's coherent staging buffer. Allow 20 header bytes
+and 8 bytes per pixel in that buffer. Split larger areas before calling.
+A single queue submission orders the host writes, indirect arguments,
+compute shader writes and subsequent host read. Wait for its fence
+before copying the result into the destination. The smoke test checks
+32 dispatches against a separate integer reference, with 8 opacities,
+odd widths, row padding, page crossings and invalid spans.

@@ -24,6 +24,9 @@ struct Report {
     presented: u32,
     images: u32,
     present_ns: u64,
+    blends: u32,
+    pixels: u32,
+    blend_ns: u64,
 }
 
 extern "C" {
@@ -57,6 +60,9 @@ pub(super) fn probe(launcher: &AlterClient, pid: Word) -> Result<(), RequestErro
         presented: 0,
         images: 0,
         present_ns: 0,
+        blends: 0,
+        pixels: 0,
+        blend_ns: 0,
     };
     let control = nanami_venus::Launcher {
         port: launcher.port,
@@ -97,6 +103,12 @@ pub(super) fn probe(launcher: &AlterClient, pid: Word) -> Result<(), RequestErro
         report.verified,
         report.map_ns,
         report.submit_ns
+    );
+    rt::println!(
+        "[native.venus] blends={} pixels={} blend-ns={}",
+        report.blends,
+        report.pixels,
+        report.blend_ns
     );
     rt::println!(
         "[native.venus] frames={} checked={} render-ns={}",

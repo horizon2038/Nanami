@@ -27,6 +27,22 @@ uint64_t nn_venus_now(const struct nn_venus_device *session);
 // Read only after a host visibility barrier and completion of queue work.
 int nn_venus_read_staging(const struct nn_venus_device *session, size_t offset,
                           void *dst, size_t bytes);
+// One reusable compute pipeline and indirect dispatch per callback. The
+// callback owns the session's staging buffer exclusively until it returns.
+struct nn_venus_compositor;
+typedef int (*nn_venus_paint)(struct nn_venus_compositor *, void *);
+int nn_venus_with_compositor(const struct nn_venus_device *, nn_venus_paint, void *);
+struct nn_venus_plane {
+    void *address;
+    size_t bytes, pitch;
+};
+// Packed 8-bit RGB, 32 bits/pixel. Address the top left of the clipped
+// rectangle. The input planes must remain stable until return. The
+// destination is updated only after completion. Oversize tiles are rejected.
+VkResult nn_venus_blend(struct nn_venus_compositor *, struct nn_venus_plane destination,
+                        struct nn_venus_plane source, uint32_t width, uint32_t height,
+                        uint8_t opacity);
+
 typedef int (*nn_venus_application)(const struct nn_venus_device *, void *userdata);
 
 // Start and finish one context on the supplied native transport. A

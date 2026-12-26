@@ -2728,3 +2728,18 @@ These are CPU transfers and synthetic KMS updates, with appreciable
 scheduling noise. The stock X11 Vulkan display test also passed on
 four vCPUs.
 The one-vCPU Linux Vulkan cross-process external memory test passed.
+
+## Native Venus compute composition
+
+Add a reusable Vulkan pipeline for packed RGB window opacity. A
+host-written indirect dispatch record and two tightly packed planes
+share the coherent allocation. The output replaces the background
+after fence completion. The reference verifies 106912 pixels and row
+padding in 32 submissions at 257×13, with unequal strides, clipped
+offsets and opacities from 0 through 255. Invalid extents are rejected.
+Under KVM using virtio-blk and affinity 1,3,5,7,9,11, the submissions
+including staging copies took 57.654 ms total at one vCPU and 160.756 ms
+at four, including first use. 64 draw/compute frames took 139.244 and
+278.004 ms. All four swapchain releases and independent Honoka screen
+checks passed per run. Both devices reported llvmpipe, type CPU.
+These are client tests. The Honoka process still used its CPU compositor.

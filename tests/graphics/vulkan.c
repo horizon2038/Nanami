@@ -65,14 +65,14 @@ static VkPipelineShaderStageCreateInfo shader(VkShaderStageFlagBits stage,
     };
 }
 
-static VkPipeline graphics(VkPipelineLayout layout, VkRenderPass pass) {
+static VkPipeline graphics(VkPipelineLayout layout, VkRenderPass pass, VkPipelineCreateFlags flags) {
     VkPipelineShaderStageCreateInfo stages[] = {
         shader(VK_SHADER_STAGE_VERTEX_BIT, vert, sizeof(vert)),
         shader(VK_SHADER_STAGE_FRAGMENT_BIT, frag, sizeof(frag)),
     };
     VkGraphicsPipelineCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-        .stageCount = 2, .pStages = stages, .layout = layout, .renderPass = pass,
+        .flags = flags, .stageCount = 2, .pStages = stages, .layout = layout, .renderPass = pass,
         .pVertexInputState = &(VkPipelineVertexInputStateCreateInfo){
             .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
         },
@@ -193,6 +193,7 @@ static VkPhysicalDevice select_device(VkInstance instance, const char *target) {
 
 #include "multi.h"
 #include "timeline.h"
+#include "intel-compile.h"
 
 int main(int argc, char **argv) {
     if (argc == 3 && (!strcmp(argv[2], "multi") || !strcmp(argv[2], "recovery")))
@@ -201,6 +202,7 @@ int main(int argc, char **argv) {
 }
 
 static int render(int argc, char **argv, unsigned client, int gate, int abrupt) {
+    int compile = argc == 3 && !strcmp(argv[1], "intel") && !strcmp(argv[2], "compile");
     int timeline = argc == 3 && !strcmp(argv[2], "timeline");
     int dri3 = argc == 3 && !strcmp(argv[2], "dri3");
     int xfce = argc == 3 && !strcmp(argv[2], "xfce");
@@ -209,14 +211,15 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
     int gbm = argc == 3 && !strcmp(argv[2], "gbm");
     int atomic = argc == 3 && !strcmp(argv[2], "atomic");
     int kms = argc == 3 && !strcmp(argv[2], "kms");
-    if (argc != 2 && !swap && !kms && !gbm && !dri3 && !atomic && !timeline) {
-        fprintf(stderr, "Usage: %s lvp|venus-lvp|intel|venus-intel [kms|gbm|swap|x11|dri3|atomic|xfce|multi|recovery|timeline]\n", argv[0]);
+    if (argc != 2 && !swap && !kms && !gbm && !dri3 && !atomic && !timeline && !compile) {
+        fprintf(stderr, "Usage: %s lvp|venus-lvp|intel|venus-intel [kms|gbm|swap|x11|dri3|atomic|xfce|multi|recovery|timeline|compile]\n", argv[0]);
         return 2;
     }
     uint64_t start = now_ns();
     const char *extensions[] = {VK_KHR_SURFACE_EXTENSION_NAME,
                                 x11 ? VK_KHR_XCB_SURFACE_EXTENSION_NAME : VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME};
-    const char *device_ext = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+    const char *device_ext = compile ? VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME :
+                                      VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     VkInstance instance;
     VK(vkCreateInstance(&(VkInstanceCreateInfo){
         .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -241,10 +244,14 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
             return EXIT_FAILURE;
         }
     }
+    VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR capture = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR,
+        .pipelineExecutableInfo = VK_TRUE,
+    };
     VK(vkCreateDevice(gpu, &(VkDeviceCreateInfo){
-        .pNext = timeline ? &features : NULL,
+        .pNext = timeline ? (void *)&features : compile ? (void *)&capture : NULL,
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1,
-        .enabledExtensionCount = swap ? 1 : 0, .ppEnabledExtensionNames = &device_ext,
+        .enabledExtensionCount = (swap || compile) ? 1 : 0, .ppEnabledExtensionNames = &device_ext,
         .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
             .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
             .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &(float){1},
@@ -339,13 +346,21 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         .setLayoutCount = 1, .pSetLayouts = &set_layout,
     }, NULL, &layout));
-    VkPipeline draw = graphics(layout, pass);
+    VkPipelineCreateFlags flags = compile ? VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR : 0;
+    VkPipeline draw = graphics(layout, pass, flags);
     VkPipeline compute;
     VkPipelineShaderStageCreateInfo stage = shader(VK_SHADER_STAGE_COMPUTE_BIT, comp, sizeof(comp));
     VK(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &(VkComputePipelineCreateInfo){
-        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .stage = stage, .layout = layout,
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .flags = flags, .stage = stage, .layout = layout,
     }, NULL, &compute));
     vkDestroyShaderModule(device, stage.module, NULL);
+
+    if (compile) {
+        inspect_assembly(draw, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT);
+        inspect_assembly(compute, VK_SHADER_STAGE_COMPUTE_BIT);
+        puts("PASS Intel pipeline compilation only, no draw or compute submitted");
+        goto destroy_pipelines;
+    }
 
     VkCommandPool commands;
     VK(vkCreateCommandPool(device, &(VkCommandPoolCreateInfo){
@@ -490,17 +505,18 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
            argv[1], measured, ready - start, submit_ns / measured, wait_ns / measured);
     vkDestroyFence(device, fence, NULL);
     vkDestroyCommandPool(device, commands, NULL);
-    vkDestroyPipeline(device, compute, NULL);
-    vkDestroyPipeline(device, draw, NULL);
-    vkDestroyPipelineLayout(device, layout, NULL);
-    vkDestroyDescriptorPool(device, pool, NULL);
-    vkDestroyDescriptorSetLayout(device, set_layout, NULL);
     for (uint32_t i = 0; i < count; ++i) {
         vkDestroySemaphore(device, frames[i].rendered, NULL);
         vkDestroyFramebuffer(device, frames[i].framebuffer, NULL);
         vkDestroyImageView(device, frames[i].view, NULL);
     }
     free(frames);
+destroy_pipelines:
+    vkDestroyPipeline(device, compute, NULL);
+    vkDestroyPipeline(device, draw, NULL);
+    vkDestroyPipelineLayout(device, layout, NULL);
+    vkDestroyDescriptorPool(device, pool, NULL);
+    vkDestroyDescriptorSetLayout(device, set_layout, NULL);
     vkDestroyRenderPass(device, pass, NULL);
     if (swap) {
         close_swapchain(&chain, instance, device);

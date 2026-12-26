@@ -1676,3 +1676,31 @@ parent's eventfd. The render-node case submitted real Venus control
 fences and read both availability and completion counters exactly once.
 The single-vCPU serial trace recorded both 0xc01864cf calls returning
 zero. These are synchronization tests with the software renderer.
+
+### Offline Intel pipeline compilation
+
+Built Mesa 26.0.3 ANV and HasVK headless release ICDs with LLVM and
+Clang 22.1.2, libclc and LLVM SPIR-V translator 22.1.0. The build
+needed development headers, matching shared libraries for libudev
+and libunwind, and the Clang resource headers for mesa_clc. All
+additional dependencies were extracted under the disposable build
+prefix. No changes to the system toolchain were needed.
+
+With shader caching off, Mesa's host-only DRM shim supplied synthetic
+devices. HasVK compiled the test triangle and compute pipelines for
+1616 and 1626. ANV compiled them for 1912, 193b, 5916, 5917 and 3e92.
+The real drivers returned Intel vertex, SIMD8 and SIMD16 fragment and
+compute disassembly with EOT in each case. The assembly text lengths
+in bytes were 1438/475/476/1709 for HasVK and 1599/565/566/1701 for ANV.
+These are text lengths, not shader binary sizes or performance data.
+
+The shim logged unsupported optional i915 queries. It provides no GPU
+execution, physical memory export or Nanami KMD integration. The test
+deliberately skips command submission. No hardware result follows from
+the synthetic identities. A separate negative test with only the
+Lavapipe ICD available failed the Intel selector, as required. Direct
+host Lavapipe passed the original 64 checked frames.
+
+The same updated fixture passed its standard 64-frame Venus and
+Lavapipe pixel and compute check in Alter/Linux on KVM at one and
+four vCPUs with VirtIO display transactions.

@@ -539,3 +539,36 @@ NANAMI_MESA_TOPOLOGY="$PWD/out/mesa-intel/nanami-mesa-topology" \
 
 This is a host-side wire format check using synthetic register values.
 The Intel driver retains its existing restrictions on real GT takeover.
+
+## Intel shader compiler check
+
+Use a trusted Mesa 26.0.3 source tree. With LLVM, Clang, libclc, the
+LLVM SPIR-V translator, SPIRV-Tools, libdrm and libudev development
+packages installed, build the Intel Vulkan drivers and Mesa's DRM test
+library. The latter is only for offline compiler tests on the Linux
+build host. Never stage it on a target or use it for a rendering test.
+
+```sh
+meson setup out/mesa-anv /path/to/mesa-26.0.3 --wrap-mode=nodownload \
+  --buildtype=release -Dplatforms= -Dgallium-drivers= -Dtools=intel,drm-shim \
+  -Dvulkan-drivers=intel,intel_hasvk -Dintel-rt=disabled -Dllvm=enabled \
+  -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dshared-glapi=disabled \
+  -Dgles1=disabled -Dgles2=disabled -Dopengl=false -Dbuild-tests=false \
+  -Dvideo-codecs= -Dvalgrind=disabled
+ninja -C out/mesa-anv src/intel/tools/libintel_noop_drm_shim.so \
+  src/intel/vulkan/libvulkan_intel.so src/intel/vulkan/intel_devenv_icd.x86_64.json \
+  src/intel/vulkan_hasvk/libvulkan_intel_hasvk.so \
+  src/intel/vulkan_hasvk/intel_hasvk_devenv_icd.x86_64.json
+sh tests/graphics/build.sh out/intel
+bash tests/graphics/intel-compile.sh out/intel/vk-check out/mesa-anv
+```
+
+The optional third argument names a separate Mesa tools build. Each
+run checks the selected ICD, driver ID and synthetic PCI ID, creates
+the same graphics and compute pipelines as the pixel test and reads
+GEN Assembly via VK_KHR_pipeline_executable_properties. It requires
+an end-of-thread instruction for each stage. The process exits before
+recording any workload. For hardware validation run the ordinary
+`vk-check intel` and `vk-check venus-intel` tests on the corresponding
+real device with no shim. Require the checked pixels and completion
+fences as well as the driver identity.

@@ -16,6 +16,17 @@ static inline size_t nn_strlen(const char *s) {
 #include "vn_protocol_driver_command_pool.h"
 #include "vn_protocol_driver_command_buffer.h"
 
+#include "vn_protocol_driver_image.h"
+#include "vn_protocol_driver_image_view.h"
+#include "vn_protocol_driver_render_pass.h"
+#include "vn_protocol_driver_framebuffer.h"
+#include "vn_protocol_driver_descriptor_set_layout.h"
+#include "vn_protocol_driver_descriptor_pool.h"
+#include "vn_protocol_driver_descriptor_set.h"
+#include "vn_protocol_driver_pipeline_layout.h"
+#include "vn_protocol_driver_pipeline.h"
+#include "vn_protocol_driver_shader_module.h"
+
 // The opaque connection belongs to the caller throughout each synchronous
 // operation. The local pointers below are never sent over the transport.
 struct connection;
@@ -33,6 +44,8 @@ struct nn_report {
     uint64_t single_ns, batched_ns;
     uint32_t family, verified;
     uint64_t map_ns, submit_ns;
+    uint32_t frames, checked;
+    uint64_t render_ns;
 };
 
 struct stream {
@@ -113,6 +126,7 @@ static bool benchmark(struct stream *s, VkPhysicalDevice physical,
     if (!RESULT(cmd, __VA_ARGS__)) return stage; \
 } while (0)
 
+#include "native-render.h"
 #include "transfer.h"
 
 // Keep driver IDs distinct from process pointers. The first implementation

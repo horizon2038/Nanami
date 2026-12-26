@@ -1008,3 +1008,21 @@ These are single samples, including IPC and renderer scheduling.
 They measure neither GPU bandwidth nor Intel execution. The 227 Linux
 readiness cases passed, including an injected failure during the second
 initial mapping that checks revocation of the first grant.
+
+### Native offscreen graphics and compute
+
+The next fixture uses the Linux reference vertex, fragment and compute
+shaders, compiled into the freestanding client. It renders a 256×256
+BGRA image, copies to the coherent output allocation, XORs the words
+with their indices in a compute dispatch and waits on a Vulkan fence.
+The CPU clears the output before every submission and checks both
+regions outside the diagonal. Timings cover reset, submit and fence
+wait, excluding clearing and verification. Retain the initial 16-page
+transfer check inside the larger output allocation.
+
+The first 64-frame runs completed on 1 and 4 vCPUs. Both reported
+4,177,920 independently verified pixels and the renderer exited 0.
+Total Vulkan reset/submit/wait time was 207.841 and 505.806 ms
+respectively. The path used Lavapipe. It remains a native test client
+with a limited Venus codec, without a public general-purpose Vulkan
+implementation. The Linux renderer owns the real Vulkan ICD.

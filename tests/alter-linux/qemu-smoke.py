@@ -465,7 +465,13 @@ with (logs / "qemu.log").open("w") as diagnostics:
                     serial.read_text(errors="replace")[start:])
                 if not transfer:
                     raise RuntimeError("Native Vulkan coherent transfer did not complete")
-                print(device[0].strip(), metrics[0].strip(), transfer[0].strip(), flush=True)
+                frames = re.search(
+                    r"\[ *native\.venus\] frames=64 checked=4177920 render-ns=[1-9]\d*\n",
+                    serial.read_text(errors="replace")[start:])
+                if not frames:
+                    raise RuntimeError("Native draw, compute and readback did not complete")
+                print(device[0].strip(), metrics[0].strip(), transfer[0].strip(),
+                      frames[0].strip(), flush=True)
             exited = wait_for(guest_exit)
             if exited[1] != "0":
                 raise RuntimeError(f"{program} exited with status {exited[1]}")

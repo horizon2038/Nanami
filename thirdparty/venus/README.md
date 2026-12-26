@@ -117,7 +117,7 @@ work when the driver uses the asynchronous presentation thread.
 
 The optional x86-64 client uses the generated Mesa 26.0.3 Venus
 protocol (git-307d2d0b). Use the source tree extracted by build-mesa.sh
-and install clang, binutils and Vulkan headers. The archive is
+and install clang, binutils, glslangValidator and Vulkan headers. The archive is
 freestanding. The generated code stays in the build directory.
 
 ```sh

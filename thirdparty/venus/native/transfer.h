@@ -1,7 +1,8 @@
 // Select a queue supporting the graphics and compute workloads. Query the
 // actual array length before asking the generated codec to decode the list.
 static bool choose_family(struct stream *s, VkPhysicalDevice physical, uint32_t *index) {
-    VkQueueFamilyProperties families[VK_MAX_DEVICE_GROUP_SIZE] = {0};
+    enum { reply_capacity = sizeof(s->snapshot) };
+    VkQueueFamilyProperties families[reply_capacity / sizeof(VkQueueFamilyProperties)] = {0};
     uint32_t count = 0;
     vn_encode_vkGetPhysicalDeviceQueueFamilyProperties(begin(s,true), REPLY, physical, &count, NULL);
     if (!CALL(vkGetPhysicalDeviceQueueFamilyProperties, physical, &count, NULL) ||
@@ -60,7 +61,7 @@ static int transfer(struct stream *s, VkPhysicalDevice physical, struct nn_repor
 
     enum { PAGE_BYTES = 4096, PAGES = 16, WORDS = PAGE_BYTES / sizeof(uint32_t) };
     VkBufferCreateInfo buffer_info = {
-        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = PAGES * PAGE_BYTES,
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = FRAME_BYTES,
         .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
     };
@@ -153,6 +154,9 @@ static int transfer(struct stream *s, VkPhysicalDevice physical, struct nn_repor
             report->verified += sizeof(*data);
         }
     }
+
+    int result = render_frames(s, report, device, &properties, queue, buffer, pool, fence);
+    if (result) return result;
 
     enc = begin(s, false);
     vn_encode_vkDestroyFence(enc, 0, device, fence, NULL);

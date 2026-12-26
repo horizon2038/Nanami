@@ -27,6 +27,9 @@ struct Report {
     verified: u32,
     map_ns: u64,
     submit_ns: u64,
+    frames: u32,
+    checked: u32,
+    render_ns: u64,
 }
 
 extern "C" {
@@ -263,6 +266,9 @@ fn run(
         verified: 0,
         map_ns: 0,
         submit_ns: 0,
+        frames: 0,
+        checked: 0,
+        render_ns: 0,
     };
     let stage =
         unsafe { nn_venus_probe((&raw mut connection).cast(), wire::RESOURCE, &mut report) };
@@ -334,8 +340,19 @@ pub(super) fn probe(launcher: &AlterClient, pid: Word) -> Result<(), RequestErro
         report.single_ns,
         report.batched_ns
     );
-    rt::println!("[native.venus] family={} verified={} map-ns={} submit-wait-ns={}",
-        report.family, report.verified, report.map_ns, report.submit_ns);
+    rt::println!(
+        "[native.venus] family={} verified={} map-ns={} submit-wait-ns={}",
+        report.family,
+        report.verified,
+        report.map_ns,
+        report.submit_ns
+    );
+    rt::println!(
+        "[native.venus] frames={} checked={} render-ns={}",
+        report.frames,
+        report.checked,
+        report.render_ns
+    );
     rt::println!("[native.venus] PASS renderer={} version={:#x} api={:#x} vendor={:#x} device={:#x} type={} name={}",
         pid,report.version,report.api,report.vendor,report.device,report.kind,name);
     Ok(())

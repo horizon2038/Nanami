@@ -328,3 +328,11 @@ time and the latency of submitting a transfer and waiting on its fence.
 The initial transfer writes a different word pattern to each of 16
 pages and requires all 65536 bytes to match. A signaled CPU timeline
 alone cannot satisfy this test.
+
+The 256×256 native graphics and compute run reuses the reference GLSL.
+It reports the sum of 64 reset/submit/wait intervals and 4,177,920
+checked pixels. The offscreen image is BGRA. Each submission copies
+the image to a freshly cleared buffer, executes the compute XOR, and
+makes shader writes visible to the host. The test checks every word
+outside the diagonal, allowing either edge fill rule. Device creation,
+shader compilation, host clear and verification are outside the timing.

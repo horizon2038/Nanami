@@ -296,14 +296,9 @@ pub(super) fn ioctl(
             {
                 return Err(EINVAL);
             }
+            let mut handles = alloc::vec![0; count * 4];
             if count != 0 {
-                let mut handles = alloc::vec![0; count * 4];
                 copyin_bytes(r, pid, wide(&data, 16) as Word, &mut handles)?;
-                for handle in handles.chunks_exact(4) {
-                    if !render.resources.contains_key(&word(handle, 0)) {
-                        return Err(ENOENT);
-                    }
-                }
             }
             let mut command = alloc::vec![0; length];
             if length > 0 {
@@ -317,7 +312,8 @@ pub(super) fn ioctl(
                 length: length as u32,
                 ..Header::default()
             };
-            let submission = Submission::read(r, pid, id, &data)?;
+            let mut submission = Submission::read(r, pid, id, &data)?;
+            submission.prepare_buffers(r, id, &handles)?;
             return enqueue(r, pid, ctx, id, &broker, header, command, submission);
         }
         _ => return Err(ENOTTY),
@@ -333,7 +329,7 @@ fn enqueue(
     broker: &Rc<Broker>,
     mut header: Header,
     command: Vec<u8>,
-    submission: Submission,
+    mut submission: Submission,
 ) -> Result<Option<Word>, i32> {
     let lost = card(r, id)?.render.as_ref().ok_or(ENODEV)?.lost.clone();
     {
@@ -346,14 +342,14 @@ fn enqueue(
     }
     let mut completion = Completion {
         pending: None,
-        fence: None,
+        fence: submission.buffer_fence.clone(),
         lost,
     };
     let result = if header.op == SUBMIT {
         header.flags &= !FENCE_IN;
         if header.flags & FENCE_OUT != 0 {
             let address = ctx.args[2].checked_add(28).ok_or(EFAULT)?;
-            let fence = Fence::new(Cell::new(None));
+            let fence = completion.fence.get_or_insert_with(|| Fence::new(Cell::new(None)));
             let fd = eventfd::allocate(
                 r,
                 pid,
@@ -365,7 +361,6 @@ fn enqueue(
                 close_linux_fd(r, pid, fd)?;
                 return Err(error);
             }
-            completion.fence = Some(fence);
         }
         submission.publish(r, &mut header, &mut completion);
         Some(0)

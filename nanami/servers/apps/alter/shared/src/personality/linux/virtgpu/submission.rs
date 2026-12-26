@@ -2,13 +2,15 @@
 //! Each output point retains a single renderer completion shared by all
 //! outputs of this submission. A wait pins its full timeline prefix.
 use super::*;
-use crate::state::poll_objects::drm::SyncObject;
+use crate::state::poll_objects::{dma_resv::Update, drm::SyncObject};
 
 const RESET: u32 = 1;
 
 #[derive(Default)]
 pub(super) struct Submission {
     pub waits: Vec<Snapshot>,
+    pub buffer_fence: Option<Fence>,
+    writes: Vec<Update>,
     resets: Vec<SyncObject>,
     outputs: Vec<(SyncObject, u64)>,
 }
@@ -88,14 +90,70 @@ impl Submission {
         Ok(sync)
     }
 
+    // EXECBUFFER has a single BO list and no per-buffer read flags.
+    // Attach the same completion to every listed buffer as a writer.
+    // Explicit input fences remain independent of BO bookkeeping.
+    pub(super) fn prepare_buffers(
+        &mut self,
+        r: &mut Runtime,
+        id: Word,
+        handles: &[u8],
+    ) -> Result<(), i32> {
+        if handles.is_empty() {
+            return Ok(());
+        }
+        let device = card(r, id)?;
+        let render = device.render.as_ref().ok_or(ENODEV)?;
+        let mut views = Vec::new();
+        views
+            .try_reserve_exact(handles.len() / 4)
+            .map_err(|_| ENOMEM)?;
+        for bytes in handles.chunks_exact(4) {
+            let handle = word(bytes, 0);
+            let buffer = device
+                .buffers
+                .get(&handle)
+                .filter(|b| b.open)
+                .ok_or(ENOENT)?;
+            if !render.resources.contains_key(&handle) {
+                return Err(ENOENT);
+            }
+            views.push(buffer.view);
+        }
+        let key = |view: &DmaBuf| (view.memory, view.offset, view.bytes);
+        views.sort_unstable_by_key(key);
+        views.dedup_by_key(|view| key(view));
+        self.writes
+            .try_reserve_exact(views.len())
+            .map_err(|_| ENOMEM)?;
+        let fence = Fence::new(Cell::new(None));
+        let snapshot = Snapshot::Single(fence.clone());
+        for view in views {
+            let update = r
+                .poll_objects
+                .dma_reservations
+                .prepare(view, true, &snapshot)
+                .ok_or(ENOMEM)?;
+            self.writes.push(update);
+        }
+        self.buffer_fence = Some(fence);
+        Ok(())
+    }
+
     // Called after all fallible checks, including any output fd copyout.
     // The worker needs just one callback even for several output handles.
     pub(super) fn publish(
-        &self,
+        &mut self,
         r: &mut Runtime,
         header: &mut Header,
         completion: &mut Completion,
     ) {
+        if self.buffer_fence.is_some() {
+            header.flags |= FENCE_OUT;
+            for update in self.writes.drain(..) {
+                update.publish();
+            }
+        }
         for object in &self.resets {
             object.borrow_mut().reset();
         }

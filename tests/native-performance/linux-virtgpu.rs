@@ -654,3 +654,42 @@ fn syncobj_events_pin_the_first_matching_prefix_until_completion_or_loss() {
         assert!(r.poll_objects.sync_events.is_empty());
     }
 }
+
+#[test]
+fn listed_buffers_get_the_actual_renderer_completion_even_without_an_output_fd() {
+    use dma_buf_tests::{events, fence_ioctl};
+    let mut r = runtime();
+    let (worker, client) = setup_abi(&mut r, 2);
+    let mem = memfd::create(&mut r, 1, c"blob".as_ptr() as Word, 2).unwrap();
+    let file = r.files[mem];
+    memfd::truncate(&mut r, file, 4096).unwrap();
+    memfd::seals(&mut r, file, Some(2)).unwrap();
+    let mut blob = [2 | (1 << 32), 0, 4096, 0, 0, 0];
+    assert_eq!(call(&mut r, client, BLOB, &mut blob), Ok(None));
+    let mut job = [0; 6];
+    call(&mut r, worker, RECEIVE, &mut job).unwrap();
+    call(&mut r, worker, COMPLETE, &mut [job[0], (mem as u64) << 32]).unwrap();
+    wake_readiness_waiters(&mut r, READY_DRM_SYNC);
+    let handle = blob[1] as u32;
+    assert_ne!(handle, 0);
+    let mut request = [0u8; 24];
+    request[..4].copy_from_slice(&(mem as u32).to_le_bytes());
+    request[16..].copy_from_slice(&4096u64.to_le_bytes());
+    let alias = dma_buf::create(&mut r, 1, &request).unwrap();
+    let mut handles = [handle, u32::MAX];
+    let mut submit = [4, 0, handles.as_ptr() as u64, 2, 0, 0, 0, 0];
+    assert_eq!(call(&mut r, client, EXEC, &mut submit), Err(ENOENT));
+    assert_eq!(events(&mut r, alias), LINUX_POLLIN | LINUX_POLLOUT);
+    handles[1] = handle;
+    submit[2] = handles.as_ptr() as u64;
+    call(&mut r, client, EXEC, &mut submit).unwrap();
+    assert_eq!(submit[3], 2);
+    let snapshot = fence_ioctl(&mut r, alias, true, 1, 0).unwrap();
+    assert_eq!(events(&mut r, alias), 0);
+    assert_eq!(events(&mut r, snapshot), 0);
+    call(&mut r, worker, RECEIVE, &mut job).unwrap();
+    assert_eq!(job[4] >> 32, 6);
+    call(&mut r, worker, COMPLETE, &mut [job[0], 0]).unwrap();
+    assert_eq!(events(&mut r, alias), LINUX_POLLIN | LINUX_POLLOUT);
+    assert_eq!(events(&mut r, snapshot), LINUX_POLLIN);
+}

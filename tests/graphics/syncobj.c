@@ -4,6 +4,7 @@
 #include <drm/virtgpu_drm.h>
 #include <poll.h>
 #include <linux/sync_file.h>
+#include <linux/dma-buf.h>
 #include <sys/socket.h>
 #include <sys/eventfd.h>
 #include <sys/epoll.h>
@@ -155,6 +156,49 @@ static void timeline_fences(int fd) {
     puts("PASS VirtGPU 64-bit timeline, transfer and sync_file points");
 }
 
+// Use a real host-visible Venus blob. A BO list alone requests a
+// renderer completion even without an explicit output sync_file.
+static void shared_blob_fences(int fd, int dependency) {
+    struct drm_virtgpu_resource_create_blob blob = {
+        .blob_mem = VIRTGPU_BLOB_MEM_HOST3D,
+        .blob_flags = VIRTGPU_BLOB_FLAG_USE_MAPPABLE,
+        .size = 4096,
+    };
+    CHECK(ioctl(fd, DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, &blob) == 0);
+    struct drm_prime_handle prime = {.handle = blob.bo_handle, .flags = DRM_CLOEXEC | DRM_RDWR};
+    CHECK(ioctl(fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &prime) == 0);
+    int writer = prime.fd;
+    prime.flags = DRM_CLOEXEC;
+    CHECK(ioctl(fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &prime) == 0);
+    int reader = prime.fd;
+    struct dma_buf_import_sync_file input = {.flags = DMA_BUF_SYNC_READ, .fd = dependency};
+    CHECK(ioctl(reader, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &input) == 0);
+    input.flags = DMA_BUF_SYNC_WRITE;
+    CHECK(ioctl(writer, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &input) == 0);
+    struct dma_buf_export_sync_file output = {.flags = DMA_BUF_SYNC_RW, .fd = -1};
+    CHECK(ioctl(writer, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &output) == 0);
+    CHECK(fcntl(output.fd, F_GETFD) == FD_CLOEXEC);
+    CHECK(close(writer) == 0);
+    struct drm_virtgpu_execbuffer submit = {
+        .flags = VIRTGPU_EXECBUF_RING_IDX | VIRTGPU_EXECBUF_FENCE_FD_IN,
+        .num_bo_handles = 1, .bo_handles = (uintptr_t)&blob.bo_handle,
+        .fence_fd = output.fd,
+    };
+    CHECK(ioctl(fd, DRM_IOCTL_VIRTGPU_EXECBUFFER, &submit) == 0);
+    CHECK(close(output.fd) == 0);
+    output.flags = DMA_BUF_SYNC_READ;
+    CHECK(ioctl(reader, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &output) == 0);
+    struct drm_gem_close close_bo = {.handle = blob.bo_handle};
+    CHECK(ioctl(fd, DRM_IOCTL_GEM_CLOSE, &close_bo) == 0);
+    struct pollfd ready = {.fd = reader, .events = POLLIN | POLLOUT};
+    CHECK(poll(&ready, 1, 3000) == 1 && ready.revents == (POLLIN | POLLOUT));
+    CHECK(close(reader) == 0);
+    ready = (struct pollfd){.fd = output.fd, .events = POLLIN};
+    CHECK(poll(&ready, 1, 3000) == 1 && ready.revents == POLLIN);
+    CHECK(close(output.fd) == 0);
+    puts("PASS PRIME DMA-BUF explicit and BO-list fences");
+}
+
 static void render_fence(void) {
     int fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
     CHECK(fd >= 0);
@@ -197,6 +241,7 @@ static void render_fence(void) {
     CHECK(ioctl(first, SYNC_IOC_MERGE, &merge) == 0);
     CHECK(merge.fence >= 0 && merge.fence != first && merge.fence != submit.fence_fd);
     CHECK(fcntl(merge.fence, F_GETFD) == FD_CLOEXEC);
+    shared_blob_fences(fd, merge.fence);
     CHECK(close(first) == 0);
     exchange.flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE;
     CHECK(ioctl(fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &exchange) == -1 && errno == EINVAL);

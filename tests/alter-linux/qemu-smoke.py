@@ -14,19 +14,27 @@ import time
 # The legacy launch metadata uses this byte limit (common/abi.rs).
 ALTER_IMAGE_NAME_MAX = 24
 
-def msix_enabled(text):
-    if "controlq MSI-X enabled" in text or re.search(
-            r"virtio-gpu\.perf\][^\n]* (?:irqs=[1-9][0-9]*|msix=true)", text):
+def serial_record(text, record):
+    # Other vCPUs can insert bytes even inside a tag. Match the complete
+    # record in order within a short serial burst, allowing tag padding.
+    # nanami-runtime/debug.rs right-aligns the tag in a 20-byte field.
+    # Include that padding in both the match and the SMP burst budget.
+    tag, message = record[1:].split("]", 1)
+    padded = f"[{tag:>20}]{message}"
+    if record in text or padded in text:
         return True
-    # Other vCPUs can insert bytes even inside the driver name. Require
-    # the complete readback message in order within a short serial burst.
-    # Neither the IRQ grant nor scanout alone establishes queue routing.
-    record = "[virtio-gpu] controlq MSI-X enabled"
     for start in (m.start() for m in re.finditer(r"\[", text)):
-        burst = iter(text[start:start + 4 * len(record)])
-        if all(byte in burst for byte in record):
+        burst = iter(text[start:start + 4 * len(padded)])
+        if all(byte in burst for byte in padded):
             return True
     return False
+
+
+def msix_enabled(text):
+    # Neither the IRQ grant nor scanout alone establishes queue routing.
+    return ("controlq MSI-X enabled" in text or bool(re.search(
+        r"virtio-gpu\.perf\][^\n]* (?:irqs=[1-9][0-9]*|msix=true)", text))
+        or serial_record(text, "[virtio-gpu] controlq MSI-X enabled"))
 
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -404,12 +412,24 @@ with (logs / "qemu.log").open("w") as diagnostics:
                         break
             raise RuntimeError("Guest timed out; see serial.log, timeout.log and screen.png")
 
-        # SMP can split the one-off font line inside a word. This is only the
-        # input-delivery gate; a guest must still execute and exit successfully.
+        # The first compositor frame can predate creation of the shell
+        # window. Wait for its input queue and notification binding before
+        # injecting the first scancode, even when other CPUs are logging.
         wait_for(lambda text: "[              honoka] online" in text
                  or "[              honoka] initial render done" in text)
-        # Let the initial shell window become focused before typing.
-        time.sleep(2)
+        def shell_ready(text):
+            return serial_record(text, "[shell] input-ready")
+
+        text = serial.read_text(errors="replace")
+        if not shell_ready(text):
+            if serial_record(text, "[shell] start input-init"):
+                wait_for(shell_ready)
+            else:
+                # Old images predate the input handshake. Keep the prior
+                # delay for them and check for a late shell startup.
+                time.sleep(2)
+                if serial_record(serial.read_text(errors="replace"), "[shell] start input-init"):
+                    wait_for(shell_ready)
         if args.expect_display_transactions:
             text = serial.read_text(errors="replace")
             kind = "virtual" if args.gpu == "virtio" and not args.virtio_gpu_iommu else "framebuffer"

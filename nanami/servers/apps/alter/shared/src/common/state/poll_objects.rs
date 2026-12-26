@@ -4,6 +4,8 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
+#[path = "dma_resv.rs"]
+pub mod dma_resv;
 #[path = "drm.rs"]
 pub mod drm;
 #[path = "syncobj.rs"]
@@ -213,6 +215,7 @@ pub struct Objects {
     entries: Vec<(Word, Object)>,
     next_id: Word,
     pub sync_events: Vec<syncobj::Event>,
+    pub dma_reservations: dma_resv::Reservations,
     // Slot hints never establish identity. IDs are monotonic and collisions
     // fall back to the authoritative entries without changing their order.
     slots: [u16; OBJECT_LIMIT],
@@ -232,6 +235,7 @@ impl Objects {
             entries: Vec::new(),
             next_id: 1,
             sync_events: Vec::new(),
+            dma_reservations: dma_resv::Reservations::new(),
             slots: [u16::MAX; OBJECT_LIMIT],
             timer_slots: core::cell::Cell::new(Some([0; TIMER_WORDS])),
             epoll_slots: core::cell::Cell::new(Some([0; TIMER_WORDS])),
@@ -432,6 +436,9 @@ impl Objects {
             let last = self.entries.len() - 1;
             if !self.sync_events.is_empty() && matches!(self.entries[index].1, Object::Counter(_)) {
                 self.sync_events.retain(|event| event.counter != id);
+            }
+            if matches!(self.entries[index].1, Object::Memory(_)) {
+                self.dma_reservations.forget(id);
             }
             self.entries.swap_remove(index);
             if let Some(mut slots) = self.ring_slots.get() {

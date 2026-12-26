@@ -16,7 +16,7 @@ pub(super) fn file_sources(file: LinuxFile, events: i16) -> Word {
         LinuxFileKind::PipeWrite => READY_PIPE | if events & (LINUX_POLLOUT | LINUX_POLLWRNORM) != 0 {
             READY_PIPE_WRITE
         } else { 0 },
-        LinuxFileKind::PidFd | LinuxFileKind::Inotify | LinuxFileKind::Drm | LinuxFileKind::DrmFence | LinuxFileKind::Epoll => READY_OBJECT,
+        LinuxFileKind::PidFd | LinuxFileKind::Inotify | LinuxFileKind::Drm | LinuxFileKind::DrmFence | LinuxFileKind::DmaBuf | LinuxFileKind::Epoll => READY_OBJECT,
         LinuxFileKind::EventFd => {
             // Registration changes and final close still broadcast READY_OBJECT.
             let mut sources = READY_OBJECT;
@@ -156,6 +156,13 @@ pub(super) fn fd_readiness(
         LinuxFileKind::PtyMaster | LinuxFileKind::PtySlave => super::pty::readiness(runtime, file)?,
         LinuxFileKind::SocketUnix => super::unix::readiness(runtime, file.resource)?,
         LinuxFileKind::DrmSync => 0,
+        LinuxFileKind::DmaBuf => {
+            let view = super::dma_buf::view(runtime, file)?;
+            let reservations = &runtime.poll_objects.dma_reservations;
+            let readable = events & read != 0 && reservations.snapshot(view, false).get().is_some();
+            let writable = events & write != 0 && reservations.snapshot(view, true).get().is_some();
+            (if readable { read } else { 0 }) | (if writable { write } else { 0 })
+        }
         LinuxFileKind::DrmFence => match runtime.poll_objects.get(file.resource) {
             Some(crate::state::poll_objects::Object::DrmFence(fence)) => match fence.get() {
                 None => 0,
@@ -193,7 +200,6 @@ pub(super) fn fd_readiness(
         }
         LinuxFileKind::Posix
         | LinuxFileKind::MemoryFile
-        | LinuxFileKind::DmaBuf
         | LinuxFileKind::VirtualFile
         | LinuxFileKind::Framebuffer => read | write,
         LinuxFileKind::VirtualDirectory => read,

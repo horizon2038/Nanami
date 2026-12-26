@@ -142,7 +142,11 @@ queries the last submitted value, transfers a prefix to another object
 and exchanges a point-specific sync_file across handle destruction.
 Separate eventfds must report submission and completion exactly once,
 including a sparse point above 32 bits and a read after handle destruction.
-Build sync-check with recent Linux drm.h and virtgpu_drm.h UAPI headers
+The worker test also creates a host-visible Venus blob, exports two
+PRIME aliases and exercises DMA_BUF_IOCTL_IMPORT_SYNC_FILE and
+DMA_BUF_IOCTL_EXPORT_SYNC_FILE. It uses the exported fd as an input
+dependency and checks the BO-list completion after GEM_CLOSE and last
+DMA-BUF close. Build with Linux dma-buf.h and recent DRM UAPI headers
 including DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_TIMELINE.
 
 For the normal libdrm path, add the [session worker](../../thirdparty/venus/README.md)

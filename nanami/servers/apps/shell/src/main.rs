@@ -71,7 +71,7 @@ fn alloc_error(layout: core::alloc::Layout) -> ! {
 }
 
 fn nanami_main() -> nanami_runtime::NanamiResult {
-    nanami_runtime::print!("[shell] start\n");
+    nanami_runtime::print!("[shell] start input-init\n");
     nanami_runtime::ipc::init_ipc_tls().map_err(|e| log_error("[shell] ipc tls failed: ", e))?;
     let _ = nanami_runtime::heap::init_heap(9 * 1024 * 1024)
         .map_err(|e| log_error("[shell] heap init failed: ", e))?;
@@ -112,6 +112,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
 
     let mut input_queue = nanami_client::gfx::honoka::WindowEventQueue::new(input_base);
     nanami_runtime::diagnostics::clock_info("shell");
+    nanami_runtime::print!("[shell] input-ready\n");
     loop {
         drain_input(&mut input_queue, &mut shell);
         if shell.drain_foreground_output() {

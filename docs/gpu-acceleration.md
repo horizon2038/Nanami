@@ -1704,3 +1704,49 @@ host Lavapipe passed the original 64 checked frames.
 The same updated fixture passed its standard 64-frame Venus and
 Lavapipe pixel and compute check in Alter/Linux on KVM at one and
 four vCPUs with VirtIO display transactions.
+
+### Linux DMA-BUF reservations
+
+Use [DMA-BUF sync_file imports and exports](https://codebrowser.dev/linux/linux/drivers/dma-buf/dma-buf.c.html#467)
+and the [VirtGPU BO list](https://codebrowser.dev/linux/linux/drivers/gpu/drm/virtio/virtgpu_submit.c.html#389).
+Read exports and POLLIN wait for writers. Write exports and POLLOUT
+wait for all users. Keep snapshots after closing the exporter, and
+share reservations between identical RAM windows regardless of the
+descriptor's access ceiling. A different window is independent.
+CPU cache synchronization is separate from these execution fences.
+
+Only listed BOs acquire the submitted writer fence. A single renderer
+completion serves every alias, explicit output syncobj and requested
+output fd. With no BO list and no explicit outputs the existing async
+fast path remains. Explicit waits use the input sync_file or syncobjs.
+No implicit ordering is added to unrelated contexts. Updates publish
+after validation and output fd copyout. Maximum 256 windows per backing
+with collection of completed slots under pressure. The last RAM release
+drops the table for that backing.
+
+470 Linux host tests passed, covering read and write filtering,
+independent adjacent views, aliases, fd lifetime, error propagation,
+window reclamation, invalid handles, duplicate BOs and completion of
+the original callback without an output fd.
+
+The first 1-vCPU trial lost the first two characters of the launch
+command. Its screen showed `ter/linux/bin/busybox` and stat failed
+before the test. A retry with wider key spacing passed, with two
+successful DMA_BUF_IOCTL_IMPORT_SYNC_FILE calls and two exports in the
+trace. In a separate four-vCPU boot the harness timed out before typing.
+The MSI-X enable record was interleaved with ext2 mount output across
+153 bytes. The old matcher allowed 140, omitting the runtime's tag
+padding. Both are test launch failures and excluded from timing data.
+Use the shell's input-ready marker after queue setup and the first
+present. Preserve the previous input delay for old shell images. Count
+the full 20-byte padded tag when bounding interleaved serial records.
+Replay of the failing log passed, while removing the X from MSI-X
+or separating the shell record beyond the burst budget failed.
+
+Rebuilt and passed all four KVM runs with the input handshake. At one
+and four vCPUs the sync fixture exchanged fences between a real Venus
+blob, two PRIME exports and a BO-list submission without an output fd.
+The one-vCPU trace confirmed both imports and both exports. The Xorg
+DRI3 regression also passed at both CPU counts with independently
+verified Honoka pixels and successful client exit. The renderer was
+Lavapipe. All 17 shell terminal host tests passed.

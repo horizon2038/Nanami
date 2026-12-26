@@ -72,7 +72,7 @@ mod drm;
 #[path = "linux/drm_sync.rs"]
 mod drm_sync;
 #[path = "linux/virtgpu.rs"]
-mod virtgpu;
+pub(crate) mod virtgpu;
 #[path = "linux/dma_buf.rs"]
 mod dma_buf;
 

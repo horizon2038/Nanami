@@ -10,6 +10,8 @@ use crate::state::readiness::{PollFd, ReadinessWait, READY_DRM_SYNC, READY_OBJEC
 use alloc::{boxed::Box, rc::Rc, vec::Vec};
 use core::cell::Cell;
 
+#[path = "virtgpu/native.rs"]
+pub(crate) mod native;
 const VENUS: u32 = 4;
 const REGISTER: u32 = 0x4010_4e70;
 const RECEIVE: u32 = 0x8030_4e71;
@@ -48,6 +50,9 @@ pub(super) fn registered(r: &Runtime, session: Word) -> Option<Rc<Broker>> {
 pub(super) fn open(r: &mut Runtime, pid: Word, flags: Word) -> Result<Word, i32> {
     let session = ensure_graphics_session(r, pid)?;
     let broker = registered(r, session).ok_or(ENODEV)?;
+    if broker.queue.borrow().native.is_some() {
+        return Err(ENODEV);
+    }
     let mut device = Device::new(session, false);
     device.render = Some(Box::new(Render {
         broker: Rc::downgrade(&broker),
@@ -87,7 +92,7 @@ pub(super) fn ioctl(
             copyin_bytes(r, pid, address, &mut info)?;
             let size = word(&info, 8) as Word;
             let abi = word(&info, 0);
-            if !matches!(abi, 1 | 2)
+            if !matches!(abi, 1 | 2 | 3)
                 || size == 0
                 || size > MAX_CAPS
                 || word(&info, 12) as Word != MAX_COMMAND
@@ -96,12 +101,24 @@ pub(super) fn ioctl(
             }
             let mut caps = alloc::vec![0; size];
             copyin_bytes(r, pid, address.checked_add(16).ok_or(EFAULT)?, &mut caps)?;
+            let mut queue = Queue::default();
+            if abi == 3 {
+                let fd_at = address.checked_add(16 + size).ok_or(EFAULT)?;
+                let mut fd = [0; 4];
+                copyin_bytes(r, pid, fd_at, &mut fd)?;
+                queue.native = Some(native::register(
+                    r,
+                    id,
+                    pid,
+                    u32::from_le_bytes(fd) as Word,
+                )?);
+            }
             let device = r.poll_objects.drm_mut(id).ok_or(EBADF)?;
             device.broker = Some(Rc::new(Broker {
                 caps,
                 implicit_ack: abi >= 2,
                 version: word(&info, 4),
-                queue: Default::default(),
+                queue: core::cell::RefCell::new(queue),
             }));
             device.master = false;
         } else {
@@ -400,6 +417,9 @@ fn complete(r: &mut Runtime, pid: Word, address: Word, broker: &Rc<Broker>) -> R
     let mut data = [0; 16];
     copyin_bytes(r, pid, address, &mut data)?;
     let token = wide(&data, 0);
+    if broker.queue.borrow().native.is_some() {
+        return native::complete(r, broker, token, word(&data, 8) == 0);
+    }
     let (header, completion) = {
         let mut queue = broker.queue.borrow_mut();
         if queue

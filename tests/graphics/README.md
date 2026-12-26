@@ -302,3 +302,23 @@ corner, checks the complete image on Honoka and requests logout.
 It requires successful exits from the Vulkan client, Xfwm4, panel,
 desktop, session manager, logout tool, Xorg and xinit. This tests
 software presentation through Xfce with compositing disabled.
+
+### Native client
+
+Follow the [native codec build](../../thirdparty/venus/README.md#native-nanami-transport)
+and stage the same worker as for VirtGPU. Run without syscall tracing
+for timing comparisons.
+
+```sh
+for smp in 1 4; do
+  python3 tests/alter-linux/qemu-smoke.py --image out/lvp.img --accel kvm \
+    --gpu virtio --expect-display-transactions --smp "$smp" --native-vulkan
+done
+```
+
+This requires a native Vulkan instance, a CPU physical device matching
+the staged Lavapipe ICD, 64 validated property replies per measurement,
+and successful exit of the same renderer process. The two nanosecond
+totals include encoding, ring publication, renderer dispatch, wait,
+readback and decoding. The batch size is one or four respectively.
+These totals measure transport costs, independent of frame rendering.

@@ -118,7 +118,33 @@ impl<'a> Channel<'a> {
     }
 }
 
-impl Sender<'_> {
+impl<'a> Sender<'a> {
+    /// Attach once to a fresh, single-producer Mesa Venus ring. The
+    /// renderer writes responses into its independent reply region.
+    pub fn attach(words: &'a [AtomicU32]) -> Result<Self, RequestError> {
+        let bytes = core::mem::size_of_val(words)
+            .checked_sub(DATA)
+            .ok_or(RequestError::InvalidArgument)?;
+        if bytes < 64 || !bytes.is_power_of_two() || bytes > u32::MAX as usize {
+            return Err(RequestError::InvalidArgument);
+        }
+        let ring = Ring::new(words);
+        if ring.head.load(Ordering::Acquire) != 0 || ring.tail.load(Ordering::Acquire) != 0 {
+            return Err(RequestError::Protocol);
+        }
+        ring.used(0, 0)?;
+        Ok(Self { ring, tail: 0 })
+    }
+
+    pub fn sequence(&self) -> u32 {
+        self.tail
+    }
+
+    pub fn retired(&self) -> Result<bool, RequestError> {
+        let head = self.ring.head.load(Ordering::Acquire);
+        Ok(self.ring.used(head, self.tail)? == 0)
+    }
+
     pub fn submit(&mut self, words: &[u32]) -> Result<Submission, RequestError> {
         let ring = &self.ring;
         if words.is_empty() || words.len() > ring.data.len() {

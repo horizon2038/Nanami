@@ -448,6 +448,12 @@ fn handle_request(runtime: &mut Runtime, request: ServiceRequest) -> ReplyAction
         | ALTER_REQUEST_START_CONTEXT
         | ALTER_REQUEST_DELETE_CONTEXT
         | ALTER_REQUEST_SIGNAL_CONTEXT => context_api::handle(runtime, request),
+        venus::REQUEST => match linux::virtgpu::native::control(
+            runtime, request.identifier, request.arg0, request.arg1, request.arg2, request.arg3,
+        ) {
+            Ok((a, b)) => ReplyAction::Reply(nanami_runtime::OS_RESPONSE_OK, a, b),
+            Err(errno) => ReplyAction::Reply(nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, errno as Word, 0),
+        },
         ALTER_REQUEST_CONTROL => handle_control(runtime, request),
         ALTER_REQUEST_LOAD_ELF => handle_load_elf(runtime, request),
         ALTER_REQUEST_SPAWN_INITRAMFS => handle_spawn_initramfs(runtime, request),

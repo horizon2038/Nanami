@@ -924,3 +924,46 @@ KVM passed VirtIO without vectors (1 vCPU, resources and channel),
 VirtIO MSI-X (4 vCPUs, Venus CPU atomic KMS, independent pixel check)
 and ACCESS_PLATFORM refusal (4 vCPUs, framebuffer and events).
 Physical Intel MSI delivery is still unverified.
+
+### Native Venus transport bring-up
+
+The new worker ABI uses a private context in the existing Linux
+renderer process. The launching native process is the only consumer.
+A sealed blob contains the Venus command ring and reply page. Alter
+checks launch ownership before granting either page. Separate control
+messages carry setup and wait operations through the renderer. The
+private notification and the matching sequence must agree. Existing
+Linux readiness tests passed (225) and the new native protocol test
+passed separately. That test covers wrong owners, unsealed or short
+memory, duplicate attach, concurrent submission, snapshot lifetime,
+invalid lengths, stale replies and closure.
+
+OS image including the ABI 3 worker and supervisor built. A separate
+freestanding codec built from the pinned Mesa generated headers with
+only memory intrinsics and three native transport symbols unresolved.
+Neither result alone verifies Vulkan.
+
+The first native KVM attempt truncated a long shell command after the
+ICD directory prefix. The worker exited 2 before registration. The smoke
+now passes the native mode through the same staged script and environment
+as the DRM test and checks the worker PID and exit image. All 27 GPU
+host tests passed including invalid ring heads and fatal status.
+
+The direct ring returned instance version 0x404155 and device API
+0x40414f (CPU, vendor 0x10005, llvmpipe LLVM 21.1.8) on 1 vCPU.
+The worker stayed parked in poll after the final callback, with the
+launcher back in its ordinary child wait path. On 4 vCPUs the worker
+exited 0 but serial writes interleaved during teardown. Move completion
+reporting after an event-driven worker-exit wait, preserving the private
+deadline and giving the low-priority worker CPU time.
+
+After the exit notification change, KVM with VirtIO passed on both 1
+and 4 vCPUs including worker identity and status 0. Initial measurements
+for 64 vkGetPhysicalDeviceProperties calls, waiting after each command
+then after every four, were 33.746 / 9.729 ms and 71.546 / 17.723 ms
+respectively. Each reply was decoded and checked. This comparison
+includes the cost of renderer waits and the private snapshot. Linux
+readiness passed all 226 cases together. The codec currently probes
+Vulkan discovery through a native process. The Linux worker continues
+to supply virglrenderer and **software** rendering. A general-purpose
+native Vulkan API, queue work and Nanami WSI remain open.

@@ -167,7 +167,73 @@ static int serve(int fd, int client, int start) {
     }
 }
 
+/* ABI 3 reserves a single context for the native process that launched
+ * this worker. vkr reads Vulkan commands from its ordinary Venus ring.
+ * Only setup, waits on the CPU timeline and teardown pass through here. */
+static int serve_native(int fd) {
+    static struct {
+        struct capabilities info;
+        uint64_t caps[MAX_CAPS / 8 + 1];
+    } registration;
+    static struct { struct request req; uint64_t data[MAX_COMMAND / 8]; } message;
+    uint32_t version = 0, bytes = 0;
+    virgl_renderer_get_cap_set(VIRTGPU_DRM_CAPSET_VENUS, &version, &bytes);
+    if (!bytes || bytes > MAX_CAPS) { errno = EOPNOTSUPP; return -1; }
+    registration.info = (struct capabilities){3, version, bytes, MAX_COMMAND};
+    virgl_renderer_fill_caps(VIRTGPU_DRM_CAPSET_VENUS, version, registration.caps);
+
+    const struct request stream = {
+        .context = 1, .resource = 1, .bytes = 8192, .flags = VIRTGPU_BLOB_FLAG_USE_MAPPABLE,
+    };
+    if (virgl_renderer_context_create_with_flags(stream.context, VIRTGPU_DRM_CAPSET_VENUS,
+                                                  6, "nanami")) return -1;
+    int blob = -1;
+    int rc = -1;
+    if (create_blob(&stream, &blob)) goto finish;
+    memcpy((uint8_t *)registration.caps + bytes, &blob, sizeof(blob));
+    if (control(fd, REGISTER, &registration)) goto finish;
+    for (;;) {
+        struct pollfd wait = {fd, POLLIN, 0};
+        int n;
+        /* Bound orphan lifetime if the native launcher disappears. */
+        do { n = poll(&wait, 1, 30000); } while (n < 0 && errno == EINTR);
+        if (!n) { errno = ETIMEDOUT; break; }
+        if (n != 1 || !(wait.revents & POLLIN) || control(fd, RECEIVE, &message)) break;
+        if (message.req.context != stream.context) { errno = EPROTO; break; }
+        if (message.req.op == CLOSE) { rc = 0; break; }
+        if (message.req.op != SUBMIT || message.req.ring ||
+            message.req.flags != VIRTGPU_EXECBUF_FENCE_FD_OUT) { errno = EPROTO; break; }
+        dispatch(fd, &message.req, message.data, 0);
+    }
+finish:
+    if (blob >= 0) close(blob);
+    virgl_renderer_context_destroy(stream.context);
+    if (blob >= 0) virgl_renderer_resource_unref(stream.resource);
+    return rc;
+}
+
+static int init_renderer(int *fd, const char *icd) {
+    *fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    if (*fd < 0 || setenv("VK_DRIVER_FILES", icd, 1)) return -1;
+    static struct virgl_renderer_callbacks callbacks = {
+        .version = VIRGL_RENDERER_CALLBACKS_VERSION,
+        .write_context_fence = retired,
+    };
+    int flags = VIRGL_RENDERER_NO_VIRGL | VIRGL_RENDERER_VENUS | VIRGL_RENDERER_RENDER_SERVER |
+                VIRGL_RENDERER_THREAD_SYNC | VIRGL_RENDERER_ASYNC_FENCE_CB | VIRGL_RENDERER_USE_EXTERNAL_BLOB;
+    return virgl_renderer_init(fd, flags, &callbacks);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[2], "--native")) {
+        int fd;
+        if (init_renderer(&fd, argv[1])) { perror("renderer initialization"); return 1; }
+        int rc = serve_native(fd);
+        if (rc) perror("native renderer");
+        virgl_renderer_cleanup(&fd);
+        close(fd);
+        return rc != 0;
+    }
     if (argc < 4) {
         fprintf(stderr, "Usage: %s RENDERER_ICD VENUS_ICD APPLICATION [ARGS...]\n", argv[0]);
         return 2;
@@ -189,19 +255,9 @@ int main(int argc, char **argv) {
     }
     close(gate[0]);
     int client = syscall(SYS_pidfd_open, child, 0);
-    int fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
-    if (client < 0 || fd < 0 || setenv("VK_DRIVER_FILES", argv[1], 1)) {
+    int fd;
+    if (client < 0 || init_renderer(&fd, argv[1])) {
         perror("session setup");
-        return 1;
-    }
-    struct virgl_renderer_callbacks callbacks = {
-        .version = VIRGL_RENDERER_CALLBACKS_VERSION,
-        .write_context_fence = retired,
-    };
-    int flags = VIRGL_RENDERER_NO_VIRGL | VIRGL_RENDERER_VENUS | VIRGL_RENDERER_RENDER_SERVER |
-                VIRGL_RENDERER_THREAD_SYNC | VIRGL_RENDERER_ASYNC_FENCE_CB | VIRGL_RENDERER_USE_EXTERNAL_BLOB;
-    if (virgl_renderer_init(&fd, flags, &callbacks)) {
-        fprintf(stderr, "virgl_renderer_init failed\n");
         return 1;
     }
     int rc = serve(fd, client, gate[1]);

@@ -191,3 +191,60 @@ fn v2_fence_callback_can_arrive_after_another_request() {
         Err(ENOENT)
     );
 }
+
+#[test]
+fn native_venus_requires_the_launch_owner_sealed_blob_and_one_live_submission() {
+    use nanami_uapi::alter::venus as wire;
+    use virtgpu::native::control;
+
+    let mut r = runtime();
+    r.managed[0].owner_pid = 42;
+    assert_eq!(control(&mut r, 43, 1, wire::ATTACH, 0, 0), Err(EACCES));
+    assert!(!r.graphics[0].native_waiter);
+    assert_eq!(control(&mut r, 42, 1, wire::ATTACH, 0, 0), Ok((0, 0)));
+    let worker = eventfd::allocate(
+        &mut r,
+        1,
+        LinuxFileKind::Drm,
+        Object::Drm(Device::new(1, true)),
+        0,
+    )
+    .unwrap();
+    let fd = memfd::create(&mut r, 1, c"ring".as_ptr() as usize, 2).unwrap();
+    let file = r.linux_file(1, fd).unwrap();
+    memfd::truncate(&mut r, file, 4096).unwrap();
+    let mut registration = [3, 8 | ((MAX_COMMAND as u64) << 32), 0x4455, fd as u64];
+    assert_eq!(
+        call(&mut r, worker, REGISTER, &mut registration),
+        Err(EINVAL)
+    );
+    memfd::seals(&mut r, file, Some(2)).unwrap();
+    assert_eq!(
+        call(&mut r, worker, REGISTER, &mut registration),
+        Err(EINVAL)
+    );
+    memfd::truncate(&mut r, file, 8192).unwrap();
+    call(&mut r, worker, REGISTER, &mut registration).unwrap();
+    assert_eq!(virtgpu::open(&mut r, 1, 0), Err(ENODEV));
+    let (cmd, reply) = control(&mut r, 42, 1, wire::ATTACH, 0, 0).unwrap();
+    assert!(cmd != 0 && reply != 0 && cmd != reply);
+    assert_eq!(control(&mut r, 42, 1, wire::ATTACH, 0, 0), Err(EACCES));
+    for (n, seq) in [(0, 1), (1, 1), (4096, 1), (8, 0), (8, 2)] {
+        assert_eq!(control(&mut r, 42, 1, wire::SUBMIT, n, seq), Err(EINVAL));
+    }
+    r.scratch[8..16].copy_from_slice(&1234u64.to_le_bytes());
+    control(&mut r, 42, 1, wire::SUBMIT, 8, 1).unwrap();
+    r.scratch[8] = 0;
+    assert_eq!(control(&mut r, 42, 1, wire::SUBMIT, 8, 2), Err(EACCES));
+    assert_eq!(call(&mut r, worker, COMPLETE, &mut [1, 0]), Err(ENOENT));
+    let mut message = [0; 7];
+    call(&mut r, worker, RECEIVE, &mut message).unwrap();
+    assert_eq!((message[0], message[6]), (1, 1234));
+    assert_eq!(call(&mut r, worker, COMPLETE, &mut [2, 0]), Err(ENOENT));
+    call(&mut r, worker, COMPLETE, &mut [1, 0]).unwrap();
+    assert_eq!(r.scratch[..8], 2u64.to_le_bytes());
+    assert_eq!(call(&mut r, worker, COMPLETE, &mut [1, 0]), Err(ENOENT));
+    assert_eq!(control(&mut r, 42, 1, wire::SUBMIT, 8, 1), Err(EINVAL));
+    control(&mut r, 42, 1, wire::CLOSE, 0, 0).unwrap();
+    assert_eq!(control(&mut r, 42, 1, wire::SUBMIT, 8, 2), Err(EACCES));
+}

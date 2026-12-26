@@ -75,6 +75,8 @@ parser.add_argument("--nvim-pty", action="store_true",
 parser.add_argument("--exit-diagnostics", action="store_true",
                     help="log guest exits without per-syscall tracing for measured --program runs (-d)")
 parser.add_argument("--diagnostics", action="store_true", help="send explicit Alter traces to serial (-t -d)")
+parser.add_argument("--native-vulkan", action="store_true",
+                    help="run a native Venus client against the Lavapipe renderer worker")
 parser.add_argument("--gpu-resources", action="store_true",
                     help="verify native graphics resource sharing, timeline events and measurements")
 parser.add_argument("--native-info", action="store_true",
@@ -113,6 +115,12 @@ if output == "dri3" and not args.venus_drm:
     parser.error("--vulkan-dri3 requires --venus-drm")
 if output == "x11" and args.venus_vtest:
     parser.error("--vulkan-x11 supports direct or DRM clients")
+if args.native_vulkan:
+    if output or venus_test or args.program or args.ctrl_c_after is not None or args.nvim_editor or args.nvim_pty:
+        parser.error("--native-vulkan launches its own dedicated worker")
+    args.program = ["busybox sh /bin/alter-virtgpu.sh native"]
+    args.graphics = True
+    args.exit_diagnostics = not args.diagnostics
 if output or venus_test:
     if args.program or args.ctrl_c_after is not None or args.capture_running_after is not None or args.nvim_pty:
         parser.error("Vulkan checks run their own program and display capture")
@@ -400,7 +408,9 @@ with (logs / "qemu.log").open("w") as diagnostics:
             # Byte offsets drift with CRLF or UTF-8 serial output.
             start = len(serial.read_text(errors="replace"))
             flags = "-d" if args.exit_diagnostics else ("-t -d" if args.diagnostics else "-t")
-            if args.graphics or output or venus_test:
+            if args.native_vulkan:
+                flags += " -g --native-vulkan"
+            elif args.graphics or output or venus_test:
                 flags += " -g --fb-size 640x480"
             type_command(f"alter {flags} /alter/linux/bin/{program}")
             if args.ctrl_c_after is not None:
@@ -436,9 +446,30 @@ with (logs / "qemu.log").open("w") as diagnostics:
                     return has_triangle(screenshot)
                 wait_for(verify_frame)
                 print("PASS Vulkan triangle on Honoka display", flush=True)
+            if args.native_vulkan:
+                def native_device(text):
+                    run = text[start:]
+                    if re.search(r"\[ *native\.venus\] FAIL", run):
+                        raise RuntimeError("native Vulkan client failed")
+                    return re.search(
+                        r"\[ *native\.venus\] PASS renderer=(\d+) version=0x[0-9a-f]+ api=0x[0-9a-f]+ "
+                        r"vendor=0x10005 device=0x[0-9a-f]+ type=4 name=llvmpipe[^\n]*\n", run)
+                device = wait_for(native_device)
+                metrics = re.search(
+                    r"\[ *native\.venus\] properties=64 single-ns=([1-9]\d*) batch4-ns=([1-9]\d*)\n",
+                    serial.read_text(errors="replace")[start:])
+                if not metrics:
+                    raise RuntimeError("Missing native Venus timing samples")
+                print(device[0].strip(), metrics[0].strip(), flush=True)
             exited = wait_for(guest_exit)
             if exited[1] != "0":
                 raise RuntimeError(f"{program} exited with status {exited[1]}")
+            if args.native_vulkan:
+                if not re.search(
+                    r'exit pid=' + device[1] + r' syscall=\d+ status=0 [^\n]*tgid='
+                    + device[1] + r' image="venus-server"', exited[0]
+                ):
+                    raise RuntimeError("Native Venus worker identity or exit mismatch")
             if venus_test or output == "x11":
                 client = {"vulkan": "vk-check", "info": "vulkaninfo", "zink": "gl-check"}[venus_test or "vulkan"]
                 run = serial.read_text(errors="replace")[start:]

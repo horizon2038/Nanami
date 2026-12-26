@@ -5,6 +5,8 @@ use nanami_client::uapi::alter::ExecutionMode;
 use nanami_runtime::Word;
 
 mod cli;
+#[cfg(native_venus)]
+mod native;
 #[path = "../shared/src/common/framebuffer_size.rs"]
 mod framebuffer_size;
 use cli::{parse_cli, AlterOs, Launch};
@@ -58,6 +60,10 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
             return Ok(());
         }
     };
+    if launch.native_vulkan && !cfg!(native_venus) {
+        terminal.write_line(b"alter: native Venus codec unavailable");
+        return Ok(());
+    }
     if launch.diagnostics {
         log_cli(nanami_runtime::process_argc(), launch.first_arg, launch.os);
     }
@@ -111,6 +117,19 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         return Ok(());
     }
 
+    #[cfg(native_venus)]
+    if launch.native_vulkan {
+        let result = native::probe(&alter, pid);
+        let cleanup = nanami_runtime::call_service_port(
+            alter.port, ALTER_REQUEST_KILL, pid, 0, 0, 0, 3,
+        );
+        if let Err(error) = result {
+            nanami_runtime::println!("[native.venus] FAIL renderer={} error={}", pid, error);
+            return Err(error.into());
+        }
+        cleanup?;
+        return Ok(());
+    }
     wait_child(pid, alter.port, &mut terminal);
     Ok(())
 }

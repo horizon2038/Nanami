@@ -1,0 +1,283 @@
+//! Native launcher-side Venus client. Vulkan objects, encoding and decoding
+//! run in this process. Only virglrenderer and its ICD use the Linux ABI.
+use super::{connect_timer_service, AlterClient};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use nanami_client::{
+    gpu::{
+        channel,
+        transport::{Sender, Submission},
+    },
+    timer,
+    uapi::alter::venus as wire,
+};
+use nanami_runtime::{self as rt, ipc, RequestError, Word};
+
+#[repr(C)]
+struct Report {
+    version: u32,
+    api: u32,
+    vendor: u32,
+    device: u32,
+    kind: u32,
+    name: [u8; 256],
+    samples: u32,
+    single_ns: u64,
+    batched_ns: u64,
+}
+
+extern "C" {
+    fn nn_venus_probe(
+        connection: *mut core::ffi::c_void,
+        resource: u32,
+        report: *mut Report,
+    ) -> i32;
+}
+
+struct Connection<'a> {
+    launcher: &'a AlterClient,
+    pid: Word,
+    token: Word,
+    timer: Word,
+    sender: Sender<'a>,
+    reply: &'a [AtomicU32],
+}
+
+fn request(
+    launcher: &AlterClient,
+    pid: Word,
+    op: Word,
+    bytes: Word,
+    token: Word,
+) -> Result<(Word, Word), RequestError> {
+    let (status, a, b) =
+        rt::call_service_port(launcher.port, wire::REQUEST, pid, op, bytes, token, 5)?;
+    if status != rt::OS_RESPONSE_OK {
+        rt::println!("[native.venus] op={:#x} status={} errno={}", op, status, a);
+        return Err(RequestError::Status(status));
+    }
+    Ok((a, b))
+}
+
+fn worker_status(launcher: &AlterClient, pid: Word) -> Result<Option<Word>, RequestError> {
+    match rt::call_service_port(launcher.port, super::ALTER_REQUEST_STATUS, pid, 0, 0, 0, 2)? {
+        (rt::OS_RESPONSE_OK, 0, _) => Ok(None),
+        (rt::OS_RESPONSE_OK, 1, code) => Ok(Some(code)),
+        _ => Err(RequestError::Protocol),
+    }
+}
+
+fn wake() -> Result<(), RequestError> {
+    let badge = ipc::notification_wait(ipc::process_slot_descriptor(wire::NOTIFICATION_SLOT))?;
+    if badge & timer::TIMER_NOTIFICATION_IDENTIFIER_BIT != 0 || badge & wire::EVENT == 0 {
+        return Err(RequestError::Transport);
+    }
+    Ok(())
+}
+
+impl Connection<'_> {
+    fn control(&mut self, commands: &[u32]) -> Result<(), RequestError> {
+        let bytes = core::mem::size_of_val(commands);
+        if bytes == 0
+            || bytes > wire::MAX_CONTROL
+            || bytes + wire::CONTROL_OFFSET > self.launcher.shm_size
+        {
+            return Err(RequestError::InvalidArgument);
+        }
+        self.token = self.token.checked_add(1).ok_or(RequestError::Protocol)?;
+        // This launcher's argument block has already been consumed.
+        let base = self.launcher.shm;
+        let status = unsafe { &*(base as *const AtomicU64) };
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                commands.as_ptr(),
+                (base + wire::CONTROL_OFFSET) as *mut u32,
+                commands.len(),
+            );
+        }
+        status.store(0, Ordering::Release);
+        request(self.launcher, self.pid, wire::SUBMIT, bytes, self.token)?;
+        loop {
+            wake()?;
+            let done = status.load(Ordering::Acquire);
+            if done == 0 {
+                if worker_status(self.launcher, self.pid)?.is_some() {
+                    return Err(RequestError::Transport);
+                }
+                continue;
+            }
+            if done != (self.token as u64) << 1 {
+                return Err(RequestError::Protocol);
+            }
+            return Ok(());
+        }
+    }
+}
+
+#[no_mangle]
+extern "C" fn nn_venus_clock_ns(c: &Connection<'_>) -> u64 {
+    match timer::timer_service_monotonic_ticks(c.timer) {
+        Ok((ticks, hz)) if hz != 0 => ((ticks as u128 * 1_000_000_000) / hz as u128) as u64,
+        _ => 0,
+    }
+}
+
+// These C entry points are called synchronously by the trusted linked codec.
+// Buffers are its aligned local command and reply arrays.
+#[no_mangle]
+unsafe extern "C" fn nn_venus_control(
+    c: &mut Connection<'_>,
+    data: *const u32,
+    bytes: Word,
+) -> i32 {
+    if bytes > wire::MAX_CONTROL || bytes & 3 != 0 {
+        return -1;
+    }
+    match c.control(core::slice::from_raw_parts(data, bytes / 4)) {
+        Ok(()) => 0,
+        Err(e) => {
+            rt::println!("[native.venus] context token={} failed={}", c.token, e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn nn_venus_publish(
+    c: &mut Connection<'_>,
+    data: *const u32,
+    bytes: Word,
+    seq: &mut u32,
+) -> i32 {
+    if bytes > wire::RING_BYTES || bytes & 3 != 0 {
+        return -1;
+    }
+    match c
+        .sender
+        .submit(core::slice::from_raw_parts(data, bytes / 4))
+    {
+        Ok(Submission::Published { .. }) => {
+            *seq = c.sender.sequence();
+            0
+        }
+        _ => -1,
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn nn_venus_read(
+    c: &mut Connection<'_>,
+    seq: u32,
+    dst: *mut u32,
+    bytes: Word,
+) -> i32 {
+    if bytes > wire::PAGE
+        || bytes & 3 != 0
+        || c.sender.sequence() != seq
+        || c.sender.retired() != Ok(true)
+    {
+        return -1;
+    }
+    for (i, word) in c.reply[..bytes / 4].iter().enumerate() {
+        dst.add(i).write(word.load(Ordering::Relaxed));
+    }
+    0
+}
+
+fn run(
+    launcher: &AlterClient,
+    pid: Word,
+    ring: Word,
+    reply: Word,
+    timer: Word,
+) -> Result<Report, RequestError> {
+    if ring == 0 || reply == 0 || ring == reply || (ring | reply | launcher.shm) & 4095 != 0 {
+        return Err(RequestError::Protocol);
+    }
+    // ATTACH granted two separate aliases to the same sealed resource.
+    // No other producer is authorized. They stay mapped until run returns.
+    let words =
+        |base, bytes| unsafe { core::slice::from_raw_parts(base as *const AtomicU32, bytes / 4) };
+    let mut connection = Connection {
+        timer,
+        launcher,
+        pid,
+        token: 0,
+        sender: Sender::attach(words(ring, channel::DATA + wire::RING_BYTES))?,
+        reply: words(reply, wire::PAGE),
+    };
+    let mut report = Report {
+        version: 0,
+        api: 0,
+        vendor: 0,
+        device: 0,
+        kind: 0,
+        name: [0; 256],
+        samples: 0,
+        single_ns: 0,
+        batched_ns: 0,
+    };
+    let stage =
+        unsafe { nn_venus_probe((&raw mut connection).cast(), wire::RESOURCE, &mut report) };
+    if stage != 0 {
+        rt::println!(
+            "[native.venus] codec stage={} token={} tail={}",
+            stage,
+            connection.token,
+            connection.sender.sequence()
+        );
+        return Err(RequestError::Protocol);
+    }
+    Ok(report)
+}
+
+pub(super) fn probe(launcher: &AlterClient, pid: Word) -> Result<(), RequestError> {
+    let timer = connect_timer_service().ok_or(RequestError::Transport)?;
+    let slot = wire::NOTIFICATION_SLOT;
+    rt::request_notification_port_create(slot, timer::TIMER_NOTIFICATION_IDENTIFIER_BIT)?;
+    let (now, hz) = timer::timer_service_monotonic_ticks(timer)?;
+    let end = now
+        .checked_add(hz.saturating_mul(30))
+        .ok_or(RequestError::Protocol)?;
+    timer::timer_service_set_alarm_ticks(timer, slot, Some(end))?;
+    let (ring, reply) = loop {
+        let pages = request(launcher, pid, wire::ATTACH, 0, 0)?;
+        if pages != (0, 0) {
+            break pages;
+        }
+        wake()?;
+    };
+    let result = run(launcher, pid, ring, reply, timer);
+    let release_command = rt::request_mapping_release(ring, wire::PAGE);
+    let release_reply = rt::request_mapping_release(reply, wire::PAGE);
+    let close = request(launcher, pid, wire::CLOSE, 0, 0);
+    let report = result?;
+    release_command?;
+    release_reply?;
+    close?;
+    // Keep the private deadline armed through worker teardown. Sleeping
+    // here also lets a lower-priority renderer run on a single CPU.
+    loop {
+        wake()?;
+        match worker_status(launcher, pid)? {
+            None => continue,
+            Some(0) => break,
+            Some(_) => return Err(RequestError::Protocol),
+        }
+    }
+    timer::timer_service_set_alarm_ticks(timer, slot, None)?;
+    let end = report
+        .name
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or(RequestError::Protocol)?;
+    let name = core::str::from_utf8(&report.name[..end]).map_err(|_| RequestError::Protocol)?;
+    rt::println!(
+        "[native.venus] properties={} single-ns={} batch4-ns={}",
+        report.samples,
+        report.single_ns,
+        report.batched_ns
+    );
+    rt::println!("[native.venus] PASS renderer={} version={:#x} api={:#x} vendor={:#x} device={:#x} type={} name={}",
+        pid,report.version,report.api,report.vendor,report.device,report.kind,name);
+    Ok(())
+}

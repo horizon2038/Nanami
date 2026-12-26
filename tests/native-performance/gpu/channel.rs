@@ -190,3 +190,37 @@ fn channel_wire_format_rejects_reserved_and_unrepresentable_bits() {
     assert!(Descriptor::decode(word | 1 << 13).is_none());
     assert!(Descriptor::decode(word | 1 << 33).is_none());
 }
+
+#[test]
+fn venus_sender_only_retires_at_a_valid_renderer_head() {
+    use super::gpu::transport::Sender;
+    let words = storage();
+    let ring = &words[..(DATA + 2048) / 4];
+    assert!(Sender::attach(&[]).is_err());
+    assert!(Sender::attach(&ring[..DATA / 4]).is_err());
+    assert!(Sender::attach(&ring[1..]).is_err());
+    assert!(Sender::attach(&words).is_err());
+    let mut producer = Sender::attach(ring).unwrap();
+    assert!(producer.retired().unwrap());
+    assert!(matches!(
+        producer.submit(&[1, 2, 3]),
+        Ok(Submission::Published { .. })
+    ));
+    assert_eq!(producer.sequence(), 12);
+    assert!(Sender::attach(ring).is_err());
+    for (head, expected) in [
+        (0, Some(false)),
+        (8, Some(false)),
+        (11, None),
+        (16, None),
+        (12, Some(true)),
+    ] {
+        ring[HEAD / 4].store(head, Ordering::Release);
+        assert_eq!(producer.retired().ok(), expected);
+    }
+    ring[STATUS / 4].store(FATAL, Ordering::Release);
+    assert!(producer.retired().is_err());
+    ring[HEAD / 4].store(0, Ordering::Release);
+    ring[TAIL / 4].store(0, Ordering::Release);
+    assert!(Sender::attach(ring).is_err());
+}

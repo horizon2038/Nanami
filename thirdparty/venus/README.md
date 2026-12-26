@@ -112,3 +112,38 @@ for diagnostics. Pass `--venus-inline-present` alongside
 `--venus-cpu-wsi --vulkan-swapchain` to separately measure the effect
 of `VN_PERF=no_async_present`. Acquire latency includes previous present
 work when the driver uses the asynchronous presentation thread.
+
+## Native Nanami transport
+
+The optional x86-64 client uses the generated Mesa 26.0.3 Venus
+protocol (git-307d2d0b). Use the source tree extracted by build-mesa.sh
+and install clang, binutils and Vulkan headers. The archive is
+freestanding. The generated code stays in the build directory.
+
+```sh
+bash thirdparty/venus/build-native.sh out/venus-wsi/source out/venus-native
+export NANAMI_VENUS_NATIVE="$PWD/out/venus-native"
+```
+
+Stage the current worker and alter-virtgpu.sh as above. Rebuild the OS
+and the disk image with the variable set. Omit the variable to retain
+the ordinary build without any Mesa header dependency.
+
+The native launcher runs the encoder and decoder. It invokes the
+worker as `venus-server RENDERER_ICD --native` through the existing
+graphics-enabled Linux session. The worker uses REGISTER ABI 3, appending
+one little-endian file descriptor to the capset. This is a dedicated
+context. Linux render-node opens cannot join it. Only the authenticated
+launch owner can attach, once, to the shrink-sealed 8192-byte resource.
+The two 4096-byte pages carry a single-producer command ring and replies.
+The ring uses separate cache lines for head, tail and status. The payload
+starts at byte 192 and wraps at 2048 payload bytes.
+
+The client uses the launch mapping for a short copy of each setup,
+wait or teardown command. The supervisor enforces one outstanding
+submission per context. The CPU-timeline completion wakes the private
+notification port. The client checks the token, ring head and fatal bit
+before decoding a private reply snapshot. The same notification covers
+worker registration and exit. A 30-second deadline bounds the probe.
+A context fence orders Venus command processing. Rendering requires
+additional Vulkan synchronization.

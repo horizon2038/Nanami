@@ -93,8 +93,22 @@ pub struct Job {
     pub completion: Option<Completion>,
 }
 
+/// One private native connection per worker. No handles from this
+/// context can be imported through a Linux render node.
+#[derive(Default)]
+pub struct Native {
+    pub fd: Word,
+    pub memory: Word,
+    pub session: Word,
+    pub owner: Word,
+    pub attached: bool,
+    pub submitted: bool,
+    pub closed: bool,
+}
+
 #[derive(Default)]
 pub struct Queue {
+    pub native: Option<Native>,
     pub jobs: VecDeque<Job>,
     pub active: BTreeMap<u64, (Header, Completion)>,
     // v2 only. The single consumer acknowledges the last unfenced

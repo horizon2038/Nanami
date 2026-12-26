@@ -228,3 +228,23 @@ mod tests {
         assert!(ExecutionRequest::decode(&bytes[..len]).is_none());
     }
 }
+
+/// Private Venus context owned by the native launcher of one graphics
+/// process. The control mailbox is distinct from the mapped Venus ring.
+pub mod venus {
+    use super::Word;
+
+    pub const REQUEST: Word = 0xb10c;
+    pub const VERSION: Word = 1;
+    pub const ATTACH: Word = (VERSION << 32) | 1;
+    pub const SUBMIT: Word = (VERSION << 32) | 2;
+    pub const CLOSE: Word = (VERSION << 32) | 3;
+    pub const NOTIFICATION_SLOT: Word = 31;
+    pub const EVENT: Word = 1;
+    pub const CONTROL_OFFSET: Word = 8;
+    pub const MAX_CONTROL: Word = 1024;
+    pub const PAGE: Word = 4096;
+    pub const RING_BYTES: Word = 2048;
+    pub const RESOURCE: u32 = 1;
+    pub const CONTEXT: u32 = 1;
+}

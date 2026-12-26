@@ -511,6 +511,7 @@ impl ManagedProcess {
 
 #[derive(Clone, Copy)]
 pub struct GraphicsSession {
+    pub native_waiter: bool,
     pub console: super::console::Console,
     pub active: bool,
     pub root_pid: Word,
@@ -541,6 +542,7 @@ pub struct GraphicsSession {
 
 impl GraphicsSession {
     pub const EMPTY: Self = Self {
+        native_waiter: false,
         console: super::console::Console::EMPTY,
         active: false,
         root_pid: 0,

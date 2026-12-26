@@ -431,6 +431,7 @@ struct Pipe {
 }
 #[derive(Default)]
 struct Process {
+    owner_pid: Word,
     vm_group: Word,
     signal_waiting: bool,
     signal_context: LinuxSyscallContext,
@@ -481,6 +482,7 @@ impl Process {
     }
 }
 struct Runtime {
+    graphics: [TestSession; 1],
     install_wait_on_pump: Option<(Word, ReadinessWait)>,
     mapping_share_pages_supported: std::cell::Cell<Option<bool>>,
     mapping_release_pages_supported: std::cell::Cell<Option<bool>>,
@@ -1348,6 +1350,7 @@ fn runtime() -> Runtime {
     RETURNS.with(|v| v.borrow_mut().clear());
     let mut scratch = vec![0; 4096].into_boxed_slice();
     Runtime {
+        graphics: [TestSession { root_pid: 1, native_waiter: false }],
         mapping_share_pages_supported: std::cell::Cell::new(None),
         mapping_release_pages_supported: std::cell::Cell::new(None),
         tcp_receive: tcp_receive::TcpReceive::new(),
@@ -6901,9 +6904,44 @@ mod dma_buf_tests;
 mod drm_sync_tests;
 
 const ENODEV: i32 = 19;
-struct TestSession { root_pid: Word }
-fn ensure_graphics_session(_: &mut Runtime, _: Word) -> Result<Word, i32> { Ok(1) }
-fn graphics_session(_: &Runtime, _: Word) -> Result<TestSession, i32> { Ok(TestSession { root_pid: 1 }) }
+#[derive(Clone, Copy)]
+struct TestSession {
+    root_pid: Word,
+    native_waiter: bool,
+}
+impl Runtime {
+    fn client_memory(&self, pid: Word) -> Option<(Word, Word)> {
+        (pid == 42).then_some((self.scratch.as_ptr() as usize, self.scratch.len()))
+    }
+}
+fn request_mapping_share(pid: Word, address: Word, bytes: Word) -> Result<Word, RequestError> {
+    assert_eq!((pid, bytes), (42, 4096));
+    Ok(address)
+}
+fn request_notification_port_copy(
+    pid: Word,
+    from: Word,
+    to: Word,
+    badge: Word,
+) -> Result<(), RequestError> {
+    assert_eq!((pid, from, to, badge), (42, 31, 16, 1));
+    Ok(())
+}
+mod ipc {
+    pub fn process_slot_descriptor(slot: usize) -> usize {
+        slot
+    }
+    pub fn notification_notify(slot: usize) -> Result<(), super::RequestError> {
+        assert_eq!(slot, 16);
+        Ok(())
+    }
+}
+fn ensure_graphics_session(_: &mut Runtime, _: Word) -> Result<Word, i32> {
+    Ok(1)
+}
+fn graphics_session(r: &Runtime, _: Word) -> Result<TestSession, i32> {
+    Ok(r.graphics[0])
+}
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/virtgpu.rs"]
 mod virtgpu;
 #[path = "linux-virtgpu.rs"]

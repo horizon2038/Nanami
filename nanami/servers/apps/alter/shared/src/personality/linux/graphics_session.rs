@@ -118,6 +118,7 @@ pub(super) fn ensure_graphics_session(runtime: &mut Runtime, pid: Word) -> Resul
         return Err(map_request_error(error));
     }
     runtime.graphics[index] = crate::state::GraphicsSession {
+        native_waiter: false,
         console: crate::common::console::Console::EMPTY,
         active: true,
         root_pid,
@@ -188,6 +189,11 @@ pub(super) fn cleanup_graphics_for_process(runtime: &mut Runtime, pid: Word) {
     }
     if runtime.graphics[index].root_pid != pid {
         return;
+    }
+    // The launcher's waiter belongs to this root, never its successor.
+    if runtime.graphics[index].native_waiter {
+        runtime.graphics[index].native_waiter = false;
+        let _ = super::virtgpu::native::wake(session_id);
     }
     if let Some(successor) = runtime.managed.iter().find(|candidate| {
         candidate.pid != 0

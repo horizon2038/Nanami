@@ -176,5 +176,27 @@ This is a partial Vulkan client with a bounded command stream. It does
 not support a general loader, arbitrary pNext chains, resize, replacement
 of a live swapchain, concurrent use of the same stream, or a wait for a
 future display refresh. Use independent streams for independent work.
-EOF
-git diff --check; date -Is
+
+### Using the native libraries
+
+Build the driver alone with the following command. Only the optional
+smoke archive needs glslangValidator and the graphics tests.
+
+```sh
+bash thirdparty/venus/build-native.sh out/venus-wsi/source out/venus-native --library-only
+```
+
+Link libnanami_venus.a with the Rust nanami-venus transport. The native
+process must own the launch control mapping and dedicated worker.
+Reserve slots 27 and 31. Call nanami_venus::with_worker with a timer
+port, timeout in milliseconds and a synchronous callback. Forward its
+opaque pointer and resource ID to [nn_venus_run](native/nanami_venus.h)
+with the desired staging size, application callback and local data.
+Use all handles during this callback only. Quiesce queue work and destroy
+application objects before returning. The application owns the optional
+window returned by the transport and reaps the launched worker.
+
+The full build also emits libnanami_venus_smoke.a. The optional Alter
+probe calls the same driver entry point and supplies tests from
+[the native workload](../../tests/graphics/native-client.c). Its
+protocol-level assertions use the internal header for instrumentation.

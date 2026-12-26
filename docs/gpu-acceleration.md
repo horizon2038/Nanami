@@ -1078,3 +1078,26 @@ No timing here implies a display refresh rate. This implementation is
 limited to the private client, BGRA8, exclusive queue ownership, one
 fixed extent, no replacement swapchain and a synchronous staging copy.
 It does not establish Vulkan loader or WSI conformance.
+
+### Native client library boundary
+
+Move notification, page alias lifetime, renderer exit and Honoka
+ownership into a no_std nanami-venus library. The test launcher retains
+its shader fixture, timing policy and report. Use an explicit deadline
+guard to cancel the alarm on error paths as well as success.
+
+A four-vCPU run after the Rust extraction passed 64 offscreen checks,
+four swapchain presentations, screen capture and worker exit. Now split
+the C application callback and shader tests into a separate archive.
+The native core build no longer requires shader compilation when run
+with --library-only. The application borrows the instance, device,
+queue, memory properties, command pool and coherent staging buffer for
+the duration of nn_venus_run.
+
+Both KVM configurations passed after separating the archives and
+running the test as an application callback (147.058 / 269.149 ms
+for 64 frames, 9.604 / 17.289 ms for four presentations). A separate
+--library-only build produced a byte-identical core archive. The core
+exports nn_venus_run and the initial 12 surface, queue and swapchain
+entry points. The tests still require internal encoders for command
+recording and resource setup.

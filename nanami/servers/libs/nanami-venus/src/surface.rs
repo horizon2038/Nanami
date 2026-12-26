@@ -6,14 +6,14 @@ use nanami_client::{gfx::honoka, registry};
 
 const SLOT_HONOKA: Word = 27;
 
-pub(super) struct Surface {
+pub struct Surface {
     port: Word,
     window: Word,
     mapping: Option<honoka::WindowSurface>,
 }
 
 impl Surface {
-    pub fn open(width: Word, height: Word) -> Result<Self, RequestError> {
+    pub(super) fn open(width: Word, height: Word) -> Result<Self, RequestError> {
         registry::connect_honoka_service_with_pid(SLOT_HONOKA)?;
         let port = ipc::process_slot_descriptor(SLOT_HONOKA);
         let window = honoka::honoka_create_window_with_title(
@@ -33,7 +33,12 @@ impl Surface {
         Ok(surface)
     }
 
-    pub fn present(&self, pages: &[Word], width: Word, height: Word) -> Result<(), RequestError> {
+    pub(super) fn present(
+        &self,
+        pages: &[Word],
+        width: Word,
+        height: Word,
+    ) -> Result<(), RequestError> {
         let mapping = self.mapping.as_ref().ok_or(RequestError::Protocol)?;
         let bytes = width
             .checked_mul(height)

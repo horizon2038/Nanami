@@ -1,35 +1,3 @@
-// Synchronous FIFO presentation for the private native Venus client.
-// Each stream owns its own window binding, images and submission state.
-// All methods on that stream require external synchronization.
-#include "nanami_surface.h"
-
-enum { MIN_IMAGES = 2, MAX_IMAGES = 3 };
-struct present_image {
-    struct nn_object image_id, memory_id, copy_id;
-    VkCommandBuffer copy;
-    VkImage image;
-    VkDeviceMemory memory;
-    bool acquired;
-};
-struct platform {
-    struct stream *stream;
-    VkInstance instance;
-    VkPhysicalDevice physical;
-    VkDevice device;
-    VkQueue queue;
-    uint32_t family, memory_type_count;
-    bool lost;
-    VkCommandPool pool;
-    VkBuffer staging;
-    VkDeviceSize capacity;
-    VkFence copy_done;
-    VkExtent2D extent;
-    VkSurfaceKHR surface;
-    VkSwapchainKHR swapchain;
-    uint32_t count, next;
-    struct present_image images[MAX_IMAGES];
-};
-
 static struct platform *platform_of(const void *handle) {
     if (!handle) return NULL;
     const struct nn_object *object = handle;

@@ -25,12 +25,15 @@ static bool choose_family(struct stream *s, VkPhysicalDevice physical, uint32_t 
     return false;
 }
 
-static int transfer(struct stream *s, VkInstance instance, VkPhysicalDevice physical, struct nn_report *report) {
-    if (!choose_family(s, physical, &report->family)) return 12;
+static int with_device(struct stream *s, struct nn_venus_device *session,
+                       nn_venus_application app_fn, void *data) {
+    VkInstance instance = session->instance;
+    VkPhysicalDevice physical = session->physical;
+    if (!choose_family(s, physical, &session->family)) return 12;
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo q = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-        .queueFamilyIndex = report->family, .queueCount = 1, .pQueuePriorities = &priority,
+        .queueFamilyIndex = session->family, .queueCount = 1, .pQueuePriorities = &priority,
     };
     VkDeviceCreateInfo create = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
@@ -44,7 +47,7 @@ static int transfer(struct stream *s, VkInstance instance, VkPhysicalDevice phys
     };
     VkDeviceQueueInfo2 get = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2, .pNext = &timeline,
-        .queueFamilyIndex = report->family,
+        .queueFamilyIndex = session->family,
     };
     HANDLE(VkQueue, queue);
     vn_encode_vkGetDeviceQueue2(begin(s,true), REPLY, device, &get, &queue);
@@ -59,9 +62,9 @@ static int transfer(struct stream *s, VkInstance instance, VkPhysicalDevice phys
     if (s->dec.failed || s->dec.available || properties.memoryTypeCount > VK_MAX_MEMORY_TYPES)
         return 15;
 
-    enum { PAGE_BYTES = 4096, PAGES = 16, WORDS = PAGE_BYTES / sizeof(uint32_t) };
+    enum { PAGE_BYTES = 4096 };
     VkBufferCreateInfo buffer_info = {
-        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = FRAME_BYTES,
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = session->capacity,
         .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
     };
@@ -95,82 +98,37 @@ static int transfer(struct stream *s, VkInstance instance, VkPhysicalDevice phys
     if (nn_venus_map(s->connection, memory_id.id, alloc.allocationSize)) return 21;
     uint64_t finish = nn_venus_clock_ns(s->connection);
     if (!start || finish <= start) return 21;
-    report->map_ns = finish - start;
-    for (unsigned i = 0; i < PAGES; ++i) {
-        volatile uint32_t *data = nn_venus_page(s->connection, i);
-        if (!data) return 22;
-        for (unsigned j = 0; j < WORDS; ++j) data[j] = 0;
-    }
-
+    session->map_ns = finish - start;
     VkCommandPoolCreateInfo pool_info = {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = report->family,
+        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = session->family,
     };
     HANDLE(VkCommandPool, pool);
     CHECK(23, vkCreateCommandPool, device, &pool_info, NULL, &pool);
     if (!pool) return 23;
-    VkCommandBufferAllocateInfo cmd_info = {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool,
-        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1,
-    };
-    HANDLE(VkCommandBuffer, cmd);
-    CHECK(24, vkAllocateCommandBuffers, device, &cmd_info, &cmd);
-    if (!cmd) return 24;
-    VkCommandBufferBeginInfo recording = {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-    };
-    CHECK(25, vkBeginCommandBuffer, cmd, &recording);
-    struct vn_cs_encoder *enc = begin(s, true);
-    const uint32_t pattern = 0x739af124;
-    // A distinct pattern per page detects swapped and repeated aliases.
-    for (unsigned i = 0; i < PAGES; ++i)
-        vn_encode_vkCmdFillBuffer(enc, 0, cmd, buffer, i * PAGE_BYTES, PAGE_BYTES, pattern ^ i);
-    VkMemoryBarrier barrier = {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
-    };
-    vn_encode_vkCmdPipelineBarrier(enc, 0, cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-        VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
-    vn_encode_vkEndCommandBuffer(enc, REPLY, cmd);
-    if (!RESULT(vkEndCommandBuffer, cmd)) return 26;
-
     HANDLE(VkFence, fence);
     VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     CHECK(27, vkCreateFence, device, &fence_info, NULL, &fence);
     if (!fence) return 27;
-    VkSubmitInfo submit = {
-        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd,
-    };
-    start = nn_venus_clock_ns(s->connection);
-    CHECK(28, vkQueueSubmit, queue, 1, &submit, fence);
-    CHECK(29, vkWaitForFences, device, 1, &fence, VK_TRUE, 5000000000ull);
-    finish = nn_venus_clock_ns(s->connection);
-    if (!start || finish <= start) return 29;
-    report->submit_ns = finish - start;
-    for (unsigned i = 0; i < PAGES; ++i) {
-        volatile uint32_t *data = nn_venus_page(s->connection, i);
-        for (unsigned j = 0; j < WORDS; ++j) {
-            if (data[j] != (pattern ^ i)) return 30;
-            report->verified += sizeof(*data);
-        }
-    }
-
     struct platform platform = {
         .stream = s, .instance = instance, .physical = physical,
-        .device = device, .queue = queue, .family = report->family,
+        .device = device, .queue = queue, .family = session->family,
         .memory_type_count = properties.memoryTypeCount,
         .pool = pool, .staging = buffer, .capacity = buffer_info.size, .copy_done = fence,
     };
     s->platform = &platform;
-    int result = render_frames(s, report, device, &properties, queue, buffer, pool, fence);
+    session->device = device;
+    session->queue = queue;
+    session->pool = pool;
+    session->staging = buffer;
+    session->memory = &properties;
+    int result = app_fn(session, data);
+    if (platform.swapchain && !platform.lost) release_swapchain(&platform);
     s->platform = NULL;
-    if (result) return result;
-
-    enc = begin(s, false);
+    struct vn_cs_encoder *enc = begin(s, false);
     vn_encode_vkDestroyFence(enc, 0, device, fence, NULL);
     vn_encode_vkDestroyCommandPool(enc, 0, device, pool, NULL);
     vn_encode_vkDestroyBuffer(enc, 0, device, buffer, NULL);
     vn_encode_vkFreeMemory(enc, 0, device, memory, NULL);
     vn_encode_vkDestroyDevice(enc, 0, device, NULL);
-    return execute(s, VK_COMMAND_TYPE_vkDestroyDevice_EXT, 0) ? 0 : 31;
+    return execute(s, VK_COMMAND_TYPE_vkDestroyDevice_EXT, 0) ? result : 31;
 }

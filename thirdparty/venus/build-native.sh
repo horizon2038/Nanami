@@ -6,11 +6,6 @@ here=$(realpath "$(dirname "$0")")
 source_dir=${1:?Mesa 26.0.3 source directory}/src/virtio/venus-protocol
 out=${2:?private build directory}
 mkdir -p "$out/protocol"
-fixture="$here/../../tests/graphics"
-for shader in triangle.vert triangle.frag verify.comp; do
-    name=${shader##*.}
-    glslangValidator -V --vn "$name" -o "$out/$name.h" "$fixture/$shader"
-done
 grep -q 'venus-protocol git-307d2d0b' "$source_dir/vn_protocol_driver.h"
 # Keep the upstream generated sizes, encoders and decoders verbatim.
 # Exclude the submission wrappers tied to Mesa's Linux vn_ring.
@@ -23,8 +18,19 @@ for section in transport instance device queue fence semaphore buffer device_mem
          END {if (!found) exit 1}' "$source_dir/vn_protocol_driver_$section.h" \
         >"$out/protocol/vn_protocol_driver_$section.h"
 done
-"${CC:-clang}" -std=c11 -O2 -ffreestanding -fno-stack-protector -fno-strict-aliasing \
-    -mno-red-zone -mno-sse -mno-sse2 -Wall -Wextra -Werror -DNDEBUG \
-    -I"$here/native" -I"$fixture" -I"$out" -isystem "$out/protocol" -isystem "$source_dir" \
-    -c "$here/native/client.c" -o "$out/client.o"
-ar rcs "$out/libnanami_venus.a" "$out/client.o"
+compile() {
+    "${CC:-clang}" -std=c11 -O2 -ffreestanding -fno-stack-protector -fno-strict-aliasing \
+        -mno-red-zone -mno-sse -mno-sse2 -Wall -Wextra -Werror -DNDEBUG \
+        -I"$here/native" -I"$out" -isystem "$out/protocol" -isystem "$source_dir" \
+        -c "$1" -o "$out/$2.o"
+    ar rcs "$out/lib$3.a" "$out/$2.o"
+}
+compile "$here/native/client.c" client nanami_venus
+if [[ ${3:-} == --library-only ]]; then exit 0; fi
+
+fixture="$here/../../tests/graphics"
+for shader in triangle.vert triangle.frag verify.comp; do
+    name=${shader##*.}
+    glslangValidator -V --vn "$name" -o "$out/$name.h" "$fixture/$shader"
+done
+compile "$fixture/native-client.c" smoke nanami_venus_smoke

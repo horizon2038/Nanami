@@ -192,16 +192,20 @@ static VkPhysicalDevice select_device(VkInstance instance, const char *target) {
 }
 
 #include "multi.h"
+#include "external.h"
 #include "timeline.h"
 #include "intel-compile.h"
 
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[2], "external"))
+        return share_memory(argv);
     if (argc == 3 && (!strcmp(argv[2], "multi") || !strcmp(argv[2], "recovery")))
         return multi(argv, !strcmp(argv[2], "recovery"));
     return render(argc, argv, 0, -1, 0);
 }
 
 static int render(int argc, char **argv, unsigned client, int gate, int abrupt) {
+    int external = argc == 3 && !strcmp(argv[2], "external");
     int compile = argc == 3 && !strcmp(argv[1], "intel") && !strcmp(argv[2], "compile");
     int timeline = argc == 3 && !strcmp(argv[2], "timeline");
     int dri3 = argc == 3 && !strcmp(argv[2], "dri3");
@@ -211,8 +215,8 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
     int gbm = argc == 3 && !strcmp(argv[2], "gbm");
     int atomic = argc == 3 && !strcmp(argv[2], "atomic");
     int kms = argc == 3 && !strcmp(argv[2], "kms");
-    if (argc != 2 && !swap && !kms && !gbm && !dri3 && !atomic && !timeline && !compile) {
-        fprintf(stderr, "Usage: %s lvp|venus-lvp|intel|venus-intel [kms|gbm|swap|x11|dri3|atomic|xfce|multi|recovery|timeline|compile]\n", argv[0]);
+    if (argc != 2 && !swap && !kms && !gbm && !dri3 && !atomic && !timeline && !compile && !external) {
+        fprintf(stderr, "Usage: %s lvp|venus-lvp|intel|venus-intel [kms|gbm|swap|x11|dri3|atomic|xfce|multi|recovery|timeline|external|compile]\n", argv[0]);
         return 2;
     }
     uint64_t start = now_ns();
@@ -220,6 +224,8 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
                                 x11 ? VK_KHR_XCB_SURFACE_EXTENSION_NAME : VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME};
     const char *device_ext = compile ? VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME :
                                       VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+    const char *fd_exts[] = {VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+                             VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME};
     VkInstance instance;
     VK(vkCreateInstance(&(VkInstanceCreateInfo){
         .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -251,7 +257,8 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
     VK(vkCreateDevice(gpu, &(VkDeviceCreateInfo){
         .pNext = timeline ? (void *)&features : compile ? (void *)&capture : NULL,
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1,
-        .enabledExtensionCount = (swap || compile) ? 1 : 0, .ppEnabledExtensionNames = &device_ext,
+        .enabledExtensionCount = external ? 2 : (swap || compile) ? 1 : 0,
+        .ppEnabledExtensionNames = external ? fd_exts : &device_ext,
         .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
             .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
             .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &(float){1},
@@ -259,8 +266,9 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
     }, NULL, &device));
     VkQueue queue;
     vkGetDeviceQueue(device, family, 0, &queue);
-    if (timeline) {
-        timeline_transfers(queue, family);
+    if (timeline || external) {
+        if (external) external_buffer(gpu, queue, family, gate, client);
+        else timeline_transfers(queue, family);
         vkDestroyDevice(device, NULL);
         vkDestroyInstance(instance, NULL);
         return EXIT_SUCCESS;

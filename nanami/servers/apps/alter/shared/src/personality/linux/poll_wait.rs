@@ -479,6 +479,9 @@ pub fn handle_readiness_changes(runtime: &mut Runtime) {
     // Each successful I/O removes one waiter; bound passes by the task count
     // as a safeguard against a provider reporting changes without progress.
     for _ in 0..=runtime.managed.len() {
+        while let Some(memory) = runtime.readiness_waiters.retired_imports.pop() {
+            super::memfd::collect(runtime, memory);
+        }
         let mut sources = ::core::mem::take(&mut runtime.readiness_changes);
         if sources & READY_UNIX_COLLECT != 0 {
             sources &= !READY_UNIX_COLLECT;

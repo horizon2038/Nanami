@@ -857,7 +857,7 @@ pub fn dispatch_syscall(
             context.args[4],
         ),
         SYS_BRK => sys_brk(runtime, native_pid, context.args[0]),
-        SYS_IOCTL if virtgpu::is_request(context.args[1]) => {
+        SYS_IOCTL if virtgpu::is_request(runtime, native_pid, &context) => {
             match virtgpu::ioctl(runtime, native_pid, context) {
                 Ok(None) => return EmulationAction::Park,
                 Ok(Some(value)) => Ok(value),

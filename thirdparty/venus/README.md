@@ -58,19 +58,30 @@ multiple binary syncobjs sharing one completion. A RESET input is
 consumed only after validation and successful copyout. The worker sees
 the usual output-fence bit. Alter resolves dependencies before delivery,
 retaining context order and permitting other contexts to progress.
-No caller polls or spins on a pending dependency. Timeline fence chains,
-sync_file merging and GPU-backed implicit synchronization remain open.
+Alter wakes parked callers on the relevant completion. It also supports
+timeline fence chains, sync_file merging and reservations on listed
+coherent RAM buffers. Hardware-backed implicit synchronization is open.
 
 Limitations include 256 queued or active operations per worker, 256 blobs
 per context, a 64 MiB maximum blob, the Venus capset only and a single
 worker per application tree. Teardown retains ordering of resource detach
 and context destruction. Closing the worker invalidates outstanding waits
-and fences. A live unresponsive renderer still needs watchdog recovery.
+and fences. Synchronous control requests have a 30 s deadline.
 The Linux session worker is not a system-wide native GPU driver service.
 
-## Worker protocol version 2
+## Worker protocol negotiation
 
-REGISTER negotiates v2 first and retries v1 on EINVAL. A v1 worker sends
+REGISTER negotiates v5, then v2 and v1 on EINVAL. Versions 3 and 4
+belong to private native launchers. Only v5 advertises PRIME import
+on the render node. IMPORT (7) transfers a fresh close-on-exec DMA-BUF
+descriptor in the blob field on RECEIVE. The worker passes it into
+virgl_renderer_resource_import_blob, closes it on failure and attaches
+a successful resource to the specified context. COMPLETE carries the
+token and status. Alter retains the original window throughout the
+call. The last UNREF releases the renderer reference. A late successful
+reply after cancellation also receives UNREF.
+
+Both v2 and v5 use the same submission protocol. A v1 worker sends
 COMPLETE for every SUBMIT. In v2 the single serial consumer acknowledges a
 successful **unfenced** submission with its next RECEIVE, even if the queue
 has become empty. The server retains one token to report an immediate

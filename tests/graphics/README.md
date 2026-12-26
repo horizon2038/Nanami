@@ -594,3 +594,25 @@ a pixel mismatch and checks the real submission layouts logged by the
 driver against the private Intel page table implementation. Only the
 CPU bind and retire operations are timed. Never use these timings as
 hardware rendering performance.
+
+## Cross-process Vulkan external memory on Linux
+
+Stage the current vk-check, alter-virtgpu.sh and venus-server, then
+rebuild the graphics-enabled guest. Both processes create independent
+Vulkan instances after fork. Require a coherent memory type and the
+DMA-BUF import and export feature bits. Send one exported fd over a
+Unix socket and check the data in both directions. The test cycles
+queue ownership through VK_QUEUE_FAMILY_EXTERNAL, synchronizing each
+handoff by queue idle and socket notification.
+
+```sh
+for cpu in 1 4; do
+  python3 tests/alter-linux/qemu-smoke.py --image "$image" --accel kvm \
+    --gpu virtio --smp "$cpu" --graphics --program 'vk-check lvp external' --exit-diagnostics
+  python3 tests/alter-linux/qemu-smoke.py --image "$image" --accel kvm \
+    --gpu virtio --smp "$cpu" --venus-drm external
+done
+```
+
+The first command runs Lavapipe directly. The second uses the unmodified
+Mesa Venus ICD over the DRM node, with Lavapipe in the renderer.

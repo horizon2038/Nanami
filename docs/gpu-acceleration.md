@@ -1809,3 +1809,53 @@ With NANAMI_INTEL_RCS_PROBE=msi the x86-64 OS built and booted with
 standard VGA and VirtIO MSI-X. Native display transaction, resource and
 channel checks passed on both at one and four vCPUs. None of these
 virtual devices exercises the physical RCS or its interrupt source.
+
+### Linux Vulkan external memory
+
+With the image at 804fad64 plus the new test, the Nanami guest's
+Lavapipe supported both DMA-BUF feature bits (0x6) and completed
+bidirectional 256 KiB transfers. Stock Mesa Venus reported the same
+bits on one and four vCPUs but failed the receiving process's
+vkGetMemoryFdPropertiesKHR. With syscall tracing on one vCPU,
+PRIME_HANDLE_TO_FD succeeded and PRIME_FD_TO_HANDLE on the other
+render node returned EACCES. The host Lavapipe without /dev/udmabuf
+reported only import (0x4), so host export was skipped.
+
+The new Linux worker ABI 5 hands a checked writable DMA-BUF window
+to virglrenderer at RECEIVE. The pending request pins its memory across
+close and fd reuse. A failed copyout closes the injected descriptor.
+After cancellation the memory becomes collectible, and a successful
+late worker reply releases exactly its own resource. Duplicates resolve
+to the existing handle on the same render description. Read-only views
+fail before dispatch. KMS keeps its own synchronous import. ABI 1/2
+render nodes continue to advertise export only.
+
+An early host test caught a collision with WebGPU operation 6 before
+boot testing. IMPORT now uses operation 7 and checks the worker ABI.
+All 473 Linux host tests passed, including close and reuse during import,
+copyout rollback, duplicate import, bad flags, timeouts before and after
+dispatch, legacy workers and the native WebGPU launch contract.
+
+For each process pair query the
+[Vulkan external fd memory type mask](https://docs.vulkan.org/refpages/latest/refpages/source/vkGetMemoryFdPropertiesKHR.html)
+on the receiver. After import, measure 16 round trips in one boot
+per cell. Each trip includes four queue submits and idle waits,
+two ownership transfers via
+[VK_QUEUE_FAMILY_EXTERNAL](https://docs.vulkan.org/spec/latest/chapters/synchronization.html),
+two socket handoffs, two fills and two 65536-word comparisons.
+The producer's elapsed time includes the final check by the producer.
+Exclude device initialization, allocating, passing and importing the fd,
+teardown and full syscall tracing.
+
+| Guest CPU renderer | 1 vCPU ms/trip | 4 vCPU ms/trip |
+|---|---:|---:|
+| Lavapipe | 0.559 | 3.801 |
+| Stock Mesa Venus with Lavapipe | 5.550 | 25.992 |
+
+KVM x86-64 with VirtIO MSI-X. Both independent Vulkan instances
+passed all data checks and exited successfully. An earlier Venus pass
+overlapping host builds/tests took 5.462 and 32.312 ms respectively.
+A 4-vCPU firmware stall before the loader had no timing result. These
+are serialized dependencies across two processes. More CPUs increased
+latency on this workload. These measurements cover software rendering
+only, with coherent RAM and no Intel GPU or physical scanout.

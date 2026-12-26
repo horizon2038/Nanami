@@ -16,6 +16,9 @@ pub const BLOB: u32 = 2;
 pub const SUBMIT: u32 = 3;
 pub const UNREF: u32 = 4;
 pub const CLOSE: u32 = 5;
+// Operation 6 belongs to native WebGPU DISPATCH.
+pub const IMPORT: u32 = 7;
+pub const IMPORT_ABI: u32 = 5;
 pub const MAX_COMMAND: usize = 65536;
 pub const MAX_CAPS: usize = 4096;
 pub const MAX_JOBS: usize = 256;
@@ -62,6 +65,8 @@ impl Header {
 pub struct Pending {
     pub pid: Word,
     pub output: Word,
+    // A blocked import holds the exact range, independent of descriptor reuse.
+    pub import: Option<super::DmaBuf>,
     pub status: Cell<Option<i32>>,
     pub broker: Weak<Broker>,
     pub token: u64,
@@ -134,7 +139,7 @@ pub struct Queue {
     pub native: Option<Native>,
     pub jobs: VecDeque<Job>,
     pub active: BTreeMap<u64, (Header, Completion)>,
-    // v2 only. The single consumer acknowledges the last unfenced
+    // v2 and v5. The single consumer acknowledges the last unfenced
     // submission by requesting its successor. Errors still name the token.
     pub unfenced: Option<(Header, Completion)>,
     pub next_token: u64,
@@ -186,7 +191,7 @@ impl Queue {
 
 pub struct Broker {
     pub caps: Vec<u8>,
-    pub implicit_ack: bool,
+    pub abi: u32,
     pub version: u32,
     pub queue: RefCell<Queue>,
 }

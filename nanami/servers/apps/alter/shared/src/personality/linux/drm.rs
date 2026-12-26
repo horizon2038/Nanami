@@ -227,7 +227,12 @@ pub(super) fn ioctl(
         0x0c => {
             let value = match get64(&data, 0) {
                 1 | 3 | 4 if render => 0,
-                5 if render => 2, // export only
+                5 if render => {
+                    let importer = device(runtime, id)?.render.as_ref()
+                        .and_then(|render| render.broker.upgrade())
+                        .is_some_and(|broker| broker.abi == crate::state::poll_objects::virtgpu::IMPORT_ABI);
+                    2 | Word::from(importer)
+                }
                 1 | 4 | 6 => 1,        // dumb buffers, shadow preference, monotonic timestamps
                 3 => 24,               // preferred dumb-buffer depth
                 5 => 3,                // PRIME import and export of coherent RAM

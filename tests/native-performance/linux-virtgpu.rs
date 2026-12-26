@@ -693,3 +693,118 @@ fn listed_buffers_get_the_actual_renderer_completion_even_without_an_output_fd()
     assert_eq!(events(&mut r, alias), LINUX_POLLIN | LINUX_POLLOUT);
     assert_eq!(events(&mut r, snapshot), LINUX_POLLIN);
 }
+
+const PRIME_IMPORT: Word = 0xc00c642e;
+
+fn import_window(r: &mut Runtime) -> (Word, poll_objects::DmaBuf) {
+    let mem = memfd::create(r, 1, c"prime".as_ptr() as Word, 2).unwrap();
+    let file = r.files[mem];
+    memfd::truncate(r, file, 12288).unwrap();
+    memfd::seals(r, file, Some(2)).unwrap();
+    let mut window = [0; 24];
+    window[..4].copy_from_slice(&(mem as u32).to_le_bytes());
+    window[8..16].copy_from_slice(&4096u64.to_le_bytes());
+    window[16..].copy_from_slice(&4096u64.to_le_bytes());
+    let fd = dma_buf::create(r, 1, &window).unwrap();
+    r.files[mem] = LinuxFile::EMPTY;
+    r.managed[0].files[mem] = LinuxFile::EMPTY;
+    memfd::collect(r, file.resource);
+    (fd, dma_buf::view(r, r.files[fd]).unwrap())
+}
+
+fn release_window(r: &mut Runtime, fd: Word) {
+    let file = r.files[fd];
+    r.files[fd] = LinuxFile::EMPTY;
+    r.managed[0].files[fd] = LinuxFile::EMPTY;
+    dma_buf::release(r, file);
+}
+
+#[test]
+fn prime_import_keeps_the_original_window_and_installs_one_renderer_handle() {
+    let mut r = runtime();
+    let (worker, client) = setup_abi(&mut r, 5);
+    let (fd, view) = import_window(&mut r);
+    let mut args = [0, fd as u64];
+    assert_eq!(call(&mut r, client, PRIME_IMPORT, &mut args), Ok(None));
+    release_window(&mut r, fd);
+    assert!(r.poll_objects.get(view.memory).is_some());
+    let (other, other_view) = import_window(&mut r);
+    assert_eq!(fd, other);
+    assert_ne!(view, other_view);
+    let mut job = [0; 6];
+    let count = r.poll_objects.iter().count();
+    r.copy_error = true;
+    assert_eq!(call(&mut r, worker, RECEIVE, &mut job), Err(EFAULT));
+    r.copy_error = false;
+    assert_eq!(r.poll_objects.iter().count(), count);
+    call(&mut r, worker, RECEIVE, &mut job).unwrap();
+    assert_eq!((job[3] as u32, job[2]), (7, 4096));
+    let worker_fd = job[1] as Word;
+    let file = r.files[worker_fd];
+    assert_eq!(file.flags & LINUX_FD_CLOEXEC, LINUX_FD_CLOEXEC);
+    assert_eq!(dma_buf::view(&r, file), Ok(view));
+    call(&mut r, worker, COMPLETE, &mut [job[0], 0]).unwrap();
+    handle_readiness_changes(&mut r);
+    assert_ne!(args[0], 0);
+    assert_eq!(args[1], fd as u64);
+    let mut info = [args[0], 0];
+    call(&mut r, client, 0xc0106445, &mut info).unwrap();
+    assert_eq!((info[0] >> 32, info[1]), (job[4], 4096 | 2 << 32));
+    let mut again = [0, worker_fd as u64];
+    assert_eq!(call(&mut r, client, PRIME_IMPORT, &mut again), Ok(Some(0)));
+    assert_eq!(again[0], args[0]);
+    assert_eq!(call(&mut r, worker, RECEIVE, &mut job), Err(EAGAIN));
+    release_window(&mut r, worker_fd);
+    assert!(r.poll_objects.get(view.memory).is_some());
+}
+
+#[test]
+fn prime_import_rejects_unsupported_workers_flags_and_readonly_access() {
+    for abi in [1, 2, 5] {
+        let mut r = runtime();
+        let (worker, client) = setup_abi(&mut r, abi);
+        let (fd, mut view) = import_window(&mut r);
+        let mut args = [0, fd as u64];
+        if abi < 5 {
+            assert_eq!(call(&mut r, client, PRIME_IMPORT, &mut args), Err(EACCES));
+        } else {
+            assert_eq!(call(&mut r, client, PRIME_IMPORT, &mut [0, worker as u64]), Err(EBADF));
+            args[0] = 1 << 32;
+            assert_eq!(call(&mut r, client, PRIME_IMPORT, &mut args), Err(EINVAL));
+            view.writable = false;
+            let ro = eventfd::allocate(&mut r, 1, LinuxFileKind::DmaBuf, Object::DmaBuf(view), 0).unwrap();
+            assert_eq!(call(&mut r, client, PRIME_IMPORT, &mut [0, ro as u64]), Err(EACCES));
+        }
+        assert_eq!(call(&mut r, worker, RECEIVE, &mut [0; 6]), Err(EAGAIN));
+    }
+}
+
+#[test]
+fn prime_import_timeout_reclaims_views_and_retires_only_dispatched_resources() {
+    for dispatched in [false, true] {
+        let mut r = runtime();
+        let (worker, client) = setup_abi(&mut r, 5);
+        let (fd, view) = import_window(&mut r);
+        let mut args = [0, fd as u64];
+        assert_eq!(call(&mut r, client, PRIME_IMPORT, &mut args), Ok(None));
+        release_window(&mut r, fd);
+        let mut job = [0; 6];
+        if dispatched {
+            call(&mut r, worker, RECEIVE, &mut job).unwrap();
+        }
+        r.monotonic_ticks = r.clock_deadline.unwrap();
+        wake_readiness_waiters(&mut r, READY_TIMER);
+        handle_readiness_changes(&mut r);
+        if dispatched {
+            assert!(r.poll_objects.get(view.memory).is_some());
+            release_window(&mut r, job[1] as Word);
+            call(&mut r, worker, COMPLETE, &mut [job[0], 0]).unwrap();
+            let mut unref = [0; 6];
+            call(&mut r, worker, RECEIVE, &mut unref).unwrap();
+            assert_eq!((unref[3] as u32, unref[4]), (4, job[4]));
+        }
+        assert_eq!(args[0], 0);
+        assert!(r.poll_objects.get(view.memory).is_none());
+        assert_eq!(call(&mut r, worker, RECEIVE, &mut job), Err(EAGAIN));
+    }
+}

@@ -322,6 +322,9 @@ pub(super) fn status_flags(
 }
 
 fn exported(runtime: &Runtime, id: Word) -> bool {
+    if runtime.readiness_waiters.gpu.values().any(|p| p.import.is_some_and(|v| v.memory == id)) {
+        return true;
+    }
     runtime.poll_objects.iter().any(|(_, object)| {
         matches!(object, Object::DmaBuf(view) if view.memory == id)
             || matches!(object, Object::Drm(device) if device.buffers.values().any(|buffer| buffer.view.memory == id))

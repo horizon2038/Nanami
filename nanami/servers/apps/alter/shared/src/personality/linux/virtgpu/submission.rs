@@ -8,6 +8,7 @@ const RESET: u32 = 1;
 
 #[derive(Default)]
 pub(super) struct Submission {
+    pub import: Option<DmaBuf>,
     pub waits: Vec<Snapshot>,
     pub buffer_fence: Option<Fence>,
     writes: Vec<Update>,
@@ -16,6 +17,10 @@ pub(super) struct Submission {
 }
 
 impl Submission {
+    pub(super) fn import(view: DmaBuf) -> Self {
+        Self { import: Some(view), ..Self::default() }
+    }
+
     pub(super) fn read(r: &Runtime, pid: Word, id: Word, args: &[u8; 64]) -> Result<Self, i32> {
         let mut sync = Self::default();
         let input = word(args, 40) as usize;

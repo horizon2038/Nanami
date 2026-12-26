@@ -20,10 +20,10 @@
 #include <unistd.h>
 #include <virgl/virglrenderer.h>
 
-/* Private worker ABI v2. Only the owner of the graphics session may bind.
+/* Private worker ABI v5. Only the owner of the graphics session may bind.
  * Command bytes follow the header. No process pointers cross the boundary. */
-enum { ABI = 2, MAX_COMMAND = 65536, MAX_CAPS = 4096 };
-enum { OPEN = 1, BLOB, SUBMIT, UNREF, CLOSE };
+enum { ABI = 5, MAX_COMMAND = 65536, MAX_CAPS = 4096 };
+enum { OPEN = 1, BLOB, SUBMIT, UNREF, CLOSE, IMPORT = 7 };
 struct capabilities { uint32_t abi, version, bytes, limit; };
 struct request {
     uint64_t token, blob, bytes;
@@ -85,6 +85,19 @@ static void dispatch(int fd, struct request *req, void *command, int implicit_ac
     case BLOB:
         rc = create_blob(req, &blob);
         break;
+    case IMPORT: {
+        // RECEIVE transfers a new descriptor to this process. On success
+        // virglrenderer owns it until UNREF, including across GEM close.
+        struct virgl_renderer_resource_import_blob_args args = {
+            .res_handle = req->resource, .blob_mem = VIRGL_RENDERER_BLOB_MEM_HOST3D,
+            .fd_type = VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF, .fd = (int)req->blob,
+            .size = req->bytes,
+        };
+        rc = virgl_renderer_resource_import_blob(&args);
+        if (rc) close(args.fd);
+        else virgl_renderer_ctx_attach_resource(req->context, req->resource);
+        break;
+    }
     case SUBMIT:
         if (req->length > MAX_COMMAND || req->length % 4) rc = -EINVAL;
         else if (req->length) rc = virgl_renderer_submit_cmd(command, req->context, req->length / 4);
@@ -127,8 +140,12 @@ static int serve(int fd, int client, int start) {
     virgl_renderer_fill_caps(VIRTGPU_DRM_CAPSET_VENUS, version, registration.caps);
     if (control(fd, REGISTER, &registration) < 0) {
         if (errno != EINVAL) return -1;
-        registration.info.abi = 1;
-        if (control(fd, REGISTER, &registration) < 0) return -1;
+        registration.info.abi = 2;
+        if (control(fd, REGISTER, &registration) < 0) {
+            if (errno != EINVAL) return -1;
+            registration.info.abi = 1;
+            if (control(fd, REGISTER, &registration) < 0) return -1;
+        }
     }
     if (write(start, "1", 1) != 1) return -1;
     close(start);
@@ -152,7 +169,10 @@ static int serve(int fd, int client, int start) {
         }
         if (!(fds[0].revents & POLLIN)) { errno = EIO; return -1; }
         uint64_t before = profile ? now_ns() : 0;
-        if (control(fd, RECEIVE, &message) < 0) return -1;
+        if (control(fd, RECEIVE, &message) < 0) {
+            if (errno == EAGAIN) continue; // cancelled between poll and receive
+            return -1;
+        }
         uint64_t after = profile ? now_ns() : 0;
         dispatch(fd, &message.req, message.data, registration.info.abi >= 2);
         if (profile && message.req.op == SUBMIT) {

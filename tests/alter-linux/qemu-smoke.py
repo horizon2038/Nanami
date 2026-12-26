@@ -56,7 +56,7 @@ parser.add_argument("--program", action="append", help="guest basename and optio
 parser.add_argument("--graphics", action="store_true",
                     help="enable a 640x480 Honoka graphics session for --program")
 venus = parser.add_mutually_exclusive_group()
-venus.add_argument("--venus-drm", nargs="?", const="vulkan", choices=("vulkan", "zink", "zink-pbo", "info", "webgpu", "sync", "multi", "recovery", "timeline"),
+venus.add_argument("--venus-drm", nargs="?", const="vulkan", choices=("vulkan", "zink", "zink-pbo", "info", "webgpu", "sync", "multi", "recovery", "timeline", "external"),
                    help="launch the session worker and use Mesa Venus through renderD128")
 venus.add_argument("--freebsd-kms", action="store_true",
                    help="check the FreeBSD amd64 KMS ABI using CPU-generated test pixels")
@@ -635,14 +635,15 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 client = "vkcube" if cube else "gl-check" if output == "glx11" else {
                     "vulkan": "vk-check", "info": "vulkaninfo", "zink": "gl-check", "zink-pbo": "gl-check",
                     "webgpu": "webgpu-check", "sync": "sync-check", "multi": "vk-check", "recovery": "vk-check",
-                    "timeline": "vk-check",
+                    "timeline": "vk-check", "external": "vk-check",
                 }["webgpu" if args.webgpu_lvp else venus_test or "vulkan"]
                 run = serial.read_text(errors="replace")[start:]
-                if venus_test in ("multi", "recovery"):
+                if venus_test in ("multi", "recovery", "external"):
                     leaders = re.findall(
                         r'exit pid=(\d+) syscall=\d+ status=0 [^\n]*tgid=\1 image="vk-check"', run)
-                    if len(set(leaders)) != 3:
-                        raise RuntimeError("Expected exit of two Vulkan clients and their parent")
+                    expected = 2 if venus_test == "external" else 3
+                    if len(set(leaders)) != expected:
+                        raise RuntimeError(f"Expected successful exit of {expected} Vulkan processes")
                     if venus_test == "recovery":
                         victims = re.findall(
                             r'exit pid=(\d+) syscall=\d+ status=73 [^\n]*tgid=\1 image="vk-check"', run)

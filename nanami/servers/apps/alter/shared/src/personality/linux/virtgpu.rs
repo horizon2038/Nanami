@@ -32,7 +32,16 @@ const HOST3D: u32 = 2;
 const CONTROL_TIMEOUT_NS: u128 = 30_000_000_000;
 const MAX_BYTES: Word = 64 * 1024 * 1024;
 
-pub(super) fn is_request(request: Word) -> bool {
+pub(super) fn is_request(r: &Runtime, pid: Word, ctx: &LinuxSyscallContext) -> bool {
+    let request = ctx.args[1];
+    // KMS imports stay synchronous. Only render nodes need an attached
+    // virgl resource before the caller can use the returned GEM handle.
+    if request as u32 == 0xc00c_642e {
+        return r.linux_file(pid, ctx.args[0]).is_some_and(|file| {
+            file.kind == LinuxFileKind::Drm
+                && card(r, file.resource).is_ok_and(|device| device.render.is_some())
+        });
+    }
     matches!(request as u32, REGISTER | RECEIVE | COMPLETE)
         || matches!(request & 0xffff, 0x6441..=0x644b)
 }
@@ -115,7 +124,7 @@ pub(super) fn ioctl(
                 }
                 Vec::new()
             } else {
-                if !matches!(abi, 1 | 2 | 3)
+                if !matches!(abi, 1 | 2 | 3 | IMPORT_ABI)
                     || size == 0
                     || size > MAX_CAPS
                     || word(&info, 12) as Word != MAX_COMMAND
@@ -143,7 +152,7 @@ pub(super) fn ioctl(
             let device = r.poll_objects.drm_mut(id).ok_or(EBADF)?;
             device.broker = Some(Rc::new(Broker {
                 caps,
-                implicit_ack: abi >= 2,
+                abi,
                 version: word(&info, 4),
                 queue: core::cell::RefCell::new(queue),
             }));
@@ -168,7 +177,7 @@ pub(super) fn ioctl(
     if command & 0xc000_ff00 != 0xc000_6400
         || !matches!(
             (number, size),
-            (0x41 | 0x43 | 0x45 | 0x4b, 16) | (0x42, 40 | 64) | (0x49, 24) | (0x4a, 48)
+            (0x2e, 12) | (0x41 | 0x43 | 0x45 | 0x4b, 16) | (0x42, 40 | 64) | (0x49, 24) | (0x4a, 48)
         )
     {
         return Err(ENOTTY);
@@ -250,6 +259,37 @@ pub(super) fn ioctl(
             data[12..16].copy_from_slice(&HOST3D.to_le_bytes());
             copyout_owned(r, pid, address, &data[..16])?;
         }
+        0x2e => {
+            if broker.abi != IMPORT_ABI {
+                return Err(EACCES);
+            }
+            if word(&data, 4) != 0 {
+                return Err(EINVAL);
+            }
+            let file = r.linux_file(pid, word(&data, 8) as Word).ok_or(EBADF)?;
+            let view = dma_buf::view(r, file)?;
+            // Imported Vulkan resources can be written by the renderer.
+            if !view.writable {
+                return Err(EACCES);
+            }
+            if view.bytes == 0 || view.bytes > MAX_BYTES
+                || (view.offset | view.bytes) % LINUX_PAGE_SIZE != 0
+            {
+                return Err(EINVAL);
+            }
+            if let Some(handle) = imported_handle(device, view) {
+                copyout_owned(r, pid, address, &handle.to_le_bytes())?;
+                return Ok(Some(0));
+            }
+            let header = Header {
+                op: IMPORT,
+                context: render.context,
+                resource: reserve_resource(&broker, render)?,
+                bytes: view.bytes as u64,
+                ..Header::default()
+            };
+            return enqueue(r, pid, ctx, id, &broker, header, Vec::new(), Submission::import(view));
+        }
         0x4a => {
             let bytes = wide(&data, 16);
             let flags = word(&data, 4);
@@ -263,14 +303,7 @@ pub(super) fn ioctl(
             {
                 return Err(EINVAL);
             }
-            if render.resources.len() >= MAX_RESOURCES {
-                return Err(ENOSPC);
-            }
-            let resource = {
-                let mut queue = broker.queue.borrow_mut();
-                queue.next_resource = queue.next_resource.checked_add(1).ok_or(ENOSPC)?;
-                queue.next_resource
-            };
+            let resource = reserve_resource(&broker, render)?;
             let header = Header {
                 op: BLOB,
                 context: render.context,
@@ -319,6 +352,21 @@ pub(super) fn ioctl(
         _ => return Err(ENOTTY),
     }
     Ok(Some(0))
+}
+
+fn imported_handle(device: &Device, view: DmaBuf) -> Option<u32> {
+    device.buffers.iter().find_map(|(&handle, buffer)| {
+        (buffer.open && buffer.view == view).then_some(handle)
+    })
+}
+
+fn reserve_resource(broker: &Broker, render: &Render) -> Result<u32, i32> {
+    if render.resources.len() >= MAX_RESOURCES {
+        return Err(ENOSPC);
+    }
+    let mut queue = broker.queue.borrow_mut();
+    queue.next_resource = queue.next_resource.checked_add(1).ok_or(ENOSPC)?;
+    Ok(queue.next_resource)
 }
 
 fn enqueue(
@@ -373,6 +421,7 @@ fn enqueue(
             token: header.token,
             pid,
             output: ctx.args[2],
+            import: submission.import,
             status: Cell::new(None),
         });
         let wait = ReadinessWait {
@@ -430,7 +479,33 @@ fn receive(r: &mut Runtime, pid: Word, address: Word, broker: &Broker) -> Result
     let index = queue.ready_index().ok_or(EAGAIN)?;
     let job = &queue.jobs[index];
     let header = job.header.encode();
-    if job.command.is_empty() {
+    if broker.abi == IMPORT_ABI && job.header.op == IMPORT {
+        let pending = job.completion.as_ref().and_then(|c| c.pending.as_ref())
+            .and_then(|p| p.upgrade());
+        let Some(view) = pending.and_then(|p| p.import) else {
+            // Cancelled before dispatch. No descriptor has crossed yet.
+            queue.jobs.remove(index);
+            return Err(EAGAIN);
+        };
+        let fd = match eventfd::allocate(
+            r, pid, LinuxFileKind::DmaBuf, Object::DmaBuf(view), LINUX_O_CLOEXEC,
+        ) {
+            Ok(fd) => fd,
+            Err(error) => {
+                if let Some(completion) = queue.jobs.remove(index).and_then(|job| job.completion) {
+                    completion.finish(error);
+                    r.readiness_changes |= READY_DRM_SYNC;
+                }
+                return Err(EAGAIN);
+            }
+        };
+        // Only the worker-local descriptor is visible on the wire.
+        let message = Header { blob: fd as u64, ..job.header };
+        if let Err(error) = copyout_owned(r, pid, address, &message.encode()) {
+            close_linux_fd(r, pid, fd)?;
+            return Err(error);
+        }
+    } else if job.command.is_empty() {
         copyout_owned(r, pid, address, &header)?;
     } else {
         let body = address.checked_add(header.len()).ok_or(EFAULT)?;
@@ -438,7 +513,7 @@ fn receive(r: &mut Runtime, pid: Word, address: Word, broker: &Broker) -> Result
     }
     let job = queue.jobs.remove(index).ok_or(EAGAIN)?;
     if let Some(completion) = job.completion {
-        if broker.implicit_ack && job.header.op == SUBMIT && completion.fence.is_none() {
+        if broker.abi >= 2 && job.header.op == SUBMIT && completion.fence.is_none() {
             queue.unfenced = Some((job.header, completion));
         } else {
             queue
@@ -488,7 +563,7 @@ fn complete(r: &mut Runtime, pid: Word, address: Word, broker: &Rc<Broker>) -> R
     };
     if ok && status.is_err() {
         let mut queue = broker.queue.borrow_mut();
-        if header.op == BLOB {
+        if matches!(header.op, BLOB | IMPORT) {
             queue.retire(UNREF, header.context, header.resource);
         }
         if header.op == OPEN {
@@ -535,21 +610,37 @@ fn install(
         render.rings = header.flags;
         return Ok(());
     }
-    let view = exported_view(r, pid, fd, header.bytes)?;
+    let view = if header.op == IMPORT {
+        let view = pending.import.ok_or(EINVAL)?;
+        // Multiple callers can race an import on the same file description.
+        if let Some(handle) = imported_handle(device, view) {
+            copyout_owned(r, pending.pid, pending.output, &handle.to_le_bytes())?;
+            broker.queue.borrow_mut().retire(UNREF, header.context, header.resource);
+            r.readiness_changes |= READY_OBJECT;
+            return Ok(());
+        }
+        view
+    } else {
+        exported_view(r, pid, fd, header.bytes)?
+    };
     if render.resources.len() >= MAX_RESOURCES {
         return Err(ENOSPC);
     }
     let handle = device.next_handle;
     let next = handle.checked_add(1).ok_or(ENOSPC)?;
-    let mut output = [0; 8];
-    output[..4].copy_from_slice(&handle.to_le_bytes());
-    output[4..].copy_from_slice(&header.resource.to_le_bytes());
-    copyout_owned(
-        r,
-        pending.pid,
-        pending.output.checked_add(8).ok_or(EFAULT)?,
-        &output,
-    )?;
+    if header.op == IMPORT {
+        copyout_owned(r, pending.pid, pending.output, &handle.to_le_bytes())?;
+    } else {
+        let mut output = [0; 8];
+        output[..4].copy_from_slice(&handle.to_le_bytes());
+        output[4..].copy_from_slice(&header.resource.to_le_bytes());
+        copyout_owned(
+            r,
+            pending.pid,
+            pending.output.checked_add(8).ok_or(EFAULT)?,
+            &output,
+        )?;
+    }
     let device = r.poll_objects.drm_mut(id).ok_or(EBADF)?;
     let render = device.render.as_mut().ok_or(ENODEV)?;
     render.resources.insert(handle, header.resource);

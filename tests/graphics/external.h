@@ -1,0 +1,177 @@
+// Export memory to a different process and Vulkan instance. Check both
+// directions using queue writes, ownership transfers and coherent reads.
+#include <fcntl.h>
+
+static void external_require(int ok, const char *message) {
+    if (!ok) {
+        fprintf(stderr, "external memory failure in %s\n", message);
+        exit(EXIT_FAILURE);
+    }
+}
+
+static int transfer_fd(int socket, int fd) {
+    char mark = 'M';
+    struct iovec iov = {&mark, 1};
+    union { struct cmsghdr h; char bytes[CMSG_SPACE(sizeof(fd))]; } control = {0};
+    struct msghdr msg = {
+        .msg_iov = &iov, .msg_iovlen = 1,
+        .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes),
+    };
+    if (fd >= 0) {
+        struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+        c->cmsg_level = SOL_SOCKET;
+        c->cmsg_type = SCM_RIGHTS;
+        c->cmsg_len = CMSG_LEN(sizeof(fd));
+        memcpy(CMSG_DATA(c), &fd, sizeof(fd));
+        external_require(sendmsg(socket, &msg, MSG_NOSIGNAL) == 1, "sendmsg");
+        external_require(close(fd) == 0, "close exported fd");
+        return -1;
+    }
+    external_require(recvmsg(socket, &msg, MSG_CMSG_CLOEXEC) == 1 && mark == 'M' &&
+                     !(msg.msg_flags & MSG_CTRUNC), "recvmsg");
+    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    external_require(c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS &&
+                     c->cmsg_len == CMSG_LEN(sizeof(fd)), "SCM_RIGHTS");
+    memcpy(&fd, CMSG_DATA(c), sizeof(fd));
+    external_require(fcntl(fd, F_GETFD) == FD_CLOEXEC, "imported fd");
+    return fd;
+}
+
+static void external_buffer(VkPhysicalDevice gpu, VkQueue queue, uint32_t family,
+                            int socket, int receiver) {
+    const VkExternalMemoryHandleTypeFlagBits type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    const VkBufferUsageFlags usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VkExternalBufferProperties props = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
+    vkGetPhysicalDeviceExternalBufferProperties(gpu, &(VkPhysicalDeviceExternalBufferInfo){
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
+        .usage = usage, .handleType = type,
+    }, &props);
+    uint32_t features = props.externalMemoryProperties.externalMemoryFeatures;
+    uint32_t required = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT | VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
+    printf("DMA-BUF features=%#x role=%s\n", features, receiver ? "import" : "export");
+    external_require((features & required) == required, "DMA-BUF import and export support");
+    PFN_vkGetMemoryFdKHR get_fd =
+        (PFN_vkGetMemoryFdKHR)vkGetDeviceProcAddr(device, "vkGetMemoryFdKHR");
+    PFN_vkGetMemoryFdPropertiesKHR fd_props =
+        (PFN_vkGetMemoryFdPropertiesKHR)vkGetDeviceProcAddr(device, "vkGetMemoryFdPropertiesKHR");
+    external_require(get_fd && fd_props, "KHR_external_memory_fd dispatch");
+
+    VkBuffer buffer;
+    VK(vkCreateBuffer(device, &(VkBufferCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = BYTES, .usage = usage,
+        .pNext = &(VkExternalMemoryBufferCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, .handleTypes = type,
+        },
+    }, NULL, &buffer));
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(device, buffer, &req);
+    VkMemoryDedicatedAllocateInfo dedicated = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .buffer = buffer,
+    };
+    VkExportMemoryAllocateInfo export_info = {
+        .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, .handleTypes = type, .pNext = &dedicated,
+    };
+    VkImportMemoryFdInfoKHR import_info = {
+        .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, .handleType = type, .pNext = &dedicated,
+    };
+    if (receiver) {
+        import_info.fd = transfer_fd(socket, -1);
+        VkMemoryFdPropertiesKHR allowed = {.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR};
+        VK(fd_props(device, type, import_info.fd, &allowed));
+        req.memoryTypeBits &= allowed.memoryTypeBits;
+    }
+    const uint32_t flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    uint32_t index = 0;
+    while (index < memory.memoryTypeCount && (!(req.memoryTypeBits & (1u << index)) ||
+           (memory.memoryTypes[index].propertyFlags & flags) != flags)) index++;
+    external_require(index < memory.memoryTypeCount, "compatible coherent memory");
+    VkDeviceMemory allocation;
+    VK(vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .memoryTypeIndex = index,
+        .allocationSize = req.size,
+        .pNext = receiver ? (void *)&import_info : (void *)&export_info,
+    }, NULL, &allocation));
+    VK(vkBindBufferMemory(device, buffer, allocation, 0));
+    void *mapping;
+    VK(vkMapMemory(device, allocation, 0, BYTES, 0, &mapping));
+    if (!receiver) {
+        int fd;
+        VK(get_fd(device, &(VkMemoryGetFdInfoKHR){
+            .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, .memory = allocation, .handleType = type,
+        }, &fd));
+        transfer_fd(socket, fd);
+    }
+    VkCommandPool pool;
+    VK(vkCreateCommandPool(device, &(VkCommandPoolCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = family,
+        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+    }, NULL, &pool));
+    VkCommandBuffer cmd;
+    VK(vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1,
+    }, &cmd));
+    // Synchronize the two queues through a completed submit and socket
+    // handoff. Both processes map once and retain their own aliases.
+    exchange(socket, 'R', receiver);
+    uint64_t start = now_ns();
+    enum { ROUNDS = 16 };
+    for (unsigned i = 0; i < 2 * ROUNDS; i++) {
+        const int writer = (int)(i & 1) == receiver;
+        uint32_t value = 0x7e31a5c0u ^ (i * 0x01020409u);
+        if (!writer) exchange(socket, 'W', 0);
+        VK(vkBeginCommandBuffer(cmd, &(VkCommandBufferBeginInfo){
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        }));
+        if (writer) vkCmdFillBuffer(cmd, buffer, 0, BYTES, value);
+        VkBufferMemoryBarrier transfer = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, .buffer = buffer, .size = BYTES,
+            .srcAccessMask = writer ? VK_ACCESS_TRANSFER_WRITE_BIT : 0,
+            .dstAccessMask = writer ? 0 : VK_ACCESS_HOST_READ_BIT,
+            .srcQueueFamilyIndex = writer ? family : VK_QUEUE_FAMILY_EXTERNAL,
+            .dstQueueFamilyIndex = writer ? VK_QUEUE_FAMILY_EXTERNAL : family,
+        };
+        vkCmdPipelineBarrier(cmd, writer ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                             writer ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 0, NULL, 1, &transfer, 0, NULL);
+        VK(vkEndCommandBuffer(cmd));
+        VK(vkQueueSubmit(queue, 1, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd,
+        }, VK_NULL_HANDLE));
+        VK(vkQueueWaitIdle(queue));
+        if (writer) {
+            exchange(socket, 'W', 1);
+        } else {
+            const uint32_t *words = mapping;
+            for (size_t j = 0; j < BYTES / sizeof(*words); j++) {
+                if (words[j] != value) {
+                    fprintf(stderr, "round %u word %zu expected %#x got %#x\n", i, j, value, words[j]);
+                    exit(EXIT_FAILURE);
+                }
+            }
+        }
+    }
+    uint64_t end = now_ns();
+    exchange(socket, 'D', !receiver);
+    printf("checked shared bytes=%u roundtrip-mean-ns=%" PRIu64 "\n", BYTES, (end - start) / ROUNDS);
+    vkDestroyCommandPool(device, pool, NULL);
+    vkUnmapMemory(device, allocation);
+    vkDestroyBuffer(device, buffer, NULL);
+    vkFreeMemory(device, allocation, NULL);
+}
+
+static int share_memory(char **argv) {
+    int pair[2];
+    external_require(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0, "socketpair");
+    pid_t pid = fork();
+    external_require(pid >= 0, "fork");
+    int receiver = pid == 0;
+    close(pair[!receiver]);
+    int ret = render(3, argv, receiver, pair[receiver], 0);
+    close(pair[receiver]);
+    if (!receiver) {
+        reap(pid, EXIT_SUCCESS);
+        if (!ret) puts("PASS cross-process DMA-BUF Vulkan queue writes and readback");
+    }
+    return ret;
+}

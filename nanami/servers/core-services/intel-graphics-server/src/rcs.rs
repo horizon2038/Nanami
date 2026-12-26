@@ -112,7 +112,7 @@ pub fn probe(
 ) -> Result<(), RequestError> {
     let policy = owner.render_policy(regs)?;
     let base = Streamer::Render.base();
-    if topology.slices != 1
+    if topology.slices() != 1
         || regs.read(base + 0x3c) & 1 != 0
         || regs.read(base + 0xd0) & 7 != 0
         || regs.read(0x941c) != 0

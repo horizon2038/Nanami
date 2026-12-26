@@ -1620,3 +1620,35 @@ to a child that first closes its inherited copy. Require MSG_CMSG_CLOEXEC,
 successful poll, child exit and unchanged timeline checks. Both boots
 passed. The one-vCPU trace showed a successful merge and one-byte
 sendmsg/recvmsg carrying the descriptor.
+
+### Intel PCI identity and Mesa topology compatibility
+
+Before BAR mapping, reread PCI ID and class/revision and require the
+same vendor, device and display class as enumeration. Keep the revision
+with the platform identity. The display selector continues to accept
+only its existing Gen9 list. Recognizing a Broadwell identity internally
+does not opt it into the Gen9 forcewake, reset or display sequence.
+
+Use [i915 SSEU discovery](https://codebrowser.dev/linux/linux/drivers/gpu/drm/i915/gt/intel_sseu.c.html#480)
+and the [GT register definitions](https://codebrowser.dev/linux/linux/drivers/gpu/drm/i915/gt/intel_gt_regs.h.html#604).
+Broadwell packs three subslices per slice across dword boundaries.
+Gen9 GT has four slots per slice and one EU-disable register per slice.
+Preserve sparse masks and zero all disabled slots. The Intel server now
+uses the private drm_i915_query_topology_info representation for its
+own fuse results. No raw i915 interface is published to Alter clients.
+
+Host checks passed 25 command-stream and 48 Intel cases. The separate
+Mesa interoperability test uses synthetic fuse inputs. It loads Mesa
+26.0.3's real intel_device_info by PCI ID, runs its i915 topology parser
+and returns the inventory through Mesa accessors. Every EU bit and
+slice/subslice count matched for 1616, 1626, 1912, 193b, 5916, 5917 and
+3e92. These cases check format compatibility. They do not describe the
+actual fuses or guarantee that an arbitrary mask is a shipping SKU.
+Neither real silicon, KMD command submission from ANV or HasVK, nor
+hardware shader execution was exercised. Mesa's Vulkan driver build
+requires CLC. Building the Intel tools subset sufficed for this parser
+test with LLVM disabled.
+
+On the same x86-64 build, KVM passed the display transaction, resource
+and shared channel tests with both standard VGA and VirtIO MSI-X on
+one and four vCPUs. These tests use the virtual display paths.

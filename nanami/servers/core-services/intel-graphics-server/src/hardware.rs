@@ -64,6 +64,7 @@ impl FirmwareArena {
 
 /// DMA remains owned for the lifetime of scanout, even on a flip timeout.
 pub struct Scanout {
+    identity: crate::topology::Identity,
     pub mode: Mode,
     pub output: Option<crate::connector::Connector>,
     hardware: Hardware,
@@ -86,6 +87,21 @@ pub struct Scanout {
 
 impl Scanout {
     pub fn new(port: Word, device: Device, timer: Word) -> Result<Self, RequestError> {
+        let identity = crate::topology::Identity::read(
+            device.vendor_id,
+            device.device_id,
+            device.class,
+            |offset| pci::read(port, device.address, offset, 4),
+        )?;
+        if !matches!(identity.platform, crate::topology::Platform::Gen9(_)) {
+            return Err(RequestError::Unsupported);
+        }
+        nanami_runtime::println!(
+            "[intel-graphics] PCI device={:04x} revision={:02x} platform={:?}",
+            identity.device,
+            identity.revision,
+            identity.platform
+        );
         // probe_bar() disables decode/bus mastering and writes all ones. That
         // requires a quiesced device, not a firmware pipe still scanning out.
         let layout =
@@ -244,6 +260,7 @@ impl Scanout {
             start * PAGE_BYTES
         );
         Ok(Self {
+            identity,
             mode,
             output: None,
             hardware,
@@ -495,11 +512,11 @@ impl Scanout {
             };
             // A live BCS owns both GT and render forcewake. Query fuses
             // only in that interval. A missing topology cannot disable BCS.
-            match crate::topology::Topology::read(&self.hardware) {
+            match crate::topology::Topology::read(&self.hardware, self.identity.platform) {
                 Ok(topology) => {
                     nanami_runtime::println!(
                         "[intel-graphics] Gen9 slice-mask={:#x} subslice-mask={:#x} EUs={} masks={:x?}",
-                        topology.slices, topology.subslices, topology.eu_count(), topology.eu_masks
+                        topology.slices(), topology.subslices(), topology.eu_count(), topology.eu_masks()
                     );
                     if let Some(mode) = probe {
                         let msi = matches!(mode, crate::rcs::Probe::Interrupt(_));

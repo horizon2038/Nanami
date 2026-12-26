@@ -223,6 +223,8 @@ pub mod pci {
         width: usize,
     ) -> Result<u32, crate::RequestError> {
         match (offset, width) {
+            (0, 4) => Ok(0x3e92_8086),
+            (8, 4) => Ok(0x0300_0002),
             (4, 2) => Ok(6),
             (0x10, 4) => Ok(super::MMIO_BASE as u32 | 4),
             (0x14 | 0x1c, 4) => Ok(0),
@@ -1001,6 +1003,9 @@ fn damage_rectangles_validate_and_clip_without_overflow() {
 mod resource_runtime;
 pub use resource_runtime::{ipc, request_memory_create, request_notification_port_copy};
 
+const GEN9: topology::Platform =
+    topology::Platform::Gen9(nanami_uapi::intel_graphics::Generation::CoffeeLake);
+
 #[test]
 fn gen9_fuses_preserve_sparse_slice_and_eu_masks() {
     let mut hw = registers();
@@ -1008,9 +1013,9 @@ fn gen9_fuses_preserve_sparse_slice_and_eu_masks() {
     hw.write(0x9134, 0xff11_ff01);
     hw.write(0x9138, u32::MAX);
     hw.write(0x913c, 0x0002_0000);
-    let found = topology::Topology::read(&hw).unwrap();
-    assert_eq!((found.slices, found.subslices), (5, 5));
-    assert_eq!(found.eu_masks, [[254, 0, 238, 0], [0; 4], [255, 0, 253, 0]]);
+    let found = topology::Topology::read(&hw, GEN9).unwrap();
+    assert_eq!((found.slices(), found.subslices()), (5, 5));
+    assert_eq!(found.eu_masks(), &[254, 0, 238, 0, 0, 0, 0, 0, 255, 0, 253, 0]);
     assert_eq!(found.eu_count(), 28);
 }
 
@@ -1020,11 +1025,159 @@ fn gen9_rejects_unreadable_or_empty_fuses_and_contradictory_eu_masks() {
     for fuse in [0, u32::MAX, (1 << 25) | (15 << 20)] {
         hw.write(0x9120, fuse);
         assert_eq!(
-            topology::Topology::read(&hw),
+            topology::Topology::read(&hw, GEN9),
             Err(RequestError::Unsupported)
         );
     }
     hw.write(0x9120, 1 << 25);
     hw.write(0x9134, 0x00ff_0000);
-    assert_eq!(topology::Topology::read(&hw), Err(RequestError::Protocol));
+    assert_eq!(topology::Topology::read(&hw, GEN9), Err(RequestError::Protocol));
+}
+
+#[test]
+fn intel_identity_validates_pci_snapshot_and_keeps_broadwell_out_of_gen9_policy() {
+    use topology::{Identity, Platform};
+    let read = |device, id, class_revision| {
+        Identity::read(0x8086, device, 0x030000, |offset| match offset {
+            0 => Ok(id),
+            8 => Ok(class_revision),
+            _ => panic!("unexpected PCI access"),
+        })
+    };
+    let known = read(0x3e92, 0x3e92_8086, 0x0300_000b).unwrap();
+    assert_eq!((known.platform, known.revision), (GEN9, 11));
+    for id in [0x1602u16, 0x1616, 0x1626] {
+        assert_eq!(
+            read(id, (u32::from(id) << 16) | 0x8086, 0x0300_0009)
+                .unwrap()
+                .platform,
+            Platform::Broadwell
+        );
+        assert!(generations::generation(0x8086, id, 0x030000).is_none());
+    }
+    assert_eq!(
+        read(0x3e92, 0x1912_8086, 0x0300_0001),
+        Err(RequestError::Protocol)
+    );
+    assert_eq!(
+        read(0x3e92, 0x3e92_8086, 0x0200_0001),
+        Err(RequestError::Protocol)
+    );
+    assert_eq!(
+        read(0x162f, 0x162f_8086, 0x0300_0001),
+        Err(RequestError::Unsupported)
+    );
+    assert_eq!(
+        read(0x3e92, u32::MAX, u32::MAX),
+        Err(RequestError::Protocol)
+    );
+}
+
+#[test]
+fn broadwell_packed_eu_fuses_cross_both_register_boundaries() {
+    let mut hw = registers();
+    hw.write(0x9120, 7 << 25);
+    hw.write(0x9134, 0x0804_0201);
+    hw.write(0x9138, 0x8040_2010);
+    hw.write(0x913c, 0xffff_ff03);
+    let bdw = topology::Platform::Broadwell;
+    let found = topology::Topology::read(&hw, bdw).unwrap();
+    assert_eq!(found.bytes().len(), 29);
+    assert_eq!(
+        found.eu_masks(),
+        &[254, 253, 251, 247, 239, 223, 191, 127, 252]
+    );
+    assert_eq!(found.eu_count(), 62);
+    hw.write(0x9120, (6 << 25) | (2 << 21) | (1 << 20));
+    let sparse = topology::Topology::read(&hw, bdw).unwrap();
+    assert_eq!((sparse.slices(), sparse.subslices()), (6, 5));
+    assert_eq!(sparse.eu_masks(), &[0, 0, 0, 247, 0, 223, 191, 0, 252]);
+    hw.write(0x913c, u32::MAX);
+    assert_eq!(
+        topology::Topology::read(&hw, bdw),
+        Err(RequestError::Protocol)
+    );
+}
+
+#[test]
+#[ignore = "requires the Mesa consumer from tests/graphics/mesa-topology.py"]
+fn mesa_reads_packed_and_sparse_intel_fuses() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let consumer = std::env::var_os("NANAMI_MESA_TOPOLOGY").expect("set NANAMI_MESA_TOPOLOGY");
+    // Expected physical enable masks. Cover both GT layouts, holes,
+    // partially disabled EUs and slice boundaries independent of PCI name.
+    for (device, version, slices, subslices) in [
+        (0x1616u16, 8, 1u8, 7u8),
+        (0x1626, 8, 3, 7),
+        (0x1912, 9, 1, 7),
+        (0x193b, 9, 5, 5),
+        (0x5916, 9, 1, 3),
+        (0x5917, 9, 1, 7),
+        (0x3e92, 9, 1, 7),
+    ] {
+        let identity = topology::Identity::read(0x8086, device, 0x030000, |offset| match offset {
+            0 => Ok((u32::from(device) << 16) | 0x8086),
+            8 => Ok(0x0300_0002),
+            _ => unreachable!(),
+        })
+        .unwrap();
+        let mut hw = registers();
+        let width = if version == 8 { 3 } else { 4 };
+        let disable = (!u32::from(subslices) & ((1 << width) - 1)) << (24 - width);
+        hw.write(0x9120, u32::from(slices) << 25 | disable);
+        let mut packed = [0xff; 12];
+        let mut expected = vec![version, slices.count_ones(), 0, 0];
+        for s in 0..3 {
+            let present = slices & (1 << s) != 0;
+            expected.push(u32::from(present));
+            for ss in 0..width {
+                let enabled = present && subslices & (1 << ss) != 0;
+                let mask = if enabled {
+                    0xffu8 ^ (1 << ((s * 3 + ss) % 8))
+                } else {
+                    0
+                };
+                packed[s * width + ss] = !mask;
+                expected[2] += u32::from(enabled);
+                expected[3] += mask.count_ones();
+                expected.extend([u32::from(enabled), u32::from(mask)]);
+            }
+        }
+        for (i, bytes) in packed.chunks_exact(4).enumerate() {
+            hw.write(
+                0x9134 + i * 4,
+                u32::from_le_bytes(bytes.try_into().unwrap()),
+            );
+        }
+        let decoded = topology::Topology::read(&hw, identity.platform).unwrap();
+        let mut child = Command::new(&consumer)
+            .arg(format!("{:04x}", identity.device))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(decoded.bytes())
+            .unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert!(
+            result.status.success(),
+            "PCI {device:04x} exited with {}",
+            result.status
+        );
+        let actual: Vec<u32> = std::str::from_utf8(&result.stdout)
+            .unwrap()
+            .split_whitespace()
+            .map(|v| v.parse().unwrap())
+            .collect();
+        assert_eq!(actual, expected, "PCI {device:04x}");
+        std::println!(
+            "PASS PCI {device:04x} Gen{version} total EUs {}",
+            expected[3]
+        );
+    }
 }

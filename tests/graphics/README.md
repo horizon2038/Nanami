@@ -514,3 +514,24 @@ direction and checks all transferred bytes. Compare depths 1 and 4
 on the same backend. A slot is 256 KiB. There is one queue submit per
 slot and one completion wait per group. Lavapipe device-local memory
 resides in host RAM.
+
+## Intel topology interoperability
+
+Use a trusted Mesa 26.0.3 source and a native x86-64 Meson build with
+the Intel tools enabled. The consumer includes Mesa's i915 parser in
+the test translation unit to exercise its internal static function.
+
+```sh
+meson setup out/mesa-intel /path/to/mesa-26.0.3 --wrap-mode=nodownload \
+  --buildtype=debugoptimized -Dplatforms= -Dgallium-drivers= -Dvulkan-drivers= \
+  -Dtools=intel -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dllvm=disabled \
+  -Dshared-glapi=disabled -Dgles1=disabled -Dgles2=disabled -Dopengl=false \
+  -Dbuild-tests=false -Dvideo-codecs= -Dvalgrind=disabled
+python3 tests/graphics/mesa-topology.py out/mesa-intel
+NANAMI_MESA_TOPOLOGY="$PWD/out/mesa-intel/nanami-mesa-topology" \
+  cargo test --manifest-path tests/native-performance/Cargo.toml \
+  --test intel-graphics -- mesa_reads --ignored --nocapture --test-threads=1
+```
+
+This is a host-side wire format check using synthetic register values.
+The Intel driver retains its existing restrictions on real GT takeover.

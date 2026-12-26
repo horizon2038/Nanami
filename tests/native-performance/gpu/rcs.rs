@@ -28,7 +28,11 @@ impl Render {
         let mut hardware = reset();
         let bcs = blt::Engine::after_gt_retirement(&mut hardware, 8192, 0).unwrap();
         hardware.write(0x9120, (1 << 25) | (8 << 20));
-        let topology = topology::Topology::read(&hardware).unwrap();
+        let topology = topology::Topology::read(
+            &hardware,
+            topology::Platform::Gen9(nanami_uapi::intel_graphics::Generation::CoffeeLake),
+        )
+        .unwrap();
         (
             Self {
                 hardware,
@@ -247,12 +251,16 @@ fn probe_requires_ownership_forcewake_and_an_idle_single_slice_gt() {
         assert!(hw.port.is_empty());
         assert_eq!(hw.resets, 0);
     }
-    let (mut hw, owner, mut topology) = Render::setup(Fault::None);
-    topology.slices = 3;
-    assert!(rcs::probe(&mut hw, 8192, 0, &topology, &owner, rcs::Probe::Poll).is_err());
+    let (mut hw, owner, topology) = Render::setup(Fault::None);
+    hw.hardware.write(0x9120, (3 << 25) | (8 << 20));
+    let dual = topology::Topology::read(
+        &hw.hardware,
+        topology::Platform::Gen9(nanami_uapi::intel_graphics::Generation::CoffeeLake),
+    )
+    .unwrap();
+    assert!(rcs::probe(&mut hw, 8192, 0, &dual, &owner, rcs::Probe::Poll).is_err());
     let mut hw = reset();
     let owner = blt::Engine::new(&mut hw, 8192, 0).unwrap();
-    topology.slices = 1;
     assert_eq!(
         rcs::probe(&mut hw, 8192, 0, &topology, &owner, rcs::Probe::Poll),
         Err(RequestError::Unsupported)

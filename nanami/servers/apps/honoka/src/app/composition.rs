@@ -92,23 +92,45 @@ impl Compositor {
         })
     }
 
-    // Reserve room for coincident sources, while retaining full-size
-    // bands for an isolated surface. Actual clips are checked again below.
+    // Only clipped content enters the shared mailbox. A band can cover
+    // CPU decorations, empty rows and several independent dispatches.
+    // Coincident layers can share a destination in a single dispatch.
     fn band(&self, mut part: Rect) -> Option<Rect> {
-        if !(1..=wire::PIXELS).contains(&(part.width as usize)) {
-            return None;
-        }
         let first = self.first_visible_window_for_dirty(part);
-        let candidates = self.windows[first..]
-            .iter()
-            .filter(|w| w.used && w.visible && translucent(**w) && w.image_area(part).is_some())
-            .take(wire::MAX_LAYERS)
-            .count();
-        let rows = wire::capacity(candidates) / part.width as usize;
-        if rows == 0 {
+        let mut previous = None;
+        let mut layers = 0;
+        let mut height = part.height;
+        for &w in &self.windows[first..] {
+            if !w.used || !w.visible || !intersects(w.rect(), part) {
+                continue;
+            }
+            let Some(area) = w.image_area(part).filter(|_| translucent(w)) else {
+                previous = None;
+                continue;
+            };
+            let width = usize::try_from(area.width).ok().filter(|&n| n != 0)?;
+            layers = if previous == Some(area)
+                && layers < wire::MAX_LAYERS
+                && width <= wire::capacity(layers + 1)
+            {
+                layers + 1
+            } else {
+                1
+            };
+            previous = Some(area);
+            let rows = wire::capacity(layers) / width;
+            if rows == 0 {
+                return None;
+            }
+            if area.height > rows as i32 {
+                // Rows before the clipped top do not consume storage.
+                height = height.min(area.y - part.y + rows as i32);
+            }
+        }
+        if layers == 0 {
             return None;
         }
-        part.height = part.height.min(rows as i32);
+        part.height = height;
         Some(part)
     }
 

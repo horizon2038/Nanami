@@ -3530,3 +3530,48 @@ No specific Windows, Hyper-V or KVM contribution can be inferred
 from these paired tests. Retain normal placement for independent
 work. Larger groups per wake-up remain important, particularly
 for Honoka where every completed tile can require a round trip.
+
+### Clipping Honoka's Vulkan dispatch bounds
+
+A 192×400 translucent window within 1920×480 damage took 13
+dispatches in the host scheduler fixture. Three disjoint 640×100
+windows took seven. The previous upper bound reserved the complete
+damage width and all visible layers for every dispatch even though
+only the actual image clip is transmitted. Limit each band by the
+available rows of the clipped image, exclude empty rows before the
+clip and reserve common capacity only for consecutive coincident
+clips. Retain the final capacity and decoration checks at submit.
+
+The two new host assertions failed before the change with the counts
+above. They passed with two and three dispatches respectively and
+identical per-pixel results. Four coincident layers remained fused
+across a short final band. All 14 host Vulkan tests passed.
+
+The baseline release with CPU Lavapipe and ordinary Alpha placement
+passed the 43,008-pixel capture on one and four KVM CPUs. During
+the shell workload (104 frames each), composition averaged 1.363
+and 3.422 ms, transfer averaged 0.401 and 0.567 ms. The broader
+interval between Vulkan counter samples covered 203 / 206 tiles and
+3,409,056 / 3,606,992 pixels. QEMU CPU over the typed workload was
+320 and 1000 ms.
+
+After clipping, the first desktop tile grew from 19,936 to 65,504
+pixels. At four vCPUs the initial counter dropped from 49 submissions
+for 598,080 pixels to 43 for 606,624. Both vCPU counts still passed
+the full five-window capture and fused update. All 849 active tests
+in 21 host suites passed. Nine opt-in tests were skipped.
+
+| vCPUs | bounds | frames | composition mean ms | transfer mean ms | QEMU CPU ms |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | damage | 104 | 1.363 | 0.401 | 320 |
+| 1 | clipped | 103 | 1.180 | 0.348 | 280 |
+| 4 | damage | 104 | 3.422 | 0.567 | 1000 |
+| 4 | clipped | 103 | 4.003 | 0.590 | 1110 |
+| 4 | clipped repeat | 104 | 4.150 | 0.626 | 1140 |
+| 4 | damage repeat | 104 | 4.248 | 0.633 | 1200 |
+
+Order 1 old, 4 old, 4 new, 1 new, 4 new, 4 old. Four-vCPU ordering
+reversed on the second comparison. Typing covered 206, 206, 206
+and 204 tiles respectively on four vCPUs. No consistent typing
+speedup was demonstrated. Keep the reduced dispatch count for wide
+damage and isolated windows. Small clips already fit in one tile.

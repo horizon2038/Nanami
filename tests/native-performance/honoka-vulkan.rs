@@ -309,7 +309,7 @@ impl Window {
         (bottom > y).then_some(Rect {
             y,
             height: bottom - y,
-            ..part
+            width: self.area.width.min(part.width),
         })
     }
     fn layer(self, part: Rect) -> Option<Layer> {
@@ -568,4 +568,64 @@ fn in_flight_bands_keep_one_stream_image_until_presentation() {
     assert!(!c.resume_frame());
     assert_eq!(c.acquired, 1);
     assert!(!c.frame.defer_stream());
+}
+
+#[test]
+fn narrow_translucent_damage_uses_only_the_clipped_rows() {
+    let (mut c, pixels, _sources) = fixture(1920, 480, &[7]);
+    c.windows[0].area = Rect {
+        y: 50,
+        width: 192,
+        height: 400,
+    };
+    for _ in 0..480 {
+        if !c.frame.active() {
+            break;
+        }
+        c.resume_frame();
+    }
+    assert_eq!(c.presents.len(), 1);
+    for (i, pixel) in pixels.iter().enumerate() {
+        let covered = (50..450).contains(&(i / 1920)) && i % 1920 < 192;
+        assert_eq!(*pixel, if covered { 4 } else { 1 });
+    }
+    STATE.with_borrow(|s| assert_eq!(s.requests, (400usize).div_ceil(wire::PIXELS / 192)));
+}
+
+#[test]
+fn disjoint_translucent_windows_do_not_share_a_capacity_budget() {
+    let (mut c, pixels, _sources) = fixture(640, 300, &[7, 15, 23]);
+    for (i, window) in c.windows[..3].iter_mut().enumerate() {
+        window.area = Rect {
+            y: i as i32 * 100,
+            width: 640,
+            height: 100,
+        };
+    }
+    for _ in 0..300 {
+        if !c.frame.active() {
+            break;
+        }
+        c.resume_frame();
+    }
+    assert_eq!(c.presents.len(), 1);
+    for (i, part) in pixels.chunks(640 * 100).enumerate() {
+        assert!(part.iter().all(|&p| p == (i as u32 + 1) * 4));
+    }
+    STATE.with_borrow(|s| assert_eq!(s.requests, 3));
+}
+
+#[test]
+fn coincident_layers_remain_fused_across_a_capacity_boundary() {
+    let (mut c, pixels, _sources) = fixture(768, 130, &[7, 20, 63, 90]);
+    for (w, a) in c.windows.iter_mut().zip([127, 128, 64, 32]) {
+        w.opacity = a;
+    }
+    let bands = 130usize.div_ceil(wire::capacity(4) / 768);
+    for _ in 0..=bands {
+        assert!(!c.resume_frame());
+    }
+    assert_eq!(c.presents.len(), 1);
+    assert!(pixels.iter().all(|&p| p == 33));
+    STATE.with_borrow(|s| assert_eq!(s.batches, vec![(4, 0x2040807f); bands]));
 }

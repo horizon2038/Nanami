@@ -616,3 +616,23 @@ done
 
 The first command runs Lavapipe directly. The second uses the unmodified
 Mesa Venus ICD over the DRM node, with Lavapipe in the renderer.
+
+## Reusing an Xorg pixmap across Vulkan frames
+
+Stage the DRI3 module and configuration as above. Use the stock Venus
+ICD. These tests alternate the background every frame. Both check the
+complete pixmap after the Vulkan fence and wait for Present complete and
+idle before the next use. The Vulkan variant imports the X server's
+re-exported DMA-BUF. The CPU control writes the client mapping.
+
+```sh
+for cpu in 1 4; do
+  for producer in dri3-cpu dri3-vk; do
+    python3 tests/alter-linux/qemu-smoke.py --image "$image" --accel kvm \
+      --gpu virtio --smp "$cpu" --venus-drm --vulkan-dri3-stream "$producer"
+  done
+done
+```
+
+This uses a system RAM pixmap and Xorg Present copy. Physical page flip
+and device-local memory are outside the test.

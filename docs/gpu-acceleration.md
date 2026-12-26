@@ -1859,3 +1859,55 @@ A 4-vCPU firmware stall before the loader had no timing result. These
 are serialized dependencies across two processes. More CPUs increased
 latency on this workload. These measurements cover software rendering
 only, with coherent RAM and no Intel GPU or physical scanout.
+
+With --venus-profile and --venus-notify compare the same private
+Mesa 26.0.3 and virglrenderer 1.2.0 builds. The application and
+two-process handoff are unchanged. One boot per configuration.
+
+| vCPUs | Notification | Worker submits | Direct wakes | Producer ms/trip |
+|---:|---|---:|---:|---:|
+| 1 | protocol | 52 | 0 | 6.753 |
+| 1 | futex | 12 | 36 | 6.082 |
+| 4 | protocol | 94 | 0 | 40.290 |
+| 4 | futex | 12 | 85 | 22.374 |
+
+All four runs completed the pixel checks. Direct wakeups reduced
+control submissions and the measured four-vCPU time by 44%. The
+paired samples include worker profiling and differ from the stock
+build. The option remains off by default.
+
+The independent native WebGPU regression completed 64 frames on
+Honoka in both boots. Each verified 4177920 words and passed the
+external display check. Reported render times were 145.027 ms on a
+single vCPU and 248.896 ms on four.
+
+### Linux DRI3 streaming from Vulkan
+
+Use the existing DRI3 DDX with the packaged Venus ICD. Open one linear
+XRGB8888 pixmap and import the re-exported descriptor into the Vulkan
+device. The two command buffers alternate blue and red backgrounds.
+Validate the original donor's alias and the compute-adjusted reference
+after the Vulkan fence. Reuse the pixmap only after Present completion
+and idle. A KVM screen capture independently verifies the red frame on
+Honoka. The CPU control writes the Vulkan readback through a CPU
+mapping and performs the same alias and Present checks. Xorg continues
+to use Present copy.
+
+First pass, 64 checked frames after warmup, ns per frame, one boot
+per case with KVM and VirtIO MSI-X. The Vulkan case copied the image
+into two buffers, one for compute verification and one for display.
+
+| vCPUs | Pixmap producer | Fence wait | Client CPU copy | Present |
+|---:|---|---:|---:|---:|
+| 1 | CPU | 1210662 | 178732 | 644587 |
+| 1 | Vulkan | 1724218 | 0 | 665117 |
+| 4 | CPU | 1982475 | 279627 | 702653 |
+| 4 | Vulkan | 2891588 | 0 | 738803 |
+
+The additional transfer cost exceeded the CPU time saved in both
+samples. Keep the original last-fd-close test separate. It passed on
+one vCPU. Two boots stopped in firmware before the loader, with
+43 serial bytes, and are excluded. Both reruns reached Linux. The
+stock Venus XCB swapchain required a DRI3-capable X server, while the
+headless swapchain now reached acquire but returned
+VK_ERROR_INVALID_EXTERNAL_HANDLE. Investigate sync_file validation.

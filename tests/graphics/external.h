@@ -37,8 +37,10 @@ static int transfer_fd(int socket, int fd) {
     return fd;
 }
 
-static void external_buffer(VkPhysicalDevice gpu, VkQueue queue, uint32_t family,
-                            int socket, int receiver) {
+// A successful Vulkan import takes ownership of the supplied fd.
+static VkDeviceMemory external_storage(VkPhysicalDevice gpu, int fd, VkDeviceSize bytes,
+                                       VkBuffer *out) {
+    const int receiver = fd >= 0;
     const VkExternalMemoryHandleTypeFlagBits type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
     const VkBufferUsageFlags usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     VkExternalBufferProperties props = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
@@ -47,18 +49,17 @@ static void external_buffer(VkPhysicalDevice gpu, VkQueue queue, uint32_t family
         .usage = usage, .handleType = type,
     }, &props);
     uint32_t features = props.externalMemoryProperties.externalMemoryFeatures;
-    uint32_t required = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT | VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
+    uint32_t required = receiver ? VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT
+                                 : VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
     printf("DMA-BUF features=%#x role=%s\n", features, receiver ? "import" : "export");
-    external_require((features & required) == required, "DMA-BUF import and export support");
-    PFN_vkGetMemoryFdKHR get_fd =
-        (PFN_vkGetMemoryFdKHR)vkGetDeviceProcAddr(device, "vkGetMemoryFdKHR");
+    external_require((features & required) == required, "DMA-BUF capabilities");
     PFN_vkGetMemoryFdPropertiesKHR fd_props =
         (PFN_vkGetMemoryFdPropertiesKHR)vkGetDeviceProcAddr(device, "vkGetMemoryFdPropertiesKHR");
-    external_require(get_fd && fd_props, "KHR_external_memory_fd dispatch");
+    external_require(fd_props != NULL, "vkGetMemoryFdPropertiesKHR dispatch");
 
     VkBuffer buffer;
     VK(vkCreateBuffer(device, &(VkBufferCreateInfo){
-        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = BYTES, .usage = usage,
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes, .usage = usage,
         .pNext = &(VkExternalMemoryBufferCreateInfo){
             .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, .handleTypes = type,
         },
@@ -75,7 +76,8 @@ static void external_buffer(VkPhysicalDevice gpu, VkQueue queue, uint32_t family
         .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, .handleType = type, .pNext = &dedicated,
     };
     if (receiver) {
-        import_info.fd = transfer_fd(socket, -1);
+        external_require(req.size <= bytes, "DMA-BUF size");
+        import_info.fd = fd;
         VkMemoryFdPropertiesKHR allowed = {.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR};
         VK(fd_props(device, type, import_info.fd, &allowed));
         req.memoryTypeBits &= allowed.memoryTypeBits;
@@ -92,9 +94,22 @@ static void external_buffer(VkPhysicalDevice gpu, VkQueue queue, uint32_t family
         .pNext = receiver ? (void *)&import_info : (void *)&export_info,
     }, NULL, &allocation));
     VK(vkBindBufferMemory(device, buffer, allocation, 0));
+    *out = buffer;
+    return allocation;
+}
+
+static void external_buffer(VkPhysicalDevice gpu, VkQueue queue, uint32_t family,
+                            int socket, int receiver) {
+    const VkExternalMemoryHandleTypeFlagBits type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    VkBuffer buffer;
+    int input = receiver ? transfer_fd(socket, -1) : -1;
+    VkDeviceMemory allocation = external_storage(gpu, input, BYTES, &buffer);
     void *mapping;
     VK(vkMapMemory(device, allocation, 0, BYTES, 0, &mapping));
     if (!receiver) {
+        PFN_vkGetMemoryFdKHR get_fd =
+            (PFN_vkGetMemoryFdKHR)vkGetDeviceProcAddr(device, "vkGetMemoryFdKHR");
+        external_require(get_fd != NULL, "vkGetMemoryFdKHR dispatch");
         int fd;
         VK(get_fd(device, &(VkMemoryGetFdInfoKHR){
             .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, .memory = allocation, .handleType = type,

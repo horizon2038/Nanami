@@ -17,6 +17,7 @@
 #include <unistd.h>
 #include <xcb/dri3.h>
 #include <xcb/present.h>
+#include "dri3.h"
 
 #define CHECK(ok) do { if (!(ok)) { \
     fprintf(stderr, "DRI3 failure at line %d: %s\n", __LINE__, #ok); exit(1); } } while (0)
@@ -87,7 +88,18 @@ static void present(xcb_connection_t *c, xcb_window_t window, xcb_pixmap_t pixma
     }
 }
 
-void present_dri3(const uint32_t *pixels, uint32_t side) {
+struct dri3_target {
+    xcb_connection_t *connection;
+    xcb_window_t window;
+    xcb_pixmap_t pixmap;
+    uint32_t event, serial, pitch, size, side;
+    uint8_t opcode;
+    int fd;
+    uint32_t *alias;
+    uint32_t *dest;
+};
+
+struct dri3_target *open_dri3(uint32_t side) {
     xcb_connection_t *c = xcb_connect(NULL, NULL);
     CHECK(c && !xcb_connection_has_error(c));
     xcb_screen_t *s = xcb_setup_roots_iterator(xcb_get_setup(c)).data;
@@ -122,34 +134,93 @@ void present_dri3(const uint32_t *pixels, uint32_t side) {
     CHECK(r && r->nfd == 1 && r->stride == bo.pitch && r->size == bo.size);
     int fd = xcb_dri3_buffer_from_pixmap_reply_fds(c, r)[0];
     free(r);
-    uint32_t *dest = mmap(NULL, bo.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    CHECK(dest != MAP_FAILED);
-    struct dma_buf_sync sync = {.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE};
-    CHECK(!ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync));
-    for (uint32_t y = 0; y < side; ++y) {
-        for (uint32_t x = 0; x < side; ++x) {
-            uint32_t i = y * side + x;
-            dest[y * (bo.pitch / 4) + x] = (pixels[i] ^ i) & 0xffffff;
-        }
-    }
-    sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
-    CHECK(!ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync));
-    CHECK(!memcmp(alias, dest, bo.size));
-    CHECK(!munmap(dest, bo.size) && !munmap(alias, bo.size));
-    close(fd);
     const xcb_query_extension_reply_t *ext = xcb_get_extension_data(c, &xcb_present_id);
     CHECK(ext && ext->present);
     uint32_t event = xcb_generate_id(c);
     check_x(c, xcb_present_select_input_checked(c, event, win,
         XCB_PRESENT_EVENT_MASK_COMPLETE_NOTIFY | XCB_PRESENT_EVENT_MASK_IDLE_NOTIFY));
-    present(c, win, pixmap, 1, event, ext->major_opcode);
-    uint64_t start = now_ns();
-    for (uint32_t i = 0; i < 64; ++i)
-        present(c, win, pixmap, i + 2, event, ext->major_opcode);
-    printf("Present copy complete+idle mean-ns=%" PRIu64 "\n", (now_ns() - start) / 64);
-    check_x(c, xcb_free_pixmap_checked(c, pixmap));
+    struct dri3_target *target = calloc(1, sizeof(*target));
+    CHECK(target && bo.size <= UINT32_MAX);
+    *target = (struct dri3_target){
+        .connection = c, .window = win, .pixmap = pixmap, .event = event,
+        .opcode = ext->major_opcode, .fd = fd, .alias = alias,
+        .pitch = bo.pitch, .size = bo.size, .side = side,
+    };
+    return target;
+}
+
+// The recipient takes ownership. Keep the X server's returned descriptor
+// for CPU synchronization when validating the separate donor mapping.
+int dri3_fd(const struct dri3_target *t) {
+    int fd = fcntl(t->fd, F_DUPFD_CLOEXEC, 0);
+    CHECK(fd >= 0);
+    return fd;
+}
+
+uint32_t dri3_stride(const struct dri3_target *t) { return t->pitch; }
+uint32_t dri3_size(const struct dri3_target *t) { return t->size; }
+
+static void sync_cpu(struct dri3_target *t, uint64_t flags) {
+    struct dma_buf_sync sync = {.flags = flags};
+    CHECK(!ioctl(t->fd, DMA_BUF_IOCTL_SYNC, &sync));
+}
+
+void copy_dri3(struct dri3_target *t, const uint32_t *pixels) {
+    if (!t->dest) {
+        t->dest = mmap(NULL, t->size, PROT_READ | PROT_WRITE, MAP_SHARED, t->fd, 0);
+        CHECK(t->dest != MAP_FAILED);
+    }
+    sync_cpu(t, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
+    for (uint32_t y = 0; y < t->side; ++y) {
+        for (uint32_t x = 0; x < t->side; ++x) {
+            uint32_t i = y * t->side + x;
+            t->dest[y * (t->pitch / 4) + x] = pixels[i] ^ i;
+        }
+    }
+    sync_cpu(t, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+}
+
+void verify_dri3(struct dri3_target *t, const uint32_t *pixels) {
+    sync_cpu(t, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
+    for (uint32_t y = 0; y < t->side; ++y) {
+        for (uint32_t x = 0; x < t->side; ++x) {
+            uint32_t i = y * t->side + x;
+            CHECK(t->alias[y * (t->pitch / 4) + x] == (pixels[i] ^ i));
+        }
+    }
+    sync_cpu(t, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+}
+
+void show_dri3(struct dri3_target *t) {
+    present(t->connection, t->window, t->pixmap, ++t->serial, t->event, t->opcode);
+}
+
+static void release_views(struct dri3_target *t) {
+    if (t->dest) CHECK(!munmap(t->dest, t->size));
+    CHECK(!munmap(t->alias, t->size));
+    CHECK(!close(t->fd));
+    t->fd = -1;
+}
+
+void close_dri3(struct dri3_target *t) {
+    if (t->fd >= 0) release_views(t);
+    check_x(t->connection, xcb_free_pixmap_checked(t->connection, t->pixmap));
     puts("PASS DRI3 render node, PRIME roundtrip and Present complete+idle copy");
     sleep(5);
-    xcb_destroy_window(c, win);
-    xcb_disconnect(c);
+    xcb_destroy_window(t->connection, t->window);
+    xcb_disconnect(t->connection);
+    free(t);
+}
+
+void present_dri3(const uint32_t *pixels, uint32_t side) {
+    struct dri3_target *t = open_dri3(side);
+    copy_dri3(t, pixels);
+    verify_dri3(t, pixels);
+    release_views(t);
+    show_dri3(t);
+    uint64_t start = now_ns();
+    for (uint32_t i = 0; i < 64; ++i)
+        show_dri3(t);
+    printf("Present copy complete+idle mean-ns=%" PRIu64 "\n", (now_ns() - start) / 64);
+    close_dri3(t);
 }

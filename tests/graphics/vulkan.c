@@ -12,9 +12,10 @@
 #include "frag.h"
 #include "comp.h"
 #include "wsi.h"
+#include "dri3.h"
 
 enum { SIDE = 256, BYTES = SIDE * SIDE * 4, FRAMES = 64 };
-void present_dri3(const uint32_t *pixels, uint32_t side);
+
 void present_kms(const uint32_t *pixels, uint32_t side, int use_gbm, int atomic);
 static VkDevice device;
 static VkPhysicalDeviceMemoryProperties memory;
@@ -208,7 +209,9 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
     int external = argc == 3 && !strcmp(argv[2], "external");
     int compile = argc == 3 && !strcmp(argv[1], "intel") && !strcmp(argv[2], "compile");
     int timeline = argc == 3 && !strcmp(argv[2], "timeline");
-    int dri3 = argc == 3 && !strcmp(argv[2], "dri3");
+    int imported = argc == 3 && !strcmp(argv[2], "dri3-vk");
+    int stream = imported || (argc == 3 && !strcmp(argv[2], "dri3-cpu"));
+    int dri3 = stream || (argc == 3 && !strcmp(argv[2], "dri3"));
     int xfce = argc == 3 && !strcmp(argv[2], "xfce");
     int x11 = xfce || (argc == 3 && !strcmp(argv[2], "x11"));
     int swap = x11 || (argc == 3 && !strcmp(argv[2], "swap"));
@@ -216,7 +219,7 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
     int atomic = argc == 3 && !strcmp(argv[2], "atomic");
     int kms = argc == 3 && !strcmp(argv[2], "kms");
     if (argc != 2 && !swap && !kms && !gbm && !dri3 && !atomic && !timeline && !compile && !external) {
-        fprintf(stderr, "Usage: %s lvp|venus-lvp|intel|venus-intel [kms|gbm|swap|x11|dri3|atomic|xfce|multi|recovery|timeline|external|compile]\n", argv[0]);
+        fprintf(stderr, "Usage: %s lvp|venus-lvp|intel|venus-intel [kms|gbm|swap|x11|dri3|dri3-cpu|dri3-vk|atomic|xfce|multi|recovery|timeline|external|compile]\n", argv[0]);
         return 2;
     }
     uint64_t start = now_ns();
@@ -257,8 +260,8 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
     VK(vkCreateDevice(gpu, &(VkDeviceCreateInfo){
         .pNext = timeline ? (void *)&features : compile ? (void *)&capture : NULL,
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1,
-        .enabledExtensionCount = external ? 2 : (swap || compile) ? 1 : 0,
-        .ppEnabledExtensionNames = external ? fd_exts : &device_ext,
+        .enabledExtensionCount = (external || imported) ? 2 : (swap || compile) ? 1 : 0,
+        .ppEnabledExtensionNames = (external || imported) ? fd_exts : &device_ext,
         .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
             .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
             .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &(float){1},
@@ -380,10 +383,18 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
         VkCommandBuffer cmd;
         VkSemaphore rendered;
     };
-    uint32_t count = swap ? chain.count : 1;
+    struct dri3_target *target = stream ? open_dri3(SIDE) : NULL;
+    VkBuffer pixmap = VK_NULL_HANDLE;
+    VkDeviceMemory backing = VK_NULL_HANDLE;
+    if (imported) {
+        backing = external_storage(gpu, dri3_fd(target), dri3_size(target), &pixmap);
+    }
+    // Alternate the background to detect stale pixmaps on reuse.
+    uint32_t count = swap ? chain.count : stream ? 2 : 1;
     struct frame *frames = calloc(count, sizeof(*frames));
     if (!frames) exit(EXIT_FAILURE);
     for (uint32_t i = 0; i < count; ++i) {
+        unsigned blue = stream ? i : client;
         VkImage image = swap ? chain.images[i] : offscreen;
         VkImageView view;
         VK(vkCreateImageView(device, &(VkImageViewCreateInfo){
@@ -408,11 +419,34 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
         vkCmdBeginRenderPass(cmd, &(VkRenderPassBeginInfo){
             .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .framebuffer = framebuffer,
             .renderPass = pass, .renderArea.extent = {SIDE, SIDE}, .clearValueCount = 1,
-            .pClearValues = &(VkClearValue){.color.float32 = {!client, 0, client, 1}},
+            .pClearValues = &(VkClearValue){.color.float32 = {!blue, 0, blue, 1}},
         }, VK_SUBPASS_CONTENTS_INLINE);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw);
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRenderPass(cmd);
+        if (imported) {
+            // Present IdleNotify for the previous use precedes submission.
+            // Transfer ownership back to the external CPU consumer before
+            // waiting on this submission's fence and sending Present.
+            VkBufferMemoryBarrier ownership = {
+                .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                .buffer = pixmap, .size = VK_WHOLE_SIZE,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
+                .dstQueueFamilyIndex = family, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            };
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0, 0, NULL, 1, &ownership, 0, NULL);
+            vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, pixmap, 1,
+                &(VkBufferImageCopy){.bufferRowLength = dri3_stride(target) / 4,
+                                     .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                     .imageExtent = {SIDE, SIDE, 1}});
+            ownership.srcQueueFamilyIndex = family;
+            ownership.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+            ownership.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            ownership.dstAccessMask = 0;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                 0, 0, NULL, 1, &ownership, 0, NULL);
+        }
         vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, out, 1,
             &(VkBufferImageCopy){.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
                                  .imageExtent = {SIDE, SIDE, 1}});
@@ -447,6 +481,7 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
     }
     VkFence fence;
     VK(vkCreateFence(device, &(VkFenceCreateInfo){.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}, NULL, &fence));
+    uint64_t copy_ns = 0;
     uint64_t submit_ns = 0, wait_ns = 0, acquire_ns = 0, present_ns = 0;
     unsigned measured = gate >= 0 ? PASSES * FRAMES : FRAMES;
     for (unsigned i = 0; i <= measured; ++i) {
@@ -455,7 +490,7 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
         // A skipped submission must not pass on the previous frame's bytes.
         memset(mapping, 0, BYTES);
         VK(vkResetFences(device, 1, &fence));
-        uint32_t index = 0;
+        uint32_t index = stream ? i % count : 0;
         uint64_t acquiring = swap ? now_ns() : 0;
         if (swap) {
             VK(vkAcquireNextImageKHR(device, chain.handle, 10000000000ULL, chain.acquired,
@@ -475,7 +510,18 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
         uint64_t submitted = now_ns();
         VK(vkWaitForFences(device, 1, &fence, VK_TRUE, 10000000000ULL));
         uint64_t completed = now_ns();
-        verify(mapping, format, client);
+        verify(mapping, format, stream ? index : client);
+        if (target) {
+            if (!imported) {
+                uint64_t copying = now_ns();
+                copy_dri3(target, mapping);
+                if (i) copy_ns += now_ns() - copying;
+            }
+            verify_dri3(target, mapping);
+            uint64_t presenting = now_ns();
+            show_dri3(target);
+            if (i) present_ns += now_ns() - presenting;
+        }
         if (gate >= 0 && i % FRAMES == 0) {
             exchange(gate, i ? 'D' : 'R', 1);
             if (i == measured)
@@ -504,7 +550,17 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
                x11 ? "XCB" : "Headless", count, acquire_ns / FRAMES, present_ns / FRAMES);
     }
     if (x11) sleep(5); // Leave the window mapped for the independent QEMU pixel check.
-    if (dri3) present_dri3(mapping, SIDE);
+    if (target) {
+        if (imported) {
+            vkDestroyBuffer(device, pixmap, NULL);
+            vkFreeMemory(device, backing, NULL);
+        }
+        printf("DRI3 %s frames=%u cpu-copy-ns=%" PRIu64 " present-ns=%" PRIu64 "\n",
+               imported ? "Vulkan" : "CPU", measured, copy_ns / measured, present_ns / measured);
+        close_dri3(target);
+    } else if (dri3) {
+        present_dri3(mapping, SIDE);
+    }
     if (kms || gbm || atomic) {
         present_kms(mapping, SIDE, gbm, atomic);
     }

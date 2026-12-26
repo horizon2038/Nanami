@@ -81,6 +81,8 @@ presentation.add_argument("--vulkan-xfce", dest="vulkan_output", action="store_c
                          help="launch Xfce and verify a managed Vulkan XCB window")
 presentation.add_argument("--vulkan-dri3", dest="vulkan_output", action="store_const", const="dri3",
                          help="check DRI3 Open, PRIME pixmap roundtrip and X11 Present")
+presentation.add_argument("--vulkan-dri3-stream", dest="vulkan_output", choices=("dri3-vk", "dri3-cpu"),
+                         help="draw changing DRI3 frames using imported Vulkan storage or CPU copy")
 presentation.add_argument("--zink-x11", dest="vulkan_output", action="store_const", const="glx11",
                          help="require X11 EGL OpenGL via Zink and an independent screen check")
 presentation.add_argument("--vulkan-x11", dest="vulkan_output", action="store_const", const="x11",
@@ -151,8 +153,9 @@ if cube and (args.venus_vtest or (args.venus_drm and not args.venus_cpu_wsi)):
     parser.error("--vkcube supports direct or --venus-drm --venus-cpu-wsi")
 if output == "xfce" and not (args.venus_drm and args.venus_cpu_wsi):
     parser.error("--vulkan-xfce requires --venus-drm --venus-cpu-wsi")
-if output == "dri3" and not args.venus_drm:
-    parser.error("--vulkan-dri3 requires --venus-drm")
+dri3 = output in ("dri3", "dri3-vk", "dri3-cpu")
+if dri3 and not args.venus_drm:
+    parser.error("DRI3 checks require --venus-drm")
 if output == "glx11" and (args.venus_vtest or (args.venus_drm and not args.venus_cpu_wsi)):
     parser.error("--zink-x11 supports direct or --venus-drm --venus-cpu-wsi")
 if output == "x11" and args.venus_vtest:
@@ -554,7 +557,7 @@ with (logs / "qemu.log").open("w") as diagnostics:
                     return sum(a != b for a, b in zip(previous[1], frame)) > len(frame) // 20
                 wait_for(verify_cube)
                 print(f"PASS vkcube {output} motion on Honoka", flush=True)
-            if args.freebsd_kms or output in ("kms", "gbm", "x11", "glx11", "dri3", "atomic", "xfce"):
+            if args.freebsd_kms or dri3 or output in ("kms", "gbm", "x11", "glx11", "atomic", "xfce"):
                 screenshot = logs / "triangle.ppm"
                 def verify_frame(text):
                     if guest_exit(text):
@@ -650,7 +653,7 @@ with (logs / "qemu.log").open("w") as diagnostics:
                         if len(victims) != 1 or victims[0] in leaders:
                             raise RuntimeError("Expected a distinct client to exit immediately after submit")
                 # xinit can return success even if the server aborted on teardown.
-                required = (client, "Xorg", "xinit") if cube or output in ("x11", "glx11", "dri3", "xfce") else (client,)
+                required = (client, "Xorg", "xinit") if cube or dri3 or output in ("x11", "glx11", "xfce") else (client,)
                 if output == "xfce":
                     required += ("xfwm4", "xfce4-panel", "xfdesktop", "xfce4-session-logout", "xfce4-session")
                 for image in required:

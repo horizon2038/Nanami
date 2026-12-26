@@ -2940,3 +2940,22 @@ memory validation result. The inspection engine must reject both
 submissions, leave every signal unset and observe the real pixel mismatch.
 It does not provide a running hardware ICD in Nanami. The opt-in MSI
 image built successfully.
+
+### Repeated RCS submissions
+
+The opt-in Gen9 MI store test now runs seven submissions through one
+logical queue and VM. Every submission uses a new cache line and distinct
+boundary patterns, validates all untouched bytes and advances a private
+timeline. Seven exceeds the six context status slots. Initial host runs
+passed all 88 tests, including rejection of an old context save, old
+breadcrumb or unchanged memory after wrap. The MSI image built. That
+version reprogrammed the PCI route seven times. Keep one receiver and
+one route for the entire queue and repeat the fault tests.
+
+One PCI MSI enable and one disable now cover the whole sequence.
+Check GT interrupt identity and acknowledge the owned source for each
+job. All 88 Intel tests passed, including cleanup after the seventh
+stale fence and bad readback. The MSI probe build booted on KVM VirtIO
+with 1 and 4 vCPUs. The Linux DRI3 Vulkan stream and stock X11 client
+both passed with independent Honoka triangle detection on each. This
+regression run had no Intel hardware and cannot validate MSI delivery.

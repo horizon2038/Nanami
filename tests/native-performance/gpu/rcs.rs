@@ -14,6 +14,9 @@ enum Fault {
     NoResetAck,
     WrongSource,
     NoMessage,
+    StaleFence,
+    StaleContext,
+    StaleOutput,
 }
 
 struct Render {
@@ -46,9 +49,12 @@ impl Render {
     }
 
     fn execute(&self, model: &mut Model) {
-        assert_eq!(&self.port[..3], &[0, 0, 1]);
-        assert_eq!(self.port[3] & 4095, 0x119);
-        let base = (self.port[3] as usize) & !4095;
+        let id = (self.port.len() / 4) as u32;
+        let descriptor = self.port.last_chunk::<4>().unwrap();
+        assert_eq!(&descriptor[..3], &[0, 0, id]);
+        assert_eq!(descriptor[3] & 4095, 0x119);
+        assert_eq!(descriptor[3], self.port[3]);
+        let base = (descriptor[3] as usize) & !4095;
         let words = |addr, count| unsafe { std::slice::from_raw_parts(addr as *const u32, count) };
         let context = words(model.ggtt(base + PAGE), PAGE / 4);
         assert_eq!(context[2], 0x2244);
@@ -80,10 +86,10 @@ impl Render {
         let batch = (ring[2] as usize) | ((ring[3] as usize) << 32);
         assert_eq!(&ring[..2], &[0x04000001, 0x18800101]);
         assert_eq!(batch >> 47, 0x1ffff);
-        assert_eq!(batch & (PAGE - 1), 0);
+        assert_eq!(batch & (PAGE - 1), (id as usize - 1) * 64);
         assert_eq!(
             &ring[4..10],
-            &[0x7a000004, 0x01104020, (status + 512) as u32, 0, 1, 0]
+            &[0x7a000004, 0x01104020, (status + 512) as u32, 0, id, 0]
         );
         // Walk each page table independently. The ring, context and
         // completion storage must be inaccessible via this batch's VM.
@@ -102,8 +108,9 @@ impl Render {
                 physical = entry as usize & !4095;
             }
         }
-        let expected_dest = batch + PAGE;
-        for gpu in [batch, expected_dest] {
+        let batch_page = batch & !(PAGE - 1);
+        let expected_dest = batch_page + PAGE;
+        for gpu in [batch_page, expected_dest] {
             let local = model.ppgtt(root, gpu);
             for &pte in model.ggtt.iter().filter(|p| *p & 1 != 0) {
                 let physical = pte as usize & !4095;
@@ -132,6 +139,9 @@ impl Render {
                 ]
             );
             assert_ne!(store[3], 0);
+            if id == 7 && self.fault == Fault::StaleOutput {
+                continue;
+            }
             if n == 1 && self.fault == Fault::ShortStore {
                 continue;
             }
@@ -144,7 +154,14 @@ impl Render {
             unsafe { (model.ppgtt(root, expected_dest + 8) as *mut u32).write(1) };
         }
         if self.fault != Fault::NoFence {
-            unsafe { (model.ggtt(ring[6] as usize) as *mut u32).write(ring[8]) };
+            let fence = model.ggtt(ring[6] as usize) as *mut u32;
+            assert_eq!(unsafe { fence.read() }, 0);
+            let value = if id == 7 && self.fault == Fault::StaleFence {
+                1
+            } else {
+                ring[8]
+            };
+            unsafe { fence.write(value) };
         }
         model.regs.insert(
             0x209c,
@@ -160,9 +177,16 @@ impl Render {
             } else {
                 0x18
             };
-            model.regs.insert(0x2370, status);
-            model.regs.insert(0x2374, 1);
-            model.regs.insert(0x23a0, 0);
+            let slot = (id - 1) % 6;
+            let entry = 0x2370 + slot as usize * 8;
+            let saved = if id == 7 && self.fault == Fault::StaleContext {
+                1
+            } else {
+                id
+            };
+            model.regs.insert(entry, status);
+            model.regs.insert(entry + 4, saved);
+            model.regs.insert(0x23a0, slot);
         }
     }
 }
@@ -176,7 +200,7 @@ impl Registers for Render {
         match offset {
             0x2230 => {
                 self.port.push(value);
-                if self.port.len() == 4 {
+                if self.port.len() % 4 == 0 {
                     self.execute(&mut model);
                 }
             }
@@ -219,7 +243,7 @@ fn private_batch_has_its_own_logical_context_and_two_mapped_pages() {
         rcs::probe(&mut hw, 8192, 0, &topology, &owner, rcs::Probe::Poll),
         Ok(())
     );
-    assert_eq!(hw.port.len(), 4);
+    assert_eq!(hw.port.len(), 7 * 4);
     assert_eq!(hw.resets, 0);
     assert_eq!(hw.hardware.0.borrow().ggtt[..7], prior);
 }
@@ -244,6 +268,25 @@ fn incomplete_fences_or_saves_only_request_render_reset_and_keep_dma_pinned() {
         for page in base..base + 24 {
             assert_ne!(hw.pte(page) & 1, 0);
         }
+    }
+}
+
+#[test]
+fn wrapped_rcs_slots_cannot_replay_a_context_fence_or_store() {
+    for fault in [Fault::StaleContext, Fault::StaleFence, Fault::StaleOutput] {
+        let (mut hw, owner, topology) = Render::setup(fault);
+        let retired = fault == Fault::StaleOutput;
+        let expected = if retired {
+            RequestError::Protocol
+        } else {
+            RequestError::Transport
+        };
+        assert_eq!(
+            rcs::probe(&mut hw, 8192, 0, &topology, &owner, rcs::Probe::Poll),
+            Err(expected)
+        );
+        assert_eq!(hw.port.len(), 7 * 4);
+        assert_eq!(hw.resets, if retired { 0 } else { 2 });
     }
 }
 
@@ -320,6 +363,8 @@ fn rcs_msi_needs_delivery_and_source_and_retirement() {
         (Fault::NoMessage, Err(RequestError::Transport)),
         (Fault::WrongSource, Err(RequestError::Protocol)),
         (Fault::NoFence, Err(RequestError::Transport)),
+        (Fault::StaleFence, Err(RequestError::Transport)),
+        (Fault::StaleOutput, Err(RequestError::Protocol)),
     ] {
         let (mut hw, owner, topology) = Render::setup(fault);
         let mut delivery = Delivery {
@@ -332,7 +377,15 @@ fn rcs_msi_needs_delivery_and_source_and_retirement() {
             rcs::probe(&mut hw, 8192, 0, &topology, &owner, mode),
             expected
         );
-        assert_eq!(delivery.actions, ["enable", "wait", "disable"]);
+        let posts = if matches!(fault, Fault::None | Fault::StaleFence | Fault::StaleOutput) {
+            7
+        } else {
+            1
+        };
+        let mut actions = vec!["enable"];
+        actions.extend(vec!["wait"; posts]);
+        actions.push("disable");
+        assert_eq!(delivery.actions, actions);
         assert_eq!(hw.read(0x44200), 0);
         assert_eq!(hw.read(0x44304), 0xaa55_55aa);
         assert_eq!(hw.read(0x4430c), 0);
@@ -345,7 +398,14 @@ fn rcs_msi_needs_delivery_and_source_and_retirement() {
             }
         );
         assert_eq!(hw.read(0x20a8), u32::MAX);
-        assert_eq!(hw.resets, if fault == Fault::NoFence { 2 } else { 0 });
+        assert_eq!(
+            hw.resets,
+            if matches!(fault, Fault::NoFence | Fault::StaleFence) {
+                2
+            } else {
+                0
+            }
+        );
     }
 }
 

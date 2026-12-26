@@ -25,13 +25,20 @@ impl Msi {
 impl Message for Msi {
     fn enable(&mut self) -> Result<(), RequestError> {
         let route = pci::inactive_msi(self.pci, self.address)?.ok_or(RequestError::Unsupported)?;
-        let receiver = Receiver::new()?;
+        // The notification and interrupt slots belong to this queue
+        // for its lifetime. Masking PCI MSI does not release either grant.
+        if self.command.is_some() {
+            return Err(RequestError::Protocol);
+        }
+        let receiver = match self.receiver.as_ref() {
+            Some(receiver) => receiver,
+            None => self.receiver.insert(Receiver::new()?),
+        };
         self.command = Some(pci::read(self.pci, self.address, 4, 2)?);
         if let Err(error) = route.enable_single(receiver.destination, receiver.vector as u16) {
             self.disable()?;
             return Err(error);
         }
-        self.receiver = Some(receiver);
         Ok(())
     }
 

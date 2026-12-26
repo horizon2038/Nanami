@@ -46,7 +46,7 @@ struct Sources {
 }
 
 impl Sources {
-    fn arm(regs: &mut impl Registers, message: &mut dyn Message) -> Result<Self, RequestError> {
+    fn check(regs: &impl Registers) -> Result<(), RequestError> {
         // Never claim an active master or clear another engine's events.
         if regs.read(MASTER_IRQ) != 0
             || regs.read(GT_IER) != 0
@@ -55,10 +55,14 @@ impl Sources {
         {
             return Err(RequestError::Unsupported);
         }
+        Ok(())
+    }
+
+    fn arm(regs: &mut impl Registers) -> Result<Self, RequestError> {
+        Self::check(regs)?;
         let sources = Self {
             previous_mask: regs.read(GT_IMR),
         };
-        message.enable()?;
         regs.write(RCS_IMR, !USER_INTERRUPT);
         regs.write(GT_IMR, !USER_INTERRUPT);
         regs.write(GT_IER, USER_INTERRUPT);
@@ -68,17 +72,13 @@ impl Sources {
             || regs.read(RCS_IMR) & USER_INTERRUPT != 0
             || regs.read(GT_IMR) & USER_INTERRUPT != 0
         {
-            let _ = sources.disarm(regs, message);
+            let _ = sources.disarm(regs);
             return Err(RequestError::Protocol);
         }
         Ok(sources)
     }
 
-    fn disarm(
-        self,
-        regs: &mut impl Registers,
-        message: &mut dyn Message,
-    ) -> Result<(), RequestError> {
+    fn disarm(self, regs: &mut impl Registers) -> Result<(), RequestError> {
         regs.write(MASTER_IRQ, 0);
         let master = regs.read(MASTER_IRQ);
         regs.write(RCS_IMR, u32::MAX);
@@ -90,7 +90,6 @@ impl Sources {
         let remaining = regs.read(GT_IIR);
         regs.write(GT_IMR, self.previous_mask);
         let restored = regs.read(GT_IMR);
-        message.disable()?;
         if master & MASTER_ENABLE != 0
             || pending != USER_INTERRUPT
             || remaining & USER_INTERRUPT != 0
@@ -138,7 +137,7 @@ impl<R: Registers> exec::Engine for RenderEngine<'_, '_, R> {
             Probe::Poll => (queue.submit(regs, &words[..10], || {}), Ok(())),
             Probe::Interrupt(message) => {
                 let message = &mut **message;
-                let sources = match Sources::arm(regs, message) {
+                let sources = match Sources::arm(regs) {
                     Ok(sources) => sources,
                     Err(error) => {
                         // The descriptor never reached ELSP.
@@ -147,7 +146,7 @@ impl<R: Registers> exec::Engine for RenderEngine<'_, '_, R> {
                 };
                 let mut delivery = Err(RequestError::Transport);
                 let retired = queue.submit(regs, &words, || delivery = message.wait(timer));
-                let source = sources.disarm(regs, message);
+                let source = sources.disarm(regs);
                 (retired, delivery.and(source))
             }
         };
@@ -185,6 +184,27 @@ pub fn probe(
         return Err(RequestError::Unsupported);
     }
     let queue = Queue::new(regs, Streamer::Render, entries, timer, policy)?;
+    match mode {
+        Probe::Poll => exercise(regs, queue, timer, Probe::Poll),
+        Probe::Interrupt(message) => {
+            // One private PCI route for the queue. Mask and acknowledge
+            // GT sources for each descriptor, without PCI service calls
+            // or additional capability grants in the submission path.
+            Sources::check(regs)?;
+            message.enable()?;
+            let result = exercise(regs, queue, timer, Probe::Interrupt(message));
+            message.disable()?;
+            result
+        }
+    }
+}
+
+fn exercise(
+    regs: &mut impl Registers,
+    queue: Queue,
+    timer: Word,
+    mode: Probe,
+) -> Result<(), RequestError> {
     let mut context = exec::Context::new(
         1,
         2 * PAGE_BYTES,
@@ -197,9 +217,8 @@ pub fn probe(
     );
     context.allocate(1, PAGE_BYTES)?;
     context.allocate(2, PAGE_BYTES)?;
-    let batch = context.map(1)?;
     let result_page = context.map(2)?;
-    context.add_sync(1, Completion::Binary(false))?;
+    context.add_sync(1, Completion::Timeline(0))?;
     // Exercise the upper canonical half of the VM with a guard page
     // at its top. None of the render data has a global GGTT alias.
     let dest = 0usize.wrapping_sub(2 * PAGE_BYTES);
@@ -212,50 +231,78 @@ pub fn probe(
     let dest_high = ((dest >> 32) & 0xffff) as u32;
     // PPGTT maps just the batch and a zero-filled output page. Write
     // both boundaries so a partial or misdirected store cannot pass.
-    let commands = [
-        MI_STORE_DATA_IMM,
-        dest as u32,
-        dest_high,
-        FIRST,
-        MI_STORE_DATA_IMM,
-        (dest + PAGE_BYTES - 4) as u32,
-        dest_high,
-        LAST,
-        MI_BATCH_BUFFER_END,
-        0,
-    ];
-    context.write(&batch, 0, core::mem::size_of_val(&commands), |bytes| {
-        for (slot, word) in bytes.chunks_exact_mut(4).zip(commands) {
-            slot.copy_from_slice(&word.to_le_bytes());
-        }
-    })?;
-    drop(batch);
-    let result = context.submit(&ExecBuffer {
-        context: 1,
-        flags: exec::NO_RELOC | exec::HANDLE_LUT | exec::FENCE_ARRAY,
-        batch_start: 0,
-        batch_length: core::mem::size_of_val(&commands) as u32,
-        objects: &objects,
-        points: &[Point {
-            handle: 1,
-            flags: exec::SIGNAL,
-            value: 0,
-        }],
-    })?;
-    if result != Outcome::Complete || context.completion(1) != Some(Completion::Binary(true)) {
-        return Err(RequestError::Protocol);
-    }
-    context.destroy_sync(1)?;
-    context.close(1)?;
-    context.close(2)?;
-    // The readback mapping survives close of its original handle.
-    context.read(&result_page, 0, PAGE_BYTES, |bytes| {
-        if bytes[..4] != FIRST.to_le_bytes()
-            || bytes[PAGE_BYTES - 4..] != LAST.to_le_bytes()
-            || bytes[4..PAGE_BYTES - 4].iter().any(|&byte| byte != 0)
+    // The Gen9 context status buffer has six entries. Submit one
+    // more job than that so the same queue must retire across wrap.
+    // Vary both the batch cache line and store values to expose stale
+    // CPU data, a replayed batch or a stale readback independently.
+    const JOBS: u32 = 7;
+    for job in 0..JOBS {
+        let first = FIRST.rotate_left(job);
+        let last = LAST.rotate_left(job);
+        let start = job * 64;
+        let commands = [
+            MI_STORE_DATA_IMM,
+            dest as u32,
+            dest_high,
+            first,
+            MI_STORE_DATA_IMM,
+            (dest + PAGE_BYTES - 4) as u32,
+            dest_high,
+            last,
+            MI_BATCH_BUFFER_END,
+            0,
+        ];
+        let batch = context.map(1)?;
+        context.write(
+            &batch,
+            start as Word,
+            core::mem::size_of_val(&commands),
+            |bytes| {
+                for (slot, word) in bytes.chunks_exact_mut(4).zip(commands) {
+                    slot.copy_from_slice(&word.to_le_bytes());
+                }
+            },
+        )?;
+        drop(batch);
+        let value = u64::from(job) + 1;
+        let points = [
+            Point {
+                handle: 1,
+                flags: exec::WAIT,
+                value: value - 1,
+            },
+            Point {
+                handle: 1,
+                flags: exec::SIGNAL,
+                value,
+            },
+        ];
+        let result = context.submit(&ExecBuffer {
+            context: 1,
+            flags: exec::NO_RELOC | exec::HANDLE_LUT | exec::TIMELINE_FENCES,
+            batch_start: start,
+            batch_length: core::mem::size_of_val(&commands) as u32,
+            objects: &objects,
+            points: if job == 0 { &points[1..] } else { &points },
+        })?;
+        if result != Outcome::Complete || context.completion(1) != Some(Completion::Timeline(value))
         {
             return Err(RequestError::Protocol);
         }
-        Ok(())
-    })?
+        if job + 1 == JOBS {
+            // The final readback mapping survives close of both handles.
+            context.destroy_sync(1)?;
+            context.close(1)?;
+            context.close(2)?;
+        }
+        let valid = context.read(&result_page, 0, PAGE_BYTES, |bytes| {
+            bytes[..4] == first.to_le_bytes()
+                && bytes[PAGE_BYTES - 4..] == last.to_le_bytes()
+                && bytes[4..PAGE_BYTES - 4].iter().all(|&byte| byte == 0)
+        })?;
+        if !valid {
+            return Err(RequestError::Protocol);
+        }
+    }
+    Ok(())
 }

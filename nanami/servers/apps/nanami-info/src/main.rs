@@ -4,6 +4,7 @@
 use core::fmt::{self, Write};
 use nanami_runtime::Word;
 
+mod channel_bench;
 mod display_bench;
 mod resource_bench;
 mod storage_info;
@@ -27,6 +28,13 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
 
     let mut text = FixedText::new();
     match nanami_runtime::process_arg(1) {
+        Some(b"--gpu-peer") => {
+            if let Err(e) = channel_bench::peer() {
+                nanami_runtime::println!("[gpu.channel] peer failed {}", e);
+                return Err(e.into());
+            }
+            return Ok(());
+        }
         Some(b"memory") => write_memory_info(&mut text),
         Some(b"process") => write_process_info(&mut text),
         Some(b"smp") => write_smp_info(&mut text),
@@ -153,6 +161,10 @@ fn write_display_info(text: &mut FixedText) {
                 registry::connect_timer_service(SLOT_TIMER_SERVICE)?;
                 let timer = nanami_runtime::ipc::process_slot_descriptor(SLOT_TIMER_SERVICE);
                 resource_bench::run(port, timer, text)?;
+                if let Err(e) = channel_bench::run(port, timer, text) {
+                    nanami_runtime::println!("[gpu.channel] failed {}", e);
+                    return Err(e);
+                }
             } else if nanami_runtime::process_arg(2) == Some(b"--bench") {
                 registry::connect_timer_service(SLOT_TIMER_SERVICE)?;
                 let timer = nanami_runtime::ipc::process_slot_descriptor(SLOT_TIMER_SERVICE);

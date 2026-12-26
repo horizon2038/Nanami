@@ -22,10 +22,14 @@ pub const SIGNAL_SYNC: Word = 0x602d;
 pub const QUERY_SYNC: Word = 0x602e;
 pub const CANCEL_WAIT: Word = 0x602f;
 
+pub const CREATE_CHANNEL: Word = 0x6030;
+pub const ACCEPT_CHANNEL: Word = 0x6031;
+
 pub const SYSTEM_RAM: Word = 1;
 pub const LINEAR_IMAGE: Word = 2;
 pub const TIMELINE: Word = 4;
-pub const FEATURES: Word = SYSTEM_RAM | LINEAR_IMAGE | TIMELINE;
+pub const SHARED_CHANNEL: Word = 8;
+pub const FEATURES: Word = SYSTEM_RAM | LINEAR_IMAGE | TIMELINE | SHARED_CHANNEL;
 pub const SYNC_NOTIFICATION: Word = 1;
 
 pub const READ: Word = 1;

@@ -82,6 +82,30 @@ impl Session {
         Ok((handle, actual))
     }
 
+    /// Allocate fresh, unshareable command and reply storage. Send the
+    /// session id to the peer using the application's control channel.
+    /// Release the handle to withdraw an outstanding offer.
+    pub fn create_channel(
+        &self,
+        peer_pid: Word,
+        descriptor: super::channel::Descriptor,
+    ) -> Result<(Word, Word), RequestError> {
+        let word = descriptor.encode().ok_or(RequestError::InvalidArgument)?;
+        self.call(CREATE_CHANNEL, peer_pid, word, 0, 4)
+    }
+
+    /// Require a one-use offer from the specified owner and source session
+    /// matching the complete layout. Both peers release their own handles.
+    pub fn accept_channel(
+        &self,
+        source: Word,
+        owner_pid: Word,
+        descriptor: super::channel::Descriptor,
+    ) -> Result<(Word, Word), RequestError> {
+        let word = descriptor.encode().ok_or(RequestError::InvalidArgument)?;
+        self.call(ACCEPT_CHANNEL, source, owner_pid, word, 5)
+    }
+
     pub fn image(&self, buffer: Word, descriptor: ImageDescriptor) -> Result<Word, RequestError> {
         let (a, b) = descriptor.words().ok_or(RequestError::InvalidArgument)?;
         self.call(CREATE_IMAGE, buffer, a, b, 5).map(|r| r.0)

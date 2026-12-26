@@ -127,3 +127,6 @@ pub mod display;
 
 #[path = "gpu/session.rs"]
 pub mod session;
+
+#[path = "gpu/transport.rs"]
+pub mod transport;

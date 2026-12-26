@@ -152,7 +152,7 @@ impl Service {
 
     pub fn handles(code: Word) -> bool {
         (GET_INFO..=PRESENT_BATCH).contains(&code)
-            || (resource::GET_PROTOCOL_INFO..=resource::CANCEL_WAIT).contains(&code)
+            || (resource::GET_PROTOCOL_INFO..=resource::ACCEPT_CHANNEL).contains(&code)
             || (transaction::GET_DISPLAY_INFO..=transaction::WAIT_VBLANK).contains(&code)
     }
     pub fn request(
@@ -166,7 +166,7 @@ impl Service {
             return Err(RequestError::InvalidArgument);
         }
         match code {
-            resource::GET_PROTOCOL_INFO..=resource::CANCEL_WAIT => {
+            resource::GET_PROTOCOL_INFO..=resource::ACCEPT_CHANNEL => {
                 self.resources.request(owner, code, args, backend)
             }
             transaction::GET_DISPLAY_INFO..=transaction::WAIT_VBLANK => {

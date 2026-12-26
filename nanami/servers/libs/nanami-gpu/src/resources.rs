@@ -59,6 +59,7 @@ enum View {
 enum Kind {
     Handle,
     Export(Word),
+    Channel { peer: Word, descriptor: Word },
     Mapping,
 }
 
@@ -107,7 +108,7 @@ impl Session {
     }
     fn handle(&self, id: Word) -> Result<Entry, RequestError> {
         let entry = self.entry(id)?;
-        matches!(entry.kind, Kind::Handle)
+        matches!(entry.kind, Kind::Handle | Kind::Channel { .. })
             .then_some(entry)
             .ok_or(Invalid)
     }
@@ -416,6 +417,50 @@ impl Resources {
                 }
                 self.drop_entry(slot, index(a))?;
                 Ok((0, 0))
+            }
+            CREATE_CHANNEL if c == 0 && a != 0 && a != owner => {
+                let descriptor = super::channel::Descriptor::decode(b).ok_or(Invalid)?;
+                let bytes = descriptor.layout(1).ok_or(Invalid)?.bytes;
+                // Exactly one outstanding offer per source session and peer.
+                // It is consumed on accept or cancelled on handle release.
+                if self.sessions[slot]
+                    .entries
+                    .iter()
+                    .flatten()
+                    .any(|entry| matches!(entry.kind, Kind::Channel { peer, .. } if peer == a))
+                {
+                    return Err(Invalid);
+                }
+                let (id, size) = self.create(slot, false, bytes, CPU_MAPPING, backend)?;
+                let mut entry = self.sessions[slot].handle(id)?;
+                entry.kind = Kind::Channel {
+                    peer: a,
+                    descriptor: b,
+                };
+                self.install(slot, entry);
+                Ok((id, size))
+            }
+            ACCEPT_CHANNEL => {
+                let from = self.session(a)?;
+                if self.sessions[from].owner != b {
+                    return Err(DENIED);
+                }
+                let mut entry = self.sessions[from]
+                    .entries
+                    .iter()
+                    .flatten()
+                    .find(|entry| {
+                        matches!(entry.kind, Kind::Channel { peer, descriptor }
+                        if peer == owner && descriptor == c)
+                    })
+                    .copied()
+                    .ok_or(DENIED)?;
+                let (_, size) = self.ram(entry)?;
+                let id = self.reserve(slot)?;
+                entry.kind = Kind::Handle;
+                self.install(from, entry);
+                self.retain(slot, Entry { id, ..entry });
+                Ok((id, size))
             }
             EXPORT_RESOURCE => {
                 let e = self.sessions[slot].handle(a)?;

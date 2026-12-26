@@ -552,3 +552,58 @@ and excluded. In the four-core Zink run the worker avoided 83 COMPLETE
 calls. The v2 four-core mean is inside the range of earlier Zink samples.
 There is no demonstrated end-to-end speedup. Blocking readback remains
 slow on SMP and this requires further analysis.
+
+## Native cross-process channel
+
+Initial transport check on KVM VirtIO VGA MSI-X, two native processes
+(PIDs 20 and 21), 64 samples after warmup. The parent sent a variable
+pattern and checked the sequence and checksum returned by the child.
+One dword took 2430 ns per round trip and 64 dwords took 2935 ns at one
+vCPU. At four vCPUs (CPU 0 to CPU 2) this took 68607 and 82224 ns.
+This is a channel microbenchmark without Vulkan work. 218 host checks
+passed. The initial handshake registered a transient service. Alpha's
+64-entry registry is append-only, so repeated launches would exhaust it.
+The revised handshake uses single-use offers within an existing session.
+
+The provider advertises SHARED_CHANNEL. CREATE_CHANNEL allocates fresh
+zeroed storage for a single peer PID. Session generation, peer PID, owner
+PID and both ring sizes must match on ACCEPT_CHANNEL. A single outstanding
+offer per pair of source session and peer avoids ambiguity. Releasing the
+buffer before accept cancels the offer. On success each endpoint owns a
+CPU-mappable handle without re-export rights. Release handles and mappings
+through the normal resource interface. Session teardown cleans up offers.
+An application exchanges the public session id at startup. It can transfer
+the notification capabilities using Alpha's regular notification aliases.
+The channel has no registry entry.
+
+Each direction uses Mesa vn_ring_get_layout byte offsets for head (0), tail
+(64), status (128) and payload (192). Cursors are wrapping u32 byte counts.
+Use one producer and one consumer per direction. A sender publishes one
+batch of opaque dwords and notifies if idle. A consumer sets idle before
+rechecking the tail. SeqCst order closes that race. Stale notifications
+are harmless. Endpoints check alignment and capacity before copying any
+records. Full means retry after progress. A fatal bit aborts the channel.
+The transport alone does not interpret Vulkan commands or implement Mesa
+reply management. Actual Linux ICD traffic still uses the separately
+tested HOST3D rings.
+
+Run `nanami-info display --resources` or use `--gpu-resources` in
+tests/alter-linux/qemu-smoke.py. The child closes the imported handle
+after mapping, rejects a second accept, checks every dword and returns
+two dwords through the reply stream. The harness verifies distinct PIDs
+and requires the child to exit successfully. A 5-second alarm bounds
+notification waits. The measurements include data generation, checks,
+waiting and scheduling, excluding process and channel startup.
+
+| Revised handshake | vCPUs | 1 dword ns | 64 dwords ns | ns per dword in batch |
+| --- | ---: | ---: | ---: | ---: |
+| Standard VGA | 1 | 1877 | 2812 | 43.9 |
+| Standard VGA | 4 | 101785 | 99639 | 1556.9 |
+| VirtIO MSI-X | 1 | 1916 | 2888 | 45.1 |
+| VirtIO MSI-X | 4 | 72577 | 68937 | 1077.1 |
+
+All four guests passed. These are mean round trips per batch, not
+independent command throughput. SMP wakeup costs dominate small transfers.
+Avoid synchronous waits per draw. All 26 GPU host tests passed, including
+a concurrent 16384-batch producer and consumer, malformed descriptors and
+positions, wrong recipient and creator, cancelled offers and loss.

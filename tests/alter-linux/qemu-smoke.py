@@ -420,7 +420,12 @@ with (logs / "qemu.log").open("w") as diagnostics:
             metric = wait_for(lambda text: re.search(
                 r"\[\s*gpu\.resources\] PASS samples=\d+ local-clock=(?:true|false) mean-ns=\[(?:\d+, ){5}\d+\]",
                 text[start:]))
-            print(f"PASS native resource checks (smp={args.smp}) {metric[0]}", flush=True)
+            channel = wait_for(lambda text: re.search(
+                r"\[\s*gpu\.channel\] (?:PASS pid=(\d+) peer=(\d+) samples=\d+ batch=\d+ "
+                r"roundtrip-ns=\[\d+, \d+\]|[^\n]*failed[^\n]*)", text[start:]))
+            if not channel[1] or channel[1] == channel[2]:
+                raise RuntimeError(f"Native GPU channel failed {channel[0]}")
+            print(f"PASS native resource checks (smp={args.smp}) {metric[0]} {channel[0]}", flush=True)
             time.sleep(1)
         if args.native_info:
             for label, command in [("pci", "pci-info"), ("pci-numeric", "pci-info -n"),

@@ -138,3 +138,6 @@ impl Info {
 
 #[path = "gpu/resource.rs"]
 pub mod resource;
+
+#[path = "gpu/channel.rs"]
+pub mod channel;

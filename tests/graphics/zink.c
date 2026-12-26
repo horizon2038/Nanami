@@ -34,6 +34,8 @@ static void check(int success, const char *op) {
     }
 }
 
+#include "zink-readback.h"
+
 static GLuint shader(GLenum type, const char *src) {
     GLuint id = glCreateShader(type);
     glShaderSource(id, 1, &src, NULL);
@@ -50,10 +52,11 @@ static GLuint shader(GLenum type, const char *src) {
 }
 
 int main(int argc, char **argv) {
+    int compare = argc == 3 && !strcmp(argv[2], "pipeline");
     int windowed = argc == 3 && !strcmp(argv[2], "x11");
     int venus = argc >= 2 && !strcmp(argv[1], "venus-lvp");
-    if ((!windowed && argc != 2) || (!venus && strcmp(argv[1], "lvp"))) {
-        fprintf(stderr, "Usage: %s lvp|venus-lvp [x11]\n", argv[0]);
+    if ((!windowed && !compare && argc != 2) || (!venus && strcmp(argv[1], "lvp"))) {
+        fprintf(stderr, "Usage: %s lvp|venus-lvp [x11|pipeline]\n", argv[0]);
         return 2;
     }
     uint64_t start = now_ns();
@@ -150,15 +153,7 @@ int main(int argc, char **argv) {
             draw += mid - start;
         }
         check(glGetError() == GL_NO_ERROR, "OpenGL draw and readback");
-        for (unsigned i = 0; i < SIDE * SIDE; ++i) {
-            unsigned row = i / SIDE;
-            unsigned sum = i % SIDE + (x ? SIDE - 1 - row : row) + 1;
-            if (sum == SIDE) continue;
-            if (pixels[i] != (sum < SIDE ? 0xff00ff00 : 0xff0000ff)) {
-                fprintf(stderr, "Unexpected pixel %u = %#x\n", i, pixels[i]);
-                return EXIT_FAILURE;
-            }
-        }
+        verify_readback(pixels, 0, x != NULL);
         if (x) {
             start = now_ns();
             check(eglSwapBuffers(display, surface), "eglSwapBuffers");
@@ -180,6 +175,7 @@ int main(int argc, char **argv) {
                (unsigned long long)latency[(FRAMES * 95 + 99) / 100 - 1],
                (unsigned long long)latency[FRAMES - 1]);
     }
+    if (compare) compare_readback();
     glDeleteVertexArrays(1, &vao);
     glDeleteProgram(program);
     glDeleteShader(vert);

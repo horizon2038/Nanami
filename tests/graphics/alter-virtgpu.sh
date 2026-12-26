@@ -18,7 +18,7 @@ if [ "${1:-}" = profile ]; then
     shift
     export NANAMI_VENUS_PROFILE=1
     case "${1:-}" in
-        ''|webgpu|sync|zink|glx11|kms|atomic|gbm|swap|x11|dri3|xfce|info) ;;
+        ''|webgpu|sync|zink|zink-pbo|glx11|kms|atomic|gbm|swap|x11|dri3|xfce|info) ;;
         *[!0-9]*) exit 2 ;;
         *) export LP_NUM_THREADS="$1"; shift ;;
     esac
@@ -34,9 +34,13 @@ case "${1:-}" in
     webgpu-lvp)
         export VK_DRIVER_FILES="$icds/lvp_icd.json"
         exec /bin/webgpu-check lvp ;;
-    zink)
+    zink|zink-pbo)
         export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink LIBGL_ALWAYS_SOFTWARE=1
-        set -- gl-check venus-lvp ;;
+        if [ "$1" = zink-pbo ]; then
+            set -- gl-check venus-lvp pipeline
+        else
+            set -- gl-check venus-lvp
+        fi ;;
     xfce) set -- /bin/busybox sh /bin/alter-xfce.sh ;;
     x11|dri3|glx11) set -- /bin/busybox sh /bin/alter-xorg.sh venus-lvp "$1" ;;
     kms|atomic|gbm|swap|'') set -- vk-check venus-lvp "$@" ;;

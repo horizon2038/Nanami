@@ -149,6 +149,22 @@ concurrently, so do not add their timings. The optional `--lp-threads N`
 sets LP_NUM_THREADS only for a profiling run. Compare with an unprofiled
 run on the same device at the same CPU count.
 
+## Comparing Zink readback paths
+
+Use `--venus-drm zink-pbo` on the staged guest or run
+`gl-check lvp pipeline` with the direct Zink environment on Linux.
+The extra workload requires OpenGL 4.4. After a warmup for each method,
+measure two 64-frame passes per method in forward and reverse order.
+
+* Read immediately into caller storage.
+* Rotate through four pixel pack buffers. Map and unmap each for checking.
+* Keep one coherent allocation mapped and wait on one GL fence for
+  each group of four disjoint readbacks.
+
+All comparisons include draining and verifying each frame. The background
+changes each time, so stale or swapped buffers fail the test. The
+reported ns/frame values measure batch throughput including CPU checks.
+
 ## Presentation checks
 
 The Vulkan fixture now also needs GBM headers and libgbm. Stage with

@@ -1345,3 +1345,19 @@ Host regression passed 457 tests. The KVM worker test passed on one and
 four vCPUs with chained control fences, input reset, exported output
 FD and syncobj. The one-vCPU trace confirmed EINVAL when exporting the
 reset input and successful polls for both output descriptors.
+
+### Zink readback with persistent mapping
+
+In a single context, run 64 frames per pass in forward, then reverse
+order, including final drain and verification with frame-specific
+backgrounds. All six passes succeeded in each KVM guest. Results in
+ms per verified frame include CPU verification. One boot per row.
+
+| vCPUs | Immediate | Four PBOs | Persistent, one wait per four |
+| ---: | ---: | ---: | ---: |
+| 1 | 2.655 / 2.007 | 7.073 / 5.298 | 5.602 / 5.579 |
+| 4 | 5.567 / 5.369 | 6.348 / 5.427 | 5.527 / 5.469 |
+
+On this CPU renderer, eliminating repeated GL maps did not yield a
+consistent gain over immediate reads. Keep the direct readback path
+and retain the comparative test as an opt-in workload.

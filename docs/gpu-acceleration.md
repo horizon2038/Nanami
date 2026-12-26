@@ -1049,3 +1049,32 @@ Nanami started. Its retry overlapped the stalled VM and gave the
 454.012 ms sample. The three-run medians dropped by about 24% at
 both CPU counts. The four-CPU workload is still slower. These are
 single-stream latency results on KVM, without hardware rendering.
+
+A further 4-vCPU run without another VM gave 328.544 ms for 64 frames,
+including successful display capture. Using the three non-overlapping
+runs gives a 336.727 ms median. Both the measurement set and the
+overlapping retry are retained here to make the difference explicit.
+
+### Native window system integration
+
+The next build uses private VK_NNM_nanami_surface and Vulkan KHR
+swapchain entry points. The platform is per stream and has one
+application window, one queue and one externally synchronized swapchain.
+It creates two or three actual VkImages and binds independent memory.
+The private present layout maps to GENERAL for the renderer. Acquire
+queues a real semaphore or fence signal. Present waits on the supplied
+semaphores at the transfer stage, copies the image to coherent memory,
+waits on a Vulkan fence and updates Honoka. The software path completes
+the copy synchronously. It has no physical VBlank feedback.
+
+KVM passed with 1 and 4 vCPUs. Both images were acquired twice, queued
+with an acquisition semaphore, copied to from the rendered attachment,
+and presented with a second semaphore. The test rejects stale extents
+and duplicate presentation and checks partial and full enumeration.
+QEMU independently verified the final triangle. In these single runs,
+four acquire/submit/present intervals took 9.191 and 20.834 ms total
+respectively. The 64 offscreen intervals took 141.191 and 301.290 ms.
+No timing here implies a display refresh rate. This implementation is
+limited to the private client, BGRA8, exclusive queue ownership, one
+fixed extent, no replacement swapchain and a synchronous staging copy.
+It does not establish Vulkan loader or WSI conformance.

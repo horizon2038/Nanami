@@ -11,6 +11,7 @@ static inline size_t nn_strlen(const char *s) {
 #include "vn_protocol_driver_device.h"
 #include "vn_protocol_driver_queue.h"
 #include "vn_protocol_driver_fence.h"
+#include "vn_protocol_driver_semaphore.h"
 #include "vn_protocol_driver_buffer.h"
 #include "vn_protocol_driver_device_memory.h"
 #include "vn_protocol_driver_command_pool.h"
@@ -31,6 +32,7 @@ static inline size_t nn_strlen(const char *s) {
 // operation. The local pointers below are never sent over the transport.
 struct connection;
 extern uint64_t nn_venus_clock_ns(struct connection *);
+extern int nn_venus_window(struct connection *, size_t, size_t);
 extern int nn_venus_present(struct connection *, size_t, size_t);
 extern int nn_venus_map(struct connection *, uint64_t, size_t);
 extern volatile uint32_t *nn_venus_page(struct connection *, size_t);
@@ -47,9 +49,13 @@ struct nn_report {
     uint64_t map_ns, submit_ns;
     uint32_t frames, checked;
     uint64_t render_ns;
+    uint32_t presented, images;
+    uint64_t present_ns;
 };
 
+struct platform;
 struct stream {
+    struct platform *platform;
     struct connection *connection;
     uint64_t ring, last_id;
     VkCommandStreamDescriptionMESA reply;
@@ -119,7 +125,7 @@ static bool benchmark(struct stream *s, VkPhysicalDevice physical,
 }
 
 // All handles in this context are allocated by the client.
-#define HANDLE(type, name) struct nn_object name##_id = {++s->last_id}; type name = (type)&name##_id
+#define HANDLE(type, name) struct nn_object name##_id = {++s->last_id, s}; type name = (type)&name##_id
 #define RESULT(cmd, ...) (CALL(cmd, __VA_ARGS__) && \
     vn_decode_##cmd##_reply(&s->dec, __VA_ARGS__) == VK_SUCCESS && !s->dec.failed && !s->dec.available)
 #define CHECK(stage, cmd, ...) do { \
@@ -127,6 +133,33 @@ static bool benchmark(struct stream *s, VkPhysicalDevice physical,
     if (!RESULT(cmd, __VA_ARGS__)) return stage; \
 } while (0)
 
+// The three result-only replies are serialized in the same order as
+// their commands. A Vulkan error or a missing reply fails the whole frame.
+static bool submit_frame(struct stream *s, VkDevice device, VkQueue queue,
+                         const VkSubmitInfo *submit, VkFence fence) {
+    const uint64_t timeout = 5000000000ull;
+    struct vn_cs_encoder *enc = begin(s, true);
+    vn_encode_vkResetFences(enc, REPLY, device, 1, &fence);
+    vn_encode_vkQueueSubmit(enc, REPLY, queue, 1, submit, fence);
+    vn_encode_vkWaitForFences(enc, REPLY, device, 1, &fence, VK_TRUE, timeout);
+    size_t bytes = vn_sizeof_vkResetFences_reply(device, 1, &fence)
+                 + vn_sizeof_vkQueueSubmit_reply(queue, 1, submit, fence)
+                 + vn_sizeof_vkWaitForFences_reply(device, 1, &fence, VK_TRUE, timeout);
+    if (!execute(s, VK_COMMAND_TYPE_vkResetFences_EXT, bytes)) return false;
+    if (vn_decode_vkResetFences_reply(&s->dec, device, 1, &fence) != VK_SUCCESS)
+        return false;
+    uint32_t op;
+    vn_cs_decoder_peek(&s->dec, sizeof(op), &op, sizeof(op));
+    if (op != VK_COMMAND_TYPE_vkQueueSubmit_EXT ||
+        vn_decode_vkQueueSubmit_reply(&s->dec, queue, 1, submit, fence) != VK_SUCCESS)
+        return false;
+    vn_cs_decoder_peek(&s->dec, sizeof(op), &op, sizeof(op));
+    return op == VK_COMMAND_TYPE_vkWaitForFences_EXT &&
+        vn_decode_vkWaitForFences_reply(&s->dec, device, 1, &fence, VK_TRUE, timeout) == VK_SUCCESS &&
+        !s->dec.failed && s->dec.available == 0;
+}
+
+#include "wsi.h"
 #include "native-render.h"
 #include "transfer.h"
 
@@ -178,7 +211,7 @@ static int enumerate(struct stream *s, struct nn_report *report) {
     if (!benchmark(s, physical, report, 1, &report->single_ns) ||
         !benchmark(s, physical, report, 4, &report->batched_ns)) return 11;
 
-    int status = transfer(s, physical, report);
+    int status = transfer(s, instance, physical, report);
     if (status) return status;
     vn_encode_vkDestroyInstance(begin(s,false), 0, instance, NULL);
     return execute(s, VK_COMMAND_TYPE_vkDestroyInstance_EXT, 0) ? 0 : 9;

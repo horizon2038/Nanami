@@ -33,6 +33,9 @@ struct Report {
     frames: u32,
     checked: u32,
     render_ns: u64,
+    presented: u32,
+    images: u32,
+    present_ns: u64,
 }
 
 extern "C" {
@@ -130,17 +133,22 @@ impl Connection<'_> {
 }
 
 #[no_mangle]
-extern "C" fn nn_venus_present(c: &mut Connection<'_>, width: Word, height: Word) -> i32 {
-    let mut present = || {
-        if c.surface.is_none() {
-            *c.surface = Some(Surface::open(width, height)?);
+extern "C" fn nn_venus_window(c: &mut Connection<'_>, width: Word, height: Word) -> i32 {
+    if c.surface.is_none() {
+        match Surface::open(width, height) {
+            Ok(window) => *c.surface = Some(window),
+            Err(_) => return -1,
         }
-        c.surface
-            .as_ref()
-            .ok_or(RequestError::Protocol)?
-            .present(&c.pages, width, height)
+    }
+    0
+}
+
+#[no_mangle]
+extern "C" fn nn_venus_present(c: &Connection<'_>, width: Word, height: Word) -> i32 {
+    let Some(window) = c.surface.as_ref() else {
+        return -1;
     };
-    match present() {
+    match window.present(&c.pages, width, height) {
         Ok(()) => 0,
         Err(e) => {
             rt::println!("[native.venus] present failed={}", e);
@@ -295,6 +303,9 @@ fn run(
         frames: 0,
         checked: 0,
         render_ns: 0,
+        presented: 0,
+        images: 0,
+        present_ns: 0,
     };
     let stage =
         unsafe { nn_venus_probe((&raw mut connection).cast(), wire::RESOURCE, &mut report) };
@@ -384,6 +395,12 @@ pub(super) fn probe(launcher: &AlterClient, pid: Word) -> Result<(), RequestErro
         report.frames,
         report.checked,
         report.render_ns
+    );
+    rt::println!(
+        "[native.venus] images={} presented={} present-ns={}",
+        report.images,
+        report.presented,
+        report.present_ns
     );
     rt::println!("[native.venus] PASS renderer={} version={:#x} api={:#x} vendor={:#x} device={:#x} type={} name={}",
         pid,report.version,report.api,report.vendor,report.device,report.kind,name);

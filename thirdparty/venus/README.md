@@ -160,3 +160,21 @@ this probe requires a coherent type, transfer-to-host barrier and
 successful vkWaitForFences. The native client holds one mapped
 allocation at a time, up to 256 pages. The worker keeps the exported
 resources until context teardown.
+
+### Native surface subset
+
+The experimental [surface header](native/nanami_surface.h) uses a
+process-local structure type for VK_NNM_nanami_surface. The private
+platform supports one externally synchronized stream, one existing
+graphics and compute family, a fixed BGRA8 window, two or three images,
+and synchronous FIFO submission to Honoka. Device resources use ordinary
+Venus VkImages and VkDeviceMemory. The internal presentation layout is
+GENERAL. The client waits for the transfer before making an image
+available. Native window lifetime belongs to the application.
+
+This is a partial Vulkan client with a bounded command stream. It does
+not support a general loader, arbitrary pNext chains, resize, replacement
+of a live swapchain, concurrent use of the same stream, or a wait for a
+future display refresh. Use independent streams for independent work.
+EOF
+git diff --check; date -Is

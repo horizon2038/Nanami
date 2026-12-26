@@ -53,7 +53,8 @@ static inline void vn_cs_decoder_read(struct vn_cs_decoder *cs, size_t size,
 
 // The native client owns all object IDs. Only these integers travel
 // on the wire. A mismatched returned ID invalidates the local handle.
-struct nn_object { uint64_t id; };
+struct stream;
+struct nn_object { uint64_t id; struct stream *stream; };
 static inline uint64_t vn_cs_handle_load_id(const void **handle, VkObjectType type) {
     (void)type;
     return *handle ? ((const struct nn_object *)*handle)->id : 0;

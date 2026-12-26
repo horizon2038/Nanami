@@ -25,7 +25,7 @@ static bool choose_family(struct stream *s, VkPhysicalDevice physical, uint32_t 
     return false;
 }
 
-static int transfer(struct stream *s, VkPhysicalDevice physical, struct nn_report *report) {
+static int transfer(struct stream *s, VkInstance instance, VkPhysicalDevice physical, struct nn_report *report) {
     if (!choose_family(s, physical, &report->family)) return 12;
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo q = {
@@ -155,7 +155,15 @@ static int transfer(struct stream *s, VkPhysicalDevice physical, struct nn_repor
         }
     }
 
+    struct platform platform = {
+        .stream = s, .instance = instance, .physical = physical,
+        .device = device, .queue = queue, .family = report->family,
+        .memory_type_count = properties.memoryTypeCount,
+        .pool = pool, .staging = buffer, .capacity = buffer_info.size, .copy_done = fence,
+    };
+    s->platform = &platform;
     int result = render_frames(s, report, device, &properties, queue, buffer, pool, fence);
+    s->platform = NULL;
     if (result) return result;
 
     enc = begin(s, false);

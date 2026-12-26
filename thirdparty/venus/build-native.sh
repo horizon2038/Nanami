@@ -14,7 +14,7 @@ done
 grep -q 'venus-protocol git-307d2d0b' "$source_dir/vn_protocol_driver.h"
 # Keep the upstream generated sizes, encoders and decoders verbatim.
 # Exclude the submission wrappers tied to Mesa's Linux vn_ring.
-for section in transport instance device queue fence buffer device_memory command_pool command_buffer \
+for section in transport instance device queue fence semaphore buffer device_memory command_pool command_buffer \
     image image_view render_pass framebuffer descriptor_set_layout descriptor_pool descriptor_set \
     pipeline_layout pipeline shader_module; do
     awk '/^#include "vn_ring.h"/ {next}

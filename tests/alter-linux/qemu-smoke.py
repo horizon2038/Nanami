@@ -481,8 +481,13 @@ with (logs / "qemu.log").open("w") as diagnostics:
                     serial.read_text(errors="replace")[start:])
                 if not frames:
                     raise RuntimeError("Native draw, compute and readback did not complete")
+                swap = re.search(
+                    r"\[ *native\.venus\] images=2 presented=4 present-ns=[1-9]\d*\n",
+                    serial.read_text(errors="replace")[start:])
+                if not swap:
+                    raise RuntimeError("Native swapchain did not present both images twice")
                 print(device[0].strip(), metrics[0].strip(), transfer[0].strip(),
-                      frames[0].strip(), flush=True)
+                      frames[0].strip(), swap[0].strip(), flush=True)
             exited = wait_for(guest_exit)
             if exited[1] != "0":
                 raise RuntimeError(f"{program} exited with status {exited[1]}")

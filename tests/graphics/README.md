@@ -343,3 +343,12 @@ for 1.5 seconds outside the benchmark. QEMU checks the diagonal
 and both color regions independently of guest-reported results.
 The software presentation path copies to the logical framebuffer.
 It does not measure scanout latency.
+
+The native test now binds its window via VK_NNM_nanami_surface.
+It checks the current extent, support, format and mode, obtains two
+different Vulkan images, and repeats acquire, submit and present twice
+per image. It verifies rejection of an incorrect extent and repeated
+presentation without reacquisition. It also exercises VK_INCOMPLETE
+with a one-element array. The present interval includes both Vulkan
+transfers, semaphore ordering, fence completion and the copy to Honoka.
+The screenshot checks the final presentation.

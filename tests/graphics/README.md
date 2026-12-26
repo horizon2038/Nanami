@@ -7,7 +7,9 @@ and XORs each pixel with its index in a compute shader. The host checks every
 pixel except the diagonal edge, including both colors. Clearing the mapping
 before each submission prevents a skipped frame from passing on stale data.
 
-Build with a C11 compiler, Linux DRM, GBM, XCB and Vulkan headers, the Vulkan loader and glslangValidator.
+Build with a C11 compiler, Linux DRM, GBM, Vulkan and XCB development
+files (including DRI3, Present and Sync), libxshmfence, the Vulkan
+loader and glslangValidator.
 The shaders are compiled during the build and embedded as SPIR-V. For the Linux
 software comparison, install Mesa Lavapipe, the Mesa virtio ICD and
 virgl_test_server with Venus. The ICD names can vary by distribution.
@@ -269,7 +271,8 @@ For Linux OpenGL, stage the Zink files above and substitute `--zink-x11`
 for `--vulkan-x11` in both commands. The EGL client uses a native X11
 window, checks the OpenGL renderer and every frame's readback, swaps
 the buffers and holds the window for the independent screen check.
-This path requires the CPU WSI ICD when using Venus.
+For stock Venus, install the DRI3 module below and omit
+`--venus-cpu-wsi` to test the packaged ICD with this X server.
 
 ## Packaged Vulkan-Tools client
 
@@ -277,8 +280,8 @@ After staging Xorg, install the unmodified distribution program and
 its shared libraries with `bash tests/graphics/stage-vkcube.sh out/lvp-root /usr/bin/vkcube`.
 The package must support `--wsi xcb` and `--wsi xlib`. Rebuild the
 image and replace `--vulkan-x11` in the commands above with either
-`--vkcube xcb` or `--vkcube xlib`. Both the direct Lavapipe path and the
-separately staged Venus CPU WSI path run 180 frames. The harness looks
+`--vkcube xcb` or `--vkcube xlib`. The direct Lavapipe, Venus CPU WSI and
+stock Venus with DRI3 configurations all request 180 frames. The harness looks
 for a textured 320 by 320 window with a gray clear color at any screen
 position, requires two visibly different captures at the same position
 and checks successful exits of vkcube, Xorg, xinit and any renderer
@@ -287,8 +290,8 @@ This check depends on the Vulkan-Tools demo's frame contents.
 
 ## DRI3 and Present
 
-The Vulkan fixture also links libxcb-dri3 and libxcb-present. Build the
-optional Xorg modesetting driver from a matching 21.1.22 source archive.
+Build the optional Xorg modesetting driver from a matching 21.1.22
+source archive. The X server must export miSyncShmScreenInit.
 Use Meson, Ninja, patch and the X server build dependencies including
 xorgproto, libdrm, xtrans, pixman, libxkbfile, libxfont2, libpciaccess,
 libxshmfence and OpenSSL development files. For private build sysroots
@@ -314,7 +317,9 @@ The client requests a render node via DRI3 Open and checks its driver
 and inability to become DRM master. It rejects read-only, short-pitch,
 oversized and offset imports. It writes a checked BGRA8 Vulkan readback
 through the re-exported pixmap, closes all client handles and checks
-Present complete and idle events on a mapped window. The timed loop
+Present complete and idle events on a mapped window. It imports a
+shared fence, re-exports it, verifies both mappings see one signal,
+and requires the server to signal it again for each frame. The timed loop
 reuses the same pixmap. It measures serialized X11 Present copy and
 event round trips, independent of Vulkan draw time and physical scanout.
 
@@ -322,7 +327,10 @@ Only coherent, writable, single-plane linear XRGB8888 and ARGB8888
 imports and their re-export are supported. Other pixmaps stay with fb.
 No glamor, hardware flips, implicit device fencing or arbitrary DMA-BUF
 layout support is implied. The regular Xorg fixture keeps the distribution
-driver and remains available without the DRI3 module.
+driver for direct Lavapipe and the optional Venus CPU WSI build. With
+the module staged, test the stock Mesa Venus XCB swapchain using
+`--venus-drm --vulkan-x11`. The launcher selects the DRI3 module for
+stock Venus X11, vkcube, Zink X11 and Xfce sessions.
 
 ## Atomic virtual KMS
 
@@ -341,7 +349,7 @@ the caller's blob reference. The harness separately verifies the pixels.
 
 Use only a disposable x86-64 test root. This stage installs a test
 account, the Debian desktop settings and a session autostart entry.
-Start with the Xorg and CPU-WSI stages above. The tested Ubuntu 26.04
+Start with Xorg and either DRI3 or CPU WSI as described above. The tested Ubuntu 26.04
 host provided GTK 3, dbus-run-session, dbus-daemon, shared-mime-info,
 Adwaita, librsvg's GdkPixbuf loader, DejaVu fonts and GLib schemas.
 Extract matching xfce4-session, xfwm4, xfce4-panel, xfdesktop4,
@@ -369,11 +377,12 @@ Rebuild the rootfs and disk image (448 MiB in the measured fixture).
 ```sh
 for smp in 1 4; do
   python3 tests/alter-linux/qemu-smoke.py --image out/lvp.img --accel kvm \
-    --gpu virtio --smp "$smp" --venus-drm --venus-cpu-wsi --vulkan-xfce \
+    --gpu virtio --smp "$smp" --venus-drm --vulkan-xfce \
     --exit-diagnostics --timeout 110
 done
 ```
 
+Add `--venus-cpu-wsi` for the software WSI comparison.
 The client checks the Xfwm4 EWMH identity, then creates a regular
 managed window. The test moves the software cursor to the screen
 corner, checks the complete image on Honoka and requests logout.
@@ -618,6 +627,11 @@ done
 
 The first command runs Lavapipe directly. The second uses the unmodified
 Mesa Venus ICD over the DRM node, with Lavapipe in the renderer.
+Replace `external` with `external-sync` for a SYNC_FD binary semaphore
+per writer submit. Both peers must export a real descriptor, inspect
+the received sync_file, import it temporarily and wait on it in their
+next reader submit. The reported pending count excludes descriptors
+already signaled at receipt.
 
 ## Reusing an Xorg pixmap across Vulkan frames
 
@@ -625,7 +639,11 @@ Stage the DRI3 module and configuration as above. Use the stock Venus
 ICD. These tests alternate the background every frame. Both check the
 complete pixmap after the Vulkan fence and wait for Present complete and
 idle before the next use. The Vulkan variant imports the X server's
-re-exported DMA-BUF. The CPU control writes the client mapping.
+re-exported DMA-BUF as the Vulkan transfer destination and compute
+storage buffer. The compute pass encodes the coordinates in the unused
+XRGB high byte. The CPU control runs the same commands into private
+memory and copies the result into the pixmap with memcpy. Both verify
+the original mapping after DMA_BUF_SYNC_START.
 
 ```sh
 for cpu in 1 4; do
@@ -638,3 +656,26 @@ done
 
 This uses a system RAM pixmap and Xorg Present copy. Physical page flip
 and device-local memory are outside the test.
+
+## Pending cross-process Vulkan fence on Linux
+
+Build and stage the [private render server](../../thirdparty/venus/README.md#optional-linux-ring-notification-comparison).
+Keep the stock Mesa client and normal ring notifications.
+
+```sh
+for cpu in 1 4; do
+  python3 tests/alter-linux/qemu-smoke.py --image "$image" --accel kvm \
+    --gpu virtio --smp "$cpu" --venus-drm external-fence --venus-notify server-protocol
+done
+```
+
+Each write waits on a new timeline value. After submitting the writer
+[export its pending fence](https://docs.vulkan.org/refpages/latest/refpages/source/VkFenceGetFdInfoKHR.html)
+and pass the fd to the other process. The reader checks pending state
+via sync_file, poll and a zero-timeout Vulkan wait on a
+[temporary import](https://docs.vulkan.org/refpages/latest/refpages/source/VkImportFenceFdInfoKHR.html).
+Only then can the writer signal the timeline. The reader requires
+poll wakeup, a completed sync_file and Vulkan fence and the expected
+contents of all 256 KiB. Each endpoint must report 16 pending imports.
+The upstream virglrenderer 1.2.0 and Lavapipe combination timed out
+without the pending fence reset patch.

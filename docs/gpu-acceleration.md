@@ -1953,3 +1953,114 @@ it. Check this independently of the Linux sync_file protocol.
 The revised DRI3 shader's default path also passed a host Lavapipe
 draw and compute readback. Offline compilation still passed for seven
 Intel device identities. No physical execution was tested.
+
+### Linux Xorg shared fence bring-up
+
+With only miSyncShmScreenInit added, Xorg faulted at a null address
+before client startup on both CPU counts. The registrations can resize
+screen privates. The DDX retained a pointer to its private allocation
+while installing the DestroyPixmap wrapper. Resolve the key after
+registration. Exercise explicit DRI3 FenceFromFD and FDFromFence,
+and require a real idle fence transition for each streamed frame.
+
+### Vulkan interprocess binary semaphores
+
+After the DMA-BUF exchange, export a
+[SYNC_FD semaphore](https://docs.vulkan.org/refpages/latest/refpages/source/vkGetSemaphoreFdKHR.html)
+for every writer submit. Transfer the fd through SCM_RIGHTS, query
+SYNC_IOC_FILE_INFO, perform a
+[temporary import](https://docs.vulkan.org/refpages/latest/refpages/source/VkImportSemaphoreFdInfoKHR.html)
+and wait in the next reader submit. Keep separate writer and reader
+command buffers. Each reader waits for queue idle before checking
+the 256 KiB mapping. Even though Vulkan permits -1 for a ready signal,
+require an actual fd on every step for this test.
+
+Each client imported 16 real descriptors. All were already signaled at
+receipt, so these samples do not establish outstanding producer overlap.
+Guest Lavapipe direct completed in 1.362 ms/trip with one vCPU.
+Stock Mesa Venus with Lavapipe took 8.145 and 34.601 ms/trip at one
+and four vCPUs. The four-vCPU sample overlapped a separate Xorg boot.
+Two more launches terminated with status 143 before producing guest
+logs. Rerun the unfinished cases independently.
+
+The four-vCPU direct retry passed (5.345 ms/trip at the exporter).
+All 16 imports at each end were already signaled. In Mesa 26.0.3,
+vn_GetSemaphoreFdKHR calls vn_wsi_sync_wait before returning a
+device-only semaphore payload. Without implicit fencing this can wait
+for the exported fd. Test a delayed writer with a Vulkan fence
+separately.
+
+### Stock Venus X11 swapchain on Linux
+
+After resolving the DDX private storage again, the packaged 26.0.8
+Venus client and the session renderer (Lavapipe) passed the XCB
+swapchain test at both CPU counts, with three images, 64 measured
+frames and a separate Honoka capture. No private ICD or CPU WSI patch
+was selected. The X server can still copy the pixmap for presentation.
+
+| vCPUs | Acquire µs | Present µs | Submit µs | Fence wait µs |
+|---:|---:|---:|---:|---:|
+| 1 | 1600.83 | 239.22 | 64.67 | 2497.70 |
+| 4 | 2443.92 | 598.48 | 106.94 | 3136.98 |
+
+The packaged vkcube ran 180 frames and passed two-capture motion
+checks with XCB on one vCPU and Xlib on four. These are software
+rendering results, with a single sample per configuration. The
+four-vCPU run did not improve any of these serial latencies.
+
+The first shared-pixmap compute probe failed during Venus command
+decoding. A specialization structure was created in the implicit
+scope of an if statement and its address used after the statement.
+Use a named structure in the enclosing function scope.
+
+Stock Venus also passed the Zink OpenGL 4.6 readback, X11 display and
+clean shutdown checks. Draw and readback averaged 6.16 and 15.82 ms at
+one and four vCPUs. Swaps averaged 0.669 and 0.853 ms. The one-vCPU
+Xfce run reached a visible triangle before the host runner terminated
+with 143, so shutdown still needs a separate run.
+
+### Sharing the compute destination with Xorg
+
+The revised specialization lifetime resolved the decoder error. Both
+streams now use the same XRGB compute variant. One transfer populates
+the buffer, then compute writes the coordinate checksum into the high
+byte. The Vulkan path binds the re-exported pixmap for both commands.
+The control uses private memory and one client memcpy. The test checks
+the original mapping and requires IdleNotify and an idle fence signal
+on all 65 presentations including warmup. Single samples in µs follow.
+
+| vCPUs | Producer | Submit | Fence | CPU copy incl. sync | Present round trip |
+|---:|---|---:|---:|---:|---:|
+| 1 | CPU copy | 37.00 | 1388.38 | 116.34 | 762.25 |
+| 1 | Vulkan | 35.43 | 1682.07 | 0 | 652.55 |
+| 4 | CPU copy | 112.09 | 1374.48 | 107.99 | 677.58 |
+| 4 | Vulkan | 53.97 | 1476.69 | 0 | 652.03 |
+
+The shared destination removes 256 KiB of application copying per
+frame. The fence and presentation times vary by more than the copy
+cost. There is no consistent end-to-end performance win in this sample.
+These measurements exclude verification. Xorg still performs a copy.
+
+### Pending Vulkan fence experiment
+
+Both stock 1 and 4 vCPU runs observed a pending sync_file and a
+zero-timeout Vulkan wait, then timed out waiting for completion (10 s).
+In virglrenderer 1.2.0 vkr_dispatch_vkResetFenceResourceMESA exports
+the host fence just to close the descriptor. Mesa's vk_common_GetFenceFdKHR
+can wait for submission. The Lavapipe queue waits for a timeline value
+before executing a write. The vkSignalSemaphore command to unlock that
+write is on the same Venus command ring as the blocking reset. Compare
+a private render server with asynchronous fence retirement while keeping
+the same distribution client and ordinary protocol notifications.
+
+The [private renderer](../thirdparty/venus/README.md#exporting-pending-vulkan-fences)
+passed both runs with stock clients and standard protocol wakeups.
+At both ends 16 of 16 fence descriptors arrived pending, transitioned
+to readable and status 1, and passed the Vulkan wait and 256 KiB check.
+Exporter-side mean round trips were 5.245 ms at one vCPU and 22.477 ms
+at four. This comparison includes the extra acknowledgment handshake.
+It validates queue submit, SCM_RIGHTS, poll wakeup and a temporary
+import. QueueSubmit2 and sparse bind tracking are build-tested only.
+Use the private render server for workloads that export a fence before
+a host-signaled wait. The distribution renderer remains a comparison
+target with the failure described above.

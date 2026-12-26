@@ -12,6 +12,7 @@ tar -xjf "$source_tar" --strip-components=1 -C "$out/source"
 # glibc can expose C23 call_once when _GNU_SOURCE is defined.
 patch --batch --fuzz=0 -d "$out/source" -p1 <"$(dirname "$0")/virglrenderer-1.2.0-glibc.patch"
 patch --batch --fuzz=0 -d "$out/source" -p1 <"$(dirname "$0")/virglrenderer-1.2.0-futex.patch"
+patch --batch --fuzz=0 -d "$out/source" -p1 <"$(dirname "$0")/virglrenderer-1.2.0-fence.patch"
 meson setup "$out/build" "$out/source" --buildtype=release --prefix=/usr \
     --wrap-mode=nodownload -Dvenus=true -Dplatforms=[] -Dtests=false \
     -Dvulkan-dload=true -Dvalgrind=false

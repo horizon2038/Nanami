@@ -56,7 +56,7 @@ parser.add_argument("--program", action="append", help="guest basename and optio
 parser.add_argument("--graphics", action="store_true",
                     help="enable a 640x480 Honoka graphics session for --program")
 venus = parser.add_mutually_exclusive_group()
-venus.add_argument("--venus-drm", nargs="?", const="vulkan", choices=("vulkan", "zink", "zink-pbo", "info", "webgpu", "sync", "multi", "recovery", "timeline", "external"),
+venus.add_argument("--venus-drm", nargs="?", const="vulkan", choices=("vulkan", "zink", "zink-pbo", "info", "webgpu", "sync", "multi", "recovery", "timeline", "external", "external-sync", "external-fence"),
                    help="launch the session worker and use Mesa Venus through renderD128")
 venus.add_argument("--freebsd-kms", action="store_true",
                    help="check the FreeBSD amd64 KMS ABI using CPU-generated test pixels")
@@ -68,7 +68,7 @@ parser.add_argument("--venus-cpu-wsi", action="store_true",
                     help="use the separately staged CPU WSI Venus build with --venus-drm")
 parser.add_argument("--venus-inline-present", action="store_true",
                     help="compare inline presentation with asynchronous CPU WSI")
-parser.add_argument("--venus-notify", choices=("protocol", "futex", "client", "server"),
+parser.add_argument("--venus-notify", choices=("protocol", "futex", "client", "server", "server-protocol"),
                     help="compare Venus ring wakeups or check one unmodified endpoint")
 parser.add_argument("--venus-profile", action="store_true",
                     help="report worker and Zink timings for --venus-drm")
@@ -149,15 +149,15 @@ if args.graphics and not args.program:
     parser.error("--graphics requires --program")
 output = args.vulkan_output
 cube = output in ("xcb", "xlib")
-if cube and (args.venus_vtest or (args.venus_drm and not args.venus_cpu_wsi)):
-    parser.error("--vkcube supports direct or --venus-drm --venus-cpu-wsi")
-if output == "xfce" and not (args.venus_drm and args.venus_cpu_wsi):
-    parser.error("--vulkan-xfce requires --venus-drm --venus-cpu-wsi")
+if cube and args.venus_vtest:
+    parser.error("--vkcube supports direct or --venus-drm")
+if output == "xfce" and not args.venus_drm:
+    parser.error("--vulkan-xfce requires --venus-drm")
 dri3 = output in ("dri3", "dri3-vk", "dri3-cpu")
 if dri3 and not args.venus_drm:
     parser.error("DRI3 checks require --venus-drm")
-if output == "glx11" and (args.venus_vtest or (args.venus_drm and not args.venus_cpu_wsi)):
-    parser.error("--zink-x11 supports direct or --venus-drm --venus-cpu-wsi")
+if output == "glx11" and args.venus_vtest:
+    parser.error("--zink-x11 supports direct or --venus-drm")
 if output == "x11" and args.venus_vtest:
     parser.error("--vulkan-x11 supports direct or DRM clients")
 if args.webgpu_lvp or args.freebsd_kms:
@@ -638,13 +638,14 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 client = "vkcube" if cube else "gl-check" if output == "glx11" else {
                     "vulkan": "vk-check", "info": "vulkaninfo", "zink": "gl-check", "zink-pbo": "gl-check",
                     "webgpu": "webgpu-check", "sync": "sync-check", "multi": "vk-check", "recovery": "vk-check",
-                    "timeline": "vk-check", "external": "vk-check",
+                    "timeline": "vk-check", "external": "vk-check", "external-sync": "vk-check",
+                    "external-fence": "vk-check",
                 }["webgpu" if args.webgpu_lvp else venus_test or "vulkan"]
                 run = serial.read_text(errors="replace")[start:]
-                if venus_test in ("multi", "recovery", "external"):
+                if venus_test in ("multi", "recovery", "external", "external-sync", "external-fence"):
                     leaders = re.findall(
                         r'exit pid=(\d+) syscall=\d+ status=0 [^\n]*tgid=\1 image="vk-check"', run)
-                    expected = 2 if venus_test == "external" else 3
+                    expected = 2 if venus_test in ("external", "external-sync", "external-fence") else 3
                     if len(set(leaders)) != expected:
                         raise RuntimeError(f"Expected successful exit of {expected} Vulkan processes")
                     if venus_test == "recovery":

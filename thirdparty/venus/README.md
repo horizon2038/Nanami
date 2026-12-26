@@ -260,3 +260,24 @@ client issues a shared wake on that word. Only an actual wake of one
 thread can suppress the normal notification. The renderer rechecks
 the tail on return. No additional ring fields or GPU ioctls are required.
 The counters describe idle notifications, separate from Vulkan fences.
+
+### Exporting pending Vulkan fences
+
+The pinned render server build also patches SYNC_FD fence reset.
+Use it with a stock Venus client and ordinary protocol notifications
+via `--venus-notify server-protocol`. For a deployed tree, select its
+absolute path with RENDER_SERVER_EXEC_PATH before starting venus-server.
+Keep the distribution server available for comparisons.
+
+A guest receives a separate completion token from the VirtGPU queue.
+The old renderer reset the host fence by exporting it and closing the
+result. With Lavapipe, export can block until a command waiting on a
+timeline semaphore is submitted. A host signal later in the same Venus
+ring cannot run while the renderer waits. The patched renderer records
+the submitting queue for each successfully submitted fence, including
+QueueSubmit2 and QueueBindSparse. For pending resets it swaps in a
+fresh unsignaled payload and retires the old one through the queue's
+existing wait thread. The old payload returns to the device pool after
+completion without generating a second guest callback. Already completed
+exports keep the original path. The change adds no client wire fields,
+threads or global lock.

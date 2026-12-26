@@ -5,10 +5,13 @@ export PATH=/bin:/usr/bin HOME=/tmp XDG_RUNTIME_DIR=/tmp MESA_SHADER_CACHE_DISAB
 unset VN_DEBUG
 icds=/usr/share/vulkan/icd.d
 client=$icds/virtio_icd.json
+# Stock Venus negotiates DRM swapchain images through DRI3. Keep
+# direct Lavapipe and the separate CPU WSI build on the packaged DDX.
+export NANAMI_XORG_DRI3=1
 case "${1:-}" in
-    notify-protocol|notify-futex|notify-server|notify-client)
+    notify-protocol|notify-futex|notify-server|notify-client|notify-server-protocol)
         private=/usr/lib/nanami/venus
-        if [ "$1" != notify-server ]; then
+        if [ "$1" != notify-server ] && [ "$1" != notify-server-protocol ]; then
             client=$private/icd.json
             test -r "$client"
         fi
@@ -16,7 +19,7 @@ case "${1:-}" in
             export RENDER_SERVER_EXEC_PATH=$private/virgl_render_server
             test -x "$RENDER_SERVER_EXEC_PATH"
         fi
-        if [ "$1" != notify-protocol ]; then
+        if [ "$1" != notify-protocol ] && [ "$1" != notify-server-protocol ]; then
             export NANAMI_VENUS_FUTEX=1
         else
             unset NANAMI_VENUS_FUTEX
@@ -28,6 +31,7 @@ if [ "${1:-}" = cpu-wsi ] || [ "${1:-}" = cpu-inline ]; then
         export VN_PERF=no_async_present
     fi
     shift
+    unset NANAMI_XORG_DRI3
     client=/usr/lib/nanami/venus/icd.json
     test -r "$client"
     echo "Using Nanami CPU WSI Venus ICD"
@@ -36,7 +40,7 @@ if [ "${1:-}" = profile ]; then
     shift
     export NANAMI_VENUS_PROFILE=1
     case "${1:-}" in
-        ''|webgpu|multi|recovery|timeline|external|sync|zink|zink-pbo|glx11|kms|atomic|gbm|swap|x11|xcb|xlib|dri3|dri3-vk|dri3-cpu|xfce|info) ;;
+        ''|webgpu|multi|recovery|timeline|external|external-sync|external-fence|sync|zink|zink-pbo|glx11|kms|atomic|gbm|swap|x11|xcb|xlib|dri3|dri3-vk|dri3-cpu|xfce|info) ;;
         *[!0-9]*) exit 2 ;;
         *) export LP_NUM_THREADS="$1"; shift ;;
     esac
@@ -45,7 +49,7 @@ case "${1:-}" in
     native) exec /bin/venus-server "$icds/lvp_icd.json" --native ;;
     info) set -- vulkaninfo --summary ;;
     sync) set -- sync-check venus ;;
-    multi|recovery|timeline|external) set -- vk-check venus-lvp "$1" ;;
+    multi|recovery|timeline|external|external-sync|external-fence) set -- vk-check venus-lvp "$1" ;;
     native-webgpu)
         export VK_DRIVER_FILES="$icds/lvp_icd.json"
         exec /bin/webgpu-worker ;;

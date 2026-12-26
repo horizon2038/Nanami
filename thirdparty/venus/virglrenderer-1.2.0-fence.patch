@@ -1,0 +1,145 @@
+--- a/src/venus/vkr_queue.h
++++ b/src/venus/vkr_queue.h
+@@ -11,6 +11,7 @@
+ struct vkr_queue_sync {
+    VkFence fence;
+    bool device_lost;
++   bool detached;
+
+    uint32_t flags;
+    uint32_t ring_idx;
+@@ -53,6 +54,7 @@
+
+ struct vkr_fence {
+    struct vkr_object base;
++   uint32_t submit_ring;
+ };
+ VKR_DEFINE_OBJECT_CAST(fence, VK_OBJECT_TYPE_FENCE, VkFence)
+
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -52,6 +52,7 @@
+    }
+
+    sync->device_lost = false;
++   sync->detached = false;
+    sync->flags = fence_flags;
+    sync->ring_idx = ring_idx;
+    sync->fence_id = fence_id;
+@@ -71,8 +72,18 @@
+ vkr_queue_sync_retire(struct vkr_queue *queue, struct vkr_queue_sync *sync)
+ {
+    TRACE_FUNC();
+-   queue->context->retire_fence(queue->context->ctx_id, sync->ring_idx, sync->fence_id);
++   if (!sync->detached)
++      queue->context->retire_fence(queue->context->ctx_id, sync->ring_idx, sync->fence_id);
+    vkr_device_free_queue_sync(queue->device, sync);
++}
++
++static void
++vkr_queue_sync_enqueue(struct vkr_queue *queue, struct vkr_queue_sync *sync)
++{
++   mtx_lock(&queue->sync_thread.mutex);
++   list_addtail(&sync->head, &queue->sync_thread.syncs);
++   cnd_signal(&queue->sync_thread.cond);
++   mtx_unlock(&queue->sync_thread.mutex);
+ }
+
+ bool
+@@ -103,11 +114,7 @@
+       return false;
+    }
+
+-   mtx_lock(&queue->sync_thread.mutex);
+-   list_addtail(&sync->head, &queue->sync_thread.syncs);
+-   cnd_signal(&queue->sync_thread.cond);
+-   mtx_unlock(&queue->sync_thread.mutex);
+-
++   vkr_queue_sync_enqueue(queue, sync);
+    return true;
+ }
+
+@@ -373,11 +380,14 @@
+    struct vkr_queue *queue = vkr_queue_from_handle(args->queue);
+    struct vn_device_proc_table *vk = &queue->device->proc_table;
+
++   struct vkr_fence *fence = vkr_fence_from_handle(args->fence);
+    vn_replace_vkQueueSubmit_args_handle(args);
+
+    mtx_lock(&queue->vk_mutex);
+    args->ret =
+       vk->QueueSubmit(args->queue, args->submitCount, args->pSubmits, args->fence);
++   if (args->ret == VK_SUCCESS && fence)
++      fence->submit_ring = queue->ring_idx;
+    mtx_unlock(&queue->vk_mutex);
+ }
+
+@@ -389,11 +399,14 @@
+    struct vkr_queue *queue = vkr_queue_from_handle(args->queue);
+    struct vn_device_proc_table *vk = &queue->device->proc_table;
+
++   struct vkr_fence *fence = vkr_fence_from_handle(args->fence);
+    vn_replace_vkQueueBindSparse_args_handle(args);
+
+    mtx_lock(&queue->vk_mutex);
+    args->ret =
+       vk->QueueBindSparse(args->queue, args->bindInfoCount, args->pBindInfo, args->fence);
++   if (args->ret == VK_SUCCESS && fence)
++      fence->submit_ring = queue->ring_idx;
+    mtx_unlock(&queue->vk_mutex);
+ }
+
+@@ -414,11 +427,14 @@
+    struct vkr_queue *queue = vkr_queue_from_handle(args->queue);
+    struct vn_device_proc_table *vk = &queue->device->proc_table;
+
++   struct vkr_fence *fence = vkr_fence_from_handle(args->fence);
+    vn_replace_vkQueueSubmit2_args_handle(args);
+
+    mtx_lock(&queue->vk_mutex);
+    args->ret =
+       vk->QueueSubmit2(args->queue, args->submitCount, args->pSubmits, args->fence);
++   if (args->ret == VK_SUCCESS && fence)
++      fence->submit_ring = queue->ring_idx;
+    mtx_unlock(&queue->vk_mutex);
+ }
+
+@@ -479,7 +495,38 @@
+    struct vn_device_proc_table *vk = &dev->proc_table;
+    int fd = -1;
+
++   struct vkr_fence *fence = vkr_fence_from_handle(args->fence);
+    vn_replace_vkResetFenceResourceMESA_args_handle(args);
++
++   /* The guest receives a separate queue completion sync_file. We only
++    * need a fresh unsignaled payload here. Exporting the old host fence
++    * can block the command decoder until a timeline wait resolves, even
++    * when its host signal is still queued on this very ring.
++    *
++    * Swap in an exportable fence from the device pool. The original
++    * payload stays on the submitting queue until its wait thread retires
++    * it. It has no additional guest completion token.
++    */
++   if (fence->submit_ring &&
++       vk->GetFenceStatus(args->device, args->fence) == VK_NOT_READY) {
++      struct vkr_queue *queue = ctx->sync_queues[fence->submit_ring];
++      if (!queue || queue->device != dev) {
++         vkr_context_set_fatal(ctx);
++         return;
++      }
++      struct vkr_queue_sync *sync = vkr_device_alloc_queue_sync(dev, 0, 0, 0);
++      if (!sync) {
++         vkr_context_set_fatal(ctx);
++         return;
++      }
++      fence->base.handle.fence = sync->fence;
++      sync->fence = args->fence;
++      sync->detached = true;
++      fence->submit_ring = 0;
++      vkr_queue_sync_enqueue(queue, sync);
++      return;
++   }
++   fence->submit_ring = 0;
+
+    const VkFenceGetFdInfoKHR info = {
+       .sType = VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR,

@@ -17,6 +17,8 @@
 #include <unistd.h>
 #include <xcb/dri3.h>
 #include <xcb/present.h>
+#include <xcb/sync.h>
+#include <X11/xshmfence.h>
 #include "dri3.h"
 
 #define CHECK(ok) do { if (!(ok)) { \
@@ -61,8 +63,8 @@ static uint64_t now_ns(void) {
 }
 
 static void present(xcb_connection_t *c, xcb_window_t window, xcb_pixmap_t pixmap,
-                    uint32_t serial, uint32_t event, uint8_t opcode) {
-    check_x(c, xcb_present_pixmap_checked(c, window, pixmap, serial, 0, 0, 0, 0, 0, 0, 0,
+                    uint32_t serial, uint32_t event, uint8_t opcode, xcb_sync_fence_t fence) {
+    check_x(c, xcb_present_pixmap_checked(c, window, pixmap, serial, 0, 0, 0, 0, 0, 0, fence,
                                          XCB_PRESENT_OPTION_COPY, 0, 0, 0, 0, NULL));
     int complete = 0, idle = 0;
     while (!complete || !idle) {
@@ -82,6 +84,7 @@ static void present(xcb_connection_t *c, xcb_window_t window, xcb_pixmap_t pixma
         } else if (ge->event_type == XCB_PRESENT_IDLE_NOTIFY) {
             xcb_present_idle_notify_event_t *e = (void *)msg;
             CHECK(e->event == event && e->window == window && e->serial == serial && e->pixmap == pixmap);
+            CHECK(e->idle_fence == fence);
             idle = 1;
         }
         free(msg);
@@ -92,6 +95,8 @@ struct dri3_target {
     xcb_connection_t *connection;
     xcb_window_t window;
     xcb_pixmap_t pixmap;
+    xcb_sync_fence_t fence;
+    struct xshmfence *idle;
     uint32_t event, serial, pitch, size, side;
     uint8_t opcode;
     int fd;
@@ -146,6 +151,24 @@ struct dri3_target *open_dri3(uint32_t side) {
         .opcode = ext->major_opcode, .fd = fd, .alias = alias,
         .pitch = bo.pitch, .size = bo.size, .side = side,
     };
+    // Mesa uses this DRI3 path for each swapchain image. Require Xorg to
+    // map the fence and update the client's original mapping on Present.
+    int fence_fd = xshmfence_alloc_shm();
+    CHECK(fence_fd >= 0);
+    target->idle = xshmfence_map_shm(fence_fd);
+    CHECK(target->idle);
+    target->fence = xcb_generate_id(c);
+    check_x(c, xcb_dri3_fence_from_fd_checked(c, pixmap, target->fence, 0, fence_fd));
+    xcb_dri3_fd_from_fence_reply_t *reply = xcb_dri3_fd_from_fence_reply(
+        c, xcb_dri3_fd_from_fence(c, pixmap, target->fence), NULL);
+    CHECK(reply && reply->nfd == 1);
+    int returned = xcb_dri3_fd_from_fence_reply_fds(c, reply)[0];
+    free(reply);
+    struct xshmfence *remote = xshmfence_map_shm(returned);
+    CHECK(remote && !xshmfence_query(remote));
+    CHECK(!xshmfence_trigger(remote) && xshmfence_query(target->idle));
+    xshmfence_unmap_shm(remote);
+    CHECK(!close(returned));
     return target;
 }
 
@@ -165,34 +188,45 @@ static void sync_cpu(struct dri3_target *t, uint64_t flags) {
     CHECK(!ioctl(t->fd, DMA_BUF_IOCTL_SYNC, &sync));
 }
 
-void copy_dri3(struct dri3_target *t, const uint32_t *pixels) {
+static void write_pixels(struct dri3_target *t, const uint32_t *pixels, int undo_compute) {
     if (!t->dest) {
         t->dest = mmap(NULL, t->size, PROT_READ | PROT_WRITE, MAP_SHARED, t->fd, 0);
         CHECK(t->dest != MAP_FAILED);
     }
     sync_cpu(t, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
     for (uint32_t y = 0; y < t->side; ++y) {
-        for (uint32_t x = 0; x < t->side; ++x) {
-            uint32_t i = y * t->side + x;
-            t->dest[y * (t->pitch / 4) + x] = pixels[i] ^ i;
+        uint32_t *row = t->dest + y * (t->pitch / 4);
+        if (undo_compute) {
+            for (uint32_t x = 0; x < t->side; ++x) {
+                uint32_t i = y * t->side + x;
+                row[x] = (pixels[i] ^ i) & 0xffffff;
+            }
+        } else {
+            memcpy(row, pixels + y * t->side, t->side * 4);
         }
     }
     sync_cpu(t, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
 }
 
-void verify_dri3(struct dri3_target *t, const uint32_t *pixels) {
+void copy_dri3(struct dri3_target *t, const uint32_t *pixels) {
+    write_pixels(t, pixels, 0);
+}
+
+const uint32_t *read_dri3(struct dri3_target *t) {
+    CHECK(t->pitch == t->side * 4);
     sync_cpu(t, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
-    for (uint32_t y = 0; y < t->side; ++y) {
-        for (uint32_t x = 0; x < t->side; ++x) {
-            uint32_t i = y * t->side + x;
-            CHECK(t->alias[y * (t->pitch / 4) + x] == (pixels[i] ^ i));
-        }
-    }
+    return t->alias;
+}
+
+void end_read_dri3(struct dri3_target *t) {
     sync_cpu(t, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
 }
 
 void show_dri3(struct dri3_target *t) {
-    present(t->connection, t->window, t->pixmap, ++t->serial, t->event, t->opcode);
+    xshmfence_reset(t->idle);
+    CHECK(!xshmfence_query(t->idle));
+    present(t->connection, t->window, t->pixmap, ++t->serial, t->event, t->opcode, t->fence);
+    CHECK(xshmfence_query(t->idle));
 }
 
 static void release_views(struct dri3_target *t) {
@@ -204,6 +238,8 @@ static void release_views(struct dri3_target *t) {
 
 void close_dri3(struct dri3_target *t) {
     if (t->fd >= 0) release_views(t);
+    check_x(t->connection, xcb_sync_destroy_fence_checked(t->connection, t->fence));
+    xshmfence_unmap_shm(t->idle);
     check_x(t->connection, xcb_free_pixmap_checked(t->connection, t->pixmap));
     puts("PASS DRI3 render node, PRIME roundtrip and Present complete+idle copy");
     sleep(5);
@@ -214,8 +250,10 @@ void close_dri3(struct dri3_target *t) {
 
 void present_dri3(const uint32_t *pixels, uint32_t side) {
     struct dri3_target *t = open_dri3(side);
-    copy_dri3(t, pixels);
-    verify_dri3(t, pixels);
+    write_pixels(t, pixels, 1);
+    sync_cpu(t, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
+    CHECK(!memcmp(t->alias, t->dest, t->size));
+    end_read_dri3(t);
     release_views(t);
     show_dri3(t);
     uint64_t start = now_ns();

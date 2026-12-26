@@ -118,7 +118,7 @@ static void barrier(VkCommandBuffer cmd, VkPipelineStageFlags source, VkAccessFl
     vkCmdPipelineBarrier(cmd, source, target, 0, 1, &b, 0, NULL, 0, NULL);
 }
 
-static void verify(const uint32_t *pixels, VkFormat format, unsigned client) {
+static void verify(const uint32_t *pixels, VkFormat format, unsigned client, int xrgb) {
     uint32_t background = ((format == VK_FORMAT_B8G8R8A8_UNORM) != (client != 0)) ? 0xffff0000 : 0xff0000ff;
     for (unsigned i = 0; i < SIDE * SIDE; ++i) {
         unsigned sum = i % SIDE + i / SIDE + 1;
@@ -126,8 +126,9 @@ static void verify(const uint32_t *pixels, VkFormat format, unsigned client) {
             continue; // Ignore the rasterization edge.
         }
         uint32_t expected = sum < SIDE ? 0xff00ff00 : background;
-        if ((pixels[i] ^ i) != expected) {
-            fprintf(stderr, "Pixel %u expected %#x after compute, got %#x\n", i, expected ^ i, pixels[i]);
+        expected ^= xrgb ? (i ^ (i >> 8)) << 24 : i;
+        if (pixels[i] != expected) {
+            fprintf(stderr, "Pixel %u expected %#x after compute, got %#x\n", i, expected, pixels[i]);
             exit(EXIT_FAILURE);
         }
     }
@@ -198,7 +199,8 @@ static VkPhysicalDevice select_device(VkInstance instance, const char *target) {
 #include "intel-compile.h"
 
 int main(int argc, char **argv) {
-    if (argc == 3 && !strcmp(argv[2], "external"))
+    if (argc == 3 && (!strcmp(argv[2], "external") || !strcmp(argv[2], "external-sync") ||
+                      !strcmp(argv[2], "external-fence")))
         return share_memory(argv);
     if (argc == 3 && (!strcmp(argv[2], "multi") || !strcmp(argv[2], "recovery")))
         return multi(argv, !strcmp(argv[2], "recovery"));
@@ -206,7 +208,9 @@ int main(int argc, char **argv) {
 }
 
 static int render(int argc, char **argv, unsigned client, int gate, int abrupt) {
-    int external = argc == 3 && !strcmp(argv[2], "external");
+    int sync_fd = argc == 3 && !strcmp(argv[2], "external-sync");
+    int fence_fd = argc == 3 && !strcmp(argv[2], "external-fence");
+    int external = sync_fd || fence_fd || (argc == 3 && !strcmp(argv[2], "external"));
     int compile = argc == 3 && !strcmp(argv[1], "intel") && !strcmp(argv[2], "compile");
     int timeline = argc == 3 && !strcmp(argv[2], "timeline");
     int imported = argc == 3 && !strcmp(argv[2], "dri3-vk");
@@ -219,7 +223,7 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
     int atomic = argc == 3 && !strcmp(argv[2], "atomic");
     int kms = argc == 3 && !strcmp(argv[2], "kms");
     if (argc != 2 && !swap && !kms && !gbm && !dri3 && !atomic && !timeline && !compile && !external) {
-        fprintf(stderr, "Usage: %s lvp|venus-lvp|intel|venus-intel [kms|gbm|swap|x11|dri3|dri3-cpu|dri3-vk|atomic|xfce|multi|recovery|timeline|external|compile]\n", argv[0]);
+        fprintf(stderr, "Usage: %s lvp|venus-lvp|intel|venus-intel [kms|gbm|swap|x11|dri3|dri3-cpu|dri3-vk|atomic|xfce|multi|recovery|timeline|external|external-sync|external-fence|compile]\n", argv[0]);
         return 2;
     }
     uint64_t start = now_ns();
@@ -228,7 +232,9 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
     const char *device_ext = compile ? VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME :
                                       VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     const char *fd_exts[] = {VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
-                             VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME};
+                             VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+                             fence_fd ? VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME
+                                      : VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME};
     VkInstance instance;
     VK(vkCreateInstance(&(VkInstanceCreateInfo){
         .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -243,7 +249,7 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
     VkPhysicalDeviceTimelineSemaphoreFeatures features = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
     };
-    if (timeline) {
+    if (timeline || fence_fd) {
         VkPhysicalDeviceFeatures2 query = {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &features,
         };
@@ -258,9 +264,9 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
         .pipelineExecutableInfo = VK_TRUE,
     };
     VK(vkCreateDevice(gpu, &(VkDeviceCreateInfo){
-        .pNext = timeline ? (void *)&features : compile ? (void *)&capture : NULL,
+        .pNext = (timeline || fence_fd) ? (void *)&features : compile ? (void *)&capture : NULL,
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1,
-        .enabledExtensionCount = (external || imported) ? 2 : (swap || compile) ? 1 : 0,
+        .enabledExtensionCount = (sync_fd || fence_fd) ? 3 : (external || imported) ? 2 : (swap || compile) ? 1 : 0,
         .ppEnabledExtensionNames = (external || imported) ? fd_exts : &device_ext,
         .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
             .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -270,25 +276,32 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
     VkQueue queue;
     vkGetDeviceQueue(device, family, 0, &queue);
     if (timeline || external) {
-        if (external) external_buffer(gpu, queue, family, gate, client);
+        if (external) external_buffer(gpu, queue, family, gate, client, sync_fd, fence_fd);
         else timeline_transfers(queue, family);
         vkDestroyDevice(device, NULL);
         vkDestroyInstance(instance, NULL);
         return EXIT_SUCCESS;
     }
     uint64_t ready = now_ns();
+    struct dri3_target *target = stream ? open_dri3(SIDE) : NULL;
     VkBuffer out;
-    VK(vkCreateBuffer(device, &(VkBufferCreateInfo){
-        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = BYTES,
-        .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-    }, NULL, &out));
+    VkDeviceMemory host;
     VkMemoryRequirements req;
-    vkGetBufferMemoryRequirements(device, out, &req);
-    VkDeviceMemory host = allocate(req, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    VK(vkBindBufferMemory(device, out, host, 0));
-    void *mapping;
-    VK(vkMapMemory(device, host, 0, BYTES, 0, &mapping));
+    const VkBufferUsageFlags usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    if (imported) {
+        // The compute shader and descriptor address consecutive pixels.
+        external_require(dri3_stride(target) == SIDE * 4, "tightly packed XRGB rows");
+        host = external_storage(gpu, dri3_fd(target), dri3_size(target), usage, &out);
+    } else {
+        VK(vkCreateBuffer(device, &(VkBufferCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = BYTES, .usage = usage,
+        }, NULL, &out));
+        vkGetBufferMemoryRequirements(device, out, &req);
+        host = allocate(req, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        VK(vkBindBufferMemory(device, out, host, 0));
+    }
+    void *mapping = NULL;
+    if (!imported) VK(vkMapMemory(device, host, 0, BYTES, 0, &mapping));
 
     struct swapchain chain = {0};
     VkFormat format = (x11 || dri3) ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
@@ -361,6 +374,14 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
     VkPipeline draw = graphics(layout, pass, flags);
     VkPipeline compute;
     VkPipelineShaderStageCreateInfo stage = shader(VK_SHADER_STAGE_COMPUTE_BIT, comp, sizeof(comp));
+    const uint32_t xrgb = 1;
+    const VkSpecializationInfo specialization = {
+        .mapEntryCount = 1, .pMapEntries = &(VkSpecializationMapEntry){
+            .constantID = 0, .offset = 0, .size = sizeof(xrgb),
+        },
+        .dataSize = sizeof(xrgb), .pData = &xrgb,
+    };
+    if (stream) stage.pSpecializationInfo = &specialization;
     VK(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &(VkComputePipelineCreateInfo){
         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .flags = flags, .stage = stage, .layout = layout,
     }, NULL, &compute));
@@ -383,12 +404,6 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
         VkCommandBuffer cmd;
         VkSemaphore rendered;
     };
-    struct dri3_target *target = stream ? open_dri3(SIDE) : NULL;
-    VkBuffer pixmap = VK_NULL_HANDLE;
-    VkDeviceMemory backing = VK_NULL_HANDLE;
-    if (imported) {
-        backing = external_storage(gpu, dri3_fd(target), dri3_size(target), &pixmap);
-    }
     // Alternate the background to detect stale pixmaps on reuse.
     uint32_t count = swap ? chain.count : stream ? 2 : 1;
     struct frame *frames = calloc(count, sizeof(*frames));
@@ -424,29 +439,16 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw);
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRenderPass(cmd);
-        if (imported) {
-            // Present IdleNotify for the previous use precedes submission.
-            // Transfer ownership back to the external CPU consumer before
-            // waiting on this submission's fence and sending Present.
-            VkBufferMemoryBarrier ownership = {
-                .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-                .buffer = pixmap, .size = VK_WHOLE_SIZE,
-                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
-                .dstQueueFamilyIndex = family, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-            };
+        VkBufferMemoryBarrier ownership = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+            .buffer = out, .size = VK_WHOLE_SIZE,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
+            .dstQueueFamilyIndex = family, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        };
+        // Present IdleNotify for the previous use precedes submission.
+        if (imported)
             vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                  0, 0, NULL, 1, &ownership, 0, NULL);
-            vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, pixmap, 1,
-                &(VkBufferImageCopy){.bufferRowLength = dri3_stride(target) / 4,
-                                     .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                                     .imageExtent = {SIDE, SIDE, 1}});
-            ownership.srcQueueFamilyIndex = family;
-            ownership.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
-            ownership.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            ownership.dstAccessMask = 0;
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                                 0, 0, NULL, 1, &ownership, 0, NULL);
-        }
         vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, out, 1,
             &(VkBufferImageCopy){.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
                                  .imageExtent = {SIDE, SIDE, 1}});
@@ -455,8 +457,17 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, compute);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, NULL);
         vkCmdDispatch(cmd, SIDE * SIDE / 64, 1, 1);
-        barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-                VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+        if (imported) {
+            ownership.srcQueueFamilyIndex = family;
+            ownership.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+            ownership.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            ownership.dstAccessMask = 0;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                 0, 0, NULL, 1, &ownership, 0, NULL);
+        } else {
+            barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+        }
         if (swap) {
             // Present waits belong to an image until that image is reacquired.
             VK(vkCreateSemaphore(device, &(VkSemaphoreCreateInfo){
@@ -488,7 +499,7 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
         if (gate >= 0 && i % FRAMES == 1)
             exchange(gate, abrupt ? 'A' : 'S', 0);
         // A skipped submission must not pass on the previous frame's bytes.
-        memset(mapping, 0, BYTES);
+        if (!stream) memset(mapping, 0, BYTES);
         VK(vkResetFences(device, 1, &fence));
         uint32_t index = stream ? i % count : 0;
         uint64_t acquiring = swap ? now_ns() : 0;
@@ -510,14 +521,15 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
         uint64_t submitted = now_ns();
         VK(vkWaitForFences(device, 1, &fence, VK_TRUE, 10000000000ULL));
         uint64_t completed = now_ns();
-        verify(mapping, format, stream ? index : client);
+        if (!target) verify(mapping, format, client, 0);
         if (target) {
             if (!imported) {
                 uint64_t copying = now_ns();
                 copy_dri3(target, mapping);
                 if (i) copy_ns += now_ns() - copying;
             }
-            verify_dri3(target, mapping);
+            verify(read_dri3(target), format, index, 1);
+            end_read_dri3(target);
             uint64_t presenting = now_ns();
             show_dri3(target);
             if (i) present_ns += now_ns() - presenting;
@@ -551,10 +563,6 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
     }
     if (x11) sleep(5); // Leave the window mapped for the independent QEMU pixel check.
     if (target) {
-        if (imported) {
-            vkDestroyBuffer(device, pixmap, NULL);
-            vkFreeMemory(device, backing, NULL);
-        }
         printf("DRI3 %s frames=%u cpu-copy-ns=%" PRIu64 " present-ns=%" PRIu64 "\n",
                imported ? "Vulkan" : "CPU", measured, copy_ns / measured, present_ns / measured);
         close_dri3(target);
@@ -588,7 +596,7 @@ destroy_pipelines:
         vkDestroyImage(device, offscreen, NULL);
         vkFreeMemory(device, storage, NULL);
     }
-    vkUnmapMemory(device, host);
+    if (mapping) vkUnmapMemory(device, host);
     vkDestroyBuffer(device, out, NULL);
     vkFreeMemory(device, host, NULL);
     vkDestroyDevice(device, NULL);

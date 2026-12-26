@@ -8,9 +8,10 @@ pub(super) fn export(
     id: Word,
     argument: Word,
     data: &mut [u8],
+    cloexec: Word,
 ) -> Result<Word, i32> {
     let flags = get32(data, 4) as Word;
-    if flags & !(LINUX_O_CLOEXEC | LINUX_O_RDWR) != 0 {
+    if flags & !(cloexec | LINUX_O_RDWR) != 0 {
         return Err(EINVAL);
     }
     let mut view = device(runtime, id)?
@@ -28,7 +29,7 @@ pub(super) fn export(
         pid,
         LinuxFileKind::DmaBuf,
         Object::DmaBuf(view),
-        flags & LINUX_O_CLOEXEC,
+        if flags & cloexec != 0 { LINUX_O_CLOEXEC } else { 0 },
     )?;
     put32(data, 8, fd as u32);
     if let Err(error) = output(runtime, pid, argument, data) {

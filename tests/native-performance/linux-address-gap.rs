@@ -129,3 +129,16 @@ fn exhaustion_and_overflow_never_return_an_overlapping_range() {
     assert_eq!(first_fit([(P,usize::MAX-P)].into_iter(), P, P, usize::MAX), None);
     assert_eq!(first_fit([(P,0)].into_iter(), P, P, 2*P), Some(P));
 }
+
+#[test]
+fn required_alignment_never_falls_back_to_an_unaligned_gap() {
+    use production::aligned_fit;
+    let align = 1 << 21;
+    let ranges = [(3 * align, P), (align + P, P), (2 * align, P)];
+    assert_eq!(aligned_fit(ranges.into_iter(), P, 2 * P, 5 * align, align), Some(4 * align));
+    assert_eq!(aligned_fit(ranges.into_iter(), P, 2 * P, 4 * align, align), None);
+    assert_eq!(aligned_fit([].into_iter(), usize::MAX - 10, P, usize::MAX, align), None);
+    for a in [0, P / 2, 3 * P] {
+        assert_eq!(aligned_fit([].into_iter(), P, P, 5 * align, a), None);
+    }
+}

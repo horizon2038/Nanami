@@ -31,6 +31,37 @@ pub(super) fn sys_mmap(
             if !allowed { return Err(ENOMEM); }
         }
     }
+    // FreeBSD MAP_ALIGNED(n) is a placement requirement. Do not pass
+    // those high bits to the Linux huge-page or prefault policies.
+    if flags >> 24 != 0 && runtime.managed_process(pid).ok_or(ESRCH)?.personality
+        == crate::state::OsPersonality::FreeBsd
+    {
+        let shift = (flags >> 24) & 255;
+        let flags = flags & 0x00ff_ffff;
+        if shift == 1 {
+            // MAP_ALIGNED_SUPER is a hint. Use the normal large-page policy.
+            return map_with_views(runtime, pid, requested_addr, len, prot, flags, fd, offset);
+        }
+        if !(12..47).contains(&shift) || len == 0 || prot & !LINUX_PROT_ALL != 0 {
+            return Err(EINVAL);
+        }
+        let alignment = 1usize << shift;
+        if flags & LINUX_MAP_FIXED != 0 {
+            if requested_addr & (alignment - 1) != 0 { return Err(EINVAL); }
+            return map_with_views(runtime, pid, requested_addr, len, prot, flags, fd, offset);
+        }
+        if flags & (LINUX_MAP_ANONYMOUS | 3) != (LINUX_MAP_ANONYMOUS | 2) {
+            return Err(EOPNOTSUPP);
+        }
+        let mapped = len.checked_add(LINUX_PAGE_SIZE - 1).ok_or(ENOMEM)? & !(LINUX_PAGE_SIZE - 1);
+        let task = runtime.managed_process(pid).ok_or(ESRCH)?;
+        let base = super::address_gap::aligned_fit(
+            task.mappings.iter().map(|m| (m.base, m.size)), LINUX_VIRTUAL_RESERVATION_BASE,
+            mapped, LINUX_VIRTUAL_RESERVATION_LIMIT, alignment,
+        ).ok_or(ENOMEM)?;
+        if !runtime.add_anonymous_mapping(pid, base, mapped, prot) { return Err(ENOMEM); }
+        return Ok(base);
+    }
     map_with_views(runtime, pid, requested_addr, len, prot, flags, fd, offset)
 }
 

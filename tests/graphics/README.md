@@ -406,3 +406,31 @@ harness checks the Honoka screen, adapter type, live worker PID, readback
 counts and exit status. Native timings include the command round trip
 and copying the mapped WebGPU result to shared memory. The last draw
 and window presentation are outside the timed region.
+
+### FreeBSD virtual KMS
+
+Use the FreeBSD 14.4-RELEASE amd64 base archive from the
+[release directory](https://download.freebsd.org/releases/amd64/amd64/14.4-RELEASE/)
+and check the base.txz digest against MANIFEST. Extract usr/include and
+usr/lib into the sysroot. The build uses clang, lld, llvm-ar, Meson,
+Ninja and libdrm 2.4.131 sources. The resulting FreeBSD ELF statically
+links the target libc and libdrm.
+
+```sh
+sh tests/graphics/build-freebsd.sh "$sysroot" "$libdrm_source" out/freebsd-graphics
+cargo xtask build --no-linux-bins --no-freebsd-bins \
+    --freebsd-bin out/freebsd-graphics/kms-bsd --rebuild-rootfs \
+    --output-image out/freebsd-kms.img
+for smp in 1 4; do
+  python3 tests/alter-linux/qemu-smoke.py --image out/freebsd-kms.img --accel kvm \
+    --gpu virtio --expect-display-transactions --smp "$smp" --freebsd-kms
+done
+```
+
+The guest uses CPU pixels to isolate the display ABI. It checks the
+virtual card's identity, master changes, rejection of a malformed GEM
+close, resources, PRIME export and reimport, shared mappings, atomic
+test-only validation and commit, page flip, poll and event consumption.
+The harness checks pixels on Honoka and the status of the actual process.
+The fixture returns the C source line on assertion failure. Add
+--diagnostics to inspect the translated requests in serial.log.

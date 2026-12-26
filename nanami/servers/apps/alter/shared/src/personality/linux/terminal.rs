@@ -281,7 +281,14 @@ pub(super) fn sys_ioctl(
             super::copyin_bytes(runtime, pid, argument, &mut data)?;
             return super::dma_buf::sync(runtime, file, u64::from_le_bytes(data));
         }
-        LinuxFileKind::Drm => return super::drm::ioctl(runtime, pid, file, request, argument),
+        LinuxFileKind::Drm => {
+            // DRM_CLOEXEC expands to the calling libc's O_CLOEXEC.
+            let cloexec = match runtime.managed_process(pid).ok_or(EBADF)?.personality {
+                crate::state::OsPersonality::Linux => super::LINUX_O_CLOEXEC,
+                crate::state::OsPersonality::FreeBsd => crate::personality::freebsd::FREEBSD_O_CLOEXEC,
+            };
+            return super::drm::ioctl(runtime, pid, file, request, argument, cloexec);
+        }
         LinuxFileKind::Framebuffer => {
             return sys_framebuffer_ioctl(runtime, pid, file, request, argument);
         }

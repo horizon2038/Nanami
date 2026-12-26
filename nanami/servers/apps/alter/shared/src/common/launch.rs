@@ -184,7 +184,7 @@ pub fn handle_spawn_linux(runtime: &mut Runtime, request: ServiceRequest) -> Rep
 
     match nanami_runtime::request_process_spawn_fault_handler_suspended(image_name, pcb_slot) {
         Ok(pid) => {
-            if let Err(status) = seal_linux_capabilities(pid, personality) {
+            if let Err(status) = seal_guest_capabilities(pid) {
                 discard_spawned_process(pid);
                 return ReplyAction::Reply(status, 0, 0);
             }
@@ -318,7 +318,7 @@ fn spawn_rootfs_linux_image(
         pcb_slot,
     ) {
         Ok((pid, initial_permissions)) => {
-            if let Err(status) = seal_linux_capabilities(pid, personality) {
+            if let Err(status) = seal_guest_capabilities(pid) {
                 discard_spawned_process(pid);
                 return ReplyAction::Reply(status, 0, 0);
             }
@@ -470,12 +470,11 @@ fn discard_spawned_process(pid: Word) {
     let _ = nanami_runtime::request_process_reap(pid);
 }
 
-fn seal_linux_capabilities(pid: Word, personality: OsPersonality) -> Result<(), Word> {
-    if personality == OsPersonality::Linux {
-        nanami_runtime::request_process_seal_capabilities(pid)
-            .map_err(map_request_error_to_status)?;
-    }
-    Ok(())
+// Both personalities execute unprivileged guest code, including
+// anonymous COW mappings that require a sealed, supervised process.
+fn seal_guest_capabilities(pid: Word) -> Result<(), Word> {
+    nanami_runtime::request_process_seal_capabilities(pid)
+        .map_err(map_request_error_to_status)
 }
 
 fn ensure_terminal_client(runtime: &mut Runtime, terminal_id: Word) -> Result<(), Word> {

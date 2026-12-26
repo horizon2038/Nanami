@@ -45,6 +45,19 @@ pub(super) fn first_fit(
     scan(mappings, base, bytes, limit, LINUX_PAGE_SIZE)
 }
 
+/// Required alignment, without the page-aligned fallback used by
+/// opportunistic large-page placement. Recheck each current interval.
+pub(super) fn aligned_fit(
+    mappings: impl Iterator<Item = (Word, Word)> + Clone,
+    base: Word, bytes: Word, limit: Word, alignment: Word,
+) -> Option<Word> {
+    if !alignment.is_power_of_two() || alignment < LINUX_PAGE_SIZE || bytes == 0 {
+        return None;
+    }
+    let start = base.checked_add(alignment - 1)? & !(alignment - 1);
+    scan(mappings, start, bytes, limit, alignment)
+}
+
 fn scan(
     mappings: impl Iterator<Item = (Word, Word)> + Clone,
     mut base: Word,

@@ -1171,3 +1171,41 @@ A further 11 host suites including display/GPU and hot paths passed
 passed native Vulkan, Linux WebGPU on direct Lavapipe and Linux WebGPU
 through Venus on 1 and 4 vCPUs. The Vulkan app showed both images
 twice on each run. Use these six runs as regression checks only.
+
+### FreeBSD virtual display
+
+Cross-compile against the amd64 FreeBSD 14.4-RELEASE base.txz headers,
+crt objects and libc.a after checking the archive against MANIFEST.
+Use upstream libdrm 2.4.131 headers. The [ioctl macros](https://github.com/freebsd/freebsd-src/blob/releng/14.4/sys/sys/ioccom.h)
+encode a separate no-argument bit and reverse the two one-way directions.
+Translate DRM and DMA-BUF requests only. Interpret PRIME CLOEXEC in the
+caller's ABI. All KMS, GEM, mmap, flip and poll objects remain common.
+The [FreeBSD ports snapshot](https://cgit.freebsd.org/ports/tree/graphics/mesa-dri/Makefile?id=522eba26e1351f1bb523809052211e403f3cf7f3)
+lists Zink and software Vulkan but has no Venus option.
+
+The first KVM launch reached FreeBSD libc, then mmap of 2 MiB with
+MAP_ALIGNED(21) failed with EACCES. The shared COW allocator requires
+a sealed, supervised process. Only Linux launches were sealed. Apply
+the existing userland operation to both guests before starting execution.
+Honor the FreeBSD alignment request in the shared VMA allocator and
+supply FreeBSD exit diagnostics. Initial DRM host tests passed (15).
+
+The next KVM pair passed on 1 and 4 vCPUs. FreeBSD 14.4 libc startup
+now obtained aligned 2 and 6 MiB private mappings. KMS control, PRIME
+transfer after closing the donor, offset/FD shared mappings, GEM close
+while a framebuffer is live, page flip, poll/read of exactly 32 bytes,
+the following timeout and the CPU triangle capture passed. The libc
+affinity probe (syscall 487) reported ENOSYS. Linux Venus KMS (one)
+and atomic KMS (four) also passed after the change. Host suites passed
+8 address-gap, 15 DRM and 90 mapping tests (6 mapping cases ignored).
+Next link upstream libdrm itself and exercise the common atomic program.
+For Meson cross builds keep -fuse-ld=lld in c_link_args. Putting it in
+the compiler command made compile-only feature checks fail under -Werror.
+
+Cross-built libdrm.a passed drmGetVersion, DRM master handoff, resources,
+connector discovery, PRIME, atomic property and mode-blob lifetime tests
+on both vCPU counts. Both KVM guests displayed the expected CPU-generated
+image and exited zero. The external screen check makes a malformed
+status report insufficient. Modern FreeBSD fstat (551) and affinity
+queries still reported ENOSYS. Bus discovery, modern file metadata,
+descriptor passing and running Mesa on this personality need more work.

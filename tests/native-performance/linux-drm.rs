@@ -323,6 +323,7 @@ fn ioctl(
         file,
         (direction << 30) | (data.len() << 16) | (0x64 << 8) | number,
         data.as_mut_ptr() as Word,
+        LINUX_O_CLOEXEC,
     )
 }
 fn put(data: &mut [u8], offset: usize, value: u32) {
@@ -683,7 +684,7 @@ fn unsupported_capabilities_invalid_encodings_and_limits_are_explicit() {
     put64(&mut cap, 0, 4);
     put64(&mut cap, 8, 1);
     assert_eq!(ioctl(&mut runtime, file, 0x0d, &mut cap), Err(EOPNOTSUPP));
-    assert_eq!(drm::ioctl(&mut runtime, 1, file, 0x64b2, 0), Err(ENOTTY));
+    assert_eq!(drm::ioctl(&mut runtime, 1, file, 0x64b2, 0, LINUX_O_CLOEXEC), Err(ENOTTY));
     let mut data = [0; 32];
     put(&mut data, 0, u32::MAX);
     put(&mut data, 4, u32::MAX);
@@ -778,3 +779,7 @@ fn addfb2_rejects_out_of_view_pixels_and_wrapped_geometry() {
 
 #[path = "linux-drm-atomic.rs"]
 mod atomic;
+
+
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/freebsd/drm.rs"]
+mod freebsd_drm;

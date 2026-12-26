@@ -1,5 +1,8 @@
 use nanami_runtime::Word;
 
+#[path = "freebsd/drm.rs"]
+mod drm;
+
 use crate::linux::{self, EmulationAction};
 use crate::process::{write_register_value, LinuxSyscallContext, REG_FS_BASE};
 use crate::state::Runtime;
@@ -78,7 +81,7 @@ const FREEBSD_O_APPEND: Word = 0x0008;
 const FREEBSD_O_CREAT: Word = 0x0200;
 const FREEBSD_O_TRUNC: Word = 0x0400;
 const FREEBSD_O_DIRECTORY: Word = 0x0002_0000;
-const FREEBSD_O_CLOEXEC: Word = 0x0010_0000;
+pub(crate) const FREEBSD_O_CLOEXEC: Word = 0x0010_0000;
 
 const LINUX_O_NONBLOCK: Word = 0o4000;
 const LINUX_O_APPEND: Word = 0o2000;
@@ -150,7 +153,37 @@ pub fn dispatch_syscall(
         return EmulationAction::Return(-FREEBSD_ENOSYS);
     };
     translate_open_flags(&mut translated);
-    linux::dispatch_syscall(runtime, native_pid, translated)
+    if context.number == FREEBSD_SYS_IOCTL {
+        let Some(request) = drm::request(context.args[1]) else {
+            return EmulationAction::Return(-25); // ENOTTY
+        };
+        translated.args[1] = request;
+    }
+    if context.number == FREEBSD_SYS_MMAP {
+        // MAP_SHARED, MAP_PRIVATE and MAP_FIXED match on amd64.
+        const MAP_ANON: Word = 0x1000;
+        const LINUX_MAP_ANONYMOUS: Word = 0x20;
+        translated.args[3] &= !(MAP_ANON | LINUX_MAP_ANONYMOUS);
+        if context.args[3] & MAP_ANON != 0 {
+            translated.args[3] |= LINUX_MAP_ANONYMOUS;
+        }
+    }
+    let action = linux::dispatch_syscall(runtime, native_pid, translated);
+    if matches!(context.number, FREEBSD_SYS_IOCTL | FREEBSD_SYS_READ | FREEBSD_SYS_POLL | FREEBSD_SYS_MMAP) {
+        if let EmulationAction::Return(result) = action {
+            return EmulationAction::Return(match result {
+                -11 => -35, // EAGAIN
+                -38 => -FREEBSD_ENOSYS,
+                -71 => -92, // EPROTO
+                -75 => -84, // EOVERFLOW
+                -95 => -45, // EOPNOTSUPP
+                -110 => -60, // ETIMEDOUT
+                -125 => -85, // ECANCELED
+                value => value,
+            });
+        }
+    }
+    action
 }
 
 fn translate_syscall_context(context: LinuxSyscallContext) -> Option<LinuxSyscallContext> {

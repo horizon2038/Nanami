@@ -167,6 +167,7 @@ pub(super) fn ioctl(
     file: LinuxFile,
     request: Word,
     argument: Word,
+    cloexec: Word,
 ) -> Result<Word, i32> {
     let (number, bytes, direction) = layout(request)?;
     let id = file.resource;
@@ -252,7 +253,7 @@ pub(super) fn ioctl(
             }
             device_mut(runtime, id)?.master = false;
         }
-        0x2d => return prime::export(runtime, pid, id, argument, &mut data[..bytes]),
+        0x2d => return prime::export(runtime, pid, id, argument, &mut data[..bytes], cloexec),
         0x2e => return prime::import(runtime, pid, id, argument, &mut data[..bytes]),
         0xa0 => {
             let framebuffers: Vec<_> = device(runtime, id)?.framebuffers.keys().copied().collect();

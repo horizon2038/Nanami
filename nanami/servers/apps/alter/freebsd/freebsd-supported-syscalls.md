@@ -50,3 +50,13 @@ Unknown syscall numbers return FreeBSD `ENOSYS`.
 
 The dispatch implementation in
 `../shared/src/personality/freebsd.rs` is the canonical source of truth.
+
+## Virtual graphics
+
+Start a graphical process with `alter -g -os freebsd`. The amd64 ABI
+normalizes DRM and DMA-BUF ioctl directions and PRIME close-on-exec.
+The session shares the virtual card, GEM, mappings, poll and event queue
+with the common graphics implementation. Anonymous private mappings
+accept FreeBSD MAP_ANON and explicit power-of-two alignment. See the
+[FreeBSD graphics test](../../../../../tests/graphics/README.md#freebsd-virtual-kms)
+for the verified subset. The test uses virtual KMS and CPU pixels.

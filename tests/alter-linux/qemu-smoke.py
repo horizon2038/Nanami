@@ -35,6 +35,8 @@ parser.add_argument("--graphics", action="store_true",
 venus = parser.add_mutually_exclusive_group()
 venus.add_argument("--venus-drm", nargs="?", const="vulkan", choices=("vulkan", "zink", "info", "webgpu"),
                    help="launch the session worker and use Mesa Venus through renderD128")
+venus.add_argument("--freebsd-kms", action="store_true",
+                   help="check the FreeBSD amd64 KMS ABI using CPU-generated test pixels")
 venus.add_argument("--webgpu-lvp", action="store_true",
                    help="run the WebGPU draw and compute fixture on direct Lavapipe")
 venus.add_argument("--venus-vtest", nargs="?", const="vulkan", choices=("vulkan", "zink", "info"),
@@ -119,10 +121,10 @@ if output == "dri3" and not args.venus_drm:
     parser.error("--vulkan-dri3 requires --venus-drm")
 if output == "x11" and args.venus_vtest:
     parser.error("--vulkan-x11 supports direct or DRM clients")
-if args.webgpu_lvp:
+if args.webgpu_lvp or args.freebsd_kms:
     if output or args.program or args.ctrl_c_after is not None or args.capture_running_after is not None or args.nvim_pty:
-        parser.error("--webgpu-lvp launches its own WebGPU program")
-    args.program = ["busybox sh /bin/alter-virtgpu.sh webgpu-lvp"]
+        parser.error("graphics probes launch their own program")
+    args.program = ["kms-bsd" if args.freebsd_kms else "busybox sh /bin/alter-virtgpu.sh webgpu-lvp"]
     args.graphics = True
     args.exit_diagnostics = not args.diagnostics
 native_client = args.native_vulkan or args.native_webgpu
@@ -424,7 +426,10 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 flags += " -g --native-webgpu" if args.native_webgpu else " -g --native-vulkan"
             elif args.graphics or output or venus_test:
                 flags += " -g --fb-size 640x480"
-            type_command(f"alter {flags} /alter/linux/bin/{program}")
+            guest = "freebsd" if args.freebsd_kms else "linux"
+            if args.freebsd_kms:
+                flags += " -os freebsd"
+            type_command(f"alter {flags} /alter/{guest}/bin/{program}")
             if args.ctrl_c_after is not None:
                 wait_for(lambda text: re.search(
                     r"managed rootfs process image=" + re.escape(program.split()[0]) + r" pid=(\d+)",
@@ -448,16 +453,17 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 # The final name and thread group may arrive in a later
                 # serial read than the exit status. Await the whole record.
                 return re.search(r"exit pid=" + spawned[1] + r" syscall=\d+ status=(\d+)[^\n]*\n", text)
-            if output in ("kms", "gbm", "x11", "dri3", "atomic", "xfce"):
+            if args.freebsd_kms or output in ("kms", "gbm", "x11", "dri3", "atomic", "xfce"):
                 screenshot = logs / "triangle.ppm"
                 def verify_frame(text):
                     if guest_exit(text):
-                        raise RuntimeError("vk-check exited before a valid triangle appeared")
+                        raise RuntimeError(f"{program} exited before a valid triangle appeared")
                     screenshot.unlink(missing_ok=True)
                     send(f"screendump {screenshot}")
                     return has_triangle(screenshot)
                 wait_for(verify_frame)
-                print("PASS Vulkan triangle on Honoka display", flush=True)
+                source = "FreeBSD CPU" if args.freebsd_kms else "Vulkan"
+                print(f"PASS {source} triangle on Honoka display", flush=True)
             if native_client:
                 api = "WebGPU" if args.native_webgpu else "Vulkan"
                 tag = "webgpu" if args.native_webgpu else "venus"

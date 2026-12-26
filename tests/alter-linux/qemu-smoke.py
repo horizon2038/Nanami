@@ -253,7 +253,11 @@ with (logs / "qemu.log").open("w") as diagnostics:
             # serial. Record the vCPU state even if the loader never started.
             with (logs / "timeout.log").open("wb") as report:
                 for query in ("info status", "info cpus", "info registers -a"):
-                    report.write(send(query))
+                    try:
+                        report.write(send(query))
+                    except (OSError, RuntimeError) as error:
+                        report.write(f"{error}, qemu return code {process.poll()}\n".encode())
+                        break
             raise RuntimeError("Guest timed out; see serial.log, timeout.log and screen.png")
 
         # SMP can split the one-off font line inside a word. This is only the
@@ -267,9 +271,15 @@ with (logs / "qemu.log").open("w") as diagnostics:
             kind = "virtual" if args.gpu == "virtio" and not args.virtio_gpu_iommu else "framebuffer"
             if f"display transactions ready kind={kind}" not in text or "initial render done" not in text:
                 raise RuntimeError("Honoka did not initialize display transactions and render")
-            if args.expect_virtio_msix or args.virtio_gpu_no_msix:
-                if ("controlq MSI-X enabled" in text) != args.expect_virtio_msix:
-                    raise RuntimeError("Unexpected VirtIO control queue interrupt mode")
+            # Early boot logs may interleave byte by byte on SMP. A nonzero
+            # IRQ count is independent positive evidence of queue interrupts.
+            def msix_enabled(text):
+                return "controlq MSI-X enabled" in text or re.search(
+                    r"virtio-gpu\.perf\][^\n]* irqs=[1-9][0-9]*", text)
+            if args.expect_virtio_msix:
+                wait_for(msix_enabled)
+            if args.virtio_gpu_no_msix and msix_enabled(text):
+                raise RuntimeError("Unexpected VirtIO control queue interrupt mode")
             print(f"PASS {kind} display transactions (smp={args.smp})", flush=True)
         if args.expect_framebuffer:
             text = serial.read_text(errors="replace")
@@ -500,7 +510,10 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 monitor.flush()
             except OSError:
                 pass
-            monitor.close()
+            try:
+                monitor.close()
+            except BrokenPipeError:
+                pass
         try:
             process.wait(timeout=5)
         except subprocess.TimeoutExpired:

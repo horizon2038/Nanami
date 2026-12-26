@@ -3,10 +3,13 @@
 include!("io_scope_macros.rs");
 use super::*;
 use crate::state::poll_objects::{
-    drm::{Buffer, Device, BUFFER_LIMIT, EVENT_BYTES, EVENT_LIMIT},
-    MemoryFile, Object,
+    drm::{Buffer, Device, Framebuffer, BUFFER_LIMIT, EVENT_BYTES, EVENT_LIMIT},
+    DmaBuf, MemoryFile, Object,
 };
 use alloc::vec::Vec;
+
+#[path = "drm/prime.rs"]
+mod prime;
 
 const CRTC: u32 = 1;
 const ENCODER: u32 = 2;
@@ -128,6 +131,7 @@ fn layout(request: Word) -> Result<(Word, Word, Word), i32> {
         0x0c => (16, 3),
         0x0d => (16, 1),
         0x1e | 0x1f => (0, 0),
+        0x2d | 0x2e => (12, 3),
         0xa0 => (64, 3),
         0xa1 | 0xa2 => (104, 3),
         0xa6 => (20, 3),
@@ -208,7 +212,8 @@ pub(super) fn ioctl(
             let value = match get64(&data, 0) {
                 1 | 4 | 6 => 1,        // dumb buffers, shadow preference, monotonic timestamps
                 3 => 24,               // preferred dumb-buffer depth
-                2 | 5 | 7..=0x15 => 0, // no PRIME, cursor plane, async flip, syncobj or modifiers
+                5 => 3,                // PRIME import and export of coherent RAM
+                2 | 7..=0x15 => 0,     // no cursor plane, async flip, syncobj or modifiers
                 _ => return Err(EINVAL),
             };
             put64(&mut data, 8, value);
@@ -232,6 +237,8 @@ pub(super) fn ioctl(
             }
             device_mut(runtime, id)?.master = false;
         }
+        0x2d => return prime::export(runtime, pid, id, argument, &mut data[..bytes]),
+        0x2e => return prime::import(runtime, pid, id, argument, &mut data[..bytes]),
         0xa0 => {
             let framebuffers: Vec<_> = device(runtime, id)?.framebuffers.keys().copied().collect();
             array(
@@ -333,11 +340,11 @@ pub(super) fn ioctl(
             put32(&mut data, 16, 0);
         }
         0xad => {
-            let handle = *device(runtime, id)?
+            let fb = *device(runtime, id)?
                 .framebuffers
                 .get(&get32(&data, 0))
                 .ok_or(ENOENT)?;
-            let buffer = *device(runtime, id)?.buffers.get(&handle).ok_or(ENOENT)?;
+            let buffer = *device(runtime, id)?.buffers.get(&fb.handle).ok_or(ENOENT)?;
             // GETFB creates a fresh GEM handle, even when the framebuffer's
             // original handle has already been closed.
             let device = device_mut(runtime, id)?;
@@ -354,9 +361,9 @@ pub(super) fn ioctl(
                 },
             );
             for (offset, value) in [
-                (4, buffer.width),
-                (8, buffer.height),
-                (12, buffer.pitch),
+                (4, fb.width),
+                (8, fb.height),
+                (12, fb.pitch),
                 (16, 32),
                 (20, 24),
                 (24, handle),
@@ -368,7 +375,7 @@ pub(super) fn ioctl(
         0xaf => {
             let framebuffer = get32(&data, 0);
             let device = device_mut(runtime, id)?;
-            let handle = device.framebuffers.remove(&framebuffer).ok_or(ENOENT)?;
+            let handle = device.framebuffers.remove(&framebuffer).ok_or(ENOENT)?.handle;
             if device.current == framebuffer {
                 device.current = 0;
             }
@@ -546,11 +553,7 @@ fn create_buffer(runtime: &mut Runtime, id: Word, data: &mut [u8]) -> Result<(),
     device.buffers.insert(
         handle,
         Buffer {
-            memory,
-            width,
-            height,
-            pitch,
-            bytes,
+            view: DmaBuf { memory, offset: 0, bytes, writable: true },
             open: true,
         },
     );
@@ -566,20 +569,21 @@ fn add_framebuffer(
     data: &mut [u8],
     modern: bool,
 ) -> Result<(), i32> {
-    let (handle, pitch) = if modern {
+    let (handle, pitch, offset) = if modern {
         if get32(data, 12) != XRGB8888
             || get32(data, 16) != 0
             || data[24..36].iter().any(|byte| *byte != 0)
-            || data[40..104].iter().any(|byte| *byte != 0)
+            || data[40..52].iter().any(|byte| *byte != 0)
+            || data[56..104].iter().any(|byte| *byte != 0)
         {
             return Err(EINVAL);
         }
-        (get32(data, 20), get32(data, 36))
+        (get32(data, 20), get32(data, 36), get32(data, 52) as Word)
     } else {
         if get32(data, 16) != 32 || get32(data, 20) != 24 {
             return Err(EINVAL);
         }
-        (get32(data, 24), get32(data, 12))
+        (get32(data, 24), get32(data, 12), 0)
     };
     let device = device_mut(runtime, id)?;
     let buffer = device
@@ -587,9 +591,20 @@ fn add_framebuffer(
         .get(&handle)
         .filter(|buffer| buffer.open)
         .ok_or(ENOENT)?;
-    if get32(data, 4) != buffer.width
-        || get32(data, 8) != buffer.height
-        || pitch != buffer.pitch
+    let width = get32(data, 4);
+    let height = get32(data, 8);
+    // PRIME buffers carry no pixel layout. Bound the last visible pixel
+    // against the exported range before installing this framebuffer view.
+    let row = width.checked_mul(4).ok_or(EINVAL)?;
+    if width == 0
+        || height == 0
+        || pitch < row
+        || pitch % 4 != 0
+        || offset % 4 != 0
+        || (pitch as Word).checked_mul(height as Word - 1)
+            .and_then(|start| start.checked_add(offset))
+            .and_then(|start| start.checked_add(row as Word))
+            .is_none_or(|end| end > buffer.view.bytes)
         || device.framebuffers.len() == BUFFER_LIMIT
     {
         return Err(EINVAL);
@@ -599,7 +614,7 @@ fn add_framebuffer(
         .checked_add(CONNECTOR)
         .ok_or(ENOMEM)?;
     device.next_framebuffer = device.next_framebuffer.checked_add(1).ok_or(ENOMEM)?;
-    device.framebuffers.insert(framebuffer, handle);
+    device.framebuffers.insert(framebuffer, Framebuffer { handle, width, height, pitch, offset });
     put32(data, 0, framebuffer);
     Ok(())
 }
@@ -611,11 +626,11 @@ fn present(runtime: &mut Runtime, _pid: Word, id: Word, framebuffer: u32) -> Res
 
 fn present_region(runtime: &mut Runtime, id: Word, framebuffer: u32, area: [Word; 4]) -> Result<(), i32> {
     let device = device(runtime, id)?;
-    let handle = *device.framebuffers.get(&framebuffer).ok_or(ENOENT)?;
-    let buffer = *device.buffers.get(&handle).ok_or(ENOENT)?;
+    let fb = *device.framebuffers.get(&framebuffer).ok_or(ENOENT)?;
+    let view = device.buffers.get(&fb.handle).ok_or(ENOENT)?.view;
     let session_id = device.session;
     let session = graphics_session(runtime, session_id)?;
-    if buffer.width as Word != session.width || buffer.height as Word != session.height {
+    if fb.width as Word != session.width || fb.height as Word != session.height {
         return Err(EINVAL);
     }
     #[cfg(feature = "syscall-scope")]
@@ -631,14 +646,14 @@ fn present_region(runtime: &mut Runtime, id: Word, framebuffer: u32, area: [Word
         for row in top..bottom {
             let mut copied = left * 4;
             while copied < right * 4 {
-                let offset = row * buffer.pitch as Word + copied;
+                let offset = view.offset + fb.offset + row * fb.pitch as Word + copied;
                 let index = offset / LINUX_PAGE_SIZE;
                 let page = match cached_page {
                     Some((previous, address)) if previous == index => address,
                     _ => {
                         #[cfg(feature = "syscall-scope")]
                         { page_queries += 1; }
-                        let address = super::memfd::page(runtime, buffer.memory, index)?;
+                        let address = super::memfd::page(runtime, view.memory, index)?;
                         cached_page = Some((index, address));
                         address
                     }
@@ -691,16 +706,7 @@ pub(super) fn map(
         .get(&handle)
         .filter(|buffer| buffer.open)
         .ok_or(EINVAL)?;
-    if bytes > buffer.bytes {
-        return Err(EINVAL);
-    }
-    let memory = LinuxFile {
-        kind: LinuxFileKind::MemoryFile,
-        resource: buffer.memory,
-        posix_fd: buffer.memory,
-        ..LinuxFile::EMPTY
-    };
-    super::memfd::map(runtime, pid, address, bytes, prot, flags, memory, 0)
+    super::dma_buf::map_view(runtime, pid, address, bytes, prot, flags, buffer.view, 0)
 }
 
 pub(super) fn read(
@@ -753,10 +759,10 @@ fn collect_buffer(runtime: &mut Runtime, id: Word, handle: u32) {
         .buffers
         .get(&handle)
         .is_some_and(|buffer| !buffer.open)
-        && !device.framebuffers.values().any(|other| *other == handle)
+        && !device.framebuffers.values().any(|fb| fb.handle == handle)
     {
         if let Some(buffer) = device.buffers.remove(&handle) {
-            super::memfd::collect(runtime, buffer.memory);
+            super::memfd::collect(runtime, buffer.view.memory);
         }
     }
 }
@@ -766,7 +772,7 @@ pub(super) fn release(runtime: &mut Runtime, file: LinuxFile) {
         Ok(device) => device
             .buffers
             .values()
-            .map(|buffer| buffer.memory)
+            .map(|buffer| buffer.view.memory)
             .collect(),
         Err(_) => return,
     };

@@ -259,7 +259,11 @@ pub(super) fn sys_fcntl(
                 return super::pty::flags(runtime, file, None);
             }
             if file.kind == LinuxFileKind::DmaBuf {
-                return Ok(super::LINUX_O_RDWR);
+                return Ok(if super::dma_buf::view(runtime, file)?.writable {
+                    super::LINUX_O_RDWR
+                } else {
+                    super::LINUX_O_RDONLY
+                });
             }
             if file.kind == LinuxFileKind::MemoryFile {
                 return super::memfd::status_flags(runtime, file, None);

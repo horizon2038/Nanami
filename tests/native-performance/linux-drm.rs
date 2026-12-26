@@ -43,6 +43,7 @@ enum LinuxFileKind {
     Terminal,
     MemoryFile,
     Drm,
+    DmaBuf,
 }
 #[derive(Clone, Copy)]
 struct LinuxFile {
@@ -217,8 +218,28 @@ mod eventfd {
         }
     }
 }
+impl Runtime {
+    fn linux_file(&self, _: Word, fd: Word) -> Option<LinuxFile> {
+        self.files.get(fd).copied().filter(|file| file.kind != LinuxFileKind::Empty)
+    }
+}
+mod descriptors {
+    use super::*;
+    pub(super) fn close_linux_fd(r: &mut Runtime, pid: Word, fd: Word) -> Result<(), i32> {
+        let file = r.linux_file(pid, fd).ok_or(EBADF)?;
+        r.files[fd] = LinuxFile::EMPTY;
+        dma_buf::release(r, file);
+        Ok(())
+    }
+}
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/dma_buf.rs"]
+mod dma_buf;
+
 mod memfd {
     use super::*;
+    pub(super) fn export_size(_: &Runtime, _: LinuxFile) -> Result<Word, i32> {
+        unreachable!()
+    }
     pub(super) fn map(
         runtime: &mut Runtime,
         pid: Word,
@@ -270,7 +291,8 @@ mod memfd {
     }
     pub(super) fn collect(runtime: &mut Runtime, id: Word) {
         if runtime.poll_objects.iter().any(|(_, object)| {
-            matches!(object, poll_objects::Object::Drm(device) if device.buffers.values().any(|buffer| buffer.memory == id))
+            matches!(object, poll_objects::Object::Drm(device) if device.buffers.values().any(|buffer| buffer.view.memory == id))
+                || matches!(object, poll_objects::Object::DmaBuf(view) if view.memory == id)
         }) { return; }
         if matches!(runtime.poll_objects.get(id), Some(poll_objects::Object::Memory(memory)) if !memory.maps.is_empty())
         {
@@ -638,14 +660,14 @@ fn getfb_creates_fresh_handles_after_the_original_is_closed() {
         poll_objects::Object::Drm(device) => device,
         _ => panic!("not a DRM description"),
     };
-    assert_eq!(data.buffers[&first].memory, data.buffers[&second].memory);
+    assert_eq!(data.buffers[&first].view, data.buffers[&second].view);
     assert!(drm::map(&mut runtime, 1, 0, 4096, 3, 1, file, first as usize * 4096).is_ok());
 }
 #[test]
 fn unsupported_capabilities_invalid_encodings_and_limits_are_explicit() {
     let mut runtime = runtime();
     let file = open(&mut runtime);
-    for (cap, expected) in [(1, 1), (3, 24), (4, 1), (5, 0), (0x10, 0)] {
+    for (cap, expected) in [(1, 1), (3, 24), (4, 1), (5, 3), (0x10, 0)] {
         let mut data = [0; 16];
         put64(&mut data, 0, cap);
         assert_eq!(ioctl(&mut runtime, file, 0x0c, &mut data), Ok(0));
@@ -668,4 +690,82 @@ fn unsupported_capabilities_invalid_encodings_and_limits_are_explicit() {
     put(&mut data, 0, 48);
     put(&mut data, 4, 64);
     assert_eq!(ioctl(&mut runtime, file, 0xb2, &mut data), Err(ENOMEM));
+}
+
+#[test]
+fn prime_reimport_keeps_a_range_alive_and_returns_a_local_handle() {
+    let mut r = runtime();
+    let receiver = open(&mut r);
+    let donor = open(&mut r);
+    let (handle, pitch, bytes) = buffer(&mut r, donor);
+    let (occupied, _, _) = buffer(&mut r, receiver);
+    let mut request = [0; 12];
+    put(&mut request, 0, handle);
+    put(&mut request, 4, (LINUX_O_RDWR | LINUX_O_CLOEXEC) as u32);
+    ioctl(&mut r, donor, 0x2d, &mut request).unwrap();
+    let fd = get(&request, 8) as Word;
+    let view = dma_buf::view(&r, r.files[fd]).unwrap();
+    assert_eq!((view.offset, view.bytes, view.writable), (0, bytes, true));
+    r.files[1] = LinuxFile::EMPTY;
+    drm::release(&mut r, donor);
+    assert!(r.poll_objects.get(view.memory).is_some());
+    put(&mut request, 4, 0);
+    ioctl(&mut r, receiver, 0x2e, &mut request).unwrap();
+    let imported = get(&request, 0);
+    assert_ne!(imported, occupied);
+    put(&mut request, 0, 0);
+    ioctl(&mut r, receiver, 0x2e, &mut request).unwrap();
+    assert_eq!(get(&request, 0), imported);
+    descriptors::close_linux_fd(&mut r, 1, fd).unwrap();
+    let framebuffer = fb(&mut r, receiver, imported, pitch);
+    ioctl(&mut r, receiver, 0xb4, &mut imported.to_le_bytes()).unwrap();
+    assert!(r.poll_objects.get(view.memory).is_some());
+    ioctl(&mut r, receiver, 0xaf, &mut framebuffer.to_le_bytes()).unwrap();
+    assert!(r.poll_objects.get(view.memory).is_none());
+}
+
+#[test]
+fn prime_readonly_reimport_cannot_recover_write_access() {
+    let mut r = runtime();
+    let file = open(&mut r);
+    let (handle, _, bytes) = buffer(&mut r, file);
+    let mut request = [0; 12];
+    put(&mut request, 0, handle);
+    put(&mut request, 4, 1);
+    assert_eq!(ioctl(&mut r, file, 0x2d, &mut request), Err(EINVAL));
+    put(&mut request, 4, 0);
+    ioctl(&mut r, file, 0x2d, &mut request).unwrap();
+    ioctl(&mut r, file, 0x2e, &mut request).unwrap();
+    let alias = get(&request, 0);
+    assert_ne!(alias, handle);
+    let token = alias as usize * LINUX_PAGE_SIZE;
+    assert_eq!(drm::map(&mut r, 1, 0, bytes, 3, 1, file, token), Err(EACCES));
+    assert!(drm::map(&mut r, 1, 0, bytes, 1, 1, file, token).is_ok());
+    put(&mut request, 4, LINUX_O_RDWR as u32);
+    assert_eq!(ioctl(&mut r, file, 0x2d, &mut request), Err(EACCES));
+    assert_eq!(ioctl(&mut r, file, 0x2e, &mut request), Err(EINVAL));
+    put(&mut request, 4, 0);
+    put(&mut request, 8, 0);
+    assert_eq!(ioctl(&mut r, file, 0x2e, &mut request), Err(EBADF));
+}
+
+#[test]
+fn addfb2_rejects_out_of_view_pixels_and_wrapped_geometry() {
+    let mut r = runtime();
+    let file = open(&mut r);
+    let (handle, pitch, _) = buffer(&mut r, file);
+    let mut data = [0; 104];
+    for (offset, value) in [(4, 64), (8, 48), (12, u32::from_le_bytes(*b"XR24")),
+                            (20, handle), (36, pitch)] {
+        put(&mut data, offset, value);
+    }
+    for (offset, value) in [(4, 0), (8, 0), (4, u32::MAX), (8, u32::MAX),
+                            (36, 252), (36, 257), (52, 4), (52, u32::MAX), (56, 1)] {
+        let mut invalid = data;
+        put(&mut invalid, offset, value);
+        assert_eq!(ioctl(&mut r, file, 0xb8, &mut invalid), Err(EINVAL));
+    }
+    put(&mut data, 8, 47);
+    put(&mut data, 52, pitch);
+    assert_eq!(ioctl(&mut r, file, 0xb8, &mut data), Ok(0));
 }

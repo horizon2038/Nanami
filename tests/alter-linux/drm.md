@@ -39,10 +39,10 @@ Honoka's shared queue; this path does not enable periodic fbdev capture.
 Sparse pages are materialized only as needed.
 
 This is a software legacy-KMS backend, not full GPU/DRI compatibility. Atomic
-KMS, universal planes, hardware cursors, PRIME/dma-buf, render nodes, GEM global
+KMS, universal planes, hardware cursors, render nodes, GEM global
 names, GPU command submission and dynamic mode changes are not advertised.
-Framebuffer IDs/handles are local to a DRM description; cross-description
-framebuffer sharing is not implemented. Unsupported capabilities and ioctls
+Framebuffer IDs/handles are local to a DRM description; a second open
+creates its own framebuffer IDs. PRIME shares the underlying RAM. Unsupported capabilities and ioctls
 fail explicitly. Use software rendering/cursors and a configured `kmsdev`,
 as in the [Debian profile](../../thirdparty/debian/profile/etc/X11/xorg-nanami.conf).
 That profile disables GLX/Mesa initialization: a software KMS device does not
@@ -94,3 +94,19 @@ shared pages, query the size and synchronize CPU access to coherent RAM.
 It retains the exported region through descriptor aliases and queued rights.
 These exports are independent of the KMS card. See the
 [Venus fixture](../graphics/README.md) for an end-to-end example.
+
+
+The [PRIME ioctls](https://docs.kernel.org/gpu/drm-uapi.html) share coherent
+DMA-BUF ranges, up to the same 64 MiB limit as dumb buffers. Export accepts
+DRM_CLOEXEC and DRM_RDWR. Without DRM_RDWR, write access is denied through
+mmap, mprotect, re-export and imported GEM handles. Repeated imports of
+the same range and permissions resolve to an existing live local handle.
+ADDFB2 validates the single XRGB8888 plane's offset, pitch and last pixel
+against that range. The descriptor carries neither dimensions nor a pixel
+format. A protected view can be displayed without granting a CPU write map.
+
+The KMS Vulkan fixture creates a dumb buffer on a separate open, exports it
+and closes the donor before importing it twice. It maps both the DMA-BUF and
+receiver GEM handle, installs a framebuffer and closes the fd and handle.
+The mapped pixels must agree, the flip must deliver its completion event and
+an external observer must see the test triangle.

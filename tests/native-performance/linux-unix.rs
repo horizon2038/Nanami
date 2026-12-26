@@ -1847,7 +1847,7 @@ fn dma_buf_rights_retain_the_export_window_across_sender_close() {
     let [sender, receiver] = pair(&mut runtime, 1);
     let fd = eventfd::allocate(&mut runtime, 10, LinuxFileKind::DmaBuf,
         poll_objects::Object::DmaBuf(poll_objects::DmaBuf {
-            memory: 123, offset: 4096, bytes: 8192,
+            memory: 123, offset: 4096, bytes: 8192, writable: true,
         }), 0).unwrap();
     let id = runtime.linux_file(10, fd).unwrap().resource;
     assert_eq!(send_rights(&mut runtime, sender, &[fd as i32], b"p"), EmulationAction::Return(1));

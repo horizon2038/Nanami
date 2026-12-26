@@ -6040,7 +6040,7 @@ fn drm_buffers_pin_real_memfd_backing_until_the_description_is_released() {
     let (mut runtime, memory, _) = collectible_memfd(0);
     let mut device = poll_objects::drm::Device::new(1, true);
     device.buffers.insert(1, poll_objects::drm::Buffer {
-        memory, width: 64, height: 48, pitch: 256, bytes: 12288, open: true,
+        view: poll_objects::DmaBuf { memory, offset: 0, bytes: 12288, writable: true }, open: true,
     });
     let description = runtime.poll_objects.insert(poll_objects::Object::Drm(device)).unwrap();
     memfd::collect(&mut runtime, memory);

@@ -322,8 +322,10 @@ pub(super) fn status_flags(
 }
 
 fn exported(runtime: &Runtime, id: Word) -> bool {
-    runtime.poll_objects.iter().any(|(_, object)|
-        matches!(object, Object::DmaBuf(view) if view.memory == id))
+    runtime.poll_objects.iter().any(|(_, object)| {
+        matches!(object, Object::DmaBuf(view) if view.memory == id)
+            || matches!(object, Object::Drm(device) if device.buffers.values().any(|buffer| buffer.view.memory == id))
+    })
 }
 
 pub(super) fn export_size(runtime: &Runtime, file: LinuxFile) -> Result<Word, i32> {
@@ -633,7 +635,8 @@ pub(super) fn map(
         prot,
         shared,
         attachment: object(runtime, file.resource)?.sysv.as_ref().map(|_| base),
-        readonly_attachment: object(runtime, file.resource)?.sysv.is_some()
+        readonly_attachment: (file.kind == LinuxFileKind::DmaBuf
+            || object(runtime, file.resource)?.sysv.is_some())
             && file.flags & LINUX_O_ACCMODE == LINUX_O_RDONLY,
     };
     object_mut(runtime, file.resource)?.maps.push(mapping);
@@ -1406,10 +1409,7 @@ pub(super) fn collect(runtime: &mut Runtime, id: Word) {
     if !memory.maps.is_empty() {
         return;
     }
-    if runtime.poll_objects.iter().any(|(_, object)| {
-        matches!(object, Object::Drm(device) if device.buffers.values().any(|buffer| buffer.memory == id))
-            || matches!(object, Object::DmaBuf(view) if view.memory == id)
-    }) {
+    if exported(runtime, id) {
         return;
     }
     // These local retention gates cannot reclaim anything. Search all ring

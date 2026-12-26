@@ -181,9 +181,10 @@ pub struct PidFd {
     pub nonblocking: bool,
 }
 
-/// A page-aligned, immutable window onto a shrink-sealed RAM file.
-#[derive(Clone, Copy, Debug)]
+/// A fixed page-aligned range of coherent RAM with an access ceiling.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DmaBuf {
+    pub writable: bool,
     pub memory: Word,
     pub offset: Word,
     pub bytes: Word,

@@ -64,7 +64,7 @@ python3 tests/alter-linux/qemu-smoke.py --image out/lvp.img --accel kvm --smp 4 
 
 For offscreen checks replace `--vulkan-kms` with `--program 'vk-check lvp'`.
 The KMS variant additionally launches with graphics enabled, requires Nanami's
-virtual DRM card and checks a page flip event and the RGB output on the QEMU
+virtual DRM card, tests cross-description PRIME sharing, and checks a page flip event and the RGB output on the QEMU
 display. It presents by copying on the CPU after readback. The test pauses
 five seconds to allow screen capture and teardown is checked by exit status.
 

@@ -31,6 +31,7 @@ pub(super) fn create(runtime: &mut Runtime, pid: Word, request: &[u8; 24]) -> Re
         LinuxFileKind::DmaBuf,
         Object::DmaBuf(DmaBuf {
             memory: file.resource,
+            writable: true,
             offset,
             bytes,
         }),
@@ -53,6 +54,22 @@ pub(super) fn map(
     offset: Word,
 ) -> Result<Word, i32> {
     let window = view(runtime, file)?;
+    map_view(runtime, pid, address, bytes, prot, flags, window, offset)
+}
+
+pub(super) fn map_view(
+    runtime: &mut Runtime,
+    pid: Word,
+    address: Word,
+    bytes: Word,
+    prot: Word,
+    flags: Word,
+    window: DmaBuf,
+    offset: Word,
+) -> Result<Word, i32> {
+    if !window.writable && prot & LINUX_PROT_WRITE != 0 {
+        return Err(EACCES);
+    }
     if bytes == 0
         || flags & 3 != 1
         || prot & LINUX_PROT_EXEC != 0
@@ -63,7 +80,9 @@ pub(super) fn map(
         return Err(EINVAL);
     }
     let backing = LinuxFile {
-        kind: LinuxFileKind::MemoryFile,
+        // Preserve the access ceiling in the VMA across mprotect and fork.
+        kind: LinuxFileKind::DmaBuf,
+        flags: if window.writable { LINUX_O_RDWR } else { LINUX_O_RDONLY },
         resource: window.memory,
         posix_fd: window.memory,
         ..LinuxFile::EMPTY
@@ -96,7 +115,10 @@ pub(super) fn seek(
 }
 
 pub(super) fn sync(runtime: &Runtime, file: LinuxFile, flags: u64) -> Result<Word, i32> {
-    view(runtime, file)?;
+    let window = view(runtime, file)?;
+    if flags & 2 != 0 && !window.writable {
+        return Err(EACCES);
+    }
     const RW: u64 = 3;
     const END: u64 = 4;
     if flags & RW == 0 || flags & !(RW | END) != 0 {

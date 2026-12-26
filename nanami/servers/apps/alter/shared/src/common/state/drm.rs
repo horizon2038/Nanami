@@ -8,12 +8,17 @@ pub const EVENT_BYTES: usize = 32;
 
 #[derive(Clone, Copy)]
 pub struct Buffer {
-    pub memory: Word,
+    pub view: super::DmaBuf,
+    pub open: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct Framebuffer {
+    pub handle: u32,
+    pub offset: Word,
     pub width: u32,
     pub height: u32,
     pub pitch: u32,
-    pub bytes: Word,
-    pub open: bool,
 }
 
 pub struct Device {
@@ -22,7 +27,7 @@ pub struct Device {
     pub next_handle: u32,
     pub next_framebuffer: u32,
     pub buffers: BTreeMap<u32, Buffer>,
-    pub framebuffers: BTreeMap<u32, u32>,
+    pub framebuffers: BTreeMap<u32, Framebuffer>,
     pub current: u32,
     pub sequence: u32,
     pub events: VecDeque<[u8; EVENT_BYTES]>,

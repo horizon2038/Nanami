@@ -81,3 +81,20 @@ fn independent_descriptor_pins_the_selected_pages_until_the_last_unmap() {
     sys_munmap(&mut r, 2, alias, 4096).unwrap();
     assert!(r.poll_objects.get(file.resource).is_none());
 }
+
+#[test]
+fn readonly_view_rejects_writable_mappings_and_permission_upgrade() {
+    let mut r = runtime();
+    let fd = memfd::create(&mut r, 1, c"buffer".as_ptr() as Word, 2).unwrap();
+    let file = r.linux_file(1, fd).unwrap();
+    memfd::truncate(&mut r, file, 4096).unwrap();
+    memfd::seals(&mut r, file, Some(2)).unwrap();
+    let exported = dma_buf::create(&mut r, 1, &request(fd, 0, 0, 4096)).unwrap();
+    let descriptor = r.linux_file(1, exported).unwrap();
+    let mut view = dma_buf::view(&r, descriptor).unwrap();
+    view.writable = false;
+    assert_eq!(dma_buf::map_view(&mut r, 1, 0, 4096, 3, 1, view, 0), Err(EACCES));
+    let mapping = dma_buf::map_view(&mut r, 1, 0, 4096, 1, 1, view, 0).unwrap();
+    assert_eq!(memfd::protect(&r, 1, mapping, 4096, 3), Err(EACCES));
+    sys_munmap(&mut r, 1, mapping, 4096).unwrap();
+}

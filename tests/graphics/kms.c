@@ -1,6 +1,7 @@
 /* Present a checked Vulkan readback on Alter's virtual KMS display. */
 #define _POSIX_C_SOURCE 200809L
 #include <drm/drm.h>
+#include <drm/drm_fourcc.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <stdint.h>
@@ -54,7 +55,35 @@ void present_kms(const uint32_t *pixels, uint32_t side) {
     }
 
     struct drm_mode_create_dumb buf = {.width = mode.hdisplay, .height = mode.vdisplay, .bpp = 32};
-    control(fd, DRM_IOCTL_MODE_CREATE_DUMB, &buf);
+    struct drm_get_cap cap = {.capability = DRM_CAP_PRIME};
+    control(fd, DRM_IOCTL_GET_CAP, &cap);
+    if ((cap.value & (DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT)) !=
+        (DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT)) {
+        fprintf(stderr, "PRIME sharing unavailable\n");
+        exit(EXIT_FAILURE);
+    }
+    int donor = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    if (donor < 0) {
+        perror("second card0");
+        exit(EXIT_FAILURE);
+    }
+    control(donor, DRM_IOCTL_MODE_CREATE_DUMB, &buf);
+    struct drm_prime_handle shared = {.handle = buf.handle, .flags = DRM_RDWR | DRM_CLOEXEC};
+    control(donor, DRM_IOCTL_PRIME_HANDLE_TO_FD, &shared);
+    if (fcntl(shared.fd, F_GETFD) != FD_CLOEXEC || lseek(shared.fd, 0, SEEK_END) != (off_t)buf.size) {
+        fprintf(stderr, "Invalid PRIME descriptor\n");
+        exit(EXIT_FAILURE);
+    }
+    close(donor);
+    struct drm_prime_handle imported = {.fd = shared.fd};
+    control(fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &imported);
+    buf.handle = imported.handle;
+    imported.handle = 0;
+    control(fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &imported);
+    if (!buf.handle || imported.handle != buf.handle) {
+        fprintf(stderr, "Inconsistent PRIME reimport\n");
+        exit(EXIT_FAILURE);
+    }
     struct drm_mode_map_dumb map = {.handle = buf.handle};
     control(fd, DRM_IOCTL_MODE_MAP_DUMB, &map);
     if (buf.pitch < buf.width * 4 || buf.pitch % 4 || buf.size < (uint64_t)buf.pitch * buf.height) {
@@ -66,9 +95,19 @@ void present_kms(const uint32_t *pixels, uint32_t side) {
         perror("mmap");
         exit(EXIT_FAILURE);
     }
-    struct drm_mode_fb_cmd fb = {.width = buf.width, .height = buf.height, .pitch = buf.pitch,
-                                 .bpp = 32, .depth = 24, .handle = buf.handle};
-    control(fd, DRM_IOCTL_MODE_ADDFB, &fb);
+    uint8_t *alias = mmap(NULL, buf.size, PROT_READ, MAP_SHARED, shared.fd, 0);
+    if (alias == MAP_FAILED) {
+        perror("PRIME mmap");
+        exit(EXIT_FAILURE);
+    }
+    close(shared.fd);
+    struct drm_mode_fb_cmd2 fb = {
+        .width = buf.width, .height = buf.height, .pixel_format = DRM_FORMAT_XRGB8888,
+        .handles = {buf.handle}, .pitches = {buf.pitch},
+    };
+    control(fd, DRM_IOCTL_MODE_ADDFB2, &fb);
+    struct drm_gem_close release = {.handle = buf.handle};
+    control(fd, DRM_IOCTL_GEM_CLOSE, &release);
     struct drm_mode_crtc crtc = {
         .set_connectors_ptr = (uintptr_t)&monitor, .count_connectors = 1, .crtc_id = controller,
         .fb_id = fb.fb_id, .mode_valid = 1, .mode = mode,
@@ -84,6 +123,10 @@ void present_kms(const uint32_t *pixels, uint32_t side) {
             uint32_t p = pixels[i] ^ i;
             row[x] = ((p & 255) << 16) | (p & 0xff00) | ((p >> 16) & 255);
         }
+    }
+    if (memcmp(alias, base, buf.size) || munmap(alias, buf.size)) {
+        fprintf(stderr, "PRIME mappings did not retain shared storage\n");
+        exit(EXIT_FAILURE);
     }
     struct drm_mode_crtc_page_flip flip = {
         .crtc_id = controller, .fb_id = fb.fb_id, .flags = DRM_MODE_PAGE_FLIP_EVENT,
@@ -105,7 +148,5 @@ void present_kms(const uint32_t *pixels, uint32_t side) {
         exit(EXIT_FAILURE);
     }
     control(fd, DRM_IOCTL_MODE_RMFB, &fb.fb_id);
-    struct drm_mode_destroy_dumb destroy = {.handle = buf.handle};
-    control(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
     close(fd);
 }

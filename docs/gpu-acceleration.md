@@ -380,3 +380,33 @@ At 4 vCPUs with VirtIO VGA and MSI-X the same Zink guest test passed
 with 2872.71 ms initialization and 2124.15 µs mean draw plus readback.
 The launcher checks the actual GL or Vulkan client exit as well as the
 shell. The one-shot vtest server terminates its renderer workers on disconnect.
+
+### PRIME and GEM sharing
+
+Sharing now preserves the exported range and access rights separately from
+the image layout. ADDFB2 validates the last visible pixel of the supplied
+plane against the view. Host tests cover reimport, reference retention,
+bad geometry, read-only aliases and mprotect. All 436 tests in seven Linux
+suites passed. The [guest fixture](../tests/alter-linux/drm.md) tests export,
+sender close, import through another open, mmap aliases, early handle close
+and presentation. Two early SMP runs failed before starting Alter when ext2
+and virtio-gpu boot messages interleaved byte by byte. The test now also
+accepts a positive interrupt counter from the running driver as evidence
+of MSI-X operation.
+
+KVM, VirtIO VGA, MSI-X, no per-syscall tracing, same 64-frame serialized
+Vulkan draw, compute and verification workload. PRIME sharing, the KMS flip
+and external display check follow the timed loop.
+
+| Backend | vCPUs | Init ms | Mean submit µs | Mean wait µs |
+| --- | ---: | ---: | ---: | ---: |
+| Lavapipe | 1 | 427.86 | 41.27 | 669.19 |
+| Venus vtest to Lavapipe | 1 | 776.12 | 26.78 | 850.77 |
+| Lavapipe | 4 | 552.79 | 331.80 | 1238.30 |
+| Venus vtest to Lavapipe | 4 | 2801.20 | 36.92 | 1038.79 |
+
+All four variants passed including the display and cleanup checks. A further
+4-vCPU launch produced only OVMF escape codes and lost its monitor connection
+during diagnostics. The successful Venus rerun recorded control queue IRQs.
+The high variance between the direct and vtest samples needs repeated trials
+and scheduler measurements. These single samples do not establish a speedup.

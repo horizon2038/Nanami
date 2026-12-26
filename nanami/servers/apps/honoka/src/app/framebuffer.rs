@@ -105,6 +105,7 @@ pub struct Framebuffer {
     merged_present: bool,
     batch_present: bool,
     gpu: Option<gpu::Surface>,
+    image: Option<gpu::display::Image>,
     gpu_failed: Cell<bool>,
 }
 
@@ -131,6 +132,7 @@ impl Framebuffer {
             merged_present: false,
             batch_present: false,
             gpu: None,
+            image: None,
             gpu_failed: Cell::new(false),
         })
     }
@@ -165,8 +167,29 @@ impl Framebuffer {
             merged_present: false,
             batch_present: false,
             gpu: Some(surface),
+            image: None,
             gpu_failed: Cell::new(false),
         }))
+    }
+
+    /// Only import the screen canvas. Scratch canvases never own scanout.
+    pub fn enable_transactions(&mut self) -> Result<u8, nanami_runtime::RequestError> {
+        use nanami_runtime::RequestError;
+        let surface = self.gpu.as_ref().ok_or(RequestError::Unsupported)?;
+        let image = gpu::display::Image::import(surface)?;
+        let full = gpu::Rect {
+            x: 0,
+            y: 0,
+            width: surface.layout.width,
+            height: surface.layout.height,
+        };
+        if let Err(error) = image.test_commit(&[full]) {
+            image.release()?;
+            return Err(error);
+        }
+        let kind = image.kind;
+        self.image = Some(image);
+        Ok(kind)
     }
 
     pub fn new_gpu_canvas(&self) -> Option<Self> {
@@ -261,7 +284,9 @@ impl Framebuffer {
     }
 
     pub fn present_batch_size(&self) -> usize {
-        if self.batch_present {
+        if let Some(image) = &self.image {
+            image.max_damage()
+        } else if self.batch_present {
             gpu::MAX_PRESENT_BATCH
         } else {
             1
@@ -320,6 +345,15 @@ impl Framebuffer {
             return Ok(());
         };
         fence(Ordering::Release);
+        if let Some(image) = &self.image {
+            let mut damage = [first; gpu::display::MAX_DAMAGE];
+            let mut count = 1;
+            for rect in clipped {
+                damage[count] = rect;
+                count += 1;
+            }
+            return self.gpu_result(image.commit(&damage[..count]).map(|_| ()));
+        }
         if let Some(surface) = &self.gpu {
             let Some(second) = clipped.next() else {
                 return self.gpu_result(gpu::present(surface, first));
@@ -803,6 +837,9 @@ pub fn parse_screen_info(detail0: Word, detail1: Word) -> ScreenInfo {
 impl Drop for Framebuffer {
     fn drop(&mut self) {
         if !self.gpu_failed.get() {
+            if let Some(image) = self.image.take() {
+                let _ = image.release();
+            }
             if let Some(surface) = &self.gpu {
                 let _ = gpu::destroy(surface);
             }

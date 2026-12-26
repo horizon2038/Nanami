@@ -196,7 +196,24 @@ pub fn prepare_framebuffer(display_port: Word) -> Result<Framebuffer, nanami_run
     let batch_present = capabilities & nanami_client::gfx::DISPLAY_CAP_GPU_PRESENT_BATCH != 0;
     if capabilities & nanami_client::gfx::DISPLAY_CAP_GPU_INTERFACE != 0 {
         match Framebuffer::try_gpu(display_port, screen) {
-            Ok(Some(framebuffer)) => {
+            Ok(Some(mut framebuffer)) => {
+                if capabilities & nanami_client::gfx::DISPLAY_CAP_TRANSACTIONS != 0 {
+                    match framebuffer.enable_transactions() {
+                        Ok(kind) => {
+                            use nanami_client::gpu::display;
+                            let name = match kind {
+                                display::FRAMEBUFFER => "framebuffer",
+                                display::VIRTUAL => "virtual",
+                                display::NATIVE => "native",
+                                _ => "unknown",
+                            };
+                            nanami_runtime::println!("[honoka] display transactions ready kind={}", name);
+                        }
+                        Err(error) => nanami_runtime::println!(
+                            "[honoka] display transaction setup failed: {}", error
+                        ),
+                    }
+                }
                 nanami_runtime::println!("[honoka] GPU surface ready (shared CPU/GPU canvas)");
                 return Ok(framebuffer.with_present_modes(merged_present, batch_present));
             }

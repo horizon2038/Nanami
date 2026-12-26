@@ -26,6 +26,8 @@ impl Drop for Memory {
 }
 #[derive(Default)]
 pub struct Fake {
+    pub display_layout: Option<Layout>,
+    pub display_owner: Word,
     pub accelerated: Word,
     pub fills: usize,
     pub copies: usize,
@@ -88,6 +90,24 @@ pub fn release_if_owned(address: Word, bytes: Word) -> bool {
     })
 }
 impl Backend for Fake {
+    fn display(&self) -> Result<provider::Display, RequestError> {
+        use nanami_uapi::gfx::display::transaction::*;
+        Ok(provider::Display {
+            info: DisplayInfo {
+                kind: FRAMEBUFFER,
+                max_damage: if self.batch_supported {
+                    MAX_DAMAGE as u8
+                } else {
+                    1
+                },
+                features: DAMAGE_TRACKING,
+            },
+            layout: self
+                .display_layout
+                .unwrap_or_else(|| Layout::new(80, 40, 384).unwrap()),
+            owner: self.display_owner,
+        })
+    }
     fn owner_alive(&mut self, owner: Word) -> Result<bool, RequestError> {
         Ok(!self.dead_owners.contains(&owner))
     }
@@ -164,7 +184,10 @@ impl Fake {
     }
 }
 pub fn call(code: Word, args: [Word; 4], words: u8) -> Result<(Word, Word, Word), RequestError> {
+    use nanami_uapi::gfx::display::transaction::*;
     let expected = match code {
+        GET_DISPLAY_INFO | ENUMERATE_MODES | GET_SUPPORTED_FORMATS | RELEASE_IMAGE => 2,
+        IMPORT_IMAGE | TEST_COMMIT | COMMIT => 5,
         GET_INFO => 1,
         CREATE | PRESENT => 4,
         DESTROY => 2,

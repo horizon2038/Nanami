@@ -752,13 +752,20 @@ fn sparse_motion_uses_one_batch_for_software_and_vblank_scanout() {
     let sparse = PRESENTED.with(|rects| std::mem::take(&mut *rects.borrow_mut()));
     assert_eq!(sparse.len(), 2);
 
-    for vblank in [false, true] {
+    for (vblank, transactions) in [(false, false), (true, false), (false, true), (true, true)] {
         gpu_mock::reset();
-        gpu_mock::FAKE.with(|fake| fake.borrow_mut().batch_supported = true);
-        let fb = framebuffer::Framebuffer::try_gpu(1, gpu_screen())
+        gpu_mock::FAKE.with_borrow_mut(|fake| {
+            fake.batch_supported = true;
+            let screen = gpu_screen();
+            fake.display_layout = gpu::Layout::new(screen.width, screen.height, screen.stride_bytes);
+        });
+        let mut fb = framebuffer::Framebuffer::try_gpu(1, gpu_screen())
             .unwrap()
             .unwrap()
             .with_present_modes(vblank, true);
+        if transactions {
+            fb.enable_transactions().unwrap();
+        }
         let mut software = setup_framebuffer(fb);
         gpu_mock::FAKE.with(|fake| fake.borrow_mut().calls.clear());
         software.process_input(event());
@@ -766,7 +773,8 @@ fn sparse_motion_uses_one_batch_for_software_and_vblank_scanout() {
         gpu_mock::FAKE.with(|fake| {
             let fake = fake.borrow();
             assert_eq!(fake.calls.len(), 1);
-            assert_eq!(fake.calls[0].0, gpu::PRESENT_BATCH);
+            let operation = if transactions { gpu::display::COMMIT } else { gpu::PRESENT_BATCH };
+            assert_eq!(fake.calls[0].0, operation);
             let expected: Vec<_> = sparse.iter().map(|rect| gpu::Rect {
                 x: rect.x as Word,
                 y: rect.y as Word,

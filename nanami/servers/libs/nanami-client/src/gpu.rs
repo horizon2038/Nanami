@@ -121,3 +121,6 @@ pub fn present_batch(surface: &Surface, rects: &[Rect]) -> Result<(), RequestErr
     request(surface.port, PRESENT_BATCH, args, 5)?;
     Ok(())
 }
+
+#[path = "gpu/display.rs"]
+pub mod display;

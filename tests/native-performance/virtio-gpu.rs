@@ -889,3 +889,81 @@ fn pci_capability_validation_and_notification_bounds_use_advertised_offsets() {
     });
     assert!(transport_pci::capabilities(1, address).is_err());
 }
+
+#[test]
+fn transaction_test_never_touches_the_queue_and_commit_releases_after_flush() {
+    use nanami_uapi::gfx::display::transaction as tx;
+    let mut display = display();
+    let layout = display.layout;
+    let mut service = Service::default();
+    let geometry = layout.width | (layout.height << 32);
+    let (buffer, local) = service
+        .request(
+            42,
+            CREATE,
+            [geometry, layout.stride, FORMAT_XRGB8888, 0],
+            &mut display,
+        )
+        .unwrap();
+    let (image, _) = service
+        .request(
+            42,
+            tx::IMPORT_IMAGE,
+            [buffer, tx::XRGB8888 as Word, 0, 0],
+            &mut display,
+        )
+        .unwrap();
+    let damage = Rect {
+        x: 0,
+        y: 0,
+        width: 1,
+        height: 1,
+    };
+    let args = [image, damage.packed(layout).unwrap(), 0, 0];
+    let before = model(|m| m.commands.len());
+    assert_eq!(
+        service.request(42, tx::TEST_COMMIT, args, &mut display),
+        Ok((0, 0))
+    );
+    assert_eq!(model(|m| m.commands.len()), before);
+    assert_eq!(model(|m| m.active), 0);
+    for sequence in 1..=2 {
+        let color = 0xaabb00 + sequence as u32;
+        // The allocation's shared CPU mapping is live until explicit release.
+        unsafe {
+            (local as *mut u32).write(color);
+        }
+        assert_eq!(
+            service.request(42, tx::COMMIT, args, &mut display),
+            Ok((sequence, sequence))
+        );
+        model(|m| {
+            assert_eq!(wire::read32(&m.screen, 0), color);
+            assert_eq!(
+                *m.transfers.last().unwrap(),
+                if sequence == 1 { full(layout) } else { damage }
+            );
+        });
+    }
+    service
+        .request(42, DESTROY, [buffer, 0, 0, 0], &mut display)
+        .unwrap();
+    // Drop the peer mapping first. request_mapping_release in this model
+    // represents the server unpin, which must always follow DETACH.
+    model(|m| {
+        let memory = m.memory.iter_mut().find(|item| item.local == local).unwrap();
+        assert_eq!(memory.refs, 2);
+        memory.refs -= 1;
+    });
+    assert_eq!(
+        service.request(42, tx::COMMIT, args, &mut display),
+        Ok((3, 3))
+    );
+    assert_ne!(model(|m| m.active), 0);
+    service
+        .request(42, tx::RELEASE_IMAGE, [image, 0, 0, 0], &mut display)
+        .unwrap();
+    assert_eq!(model(|m| m.active), 0);
+    display.queue.reset().unwrap();
+    assert_eq!(model(|m| m.memory.len()), 0);
+}

@@ -69,7 +69,8 @@ fn legacy(
         )),
         // Native virtio scanout is not a hardware vblank subscription or 3D GPU.
         gfx::DISPLAY_SERVICE_REQUEST_GET_CAPABILITIES => Ok((
-            gfx::DISPLAY_CAP_NATIVE_SCANOUT | gfx::DISPLAY_CAP_GPU_INTERFACE,
+            gfx::DISPLAY_CAP_NATIVE_SCANOUT | gfx::DISPLAY_CAP_GPU_INTERFACE
+                | gfx::DISPLAY_CAP_TRANSACTIONS,
             0,
         )),
         gfx::DISPLAY_SERVICE_REQUEST_PREPARE_SHARED_FRAMEBUFFER => {

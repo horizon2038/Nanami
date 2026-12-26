@@ -349,3 +349,115 @@ fn offscreen_measurement_requires_a_clock_before_allocating() {
         assert!(fake.borrow().calls.iter().all(|call| call.0 == GET_INFO));
     });
 }
+
+#[test]
+fn display_discovery_and_test_commit_are_side_effect_free() {
+    mock::reset();
+    mock::FAKE.with_borrow_mut(|fake| fake.batch_supported = true);
+    let surface = surface();
+    let info = display::info(surface.port).unwrap();
+    assert_eq!(info.kind, display::FRAMEBUFFER);
+    assert_eq!(info.features, display::DAMAGE_TRACKING);
+    assert_eq!(info.max_damage, 3);
+    let mode = display::mode(surface.port, 0).unwrap().unwrap();
+    assert_eq!((mode.width, mode.height, mode.stride_bytes), (80, 40, 384));
+    assert_eq!(mode.refresh_millihz, 0);
+    assert_eq!(display::mode(surface.port, 1).unwrap(), None);
+    assert_eq!(
+        display::format(surface.port, 0).unwrap(),
+        Some((display::XRGB8888, 0))
+    );
+    assert_eq!(display::format(surface.port, 1).unwrap(), None);
+    let image = display::Image::import(&surface).unwrap();
+    let damage = [rect(0, 0, 1, 1), rect(79, 39, 1, 1)];
+    image.test_commit(&damage).unwrap();
+    mock::FAKE.with_borrow(|fake| assert_eq!(fake.presents, 0));
+    mock::FAKE.with_borrow_mut(|fake| fake.display_owner = 7);
+    assert!(image.commit(&damage).is_err());
+    mock::FAKE.with_borrow_mut(|fake| fake.display_owner = 42);
+    let done = image.commit(&damage).unwrap();
+    assert_eq!((done.presented, done.released), (1, 1));
+    mock::FAKE.with_borrow(|fake| {
+        assert_eq!(fake.presents, 1);
+        assert_eq!(fake.batches, [damage]);
+    });
+    image.release().unwrap();
+    destroy(&surface).unwrap();
+}
+
+#[test]
+fn display_retains_an_import_after_surface_close_and_rejects_stale_names() {
+    mock::reset();
+    let surface = surface();
+    let image = display::Image::import(&surface).unwrap();
+    assert!(display::Image::import(&surface).is_err());
+    let damage = [rect(0, 0, 80, 40)];
+    fill(&surface, damage[0], 0x123456).unwrap();
+    destroy(&surface).unwrap();
+    assert!(present(&surface, damage[0]).is_err());
+    mock::caller(10);
+    assert!(image.test_commit(&damage).is_err());
+    assert!(image.commit(&damage).is_err());
+    mock::caller(42);
+    image.commit(&damage).unwrap();
+    let stale = mock::FAKE.with_borrow(|fake| {
+        assert_eq!(&fake.presented[..4], &0x123456u32.to_le_bytes());
+        fake.calls.last().unwrap().1
+    });
+    image.release().unwrap();
+    assert!(!mock::release_if_owned(
+        surface.address,
+        surface.layout.bytes
+    ));
+    let other = create(20, surface.layout, 0).unwrap();
+    let other_image = display::Image::import(&other).unwrap();
+    assert_ne!(mock::call(display::COMMIT, stale, 5).unwrap().0, 0);
+    other_image.release().unwrap();
+    destroy(&other).unwrap();
+}
+
+#[test]
+fn display_rejects_bad_wire_data_without_advancing_completion() {
+    mock::reset();
+    let surface = surface();
+    let bad = create(20, Layout::new(79, 40, 384).unwrap(), 0).unwrap();
+    for args in [
+        [bad.id, display::XRGB8888 as Word, 0, 0],
+        [surface.id, display::XBGR8888 as Word, 0, 0],
+        [surface.id, display::XRGB8888 as Word, 1, 0],
+        [surface.id, display::XRGB8888 as Word, 0, 1],
+    ] {
+        assert_ne!(mock::call(display::IMPORT_IMAGE, args, 5).unwrap().0, 0);
+    }
+    assert_ne!(
+        mock::call(display::GET_DISPLAY_INFO, [2, 0, 0, 0], 2)
+            .unwrap()
+            .0,
+        0
+    );
+    let image = display::Image::import(&surface).unwrap();
+    let damage = [rect(1, 1, 5, 5)];
+    image.test_commit(&damage).unwrap();
+    let [id, packed, _, _] = mock::FAKE.with_borrow(|fake| fake.calls.last().unwrap().1);
+    for fields in [
+        [id, 0, 0, 0],
+        [id, packed, packed, 0],
+        [id, 0, packed, 0],
+        [id, packed | 0xffff, 0, 0],
+    ] {
+        for code in [display::TEST_COMMIT, display::COMMIT] {
+            assert_ne!(mock::call(code, fields, 5).unwrap().0, 0);
+        }
+    }
+    mock::FAKE.with_borrow_mut(|fake| {
+        assert_eq!(fake.presents, 0);
+        fake.fail_work = true;
+    });
+    assert!(image.commit(&damage).is_err());
+    mock::FAKE.with_borrow_mut(|fake| fake.fail_work = false);
+    assert_eq!(image.commit(&damage).unwrap().presented, 1);
+    assert_eq!(image.commit(&damage).unwrap().presented, 2);
+    image.release().unwrap();
+    destroy(&bad).unwrap();
+    destroy(&surface).unwrap();
+}

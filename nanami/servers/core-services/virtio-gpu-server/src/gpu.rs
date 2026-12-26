@@ -92,6 +92,19 @@ impl<T: Transport> Display<T> {
     }
 }
 impl<T: Transport> Backend for Display<T> {
+    fn display(&self) -> Result<nanami_gpu::Display, RequestError> {
+        use nanami_gpu::transaction::*;
+        self.queue.ensure_healthy()?;
+        Ok(nanami_gpu::Display {
+            info: DisplayInfo {
+                kind: VIRTUAL,
+                max_damage: 1,
+                features: DAMAGE_TRACKING,
+            },
+            layout: self.layout,
+            owner: self.owner,
+        })
+    }
     fn owner_alive(&mut self, owner: Word) -> Result<bool, RequestError> {
         nanami_runtime::request_process_alive(owner)
     }

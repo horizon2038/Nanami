@@ -277,6 +277,7 @@ impl Scanout {
         let mut flags = DISPLAY_CAP_NATIVE_SCANOUT
             | DISPLAY_CAP_VBLANK_FLIP
             | DISPLAY_CAP_GPU_INTERFACE
+            | DISPLAY_CAP_TRANSACTIONS
             | DISPLAY_CAP_GPU_PRESENT_BATCH;
         if let Some(output) = &self.output {
             flags |= DISPLAY_CAP_CONNECTOR_INFO;

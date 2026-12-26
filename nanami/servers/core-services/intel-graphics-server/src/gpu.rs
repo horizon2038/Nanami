@@ -6,6 +6,23 @@ pub struct Adapter<'a> {
     pub shared: &'a mut Shared,
 }
 impl Backend for Adapter<'_> {
+    fn display(&self) -> Result<nanami_gpu::Display, RequestError> {
+        use nanami_gpu::transaction::*;
+        self.display.ensure_healthy()?;
+        let mode = self.display.mode;
+        let layout = Layout::new(mode.width, mode.height, mode.stride)
+            .filter(|layout| layout.stride == mode.stride)
+            .ok_or(RequestError::Unsupported)?;
+        Ok(nanami_gpu::Display {
+            info: DisplayInfo {
+                kind: NATIVE,
+                max_damage: MAX_DAMAGE as u8,
+                features: DAMAGE_TRACKING | PAGE_FLIP,
+            },
+            layout,
+            owner: self.shared.owner,
+        })
+    }
     fn owner_alive(&mut self, owner: Word) -> Result<bool, RequestError> {
         nanami_runtime::request_process_alive(owner)
     }

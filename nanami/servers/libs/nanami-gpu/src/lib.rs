@@ -2,7 +2,11 @@
 //! Validated provider-side GPU protocol, shared by hardware and software backends.
 use core::sync::atomic::{fence, Ordering};
 use nanami_runtime::{RequestError, Word};
+pub use nanami_uapi::gfx::display::transaction;
 pub use nanami_uapi::gpu::*;
+#[path = "display.rs"]
+mod display;
+pub use display::Display;
 const MAX_BUFFERS: usize = 16;
 const MAX_TOTAL_BYTES: Word = 128 * 1024 * 1024;
 
@@ -22,6 +26,9 @@ pub struct Buffer {
 
 pub trait Backend {
     fn owner_alive(&mut self, owner: Word) -> Result<bool, RequestError>;
+    fn display(&self) -> Result<Display, RequestError> {
+        Err(RequestError::Unsupported)
+    }
     fn supported(&self) -> Word {
         CAP_ALL
     }
@@ -88,8 +95,16 @@ pub fn cpu_copy(source: Buffer, destination: Buffer, from: Rect, x: Word, y: Wor
     fence(Ordering::Release);
 }
 
+#[derive(Clone, Copy)]
+struct Slot {
+    buffer: Buffer,
+    image: Option<Word>,
+    closed: bool,
+}
+
 pub struct Service {
-    buffers: [Option<Buffer>; MAX_BUFFERS],
+    buffers: [Option<Slot>; MAX_BUFFERS],
+    presented: Word,
     next_id: Word,
     bytes: Word,
 }
@@ -98,27 +113,42 @@ impl Default for Service {
         Self {
             buffers: [None; MAX_BUFFERS],
             next_id: 1,
+            presented: 0,
             bytes: 0,
         }
     }
 }
 impl Service {
     fn buffer(&self, owner: Word, id: Word) -> Result<Buffer, RequestError> {
-        let buffer = self
+        let index = self.buffer_index(owner, id)?;
+        Ok(self.buffers[index].unwrap().buffer)
+    }
+
+    fn buffer_index(&self, owner: Word, id: Word) -> Result<usize, RequestError> {
+        let index = self
             .buffers
             .iter()
-            .flatten()
-            .find(|buffer| buffer.id == id)
+            .position(|entry| entry.is_some_and(|slot| !slot.closed && slot.buffer.id == id))
             .ok_or(RequestError::InvalidArgument)?;
-        if buffer.owner != owner {
+        if self.buffers[index].unwrap().buffer.owner != owner {
             return Err(RequestError::Status(
                 nanami_runtime::OS_RESPONSE_PERMISSION_DENIED,
             ));
         }
-        Ok(*buffer)
+        Ok(index)
     }
+
+    fn retire(&mut self, index: usize, backend: &mut impl Backend) -> Result<(), RequestError> {
+        // Invalidate both names first. Uncertain backing stays charged.
+        let buffer = self.buffers[index].take().unwrap().buffer;
+        backend.release(buffer)?;
+        self.bytes -= buffer.layout.bytes;
+        Ok(())
+    }
+
     pub fn handles(code: Word) -> bool {
         (GET_INFO..=PRESENT_BATCH).contains(&code)
+            || (transaction::GET_DISPLAY_INFO..=transaction::WAIT_VBLANK).contains(&code)
     }
     pub fn request(
         &mut self,
@@ -131,6 +161,9 @@ impl Service {
             return Err(RequestError::InvalidArgument);
         }
         match code {
+            transaction::GET_DISPLAY_INFO..=transaction::WAIT_VBLANK => {
+                self.display_request(owner, code, args, backend)
+            }
             GET_INFO => {
                 if args != [0; 4] {
                     return Err(RequestError::InvalidArgument);
@@ -152,13 +185,10 @@ impl Service {
                 {
                     // Only allocation pressure queries Alpha, never drawing.
                     // Failed liveness/cleanup checks retain backing and quota.
-                    for entry in &mut self.buffers {
-                        if let Some(buffer) = *entry {
-                            if matches!(backend.owner_alive(buffer.owner), Ok(false)) {
-                                *entry = None;
-                                if backend.release(buffer).is_ok() {
-                                    self.bytes -= buffer.layout.bytes;
-                                }
+                    for index in 0..MAX_BUFFERS {
+                        if let Some(slot) = self.buffers[index] {
+                            if matches!(backend.owner_alive(slot.buffer.owner), Ok(false)) {
+                                let _ = self.retire(index, backend);
                             }
                         }
                     }
@@ -174,11 +204,15 @@ impl Service {
                 let allocation = backend.allocate(owner, layout)?;
                 let id = self.next_id;
                 self.next_id += 1;
-                self.buffers[index] = Some(Buffer {
-                    owner,
-                    id,
-                    layout,
-                    allocation,
+                self.buffers[index] = Some(Slot {
+                    buffer: Buffer {
+                        owner,
+                        id,
+                        layout,
+                        allocation,
+                    },
+                    image: None,
+                    closed: false,
                 });
                 self.bytes += layout.bytes;
                 Ok((id, allocation.peer))
@@ -187,17 +221,13 @@ impl Service {
                 if args[1..] != [0; 3] {
                     return Err(RequestError::InvalidArgument);
                 }
-                let buffer = self.buffer(owner, args[0])?;
-                let index = self
-                    .buffers
-                    .iter()
-                    .position(|entry| entry.is_some_and(|value| value.id == buffer.id))
-                    .unwrap();
-                self.buffers[index] = None;
-                // Retire the handle even if cleanup fails part-way through.
-                // Keep its quota charged and backing pinned on uncertainty.
-                backend.release(buffer)?;
-                self.bytes -= buffer.layout.bytes;
+                let index = self.buffer_index(owner, args[0])?;
+                let slot = self.buffers[index].as_mut().unwrap();
+                if slot.image.is_some() {
+                    slot.closed = true;
+                } else {
+                    self.retire(index, backend)?;
+                }
                 Ok((0, 0))
             }
             FILL | PRESENT => {

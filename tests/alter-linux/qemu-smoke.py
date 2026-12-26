@@ -17,6 +17,9 @@ ALTER_IMAGE_NAME_MAX = 24
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--image", type=pathlib.Path, required=True)
 parser.add_argument("--smp", type=int, default=4)
+parser.add_argument("--accel", choices=("tcg", "kvm"), default="tcg")
+parser.add_argument("--expect-display-transactions", action="store_true",
+                    help="require Honoka to validate an imported display image and finish its initial frame")
 parser.add_argument("--memory-mib", type=int, default=4096,
                     help="guest RAM size for memory-pressure fixtures")
 parser.add_argument("--timeout", type=float, default=120, help="guest milestone timeout in seconds")
@@ -119,7 +122,8 @@ shutil.copyfile(firmware / "OVMF_VARS.fd", logs / "OVMF_VARS.fd")
 serial = logs / "serial.log"
 print(f"Test logs: {logs}", flush=True)
 command = [
-    "qemu-system-x86_64", "-machine", "hpet=on", "-cpu", "max", "-smp", str(args.smp),
+    "qemu-system-x86_64", "-machine", "hpet=on", "-accel", args.accel,
+    "-cpu", "host" if args.accel == "kvm" else "max", "-smp", str(args.smp),
     "-m", str(args.memory_mib), "-display", "none", "-serial", f"file:{serial}",
     "-monitor", "stdio",
     *(["-netdev", "user,id=net0" + ("" if args.internet else ",restrict=on"), "-device",
@@ -178,6 +182,12 @@ with (logs / "qemu.log").open("w") as diagnostics:
         # Let the initial shell window become focused before typing.
         time.sleep(2)
         monitor = process.stdin
+        if args.expect_display_transactions:
+            text = serial.read_text(errors="replace")
+            kind = "virtual" if args.gpu == "virtio" and not args.virtio_gpu_iommu else "framebuffer"
+            if f"display transactions ready kind={kind}" not in text or "initial render done" not in text:
+                raise RuntimeError("Honoka did not initialize display transactions and render")
+            print(f"PASS {kind} display transactions (smp={args.smp})", flush=True)
         if args.expect_framebuffer:
             text = serial.read_text(errors="replace")
             startups = re.findall(r"spawned \./bin/fb-server pid=\d+", text)
@@ -382,6 +392,10 @@ with (logs / "qemu.log").open("w") as diagnostics:
             time.sleep(1)
             print(f"UI stress finished; inspect scroll-up.png, scroll-bottom.png, screen.png (smp={args.smp})", flush=True)
         send(f"screendump {logs / 'screen.png'} -f png")
+        if args.expect_display_transactions:
+            text = serial.read_text(errors="replace")
+            if "display present failed" in text or "controlq failed" in text:
+                raise RuntimeError("Display commit failed during guest activity")
     finally:
         if monitor is not None:
             try:

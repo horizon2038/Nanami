@@ -1361,3 +1361,52 @@ ms per verified frame include CPU verification. One boot per row.
 On this CPU renderer, eliminating repeated GL maps did not yield a
 consistent gain over immediate reads. Keep the direct readback path
 and retain the comparative test as an opt-in workload.
+
+### Two simultaneous Vulkan clients
+
+The direct Linux host control passed two independent llvmpipe devices
+and 128 frames per pass. The two serial passes took 315.839 and
+317.771 ms. The intervening parallel passes took 158.592 and 170.827 ms.
+Both devices are initialized and warmed up before timing. Each process
+checks its own background, triangle, transfer and compute results.
+Next run the same exercise through one shared Venus worker.
+
+Both clients successfully shared a Linux Venus session with separate
+render opens. Each verified 256 timed frames plus warmup. The launcher
+and both children exited zero in four boots. Milliseconds per 128-frame
+pass including two start/done handshakes, CPU verification and waits.
+The profile adds clock reads around control requests in the worker.
+
+| vCPUs | Profile | Serial ms | Concurrent ms | Worker submits |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | off | 150.392 / 149.719 | 150.784 / 149.085 | |
+| 4 | off | 444.137 / 443.791 | 115.962 / 128.903 | |
+| 1 | on | 151.823 / 152.796 | 152.277 / 154.777 | 73 |
+| 4 | on | 426.266 / 435.239 | 119.282 / 122.526 | 311 |
+
+One-vCPU passes are similar. Four-vCPU serial runs are much slower
+than one-vCPU serial runs, so the large within-guest ratio overstates
+total scalability. Comparing concurrent passes across CPU counts gives
+about 1.23x without profiling. Both profiled sessions allocated 10 blobs
+and requested 4 control fences. The one- and four-vCPU traces each
+reported syscall 203 as unsupported. Mesa's Zen detection attempts
+per-CPU affinity. Check compatibility with Alter's virtual scheduler
+and repeat before drawing conclusions about placement or performance.
+
+### Scheduler ABI and Mesa
+
+The Mesa 26.0.3 util/u_cpu_detect.c Zen path tries to bind the current
+thread while enumerating CPUs. Follow the Linux
+[affinity mask intersection rules](https://man7.org/linux/man-pages/man2/sched_setaffinity.2.html)
+in the existing singleton virtual CPU namespace. A mask including the
+one available CPU already describes the task's placement. Reject masks
+excluding that CPU, unreadable masks and unknown target tasks. Changing
+physical placement would require a different scheduler contract.
+
+The 39 Linux clock and identity host checks passed. UTD memory and
+the parallel Vulkan fixture passed on one and four vCPUs, without
+unsupported syscalls in the launch logs. The unprofiled one-vCPU pass
+times in ms were 137.683/138.925 serial and 142.386/138.545 parallel.
+Four vCPUs measured 142.053/141.400 and 136.008/132.200 respectively.
+Serial time varied substantially from the previous image. These results
+alone cannot attribute a speed improvement to the affinity change.

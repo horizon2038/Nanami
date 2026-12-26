@@ -149,6 +149,16 @@ concurrently, so do not add their timings. The optional `--lp-threads N`
 sets LP_NUM_THREADS only for a profiling run. Compare with an unprofiled
 run on the same device at the same CPU count.
 
+## Parallel Vulkan clients
+
+Run `vk-check lvp multi` on Linux, or use `--venus-drm multi` on a
+graphics image. Add `--venus-profile` for worker counters. The launcher
+forks before loader startup. A pair of sockets gates the two clients
+after warmup. Both clients retain their Vulkan objects across serial,
+parallel, parallel and serial passes of 64 frames each. The per-pass
+wall time covers 128 image and compute checks. The harness requires
+successful exit of the parent and two distinct children.
+
 ## Comparing Zink readback paths
 
 Use `--venus-drm zink-pbo` on the staged guest or run

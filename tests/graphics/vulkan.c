@@ -117,14 +117,14 @@ static void barrier(VkCommandBuffer cmd, VkPipelineStageFlags source, VkAccessFl
     vkCmdPipelineBarrier(cmd, source, target, 0, 1, &b, 0, NULL, 0, NULL);
 }
 
-static void verify(const uint32_t *pixels, VkFormat format) {
-    uint32_t red = format == VK_FORMAT_B8G8R8A8_UNORM ? 0xffff0000 : 0xff0000ff;
+static void verify(const uint32_t *pixels, VkFormat format, unsigned client) {
+    uint32_t background = ((format == VK_FORMAT_B8G8R8A8_UNORM) != (client != 0)) ? 0xffff0000 : 0xff0000ff;
     for (unsigned i = 0; i < SIDE * SIDE; ++i) {
         unsigned sum = i % SIDE + i / SIDE + 1;
         if (sum == SIDE) {
             continue; // Ignore the rasterization edge.
         }
-        uint32_t expected = sum < SIDE ? 0xff00ff00 : red;
+        uint32_t expected = sum < SIDE ? 0xff00ff00 : background;
         if ((pixels[i] ^ i) != expected) {
             fprintf(stderr, "Pixel %u expected %#x after compute, got %#x\n", i, expected ^ i, pixels[i]);
             exit(EXIT_FAILURE);
@@ -191,7 +191,15 @@ static VkPhysicalDevice select_device(VkInstance instance, const char *target) {
     exit(EXIT_FAILURE);
 }
 
+#include "multi.h"
+
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[2], "multi"))
+        return multi(argv);
+    return render(argc, argv, 0, -1);
+}
+
+static int render(int argc, char **argv, unsigned client, int gate) {
     int dri3 = argc == 3 && !strcmp(argv[2], "dri3");
     int xfce = argc == 3 && !strcmp(argv[2], "xfce");
     int x11 = xfce || (argc == 3 && !strcmp(argv[2], "x11"));
@@ -200,7 +208,7 @@ int main(int argc, char **argv) {
     int atomic = argc == 3 && !strcmp(argv[2], "atomic");
     int kms = argc == 3 && !strcmp(argv[2], "kms");
     if (argc != 2 && !swap && !kms && !gbm && !dri3 && !atomic) {
-        fprintf(stderr, "Usage: %s lvp|venus-lvp|intel|venus-intel [kms|gbm|swap|x11|dri3|atomic|xfce]\n", argv[0]);
+        fprintf(stderr, "Usage: %s lvp|venus-lvp|intel|venus-intel [kms|gbm|swap|x11|dri3|atomic|xfce|multi]\n", argv[0]);
         return 2;
     }
     uint64_t start = now_ns();
@@ -355,7 +363,7 @@ int main(int argc, char **argv) {
         vkCmdBeginRenderPass(cmd, &(VkRenderPassBeginInfo){
             .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .framebuffer = framebuffer,
             .renderPass = pass, .renderArea.extent = {SIDE, SIDE}, .clearValueCount = 1,
-            .pClearValues = &(VkClearValue){.color.float32 = {1, 0, 0, 1}},
+            .pClearValues = &(VkClearValue){.color.float32 = {!client, 0, client, 1}},
         }, VK_SUBPASS_CONTENTS_INLINE);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw);
         vkCmdDraw(cmd, 3, 1, 0, 0);
@@ -395,7 +403,10 @@ int main(int argc, char **argv) {
     VkFence fence;
     VK(vkCreateFence(device, &(VkFenceCreateInfo){.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}, NULL, &fence));
     uint64_t submit_ns = 0, wait_ns = 0, acquire_ns = 0, present_ns = 0;
-    for (unsigned i = 0; i <= FRAMES; ++i) {
+    unsigned measured = gate >= 0 ? PASSES * FRAMES : FRAMES;
+    for (unsigned i = 0; i <= measured; ++i) {
+        if (gate >= 0 && i % FRAMES == 1)
+            exchange(gate, 'S', 0);
         // A skipped submission must not pass on the previous frame's bytes.
         memset(mapping, 0, BYTES);
         VK(vkResetFences(device, 1, &fence));
@@ -417,7 +428,12 @@ int main(int argc, char **argv) {
         uint64_t submitted = now_ns();
         VK(vkWaitForFences(device, 1, &fence, VK_TRUE, 10000000000ULL));
         uint64_t completed = now_ns();
-        verify(mapping, format);
+        verify(mapping, format, client);
+        if (gate >= 0 && i % FRAMES == 0) {
+            exchange(gate, i ? 'D' : 'R', 1);
+            if (i == measured)
+                exchange(gate, 'X', 0);
+        }
         if (swap) {
             uint64_t presenting = now_ns();
             VK(vkQueuePresentKHR(queue, &(VkPresentInfoKHR){
@@ -447,7 +463,7 @@ int main(int argc, char **argv) {
     }
     printf("PASS triangle+compute backend=%s frames=%d init-ns=%" PRIu64
            " submit-mean-ns=%" PRIu64 " fence-mean-ns=%" PRIu64 "\n",
-           argv[1], FRAMES, ready - start, submit_ns / FRAMES, wait_ns / FRAMES);
+           argv[1], measured, ready - start, submit_ns / measured, wait_ns / measured);
     vkDestroyFence(device, fence, NULL);
     vkDestroyCommandPool(device, commands, NULL);
     vkDestroyPipeline(device, compute, NULL);

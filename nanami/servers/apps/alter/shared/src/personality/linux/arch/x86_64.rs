@@ -163,6 +163,7 @@ pub const SYS_ARCH_PRCTL: Word = 158;
 pub const SYS_GETTID: Word = 186;
 pub const SYS_TIME: Word = 201;
 pub const SYS_FUTEX: Word = 202;
+pub const SYS_SCHED_SETAFFINITY: Word = 203;
 pub const SYS_SCHED_GETAFFINITY: Word = 204;
 pub const SYS_GETDENTS64: Word = 217;
 pub const SYS_SET_TID_ADDRESS: Word = 218;

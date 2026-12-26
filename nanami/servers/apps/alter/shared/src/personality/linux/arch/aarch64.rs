@@ -86,6 +86,7 @@ pub const SYS_EVENTFD: Word = 0x1_001b;
 pub const SYS_EPOLL_CREATE: Word = 0x1_001c;
 pub const SYS_EPOLL_WAIT: Word = 0x1_001d;
 pub const SYS_CLOCK_NANOSLEEP: Word = 115;
+pub const SYS_SCHED_SETAFFINITY: Word = 122;
 pub const SYS_SCHED_GETAFFINITY: Word = 123;
 pub const SYS_SCHED_YIELD: Word = 124;
 pub const SYS_SCHED_SETPARAM: Word = 118;

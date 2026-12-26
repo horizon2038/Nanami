@@ -885,3 +885,22 @@ use guest_records::*;
 #[allow(dead_code)]
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/fixed_abi.rs"]
 mod fixed_abi;
+
+#[test]
+fn scheduler_intersects_requested_cpus_with_the_guest_mask() {
+    let mut r = runtime(1_000_000);
+    let mut mask = [0u8; 8];
+    r.posix_shm = mask.as_mut_ptr() as Word;
+    assert_eq!(sys_sched_setaffinity(&mut r, 1, 0, 0, 1), Err(EINVAL));
+    assert_eq!(sys_sched_setaffinity(&mut r, 1, 0, 8, 0), Err(EFAULT));
+    assert_eq!(sys_sched_setaffinity(&mut r, 1, 0, 8, 1), Err(EINVAL));
+    mask[0] = 2;
+    assert_eq!(sys_sched_setaffinity(&mut r, 1, 1, 1, 1), Err(EINVAL));
+    mask[0] = 1;
+    assert_eq!(sys_sched_setaffinity(&mut r, 1, 0, 1, 1), Ok(0));
+    mask.fill(0xff);
+    assert_eq!(sys_sched_setaffinity(&mut r, 1, 2, 128, 1), Ok(0));
+    assert_eq!(sys_sched_setaffinity(&mut r, 1, 99, 128, 1), Err(ESRCH));
+    FAKE.with(|f| f.borrow_mut().read_error = true);
+    assert_eq!(sys_sched_setaffinity(&mut r, 1, 0, 8, 1), Err(EFAULT));
+}

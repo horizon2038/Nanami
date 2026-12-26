@@ -1263,3 +1263,27 @@ or bind a complete range publishes no partial object. Driver suites
 passed 25 command-stream and 46 Intel cases, including independent page
 walks across all levels, overlap, quota, rebind and overflow. The
 x86-64 image built successfully. Real Intel execution remains unverified.
+
+### Linux Zink X11 windows
+
+Use EGL to select an X visual, create the window and swap the actual
+back buffer. Require OpenGL 3.3 core and check the Zink renderer, Mesa
+llvmpipe and the expected presence or absence of Venus. Keep glReadPixels
+on every frame for verification. Check the final displayed image from
+outside the guest plus the exit codes of the application, Xorg, xinit
+and the parent. The pbuffer control passed on Linux. All four KVM
+configurations passed, using Mesa 26.0.8, Xorg 21.1.22 with the
+distribution DDX and VirtIO MSI-X. Venus uses the separate Mesa 26.0.3
+CPU WSI build. This is software rendering.
+
+| vCPUs | Zink Vulkan path | Draw and readback ms | eglSwapBuffers ms |
+| ---: | --- | ---: | ---: |
+| 1 | direct | 3.502 | 1.708 |
+| 4 | direct | 5.812 | 6.940 |
+| 1 | Venus | 8.171 | 0.660 |
+| 4 | Venus | 18.163 | 1.048 |
+
+One boot per case, mean of 64 frames after one warmup. The calls can
+shift waiting between phases. The window hold, pixel comparison, context
+setup and teardown are excluded. Four-vCPU synchronous readback remains
+slower, especially through Venus. Measure pipelined transfers separately.

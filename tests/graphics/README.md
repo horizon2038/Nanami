@@ -73,7 +73,7 @@ five seconds to allow screen capture and teardown is checked by exit status.
 Add the following after stage-linux.sh and before the image build above.
 Use a static x86-64 BusyBox and a matching virglrenderer installation with
 virgl_test_server on PATH and /usr/libexec/virgl_render_server. The Zink
-test additionally needs GLVND, EGL and OpenGL development headers.
+test additionally needs GLVND, EGL, Xlib and OpenGL development headers.
 
 ```sh
 bash tests/graphics/stage-venus.sh out/lvp-root /path/to/static/busybox \
@@ -206,6 +206,12 @@ In the Venus case the renderer registers before launching xinit. That
 leaves the session card available to the Xorg modesetting driver. This
 XCB path exercises software WSI. DRI3 and hardware acceleration need
 separate checks.
+
+For Linux OpenGL, stage the Zink files above and substitute `--zink-x11`
+for `--vulkan-x11` in both commands. The EGL client uses a native X11
+window, checks the OpenGL renderer and every frame's readback, swaps
+the buffers and holds the window for the independent screen check.
+This path requires the CPU WSI ICD when using Venus.
 
 ## DRI3 and Present
 

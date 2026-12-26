@@ -69,6 +69,8 @@ presentation.add_argument("--vulkan-xfce", dest="vulkan_output", action="store_c
                          help="launch Xfce and verify a managed Vulkan XCB window")
 presentation.add_argument("--vulkan-dri3", dest="vulkan_output", action="store_const", const="dri3",
                          help="check DRI3 Open, PRIME pixmap roundtrip and X11 Present")
+presentation.add_argument("--zink-x11", dest="vulkan_output", action="store_const", const="glx11",
+                         help="require X11 EGL OpenGL via Zink and an independent screen check")
 presentation.add_argument("--vulkan-x11", dest="vulkan_output", action="store_const", const="x11",
                          help="start Xorg and check an XCB swapchain through virtual KMS")
 presentation.add_argument("--vulkan-swapchain", dest="vulkan_output", action="store_const", const="swap",
@@ -134,6 +136,8 @@ if output == "xfce" and not (args.venus_drm and args.venus_cpu_wsi):
     parser.error("--vulkan-xfce requires --venus-drm --venus-cpu-wsi")
 if output == "dri3" and not args.venus_drm:
     parser.error("--vulkan-dri3 requires --venus-drm")
+if output == "glx11" and (args.venus_vtest or (args.venus_drm and not args.venus_cpu_wsi)):
+    parser.error("--zink-x11 supports direct or --venus-drm --venus-cpu-wsi")
 if output == "x11" and args.venus_vtest:
     parser.error("--vulkan-x11 supports direct or DRM clients")
 if args.webgpu_lvp or args.freebsd_kms:
@@ -164,11 +168,13 @@ if output or venus_test:
         if args.venus_cpu_wsi:
             test = ("cpu-inline " if args.venus_inline_present else "cpu-wsi ") + test
         args.program = [f"busybox sh /bin/{script}.sh {test}".strip()]
+    elif output == "glx11":
+        args.program = ["busybox sh /bin/alter-xorg.sh lvp glx11"]
     elif output == "x11":
         args.program = ["busybox sh /bin/alter-xorg.sh"]
     else:
         args.program = [f"vk-check lvp {output}"]
-if (venus_test or output == "x11") and not args.diagnostics:
+if (venus_test or output in ("x11", "glx11")) and not args.diagnostics:
     args.exit_diagnostics = True
 if args.exit_diagnostics and args.diagnostics:
     parser.error("choose --exit-diagnostics or --diagnostics")
@@ -463,7 +469,7 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 # The final name and thread group may arrive in a later
                 # serial read than the exit status. Await the whole record.
                 return re.search(r"exit pid=" + spawned[1] + r" syscall=\d+ status=(\d+)[^\n]*\n", text)
-            if args.freebsd_kms or output in ("kms", "gbm", "x11", "dri3", "atomic", "xfce"):
+            if args.freebsd_kms or output in ("kms", "gbm", "x11", "glx11", "dri3", "atomic", "xfce"):
                 screenshot = logs / "triangle.ppm"
                 def verify_frame(text):
                     if guest_exit(text):
@@ -473,6 +479,8 @@ with (logs / "qemu.log").open("w") as diagnostics:
                     return has_triangle(screenshot)
                 wait_for(verify_frame)
                 source = "FreeBSD CPU" if args.freebsd_kms else "Vulkan"
+                if output == "glx11":
+                    source = "Zink OpenGL"
                 print(f"PASS {source} triangle on Honoka display", flush=True)
             if native_client:
                 api = "WebGPU" if args.native_webgpu else "Vulkan"
@@ -538,14 +546,14 @@ with (logs / "qemu.log").open("w") as diagnostics:
                     + device[1] + rf' image="{worker}"', exited[0]
                 ):
                     raise RuntimeError("Native graphics worker identity or exit mismatch")
-            if venus_test or output == "x11" or args.webgpu_lvp:
-                client = {
+            if venus_test or output in ("x11", "glx11") or args.webgpu_lvp:
+                client = "gl-check" if output == "glx11" else {
                     "vulkan": "vk-check", "info": "vulkaninfo", "zink": "gl-check",
                     "webgpu": "webgpu-check",
                 }["webgpu" if args.webgpu_lvp else venus_test or "vulkan"]
                 run = serial.read_text(errors="replace")[start:]
                 # xinit can return success even if the server aborted on teardown.
-                required = (client, "Xorg", "xinit") if output in ("x11", "dri3", "xfce") else (client,)
+                required = (client, "Xorg", "xinit") if output in ("x11", "glx11", "dri3", "xfce") else (client,)
                 if output == "xfce":
                     required += ("xfwm4", "xfce4-panel", "xfdesktop", "xfce4-session-logout", "xfce4-session")
                 for image in required:

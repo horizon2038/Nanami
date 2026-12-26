@@ -1,6 +1,6 @@
 #!/bin/sh
 # Start the X server on Alter's session card. xinit may mask a client
-# failure, so the test also requires a successful vk-check exit record.
+# failure, so the test also requires a successful graphics client exit.
 set -eu
 export PATH=/bin:/usr/bin HOME=/tmp XDG_RUNTIME_DIR=/tmp MESA_SHADER_CACHE_DISABLE=true
 export DISPLAY=:0
@@ -13,6 +13,11 @@ config=/etc/X11/xorg-nanami.conf
 if [ "${2:-}" = dri3 ]; then
     config=/etc/X11/xorg-nanami-dri3.conf
 fi
-set -- /bin/vk-check "${1:-lvp}" "${2:-x11}"
+if [ "${2:-}" = glx11 ]; then
+    set -- /bin/busybox env MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink \
+        LIBGL_ALWAYS_SOFTWARE=1 /bin/gl-check "$1" x11
+else
+    set -- /bin/vk-check "${1:-lvp}" "${2:-x11}"
+fi
 exec /usr/bin/xinit "$@" -- /usr/lib/xorg/Xorg :0 -nolisten tcp -noreset -keeptty -dumbSched \
     -config "$config" -logfile /tmp/Xorg.0.log

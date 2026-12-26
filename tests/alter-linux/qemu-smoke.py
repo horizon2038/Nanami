@@ -46,6 +46,8 @@ parser.add_argument("--venus-profile", action="store_true",
 parser.add_argument("--lp-threads", type=int,
                     help="override Lavapipe thread count for a --venus-profile run")
 presentation = parser.add_mutually_exclusive_group()
+presentation.add_argument("--vulkan-x11", dest="vulkan_output", action="store_const", const="x11",
+                         help="start Xorg and check an XCB swapchain through virtual KMS")
 presentation.add_argument("--vulkan-swapchain", dest="vulkan_output", action="store_const", const="swap",
                          help="draw and present through a headless Vulkan swapchain")
 presentation.add_argument("--vulkan-gbm", dest="vulkan_output", action="store_const", const="gbm",
@@ -88,8 +90,8 @@ parser.add_argument("--internet", action="store_true", help="allow outbound NAT 
 parser.add_argument("--ui-stress", action="store_true", help="exercise scrollback wrap, page scrolling, clear, and command history; retain screenshots for inspection")
 args = parser.parse_args()
 venus_test = args.venus_drm or args.venus_vtest
-if args.venus_inline_present and not (args.venus_cpu_wsi and args.vulkan_output == "swap"):
-    parser.error("--venus-inline-present needs --venus-cpu-wsi --vulkan-swapchain")
+if args.venus_inline_present and not (args.venus_cpu_wsi and args.vulkan_output in ("swap", "x11")):
+    parser.error("--venus-inline-present needs --venus-cpu-wsi with --vulkan-swapchain or --vulkan-x11")
 if args.venus_cpu_wsi and not args.venus_drm:
     parser.error("--venus-cpu-wsi requires --venus-drm")
 if args.venus_profile and not args.venus_drm:
@@ -99,6 +101,8 @@ if args.lp_threads is not None and (not args.venus_profile or args.lp_threads < 
 if args.graphics and not args.program:
     parser.error("--graphics requires --program")
 output = args.vulkan_output
+if output == "x11" and args.venus_vtest:
+    parser.error("--vulkan-x11 supports direct or DRM clients")
 if output or venus_test:
     if args.program or args.ctrl_c_after is not None or args.capture_running_after is not None or args.nvim_pty:
         parser.error("Vulkan checks run their own program and display capture")
@@ -113,9 +117,11 @@ if output or venus_test:
         if args.venus_cpu_wsi:
             test = ("cpu-inline " if args.venus_inline_present else "cpu-wsi ") + test
         args.program = [f"busybox sh /bin/{script}.sh {test}".strip()]
+    elif output == "x11":
+        args.program = ["busybox sh /bin/alter-xorg.sh"]
     else:
         args.program = [f"vk-check lvp {output}"]
-if venus_test and not args.diagnostics:
+if (venus_test or output == "x11") and not args.diagnostics:
     args.exit_diagnostics = True
 if args.exit_diagnostics and args.diagnostics:
     parser.error("choose --exit-diagnostics or --diagnostics")
@@ -407,8 +413,10 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 spawned = re.search(r"managed rootfs process image=" + re.escape(program.split()[0]) + r" pid=(\d+)", text)
                 if not spawned:
                     return None
-                return re.search(r"exit pid=" + spawned[1] + r" syscall=\d+ status=(\d+)", text)
-            if output in ("kms", "gbm"):
+                # The final name and thread group may arrive in a later
+                # serial read than the exit status. Await the whole record.
+                return re.search(r"exit pid=" + spawned[1] + r" syscall=\d+ status=(\d+)[^\n]*\n", text)
+            if output in ("kms", "gbm", "x11"):
                 screenshot = logs / "triangle.ppm"
                 def verify_frame(text):
                     if guest_exit(text):
@@ -421,13 +429,16 @@ with (logs / "qemu.log").open("w") as diagnostics:
             exited = wait_for(guest_exit)
             if exited[1] != "0":
                 raise RuntimeError(f"{program} exited with status {exited[1]}")
-            if venus_test:
-                client = {"vulkan": "vk-check", "info": "vulkaninfo", "zink": "gl-check"}[venus_test]
+            if venus_test or output == "x11":
+                client = {"vulkan": "vk-check", "info": "vulkaninfo", "zink": "gl-check"}[venus_test or "vulkan"]
                 run = serial.read_text(errors="replace")[start:]
-                if not re.search(
-                    r'exit pid=(\d+) syscall=\d+ status=0 [^\n]*tgid=\1 image="' + re.escape(client) + '"', run
-                ):
-                    raise RuntimeError(f"Missing successful exit of {client}")
+                # xinit can return success even if the server aborted on teardown.
+                required = (client, "Xorg", "xinit") if output == "x11" else (client,)
+                for image in required:
+                    if not re.search(
+                        r'exit pid=(\d+) syscall=\d+ status=0 [^\n]*tgid=\1 image="' + re.escape(image) + '"', run
+                    ):
+                        raise RuntimeError(f"Missing successful exit of {image}")
             print(f"PASS {program} (smp={args.smp})", flush=True)
             time.sleep(1)
         if reorder is not None:
@@ -502,7 +513,9 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 spawned = re.search(r"managed rootfs process image=busybox pid=(\d+)", text)
                 if not spawned:
                     return None
-                return re.search(r"exit pid=" + spawned[1] + r" syscall=\d+ status=(\d+)", text)
+                # The final name and thread group may arrive in a later
+                # serial read than the exit status. Await the whole record.
+                return re.search(r"exit pid=" + spawned[1] + r" syscall=\d+ status=(\d+)[^\n]*\n", text)
 
             verified = wait_for(verified_file)
             if verified[1] != "0":

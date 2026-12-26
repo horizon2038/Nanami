@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #include <vulkan/vulkan.h>
 #include "vert.h"
 #include "frag.h"
@@ -115,13 +116,14 @@ static void barrier(VkCommandBuffer cmd, VkPipelineStageFlags source, VkAccessFl
     vkCmdPipelineBarrier(cmd, source, target, 0, 1, &b, 0, NULL, 0, NULL);
 }
 
-static void verify(const uint32_t *pixels) {
+static void verify(const uint32_t *pixels, VkFormat format) {
+    uint32_t red = format == VK_FORMAT_B8G8R8A8_UNORM ? 0xffff0000 : 0xff0000ff;
     for (unsigned i = 0; i < SIDE * SIDE; ++i) {
         unsigned sum = i % SIDE + i / SIDE + 1;
         if (sum == SIDE) {
             continue; // Ignore the rasterization edge.
         }
-        uint32_t expected = sum < SIDE ? 0xff00ff00 : 0xff0000ff;
+        uint32_t expected = sum < SIDE ? 0xff00ff00 : red;
         if ((pixels[i] ^ i) != expected) {
             fprintf(stderr, "Pixel %u expected %#x after compute, got %#x\n", i, expected ^ i, pixels[i]);
             exit(EXIT_FAILURE);
@@ -189,15 +191,17 @@ static VkPhysicalDevice select_device(VkInstance instance, const char *target) {
 }
 
 int main(int argc, char **argv) {
-    int swap = argc == 3 && !strcmp(argv[2], "swap");
+    int x11 = argc == 3 && !strcmp(argv[2], "x11");
+    int swap = x11 || (argc == 3 && !strcmp(argv[2], "swap"));
     int gbm = argc == 3 && !strcmp(argv[2], "gbm");
     int kms = argc == 3 && !strcmp(argv[2], "kms");
     if (argc != 2 && !swap && !kms && !gbm) {
-        fprintf(stderr, "Usage: %s lvp|venus-lvp|intel|venus-intel [kms|gbm|swap]\n", argv[0]);
+        fprintf(stderr, "Usage: %s lvp|venus-lvp|intel|venus-intel [kms|gbm|swap|x11]\n", argv[0]);
         return 2;
     }
     uint64_t start = now_ns();
-    const char *extensions[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME};
+    const char *extensions[] = {VK_KHR_SURFACE_EXTENSION_NAME,
+                                x11 ? VK_KHR_XCB_SURFACE_EXTENSION_NAME : VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME};
     const char *device_ext = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     VkInstance instance;
     VK(vkCreateInstance(&(VkInstanceCreateInfo){
@@ -235,11 +239,11 @@ int main(int argc, char **argv) {
     VK(vkMapMemory(device, host, 0, BYTES, 0, &mapping));
 
     struct swapchain chain = {0};
-    VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+    VkFormat format = x11 ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
     VkImage offscreen = VK_NULL_HANDLE;
     VkDeviceMemory storage = VK_NULL_HANDLE;
     if (swap) {
-        open_swapchain(&chain, instance, gpu, device, family, format, SIDE);
+        open_swapchain(&chain, instance, gpu, device, family, format, SIDE, x11);
     } else {
         VK(vkCreateImage(device, &(VkImageCreateInfo){
             .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
@@ -409,7 +413,7 @@ int main(int argc, char **argv) {
         uint64_t submitted = now_ns();
         VK(vkWaitForFences(device, 1, &fence, VK_TRUE, 10000000000ULL));
         uint64_t completed = now_ns();
-        verify(mapping);
+        verify(mapping, format);
         if (swap) {
             uint64_t presenting = now_ns();
             VK(vkQueuePresentKHR(queue, &(VkPresentInfoKHR){
@@ -429,9 +433,10 @@ int main(int argc, char **argv) {
     }
     if (swap) {
         VK(vkDeviceWaitIdle(device));
-        printf("Headless WSI images=%u acquire-mean-ns=%" PRIu64 " present-mean-ns=%" PRIu64 "\n",
-               count, acquire_ns / FRAMES, present_ns / FRAMES);
+        printf("%s WSI images=%u acquire-mean-ns=%" PRIu64 " present-mean-ns=%" PRIu64 "\n",
+               x11 ? "XCB" : "Headless", count, acquire_ns / FRAMES, present_ns / FRAMES);
     }
+    if (x11) sleep(5); // Leave the window mapped for the independent QEMU pixel check.
     if (kms || gbm) {
         present_kms(mapping, SIDE, gbm);
     }

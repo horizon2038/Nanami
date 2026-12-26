@@ -1,0 +1,14 @@
+#!/bin/sh
+# Start the X server on Alter's session card. xinit may mask a client
+# failure, so the test also requires a successful vk-check exit record.
+set -eu
+export PATH=/bin:/usr/bin HOME=/tmp XDG_RUNTIME_DIR=/tmp MESA_SHADER_CACHE_DISABLE=true
+export DISPLAY=:0
+case "${1:-lvp}" in
+    lvp) export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json ;;
+    venus-lvp) test -n "${VK_DRIVER_FILES:-}" ;;
+    *) exit 2 ;;
+esac
+set -- /bin/vk-check "${1:-lvp}" x11
+exec /usr/bin/xinit "$@" -- /usr/lib/xorg/Xorg :0 -nolisten tcp -noreset -keeptty -dumbSched \
+    -config /etc/X11/xorg-nanami.conf -logfile /tmp/Xorg.0.log

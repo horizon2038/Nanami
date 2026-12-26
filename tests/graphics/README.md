@@ -7,7 +7,7 @@ and XORs each pixel with its index in a compute shader. The host checks every
 pixel except the diagonal edge, including both colors. Clearing the mapping
 before each submission prevents a skipped frame from passing on stale data.
 
-Build with a C11 compiler, Linux DRM, GBM and Vulkan headers, the Vulkan loader and glslangValidator.
+Build with a C11 compiler, Linux DRM, GBM, XCB and Vulkan headers, the Vulkan loader and glslangValidator.
 The shaders are compiled during the build and embedded as SPIR-V. For the Linux
 software comparison, install Mesa Lavapipe, the Mesa virtio ICD and
 virgl_test_server with Venus. The ICD names can vary by distribution.
@@ -166,3 +166,43 @@ Use `--venus-drm` to select the standard Mesa VirtGPU client. For CPU
 WSI with Lavapipe also follow the [separate ICD build](../../thirdparty/venus/README.md)
 and use `--venus-cpu-wsi`. Device selection and workload failures are
 fatal. No failed test is retried with another ICD by the launcher.
+
+## Xorg on the virtual card
+
+Use the same disposable root as the earlier checks. The server uses the
+Debian desktop profile's modesetting driver and software cursor. The XCB
+client selects BGRA8, verifies the graphics and compute outputs and keeps
+the mapped window open for the independent QEMU screen check. The harness
+checks exit status for the application, Xorg, xinit and the session owner.
+An xinit exit by itself can hide an X server crash.
+
+Example with Ubuntu 26.04 x86-64 packages, host xkb-data and a new
+`out/xserver` directory, run from the repository root.
+
+```sh
+mkdir -p out/xserver/tree
+(
+  cd out/xserver
+  apt-get download xserver-xorg-core xserver-common xserver-xorg-input-evdev \
+    x11-xkb-utils xinit libxfont2 libevdev2 libmtdev1t64 libunwind8 \
+    libxcvt0 libxkbfile1 libfontenc1
+  for package in *.deb; do dpkg-deb -x "$package" tree; done
+)
+bash tests/graphics/stage-xorg.sh out/lvp-root out/xserver/tree
+```
+
+Rebuild the image, then run both paths for each CPU count.
+
+```sh
+for smp in 1 4; do
+  python3 tests/alter-linux/qemu-smoke.py --image out/lvp.img --accel kvm \
+    --gpu virtio --smp "$smp" --vulkan-x11
+  python3 tests/alter-linux/qemu-smoke.py --image out/lvp.img --accel kvm \
+    --gpu virtio --smp "$smp" --vulkan-x11 --venus-drm --venus-cpu-wsi
+done
+```
+
+In the Venus case the renderer registers before launching xinit. That
+leaves the session card available to the Xorg modesetting driver. This
+XCB path exercises software WSI. DRI3 and hardware acceleration need
+separate checks.

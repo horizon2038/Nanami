@@ -695,3 +695,49 @@ This excludes verification, setup and teardown. Single samples do not
 establish throughput or a consistent advantage of inline presentation.
 Keep Mesa's presentation thread default. The four-vCPU CPU rendering path
 still scales poorly. Host profile, GPU and VirtIO suites passed 48 tests.
+
+### Xorg session bring-up
+
+Xorg 21.1.22, xinit 1.4.2 and the existing Debian modesetting profile
+on the test root completed vk-check using direct Lavapipe with an XCB
+surface. The independent Honoka pixel check passed on one vCPU. Session
+shutdown failed both normally and under syscall tracing. xinit called
+kill(0xffffffe7, SIGHUP) and kill(0xffffffea, SIGTERM) after the client
+exited. Both returned EINVAL. Alter interpreted a zero-extended negative
+32-bit Linux pid_t as a large positive PID. Apply signed conversion at the
+kill and wait4 Linux ABI boundaries. Preserve rootfs and group selection.
+
+Linux signal, signal-delivery, task-control, task-watch, child-wait and
+readiness suites passed 299 host tests. Updated freestanding signals-test
+and events-test passed on one vCPU. The XCB client and xinit now both
+exited 0, but the Xorg log revealed an abort on shutdown. The test must
+also require the server leader to exit with status 0. The modesetting
+driver freed a missing cursor BO. GET_CAP had successfully reported a
+0×0 cursor despite no cursor plane. Its third CREATE_DUMB failed with
+EINVAL. Return EINVAL for the unsupported cursor size queries themselves.
+The first Venus run under xinit also correctly denied renderer registration
+to a child process. Run the worker as graphics-session root and start
+xinit after registration releases DRM master. No authority change.
+
+The cursor capability fix passed linux-drm and linux-readiness (237 tests).
+XCB swapchains produced the expected triangle in the QEMU scanout with
+the standard modesetting DDX and software cursor. Xorg, xinit, vk-check
+and, where applicable, venus-server all reported normal termination.
+A direct single-CPU harness run mistook a partial serial record for a
+missing xinit exit even though the complete record was present on disk.
+Require a line terminator before checking process names.
+
+| XCB driver | vCPUs | Acquire µs | Submit µs | Fence µs | Present µs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Lavapipe | 1 | 1198.37 | 339.93 | 1108.58 | 650.05 |
+| Lavapipe | 4 | 110.56 | 432.70 | 2370.68 | 2139.02 |
+| Venus over Lavapipe | 1 | 1005.75 | 173.33 | 2652.34 | 1010.31 |
+| Venus over Lavapipe | 4 | 2601.79 | 359.70 | 3358.94 | 668.80 |
+
+One boot per configuration. Three swapchain images, 64 checked frames
+plus warmup, no frame pipelining in the application. The timings exclude
+the hold for external pixel capture. Xorg used the existing virtual KMS
+and software XCB path. This does not exercise hardware scanout or DRI3.
+
+After the line-completion fix, the one-vCPU direct Xorg smoke test
+passed again. Both signal and event workloads also passed at four vCPUs.

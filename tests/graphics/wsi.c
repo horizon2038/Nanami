@@ -4,21 +4,51 @@
 
 static void require(int ok, const char *operation) {
     if (ok) return;
-    fprintf(stderr, "Headless WSI failure in %s\n", operation);
+    fprintf(stderr, "WSI failure in %s\n", operation);
     exit(EXIT_FAILURE);
 }
 
 #define VK(call) do { VkResult r = (call); if (r != VK_SUCCESS) { \
     fprintf(stderr, "%s returned %d\n", #call, r); exit(EXIT_FAILURE); } } while (0)
 
-void open_swapchain(struct swapchain *chain, VkInstance instance, VkPhysicalDevice gpu,
-                    VkDevice device, uint32_t family, VkFormat format, uint32_t side) {
+static void open_headless(struct swapchain *chain, VkInstance instance) {
     PFN_vkCreateHeadlessSurfaceEXT create = (PFN_vkCreateHeadlessSurfaceEXT)
         vkGetInstanceProcAddr(instance, "vkCreateHeadlessSurfaceEXT");
     require(create != NULL, "vkGetInstanceProcAddr");
     VK(create(instance, &(VkHeadlessSurfaceCreateInfoEXT){
         .sType = VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT,
     }, NULL, &chain->surface));
+}
+
+static void open_window(struct swapchain *chain, VkInstance instance, VkPhysicalDevice gpu,
+                        uint32_t family, uint32_t side) {
+    int index = 0;
+    xcb_connection_t *conn = chain->connection = xcb_connect(NULL, &index);
+    require(conn && !xcb_connection_has_error(conn), "xcb_connect");
+    xcb_screen_iterator_t screens = xcb_setup_roots_iterator(xcb_get_setup(conn));
+    while (index-- && screens.rem) xcb_screen_next(&screens);
+    require(screens.rem && screens.data->root_depth == 24, "X11 root visual");
+    xcb_screen_t *screen = screens.data;
+    require(vkGetPhysicalDeviceXcbPresentationSupportKHR(gpu, family, conn, screen->root_visual),
+            "XCB presentation");
+    chain->window = xcb_generate_id(conn);
+    require(!xcb_request_check(conn, xcb_create_window_checked(
+        conn, screen->root_depth, chain->window, screen->root, 24, 24, side, side, 0,
+        XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, 0, NULL)), "create window");
+    require(!xcb_request_check(conn, xcb_map_window_checked(conn, chain->window)), "map window");
+    VK(vkCreateXcbSurfaceKHR(instance, &(VkXcbSurfaceCreateInfoKHR){
+        .sType = VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR,
+        .connection = conn, .window = chain->window,
+    }, NULL, &chain->surface));
+}
+
+void open_swapchain(struct swapchain *chain, VkInstance instance, VkPhysicalDevice gpu,
+                    VkDevice device, uint32_t family, VkFormat format, uint32_t side, int x11) {
+    if (x11) {
+        open_window(chain, instance, gpu, family, side);
+    } else {
+        open_headless(chain, instance);
+    }
 
     VkBool32 supported;
     VK(vkGetPhysicalDeviceSurfaceSupportKHR(gpu, family, chain->surface, &supported));
@@ -65,4 +95,8 @@ void close_swapchain(struct swapchain *chain, VkInstance instance, VkDevice devi
     free(chain->images);
     vkDestroySwapchainKHR(device, chain->handle, NULL);
     vkDestroySurfaceKHR(instance, chain->surface, NULL);
+    if (chain->connection) {
+        xcb_destroy_window(chain->connection, chain->window);
+        xcb_disconnect(chain->connection);
+    }
 }

@@ -1210,13 +1210,17 @@ pub fn dispatch_syscall(
             .process_session(native_pid, context.args[0])
             .map_err(job_control::errno),
         SYS_KILL => {
-            let result = sys_kill(runtime, native_pid, context.args[0], context.args[1]);
-            if context.args[1] != 0
+            // Linux pid_t and int are 32 bits. libc can leave the upper
+            // register half clear even for a negative process group.
+            let target = context.args[0] as i32 as Word;
+            let signal = context.args[1] as u32 as Word;
+            let result = sys_kill(runtime, native_pid, target, signal);
+            if signal != 0
                 && runtime
                     .managed_process(native_pid)
                     .is_none_or(|process| process.exited)
             {
-                return EmulationAction::Exit(128 + context.args[1]);
+                return EmulationAction::Exit(128 + signal);
             }
             result
         }

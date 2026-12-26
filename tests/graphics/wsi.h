@@ -1,8 +1,11 @@
 #pragma once
+#include <xcb/xcb.h>
 #include <vulkan/vulkan.h>
+#include <vulkan/vulkan_xcb.h>
 
-// Real headless WSI. The KMS fixture independently checks visible pixels.
 struct swapchain {
+    xcb_connection_t *connection;
+    xcb_window_t window;
     VkSurfaceKHR surface;
     VkSwapchainKHR handle;
     VkSemaphore acquired;
@@ -11,5 +14,5 @@ struct swapchain {
 };
 
 void open_swapchain(struct swapchain *chain, VkInstance instance, VkPhysicalDevice gpu,
-                    VkDevice device, uint32_t family, VkFormat format, uint32_t side);
+                    VkDevice device, uint32_t family, VkFormat format, uint32_t side, int x11);
 void close_swapchain(struct swapchain *chain, VkInstance instance, VkDevice device);

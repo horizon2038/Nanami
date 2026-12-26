@@ -106,6 +106,23 @@ int test_main(void) {
     if (child == 0) { call(15, 0, 0, 0, 0); finish(99); }
     if (!wait_child(child, 11, 0)) { return 52; }
 
+    /* libc killpg can use a 32-bit write for a negative process-group ID.
+     * Give the child its own group before reporting the stop to the parent. */
+    child = call(57, 0, 0, 0, 0);
+    if (child == 0) {
+        if (call(109, 0, 0, 0, 0) != 0) { finish(98); }
+        call(62, call(39, 0, 0, 0, 0), 19, 0, 0);
+        finish(99);
+    }
+    if (!wait_child(child, (19u << 8) | 0x7f, 2)) { return 71; }
+    word group = (unsigned int)-child;
+    if (call(62, group, 0, 0, 0) != 0 || call(62, group, 9, 0, 0) != 0) { return 72; }
+    unsigned int group_status = 0;
+    if (call(61, group, (word)&group_status, 0, 0) != (long)child || group_status != 9) {
+        return 73;
+    }
+    if (call(62, group, 0, 0, 0) != -3) { return 74; }
+
     /* SIGALRM interrupts nanosleep, preserving its remaining interval. */
     if (!install(14, 0)) { return 31; }
     word itimer[4] = { 0, 0, 0, 20000 };

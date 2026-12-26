@@ -133,6 +133,8 @@ With the worker installed, use `--venus-drm sync` instead of
 ring-zero output fence, import and a second submission chained via
 both its input FD and input syncobj. Check input RESET and completion
 of the output FD and syncobj, re-export and poll after destruction.
+The parent merges both control fences and sends the resulting sync_file
+over SCM_RIGHTS to a child for a separate poll check.
 The same run chains two additional control fences at 64-bit points,
 queries the last submitted value, transfers a prefix to another object
 and exchanges a point-specific sync_file across handle destruction.

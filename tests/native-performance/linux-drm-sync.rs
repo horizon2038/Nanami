@@ -248,3 +248,73 @@ fn transfer_and_sync_file_hold_a_timeline_prefix_through_reset_and_handle_close(
     assert_ne!(poll(&mut r) & LINUX_POLLIN, 0);
     assert!(later.get().is_none());
 }
+
+#[test]
+fn merge_keeps_both_independent_producers_and_deduplicates_repeated_fds() {
+    use poll_objects::{syncobj::Snapshot, virtgpu::Fence, Object};
+    let mut r = runtime();
+    let cells = [
+        Fence::new(core::cell::Cell::new(None)),
+        Fence::new(core::cell::Cell::new(None)),
+    ];
+    let [first, second] = cells.each_ref().map(|cell| {
+        eventfd::allocate(
+            &mut r,
+            1,
+            LinuxFileKind::DrmFence,
+            Object::DrmFence(Snapshot::Single(cell.clone())),
+            0,
+        )
+        .unwrap()
+    });
+    let merge = |r: &mut Runtime, src: Word, data: &mut [u64; 6]| {
+        let code = 0xc0303e03;
+        assert!(drm_sync::is_request(code));
+        drm_sync::ioctl(
+            r,
+            1,
+            LinuxSyscallContext {
+                number: 16,
+                args: [src, code, data.as_mut_ptr() as Word, 0, 0, 0],
+            },
+        )
+    };
+    let mut data = [0, 0, 0, u64::MAX, second as u64, 1];
+    assert_eq!(merge(&mut r, first, &mut data), Err(EINVAL));
+    data[5] = 0;
+    let card = open(&mut r);
+    assert_eq!(merge(&mut r, card, &mut data), Err(ENOTTY));
+    data[4] = card as u64;
+    assert_eq!(merge(&mut r, first, &mut data), Err(ENOENT));
+    data[4] = second as u64;
+    assert_eq!(merge(&mut r, first, &mut data), Ok(Some(0)));
+    assert_eq!(data[3] >> 56, 0);
+    let mut output = (data[4] >> 32) as Word;
+    assert_ne!(output, first);
+    assert_ne!(output, second);
+    close_linux_fd(&mut r, 1, first).unwrap();
+    close_linux_fd(&mut r, 1, second).unwrap();
+    for _ in 0..10 {
+        data[4] = output as u64;
+        merge(&mut r, output, &mut data).unwrap();
+        close_linux_fd(&mut r, 1, output).unwrap();
+        output = (data[4] >> 32) as Word;
+    }
+    let file = r.files[output];
+    assert_eq!(file.flags & LINUX_FD_CLOEXEC, LINUX_FD_CLOEXEC);
+    let Some(Object::DrmFence(fence)) = r.poll_objects.get(file.resource) else {
+        panic!()
+    };
+    assert_eq!(fence.width(), 2);
+    cells[1].set(Some(0));
+    let poll = |r: &mut Runtime| {
+        readiness::fd_readiness(r, 1, output, file, LINUX_POLLIN, &mut false).unwrap()
+    };
+    assert_eq!(poll(&mut r), 0);
+    cells[0].set(Some(EIO));
+    assert_ne!(poll(&mut r) & LINUX_POLLERR, 0);
+    close_linux_fd(&mut r, 1, output).unwrap();
+    assert!(cells
+        .iter()
+        .all(|cell| alloc::rc::Rc::strong_count(cell) == 1));
+}

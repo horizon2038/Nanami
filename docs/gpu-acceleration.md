@@ -1600,3 +1600,23 @@ percent changed components with the faster search. One Venus Xlib (1)
 boot stopped in firmware and was repeated. The result covers application
 compatibility and motion. It does not measure a refresh rate or exercise
 a hardware renderer.
+
+### Linux sync_file merge
+
+Implement [SYNC_IOC_MERGE](https://github.com/torvalds/linux/blob/master/drivers/dma-buf/sync_file.c)
+used by Mesa's vk_drm_syncobj and wsi_common_drm. Combine completion
+cells without retaining the input files. Omit already completed cells,
+preserve error status, coalesce repeated references and enforce the
+same bound as timeline snapshots. Install an independent close-on-exec
+descriptor and roll it back on copyout failure. Producer completion
+uses existing poll wakeups. No extra worker or background timer is
+needed. Detailed SYNC_IOC_FILE_INFO and deadline hints remain absent.
+
+All 464 Linux host checks passed, including independent delayed
+producers, repeated self-merge, a failed producer and final release.
+On KVM one and four vCPUs, merge two real control fences, close the
+source descriptors and send the resulting descriptor over SCM_RIGHTS
+to a child that first closes its inherited copy. Require MSG_CMSG_CLOEXEC,
+successful poll, child exit and unchanged timeline checks. Both boots
+passed. The one-vCPU trace showed a successful merge and one-byte
+sendmsg/recvmsg carrying the descriptor.

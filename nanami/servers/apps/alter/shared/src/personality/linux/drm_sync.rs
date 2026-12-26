@@ -11,6 +11,7 @@ use crate::state::readiness::{PollFd, ReadinessWait, READY_DRM_SYNC};
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
+const SYNC_IOC_MERGE: u32 = 0xc030_3e03;
 const LIMIT: usize = 256;
 const ETIME: i32 = 62;
 const ALL: u32 = 1;
@@ -18,7 +19,8 @@ const FOR_SUBMIT: u32 = 2;
 const AVAILABLE: u32 = 4;
 
 pub(super) fn is_request(request: Word) -> bool {
-    matches!(request & 0xffff, 0x64bf..=0x64c5 | 0x64ca..=0x64cd)
+    request as u32 == SYNC_IOC_MERGE
+        || matches!(request & 0xffff, 0x64bf..=0x64c5 | 0x64ca..=0x64cd)
 }
 
 fn u32_at(bytes: &[u8], offset: usize) -> u32 {
@@ -60,12 +62,56 @@ fn publish(
     Ok(())
 }
 
+fn sync_file(r: &Runtime, file: LinuxFile) -> Result<&Snapshot, i32> {
+    match r.poll_objects.get(file.resource) {
+        Some(Object::DrmFence(fence)) if file.kind == LinuxFileKind::DrmFence => Ok(fence),
+        _ => Err(ENOENT),
+    }
+}
+
+fn merge_files(
+    r: &mut Runtime,
+    pid: Word,
+    file: LinuxFile,
+    address: Word,
+) -> Result<Option<Word>, i32> {
+    if file.kind != LinuxFileKind::DrmFence {
+        return Err(ENOTTY);
+    }
+    let mut data = [0; 48];
+    copyin_bytes(r, pid, address, &mut data)?;
+    if u32_at(&data, 40) != 0 || u32_at(&data, 44) != 0 {
+        return Err(EINVAL);
+    }
+    let other = r.linux_file(pid, u32_at(&data, 32) as Word).ok_or(ENOENT)?;
+    let merged = sync_file(r, file)?
+        .merge(sync_file(r, other)?)
+        .ok_or(ENOMEM)?;
+    let fd = eventfd::allocate(
+        r,
+        pid,
+        LinuxFileKind::DrmFence,
+        Object::DrmFence(merged),
+        LINUX_O_CLOEXEC,
+    )?;
+    data[31] = 0;
+    data[36..40].copy_from_slice(&(fd as u32).to_le_bytes());
+    if let Err(error) = copyout_owned(r, pid, address, &data) {
+        close_linux_fd(r, pid, fd)?;
+        return Err(error);
+    }
+    Ok(Some(0))
+}
+
 pub(super) fn ioctl(
     r: &mut Runtime,
     pid: Word,
     ctx: LinuxSyscallContext,
 ) -> Result<Option<Word>, i32> {
     let file = r.linux_file(pid, ctx.args[0]).ok_or(EBADF)?;
+    if ctx.args[1] as u32 == SYNC_IOC_MERGE {
+        return merge_files(r, pid, file, ctx.args[2]);
+    }
     if file.kind != LinuxFileKind::Drm {
         return Err(ENOTTY);
     }
@@ -148,12 +194,7 @@ pub(super) fn ioctl(
             } else {
                 let fd = r.linux_file(pid, u32_at(&input, 8) as Word).ok_or(EBADF)?;
                 if flags & 1 != 0 {
-                    let fence = match r.poll_objects.get(fd.resource) {
-                        Some(Object::DrmFence(fence)) if fd.kind == LinuxFileKind::DrmFence => {
-                            fence.clone()
-                        }
-                        _ => return Err(EINVAL),
-                    };
+                    let fence = sync_file(r, fd).map_err(|_| EINVAL)?.clone();
                     let dest = lookup(r, id, handle)?;
                     store_fence(&dest, point, fence)?;
                     r.readiness_changes |= READY_DRM_SYNC;

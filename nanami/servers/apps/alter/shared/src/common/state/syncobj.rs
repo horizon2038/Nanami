@@ -29,6 +29,40 @@ impl Snapshot {
         }
     }
 
+    // A merged sync_file owns only unsignaled producers. Flatten and
+    // coalesce aliases before checking the bound so merging a file with
+    // itself never grows an unbounded graph or exhausts the quota.
+    pub fn merge(&self, other: &Self) -> Option<Self> {
+        let mut cells = Vec::new();
+        cells.try_reserve_exact(self.width() + other.width()).ok()?;
+        let mut status = 0;
+        for snapshot in [self, other] {
+            let (sources, prior) = match snapshot {
+                Self::Ready(error) => (&[][..], *error),
+                Self::Single(cell) => (core::slice::from_ref(cell), 0),
+                Self::Group(group, error) => (&**group, *error),
+            };
+            if status == 0 {
+                status = prior;
+            }
+            for cell in sources {
+                match cell.get() {
+                    None => cells.push(cell.clone()),
+                    Some(error) if status == 0 => status = error,
+                    Some(_) => {}
+                }
+            }
+        }
+        cells.sort_unstable_by_key(Rc::as_ptr);
+        cells.dedup_by(|a, b| Rc::ptr_eq(a, b));
+        match cells.len() {
+            0 => Some(Self::Ready(status)),
+            1 if status == 0 => Some(Self::Single(cells.pop()?)),
+            n if n <= MAX_JOBS => Some(Self::Group(cells.into(), status)),
+            _ => None,
+        }
+    }
+
     pub fn width(&self) -> usize {
         match self {
             Self::Group(cells, _) => cells.len(),

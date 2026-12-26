@@ -3,6 +3,8 @@
 #include <drm/drm.h>
 #include <drm/virtgpu_drm.h>
 #include <poll.h>
+#include <linux/sync_file.h>
+#include <sys/socket.h>
 #include <string.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -29,6 +31,49 @@ static void destroy(int fd, uint32_t handle) {
 
 // Submit a real Venus control fence, without a Vulkan workload. Import
 // the returned sync_file and check that a snapshot survives reset.
+static void send_merged_fence(int fence) {
+    int pair[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0);
+    union {
+        struct cmsghdr alignment;
+        unsigned char data[CMSG_SPACE(sizeof(int))];
+    } control = {0};
+    char byte = 'F';
+    struct iovec iov = {&byte, 1};
+    struct msghdr msg = {
+        .msg_iov = &iov, .msg_iovlen = 1, .msg_control = control.data,
+        .msg_controllen = sizeof(control.data),
+    };
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        CHECK(close(pair[0]) == 0 && close(fence) == 0);
+        byte = 0;
+        CHECK(recvmsg(pair[1], &msg, MSG_CMSG_CLOEXEC) == 1 && byte == 'F');
+        struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+        CHECK(cmsg && !(msg.msg_flags & MSG_CTRUNC) && cmsg->cmsg_level == SOL_SOCKET);
+        CHECK(cmsg->cmsg_type == SCM_RIGHTS && cmsg->cmsg_len == CMSG_LEN(sizeof(int)));
+        int received;
+        memcpy(&received, CMSG_DATA(cmsg), sizeof(received));
+        CHECK(fcntl(received, F_GETFD) == FD_CLOEXEC);
+        struct pollfd poller = {.fd = received, .events = POLLIN};
+        CHECK(poll(&poller, 1, 3000) == 1 && poller.revents == POLLIN);
+        CHECK(close(received) == 0 && close(pair[1]) == 0);
+        _exit(0);
+    }
+    CHECK(close(pair[1]) == 0);
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cmsg), &fence, sizeof(fence));
+    CHECK(sendmsg(pair[0], &msg, 0) == 1);
+    CHECK(close(fence) == 0 && close(pair[0]) == 0);
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    puts("PASS merged sync_file transferred over SCM_RIGHTS");
+}
+
 static void timeline_fences(int fd) {
     struct drm_syncobj_create src = {0}, dst = {0};
     CHECK(ioctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &src) == 0);
@@ -121,6 +166,10 @@ static void render_fence(void) {
     submit.out_syncobjs = (uintptr_t)&output;
     CHECK(ioctl(fd, DRM_IOCTL_VIRTGPU_EXECBUFFER, &submit) == 0);
     CHECK(submit.fence_fd >= 0 && submit.fence_fd != first);
+    struct sync_merge_data merge = {.name = "two controls", .fd2 = submit.fence_fd, .fence = -1};
+    CHECK(ioctl(first, SYNC_IOC_MERGE, &merge) == 0);
+    CHECK(merge.fence >= 0 && merge.fence != first && merge.fence != submit.fence_fd);
+    CHECK(fcntl(merge.fence, F_GETFD) == FD_CLOEXEC);
     CHECK(close(first) == 0);
     exchange.flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE;
     CHECK(ioctl(fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &exchange) == -1 && errno == EINVAL);
@@ -142,6 +191,7 @@ static void render_fence(void) {
     struct pollfd poller = {.fd = exchange.fd, .events = POLLIN};
     CHECK(poll(&poller, 1, 0) == 1 && poller.revents == POLLIN);
     CHECK(close(exchange.fd) == 0);
+    send_merged_fence(merge.fence);
     timeline_fences(fd);
     CHECK(close(fd) == 0);
     puts("PASS VirtGPU sync_file import, completion and snapshot");

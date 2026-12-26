@@ -86,7 +86,8 @@ pub(super) fn ioctl(
             let mut info = [0; 16];
             copyin_bytes(r, pid, address, &mut info)?;
             let size = word(&info, 8) as Word;
-            if word(&info, 0) != 1
+            let abi = word(&info, 0);
+            if !matches!(abi, 1 | 2)
                 || size == 0
                 || size > MAX_CAPS
                 || word(&info, 12) as Word != MAX_COMMAND
@@ -98,6 +99,7 @@ pub(super) fn ioctl(
             let device = r.poll_objects.drm_mut(id).ok_or(EBADF)?;
             device.broker = Some(Rc::new(Broker {
                 caps,
+                implicit_ack: abi >= 2,
                 version: word(&info, 4),
                 queue: Default::default(),
             }));
@@ -356,27 +358,40 @@ fn enqueue(
         r.readiness_waiters.gpu.insert(slot, pending);
         None
     };
-    broker.queue.borrow_mut().jobs.push_back(Job {
+    let mut queue = broker.queue.borrow_mut();
+    if queue.jobs.is_empty() {
+        r.readiness_changes |= READY_OBJECT;
+    }
+    queue.jobs.push_back(Job {
         header,
         command,
         completion: Some(completion),
     });
-    r.readiness_changes |= READY_OBJECT;
     Ok(result)
 }
 
 fn receive(r: &mut Runtime, pid: Word, address: Word, broker: &Broker) -> Result<(), i32> {
     let mut queue = broker.queue.borrow_mut();
+    // Only the serial dispatch loop calls RECEIVE. A successful unfenced
+    // SUBMIT has no client waiter. Fences remain active until their callback.
+    queue.unfenced = None;
     let job = queue.jobs.front().ok_or(EAGAIN)?;
-    copyout_owned(r, pid, address, &job.header.encode())?;
-    if !job.command.is_empty() {
-        copyout_owned(r, pid, address.checked_add(48).ok_or(EFAULT)?, &job.command)?;
+    let header = job.header.encode();
+    if job.command.is_empty() {
+        copyout_owned(r, pid, address, &header)?;
+    } else {
+        let body = address.checked_add(header.len()).ok_or(EFAULT)?;
+        guest_memory::copyout_owned_many(r, pid, &[(address, &header), (body, &job.command)])?;
     }
     let job = queue.jobs.pop_front().ok_or(EAGAIN)?;
     if let Some(completion) = job.completion {
-        queue
-            .active
-            .insert(job.header.token, (job.header, completion));
+        if broker.implicit_ack && job.header.op == SUBMIT && completion.fence.is_none() {
+            queue.unfenced = Some((job.header, completion));
+        } else {
+            queue
+                .active
+                .insert(job.header.token, (job.header, completion));
+        }
     }
     Ok(())
 }
@@ -384,12 +399,20 @@ fn receive(r: &mut Runtime, pid: Word, address: Word, broker: &Broker) -> Result
 fn complete(r: &mut Runtime, pid: Word, address: Word, broker: &Rc<Broker>) -> Result<(), i32> {
     let mut data = [0; 16];
     copyin_bytes(r, pid, address, &mut data)?;
-    let (header, completion) = broker
-        .queue
-        .borrow_mut()
-        .active
-        .remove(&wide(&data, 0))
-        .ok_or(ENOENT)?;
+    let token = wide(&data, 0);
+    let (header, completion) = {
+        let mut queue = broker.queue.borrow_mut();
+        if queue
+            .unfenced
+            .as_ref()
+            .is_some_and(|(h, _)| h.token == token)
+        {
+            queue.unfenced.take()
+        } else {
+            queue.active.remove(&token)
+        }
+        .ok_or(ENOENT)?
+    };
     let ok = word(&data, 8) == 0;
     let status = if !ok {
         Err(EIO)
@@ -408,9 +431,15 @@ fn complete(r: &mut Runtime, pid: Word, address: Word, broker: &Rc<Broker>) -> R
         if header.op == OPEN {
             queue.retire(CLOSE, header.context, 0);
         }
+        r.readiness_changes |= READY_OBJECT;
     }
     completion.finish(status.err().unwrap_or(0));
-    r.readiness_changes |= READY_OBJECT | READY_DRM_SYNC;
+    if completion.pending.is_some() {
+        r.readiness_changes |= READY_DRM_SYNC;
+    }
+    if completion.fence.is_some() {
+        r.readiness_changes |= READY_OBJECT;
+    }
     Ok(())
 }
 

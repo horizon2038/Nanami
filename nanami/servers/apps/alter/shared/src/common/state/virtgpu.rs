@@ -9,6 +9,8 @@ use alloc::{
 };
 use core::cell::{Cell, RefCell};
 
+const EIO: i32 = 5;
+
 pub const OPEN: u32 = 1;
 pub const BLOB: u32 = 2;
 pub const SUBMIT: u32 = 3;
@@ -95,13 +97,16 @@ pub struct Job {
 pub struct Queue {
     pub jobs: VecDeque<Job>,
     pub active: BTreeMap<u64, (Header, Completion)>,
+    // v2 only. The single consumer acknowledges the last unfenced
+    // submission by requesting its successor. Errors still name the token.
+    pub unfenced: Option<(Header, Completion)>,
     pub next_token: u64,
     pub next_resource: u32,
 }
 
 impl Queue {
     pub fn has_capacity(&self) -> bool {
-        self.jobs.len() + self.active.len() < MAX_JOBS
+        self.jobs.len() + self.active.len() + usize::from(self.unfenced.is_some()) < MAX_JOBS
     }
 
     // Teardown commands have no reply. The resource and context limits
@@ -122,6 +127,7 @@ impl Queue {
 
 pub struct Broker {
     pub caps: Vec<u8>,
+    pub implicit_ack: bool,
     pub version: u32,
     pub queue: RefCell<Queue>,
 }
@@ -131,11 +137,14 @@ impl Drop for Broker {
         let queue = self.queue.get_mut();
         for job in &queue.jobs {
             if let Some(completion) = &job.completion {
-                completion.finish(5);
+                completion.finish(EIO);
             }
         }
+        if let Some((_, completion)) = &queue.unfenced {
+            completion.finish(EIO);
+        }
         for (_, completion) in queue.active.values() {
-            completion.finish(5);
+            completion.finish(EIO);
         }
     }
 }

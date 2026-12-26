@@ -502,3 +502,53 @@ measured frames with a blocking readback) reproduced the slowdown.
 | 4 | 3049.74 | 4607.57 |
 | 1 | 1680.20 | 1390.16 |
 | 4 | 2709.93 | 4378.59 |
+
+### Venus control traffic and blocking readback
+
+Worker v1, same KVM guests, `--venus-drm zink --venus-profile`. CPU
+renderer. One run per setting, all framebuffer checks passed. Control counts
+include setup and teardown. Per-frame measurements exclude warmup. Read
+time includes waiting for Vulkan work. Profiling adds clock reads.
+
+| vCPUs | LP_NUM_THREADS | Draw µs | Read µs | p50 µs | p95 µs | Max µs | Submits | Receive µs | Dispatch µs |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | default | 26.92 | 1301.48 | 1286.99 | 1433.30 | 2089.27 | 16 | 70.03 | 196.96 |
+| 4 | default | 50.65 | 5936.97 | 6319.86 | 7687.18 | 8843.85 | 97 | 279.92 | 659.21 |
+| 4 | 1 | 32.94 | 11642.30 | 11568.19 | 16669.61 | 17338.65 | 80 | 204.21 | 522.56 |
+| 4 | 2 | 43.05 | 17191.85 | 17532.24 | 22243.33 | 24938.26 | 121 | 296.95 | 751.04 |
+
+The first two runs sent 592 and 2536 bytes of control data respectively.
+Each run created six blobs and requested three fences. Most submissions
+have no waiter. Per-command completion IPC and unrelated readiness scans
+are avoidable. Control traffic alone does not explain the whole difference.
+Mesa's vn_ring uses an idle timeout and may need additional notifications
+as delays increase. Keep the default thread policy.
+
+The v1 Vulkan KMS profile on four vCPUs passed with 12 submissions,
+2 fences, 5 blobs and 372 bytes of controls. Mean receive and dispatch
+were 217.70 µs and 1780.92 µs. The application measured 49.24 µs submission
+and 1041.55 µs fence wait. The initial new out-of-order test expected
+POLLIN alone. The readiness helper returns both normal-read and input
+bits (65) before poll masks them, so check both bits.
+
+### Worker v2 results
+
+The worker acknowledges successful unfenced controls on the next receive.
+Header and command share a vector copyout. Only the first queued item wakes
+the worker and only real fence changes wake fd pollers. Explicit v1 replies
+still work. Host regression 444/444 across seven Alter suites, including
+both protocol versions, late callbacks, error tokens and renderer loss.
+
+| Profile | vCPUs | Submits | Fences | Mean receive µs | Mean dispatch µs | Application timings µs |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Zink | 1 | 15 | 3 | 169.26 | 190.68 | draw 27.10, read 1372.60, p50 1290.30, p95 1451.61 |
+| Zink | 4 | 86 | 3 | 264.31 | 255.30 | draw 39.68, read 5339.55, p50 5664.68, p95 6242.75 |
+| Vulkan KMS | 1 | 8 | 2 | 152.27 | 398.10 | submit 40.27, wait 1036.88 |
+| Vulkan KMS | 4 | 13 | 2 | 165.68 | 275.61 | submit 45.34, wait 1063.42 |
+
+64 verified frames each. Both Vulkan runs passed the independent screen
+check. A terminated QEMU invocation before running the workload was retried
+and excluded. In the four-core Zink run the worker avoided 83 COMPLETE
+calls. The v2 four-core mean is inside the range of earlier Zink samples.
+There is no demonstrated end-to-end speedup. Blocking readback remains
+slow on SMP and this requires further analysis.

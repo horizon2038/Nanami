@@ -20,9 +20,9 @@
 #include <unistd.h>
 #include <virgl/virglrenderer.h>
 
-/* Private worker ABI v1. Only the owner of the graphics session may bind.
+/* Private worker ABI v2. Only the owner of the graphics session may bind.
  * Command bytes follow the header. No process pointers cross the boundary. */
-enum { ABI = 1, MAX_COMMAND = 65536, MAX_CAPS = 4096 };
+enum { ABI = 2, MAX_COMMAND = 65536, MAX_CAPS = 4096 };
 enum { OPEN = 1, BLOB, SUBMIT, UNREF, CLOSE };
 struct capabilities { uint32_t abi, version, bytes, limit; };
 struct request {
@@ -73,7 +73,7 @@ static int create_blob(const struct request *req, int *fd) {
     return 0;
 }
 
-static void dispatch(int fd, struct request *req, void *command) {
+static void dispatch(int fd, struct request *req, void *command, int implicit_ack) {
     int rc = 0, blob = -1;
     switch (req->op) {
     case OPEN: {
@@ -91,6 +91,8 @@ static void dispatch(int fd, struct request *req, void *command) {
         if (!rc && (req->flags & VIRTGPU_EXECBUF_FENCE_FD_OUT)) {
             rc = virgl_renderer_context_create_fence(req->context, 0, req->ring, req->token);
             if (!rc) return; /* The callback owns this completion. */
+        } else if (!rc && implicit_ack) {
+            return; /* The next RECEIVE acknowledges this unfenced command. */
         }
         break;
     case UNREF:
@@ -123,7 +125,11 @@ static int serve(int fd, int client, int start) {
     if (!bytes || bytes > MAX_CAPS) { errno = EOPNOTSUPP; return -1; }
     registration.info = (struct capabilities){ABI, version, bytes, MAX_COMMAND};
     virgl_renderer_fill_caps(VIRTGPU_DRM_CAPSET_VENUS, version, registration.caps);
-    if (control(fd, REGISTER, &registration) < 0) return -1;
+    if (control(fd, REGISTER, &registration) < 0) {
+        if (errno != EINVAL) return -1;
+        registration.info.abi = 1;
+        if (control(fd, REGISTER, &registration) < 0) return -1;
+    }
     if (write(start, "1", 1) != 1) return -1;
     close(start);
     const int profile = getenv("NANAMI_VENUS_PROFILE") != NULL;
@@ -148,7 +154,7 @@ static int serve(int fd, int client, int start) {
         uint64_t before = profile ? now_ns() : 0;
         if (control(fd, RECEIVE, &message) < 0) return -1;
         uint64_t after = profile ? now_ns() : 0;
-        dispatch(fd, &message.req, message.data);
+        dispatch(fd, &message.req, message.data, registration.info.abi >= 2);
         if (profile && message.req.op == SUBMIT) {
             submit_ns += now_ns() - after;
             receive_ns += after - before;

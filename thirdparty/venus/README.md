@@ -61,3 +61,14 @@ worker per application tree. Teardown retains ordering of resource detach
 and context destruction. Closing the worker invalidates outstanding waits
 and fences. A live unresponsive renderer still needs watchdog recovery.
 The Linux session worker is not a system-wide native GPU driver service.
+
+## Worker protocol version 2
+
+REGISTER negotiates v2 first and retries v1 on EINVAL. A v1 worker sends
+COMPLETE for every SUBMIT. In v2 the single serial consumer acknowledges a
+successful **unfenced** submission with its next RECEIVE, even if the queue
+has become empty. The server retains one token to report an immediate
+dispatch error. On failure the worker must send COMPLETE with that token
+before requesting another job. OPEN, BLOB and all fence requests retain
+their explicit completions, possibly out of order. Neither version treats
+command acceptance as evidence that the GPU has finished rendering.

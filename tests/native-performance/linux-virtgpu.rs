@@ -17,7 +17,7 @@ fn call(r: &mut Runtime, fd: Word, request: Word, arg: &mut [u64]) -> Result<Opt
     virtgpu::ioctl(r, 1, ctx)
 }
 
-fn register(r: &mut Runtime) -> (Word, Word) {
+fn register(r: &mut Runtime, abi: u64) -> (Word, Word) {
     assert_eq!(virtgpu::open(r, 1, 0), Err(ENODEV));
     let worker = eventfd::allocate(
         r,
@@ -27,7 +27,7 @@ fn register(r: &mut Runtime) -> (Word, Word) {
         0,
     )
     .unwrap();
-    let mut caps = [1u64, 8 | ((MAX_COMMAND as u64) << 32), 0x8877];
+    let mut caps = [abi, 8 | ((MAX_COMMAND as u64) << 32), 0x8877];
     assert_eq!(call(r, worker, REGISTER, &mut caps), Ok(Some(0)));
     assert_eq!(call(r, worker, REGISTER, &mut caps), Err(EACCES));
     let client = virtgpu::open(r, 1, 0).unwrap();
@@ -40,7 +40,11 @@ fn register(r: &mut Runtime) -> (Word, Word) {
 }
 
 fn setup(r: &mut Runtime) -> (Word, Word) {
-    let (worker, client) = register(r);
+    setup_abi(r, 1)
+}
+
+fn setup_abi(r: &mut Runtime, abi: u64) -> (Word, Word) {
+    let (worker, client) = register(r, abi);
     let params = [1u64, 4, 2, 64, 3, 0];
     let mut args = [3, params.as_ptr() as u64];
     assert_eq!(call(r, client, CONTEXT, &mut args), Ok(None));
@@ -134,4 +138,56 @@ fn blob_import_rejects_unsealed_or_undersized_memory() {
         RETURNS.with_borrow(|ret| assert_eq!(ret.last().unwrap().1, -(EINVAL as isize)));
         assert_eq!(create[1], 0);
     }
+}
+
+#[test]
+fn only_v2_retires_unfenced_submissions_on_next_receive() {
+    for abi in [1, 2] {
+        let mut r = runtime();
+        let (worker, client) = setup_abi(&mut r, abi);
+        let mut request = [0; 6];
+        r.readiness_changes = 0;
+        call(&mut r, client, EXEC, &mut [0; 8]).unwrap();
+        assert_ne!(r.readiness_changes & READY_OBJECT, 0);
+        r.readiness_changes = 0;
+        call(&mut r, client, EXEC, &mut [0; 8]).unwrap();
+        assert_eq!(r.readiness_changes, 0);
+        call(&mut r, worker, RECEIVE, &mut request).unwrap();
+        let previous = request[0];
+        call(&mut r, worker, RECEIVE, &mut request).unwrap();
+        let late = call(&mut r, worker, COMPLETE, &mut [previous, 0]);
+        assert_eq!(late, if abi == 1 { Ok(Some(0)) } else { Err(ENOENT) });
+        assert_eq!(r.readiness_changes, 0);
+        call(&mut r, worker, COMPLETE, &mut [request[0], 1]).unwrap();
+        assert_eq!(call(&mut r, client, EXEC, &mut [0; 8]), Err(EIO));
+    }
+}
+
+#[test]
+fn v2_fence_callback_can_arrive_after_another_request() {
+    let mut r = runtime();
+    let (worker, client) = setup_abi(&mut r, 2);
+    let mut request = [0; 6];
+    let mut submit = [2, 0, 0, 0, 0, 0, 0, 0];
+    call(&mut r, client, EXEC, &mut submit).unwrap();
+    let fd = (submit[3] >> 32) as Word;
+    let file = r.files[fd];
+    call(&mut r, worker, RECEIVE, &mut request).unwrap();
+    let token = request[0];
+    call(&mut r, client, EXEC, &mut [0; 8]).unwrap();
+    call(&mut r, worker, RECEIVE, &mut request).unwrap();
+    assert_eq!(
+        readiness::fd_readiness(&mut r, 1, fd, file, LINUX_POLLIN, &mut false),
+        Ok(0)
+    );
+    call(&mut r, worker, COMPLETE, &mut [token, 0]).unwrap();
+    assert_eq!(
+        readiness::fd_readiness(&mut r, 1, fd, file, LINUX_POLLIN, &mut false),
+        Ok(LINUX_POLLIN | LINUX_POLLRDNORM)
+    );
+    assert_eq!(call(&mut r, worker, RECEIVE, &mut request), Err(EAGAIN));
+    assert_eq!(
+        call(&mut r, worker, COMPLETE, &mut [request[0], 0]),
+        Err(ENOENT)
+    );
 }

@@ -14,53 +14,138 @@ const MAX_TABLES: usize = 256;
 struct Table {
     region: Word,
     local: Word,
+    physical: Word,
+    // The CPU is the sole writer of the VM. Keep its occupancy
+    // outside DMA so validation never has to reload flushed PTEs.
+    slots: [u64; ENTRIES / 64],
 }
 
 #[derive(Default)]
-struct Level(Vec<Table>);
+struct Level {
+    bound: Vec<Table>,
+    spare: Vec<(Word, Word)>,
+}
 
 impl Level {
     fn lookup(&self, region: Word) -> Result<usize, usize> {
-        self.0.binary_search_by_key(&region, |table| table.region)
+        self.bound
+            .binary_search_by_key(&region, |table| table.region)
     }
 
-    fn prepare(&mut self, first: Word, last: Word) -> Result<(), RequestError> {
-        let start = self.0.partition_point(|table| table.region < first);
-        let end = self.0.partition_point(|table| table.region <= last);
-        let missing = last - first + 1 - (end - start);
-        if missing > MAX_TABLES - self.0.len() {
+    fn prepare(
+        &mut self,
+        parents: &mut [Table],
+        first: Word,
+        last: Word,
+    ) -> Result<(), RequestError> {
+        if last - first >= MAX_TABLES {
             return Err(RequestError::Unsupported);
         }
-        self.0
+        let start = self.bound.partition_point(|table| table.region < first);
+        let end = self.bound.partition_point(|table| table.region <= last);
+        let missing = last - first + 1 - (end - start);
+        if missing > self.spare.len() {
+            self.recycle(parents, first, last)?;
+        }
+        if missing > MAX_TABLES - self.bound.len() {
+            return Err(RequestError::Unsupported);
+        }
+        self.bound
             .try_reserve(missing)
             .map_err(|_| RequestError::Unsupported)
     }
 
-    fn ensure(&mut self, parent: Word, region: Word) -> Result<Word, RequestError> {
-        match self.lookup(region) {
-            Ok(index) => Ok(self.0[index].local),
-            Err(index) => {
-                let (physical, local) = dma(PAGE)?;
-                crate::cache::flush(local, PAGE);
-                let slot = region % ENTRIES;
-                put(parent, slot, physical as u64 | 3);
-                crate::cache::flush(parent + slot * ENTRY, ENTRY);
-                self.0.insert(index, Table { region, local });
-                Ok(local)
+    // Called bottom-up, only when the requested range would otherwise
+    // need new DMA. A warm rebind never scans or detaches a table.
+    #[cold]
+    fn recycle(
+        &mut self,
+        parents: &mut [Table],
+        first: Word,
+        last: Word,
+    ) -> Result<(), RequestError> {
+        self.spare
+            .try_reserve(self.bound.len())
+            .map_err(|_| RequestError::Unsupported)?;
+        let old = self.spare.len();
+        let mut status = Ok(());
+        self.bound.retain(|table| {
+            if table.slots.iter().any(|&bits| bits != 0) || (first..=last).contains(&table.region) {
+                return true;
             }
+            // Every installed child pins its parent. Detach the old
+            // path before the same DMA page can be linked elsewhere.
+            let region = table.region / ENTRIES;
+            let Ok(index) = parents.binary_search_by_key(&region, |p| p.region) else {
+                status = Err(RequestError::Protocol);
+                return true;
+            };
+            let parent = &mut parents[index];
+            let slot = table.region % ENTRIES;
+            put(parent.local, slot, 0);
+            parent.slots[slot / 64] &= !(1u64 << (slot % 64));
+            crate::cache::flush_lines(parent.local + slot * ENTRY, ENTRY);
+            self.spare.push((table.physical, table.local));
+            false
+        });
+        if old != self.spare.len() {
+            crate::cache::finish_flush();
         }
+        status
     }
 
-    fn within(&self, start: Word, end: Word) -> &[Table] {
-        let first = self.0.partition_point(|t| t.region < start / LEAF_SIZE);
+    fn ensure(&mut self, parent: &mut Table, region: Word) -> Result<&mut Table, RequestError> {
+        let index = match self.lookup(region) {
+            Ok(index) => index,
+            Err(index) => {
+                let (physical, local) = match self.spare.pop() {
+                    Some(pair) => pair,
+                    None => {
+                        let pair = dma(PAGE)?;
+                        crate::cache::flush(pair.1, PAGE);
+                        pair
+                    }
+                };
+                let slot = region % ENTRIES;
+                put(parent.local, slot, physical as u64 | 3);
+                parent.slots[slot / 64] |= 1u64 << (slot % 64);
+                crate::cache::flush(parent.local + slot * ENTRY, ENTRY);
+                self.bound.insert(
+                    index,
+                    Table {
+                        region,
+                        local,
+                        physical,
+                        slots: [0; ENTRIES / 64],
+                    },
+                );
+                index
+            }
+        };
+        Ok(&mut self.bound[index])
+    }
+
+    fn within(&mut self, start: Word, end: Word) -> &mut [Table] {
+        let first = self.bound.partition_point(|t| t.region < start / LEAF_SIZE);
         let last = self
-            .0
+            .bound
             .partition_point(|t| t.region <= (end - 1) / LEAF_SIZE);
-        &self.0[first..last]
+        &mut self.bound[first..last]
     }
 }
 
 impl Table {
+    // Both endpoints are inclusive in the masks. A span is nonempty
+    // and confined to a single 512-entry page.
+    fn masks(&self, base: Word, count: Word) -> impl Iterator<Item = (usize, u64)> {
+        let first = (base - self.local) / ENTRY;
+        let last = first + count - 1;
+        (first / 64..=last / 64).map(move |i| {
+            let low = first.saturating_sub(i * 64);
+            let high = (last - i * 64).min(63);
+            (i, (u64::MAX << low) & (u64::MAX >> (63 - high)))
+        })
+    }
     // The caller restricts this walk to intersecting leaf tables.
     fn span(&self, start: Word, end: Word) -> (Word, Word, Word) {
         let base = self.region * LEAF_SIZE;
@@ -75,8 +160,7 @@ impl Table {
 }
 
 pub struct PageTables {
-    root: Word,
-    local: Word,
+    root: Table,
     pdpts: Level,
     directories: Level,
     leaves: Level,
@@ -108,8 +192,12 @@ impl PageTables {
         let (root, local) = dma(PAGE)?;
         crate::cache::flush(local, PAGE);
         Ok(Self {
-            root,
-            local,
+            root: Table {
+                region: 0,
+                physical: root,
+                local,
+                slots: [0; ENTRIES / 64],
+            },
             pdpts: Level::default(),
             directories: Level::default(),
             leaves: Level::default(),
@@ -117,7 +205,7 @@ impl PageTables {
         })
     }
     pub fn root(&self) -> Word {
-        self.root
+        self.root.physical
     }
 
     // GPU virtual addresses here are unsigned offsets in the four-level
@@ -177,22 +265,34 @@ impl Edit<'_> {
         // partially bound object.
         for leaf in self.tables.leaves.within(gpu, end) {
             let (base, count, _) = leaf.span(gpu, end);
-            for index in 0..count {
-                if unsafe { core::ptr::read_volatile((base as *const u64).add(index)) } != 0 {
-                    return Err(RequestError::Protocol);
-                }
+            if leaf
+                .masks(base, count)
+                .any(|(slot, bits)| leaf.slots[slot] & bits != 0)
+            {
+                return Err(RequestError::Protocol);
             }
         }
         let first = gpu / LEAF_SIZE;
         let last = (end - 1) / LEAF_SIZE;
-        self.tables.leaves.prepare(first, last)?;
         self.tables
-            .directories
-            .prepare(gpu >> 30, (end - 1) >> 30)?;
-        self.tables.pdpts.prepare(gpu >> 39, (end - 1) >> 39)?;
+            .leaves
+            .prepare(&mut self.tables.directories.bound, first, last)?;
+        self.tables.directories.prepare(
+            &mut self.tables.pdpts.bound,
+            gpu >> 30,
+            (end - 1) >> 30,
+        )?;
+        self.tables.pdpts.prepare(
+            core::slice::from_mut(&mut self.tables.root),
+            gpu >> 39,
+            (end - 1) >> 39,
+        )?;
         for region in first..=last {
             if self.tables.leaves.lookup(region).is_err() {
-                let pdpt = self.tables.pdpts.ensure(self.tables.local, region >> 18)?;
+                let pdpt = self
+                    .tables
+                    .pdpts
+                    .ensure(&mut self.tables.root, region >> 18)?;
                 let directory = self.tables.directories.ensure(pdpt, region >> 9)?;
                 self.tables.leaves.ensure(directory, region)?;
             }
@@ -202,6 +302,9 @@ impl Edit<'_> {
         // first/last cache lines, before the engine can consume the VM.
         for leaf in self.tables.leaves.within(gpu, end) {
             let (base, count, offset) = leaf.span(gpu, end);
+            for (slot, bits) in leaf.masks(base, count) {
+                leaf.slots[slot] |= bits;
+            }
             for index in 0..count {
                 put(
                     base,
@@ -221,6 +324,9 @@ impl Edit<'_> {
         };
         for leaf in self.tables.leaves.within(gpu, end) {
             let (base, count, _) = leaf.span(gpu, end);
+            for (slot, bits) in leaf.masks(base, count) {
+                leaf.slots[slot] &= !bits;
+            }
             for index in 0..count {
                 put(base, index, 0);
             }

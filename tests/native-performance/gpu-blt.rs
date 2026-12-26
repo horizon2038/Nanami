@@ -915,10 +915,10 @@ fn private_ppgtt_rejects_double_mapping_and_can_unmap_then_rebind() {
 
 #[path = "gpu/exec.rs"]
 mod exec_tests;
-#[path = "gpu/softpin.rs"]
-mod softpin_tests;
 #[path = "gpu/rcs.rs"]
 mod render_tests;
+#[path = "gpu/softpin.rs"]
+mod softpin_tests;
 
 /// Measure CPU table maintenance only. The allocator supplies host pages,
 /// while cache writeback uses the driver's actual CLFLUSH and MFENCE path.
@@ -1016,4 +1016,147 @@ fn sparse_ppgtt_preflights_overlap_quota_and_invalid_ranges() {
     );
     tables.unmap(0, limit);
     tables.map(address, physical, PAGE).unwrap();
+}
+
+#[test]
+fn changing_sparse_addresses_do_not_exhaust_an_idle_vm() {
+    let hardware = reset();
+    let mut table = ppgtt::PageTables::new(8).unwrap();
+    let (physical, local) = request_dma(2 * PAGE).unwrap();
+    // Keep a live sibling at every level while cycling the other roots.
+    let anchors = [PAGE, (1 << 21) + PAGE, (1 << 30) + PAGE];
+    for address in anchors {
+        table.map(address, physical, PAGE).unwrap();
+    }
+    for pass in 0..3 {
+        for slot in 1..512 {
+            let address = (slot << 39) + (pass << 30) + (pass << 21) + PAGE;
+            table.map(address, physical + PAGE, PAGE).unwrap();
+            assert_eq!(
+                hardware.0.borrow().ppgtt(table.root(), address),
+                local + PAGE
+            );
+            table.unmap(address, PAGE);
+        }
+        let model = hardware.0.borrow();
+        for address in anchors {
+            assert_eq!(model.ppgtt(table.root(), address), local);
+        }
+        assert_eq!(model.memory.len(), 2 + 4 + 3 + 2);
+    }
+}
+
+#[test]
+fn sparse_pressure_cannot_evict_live_or_half_bound_pages() {
+    let hardware = reset();
+    let mut table = ppgtt::PageTables::new(8).unwrap();
+    let (physical, local) = request_dma(PAGE * 2).unwrap();
+    for slot in 0..256 {
+        table.map(slot << 39, physical, PAGE).unwrap();
+    }
+    let allocated = hardware.0.borrow().memory.len();
+    assert_eq!(
+        table.map(256 << 39, physical, PAGE),
+        Err(RequestError::Unsupported)
+    );
+    table.unmap(0, PAGE);
+    assert_eq!(
+        table.map((257 << 39) - PAGE, physical, 2 * PAGE),
+        Err(RequestError::Unsupported)
+    );
+    assert_eq!(hardware.0.borrow().memory.len(), allocated);
+    table.map(256 << 39, physical + PAGE, PAGE).unwrap();
+    assert_eq!(hardware.0.borrow().memory.len(), allocated);
+    let model = hardware.0.borrow();
+    for slot in 1..256 {
+        assert_eq!(model.ppgtt(table.root(), slot << 39), local);
+    }
+    assert_eq!(model.ppgtt(table.root(), 256 << 39), local + PAGE);
+    // A detached branch must be absent from its old parent.
+    let root = model.local(table.root()) as *const u64;
+    assert_eq!(unsafe { root.read() }, 0);
+}
+
+/// Cycle a single DMA page through distinct root entries. Live neighbors
+/// occupy the final PTE at every level below the root.
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "run optimized on an otherwise idle x86-64 host"]
+fn sparse_rebind_benchmark() {
+    for live in [0, 32, 255] {
+        for workers in [1, 4] {
+            let (median, p95, rate) = softpin_tests::measure_edits(workers, |timer| {
+                let mut tables = ppgtt::PageTables::new(8).unwrap();
+                let (physical, _) = request_dma(PAGE).unwrap();
+                for slot in 1..=live {
+                    tables.map((slot << 39) - PAGE, physical, PAGE).unwrap();
+                }
+                let mut slot = live;
+                timer.run(|| {
+                    let va = slot << 39;
+                    tables.map(va, physical, PAGE).unwrap();
+                    tables.unmap(va, PAGE);
+                    slot = if slot == 511 { live } else { slot + 1 };
+                })
+            });
+            std::println!("PPGTT sparse live={live} workers={workers} ns p50={median} p95={p95} pairs/s={rate}");
+        }
+    }
+}
+
+#[test]
+fn sparse_recycling_preserves_partial_leaves_and_holes_across_mask_words() {
+    let hardware = reset();
+    let mut tables = ppgtt::PageTables::new(8).unwrap();
+    let (physical, local) = request_dma(1024 * PAGE).unwrap();
+    let base = (1usize << 39) - (1 << 21);
+    let mut pages = [false; 1024];
+    // Use a deterministic workload including full leaves, 64-bit mask
+    // boundaries, holes, repeated releases and cross-directory collisions.
+    let mut state = 0x12345678u32;
+    for i in 0..1536 {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        let first = (state as usize >> 8) % 1024;
+        let last = (first + 1 + ((state >> 20) as usize % 160)).min(1024);
+        let span = &mut pages[first..last];
+        let va = base + first * PAGE;
+        let size = span.len() * PAGE;
+        if i % 3 == 0 {
+            tables.unmap(va, size);
+            tables.unmap(va, size);
+            span.fill(false);
+        } else {
+            let result = tables.map(va, physical + first * PAGE, size);
+            if span.contains(&true) {
+                assert_eq!(result, Err(RequestError::Protocol));
+            } else {
+                result.unwrap();
+                span.fill(true);
+            }
+        }
+        if i % 16 == 0 {
+            let other = (2 + i % 510) << 39;
+            tables.map(other, physical, PAGE).unwrap();
+            tables.unmap(other, PAGE);
+            let model = hardware.0.borrow();
+            for (index, &mapped) in pages.iter().enumerate() {
+                let address = base + index * PAGE;
+                let mut table = tables.root();
+                let mut present = true;
+                for shift in [39, 30, 21, 12] {
+                    let ptr = model.local(table) as *const u64;
+                    let entry = unsafe { ptr.add((address >> shift) & 511).read() } as usize;
+                    if entry == 0 {
+                        present = false;
+                        break;
+                    }
+                    table = entry & !4095;
+                }
+                assert_eq!(present, mapped);
+                if mapped {
+                    assert_eq!(model.local(table), local + index * PAGE);
+                }
+            }
+        }
+    }
 }

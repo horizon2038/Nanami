@@ -2198,3 +2198,54 @@ still need integration or hardware validation.
 The x86-64 MSI probe build passed the 1-vCPU Linux atomic display and
 4-vCPU stock Venus X11 KVM runs, including Honoka frame captures and
 process exits. Both use the software Vulkan backend and VirtIO display.
+
+### Sparse Intel VM reuse
+
+The earlier empty table cache only served the old virtual address.
+Mapping one page across successively different root slots eventually
+returned Unsupported despite explicit unbind. The new stress tests
+reproduced the failure both on an almost idle VM and on a full VM
+after one release. A live limit of 256 tables at each level remains.
+
+Recycle empty pages inside the same idle VM. Work bottom-up on a
+miss, clear old parent links and complete writeback before reusing
+the pages. Retain all requested branches. Each CPU-owned table has
+a 512-bit occupancy map so holes and repeated releases are harmless.
+Only the exclusive VM editor updates entries. No extra DMA allocation
+or lookup in another VM is required. An empty table at the same VA
+keeps its parent link. Three passes over 511 changing root slots with
+three fixed live neighbors used nine non-root table pages throughout.
+
+All 81 host tests and both Mesa tests passed, including differential
+validation of 1536 mixed edits against page walks. For the adversarial
+test run sparse_rebind_benchmark with the same release flags and
+CPU affinity as mesa_execbuffer_requests. Hold the last page under
+each neighboring root live. Rotate one page across the other root
+slots. Report one sweep, 2048 iterations per worker, with CLFLUSH.
+The original code failed before completing the first sweep.
+
+| Live neighbors | Workers | Scan p50 ns | Bitmap p50 ns | Bitmap p95 ns |
+|---:|---:|---:|---:|---:|
+| 0 | 1 | 2164 | 1804 | 2023 |
+| 0 | 4 | 2204 | 1853 | 2084 |
+| 32 | 1 | 15869 | 2304 | 2535 |
+| 32 | 4 | 15949 | 2344 | 2565 |
+| 255 | 1 | 148925 | 4067 | 4288 |
+| 255 | 4 | 350426 | 4138 | 6562 |
+
+Scanning flushed PTEs scales poorly. Counting live entries reduced the
+255-neighbor medians to 3867/3857 ns but the necessary unmap reads
+increased one-worker warm adapter latency to 6337/8756 ns for
+HasVK/ANV. With bitmaps, three Mesa sweeps gave 5174/6662 ns at one
+worker and 6181/8485 ns at four, with aggregate rates of 187078/145083
+and 599722/440460 pairs per second. Physical cache and TLB behavior
+after rebinding on an Intel GT remains unverified.
+
+MSI probe image built. VirtIO MSI-X at one and four vCPUs and standard
+VGA at one passed display, resource and channel checks. The first two
+four-vCPU VGA launches stalled after the same 43 OVMF serial bytes,
+before the boot loader, with 34 and 65 second timeouts.
+
+A third VGA run with taskset -c 0,2,4,6,8,10 and the same 65 s timeout
+passed all three checks at four vCPUs. This isolates the observed
+stalls to firmware startup. The cause remains undetermined.

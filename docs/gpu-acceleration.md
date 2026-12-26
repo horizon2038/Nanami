@@ -3485,3 +3485,48 @@ The two ordinary KVM runs passed the stock Venus triangle capture
 through Honoka's image stream in 22.926 s (4) and 23.706 s (1)
 including desktop launch, hold and teardown. No timing results with
 full syscall tracing are used.
+
+### Guest CPU placement control on the WSL2 host
+
+Normal release, VirtIO GPU and storage with KVM, QEMU CPU mask
+1,3,5,7,9,11, default guest scheduling. Each independent launch
+creates a new pair. Report the median of three per-launch means of
+64 round trips, with KVM counters sampled outside the command.
+Spawn CPUs come from Alpha's own logs for the two reported PIDs.
+
+| Guest vCPUs | peer placements | one word ns | 64 words ns |
+| ---: | --- | ---: | ---: |
+| 1 | 0→0 | 1954 | 2887 |
+| 2 | 1→1 | 1911 | 3730 |
+| 3 | 2→1 | 104722 | 103958 |
+| 4 | 2→3, 1→2, 3→1 | 112187 | 113851 |
+
+With two CPUs the normal policy reserves CPU 0 for Alpha and places
+both peers on 1. With three CPUs the two peers move to different CPUs.
+Next run the existing NANAMI_SAME_CORE_DIAGNOSTIC switch on four
+online CPUs. Keep the control out of production builds.
+
+The four-CPU diagnostic printed the SMP marker and all spawned
+processes used CPU 0. The in-guest round-trip medians were **1945 ns**
+(one word) and **2898 ns** (64 words). The difference from the
+normal four-CPU run is about 58× for one word. The kernel and online
+CPU count stayed the same. In addition to process placement the
+diagnostic disables Alpha VM workers, so this is a whole-system
+placement comparison.
+
+Native Vulkan on the two 4-vCPU images, in order. Each run checked
+4,177,920 pixels, 35 blends and four successful presents. Times in
+ms, including Venus and CPU Lavapipe work.
+
+| Guest placement | 64 property requests | groups of 4 | 35 blends | 64 frames | 4 presents |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| normal | 92.83 | 19.87 | 166.18 | 241.14 | 21.19 |
+| CPU 0 | 36.97 | 9.47 | 71.65 | 148.41 | 11.14 |
+| CPU 0 | 33.30 | 8.48 | 72.58 | 141.03 | 9.89 |
+| normal | 90.86 | 23.47 | 157.57 | 222.24 | 18.25 |
+
+The guest's inter-CPU handoffs are expensive in this environment.
+No specific Windows, Hyper-V or KVM contribution can be inferred
+from these paired tests. Retain normal placement for independent
+work. Larger groups per wake-up remain important, particularly
+for Honoka where every completed tile can require a round trip.

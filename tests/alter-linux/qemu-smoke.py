@@ -126,6 +126,10 @@ parser.add_argument("--pin-vcpus", metavar="LIST",
                     help="bind vCPU threads individually to comma-separated Linux CPU IDs")
 parser.add_argument("--gpu-resources", action="store_true",
                     help="verify native graphics resource sharing, timeline events and measurements")
+parser.add_argument("--gpu-resource-runs", type=int, default=1,
+                    help="number of independent --gpu-resources launches on the same boot")
+parser.add_argument("--expect-channel-placement", choices=("same", "split", "bsp"),
+                    help="check initial guest CPUs of the channel peers (bsp requires SMP diagnostic)")
 parser.add_argument("--honoka-layers", action="store_true",
                     help="verify all pixels of five overlapping windows before and after partial damage")
 parser.add_argument("--expect-honoka-images", action="store_true",
@@ -165,6 +169,9 @@ if args.venus_profile and not args.venus_drm:
     parser.error("--venus-profile requires --venus-drm")
 if args.lp_threads is not None and (not args.venus_profile or args.lp_threads < 0):
     parser.error("--lp-threads requires --venus-profile and a non-negative count")
+if args.gpu_resource_runs < 1 or (not args.gpu_resources and (
+        args.gpu_resource_runs != 1 or args.expect_channel_placement)):
+    parser.error("channel placement and repeated runs require --gpu-resources with a positive count")
 if args.graphics and not args.program:
     parser.error("--graphics requires --program")
 output = args.vulkan_output
@@ -931,17 +938,34 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 if vblank[1] != "unsupported":
                     raise RuntimeError("Virtual display reported a hardware vblank")
                 print(f"PASS no physical vblank on {kind} (smp={args.smp})", flush=True)
-            type_command("nanami-info display --resources")
-            metric = wait_for(lambda text: re.search(
-                r"\[\s*gpu\.resources\] PASS samples=\d+ local-clock=(?:true|false) mean-ns=\[(?:\d+, ){5}\d+\]",
-                text[start:]))
-            channel = wait_for(lambda text: re.search(
-                r"\[\s*gpu\.channel\] (?:PASS pid=(\d+) peer=(\d+) samples=\d+ batch=\d+ "
-                r"roundtrip-ns=\[\d+, \d+\]|[^\n]*failed[^\n]*)", text[start:]))
-            if not channel[1] or channel[1] == channel[2]:
-                raise RuntimeError(f"Native GPU channel failed {channel[0]}")
-            print(f"PASS native resource checks (smp={args.smp}) {metric[0]} {channel[0]}", flush=True)
-            time.sleep(1)
+            for run_index in range(args.gpu_resource_runs):
+                start = len(serial.read_text(errors="replace"))
+                type_keys("nanami-info display --resources")
+                before = host_snapshot()
+                type_keys("\n")
+                metric = wait_for(lambda text: re.search(
+                    r"\[\s*gpu\.resources\] PASS samples=\d+ local-clock=(?:true|false) mean-ns=\[(?:\d+, ){5}\d+\]",
+                    text[start:]))
+                channel = wait_for(lambda text: re.search(
+                    r"\[\s*gpu\.channel\] (?:PASS pid=(\d+) peer=(\d+) samples=\d+ batch=\d+ "
+                    r"roundtrip-ns=\[\d+, \d+\]|[^\n]*failed[^\n]*)", text[start:]))
+                if not channel[1] or channel[1] == channel[2]:
+                    raise RuntimeError(f"Native GPU channel failed {channel[0]}")
+                report_host(f"resources-{run_index}", before)
+                boot = serial.read_text(errors="replace")
+                slots = dict(re.findall(r"spawn pid=(\d+) [^\n]*? cpu=(\d+) ", boot[start:]))
+                cpus = [slots.get(pid, "?") for pid in channel.group(1, 2)]
+                placement = args.expect_channel_placement
+                if placement:
+                    diagnostic = f"all-processes-core=0 kernel-cores={args.smp} kernel-smp-unchanged=true"
+                    same = cpus[0] == cpus[1]
+                    if ("?" in cpus or same != (placement != "split")
+                            or (placement == "bsp" and (diagnostic not in boot or
+                                set(re.findall(r"spawn pid=\d+ [^\n]*? cpu=(\d+) ", boot)) != {"0"}))):
+                        raise RuntimeError(f"Expected {placement} channel peers, got CPUs {cpus}")
+                print(f"PASS native resource checks (smp={args.smp}) {metric[0]} {channel[0]} "
+                      f"spawn-cpus={','.join(cpus)}", flush=True)
+                time.sleep(1)
         if args.honoka_layers:
             scenes = [expected_layers(updated) for updated in (False, True)]
             start = len(serial.read_text(errors="replace"))

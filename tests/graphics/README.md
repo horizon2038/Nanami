@@ -921,3 +921,38 @@ QEMU smoke tests with both `--gpu-resources` and
 `--expect-display-transactions` require an unsupported report for the
 VirtIO and framebuffer providers. A virtual timer or commit sequence
 must never pass this check as a physical vblank event.
+
+### Distinguishing guest CPU placement from host pinning
+
+Run the same release on both hosts, using an identical processor
+model, QEMU version, firmware, GPU and disk. Choose a mask of logical
+CPUs on distinct physical cores for each host. Keep tracing off and
+leave vCPU scheduling inside that mask to Linux.
+
+```sh
+for smp in 1 2 3 4; do
+    case "$smp" in 1|2) placement=same ;; *) placement=split ;; esac
+    taskset -c "$mask" python3 tests/alter-linux/qemu-smoke.py \
+        --image "$image" --accel kvm --smp "$smp" --storage virtio \
+        --gpu virtio --expect-display-transactions --gpu-resources \
+        --gpu-resource-runs 3 --expect-channel-placement "$placement" \
+        --kvm-stats --key-interval 0.1 --timeout 85
+done
+```
+
+The expected placements above describe the normal Alpha policy on
+this fixture. The test matches the two PIDs in each channel result to
+the guest CPU assignments at spawn. Each launch includes one warm-up
+and 64 timed request/reply pairs per payload size. Channel means are
+guest measurements. Host counters span the complete command including
+resource creation, peer startup and exit, and driver polling by the
+harness. They do not isolate the IPC loop.
+
+Build a second diagnostic image with `NANAMI_SAME_CORE_DIAGNOSTIC=1`
+as in [the same-core isolation test](../usb/README.md#same-core-isolation-opt-in-no-kernel-changes).
+Run the four-vCPU command with `--expect-channel-placement bsp` and
+this image. The harness checks the boot marker and the recorded CPU
+assignments. Follow with `--native-vulkan` in place of the resource
+options on both builds, reverse the order and repeat. The switch
+also affects other user processes and VM workers. Use it for diagnosis
+only and unset it when building the normal release.

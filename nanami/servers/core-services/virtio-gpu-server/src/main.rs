@@ -3,7 +3,9 @@
 #[cfg(not(target_arch = "x86_64"))]
 compile_error!("virtio-gpu currently uses the pc99 modern PCI transport");
 mod gpu;
-mod interrupt;
+mod interrupt {
+    pub type Receiver = nanami_client::device::message::Receiver<26, 27>;
+}
 mod pci;
 mod queue;
 mod wire;

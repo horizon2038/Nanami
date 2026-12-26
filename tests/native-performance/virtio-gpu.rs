@@ -1004,8 +1004,11 @@ pub use resource_runtime::{request_memory_create, request_notification_port_copy
 #[path = "virtio-gpu/irq.rs"]
 mod irq;
 pub use irq::{device, ipc, request_irq_receiver, request_notification_port_create, IRQ_MESSAGE};
-#[path = "../../nanami/servers/core-services/virtio-gpu-server/src/interrupt.rs"]
-mod interrupt;
+#[path = "../../nanami/servers/libs/nanami-client/src/device/message.rs"]
+mod message;
+mod interrupt {
+    pub type Receiver = super::message::Receiver<26, 27>;
+}
 
 #[test]
 fn msix_uses_pci_table_and_masks_unused_entries() {
@@ -1092,4 +1095,28 @@ fn interrupt_timeout_pins_backing_until_acknowledged_reset() {
     assert!(model(|m| m.released.is_empty()));
     queue.reset().unwrap();
     assert_eq!(model(|m| m.memory.len()), 0);
+}
+
+#[test]
+fn message_receiver_requires_the_granted_badge_and_bounds_a_missing_message() {
+    reset();
+    let mut queue = queue();
+    let mut receiver = interrupt::Receiver::new().unwrap();
+    model(|m| {
+        let available = m.local(m.address(40), 32);
+        unsafe { store16(available, 0) };
+        // Deliver an IRQ without any used entry. This tests delivery only.
+        m.delay = 2;
+    });
+    receiver.wait_message(24).unwrap();
+    model(|m| {
+        assert_eq!(m.acks, 2);
+        m.fault = Fault::Stuck;
+    });
+    assert_eq!(receiver.wait_message(24), Err(RequestError::Transport));
+    model(|m| {
+        assert_eq!(m.acks, 2);
+        assert_eq!(m.clock, 250);
+    });
+    queue.reset().unwrap();
 }

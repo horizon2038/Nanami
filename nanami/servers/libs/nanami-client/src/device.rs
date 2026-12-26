@@ -1,3 +1,5 @@
+#[cfg(target_arch = "x86_64")]
+pub mod message;
 pub use nanami_uapi::device::*;
 
 use a9n_abi::CapabilityDescriptor;

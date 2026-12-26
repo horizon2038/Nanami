@@ -892,3 +892,35 @@ The [Gen9 context layout](https://github.com/torvalds/linux/blob/v6.12/drivers/g
 [GT reset domains](https://codebrowser.dev/linux/linux/drivers/gpu/drm/i915/gt/intel_gt_regs.h.html#665)
 and Mesa 26.0.3 gen80/gen90 XML were used to check register and packet
 fields. See also [Intel command reference links](gpu.md).
+
+The first shared notification receiver passed the existing 14 VirtIO
+tests. The 11 USB PCI cases also passed, including refusing an enabled,
+duplicate or ambiguous MSI route without issuing configuration writes.
+
+### Render interrupt validation
+
+Build with `NANAMI_INTEL_RCS_PROBE=msi` to additionally require a physical
+MSI from MI_USER_INTERRUPT. This mode needs an inactive conventional
+MSI capability, a quiescent interrupt master, no pending GT0 event and
+no existing GT0 enable. It never enables the polling probe as a substitute.
+The pc99 receiver uses private notification and interrupt slots 27/28
+(independent of scanout slot 26), with Alpha routing and a timer alarm.
+Enable the source only after arming the receiver. Check delivery,
+GT0 identity, the memory fence, context status, idle and canaries
+independently. Mask the source, acknowledge only the owned bit, restore
+the GT mask, disable MSI and restore the PCI command register. Lost
+delivery alone fails the IRQ test without resetting a completed job.
+This boot probe does not drive the BCS hot path or physical vblank.
+
+See the [Gen9 master and GT interrupt registers](https://codebrowser.dev/linux/linux/drivers/gpu/drm/i915/i915_reg.h.html#861),
+[render user interrupt](https://codebrowser.dev/linux/linux/drivers/gpu/drm/i915/i915_reg.h.html#515)
+and [ring interrupt mask](https://codebrowser.dev/linux/linux/drivers/gpu/drm/i915/gt/intel_engine_regs.h.html#80).
+
+MSI build completed. Host runs passed 23 gpu-blt, 46 intel-graphics,
+12 pci-server, 11 usb-pci and 15 virtio-gpu tests. These include
+missing and unrelated interrupts, refusal of an active interrupt
+source, a lost fence despite delivery, and expiry of a receiver alarm.
+KVM passed VirtIO without vectors (1 vCPU, resources and channel),
+VirtIO MSI-X (4 vCPUs, Venus CPU atomic KMS, independent pixel check)
+and ACCESS_PLATFORM refusal (4 vCPUs, framebuffer and events).
+Physical Intel MSI delivery is still unverified.

@@ -12,6 +12,8 @@ enum Fault {
     ShortStore,
     StrayStore,
     NoResetAck,
+    WrongSource,
+    NoMessage,
 }
 
 struct Render {
@@ -46,7 +48,8 @@ impl Render {
         let words = |addr, count| unsafe { std::slice::from_raw_parts(addr as *const u32, count) };
         let context = words(model.ggtt(base + PAGE), PAGE / 4);
         assert_eq!(context[2], 0x2244);
-        assert_eq!(context[7], 40);
+        let msi = model.regs.get(&0x44200) == Some(&(1 << 31));
+        assert_eq!(context[7], if msi { 48 } else { 40 });
         assert_eq!(context[9] as usize, base + 22 * PAGE);
         assert_eq!(&context[0x1c..0x1e], &[0x21c8, 0x980]);
         assert_eq!(&context[0x41..0x44], &[0x11000001, 0x20c8, 0]);
@@ -55,11 +58,25 @@ impl Render {
         let root = (context[0x31] as usize) << 32 | context[0x33] as usize;
         let status = model.regs[&0x2080] as usize;
         assert_eq!(status, base + 23 * PAGE);
-        let ring = words(model.ggtt(context[9] as usize), 10);
+        let ring = words(model.ggtt(context[9] as usize), context[7] as usize / 4);
+        if msi {
+            assert_eq!(model.regs[&0x4430c], 1);
+            assert_eq!(model.regs[&0x44304], !1);
+            assert_eq!(model.regs[&0x20a8], !1);
+            assert_eq!(&ring[10..], &[0x01000000, 0]);
+            model.regs.insert(
+                0x44308,
+                if self.fault == Fault::WrongSource {
+                    1 << 16
+                } else {
+                    1
+                },
+            );
+        }
         let batch = base + 24 * PAGE;
         assert_eq!(&ring[..4], &[0x04000001, 0x18800101, batch as u32, 0]);
         assert_eq!(
-            &ring[4..],
+            &ring[4..10],
             &[0x7a000004, 0x01104020, (status + 512) as u32, 0, 1, 0]
         );
         // Walk each page table independently. The ring, context and
@@ -145,7 +162,12 @@ impl Registers for Render {
                 assert_eq!(model.regs[&0x20d0], 3);
                 self.resets += 1;
             }
-            0x2000..=0x2fff => {
+            0x44308 => {
+                assert_eq!(model.regs[&0x44200], 0);
+                assert_eq!(value, 1);
+                *model.regs.get_mut(&offset).unwrap() &= !value;
+            }
+            0x44200 | 0x44304 | 0x4430c | 0x2000..=0x2fff => {
                 model.regs.insert(offset, value);
             }
             gen9::GGTT_FLUSH_CONTROL => {
@@ -166,7 +188,10 @@ impl Registers for Render {
 fn private_batch_has_its_own_logical_context_and_two_mapped_pages() {
     let (mut hw, owner, topology) = Render::setup(Fault::None);
     let prior = hw.hardware.0.borrow().ggtt[..7].to_vec();
-    assert_eq!(rcs::probe(&mut hw, 8192, 0, &topology, &owner), Ok(()));
+    assert_eq!(
+        rcs::probe(&mut hw, 8192, 0, &topology, &owner, rcs::Probe::Poll),
+        Ok(())
+    );
     assert_eq!(hw.port.len(), 4);
     assert_eq!(hw.resets, 0);
     assert_eq!(hw.hardware.0.borrow().ggtt[..7], prior);
@@ -184,7 +209,7 @@ fn incomplete_fences_or_saves_only_request_render_reset_and_keep_dma_pinned() {
         let (mut hw, owner, topology) = Render::setup(fault);
         let base = gen9::free_span(&hw, 8192, 26).unwrap();
         assert_eq!(
-            rcs::probe(&mut hw, 8192, 0, &topology, &owner),
+            rcs::probe(&mut hw, 8192, 0, &topology, &owner, rcs::Probe::Poll),
             Err(RequestError::Transport)
         );
         assert_eq!(hw.resets, if fault == Fault::NoResetAck { 0 } else { 2 });
@@ -200,7 +225,7 @@ fn rcs_completion_does_not_override_bad_output_or_damaged_canaries() {
     for fault in [Fault::ShortStore, Fault::StrayStore] {
         let (mut hw, owner, topology) = Render::setup(fault);
         assert_eq!(
-            rcs::probe(&mut hw, 8192, 0, &topology, &owner),
+            rcs::probe(&mut hw, 8192, 0, &topology, &owner, rcs::Probe::Poll),
             Err(RequestError::Protocol)
         );
         assert_eq!(hw.resets, 0);
@@ -218,18 +243,97 @@ fn probe_requires_ownership_forcewake_and_an_idle_single_slice_gt() {
     ] {
         let (mut hw, owner, topology) = Render::setup(Fault::None);
         hw.hardware.0.borrow_mut().regs.insert(register, value);
-        assert!(rcs::probe(&mut hw, 8192, 0, &topology, &owner).is_err());
+        assert!(rcs::probe(&mut hw, 8192, 0, &topology, &owner, rcs::Probe::Poll).is_err());
         assert!(hw.port.is_empty());
         assert_eq!(hw.resets, 0);
     }
     let (mut hw, owner, mut topology) = Render::setup(Fault::None);
     topology.slices = 3;
-    assert!(rcs::probe(&mut hw, 8192, 0, &topology, &owner).is_err());
+    assert!(rcs::probe(&mut hw, 8192, 0, &topology, &owner, rcs::Probe::Poll).is_err());
     let mut hw = reset();
     let owner = blt::Engine::new(&mut hw, 8192, 0).unwrap();
     topology.slices = 1;
     assert_eq!(
-        rcs::probe(&mut hw, 8192, 0, &topology, &owner),
+        rcs::probe(&mut hw, 8192, 0, &topology, &owner, rcs::Probe::Poll),
         Err(RequestError::Unsupported)
     );
+}
+
+struct Delivery {
+    fault: Fault,
+    actions: Vec<&'static str>,
+}
+impl rcs::Message for Delivery {
+    fn enable(&mut self) -> Result<(), RequestError> {
+        self.actions.push("enable");
+        Ok(())
+    }
+    fn wait(&mut self, _: Word) -> Result<(), RequestError> {
+        self.actions.push("wait");
+        if self.fault == Fault::NoMessage {
+            Err(RequestError::Transport)
+        } else {
+            Ok(())
+        }
+    }
+    fn disable(&mut self) -> Result<(), RequestError> {
+        self.actions.push("disable");
+        Ok(())
+    }
+}
+
+#[test]
+fn rcs_msi_needs_delivery_and_source_and_retirement() {
+    for (fault, expected) in [
+        (Fault::None, Ok(())),
+        (Fault::NoMessage, Err(RequestError::Transport)),
+        (Fault::WrongSource, Err(RequestError::Protocol)),
+        (Fault::NoFence, Err(RequestError::Transport)),
+    ] {
+        let (mut hw, owner, topology) = Render::setup(fault);
+        let mut delivery = Delivery {
+            fault,
+            actions: Vec::new(),
+        };
+        hw.hardware.write(0x44304, 0xaa55_55aa);
+        let mode = rcs::Probe::Interrupt(&mut delivery);
+        assert_eq!(
+            rcs::probe(&mut hw, 8192, 0, &topology, &owner, mode),
+            expected
+        );
+        assert_eq!(delivery.actions, ["enable", "wait", "disable"]);
+        assert_eq!(hw.read(0x44200), 0);
+        assert_eq!(hw.read(0x44304), 0xaa55_55aa);
+        assert_eq!(hw.read(0x4430c), 0);
+        assert_eq!(
+            hw.read(0x44308),
+            if fault == Fault::WrongSource {
+                1 << 16
+            } else {
+                0
+            }
+        );
+        assert_eq!(hw.read(0x20a8), u32::MAX);
+        assert_eq!(hw.resets, if fault == Fault::NoFence { 2 } else { 0 });
+    }
+}
+
+#[test]
+fn existing_interrupts_prevent_route_installation_and_submission() {
+    for (register, value) in [(0x44200, 1 << 31), (0x44308, 1), (0x4430c, 1 << 16)] {
+        let (mut hw, owner, topology) = Render::setup(Fault::None);
+        hw.hardware.write(register, value);
+        let mut delivery = Delivery {
+            fault: Fault::None,
+            actions: Vec::new(),
+        };
+        let mode = rcs::Probe::Interrupt(&mut delivery);
+        assert_eq!(
+            rcs::probe(&mut hw, 8192, 0, &topology, &owner, mode),
+            Err(RequestError::Unsupported)
+        );
+        assert_eq!(hw.read(register), value);
+        assert!(delivery.actions.is_empty());
+        assert!(hw.port.is_empty());
+    }
 }

@@ -14,6 +14,7 @@ mod gen9;
 mod gpu;
 mod handoff;
 mod hardware;
+mod msi;
 mod pci_layout;
 mod ppgtt;
 mod profile;
@@ -225,10 +226,14 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
     // No command-engine submission before publication: a failed registration
     // can still restore firmware GGTT PTEs without racing a live BCS context.
     // Once published, every subsequent failure retains the process/resources.
-    display.initialize_acceleration(
-        nanami_runtime::ipc::process_slot_descriptor(PCI_SLOT),
-        device,
-    );
+    let pci = nanami_runtime::ipc::process_slot_descriptor(PCI_SLOT);
+    let mut msi = msi::Msi::new(pci, device.address);
+    let probe = match option_env!("NANAMI_INTEL_RCS_PROBE") {
+        Some("1") => Some(rcs::Probe::Poll),
+        Some("msi") => Some(rcs::Probe::Interrupt(&mut msi)),
+        _ => None,
+    };
+    display.initialize_acceleration(pci, device, probe);
     if let Err(error) = device::report_display_probe(manager, true) {
         // The service is already published and callers may hold its port.
         // Keep serving instead of exiting and leaving them blocked. A failed

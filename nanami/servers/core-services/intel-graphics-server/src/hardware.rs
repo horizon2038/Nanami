@@ -446,7 +446,12 @@ impl Scanout {
         Err(RequestError::Transport)
     }
 
-    pub fn initialize_acceleration(&mut self, pci: Word, device: Device) {
+    pub fn initialize_acceleration(
+        &mut self,
+        pci: Word,
+        device: Device,
+        probe: Option<crate::rcs::Probe>,
+    ) {
         // Retirement may reset every command context, so this is boot-only,
         // before any client or scanout flip. Never repeat it on a live engine.
         assert!(!self.started && self.blitter.is_none());
@@ -496,9 +501,10 @@ impl Scanout {
                         "[intel-graphics] Gen9 slice-mask={:#x} subslice-mask={:#x} EUs={} masks={:x?}",
                         topology.slices, topology.subslices, topology.eu_count(), topology.eu_masks
                     );
-                    if option_env!("NANAMI_INTEL_RCS_PROBE") == Some("1") {
-                        match crate::rcs::probe(&mut self.hardware, entries, self.timer, &topology, &engine) {
-                            Ok(()) => nanami_runtime::println!("[intel-graphics] Gen9 RCS PPGTT batch write and completion verified"),
+                    if let Some(mode) = probe {
+                        let msi = matches!(mode, crate::rcs::Probe::Interrupt(_));
+                        match crate::rcs::probe(&mut self.hardware, entries, self.timer, &topology, &engine, mode) {
+                            Ok(()) => nanami_runtime::println!("[intel-graphics] Gen9 RCS PPGTT batch write and completion verified msi={}", msi),
                             Err(error) => nanami_runtime::println!("[intel-graphics] Gen9 RCS probe unavailable: {}", error),
                         }
                     }

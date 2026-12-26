@@ -268,7 +268,12 @@ impl Queue {
 
     /// The caller supplies only driver-generated
     /// commands, never bytes from a client. A timeout poisons the owner.
-    pub fn submit(&mut self, regs: &mut impl Registers, words: &[u32]) -> Result<(), RequestError> {
+    pub fn submit(
+        &mut self,
+        regs: &mut impl Registers,
+        words: &[u32],
+        after_post: impl FnOnce(),
+    ) -> Result<(), RequestError> {
         let count = words.len();
         if count == 0 || count % 2 != 0 || count >= PAGE / 4 {
             return Err(RequestError::InvalidArgument);
@@ -303,6 +308,9 @@ impl Queue {
         for value in [0, 0, (descriptor >> 32) as u32, descriptor as u32] {
             regs.write(base + 0x230, value);
         }
+        // Delivery may race ELSP. Wait only on a dedicated, already
+        // armed receiver. Always verify retirement even after an IRQ error.
+        after_post();
         let mut completed = false;
         loop {
             let tail = regs.read(base + 0x3a0) & 7;

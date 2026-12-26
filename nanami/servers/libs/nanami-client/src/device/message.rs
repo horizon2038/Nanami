@@ -1,15 +1,13 @@
-//! Dedicated pc99 MSI-X receiver. Completion always comes from the used ring,
-//! never from the notification badge or timer alone.
-use nanami_client::{
+//! Dedicated pc99 message interrupt receiver. Allocate a private notification
+//! slot per device queue. A badge indicates delivery only. Each driver
+//! must validate completion using its own device state.
+use crate::{
     device::{IrqRoute, PC99_DEVICE_VECTOR_END, PC99_DEVICE_VECTOR_FIRST},
     timer::{timer_service_set_alarm_ticks, MonotonicReader},
 };
 use nanami_runtime::{ipc, RequestError, Word};
 
-const NOTIFICATION: Word = 26;
-const INTERRUPT: Word = 27;
-
-pub struct Receiver {
+pub struct Receiver<const NOTIFICATION: Word, const INTERRUPT: Word> {
     badge: Word,
     pub destination: u32,
     pub vector: u32,
@@ -17,7 +15,7 @@ pub struct Receiver {
     alarm: Option<Word>,
 }
 
-impl Receiver {
+impl<const NOTIFICATION: Word, const INTERRUPT: Word> Receiver<NOTIFICATION, INTERRUPT> {
     pub fn new() -> Result<Self, RequestError> {
         nanami_runtime::request_notification_port_create(NOTIFICATION, 0)?;
         let route = IrqRoute {
@@ -43,6 +41,20 @@ impl Receiver {
     }
 
     pub fn wait(&mut self, timer: Word, ready: impl Fn() -> bool) -> Result<bool, RequestError> {
+        self.wait_until(timer, |_| ready())
+    }
+
+    /// Wait specifically for delivery, including an interrupt latched
+    /// between submission and the first call to notification_wait.
+    pub fn wait_message(&mut self, timer: Word) -> Result<(), RequestError> {
+        self.wait_until(timer, |delivered| delivered).map(|_| ())
+    }
+
+    fn wait_until(
+        &mut self,
+        timer: Word,
+        ready: impl Fn(bool) -> bool,
+    ) -> Result<bool, RequestError> {
         let (start, hz) = self.clock.sample(timer)?;
         if hz == 0 {
             return Err(RequestError::Protocol);
@@ -54,14 +66,14 @@ impl Receiver {
         let mut interrupted = false;
         // Reuse one earlier watchdog alarm across requests. The private port
         // latches it even if the service is idle. Only rearm on expiration.
-        while !ready() {
+        while !ready(interrupted) {
             if now >= end {
                 return Err(RequestError::Transport);
             }
             if self.alarm.is_none_or(|t| t <= now || t > end) {
                 timer_service_set_alarm_ticks(timer, NOTIFICATION, Some(end))?;
                 self.alarm = Some(end);
-                if ready() {
+                if ready(interrupted) {
                     break;
                 }
             }

@@ -188,7 +188,7 @@ impl Engine {
         let end = 5 + command.len();
         words[end..end + 4].copy_from_slice(&commands::flush(fence, self.queue.next_id(), false));
         let count = (end + 4 + 1) & !1;
-        let result = self.queue.submit(regs, &words[..count]);
+        let result = self.queue.submit(regs, &words[..count], || {});
         if result.is_err() {
             self.failed = true;
         }

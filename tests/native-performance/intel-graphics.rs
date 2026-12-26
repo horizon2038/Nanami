@@ -718,7 +718,7 @@ fn vacant_ggtt_also_acquires_gt_ownership_before_initializing_default_all_wb_pat
         )
     });
     let table = MODEL.with(|model| model.borrow().table.clone());
-    display.initialize_acceleration(16, device());
+    display.initialize_acceleration(16, device(), None);
     MODEL.with(|model| {
         let model = model.borrow();
         assert_eq!(model.resets, [32, 32, 1, 1, 8, 8]);
@@ -744,7 +744,7 @@ fn vacant_ggtt_does_not_change_pat_when_gt_ownership_cannot_be_acquired() {
         model.mmio[0x40e4 / 4] = 0x03030303;
     });
     let mut display = scanout();
-    display.initialize_acceleration(16, device());
+    display.initialize_acceleration(16, device(), None);
     MODEL.with(|model| {
         let model = model.borrow();
         assert!(model.resets.is_empty());

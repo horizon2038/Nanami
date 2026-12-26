@@ -195,3 +195,78 @@ QEMU captures of the Honoka output matched the 256×256 red and green triangle
 apart from the rasterization edge. Both processes exited successfully after
 removing the framebuffer. This path includes two CPU copies and does not
 exercise a Vulkan swapchain, direct sharing, Venus or hardware rendering.
+
+The reduced rootfs built by stage-linux.sh with the optional vulkaninfo
+binary passed `vulkaninfo --summary` under Nanami (KVM, 4 vCPUs). Output
+identified Vulkan 1.4.335, vendor 0x10005, device 0, CPU and
+DRIVER_ID_MESA_LLVMPIPE with LLVM 21.1.8. The Ubuntu loader enumerated this
+driver directly. The VirtGPU render-node test remains separate.
+
+## Native resource protocol v1
+
+The selected display provider exposes a control-plane resource namespace at
+the existing GPU service endpoint. Legacy surfaces and display transactions
+keep their existing IDs. Use `gpu::session::features` and `Session::open`.
+The feature mask includes system RAM, linear image descriptors and timelines.
+It makes no Vulkan, DMA or hardware execution claim. Alpha authenticates IPC
+senders. Only the provider resolves backing indices or peer mappings.
+
+* Every session and grant name pairs a 32-bit table index with a non-repeated
+  32-bit generation. On counter exhaustion new names fail closed. Each
+  operation validates both the session and the caller. A transfer token pins
+  the storage in the sender's table, can narrow rights and can be imported
+  once by the designated session. Failed import keeps escrow intact. Release
+  cancels a token. Closing either endpoint withdraws pending transfers.
+  Completed imports outlive the source session.
+* The provider admits 16 sessions, four per PID, 64 entries per session and
+  256 backing objects. The system RAM pool limits original allocations to
+  64 MiB and 64 objects per creator PID and 128 MiB across all sessions.
+  Aliases add references without allocating a second buffer. CPU mappings
+  require READ, WRITE and MAP because Alpha exports full writable allocations.
+  The mapped length must match the page-rounded allocation. Alpha controls
+  the actual physical reference lifetime. The client releases its mapping
+  before acknowledging UNMAP. An acknowledgment is not remote revocation.
+  Live sessions must unmap before close. On allocation pressure the provider
+  checks owner liveness. A failed final release stays charged.
+* Linear single-plane XRGB8888, ARGB8888 and XBGR8888 views validate stride,
+  offset, row extent and format, retain backing and cannot map as raw buffers.
+  These descriptors do not yet grant display control or scanout.
+* Each session can arm one outstanding notification. Registering a wait and
+  testing its threshold are a single control operation. A signal advances a
+  64-bit timeline strictly and visits only the subscribing sessions in its
+  bitmap. The caller parks on a dedicated notification. A timed wait uses
+  the timer service's one-shot deadline and rechecks the timeline on wake.
+  Slots 64 through 79 on each provider are reserved for the notification
+  aliases. Dedicated slots are required on the client. No graphics lock
+  spans the wait. Control dispatch still shares the provider service loop.
+
+The 11 targeted host suites passed 208 tests, with two timing tests ignored.
+The GPU cases exercise sender isolation, stale generation and ticket reuse,
+quota pressure, rights narrowing, lifetime, invalid layouts, failed import,
+targeted notifications and cancellation. Mock IPC does not measure runtime.
+
+### Native measurements, 2026-12-26
+
+Build with the events-test image as above. Run the shell command
+`nanami-info display --resources` or automate with the same QEMU test
+using `--gpu-resources --expect-display-transactions` and no `--program`.
+The diagnostic uses two sessions in one process, two distinct mappings,
+a shared timeline, a 1 ms timeout during warmup, notification receipt and
+readback after the source closes. It checks the first and last words of
+each 256 KiB allocation, including zero initialization. The initial SMP 1
+host matcher missed the padded serial label and timed out despite the PASS
+line. The revised matcher accepts the logger's leading spaces.
+
+The first two runs on standard VGA with KVM and a local counter measured
+these wall times in µs, 16 operations per column after warmup.
+
+| vCPU | Open | Allocate | Map | Export + import | Signal | Receive + query |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 39.82 | 83.24 | 57.11 | 40.96 | 39.82 | 39.62 |
+| 4 | 223.88 | 410.93 | 382.24 | 297.27 | 196.79 | 159.74 |
+
+The signal is already pending at receive time. This measures the API round
+trips in a serial workload, with different service placement. It does not
+measure thread wake latency or throughput under parallel submission. SMP 4
+latency increased across all six operations. Avoid these control RPCs per
+Vulkan draw. Evaluate per-session shared data paths separately.

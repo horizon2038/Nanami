@@ -43,6 +43,8 @@ parser.add_argument("--nvim-colors", action="store_true",
 parser.add_argument("--nvim-pty", action="store_true",
                     help="run the PTY fixture, then Neovim :terminal with BusyBox, Ctrl-C, resize and exit")
 parser.add_argument("--diagnostics", action="store_true", help="send explicit Alter traces to serial (-t -d)")
+parser.add_argument("--gpu-resources", action="store_true",
+                    help="verify native graphics resource sharing, timeline events and measurements")
 parser.add_argument("--native-info", action="store_true",
                     help="also capture pci-info, its numeric/verbose modes and net-info for visual inspection")
 parser.add_argument("--expect-framebuffer", action="store_true",
@@ -277,7 +279,7 @@ with (logs / "qemu.log").open("w") as diagnostics:
 
         programs = args.program
         if programs is None:
-            if args.nvim_pty:
+            if args.nvim_pty or args.gpu_resources:
                 programs = []
             elif args.nvim_editor:
                 programs = ["nvim --headless -u /dev/null -i NONE -c q"]
@@ -335,6 +337,14 @@ with (logs / "qemu.log").open("w") as diagnostics:
             time.sleep(1)
         if reorder is not None:
             reorder.assert_reordered()
+        if args.gpu_resources:
+            start = len(serial.read_text(errors="replace"))
+            type_command("nanami-info display --resources")
+            metric = wait_for(lambda text: re.search(
+                r"\[\s*gpu\.resources\] PASS samples=\d+ local-clock=(?:true|false) mean-ns=\[(?:\d+, ){5}\d+\]",
+                text[start:]))
+            print(f"PASS native resource checks (smp={args.smp}) {metric[0]}", flush=True)
+            time.sleep(1)
         if args.native_info:
             for label, command in [("pci", "pci-info"), ("pci-numeric", "pci-info -n"),
                                    ("pci-verbose", "pci-info -nn -v"), ("network", "net-info")]:

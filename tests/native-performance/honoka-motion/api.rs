@@ -127,3 +127,7 @@ pub mod font {
         }
     }
 }
+
+pub fn request_mapping_share(_: Word, _: Word, _: Word) -> Result<Word, RequestError> {
+    panic!("unexpected resource mapping")
+}

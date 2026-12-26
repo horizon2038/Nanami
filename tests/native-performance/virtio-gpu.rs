@@ -967,3 +967,7 @@ fn transaction_test_never_touches_the_queue_and_commit_releases_after_flush() {
     display.queue.reset().unwrap();
     assert_eq!(model(|m| m.memory.len()), 0);
 }
+
+#[path = "gpu/runtime.rs"]
+mod resource_runtime;
+pub use resource_runtime::{ipc, request_memory_create, request_notification_port_copy};

@@ -124,3 +124,6 @@ pub fn present_batch(surface: &Surface, rects: &[Rect]) -> Result<(), RequestErr
 
 #[path = "gpu/display.rs"]
 pub mod display;
+
+#[path = "gpu/session.rs"]
+pub mod session;

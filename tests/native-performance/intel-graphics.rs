@@ -988,3 +988,7 @@ fn damage_rectangles_validate_and_clip_without_overflow() {
     let damage = Rect::checked(mode, 2 | (3 << 32), Word::MAX).unwrap();
     assert_eq!((damage.width, damage.height), (WIDTH - 2, HEIGHT - 3));
 }
+
+#[path = "gpu/runtime.rs"]
+mod resource_runtime;
+pub use resource_runtime::{ipc, request_memory_create, request_notification_port_copy};

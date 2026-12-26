@@ -7,6 +7,8 @@ pub use nanami_uapi::gpu::*;
 #[path = "display.rs"]
 mod display;
 pub use display::Display;
+#[path = "resources.rs"]
+mod resources;
 const MAX_BUFFERS: usize = 16;
 const MAX_TOTAL_BYTES: Word = 128 * 1024 * 1024;
 
@@ -103,6 +105,7 @@ struct Slot {
 }
 
 pub struct Service {
+    resources: resources::Resources,
     buffers: [Option<Slot>; MAX_BUFFERS],
     presented: Word,
     next_id: Word,
@@ -111,6 +114,7 @@ pub struct Service {
 impl Default for Service {
     fn default() -> Self {
         Self {
+            resources: resources::Resources::default(),
             buffers: [None; MAX_BUFFERS],
             next_id: 1,
             presented: 0,
@@ -148,6 +152,7 @@ impl Service {
 
     pub fn handles(code: Word) -> bool {
         (GET_INFO..=PRESENT_BATCH).contains(&code)
+            || (resource::GET_PROTOCOL_INFO..=resource::CANCEL_WAIT).contains(&code)
             || (transaction::GET_DISPLAY_INFO..=transaction::WAIT_VBLANK).contains(&code)
     }
     pub fn request(
@@ -161,6 +166,9 @@ impl Service {
             return Err(RequestError::InvalidArgument);
         }
         match code {
+            resource::GET_PROTOCOL_INFO..=resource::CANCEL_WAIT => {
+                self.resources.request(owner, code, args, backend)
+            }
             transaction::GET_DISPLAY_INFO..=transaction::WAIT_VBLANK => {
                 self.display_request(owner, code, args, backend)
             }

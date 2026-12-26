@@ -5,6 +5,7 @@ use core::fmt::{self, Write};
 use nanami_runtime::Word;
 
 mod display_bench;
+mod resource_bench;
 mod storage_info;
 
 const SLOT_TERMINAL_SERVICE: Word = 22;
@@ -38,7 +39,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         }
         _ => {
             let _ = text.write_str("usage: nanami-info memory|process|smp|platform|display|storage\n");
-            let _ = text.write_str("       nanami-info display --bench\n");
+            let _ = text.write_str("       nanami-info display --bench|--resources\n");
             let _ = text.write_str("       nanami-info display --profile start|stop\n");
         }
     }
@@ -148,7 +149,11 @@ fn write_display_info(text: &mut FixedText) {
                 info.accelerated & gpu::CAP_COPY != 0,
                 info.accelerated & gpu::CAP_PRESENT != 0
             );
-            if nanami_runtime::process_arg(2) == Some(b"--bench") {
+            if nanami_runtime::process_arg(2) == Some(b"--resources") {
+                registry::connect_timer_service(SLOT_TIMER_SERVICE)?;
+                let timer = nanami_runtime::ipc::process_slot_descriptor(SLOT_TIMER_SERVICE);
+                resource_bench::run(port, timer, text)?;
+            } else if nanami_runtime::process_arg(2) == Some(b"--bench") {
                 registry::connect_timer_service(SLOT_TIMER_SERVICE)?;
                 let timer = nanami_runtime::ipc::process_slot_descriptor(SLOT_TIMER_SERVICE);
                 display_bench::run(port, timer, text)?;

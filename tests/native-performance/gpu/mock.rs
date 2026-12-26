@@ -188,6 +188,12 @@ pub fn call(code: Word, args: [Word; 4], words: u8) -> Result<(Word, Word, Word)
     let expected = match code {
         GET_DISPLAY_INFO | ENUMERATE_MODES | GET_SUPPORTED_FORMATS | RELEASE_IMAGE => 2,
         IMPORT_IMAGE | TEST_COMMIT | COMMIT => 5,
+        resource::GET_PROTOCOL_INFO | resource::OPEN_SESSION | resource::CLOSE_SESSION => 2,
+        resource::QUERY_RESOURCE if args[2] == 0 => 3,
+        resource::RELEASE_RESOURCE | resource::UNMAP_RESOURCE | resource::QUERY_SYNC => 3,
+        resource::CREATE_IMAGE | resource::EXPORT_RESOURCE | resource::WAIT_SYNC => 5,
+        resource::CREATE_RESOURCE | resource::CREATE_SYNC | resource::MAP_RESOURCE
+        | resource::IMPORT_RESOURCE | resource::QUERY_RESOURCE | resource::SIGNAL_SYNC | resource::CANCEL_WAIT => 4,
         GET_INFO => 1,
         CREATE | PRESENT => 4,
         DESTROY => 2,
@@ -213,4 +219,23 @@ pub fn call(code: Word, args: [Word; 4], words: u8) -> Result<(Word, Word, Word)
         Err(RequestError::Unsupported) => Ok((4, 0, 0)),
         Err(_) => Ok((5, 0, 0)),
     }
+}
+
+pub fn create(bytes: Word) -> Result<Word, RequestError> {
+    let (addr, _) = shared(0, bytes)?;
+    assert!(release_if_owned(addr, bytes));
+    Ok(addr)
+}
+
+pub fn share(_: Word, local: Word, bytes: Word) -> Result<Word, RequestError> {
+    MEMORY.with_borrow_mut(|memory| {
+        let block = memory.get_mut(&local).unwrap();
+        assert_eq!(block.bytes, bytes);
+        block.refs += 1;
+        Ok(local)
+    })
+}
+
+pub fn live() -> usize {
+    MEMORY.with_borrow(|memory| memory.len())
 }

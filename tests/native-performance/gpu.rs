@@ -461,3 +461,8 @@ fn display_rejects_bad_wire_data_without_advancing_completion() {
     destroy(&bad).unwrap();
     destroy(&surface).unwrap();
 }
+
+pub use mock::{create as request_memory_create, share as request_mapping_share};
+#[path = "gpu/resources.rs"]
+mod resources;
+pub use resources::{ipc, request_notification_port_copy};

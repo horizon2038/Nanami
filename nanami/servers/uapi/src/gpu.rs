@@ -135,3 +135,6 @@ impl Info {
         Some(info)
     }
 }
+
+#[path = "gpu/resource.rs"]
+pub mod resource;

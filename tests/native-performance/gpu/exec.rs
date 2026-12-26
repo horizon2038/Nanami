@@ -60,6 +60,178 @@ const TIME: Point = Point {
 };
 
 #[test]
+fn scoped_views_follow_bo_identity_and_sync_only_the_requested_range() {
+    let hw = reset();
+    let mut ctx = limited(7, 4 * PAGE, |_, _| Retirement::Retired);
+    let mut other = context(7, |_, _| unreachable!());
+    ctx.allocate(1, 2 * PAGE).unwrap();
+    let view = ctx.map(1).unwrap();
+    let alias = ctx.map(1).unwrap();
+    let range = (view.local() + PAGE - 1, 3);
+    hw.0.borrow_mut().flushes.clear();
+    ctx.write(&view, PAGE - 1, 3, |bytes| {
+        bytes.copy_from_slice(&[1, 2, 3])
+    })
+    .unwrap();
+    assert!(hw.0.borrow().flushes.is_empty());
+    assert_eq!(ctx.submit(&REQUEST), Ok(Outcome::Complete));
+    assert!(hw.0.borrow().flushes.contains(&range));
+    ctx.read(&alias, PAGE - 2, 5, |bytes| {
+        assert_eq!(bytes, [0, 1, 2, 3, 0])
+    })
+    .unwrap();
+    for (start, bytes) in [
+        (0, 0),
+        (PAGE * 2, 1),
+        (PAGE, PAGE + 1),
+        (1, usize::MAX),
+        (usize::MAX, 1),
+    ] {
+        assert_eq!(
+            ctx.write(&alias, start, bytes, |_| panic!()),
+            Err::<(), _>(RequestError::InvalidArgument)
+        );
+        assert_eq!(
+            ctx.read(&alias, start, bytes, |_| panic!()),
+            Err::<(), _>(RequestError::InvalidArgument)
+        );
+    }
+    ctx.close(1).unwrap();
+    ctx.allocate(1, 2 * PAGE).unwrap();
+    let fresh = ctx.map(1).unwrap();
+    ctx.write(&alias, PAGE * 2 - 1, 1, |b| b[0] = 0xaa).unwrap();
+    ctx.read(&view, PAGE * 2 - 1, 1, |b| assert_eq!(b[0], 0xaa))
+        .unwrap();
+    ctx.read(&fresh, 0, PAGE * 2, |b| assert!(b.iter().all(|&x| x == 0)))
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            other.read(&view, 0, 1, |_| panic!()),
+            Err::<(), _>(RequestError::InvalidArgument)
+        );
+        assert_eq!(
+            other.write(&view, 0, 1, |_| panic!()),
+            Err::<(), _>(RequestError::InvalidArgument)
+        );
+        other.allocate(1, PAGE).unwrap();
+        other.close(1).unwrap();
+    }
+    drop(ctx);
+    assert_eq!(
+        other.read(&view, 0, 1, |_| panic!()),
+        Err::<(), _>(RequestError::InvalidArgument)
+    );
+}
+
+#[test]
+fn cpu_access_coalesces_adjacent_writes_and_preserves_holes_until_bind() {
+    let hw = reset();
+    let mut ctx = context(7, |_, _| Retirement::Retired);
+    ctx.allocate(1, PAGE).unwrap();
+    let view = ctx.map(1).unwrap();
+    let local = view.local();
+    hw.0.borrow_mut().flushes.clear();
+    for (offset, size) in [(66, 4), (65, 2), (70, 3), (68, 2)] {
+        ctx.write(&view, offset, size, |b| b.fill(12)).unwrap();
+    }
+    assert!(hw.0.borrow().flushes.is_empty());
+    ctx.write(&view, 256, 4, |b| b.fill(17)).unwrap();
+    assert_eq!(hw.0.borrow().flushes, [(local + 65, 8)]);
+    let invalid = ExecBuffer {
+        batch_start: 1,
+        ..REQUEST
+    };
+    assert_eq!(ctx.submit(&invalid), Err(RequestError::InvalidArgument));
+    assert_eq!(hw.0.borrow().flushes, [(local + 65, 8)]);
+    assert_eq!(ctx.submit(&REQUEST), Ok(Outcome::Complete));
+    let relevant: Vec<_> =
+        hw.0.borrow()
+            .flushes
+            .iter()
+            .copied()
+            .filter(|(a, _)| (local..local + PAGE).contains(a))
+            .collect();
+    assert_eq!(relevant, [(local + 65, 8), (local + 256, 4)]);
+    hw.0.borrow_mut().flushes.clear();
+    ctx.read(&view, 64, 196, |b| {
+        assert_eq!(&b[1..9], &[12; 8]);
+        assert!(b[9..192].iter().all(|&x| x == 0));
+        assert_eq!(&b[192..], &[17; 4]);
+    })
+    .unwrap();
+    ctx.read(&view, 256, 1, |b| assert_eq!(b, [17])).unwrap();
+    assert_eq!(hw.0.borrow().flushes, [(local + 64, 196)]);
+}
+
+#[test]
+fn retirement_orders_device_write_before_cpu_access_and_loss_revokes_aliases() {
+    let hw = reset();
+    let mut done = false;
+    let mut ctx = limited(7, PAGE, |root, batch| {
+        if done {
+            return Retirement::Uncertain(RequestError::Transport);
+        }
+        done = true;
+        let ptr = hw.0.borrow().ppgtt(root, batch);
+        unsafe {
+            assert_eq!(*(ptr as *const u8), 0x76);
+            *(ptr as *mut u8) = 0xa5;
+        }
+        Retirement::Retired
+    });
+    ctx.allocate(1, PAGE).unwrap();
+    let first = ctx.map(1).unwrap();
+    let second = ctx.map(1).unwrap();
+    ctx.write(&first, 8, 1, |b| b[0] = 0x76).unwrap();
+    assert_eq!(ctx.submit(&REQUEST), Ok(Outcome::Complete));
+    hw.0.borrow_mut().flushes.clear();
+    assert_eq!(ctx.read(&second, 8, 1, |b| b[0]), Ok(0xa5));
+    assert_eq!(hw.0.borrow().flushes, [(first.local() + 8, 1)]);
+    assert_eq!(ctx.submit(&REQUEST), Err(RequestError::Transport));
+    assert_eq!(
+        ctx.read(&first, 0, 1, |_| panic!()),
+        Err::<(), _>(RequestError::Transport)
+    );
+    assert_eq!(
+        ctx.write(&second, 0, 1, |_| panic!()),
+        Err::<(), _>(RequestError::Transport)
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "release CPU benchmark of scoped BO access and cache management"]
+fn buffer_view_benchmark() {
+    for handoff in [false, true] {
+        for bytes in [64, PAGE, 16 * PAGE] {
+            for workers in [1, 4] {
+                let (median, p95, rate) = super::softpin_tests::measure_edits(workers, |timer| {
+                    let mut ctx = limited(7, 16 * PAGE, |_, _| {
+                        Retirement::Rejected(RequestError::Unsupported)
+                    });
+                    ctx.allocate(1, 16 * PAGE).unwrap();
+                    let view = ctx.map(1).unwrap();
+                    timer.run(|| {
+                        ctx.write(&view, 0, bytes, |b| b.fill(std::hint::black_box(12)))
+                            .unwrap();
+                        if handoff {
+                            assert_eq!(ctx.submit(&REQUEST), Err(RequestError::Unsupported));
+                        }
+                        ctx.read(&view, 0, bytes, |b| {
+                            std::hint::black_box(b[bytes / 2]);
+                        })
+                        .unwrap();
+                    })
+                });
+                std::println!(
+                "views handoff={handoff} bytes={bytes} workers={workers} p50={median} p95={p95} pairs/s={rate}"
+            );
+            }
+        }
+    }
+}
+
+#[test]
 fn mapped_pages_outlive_close_and_are_scrubbed_before_handle_reuse() {
     let hw = reset();
     let mut ctx = limited(7, 2 * PAGE, |_, _| Retirement::Retired);
@@ -438,15 +610,18 @@ fn inspect_trace(pci: &str, trace: &str) {
             .into_iter()
             .map(|w| w.try_into().unwrap())
             .collect();
-        let &(_, local, size) = ranges.last().unwrap();
+        let &(_, _, size) = ranges.last().unwrap();
         let bytes = words.len() * 4;
         assert!(start % 8 == 0 && start < size && bytes <= size - start);
         assert_eq!(bytes, if len == 0 { size - start } else { len });
         assert!(words.contains(&0x05000000)); // MI_BATCH_BUFFER_END
-                                              // Host test memory only. The observer always refuses execution.
-        unsafe {
-            std::ptr::copy_nonoverlapping(words.as_ptr(), (local + start) as *mut u32, words.len())
-        };
+        let mapping = &buffers[&objects.last().unwrap().handle].0;
+        ctx.write(mapping, start, bytes, |dest| {
+            for (slot, word) in dest.chunks_exact_mut(4).zip(words.iter()) {
+                slot.copy_from_slice(&word.to_le_bytes());
+            }
+        })
+        .unwrap();
         let mut points = Vec::new();
         for _ in 0..ns {
             let row = read("SYNC").unwrap();

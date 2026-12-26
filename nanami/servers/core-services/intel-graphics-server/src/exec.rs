@@ -68,6 +68,7 @@ pub trait Engine {
 pub struct Mapping(Rc<GpuBuffer>);
 
 impl Mapping {
+    #[cfg(test)]
     pub fn local(&self) -> Word {
         self.0.local()
     }
@@ -112,6 +113,52 @@ impl<E: Engine> Context<E> {
             .cloned()
             .map(Mapping)
             .ok_or(RequestError::InvalidArgument)
+    }
+
+    // A CPU view borrows the entire VM exclusively for its duration.
+    // This excludes submit (including its retirement wait), other views
+    // and handle changes without a global lock. Never expose a DMA address.
+    fn acquire(
+        &mut self,
+        mapping: &Mapping,
+        offset: Word,
+        bytes: Word,
+        write: bool,
+    ) -> Result<Word, RequestError> {
+        if self.lost {
+            return Err(RequestError::Transport);
+        }
+        mapping.0.cpu_access(&self.pool, offset, bytes, write)
+    }
+
+    pub fn read<T>(
+        &mut self,
+        mapping: &Mapping,
+        offset: Word,
+        bytes: Word,
+        inspect: impl FnOnce(&[u8]) -> T,
+    ) -> Result<T, RequestError> {
+        let start = self.acquire(mapping, offset, bytes, false)?;
+        // SAFETY: the pinned allocation was zeroed before binding, and
+        // this context cannot post or recycle it during the callback.
+        Ok(inspect(unsafe {
+            core::slice::from_raw_parts(start as *const u8, bytes)
+        }))
+    }
+
+    pub fn write<T>(
+        &mut self,
+        mapping: &Mapping,
+        offset: Word,
+        bytes: Word,
+        update: impl FnOnce(&mut [u8]) -> T,
+    ) -> Result<T, RequestError> {
+        let start = self.acquire(mapping, offset, bytes, true)?;
+        // SAFETY: even a second mapping of this BO requires the same
+        // mutable context to obtain a slice. Neither view may escape.
+        Ok(update(unsafe {
+            core::slice::from_raw_parts_mut(start as *mut u8, bytes)
+        }))
     }
 
     pub fn close(&mut self, handle: u32) -> Result<(), RequestError> {

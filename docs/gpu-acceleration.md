@@ -2871,3 +2871,51 @@ One vCPU also passed native WebGPU (64 frames in 121.91 ms,
 4,177,920 verified pixels) with a 31 second idle period. The Honoka
 composition counter advanced from 48 to 283. The independent display
 test detected the WebGPU triangle.
+
+### Scoped CPU access to Intel BOs
+
+The RCS write test and the Mesa batch input test now request bounded
+views through an exclusive borrow of their owning context. A CPU
+mapping retains the original BO across handle close. A different VM
+or an uncertain retirement cannot acquire a new view, even from an
+existing mapping. GPU submission and CPU slices cannot overlap. No
+runtime operation exports the CPU address.
+
+Initial measurements flushed on entry to every view and again after
+each update. The release buffer_view_benchmark writes the interval
+and samples its midpoint, without device use between those operations.
+One and four independent VMs each run 2048 pairs per worker after warmup,
+pinned on logical CPUs 0,2,4,6. The host uses real CLFLUSH and MFENCE
+on ordinary test memory. Median CPU times in ns for 64 B, 4 KiB and
+64 KiB were 551 / 1533 / 12543 at one worker and 561 / 2164 / 25176
+at four. Avoid re-invalidating CPU-owned data and postpone CPU writeback
+to the actual handoff to the device.
+
+Keep one valid span and one dirty span per BO, shared by all aliases.
+Adjacent or overlapping updates coalesce. A disjoint update flushes the
+previous span. On successful binding, write back the remaining span
+before the PPGTT edit's publication barrier. Assume every device-visible
+BO can be modified. Reacquiring any uncovered bytes invalidates those
+lines even when the object did not specify EXEC_OBJECT_WRITE.
+
+The same release benchmark also supports handoff=true. It inserts a
+bind of the 16-page BO and a definite rejection at the execution
+boundary before unbinding and reacquiring the CPU view. No GPU time
+or actual cache coherence is measured. The table gives p50 / p95 ns
+and aggregate pairs per second.
+
+| Bytes | Workers | CPU views | With handoff |
+| --- | --- | --- | --- |
+| 64 | 1 | 40 / 41 / 13621821 | 851 / 972 / 1092317 |
+| 64 | 4 | 40 / 41 / 49212728 | 1032 / 1212 / 3540762 |
+| 4096 | 1 | 120 / 150 / 6459467 | 1743 / 1924 / 556898 |
+| 4096 | 4 | 120 / 170 / 19441761 | 2254 / 2695 / 920582 |
+| 65536 | 1 | 1312 / 1323 / 744146 | 11070 / 12222 / 79513 |
+| 65536 | 4 | 1302 / 1313 / 2773636 | 21780 / 31277 / 156427 |
+
+Run with cargo test --release --manifest-path tests/native-performance/Cargo.toml
+--test gpu-blt -- buffer_view_benchmark --ignored --nocapture --test-threads=1.
+All 87 regular Intel tests and both Mesa request tests passed. The
+MSI-enabled image passed native resource and display regressions under
+KVM VGA and VirtIO MSI-X, each at 1 and 4 vCPUs. The guest lacked Intel
+graphics, so it could not exercise the RCS code on silicon.

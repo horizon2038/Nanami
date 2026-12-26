@@ -62,6 +62,8 @@ impl BufferPool {
                 physical,
                 bytes,
                 pool: Weak::new(),
+                valid: Cell::new((0, bytes)),
+                dirty: Cell::new((0, 0)),
             }
         } else {
             let remaining = self
@@ -80,6 +82,10 @@ impl BufferPool {
 
 pub struct GpuBuffer {
     pool: Weak<BufferPool>,
+    // Retain at most one valid CPU span and one dirty span. A scattered
+    // update writes back the previous span, never the gap between them.
+    valid: Cell<(Word, Word)>,
+    dirty: Cell<(Word, Word)>,
     physical: Word,
     local: Word,
     bytes: Word,
@@ -94,12 +100,69 @@ impl GpuBuffer {
         crate::cache::flush(local, bytes);
         Ok(Self {
             pool: Weak::new(),
+            valid: Cell::new((0, bytes)),
+            dirty: Cell::new((0, 0)),
             physical,
             local,
             bytes,
         })
     }
 
+    // A mapping pins this particular allocation, even if its old handle
+    // now names another BO. Only the owning VM may acquire CPU access.
+    pub fn cpu_access(
+        &self,
+        owner: &Rc<BufferPool>,
+        offset: Word,
+        bytes: Word,
+        write: bool,
+    ) -> Result<Word, RequestError> {
+        if !self.pool.ptr_eq(&Rc::downgrade(owner))
+            || bytes == 0
+            || offset >= self.bytes
+            || bytes > self.bytes - offset
+            || bytes > isize::MAX as Word
+        {
+            return Err(RequestError::InvalidArgument);
+        }
+        let start = self
+            .local
+            .checked_add(offset)
+            .filter(|addr| addr.checked_add(bytes).is_some())
+            .ok_or(RequestError::InvalidArgument)?;
+        let end = offset + bytes;
+        let (first, last) = self.valid.get();
+        if first > offset || last < end {
+            // CLFLUSH writes back any CPU-owned bytes in the boundary
+            // lines as well as invalidating possible device-written data.
+            crate::cache::flush(start, bytes);
+            self.valid.set((offset, end));
+        }
+        if write {
+            let (a, b) = self.dirty.get();
+            if a == b || offset > b || end < a {
+                if a != b {
+                    crate::cache::flush(self.local + a, b - a);
+                }
+                self.dirty.set((offset, end));
+            } else {
+                self.dirty.set((a.min(offset), b.max(end)));
+            }
+        }
+        Ok(start)
+    }
+
+    fn publish(&self) {
+        let (a, b) = self.dirty.replace((0, 0));
+        if a != b {
+            crate::cache::flush_lines(self.local + a, b - a);
+        }
+        // The i915 write flag describes dependencies. A missing flag
+        // does not prove that the engine cannot write a mapping.
+        self.valid.set((0, 0));
+    }
+
+    #[cfg(test)]
     pub fn local(&self) -> Word {
         self.local
     }
@@ -210,6 +273,13 @@ impl<'a> Submission<'a> {
                 return Err(e);
             }
         }
+        // Each successful map has dirtied this PPGTT edit. Its final
+        // barrier orders CPU writes to the BOs and page table updates
+        // together before the descriptor can be posted.
+        for obj in objects {
+            obj.buffer.publish();
+        }
+        drop(edit);
         Ok(Self {
             objects,
             root,

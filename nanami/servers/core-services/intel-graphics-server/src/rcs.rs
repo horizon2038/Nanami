@@ -198,7 +198,6 @@ pub fn probe(
     context.allocate(1, PAGE_BYTES)?;
     context.allocate(2, PAGE_BYTES)?;
     let batch = context.map(1)?;
-    let local = batch.local();
     let result_page = context.map(2)?;
     context.add_sync(1, Completion::Binary(false))?;
     // Exercise the upper canonical half of the VM with a guard page
@@ -235,11 +234,11 @@ pub fn probe(
         MI_BATCH_BUFFER_END,
         0,
     ];
-    // SAFETY: the CPU exclusively owns both scratch pages before ELSP.
-    unsafe {
-        core::ptr::copy_nonoverlapping(commands.as_ptr(), local as *mut u32, commands.len());
-    }
-    crate::cache::flush(local, core::mem::size_of_val(&commands));
+    context.write(&batch, 0, core::mem::size_of_val(&commands), |bytes| {
+        for (slot, word) in bytes.chunks_exact_mut(4).zip(commands) {
+            slot.copy_from_slice(&word.to_le_bytes());
+        }
+    })?;
     drop(batch);
     let result = context.submit(&ExecBuffer {
         context: 1,
@@ -260,20 +259,13 @@ pub fn probe(
     context.close(1)?;
     context.close(2)?;
     // The readback mapping survives close of its original handle.
-    let output = result_page.local();
-    crate::cache::flush(output, PAGE_BYTES);
-    // SAFETY: both completion records and engine idle have been observed.
-    for index in 0..PAGE_BYTES / 4 {
-        let expected = if index == 0 {
-            FIRST
-        } else if index == PAGE_BYTES / 4 - 1 {
-            LAST
-        } else {
-            0
-        };
-        if unsafe { core::ptr::read_volatile((output as *const u32).add(index)) } != expected {
+    context.read(&result_page, 0, PAGE_BYTES, |bytes| {
+        if bytes[..4] != FIRST.to_le_bytes()
+            || bytes[PAGE_BYTES - 4..] != LAST.to_le_bytes()
+            || bytes[4..PAGE_BYTES - 4].iter().any(|&byte| byte != 0)
+        {
             return Err(RequestError::Protocol);
         }
-    }
-    Ok(())
+        Ok(())
+    })?
 }

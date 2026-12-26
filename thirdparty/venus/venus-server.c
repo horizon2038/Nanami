@@ -20,9 +20,9 @@
 #include <unistd.h>
 #include <virgl/virglrenderer.h>
 
-/* Private worker ABI v6. Only the owner of the graphics session may bind.
+/* Private worker ABI v7. Only the owner of the graphics session may bind.
  * Command bytes follow the header. No process pointers cross the boundary. */
-enum { ABI = 6, MAX_COMMAND = 65536, MAX_CAPS = 4096 };
+enum { ABI = 7, MAX_COMMAND = 65536, MAX_CAPS = 4096, MAX_JOBS = 256 };
 enum { OPEN = 1, BLOB, SUBMIT, UNREF, CLOSE, IMPORT = 7, LINEAR, TO_HOST, FROM_HOST };
 struct capabilities { uint32_t abi, version, bytes, limit; };
 struct request {
@@ -34,6 +34,7 @@ _Static_assert(sizeof(struct request) == 48 && sizeof(struct reply) == 16, "work
 #define REGISTER _IOW('N', 0x70, struct capabilities)
 #define RECEIVE _IOR('N', 0x71, struct request)
 #define COMPLETE _IOW('N', 0x72, struct reply)
+#define TRANSFER_NEXT _IOWR('N', 0x73, struct request)
 
 static int control(int fd, unsigned long request, void *arg) {
     int rc;
@@ -75,6 +76,44 @@ static int create_blob(const struct request *req, int *fd) {
     return 0;
 }
 
+static uint64_t now_ns(void);
+
+struct transfers {
+    uint64_t count, bytes, receive, copy, complete, chained;
+};
+
+// Consume only immediate successors selected by the supervisor. Bound
+// the burst by the broker capacity so the exit pipe still gets serviced.
+static int transfer_batch(int fd, struct request *req, int exchange, struct transfers *stats) {
+    for (unsigned i = 0; ; ++i) {
+        uint64_t start = stats ? now_ns() : 0;
+        int rc = linear_transfer(req);
+        uint64_t copied = stats ? now_ns() : 0;
+        if (stats) {
+            stats->copy += copied - start;
+            stats->bytes += (uint64_t)(uint32_t)req->bytes * (req->bytes >> 32);
+            ++stats->count;
+        }
+        int next = 0;
+        if (exchange && !rc && i + 1 < MAX_JOBS) {
+            // Only the original token is input. On a fault the supervisor
+            // may already have retired this copy. Do not replay the token.
+            next = control(fd, TRANSFER_NEXT, req);
+        } else {
+            if (rc) fprintf(stderr, "renderer transfer ctx=%u resource=%u error=%d\n",
+                            req->context, req->resource, rc);
+            complete(fd, req->token, rc, -1);
+        }
+        if (stats) stats->complete += now_ns() - copied;
+        if (next <= 0) return next;
+        if (next != 1 || (req->op != TO_HOST && req->op != FROM_HOST)) {
+            errno = EPROTO;
+            return -1;
+        }
+        if (stats) ++stats->chained;
+    }
+}
+
 static void dispatch(int fd, struct request *req, void *command, int implicit_ack) {
     int rc = 0, blob = -1;
     switch (req->op) {
@@ -89,10 +128,6 @@ static void dispatch(int fd, struct request *req, void *command, int implicit_ac
         break;
     case LINEAR:
         rc = linear_create(req, &blob);
-        break;
-    case TO_HOST:
-    case FROM_HOST:
-        rc = linear_transfer(req);
         break;
     case IMPORT: {
         // RECEIVE transfers a new descriptor to this process. On success
@@ -148,7 +183,7 @@ static int serve(int fd, int client, int start) {
     if (!bytes || bytes > MAX_CAPS) { errno = EOPNOTSUPP; return -1; }
     registration.info = (struct capabilities){ABI, version, bytes, MAX_COMMAND};
     virgl_renderer_fill_caps(VIRTGPU_DRM_CAPSET_VENUS, version, registration.caps);
-    const uint32_t versions[] = {ABI, 5, 2, 1};
+    const uint32_t versions[] = {ABI, 6, 5, 2, 1};
     for (size_t i = 0; ; ++i) {
         registration.info.abi = versions[i];
         if (control(fd, REGISTER, &registration) == 0) break;
@@ -159,12 +194,20 @@ static int serve(int fd, int client, int start) {
     const int profile = getenv("NANAMI_VENUS_PROFILE") != NULL;
     uint64_t submits = 0, fences = 0, blobs = 0, bytes_in = 0, max_size = 0;
     uint64_t receive_ns = 0, submit_ns = 0;
+    struct transfers linear = {0};
     struct pollfd fds[] = {{fd, POLLIN, 0}, {client, POLLIN, 0}};
     for (;;) {
         int rc = poll(fds, 2, -1);
         if (rc < 0 && errno == EINTR) continue;
         if (rc < 0) return -1;
         if (fds[1].revents) {
+            if (linear.count) {
+                printf("transfers=%" PRIu64 " bytes=%" PRIu64 " chained=%" PRIu64 " ABI=%u average ns\n"
+                       "receive=%" PRIu64 " copy=%" PRIu64 " complete=%" PRIu64 "\n",
+                       linear.count, linear.bytes, linear.chained, registration.info.abi,
+                       linear.receive / linear.count,
+                       linear.copy / linear.count, linear.complete / linear.count);
+            }
             if (profile && submits) {
                 printf("venus submits=%" PRIu64 " fences=%" PRIu64 " blob-count=%" PRIu64
                        " command-bytes=%" PRIu64 " max=%" PRIu64 "\n"
@@ -181,6 +224,12 @@ static int serve(int fd, int client, int start) {
             return -1;
         }
         uint64_t after = profile ? now_ns() : 0;
+        if (message.req.op == TO_HOST || message.req.op == FROM_HOST) {
+            if (profile) linear.receive += after - before;
+            if (transfer_batch(fd, &message.req, registration.info.abi >= 7,
+                               profile ? &linear : NULL) < 0) return -1;
+            continue;
+        }
         dispatch(fd, &message.req, message.data, registration.info.abi >= 2);
         if (profile && message.req.op == SUBMIT) {
             submit_ns += now_ns() - after;

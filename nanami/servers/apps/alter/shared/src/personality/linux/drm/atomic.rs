@@ -581,7 +581,7 @@ pub(in super::super) fn resume_commit(
     // Blocking calls allocate no descriptor until the input has signalled.
     let address = plan.output;
     let out = if address != 0 {
-        let fence = Fence::new(core::cell::Cell::new(None));
+        let fence = Fence::default();
         Some((export_output(r, pid, address, &fence)?, fence))
     } else {
         None
@@ -613,7 +613,7 @@ fn enqueue(r: &mut Runtime, pid: Word, mut plan: AtomicCommit) -> Result<(), i32
     // Register the virtual display as a reader, including commits with
     // no OUT_FENCE_PTR. Future writers must wait until the copy finishes.
     // Independent reads only depend on preceding writers.
-    let fence = Fence::new(core::cell::Cell::new(None));
+    let fence = Fence::default();
     let read = if plan.fb != 0 {
         let d = device(r, id)?;
         let fb = d.framebuffers.get(&plan.fb).ok_or(ENOENT)?;

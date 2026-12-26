@@ -20,6 +20,7 @@ pub const CLOSE: u32 = 5;
 pub const IMPORT: u32 = 7;
 pub const IMPORT_ABI: u32 = 5;
 pub const LINEAR_ABI: u32 = 6;
+pub const EXCHANGE_ABI: u32 = 7;
 pub const LINEAR: u32 = 8;
 pub const TO_HOST: u32 = 9;
 pub const FROM_HOST: u32 = 10;
@@ -111,7 +112,29 @@ impl Signal {
     }
 }
 
-pub type Fence = Rc<Cell<Option<Signal>>>;
+// Only the session supervisor can touch these cells. Keeping the count
+// on the fence also handles merged snapshots and closed BO handles.
+#[derive(Default)]
+pub struct FenceState {
+    signal: Cell<Option<Signal>>,
+    pub(super) waiters: Cell<Word>,
+}
+
+impl FenceState {
+    pub fn get(&self) -> Option<Signal> {
+        self.signal.get()
+    }
+
+    pub fn set(&self, value: Option<Signal>) {
+        self.signal.set(value);
+    }
+
+    pub fn has_waiter(&self) -> bool {
+        self.waiters.get() != 0
+    }
+}
+
+pub type Fence = Rc<FenceState>;
 
 pub struct Completion {
     pub pending: Option<Weak<Pending>>,

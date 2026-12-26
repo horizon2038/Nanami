@@ -18,6 +18,7 @@ const VENUS: u32 = 4;
 const REGISTER: u32 = 0x4010_4e70;
 const RECEIVE: u32 = 0x8030_4e71;
 const COMPLETE: u32 = 0x4010_4e72;
+const TRANSFER_NEXT: u32 = 0xc030_4e73;
 #[path = "virtgpu/linear.rs"]
 mod linear;
 #[path = "virtgpu/submission.rs"]
@@ -44,7 +45,7 @@ pub(super) fn is_request(r: &Runtime, pid: Word, ctx: &LinuxSyscallContext) -> b
                 && card(r, file.resource).is_ok_and(|device| device.render.is_some())
         });
     }
-    matches!(request as u32, REGISTER | RECEIVE | COMPLETE)
+    matches!(request as u32, REGISTER | RECEIVE | COMPLETE | TRANSFER_NEXT)
         || matches!(request & 0xffff, 0x6441..=0x644b)
 }
 
@@ -99,7 +100,7 @@ pub(super) fn ioctl(
     let command = ctx.args[1] as u32;
     let address = ctx.args[2];
     let device = card(r, id)?;
-    if matches!(command, REGISTER | RECEIVE | COMPLETE) {
+    if matches!(command, REGISTER | RECEIVE | COMPLETE | TRANSFER_NEXT) {
         if device.render.is_some() {
             return Err(EACCES);
         }
@@ -126,7 +127,7 @@ pub(super) fn ioctl(
                 }
                 Vec::new()
             } else {
-                if !matches!(abi, 1 | 2 | 3 | IMPORT_ABI | LINEAR_ABI)
+                if !matches!(abi, 1 | 2 | 3 | IMPORT_ABI | LINEAR_ABI | EXCHANGE_ABI)
                     || size == 0
                     || size > MAX_CAPS
                     || word(&info, 12) as Word != MAX_COMMAND
@@ -161,6 +162,9 @@ pub(super) fn ioctl(
             device.master = false;
         } else {
             let broker = device.broker.clone().ok_or(EACCES)?;
+            if command == TRANSFER_NEXT {
+                return transfer_next(r, pid, address, &broker).map(Some);
+            }
             if command == RECEIVE {
                 receive(r, pid, address, &broker)?;
             } else {
@@ -253,7 +257,7 @@ pub(super) fn ioctl(
             let token = u64::from(handle) * LINUX_PAGE_SIZE as u64;
             copyout_owned(r, pid, address, &token.to_le_bytes())?;
         }
-        0x44 | 0x46 | 0x47 if broker.abi != LINEAR_ABI => return Err(ENOTTY),
+        0x44 | 0x46 | 0x47 if !matches!(broker.abi, LINEAR_ABI | EXCHANGE_ABI) => return Err(ENOTTY),
         0x44 => {
             let header = linear::create(&broker, render, &data)?;
             return enqueue(r, pid, ctx, id, &broker, header, Vec::new(), Submission::default());
@@ -421,7 +425,7 @@ fn enqueue(
         header.flags &= !FENCE_IN;
         if header.flags & FENCE_OUT != 0 {
             let address = ctx.args[2].checked_add(28).ok_or(EFAULT)?;
-            let fence = completion.fence.get_or_insert_with(|| Fence::new(Cell::new(None)));
+            let fence = completion.fence.get_or_insert_with(Fence::default);
             let fd = eventfd::allocate(
                 r,
                 pid,
@@ -595,10 +599,15 @@ fn complete(r: &mut Runtime, pid: Word, address: Word, broker: &Rc<Broker>) -> R
         }
         r.readiness_changes |= READY_OBJECT;
     }
+    finish_job(r, completion, status.err().unwrap_or(0));
+    Ok(())
+}
+
+fn finish_job(r: &mut Runtime, completion: Completion, status: i32) {
     if completion.fence.is_some() {
-        completion.finish_at(status.err().unwrap_or(0), drm_sync::signal_time(r));
+        completion.finish_at(status, drm_sync::signal_time(r));
     } else {
-        completion.finish(status.err().unwrap_or(0));
+        completion.finish(status);
     }
     if completion.pending.is_some()
         || (completion.fence.is_some()
@@ -610,7 +619,46 @@ fn complete(r: &mut Runtime, pid: Word, address: Word, broker: &Rc<Broker>) -> R
         eventfd::refresh_sync_events(r);
         r.readiness_changes |= READY_OBJECT;
     }
-    Ok(())
+}
+
+// A serial worker can retire a successful copy and claim the next
+// ready transfer in one ioctl. Errors still use COMPLETE. The ack
+// commits before looking for work, even if the next copyout fails.
+// Never consume an unrelated job or an asynchronous driver callback.
+fn transfer_next(r: &mut Runtime, pid: Word, address: Word, broker: &Broker) -> Result<Word, i32> {
+    if broker.abi != EXCHANGE_ABI {
+        return Err(ENOTTY);
+    }
+    let mut input = [0; 8];
+    copyin_bytes(r, pid, address, &mut input)?;
+    let token = wide(&input, 0);
+    let completion = {
+        let mut queue = broker.queue.borrow_mut();
+        let (active, _) = queue.active.get(&token).ok_or(ENOENT)?;
+        if !matches!(active.op, TO_HOST | FROM_HOST) {
+            return Err(EINVAL);
+        }
+        queue.active.remove(&token).ok_or(ENOENT)?.1
+    };
+    finish_job(r, completion, 0);
+    let mut queue = broker.queue.borrow_mut();
+    let Some(index) = queue.ready_index() else { return Ok(0) };
+    let next = &queue.jobs[index];
+    if !matches!(next.header.op, TO_HOST | FROM_HOST) {
+        return Ok(0);
+    }
+    // Do not drain a producer's entire backlog before it gets to
+    // submit work or poll. Bypass poll only along the dependency
+    // chain of an existing blocking waiter for this exact transfer.
+    let fence = next.completion.as_ref().and_then(|c| c.fence.as_ref()).ok_or(EIO)?;
+    if !fence.has_waiter() {
+        return Ok(0);
+    }
+    copyout_owned(r, pid, address, &next.header.encode())?;
+    let job = queue.jobs.remove(index).ok_or(EAGAIN)?;
+    let completion = job.completion.ok_or(EIO)?;
+    queue.active.insert(job.header.token, (job.header, completion));
+    Ok(1)
 }
 
 fn install(

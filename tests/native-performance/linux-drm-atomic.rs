@@ -386,7 +386,7 @@ fn overlapping_damage_cannot_multiply_one_frame_of_copy_work() {
 }
 
 use poll_objects::{drm::AtomicCommit, syncobj::Snapshot, virtgpu::Signal, Object};
-use std::{cell::Cell, rc::Rc};
+use poll_objects::virtgpu::Fence;
 
 fn fenced(
     r: &mut Runtime,
@@ -427,7 +427,7 @@ fn fenced_flip_keeps_snapshot_after_close_and_signals_only_after_publication() {
     let image = fb(&mut r, f, handle, pitch);
     modeset(&mut r, f, image);
     r.damage.borrow_mut().clear();
-    let cell = Rc::new(Cell::new(None));
+    let cell = Fence::default();
     let fence = Snapshot::Single(cell.clone());
     let fd = eventfd::allocate(
         &mut r,
@@ -493,7 +493,7 @@ fn implicit_commits_wait_only_for_writers_and_stale_requests_cannot_overwrite_sc
     let image = fb(&mut r, f, handle, pitch);
     modeset(&mut r, f, image);
     let view = device(&r, f).buffers[&handle].view;
-    let reader = Snapshot::Single(Rc::new(Cell::new(None)));
+    let reader = Snapshot::Single(Fence::default());
     r.poll_objects
         .dma_reservations
         .prepare(view, false, &reader)
@@ -505,7 +505,7 @@ fn implicit_commits_wait_only_for_writers_and_stale_requests_cannot_overwrite_sc
         .is_none());
     let ready_fd = out;
     assert!(ready_fd >= 0);
-    let cell = Rc::new(Cell::new(None));
+    let cell = Fence::default();
     let writer = Snapshot::Single(cell.clone());
     r.poll_objects
         .dma_reservations
@@ -563,8 +563,8 @@ fn output_sync(r: &Runtime, fd: i32) -> Snapshot {
     sync.snapshot.clone()
 }
 
-fn pending_input(r: &mut Runtime) -> (i32, Rc<Cell<Option<Signal>>>) {
-    let input = Rc::new(Cell::new(None));
+fn pending_input(r: &mut Runtime) -> (i32, Fence) {
+    let input = Fence::default();
     let fd = eventfd::allocate(
         r,
         1,

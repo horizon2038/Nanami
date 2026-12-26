@@ -159,7 +159,7 @@ fn a_pending_sync_file_is_available_before_completion_and_waits_survive_replacem
     let mut r = runtime();
     let fd = open(&mut r);
     let handle = create(&mut r, fd, false);
-    let producer = poll_objects::virtgpu::Fence::new(core::cell::Cell::new(None));
+    let producer = poll_objects::virtgpu::Fence::default();
     let snapshot = eventfd::allocate(
         &mut r,
         1,
@@ -205,9 +205,9 @@ fn transfer_and_sync_file_hold_a_timeline_prefix_through_reset_and_handle_close(
     let fd = open(&mut r);
     let src = create(&mut r, fd, false);
     let dest = create(&mut r, fd, false);
-    let first = Fence::new(core::cell::Cell::new(None));
-    let second = Fence::new(core::cell::Cell::new(None));
-    let later = Fence::new(core::cell::Cell::new(None));
+    let first = Fence::default();
+    let second = Fence::default();
+    let later = Fence::default();
     for (point, cell) in [(4, &first), (12, &second), (20, &later)] {
         let snapshot = eventfd::allocate(
             &mut r,
@@ -265,8 +265,8 @@ fn merge_keeps_both_independent_producers_and_deduplicates_repeated_fds() {
     use poll_objects::{syncobj::Snapshot, virtgpu::Fence, Object};
     let mut r = runtime();
     let cells = [
-        Fence::new(core::cell::Cell::new(None)),
-        Fence::new(core::cell::Cell::new(None)),
+        Fence::default(),
+        Fence::default(),
     ];
     let [first, second] = cells.each_ref().map(|cell| {
         eventfd::allocate(
@@ -422,8 +422,8 @@ fn sync_file_info_sizes_from_the_snapshot_and_preserves_individual_signals() {
     let mut r = runtime();
     let card = open(&mut r);
     assert_eq!(file_info(&mut r, card, &mut [0; 7]), Err(ENOTTY));
-    let a = Fence::new(core::cell::Cell::new(None));
-    let b = Fence::new(core::cell::Cell::new(None));
+    let a = Fence::default();
+    let b = Fence::default();
     let snapshot = Snapshot::Single(a.clone())
         .merge(&Snapshot::Single(b.clone()))
         .unwrap();
@@ -490,4 +490,23 @@ fn sync_file_info_retains_monotonic_signal_time_after_reset() {
     let mut info = [0, 0, 0, 0, 0, 1, detail.as_mut_ptr() as u64];
     file_info(&mut r, export[1] as Word, &mut info).unwrap();
     assert_eq!((info[4], detail[8], detail[9]), (1, 1, 312_000_000));
+}
+
+#[test]
+fn transfer_wait_count_tracks_only_blocked_consumers_across_shared_fences() {
+    use poll_objects::{syncobj::{Snapshot, Waiting}, virtgpu::Fence};
+    let first = Fence::default();
+    let other = Fence::default();
+    let a = Snapshot::Single(first.clone());
+    let b = Snapshot::Single(other.clone());
+    let merged = a.merge(&b).unwrap();
+    assert!(!first.has_waiter() && !other.has_waiter());
+    let one = Waiting::new(a.clone());
+    let two = Waiting::new(merged);
+    assert!(first.has_waiter() && other.has_waiter());
+    drop(two);
+    assert!(first.has_waiter() && !other.has_waiter());
+    drop(one);
+    assert!(!first.has_waiter() && !other.has_waiter());
+    assert!(a.get().is_none() && b.get().is_none());
 }

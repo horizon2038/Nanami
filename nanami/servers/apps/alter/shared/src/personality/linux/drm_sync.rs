@@ -4,7 +4,7 @@
 use super::*;
 use crate::state::poll_objects::{
     drm::{DisplayCommit, Device, SyncObject, SyncState, SyncWait, WaitPoint},
-    syncobj::{Event, EventSource, Snapshot},
+    syncobj::{Event, EventSource, Snapshot, Waiting},
     virtgpu::Signal,
     Object,
 };
@@ -557,7 +557,7 @@ fn reached(point: &mut WaitPoint, available: bool) -> bool {
 fn completion(pending: &mut SyncWait) -> Option<Option<(Word, u32)>> {
     match pending {
         SyncWait::Commit(_) => None, // retry must publish the validated commit
-        SyncWait::Buffer(snapshot) => snapshot.get().map(|_| None),
+        SyncWait::Buffer(snapshot) => snapshot.target().get().map(|_| None),
         SyncWait::Points {
             points,
             first,
@@ -622,7 +622,7 @@ pub(super) fn wait_commit(
         r,
         pid,
         context,
-        SyncWait::Commit(alloc::boxed::Box::new(plan)),
+        SyncWait::Commit(alloc::boxed::Box::new(Waiting::new(plan))),
         None,
     )
 }
@@ -644,7 +644,7 @@ pub(super) fn wait_buffer(
     }
     refresh_clock(r)?;
     let deadline = poll_deadline(r.monotonic_ticks, r.monotonic_tick_hz, 15_000_000_000);
-    park(r, pid, context, SyncWait::Buffer(snapshot), Some(deadline))
+    park(r, pid, context, SyncWait::Buffer(Waiting::new(snapshot)), Some(deadline))
 }
 
 fn park(
@@ -698,10 +698,10 @@ pub(super) fn retry(
     }
     let pending = r.readiness_waiters.drm_sync.get_mut(&slot).ok_or(EINVAL)?;
     if let SyncWait::Commit(plan) = pending {
-        if plan.input().get().is_none() {
+        if plan.target().input().get().is_none() {
             return Ok(None);
         }
-        let plan = (**plan).clone();
+        let plan = plan.target().clone();
         return super::drm::resume_display(r, pid, plan).map(|()| Some(0));
     }
     if let Some(first) = completion(pending) {

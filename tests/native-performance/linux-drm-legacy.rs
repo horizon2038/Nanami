@@ -11,7 +11,7 @@ fn pending(r: &mut Runtime) -> (LinuxFile, u32, Fence) {
     modeset(r, f, image);
     r.damage.borrow_mut().clear();
     let view = r.poll_objects.drm_mut(f.resource).unwrap().buffers[&handle].view;
-    let writer = Fence::new(std::cell::Cell::new(None));
+    let writer = Fence::default();
     r.poll_objects
         .dma_reservations
         .prepare(view, true, &Snapshot::Single(writer.clone()))

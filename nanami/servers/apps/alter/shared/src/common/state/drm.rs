@@ -92,8 +92,14 @@ impl DisplayCommit {
     }
 }
 
+impl AsRef<super::syncobj::Snapshot> for DisplayCommit {
+    fn as_ref(&self) -> &super::syncobj::Snapshot {
+        self.input()
+    }
+}
+
 pub enum SyncWait {
-    Commit(alloc::boxed::Box<DisplayCommit>),
+    Commit(alloc::boxed::Box<super::syncobj::Waiting<DisplayCommit>>),
     Points {
         points: alloc::vec::Vec<WaitPoint>,
         all: bool,
@@ -102,7 +108,7 @@ pub enum SyncWait {
     },
     // Retain the DMA reservation as it was at ioctl entry, even if the
     // GEM handle is closed and its numeric slot is reused while waiting.
-    Buffer(super::syncobj::Snapshot),
+    Buffer(super::syncobj::Waiting<super::syncobj::Snapshot>),
 }
 
 /// Each open has one fixed mode. Damage arrays are immutable snapshots

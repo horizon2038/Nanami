@@ -5,6 +5,7 @@ use poll_objects::{drm::Device, virtgpu::MAX_COMMAND, Object};
 const REGISTER: Word = 0x40104e70;
 const RECEIVE: Word = 0x80304e71;
 const COMPLETE: Word = 0x40104e72;
+const TRANSFER_NEXT: Word = 0xc0304e73;
 const CONTEXT: Word = 0xc010644b;
 const EXEC: Word = 0xc0406442;
 const BLOB: Word = 0xc030644a;
@@ -990,6 +991,7 @@ fn transfer_offset_and_box_are_independent_and_completion_orders_the_next_copy()
     assert_eq!(job[3] as u32, 9);
     assert_eq!(job[4] as u32, resource);
     assert_eq!((job[1], job[2], job[5]), (8 | 656 << 32, 28 | 3 << 32, 128));
+    assert_eq!(call(&mut r, worker, TRANSFER_NEXT, &mut job), Err(ENOTTY));
     assert_eq!(call(&mut r, worker, RECEIVE, &mut [0; 6]), Err(EAGAIN));
     assert_eq!(call(&mut r, client, WAIT_BO, &mut [handle]), Ok(None));
     call(&mut r, worker, COMPLETE, &mut [job[0], 0]).unwrap();
@@ -1004,4 +1006,71 @@ fn transfer_offset_and_box_are_independent_and_completion_orders_the_next_copy()
         call(&mut r, client, WAIT_BO, &mut [handle | 1 << 32]),
         Ok(Some(0))
     );
+}
+
+#[test]
+fn transfer_exchange_retains_next_job_on_fault_and_never_consumes_other_commands() {
+    let mut r = runtime();
+    let (worker, client) = setup_abi(&mut r, 7);
+    let (fd, _) = import_window(&mut r);
+    let mut create = BGRA;
+    assert_eq!(call(&mut r, client, CREATE_LINEAR, &mut create), Ok(None));
+    let mut job = [0; 6];
+    call(&mut r, worker, RECEIVE, &mut job).unwrap();
+    assert_eq!(call(&mut r, client, TRANSFER_NEXT, &mut job), Err(EACCES));
+    assert_eq!(call(&mut r, worker, TRANSFER_NEXT, &mut job), Err(EINVAL));
+    call(&mut r, worker, COMPLETE, &mut [job[0], (fd as u64) << 32]).unwrap();
+    handle_readiness_changes(&mut r);
+    let handle = create[5] & 0xffff_ffff;
+    let request = [handle, 0, 7 | 3 << 32, 1, 8, 0];
+    for op in [TO_HOST, FROM_HOST, TO_HOST] {
+        assert_eq!(call(&mut r, client, op, &mut { request }), Ok(Some(0)));
+    }
+    call(&mut r, client, EXEC, &mut [2, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+    call(&mut r, worker, RECEIVE, &mut job).unwrap();
+    let mut first = job;
+    assert_eq!(call(&mut r, client, WAIT_BO, &mut [handle]), Ok(None));
+    assert_eq!(job[3] as u32, 9);
+    assert_eq!(call(&mut r, worker, TRANSFER_NEXT, &mut job), Ok(Some(1)));
+    assert_ne!(first[0], job[0]);
+    assert_eq!(job[3] as u32, 10);
+    assert_eq!(call(&mut r, worker, TRANSFER_NEXT, &mut first), Err(ENOENT));
+    COPYOUT_FAIL_AT.set(Some(COPYOUT_ATTEMPTS.get()));
+    assert_eq!(call(&mut r, worker, TRANSFER_NEXT, &mut job), Err(EFAULT));
+    COPYOUT_FAIL_AT.set(None);
+    assert_eq!(call(&mut r, worker, TRANSFER_NEXT, &mut job), Err(ENOENT));
+    assert_eq!(call(&mut r, client, WAIT_BO, &mut [handle | 1 << 32]), Err(EBUSY));
+    call(&mut r, worker, RECEIVE, &mut job).unwrap();
+    assert_eq!(job[3] as u32, 9);
+    assert_eq!(call(&mut r, worker, TRANSFER_NEXT, &mut job), Ok(Some(0)));
+    assert_eq!(call(&mut r, client, WAIT_BO, &mut [handle | 1 << 32]), Ok(Some(0)));
+    call(&mut r, worker, RECEIVE, &mut job).unwrap();
+    assert_eq!(job[3] as u32, 3);
+    assert_eq!(call(&mut r, worker, TRANSFER_NEXT, &mut job), Err(EINVAL));
+    call(&mut r, worker, COMPLETE, &mut [job[0], 0]).unwrap();
+}
+
+#[test]
+fn transfer_exchange_keeps_a_poll_boundary_for_an_active_producer() {
+    let mut r = runtime();
+    let (worker, client) = setup_abi(&mut r, 7);
+    let (fd, _) = import_window(&mut r);
+    let mut create = BGRA;
+    assert_eq!(call(&mut r, client, CREATE_LINEAR, &mut create), Ok(None));
+    let mut job = [0; 6];
+    call(&mut r, worker, RECEIVE, &mut job).unwrap();
+    call(&mut r, worker, COMPLETE, &mut [job[0], (fd as u64) << 32]).unwrap();
+    handle_readiness_changes(&mut r);
+    let handle = create[5] & 0xffff_ffff;
+    for op in [TO_HOST, FROM_HOST] {
+        let mut request = [handle, 0, 7 | 3 << 32, 1, 8, 0];
+        assert_eq!(call(&mut r, client, op, &mut request), Ok(Some(0)));
+    }
+    call(&mut r, worker, RECEIVE, &mut job).unwrap();
+    assert_eq!(call(&mut r, worker, TRANSFER_NEXT, &mut job), Ok(Some(0)));
+    assert_eq!(call(&mut r, client, WAIT_BO, &mut [handle | 1 << 32]), Err(EBUSY));
+    call(&mut r, worker, RECEIVE, &mut job).unwrap();
+    assert_eq!(job[3] as u32, 10);
+    assert_eq!(call(&mut r, worker, TRANSFER_NEXT, &mut job), Ok(Some(0)));
+    assert_eq!(call(&mut r, client, WAIT_BO, &mut [handle | 1 << 32]), Ok(Some(0)));
 }

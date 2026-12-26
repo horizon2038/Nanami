@@ -30,7 +30,7 @@ impl Submission {
         if prior.get().is_none() {
             submission.waits.push(prior);
         }
-        let fence = Fence::new(Cell::new(None));
+        let fence = Fence::default();
         let update = reservations
             .prepare(view, true, &Snapshot::Single(fence.clone()))
             .ok_or(ENOMEM)?;
@@ -149,7 +149,7 @@ impl Submission {
         self.writes
             .try_reserve_exact(views.len())
             .map_err(|_| ENOMEM)?;
-        let fence = Fence::new(Cell::new(None));
+        let fence = Fence::default();
         let snapshot = Snapshot::Single(fence.clone());
         for view in views {
             let update = r
@@ -184,7 +184,7 @@ impl Submission {
             header.flags |= FENCE_OUT;
             let fence = completion
                 .fence
-                .get_or_insert_with(|| Fence::new(Cell::new(None)));
+                .get_or_insert_with(Fence::default);
             for (object, point) in &self.outputs {
                 object
                     .borrow_mut()

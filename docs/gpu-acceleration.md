@@ -2660,3 +2660,71 @@ UEFI bytes. The monitor closed on diagnostic query. Rebooting the
 same image with virtio-blk and no affinity override passed GBM,
 including the independent Honoka screen check. This changes two
 variables and does not isolate the firmware issue.
+
+### VirtGPU transfer scheduling
+
+With virtio-blk, VirtIO MSI-X and identical host affinity 1,3,5,7,9,11,
+the v6 worker profiled 762 transfers of 686691540 bytes in each
+`--venus-drm sync --venus-profile` run. Mean RECEIVE, CPU copy and
+COMPLETE times were 45.9 / 64.9 / 161.8 µs on one vCPU and 207.0 /
+86.1 / 415.9 µs on four. These wall times include clock sampling,
+service of pending clients during completion and scheduling. Time
+in poll is excluded. Most of the increase was outside the copy.
+
+With profiling disabled the 64-pair two-wait / one-wait totals were
+31.150 / 22.114 ms and 119.106 / 89.566 ms respectively. Legacy
+SETCRTC, PAGE_FLIP and DIRTYFB means were 1.448, 1.487 and 1.605 ms
+on one vCPU and 3.700, 3.659 and 3.776 ms on four. Test combining
+the successful completion with a ready transfer in the same ioctl.
+Retain the original paths for errors, incompatible workers, all
+other command types and asynchronous renderer fence callbacks.
+
+The first v7 profile combined 456 of 762 transfers on both CPU counts.
+Receipt / copy / completion (including the combined ioctl) means were
+26.1 / 60.6 / 163.7 µs on one vCPU and 93.3 / 79.1 / 353.9 µs on four.
+Four-vCPU blocking modesets fell to 3.22 ms from 6.51 ms under profiling.
+One unprofiled four-vCPU run terminated with status 143 before an exit
+record. Alternating v6 and v7 on unprofiled images confirmed that the
+single-vCPU nonblocking ioctl lost overlap. v6 returned before all 16
+outputs with means 36 / 36 µs, v7 before none with 662 / 679 µs. At
+four vCPUs both returned before all outputs. Blocking SETCRTC changed
+from 1.129 to 0.611 ms and from 3.364 to 2.622 ms respectively.
+Investigate breaking the burst at an outstanding display dependency.
+
+Checking the nonblocking queue at exchange time was too late on a
+single vCPU. Its profile still chained 455 transfers and only 1 of
+16 asynchronous outputs was deferred. With four vCPUs 344 transfers
+chained and all 16 were deferred. In the unprofiled pair, 2/16 and
+16/16 outputs were deferred respectively. Restrict the fast path to
+work already awaited by a parked client, using its exact fence cell.
+
+Identifying transfers by the actual parked wait set restored overlap
+on all 32 unprofiled asynchronous updates. Profiles chained 225 /
+344 requests with one / four vCPUs. Unprofiled SETCRTC means were
+1.227 / 2.452 ms. Avoid scanning every sleeping client and snapshot
+per completion by counting interests on their shared fence cells.
+Drop the interest along with the parked state on all exit paths.
+
+The final ABI 7 worker keeps a count on each fence shared with the
+sleeping readers. It returns to poll when the next transfer lacks a
+parked reader. ABI 6 and older workers still use COMPLETE. 525 Linux
+host tests passed, including two simultaneous readers and early drop.
+In the same KVM configuration the unprofiled results were
+
+| vCPUs | ABI | 64 pairs two waits / queued (ms) | async implicit / explicit (µs) | SETCRTC / PAGE_FLIP / DIRTYFB (ms) |
+|---|---|---|---|---|
+|1|6 repeat|22.855 / 16.549|35.7 / 36.2|1.129 / 1.109 / 1.101|
+|1|7|26.271 / 18.241|40.6 / 43.3|1.225 / 1.335 / 1.307|
+|4|6 repeat|102.458 / 74.875|109 / 117|3.364 / 3.185 / 3.307|
+|4|7|85.166 / 51.058|84.6 / 85.8|1.640 / 1.702 / 1.748|
+
+All 16 nonblocking display updates per configuration returned before
+publication. Profiled v7 chained 225 and 344 of 762 transfers, with
+receipt / copy / completion means 32.4 / 59.6 / 153.5 µs and 104.2 /
+75.2 / 294.4 µs respectively. The four-vCPU test benefited most. Its
+serial workload is still slower than one vCPU. On a single vCPU the
+unprofiled times increased against the faster of two v6 samples.
+These are CPU transfers and synthetic KMS updates, with appreciable
+scheduling noise. The stock X11 Vulkan display test also passed on
+four vCPUs.
+The one-vCPU Linux Vulkan cross-process external memory test passed.

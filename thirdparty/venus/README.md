@@ -71,8 +71,8 @@ The Linux session worker is not a system-wide native GPU driver service.
 
 ## Worker protocol negotiation
 
-REGISTER tries v6, v5, v2 and v1 in order on EINVAL. Versions 3 and 4
-belong to private native launchers. Versions 5 and 6 advertise PRIME import
+REGISTER tries v7, v6, v5, v2 and v1 in order on EINVAL. Versions 3 and 4
+belong to private native launchers. Versions 5 through 7 advertise PRIME import
 on the render node. IMPORT (7) transfers a fresh close-on-exec DMA-BUF
 descriptor in the blob field on RECEIVE. The worker passes it into
 virgl_renderer_resource_import_blob, closes it on failure and attaches
@@ -81,7 +81,7 @@ token and status. Alter retains the original window throughout the
 call. The last UNREF releases the renderer reference. A late successful
 reply after cancellation also receives UNREF.
 
-Versions 2, 5 and 6 use the same submission protocol. A v1 worker sends
+Versions 2, 5, 6 and 7 use the same submission protocol. A v1 worker sends
 COMPLETE for every SUBMIT. In v2 the single serial consumer acknowledges a
 successful **unfenced** submission with its next RECEIVE, even if the queue
 has become empty. The server retains one token to report an immediate
@@ -92,7 +92,7 @@ command acceptance as evidence that the GPU has finished rendering.
 
 ## Linear transfers
 
-Version 6 also handles non-blob RESOURCE_CREATE (8), TRANSFER_TO_HOST
+Versions 6 and 7 also handle non-blob RESOURCE_CREATE (8), TRANSFER_TO_HOST
 (9) and TRANSFER_FROM_HOST (10) on an initialized Venus context.
 Create accepts linear byte buffers and single-layer R8 or four-channel
 BGRA/BGRX/RGBA/RGBX UNORM 2D resources. A guest mapping and the attached
@@ -111,6 +111,27 @@ previous readers and writers have completed. No pixel data passes
 through the ioctl control queue. The associated WAIT snapshots the
 current reservation on entry. It parks on fence notifications or
 reports EBUSY for a pending NOWAIT or an expired 15-second wait.
+
+In v7 TRANSFER_NEXT (`_IOWR('N',0x73,struct request)`) accepts a
+successful active TO_HOST or FROM_HOST token from the session worker.
+It completes that transfer and returns one with the next 48-byte
+header if the next ready transfer has a waiting consumer. Waiting
+for a buffer or a blocking KMS commit increments a count on the
+individual fences in the pinned snapshot. Resuming or cancelling the
+wait removes that interest. A producer that is still submitting work
+keeps the ordinary poll boundary. Zero tells the worker to poll again.
+The same ordering and fence checks apply as for RECEIVE.
+The worker checks the exit pipe after at most one queue capacity of
+consecutive transfers. Errors still use COMPLETE. An invalid token
+or a token belonging to a different kind of job cannot release work.
+If copying the successor header to the worker faults, the completed
+token is consumed and the successor remains queued.
+
+Use `--venus-drm sync --venus-profile` to report the negotiated ABI,
+transfer counts and bytes, number chained, and mean nanoseconds per
+transfer for receive, copy and completion. Combined receive work is
+included in the completion column. Exclude these clock calls from
+ordinary throughput measurements by omitting `--venus-profile`.
 
 ## CPU renderer WSI build
 

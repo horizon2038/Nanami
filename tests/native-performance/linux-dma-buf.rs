@@ -142,7 +142,7 @@ fn dma_buf_aliases_filter_readers_and_writers_and_export_immutable_snapshots() {
     let alias =
         eventfd::allocate(&mut r, 1, LinuxFileKind::DmaBuf, Object::DmaBuf(view), 0).unwrap();
     let import = |r: &mut Runtime, flags| {
-        let cell = Fence::new(core::cell::Cell::new(None));
+        let cell = Fence::default();
         let fd = eventfd::allocate(
             r,
             1,
@@ -208,7 +208,7 @@ fn dma_buf_range_quota_collects_completed_windows_without_evicting_active_update
         offset: i * 4096,
         bytes: 4096,
     };
-    let cell = Fence::new(core::cell::Cell::new(None));
+    let cell = Fence::default();
     let pending = Snapshot::Single(cell.clone());
     let update = table.prepare(window(0), true, &pending).unwrap();
     for i in 1..MAX_JOBS {
@@ -221,7 +221,7 @@ fn dma_buf_range_quota_collects_completed_windows_without_evicting_active_update
         status: 0,
         time_ns: 9,
     }));
-    let next = Fence::new(core::cell::Cell::new(None));
+    let next = Fence::default();
     table
         .prepare(window(MAX_JOBS), true, &Snapshot::Single(next))
         .unwrap()

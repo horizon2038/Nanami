@@ -25,7 +25,49 @@ pub enum Snapshot {
     Group(Rc<[Fence]>, Signal),
 }
 
+// A sleep holds an immutable dependency set. Count only transfers
+// whose caller is parked. Exporting or polling a sync_file does not
+// give the worker a hint to drain a burst on the caller's behalf.
+pub struct Waiting<T: AsRef<Snapshot>>(T);
+
+impl<T: AsRef<Snapshot>> Waiting<T> {
+    pub fn new(target: T) -> Self {
+        for fence in target.as_ref().cells() {
+            fence.waiters.set(fence.waiters.get() + 1);
+        }
+        Self(target)
+    }
+
+    pub fn target(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: AsRef<Snapshot>> Drop for Waiting<T> {
+    fn drop(&mut self) {
+        // Also covers interrupted syscalls, process exit and clock
+        // registration failure, before a task slot can be reused.
+        for fence in self.0.as_ref().cells() {
+            fence.waiters.set(fence.waiters.get() - 1);
+        }
+    }
+}
+
+impl AsRef<Snapshot> for Snapshot {
+    fn as_ref(&self) -> &Self {
+        self
+    }
+}
+
 impl Snapshot {
+    fn cells(&self) -> &[Fence] {
+        match self {
+            Self::Ready(_) => &[],
+            Self::Single(cell) => core::slice::from_ref(cell),
+            Self::Group(group, _) => group,
+        }
+    }
+
     pub fn get(&self) -> Option<i32> {
         self.signal().map(|signal| signal.status)
     }

@@ -146,3 +146,32 @@ honoka-motion, honoka-events, graphics-profile, hotpaths, honoka-info-panel and
 intel-graphics. The motion test compares pixels and request counts with the
 legacy protocol. The queue test checks that a test-only transaction touches
 no descriptors and that the peer can unmap before final image release.
+
+## Linux Vulkan reference, 2026-12-26
+
+[Offscreen test and reproduction](../tests/graphics/README.md). Compared direct
+Lavapipe and the Mesa Venus client over virglrenderer vtest and Lavapipe in
+Linux KVM VMs with CONFIG_UDMABUF=y. Both identified a CPU renderer, with
+driver IDs 13 and 22 respectively. The same host libraries on the outer Linux
+environment without /dev/udmabuf failed the vtest blob path. Mesa's llvmpipe
+checks for that device when advertising DMA-BUF export. The vtest host blob
+path in virglrenderer 1.2.0 rejects opaque Vulkan FDs. A Nanami adapter must
+handle memory import and coherence explicitly, including the distinction
+between opaque, shared memory and DMA-BUF resources.
+
+Each row gives the median of three processes, each with one warmup and 64
+serial submissions. VMs used 2 GiB RAM. LP_NUM_THREADS matched the vCPU count.
+Submit-plus-wait is computed per process before taking the median.
+
+| Linux backend | vCPUs | Init ms | Submit µs | Wait µs | Submit + wait µs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Lavapipe | 1 | 29.18 | 95.43 | 417.50 | 513.18 |
+| Venus + Lavapipe | 1 | 37.79 | 1.39 | 538.70 | 540.03 |
+| Lavapipe | 4 | 51.08 | 19.85 | 621.62 | 641.26 |
+| Venus + Lavapipe | 4 | 41.31 | 1.73 | 960.44 | 962.23 |
+
+All 768 measured frames passed draw, compute and readback validation. The
+negative Intel selector rejected the host CPU ICD. The four-vCPU cases took
+longer on this small serial workload. This experiment measures Linux software
+rendering only. Nanami protocol transport, concurrent workloads and physical
+hardware need separate measurements.

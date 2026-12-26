@@ -478,7 +478,9 @@ fn complete(r: &mut Runtime, pid: Word, address: Word, broker: &Rc<Broker>) -> R
         r.readiness_changes |= READY_OBJECT;
     }
     completion.finish(status.err().unwrap_or(0));
-    if completion.pending.is_some() {
+    if completion.pending.is_some()
+        || (completion.fence.is_some() && !r.readiness_waiters.drm_sync.is_empty())
+    {
         r.readiness_changes |= READY_DRM_SYNC;
     }
     if completion.fence.is_some() {

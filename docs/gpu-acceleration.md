@@ -1287,3 +1287,24 @@ One boot per case, mean of 64 frames after one warmup. The calls can
 shift waiting between phases. The window hold, pixel comparison, context
 setup and teardown are excluded. Four-vCPU synchronous readback remains
 slower, especially through Venus. Measure pipelined transfers separately.
+
+### Linux binary sync_file
+
+Follow [Linux DRM synchronization objects](https://docs.kernel.org/gpu/drm-mm.html#drm-sync-objects)
+and [the syncobj ioctl implementation](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/drm_syncobj.c).
+An opaque descriptor holds the mutable syncobj, while a sync_file holds
+the fence at export time. A submitted fence is immediately available but
+a completion wait pins it until retirement. VirtGPU callbacks wake parked
+syncobj consumers when present. The same Rc backs re-exported descriptors
+and pending waits. Closing, resetting or replacing the source cannot
+redirect an existing wait. Point-specific sync_file transfers and fence
+chains are still outside this subset.
+
+The seven Linux host suites passed 455 tests, including reset during
+a pending wait, invalid descriptor types, wait availability and FD
+lifetime. KVM at one and four vCPUs passed a VirtGPU control fence on
+/dev/dri/renderD128 with the actual Venus worker and virglrenderer.
+Import, re-export, wait, close, reset, destroy and poll on the remaining
+snapshot succeeded. The control submission carries no shader commands.
+A four-vCPU launch stalled before boot with 43 serial bytes. A clean
+repeat passed. No hardware rendering claim follows from these checks.

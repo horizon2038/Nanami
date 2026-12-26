@@ -126,6 +126,13 @@ The parent checks binary signal, reset and expiry of an absolute monotonic
 deadline. A forked child imports an opaque syncobj fd into a new DRM open,
 signals point 19 and destroys its handle. The parent must complete a wait
 for point 18, query 19 and reap the child with a successful status.
+It also verifies that a sync_file snapshot stays readable after reset.
+
+With the worker installed, use `--venus-drm sync` instead of
+`--graphics --program sync-check`. This checks an actual VirtGPU
+ring-zero output fence, binary sync_file import and re-export,
+completion, reset and polling after destroying the handle. Build
+sync-check with the Linux drm.h and virtgpu_drm.h UAPI headers.
 
 For the normal libdrm path, add the [session worker](../../thirdparty/venus/README.md)
 and use `--venus-drm` in place of `--venus-vtest`. The two modes are

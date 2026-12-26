@@ -1,15 +1,15 @@
-//! DRM sync objects for completed CPU work. Each description has a local
-//! namespace. Opaque fds preserve identity across SCM_RIGHTS transfers.
-//! There are no pending device fences in this backend, so submission and
-//! completion coincide. Waiting for a future submission parks the caller.
+//! DRM sync objects live in a per-open namespace. Opaque fds share the
+//! mutable object. A sync_file pins the submitted fence at export time.
+//! Both submission and completion waits park on readiness notifications.
 use super::*;
 use crate::state::poll_objects::{
-    drm::{Device, SyncObject, SyncWait},
+    drm::{Device, SyncObject, SyncState, SyncWait, WaitPoint},
+    virtgpu::Fence,
     Object,
 };
 use crate::state::readiness::{PollFd, ReadinessWait, READY_DRM_SYNC};
 use alloc::vec::Vec;
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 
 const LIMIT: usize = 256;
 const ETIME: i32 = 62;
@@ -103,7 +103,11 @@ pub(super) fn ioctl(
                 pid,
                 id,
                 address,
-                SyncObject::new(Cell::new((flags == 1).then_some(0))),
+                SyncObject::new(RefCell::new(if flags == 1 {
+                    SyncState::Complete(0)
+                } else {
+                    SyncState::Empty
+                })),
             )?;
         }
         0xc0 => {
@@ -121,26 +125,42 @@ pub(super) fn ioctl(
             if u32_at(&input, 12) != 0 {
                 return Err(EINVAL);
             }
-            // No sync_file conversion until a device fence provider exists.
-            if flags != 0 {
-                return Err(EOPNOTSUPP);
+            // Binary sync_file and opaque handles have different
+            // lifetimes. Point-specific import needs a timeline chain.
+            if flags & !1 != 0 {
+                return Err(EINVAL);
             }
             if number == 0xc1 {
                 let sync = lookup(r, id, handle)?;
                 let target = address.checked_add(8).ok_or(EFAULT)?;
-                let fd = eventfd::allocate(
-                    r,
-                    pid,
-                    LinuxFileKind::DrmSync,
-                    Object::DrmSync(sync),
-                    LINUX_O_CLOEXEC,
-                )?;
+                let (kind, object) = if flags == 1 {
+                    let fence = match &*sync.borrow() {
+                        SyncState::Empty => return Err(EINVAL),
+                        SyncState::Complete(_) => Fence::new(Cell::new(Some(0))),
+                        SyncState::Submitted(fence) => fence.clone(),
+                    };
+                    (LinuxFileKind::DrmFence, Object::DrmFence(fence))
+                } else {
+                    (LinuxFileKind::DrmSync, Object::DrmSync(sync))
+                };
+                let fd = eventfd::allocate(r, pid, kind, object, LINUX_O_CLOEXEC)?;
                 if let Err(error) = copyout_owned(r, pid, target, &(fd as u32).to_le_bytes()) {
                     close_linux_fd(r, pid, fd)?;
                     return Err(error);
                 }
             } else {
                 let fd = r.linux_file(pid, u32_at(&input, 8) as Word).ok_or(EBADF)?;
+                if flags == 1 {
+                    let fence = match r.poll_objects.get(fd.resource) {
+                        Some(Object::DrmFence(fence)) if fd.kind == LinuxFileKind::DrmFence => {
+                            fence.clone()
+                        }
+                        _ => return Err(EINVAL),
+                    };
+                    *lookup(r, id, handle)?.borrow_mut() = SyncState::Submitted(fence);
+                    r.readiness_changes |= READY_DRM_SYNC;
+                    return Ok(Some(0));
+                }
                 let sync = match r.poll_objects.get(fd.resource) {
                     Some(Object::DrmSync(sync)) if fd.kind == LinuxFileKind::DrmSync => {
                         sync.clone()
@@ -199,9 +219,17 @@ fn array(
         let sync = lookup(r, id, u32_at(&handles, i * 4))?;
         let value = if timeline { u64_at(&values, i * 8) } else { 0 };
         if number == 0xcb {
-            values[i * 8..][..8].copy_from_slice(&sync.get().unwrap_or(0).to_le_bytes());
+            let point = match &*sync.borrow() {
+                SyncState::Complete(point) => *point,
+                _ => 0,
+            };
+            values[i * 8..][..8].copy_from_slice(&point.to_le_bytes());
         }
-        points.push((sync, value));
+        points.push(WaitPoint {
+            sync,
+            target: value,
+            pinned: None,
+        });
     }
     if number == 0xcb {
         copyout_owned(r, pid, u64_at(input, 8) as Word, &values)?;
@@ -211,43 +239,72 @@ fn array(
             points,
             first,
             all: flags & ALL != 0,
+            available: flags & AVAILABLE != 0,
         };
         if flags & (FOR_SUBMIT | AVAILABLE) == 0
-            && pending
-                .points
-                .iter()
-                .any(|(sync, target)| sync.get().is_none_or(|point| point < *target))
+            && pending.points.iter().any(|point| !submitted(point))
         {
             return Err(EINVAL);
         }
         return start_wait(r, pid, ctx, pending, u64_at(input, header) as i64);
     } else {
-        for (sync, value) in points {
-            match number {
-                0xc4 => sync.set(None),
-                0xc5 => sync.set(Some(0)),
-                0xcd => sync.set(Some(sync.get().unwrap_or(0).max(value))),
+        for point in points {
+            let mut state = point.sync.borrow_mut();
+            *state = match number {
+                0xc4 => SyncState::Empty,
+                0xc5 => SyncState::Complete(0),
+                0xcd => SyncState::Complete(match *state {
+                    SyncState::Complete(current) => current.max(point.target),
+                    _ => point.target,
+                }),
                 _ => return Err(ENOTTY),
-            }
+            };
         }
         r.readiness_changes |= READY_DRM_SYNC;
     }
     Ok(Some(0))
 }
 
+fn submitted(point: &WaitPoint) -> bool {
+    match &*point.sync.borrow() {
+        SyncState::Empty => false,
+        SyncState::Complete(value) => *value >= point.target,
+        SyncState::Submitted(_) => point.target == 0,
+    }
+}
+
+fn reached(point: &mut WaitPoint, available: bool) -> bool {
+    if let Some(fence) = &point.pinned {
+        return fence.get().is_some();
+    }
+    if !submitted(point) {
+        return false;
+    }
+    // A wait binds to the submitted fence. Replacing the syncobj later
+    // cannot complete, cancel or redirect a wait already in progress.
+    if let SyncState::Submitted(fence) = &*point.sync.borrow() {
+        if !available && fence.get().is_none() {
+            point.pinned = Some(fence.clone());
+            return false;
+        }
+    }
+    true
+}
+
 // Return a guest write only for WAIT_ANY. A reached point stays reached
 // even if the corresponding handle is destroyed or reset before WAIT_ALL.
 fn completion(pending: &mut SyncWait) -> Option<Option<(Word, u32)>> {
+    let available = pending.available;
     if pending.all {
         pending
             .points
-            .retain(|(sync, target)| sync.get().is_none_or(|v| v < *target));
+            .retain_mut(|point| !reached(point, available));
         pending.points.is_empty().then_some(None)
     } else {
         let index = pending
             .points
-            .iter()
-            .position(|(sync, target)| sync.get().is_some_and(|v| v >= *target))?;
+            .iter_mut()
+            .position(|point| reached(point, available))?;
         Some(Some((pending.first, index as u32)))
     }
 }

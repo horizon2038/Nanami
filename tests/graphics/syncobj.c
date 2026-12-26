@@ -1,6 +1,9 @@
 /* Linux DRM syncobj ABI check. Run with a graphics-enabled Alter process. */
 #define _POSIX_C_SOURCE 200809L
 #include <drm/drm.h>
+#include <drm/virtgpu_drm.h>
+#include <poll.h>
+#include <string.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -24,7 +27,54 @@ static void destroy(int fd, uint32_t handle) {
     CHECK(ioctl(fd, DRM_IOCTL_SYNCOBJ_DESTROY, &d) == 0);
 }
 
-int main(void) {
+// Submit a real Venus control fence, without a Vulkan workload. Import
+// the returned sync_file and check that a snapshot survives reset.
+static void render_fence(void) {
+    int fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+    CHECK(fd >= 0);
+    struct drm_virtgpu_context_set_param params[] = {
+        {VIRTGPU_CONTEXT_PARAM_CAPSET_ID, 4}, // VIRTIO_GPU_CAPSET_VENUS
+        {VIRTGPU_CONTEXT_PARAM_NUM_RINGS, 1},
+    };
+    struct drm_virtgpu_context_init context = {
+        .num_params = 2, .ctx_set_params = (uintptr_t)params,
+    };
+    CHECK(ioctl(fd, DRM_IOCTL_VIRTGPU_CONTEXT_INIT, &context) == 0);
+    struct drm_syncobj_create sync = {0};
+    CHECK(ioctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &sync) == 0);
+    struct drm_virtgpu_execbuffer submit = {
+        .flags = VIRTGPU_EXECBUF_FENCE_FD_OUT | VIRTGPU_EXECBUF_RING_IDX, .fence_fd = -1,
+    };
+    CHECK(ioctl(fd, DRM_IOCTL_VIRTGPU_EXECBUFFER, &submit) == 0 && submit.fence_fd >= 0);
+    struct drm_syncobj_handle exchange = {
+        .handle = sync.handle, .flags = DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE,
+        .fd = submit.fence_fd,
+    };
+    CHECK(ioctl(fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &exchange) == 0);
+    CHECK(close(submit.fence_fd) == 0);
+    exchange.flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE;
+    CHECK(ioctl(fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &exchange) == 0);
+    CHECK(fcntl(exchange.fd, F_GETFD) == FD_CLOEXEC);
+    struct drm_syncobj_wait wait = {
+        .handles = (uintptr_t)&sync.handle, .count_handles = 1, .timeout_nsec = now() + 3000000000,
+    };
+    CHECK(ioctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &wait) == 0);
+    struct drm_syncobj_array array = {.handles = wait.handles, .count_handles = 1};
+    CHECK(ioctl(fd, DRM_IOCTL_SYNCOBJ_RESET, &array) == 0);
+    destroy(fd, sync.handle);
+    struct pollfd poller = {.fd = exchange.fd, .events = POLLIN};
+    CHECK(poll(&poller, 1, 0) == 1 && poller.revents == POLLIN);
+    CHECK(close(exchange.fd) == 0);
+    CHECK(close(fd) == 0);
+    puts("PASS VirtGPU sync_file import, completion and snapshot");
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "venus")) {
+        render_fence();
+        return 0;
+    }
+    CHECK(argc == 1);
     int fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
     CHECK(fd >= 0);
     struct drm_get_cap cap = {.capability = DRM_CAP_SYNCOBJ_TIMELINE};
@@ -37,7 +87,14 @@ int main(void) {
         .handles = array.handles, .count_handles = 1, .flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
     };
     CHECK(ioctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &wait) == 0);
+    struct drm_syncobj_handle snapshot = {
+        .handle = handle, .flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE,
+    };
+    CHECK(ioctl(fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &snapshot) == 0);
     CHECK(ioctl(fd, DRM_IOCTL_SYNCOBJ_RESET, &array) == 0);
+    struct pollfd poller = {.fd = snapshot.fd, .events = POLLIN};
+    CHECK(poll(&poller, 1, 0) == 1 && poller.revents == POLLIN);
+    CHECK(close(snapshot.fd) == 0);
     int64_t started = now();
     wait.timeout_nsec = started + 10000000;
     CHECK(ioctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &wait) == -1 && errno == ETIME);

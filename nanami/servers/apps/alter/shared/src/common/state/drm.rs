@@ -23,11 +23,26 @@ pub struct Framebuffer {
 
 // Shared only by the Alter supervisor. Imported handles, opaque file
 // descriptions and pending waits each own a reference.
-pub type SyncObject = alloc::rc::Rc<core::cell::Cell<Option<u64>>>;
+pub type SyncObject = alloc::rc::Rc<core::cell::RefCell<SyncState>>;
+
+pub enum SyncState {
+    Empty,
+    Complete(u64),
+    // Imported binary sync_file. The completion cell belongs to the
+    // producer even if every fd and the producer's DRM handle are closed.
+    Submitted(super::virtgpu::Fence),
+}
+
+pub struct WaitPoint {
+    pub sync: SyncObject,
+    pub target: u64,
+    pub pinned: Option<super::virtgpu::Fence>,
+}
 
 pub struct SyncWait {
-    pub points: alloc::vec::Vec<(SyncObject, u64)>,
+    pub points: alloc::vec::Vec<WaitPoint>,
     pub all: bool,
+    pub available: bool,
     pub first: Word,
 }
 

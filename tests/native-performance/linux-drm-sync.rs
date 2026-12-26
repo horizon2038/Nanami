@@ -89,7 +89,7 @@ fn binary_wait_any_all_signal_reset_and_validation_are_atomic() {
     assert_eq!(ioctl(&mut r, fd, 0xc3, &mut arg), Err(EINVAL));
     assert_eq!(
         ioctl(&mut r, fd, 0xc1, &mut [handles[0] as u64 | (1 << 32), 0]),
-        Err(EOPNOTSUPP)
+        Err(EINVAL)
     );
 }
 
@@ -115,4 +115,75 @@ fn timer_expiry_cancellation_and_alarm_failure_retire_all_holds() {
     wake_readiness_waiters(&mut r, READY_TIMER);
     RETURNS.with_borrow(|v| assert_eq!(v.last().unwrap().1, -62));
     assert!(r.readiness_waiters.drm_sync.is_empty());
+}
+
+#[test]
+fn exported_sync_file_pins_the_fence_across_reset_and_reimport() {
+    let mut r = runtime();
+    let fd = open(&mut r);
+    let handle = create(&mut r, fd, true);
+    let mut export = [handle as u64 | 1 << 32, 0, 0];
+    ioctl(&mut r, fd, 0xc1, &mut export).unwrap();
+    let snapshot = export[1] as usize;
+    let file = r.files[snapshot];
+    assert!(file.kind == LinuxFileKind::DrmFence);
+    assert_eq!(file.flags & LINUX_FD_CLOEXEC, LINUX_FD_CLOEXEC);
+    ioctl(&mut r, fd, 0xc4, &mut [(&raw const handle) as u64, 1]).unwrap();
+    let mut wait = [(&raw const handle) as u64, 0, 1, 0];
+    assert_eq!(ioctl(&mut r, fd, 0xc3, &mut wait), Err(EINVAL));
+    assert_ne!(
+        readiness::fd_readiness(&mut r, 1, snapshot, file, LINUX_POLLIN, &mut false).unwrap()
+            & LINUX_POLLIN,
+        0
+    );
+    assert_eq!(
+        ioctl(&mut r, fd, 0xc2, &mut [0, snapshot as u64]),
+        Err(EINVAL)
+    );
+    assert_eq!(
+        ioctl(&mut r, fd, 0xc2, &mut [export[0], fd as u64]),
+        Err(EINVAL)
+    );
+    assert_eq!(ioctl(&mut r, fd, 0xc2, &mut export), Ok(Some(0)));
+    close_linux_fd(&mut r, 1, snapshot).unwrap();
+    assert_eq!(ioctl(&mut r, fd, 0xc3, &mut wait), Ok(Some(0)));
+}
+
+#[test]
+fn a_pending_sync_file_is_available_before_completion_and_waits_survive_replacement() {
+    let mut r = runtime();
+    let fd = open(&mut r);
+    let handle = create(&mut r, fd, false);
+    let producer = poll_objects::virtgpu::Fence::new(core::cell::Cell::new(None));
+    let snapshot = eventfd::allocate(
+        &mut r,
+        1,
+        LinuxFileKind::DrmFence,
+        poll_objects::Object::DrmFence(producer.clone()),
+        0,
+    )
+    .unwrap();
+    let mut import = [handle as u64 | (1 << 32), snapshot as u64];
+    ioctl(&mut r, fd, 0xc2, &mut import).unwrap();
+    close_linux_fd(&mut r, 1, snapshot).unwrap();
+    let zero = 0u64;
+    let mut query = [
+        (&raw const handle) as u64,
+        (&raw const zero) as u64,
+        0,
+        1 | (4 << 32),
+        0,
+    ];
+    assert_eq!(ioctl(&mut r, fd, 0xca, &mut query), Ok(Some(0)));
+    let mut wait = [(&raw const handle) as u64, 0, 1, 0];
+    assert_eq!(ioctl(&mut r, fd, 0xc3, &mut wait), Err(62));
+    wait[1] = i64::MAX as u64;
+    assert_eq!(ioctl(&mut r, fd, 0xc3, &mut wait), Ok(None));
+    ioctl(&mut r, fd, 0xc5, &mut [(&raw const handle) as u64, 1]).unwrap();
+    wake_readiness_waiters(&mut r, READY_DRM_SYNC);
+    assert!(r.managed[0].readiness_wait.is_some());
+    producer.set(Some(0));
+    wake_readiness_waiters(&mut r, READY_DRM_SYNC);
+    assert!(r.managed[0].readiness_wait.is_none());
+    RETURNS.with_borrow(|v| assert_eq!(v.last().unwrap().1, 0));
 }

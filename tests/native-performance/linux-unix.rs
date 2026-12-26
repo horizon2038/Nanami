@@ -119,6 +119,7 @@ enum LinuxFileKind {
     MemoryFile,
     DmaBuf,
     DrmSync,
+    DrmFence,
     IoUring,
     Epoll,
     VirtualDirectory,

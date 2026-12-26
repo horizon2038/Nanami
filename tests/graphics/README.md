@@ -126,3 +126,8 @@ The parent checks binary signal, reset and expiry of an absolute monotonic
 deadline. A forked child imports an opaque syncobj fd into a new DRM open,
 signals point 19 and destroys its handle. The parent must complete a wait
 for point 18, query 19 and reap the child with a successful status.
+
+For the normal libdrm path, add the [session worker](../../thirdparty/venus/README.md)
+and use `--venus-drm` in place of `--venus-vtest`. The two modes are
+mutually exclusive. The worker and client select distinct ICDs. An optional
+`--key-interval 0.12` shortens command input in KVM.

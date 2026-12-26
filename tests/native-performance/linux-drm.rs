@@ -67,6 +67,7 @@ mod state {
     pub const LINUX_FD_MAX: usize = super::LINUX_FD_MAX;
     pub mod readiness {
         pub const READY_OBJECT: usize = 1;
+        pub const READY_DRM_SYNC: usize = 32768;
     }
 }
 #[derive(Clone, Copy)]

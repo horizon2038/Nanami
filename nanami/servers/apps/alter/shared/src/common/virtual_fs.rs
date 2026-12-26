@@ -62,6 +62,18 @@ pub enum VirtualNode {
     ProcFd,
     ProcFdEntry,
     DevUdmaBuf,
+    DevRender,
+    SysRender,
+    SysRenderDev,
+    SysRenderUevent,
+    SysDev,
+    SysDevChar,
+    SysDrmDevice,
+    SysDrmPlatform,
+    SysDrmSubsystem,
+    SysDrmDeviceUevent,
+    SysDrmNodes,
+
 }
 
 pub const PROC_ROOT_ENTRIES: Word = 8;
@@ -130,6 +142,18 @@ impl VirtualNode {
             55 => Some(Self::ProcFd),
             56 => Some(Self::ProcFdEntry),
             57 => Some(Self::DevUdmaBuf),
+            58 => Some(Self::DevRender),
+            59 => Some(Self::SysRender),
+            60 => Some(Self::SysRenderDev),
+            61 => Some(Self::SysRenderUevent),
+            62 => Some(Self::SysDev),
+            63 => Some(Self::SysDevChar),
+            64 => Some(Self::SysDrmDevice),
+            65 => Some(Self::SysDrmPlatform),
+            66 => Some(Self::SysDrmSubsystem),
+            67 => Some(Self::SysDrmDeviceUevent),
+            68 => Some(Self::SysDrmNodes),
+
             _ => None,
         }
     }
@@ -159,6 +183,12 @@ impl VirtualNode {
                 | Self::DevDri
                 | Self::SysClassDrm
                 | Self::SysDrmCard
+                | Self::SysRender
+                | Self::SysDev
+                | Self::SysDevChar
+                | Self::SysDrmDevice
+                | Self::SysDrmPlatform
+                | Self::SysDrmNodes
                 | Self::Proc
                 | Self::ProcSelf
                 | Self::ProcProcess
@@ -200,6 +230,9 @@ impl VirtualNode {
                 | Self::Hosts
                 | Self::SysDrmDev
                 | Self::SysDrmUevent
+                | Self::SysRenderDev
+                | Self::SysRenderUevent
+                | Self::SysDrmDeviceUevent
         )
     }
 }
@@ -490,6 +523,9 @@ pub fn static_file(node: VirtualNode) -> Option<&'static [u8]> {
         // loopback address so canonical lookups also preserve "localhost".
         // An /etc/hosts supplied by the root filesystem still wins.
         VirtualNode::Hosts => Some(b"127.0.0.1 localhost\n127.0.1.1 nanami\n"),
+        VirtualNode::SysRenderDev => Some(b"226:128\n"),
+        VirtualNode::SysRenderUevent => Some(b"MAJOR=226\nMINOR=128\nDEVNAME=dri/renderD128\nDEVTYPE=drm_minor\n"),
+        VirtualNode::SysDrmDeviceUevent => Some(b"DRIVER=virtio_gpu\nMODALIAS=platform:nanami-virtgpu\n"),
         VirtualNode::SysDrmDev => Some(b"226:0\n"),
         VirtualNode::SysDrmUevent => Some(b"MAJOR=226\nMINOR=0\nDEVNAME=dri/card0\nDEVTYPE=drm_minor\n"),
         _ => None,
@@ -503,4 +539,52 @@ pub fn fallback_file(path: &[u8]) -> Option<VirtualNode> {
         b"/etc/hosts" => Some(VirtualNode::Hosts),
         _ => None,
     }
+}
+
+// These entries are visible only while this process tree has a renderer.
+pub fn render_node(path: &[u8]) -> Option<VirtualNode> {
+    use VirtualNode::*;
+    Some(match path {
+        b"/dev/dri/renderD128" => DevRender,
+        b"/sys/class/drm/renderD128" => SysRender,
+        b"/sys/class/drm/renderD128/dev" => SysRenderDev,
+        b"/sys/class/drm/renderD128/uevent" => SysRenderUevent,
+        b"/sys/dev" => SysDev,
+        b"/sys/dev/char" => SysDevChar,
+        b"/sys/dev/char/226:0" | b"/sys/dev/char/226:128" => SysDrmDevice,
+        _ => {
+            let name = path.strip_prefix(b"/sys/dev/char/226:0/device")
+                .or_else(|| path.strip_prefix(b"/sys/dev/char/226:128/device"))?;
+            match name {
+                b"" => SysDrmPlatform,
+                b"/uevent" => SysDrmDeviceUevent,
+                b"/subsystem" => SysDrmSubsystem,
+                b"/drm" => SysDrmNodes,
+                b"/drm/card0" => SysDrmCard,
+                b"/drm/renderD128" => SysRender,
+                _ => return None,
+            }
+        }
+    })
+}
+
+pub fn render_entry(directory: VirtualNode, index: usize) -> Option<DirectoryEntry> {
+    use VirtualNode::*;
+    let (name, node): (&'static [u8], _) = match (directory, index) {
+        (DevDri, 1) => (b"renderD128", DevRender),
+        (SysClassDrm | SysDrmNodes, 1) => (b"renderD128", SysRender),
+        (SysDrmNodes, 0) => (b"card0", SysDrmCard),
+        (SysRender, 0) => (b"dev", SysRenderDev),
+        (SysRender, 1) => (b"uevent", SysRenderUevent),
+        (Sys, 1) => (b"dev", SysDev),
+        (SysDev, 0) => (b"char", SysDevChar),
+        (SysDevChar, 0) => (b"226:0", SysDrmDevice),
+        (SysDevChar, 1) => (b"226:128", SysDrmDevice),
+        (SysDrmDevice, 0) => (b"device", SysDrmPlatform),
+        (SysDrmPlatform, 0) => (b"uevent", SysDrmDeviceUevent),
+        (SysDrmPlatform, 1) => (b"subsystem", SysDrmSubsystem),
+        (SysDrmPlatform, 2) => (b"drm", SysDrmNodes),
+        _ => return None,
+    };
+    Some(DirectoryEntry { name, node })
 }

@@ -60,6 +60,7 @@ pub fn counter_writable(id: Word) -> Word {
 /// scanned, so this is neither a task limit nor an allocation requirement.
 /// Cancellation may leave a bit set; the wake walker prunes stale records.
 pub struct WaiterSlots {
+    pub gpu: alloc::collections::BTreeMap<usize, alloc::rc::Rc<super::poll_objects::virtgpu::Pending>>,
     pub drm_sync: alloc::collections::BTreeMap<usize, super::poll_objects::drm::SyncWait>,
     words: [Word; 4],
     // Large poll snapshots live only for the duration of a parked wait.
@@ -70,7 +71,7 @@ pub struct WaiterSlots {
 impl WaiterSlots {
     pub const PREFIX: usize = 4 * Word::BITS as usize;
 
-    pub const fn new() -> Self { Self { words: [0; 4], wide: Vec::new(), drm_sync: alloc::collections::BTreeMap::new() } }
+    pub const fn new() -> Self { Self { words: [0; 4], wide: Vec::new(), drm_sync: alloc::collections::BTreeMap::new(), gpu: alloc::collections::BTreeMap::new() } }
 
     pub fn store_entries(&mut self, slot: usize, entries: Vec<PollFd>) -> bool {
         if entries.is_empty() { return true; }
@@ -95,6 +96,7 @@ impl WaiterSlots {
     pub fn remove(&mut self, slot: usize) {
         drop(self.take_entries(slot));
         self.drm_sync.remove(&slot);
+        self.gpu.remove(&slot);
         if slot < Self::PREFIX {
             self.words[slot / Word::BITS as usize] &= !(1 << (slot % Word::BITS as usize));
         }

@@ -395,6 +395,7 @@ enum LinuxFileKind {
     Drm,
     DmaBuf,
     DrmSync,
+    DrmFence,
     Empty,
     EventFd,
     Inotify,
@@ -857,7 +858,7 @@ fn close_linux_fd(r: &mut Runtime, pid: Word, fd: Word) -> Result<(), i32> {
     eventfd::release(r, file);
     Ok(())
 }
-fn copyin_bytes(r: &mut Runtime, _: Word, ptr: Word, dst: &mut [u8]) -> Result<(), i32> {
+fn copyin_bytes(r: &Runtime, _: Word, ptr: Word, dst: &mut [u8]) -> Result<(), i32> {
     if r.copy_error || ptr == 0 { return Err(EFAULT); }
     unsafe { std::ptr::copy_nonoverlapping(ptr as *const u8, dst.as_mut_ptr(), dst.len()); }
     Ok(())
@@ -6898,3 +6899,12 @@ mod dma_buf_tests;
 
 #[path = "linux-drm-sync.rs"]
 mod drm_sync_tests;
+
+const ENODEV: i32 = 19;
+struct TestSession { root_pid: Word }
+fn ensure_graphics_session(_: &mut Runtime, _: Word) -> Result<Word, i32> { Ok(1) }
+fn graphics_session(_: &Runtime, _: Word) -> Result<TestSession, i32> { Ok(TestSession { root_pid: 1 }) }
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/virtgpu.rs"]
+mod virtgpu;
+#[path = "linux-virtgpu.rs"]
+mod virtgpu_tests;

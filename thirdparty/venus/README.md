@@ -1,0 +1,63 @@
+# Venus worker for Alter/Linux
+
+The graphics session leader can run a Linux application using Mesa's virtio
+ICD and its normal DRM transport. The worker links to libvirglrenderer,
+initializes its Venus render server, reads the live Venus capset and binds
+it to this session. No virtual PCI data or host render device is required.
+The tested renderer is Lavapipe. No device is exposed to another graphics
+session by this registration.
+
+## Reproduce
+
+Use the x86-64 [graphics fixture](../../tests/graphics/README.md). Stage
+Lavapipe, Venus and optionally Zink before the following commands. Build
+with Linux UAPI headers and the matching virglrenderer development package.
+The tested configuration uses Ubuntu Mesa 26.0.8 and virglrenderer 1.2.0.
+
+```sh
+sh thirdparty/venus/build.sh out/graphics
+bash tests/graphics/stage-virtgpu.sh out/lvp-root out/graphics/venus-server
+```
+
+Rebuild the image with the populated root. The following checks require the
+Mesa Venus device and llvmpipe on the client side. Use the same commands
+with --smp 1 or --smp 4.
+
+```sh
+for check in info zink vulkan; do
+  set -- --venus-drm "$check"
+  if [ "$check" = vulkan ]; then set -- "$@" --vulkan-kms; fi
+  python3 tests/alter-linux/qemu-smoke.py --image out/lvp.img --accel kvm \
+    --gpu virtio --expect-virtio-msix --expect-display-transactions \
+    --smp 4 --timeout 150 "$@"
+done
+```
+
+The launch form inside a graphics-enabled Linux root is
+`venus-server RENDERER_ICD VENUS_ICD APPLICATION [ARGS...]`. The worker
+forks before creating any renderer threads. A pipe gates the application
+until registration succeeds. A pidfd allows the worker to sleep in poll
+between control messages and detect application termination. The renderer
+ICD path and the application ICD path stay separate. The worker removes
+VN_DEBUG from the client environment to exclude vtest.
+
+## Protocol and limits
+
+The private v1 control ioctls use fixed-width little-endian values. Only
+the initial DRM master that owns this graphics session may register. A
+client cannot send worker replies on its render description. A request
+has a 48-byte header and at most 64 KiB of command bytes. Client pointers
+are consumed by Alter. Its queue owns the control command snapshot. The
+large Mesa command and reply rings are shared through mapped HOST3D blobs.
+The low-frequency context and blob requests park until completion. Commands
+are queued independently of fence signaling. A callback retires each
+requested fence by a unique 64-bit token. The returned fd supports poll
+and duplication. There is no sync_file merge ioctl, input fence import or
+GPU-backed implicit synchronization.
+
+Limitations include 256 queued or active operations per worker, 256 blobs
+per context, a 64 MiB maximum blob, the Venus capset only and a single
+worker per application tree. Teardown retains ordering of resource detach
+and context destruction. Closing the worker invalidates outstanding waits
+and fences. A live unresponsive renderer still needs watchdog recovery.
+The Linux session worker is not a system-wide native GPU driver service.

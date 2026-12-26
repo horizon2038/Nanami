@@ -1,0 +1,181 @@
+/* Graphics session worker. Keep the client ICD and renderer ICD in
+ * separate address spaces and use virglrenderer's Venus render server. */
+#define _GNU_SOURCE
+#include <drm/drm.h>
+#include <drm/virtgpu_drm.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <virgl/virglrenderer.h>
+
+/* Private worker ABI v1. Only the owner of the graphics session may bind.
+ * Command bytes follow the header. No process pointers cross the boundary. */
+enum { ABI = 1, MAX_COMMAND = 65536, MAX_CAPS = 4096 };
+enum { OPEN = 1, BLOB, SUBMIT, UNREF, CLOSE };
+struct capabilities { uint32_t abi, version, bytes, limit; };
+struct request {
+    uint64_t token, blob, bytes;
+    uint32_t op, context, resource, flags, ring, length;
+};
+struct reply { uint64_t token; int32_t status, fd; };
+_Static_assert(sizeof(struct request) == 48 && sizeof(struct reply) == 16, "worker ABI");
+#define REGISTER _IOW('N', 0x70, struct capabilities)
+#define RECEIVE _IOR('N', 0x71, struct request)
+#define COMPLETE _IOW('N', 0x72, struct reply)
+
+static int control(int fd, unsigned long request, void *arg) {
+    int rc;
+    do { rc = ioctl(fd, request, arg); } while (rc < 0 && errno == EINTR);
+    return rc;
+}
+
+static void complete(int fd, uint64_t token, int rc, int blob) {
+    struct reply reply = {token, rc == 0 ? 0 : -EIO, blob};
+    if (control(fd, COMPLETE, &reply) < 0) {
+        perror("renderer completion");
+        _exit(EXIT_FAILURE);
+    }
+}
+
+static void retired(void *cookie, uint32_t context, uint32_t ring, uint64_t token) {
+    (void)context;
+    (void)ring;
+    complete(*(int *)cookie, token, 0, -1);
+}
+
+static int create_blob(const struct request *req, int *fd) {
+    struct virgl_renderer_resource_create_blob_args args = {
+        .res_handle = req->resource, .ctx_id = req->context,
+        .blob_mem = VIRGL_RENDERER_BLOB_MEM_HOST3D, .blob_flags = req->flags,
+        .blob_id = req->blob, .size = req->bytes,
+    };
+    int rc = virgl_renderer_resource_create_blob(&args);
+    if (rc) return rc;
+    uint32_t type;
+    rc = virgl_renderer_resource_export_blob(req->resource, &type, fd);
+    if (rc || (type != VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF && type != VIRGL_RENDERER_BLOB_FD_TYPE_SHM)) {
+        virgl_renderer_resource_unref(req->resource);
+        return rc ? rc : -EOPNOTSUPP;
+    }
+    virgl_renderer_ctx_attach_resource(req->context, req->resource);
+    return 0;
+}
+
+static void dispatch(int fd, struct request *req, void *command) {
+    int rc = 0, blob = -1;
+    switch (req->op) {
+    case OPEN: {
+        static const char name[] = "nanami";
+        rc = virgl_renderer_context_create_with_flags(req->context, VIRTGPU_DRM_CAPSET_VENUS,
+                                                       sizeof(name) - 1, name);
+        break;
+    }
+    case BLOB:
+        rc = create_blob(req, &blob);
+        break;
+    case SUBMIT:
+        if (req->length > MAX_COMMAND || req->length % 4) rc = -EINVAL;
+        else if (req->length) rc = virgl_renderer_submit_cmd(command, req->context, req->length / 4);
+        if (!rc && (req->flags & VIRTGPU_EXECBUF_FENCE_FD_OUT)) {
+            rc = virgl_renderer_context_create_fence(req->context, 0, req->ring, req->token);
+            if (!rc) return; /* The callback owns this completion. */
+        }
+        break;
+    case UNREF:
+        virgl_renderer_ctx_detach_resource(req->context, req->resource);
+        virgl_renderer_resource_unref(req->resource);
+        return;
+    case CLOSE:
+        virgl_renderer_context_destroy(req->context);
+        return;
+    default:
+        rc = -EINVAL;
+    }
+    if (rc) fprintf(stderr, "renderer request %u ctx=%u resource=%u error=%d\n",
+                    req->op, req->context, req->resource, rc);
+    complete(fd, req->token, rc, blob);
+    if (blob >= 0) close(blob);
+}
+
+static int serve(int fd, int client, int start) {
+    static struct { struct capabilities info; uint64_t caps[MAX_CAPS / 8]; } registration;
+    static struct { struct request req; uint64_t data[MAX_COMMAND / 8]; } message;
+    uint32_t version = 0, bytes = 0;
+    virgl_renderer_get_cap_set(VIRTGPU_DRM_CAPSET_VENUS, &version, &bytes);
+    if (!bytes || bytes > MAX_CAPS) { errno = EOPNOTSUPP; return -1; }
+    registration.info = (struct capabilities){ABI, version, bytes, MAX_COMMAND};
+    virgl_renderer_fill_caps(VIRTGPU_DRM_CAPSET_VENUS, version, registration.caps);
+    if (control(fd, REGISTER, &registration) < 0) return -1;
+    if (write(start, "1", 1) != 1) return -1;
+    close(start);
+    struct pollfd fds[] = {{fd, POLLIN, 0}, {client, POLLIN, 0}};
+    for (;;) {
+        int rc = poll(fds, 2, -1);
+        if (rc < 0 && errno == EINTR) continue;
+        if (rc < 0) return -1;
+        if (fds[1].revents) return 0;
+        if (!(fds[0].revents & POLLIN)) { errno = EIO; return -1; }
+        if (control(fd, RECEIVE, &message) < 0) return -1;
+        dispatch(fd, &message.req, message.data);
+    }
+}
+
+int main(int argc, char **argv) {
+    if (argc < 4) {
+        fprintf(stderr, "Usage: %s RENDERER_ICD VENUS_ICD APPLICATION [ARGS...]\n", argv[0]);
+        return 2;
+    }
+    int gate[2];
+    if (pipe2(gate, O_CLOEXEC)) { perror("pipe"); return 1; }
+    pid_t child = fork();
+    if (child < 0) { perror("fork"); return 1; }
+    if (!child) {
+        char ready;
+        close(gate[1]);
+        if (read(gate[0], &ready, 1) != 1) _exit(1);
+        close(gate[0]);
+        unsetenv("VN_DEBUG");
+        if (setenv("VK_DRIVER_FILES", argv[2], 1)) _exit(1);
+        execvp(argv[3], argv + 3);
+        perror("execvp");
+        _exit(127);
+    }
+    close(gate[0]);
+    int client = syscall(SYS_pidfd_open, child, 0);
+    int fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    if (client < 0 || fd < 0 || setenv("VK_DRIVER_FILES", argv[1], 1)) {
+        perror("session setup");
+        return 1;
+    }
+    struct virgl_renderer_callbacks callbacks = {
+        .version = VIRGL_RENDERER_CALLBACKS_VERSION,
+        .write_context_fence = retired,
+    };
+    int flags = VIRGL_RENDERER_NO_VIRGL | VIRGL_RENDERER_VENUS | VIRGL_RENDERER_RENDER_SERVER |
+                VIRGL_RENDERER_THREAD_SYNC | VIRGL_RENDERER_ASYNC_FENCE_CB | VIRGL_RENDERER_USE_EXTERNAL_BLOB;
+    if (virgl_renderer_init(&fd, flags, &callbacks)) {
+        fprintf(stderr, "virgl_renderer_init failed\n");
+        return 1;
+    }
+    int rc = serve(fd, client, gate[1]);
+    if (rc) {
+        perror("renderer service");
+        kill(child, SIGTERM);
+    }
+    int status;
+    if (waitpid(child, &status, 0) != child) rc = -1;
+    virgl_renderer_cleanup(&fd);
+    close(fd);
+    close(client);
+    return !rc && WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}

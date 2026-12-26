@@ -315,6 +315,13 @@ pub(super) fn retry(
     deadline: Option<Word>,
 ) -> Result<Option<Word>, i32> {
     let slot = r.managed_slot(pid).ok_or(ESRCH)?;
+    if let Some(pending) = r.readiness_waiters.gpu.get(&slot) {
+        return match pending.status.get() {
+            None => Ok(None),
+            Some(0) => Ok(Some(0)),
+            Some(error) => Err(error),
+        };
+    }
     let pending = r.readiness_waiters.drm_sync.get_mut(&slot).ok_or(EINVAL)?;
     if let Some(first) = completion(pending) {
         return finish(r, pid, first);

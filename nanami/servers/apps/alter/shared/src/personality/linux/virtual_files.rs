@@ -33,7 +33,9 @@ pub(super) fn sys_virtual_getdents(
         ) {
             super::procfs::directory_entry(runtime, pid, file.resource, index, &mut name)?
         } else {
-            virtual_fs::directory_entry(directory, index, graphics).map(|entry| {
+            virtual_fs::directory_entry(directory, index, graphics)
+                .or_else(|| virtual_fs::render_entry(directory, index).filter(|_| super::graphics_session::render_enabled(runtime, pid)))
+                .map(|entry| {
                 super::procfs::Entry {
                     name: entry.name,
                     resource: entry.node.id(),
@@ -55,7 +57,7 @@ pub(super) fn sys_virtual_getdents(
             }
             break;
         }
-        let dtype = if node == VirtualNode::ProcFdEntry {
+        let dtype = if matches!(node, VirtualNode::ProcFdEntry | VirtualNode::SysDrmSubsystem) {
             super::LINUX_DT_LNK
         } else if node.is_directory() {
             LINUX_DT_DIR
@@ -292,7 +294,8 @@ pub(super) fn open_virtual_path(
     if let Some(resource) = super::procfs::lookup(runtime, pid, path) {
         return open_virtual_resource(runtime, pid, resource, linux_flags).map(Some);
     }
-    let Some(node) = virtual_fs::lookup(path, graphics_enabled) else {
+    let Some(node) = virtual_fs::lookup(path, graphics_enabled)
+        .or_else(|| super::graphics_session::render_node(runtime, pid, path)) else {
         return if is_linux_virtual_path(runtime.posix_shm, len) {
             Err(ENOENT)
         } else {
@@ -414,6 +417,7 @@ fn open_virtual_resource(
                 fd_flags,
             )
         }
+        VirtualNode::DevRender => return super::virtgpu::open(runtime, pid, linux_flags),
         VirtualNode::DevDrm => return super::drm::open(runtime, pid, linux_flags),
         VirtualNode::DevFramebuffer => {
             let session = ensure_graphics_session(runtime, pid)?;

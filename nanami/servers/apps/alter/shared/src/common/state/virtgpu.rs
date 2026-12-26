@@ -1,0 +1,176 @@
+//! An opted-in Linux graphics session owns one renderer connection. Only
+//! the Alter supervisor manipulates these queues. The Vulkan command and
+//! reply rings themselves live in shared renderer blobs.
+use super::Word;
+use alloc::{
+    collections::{BTreeMap, VecDeque},
+    rc::{Rc, Weak},
+    vec::Vec,
+};
+use core::cell::{Cell, RefCell};
+
+pub const OPEN: u32 = 1;
+pub const BLOB: u32 = 2;
+pub const SUBMIT: u32 = 3;
+pub const UNREF: u32 = 4;
+pub const CLOSE: u32 = 5;
+pub const MAX_COMMAND: usize = 65536;
+pub const MAX_CAPS: usize = 4096;
+pub const MAX_JOBS: usize = 256;
+pub const MAX_RESOURCES: usize = 256;
+
+#[derive(Clone, Copy, Default)]
+pub struct Header {
+    pub token: u64,
+    pub blob: u64,
+    pub bytes: u64,
+    pub op: u32,
+    pub context: u32,
+    pub resource: u32,
+    pub flags: u32,
+    pub ring: u32,
+    pub length: u32,
+}
+
+impl Header {
+    pub fn encode(self) -> [u8; 48] {
+        let mut out = [0; 48];
+        for (index, value) in [self.token, self.blob, self.bytes].iter().enumerate() {
+            let start = index * 8;
+            out[start..start + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        for (index, value) in [
+            self.op,
+            self.context,
+            self.resource,
+            self.flags,
+            self.ring,
+            self.length,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let start = 24 + index * 4;
+            out[start..start + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        out
+    }
+}
+
+pub struct Pending {
+    pub pid: Word,
+    pub output: Word,
+    pub status: Cell<Option<i32>>,
+}
+
+pub type Fence = Rc<Cell<Option<i32>>>;
+
+pub struct Completion {
+    pub pending: Option<Weak<Pending>>,
+    pub fence: Option<Fence>,
+    pub lost: Rc<Cell<bool>>,
+}
+
+impl Completion {
+    pub fn finish(&self, status: i32) {
+        if let Some(waiter) = self.pending.as_ref().and_then(Weak::upgrade) {
+            waiter.status.set(Some(status));
+        }
+        if let Some(fence) = &self.fence {
+            fence.set(Some(status));
+        }
+        if status != 0 {
+            self.lost.set(true);
+        }
+    }
+}
+
+pub struct Job {
+    pub header: Header,
+    pub command: Vec<u8>,
+    pub completion: Option<Completion>,
+}
+
+#[derive(Default)]
+pub struct Queue {
+    pub jobs: VecDeque<Job>,
+    pub active: BTreeMap<u64, (Header, Completion)>,
+    pub next_token: u64,
+    pub next_resource: u32,
+}
+
+impl Queue {
+    pub fn has_capacity(&self) -> bool {
+        self.jobs.len() + self.active.len() < MAX_JOBS
+    }
+
+    // Teardown commands have no reply. The resource and context limits
+    // bound this reserve even when the renderer stops consuming requests.
+    pub fn retire(&mut self, op: u32, context: u32, resource: u32) {
+        self.jobs.push_back(Job {
+            header: Header {
+                op,
+                context,
+                resource,
+                ..Header::default()
+            },
+            command: Vec::new(),
+            completion: None,
+        });
+    }
+}
+
+pub struct Broker {
+    pub caps: Vec<u8>,
+    pub version: u32,
+    pub queue: RefCell<Queue>,
+}
+
+impl Drop for Broker {
+    fn drop(&mut self) {
+        let queue = self.queue.get_mut();
+        for job in &queue.jobs {
+            if let Some(completion) = &job.completion {
+                completion.finish(5);
+            }
+        }
+        for (_, completion) in queue.active.values() {
+            completion.finish(5);
+        }
+    }
+}
+
+pub struct Render {
+    pub broker: Weak<Broker>,
+    pub context: u32,
+    pub rings: u32,
+    pub resources: BTreeMap<u32, u32>,
+    pub lost: Rc<Cell<bool>>,
+}
+
+impl Render {
+    pub fn release(&mut self, handle: u32) {
+        if let Some(resource) = self.resources.remove(&handle) {
+            if let Some(broker) = self.broker.upgrade() {
+                broker
+                    .queue
+                    .borrow_mut()
+                    .retire(UNREF, self.context, resource);
+            }
+        }
+    }
+}
+
+impl Drop for Render {
+    fn drop(&mut self) {
+        if let Some(broker) = self.broker.upgrade() {
+            let mut queue = broker.queue.borrow_mut();
+            for &resource in self.resources.values() {
+                queue.retire(UNREF, self.context, resource);
+            }
+            if self.rings != 0 {
+                queue.retire(CLOSE, self.context, 0);
+            }
+        }
+    }
+}

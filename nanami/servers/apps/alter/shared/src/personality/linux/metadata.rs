@@ -199,6 +199,7 @@ fn lookup_metadata(
             LinuxFileKind::Empty => return Err(EBADF),
             LinuxFileKind::EventFd
             | LinuxFileKind::DrmSync
+            | LinuxFileKind::DrmFence
             | LinuxFileKind::Inotify
             | LinuxFileKind::PidFd
             | LinuxFileKind::TimerFd
@@ -247,7 +248,8 @@ pub(super) fn stat_current_path(
     if let Some(resource) = super::procfs::lookup(runtime, pid, path) {
         return super::procfs::stat(runtime, pid, resource);
     }
-    if let Some(node) = virtual_fs::lookup(path, graphics_enabled(runtime, pid)) {
+    if let Some(node) = virtual_fs::lookup(path, graphics_enabled(runtime, pid))
+        .or_else(|| super::graphics_session::render_node(runtime, pid, path)) {
         if node != VirtualNode::Root {
             return virtual_node_stat_from_node(runtime, pid, node);
         }
@@ -385,7 +387,10 @@ pub(super) fn virtual_node_stat(
         return super::procfs::stat(runtime, pid, file.resource);
     }
     let node = if file.kind == LinuxFileKind::Drm {
-        VirtualNode::DevDrm
+        match runtime.poll_objects.get(file.resource) {
+            Some(crate::state::poll_objects::Object::Drm(d)) if d.render.is_some() => VirtualNode::DevRender,
+            _ => VirtualNode::DevDrm,
+        }
     } else if file.kind == LinuxFileKind::Framebuffer {
         VirtualNode::DevFramebuffer
     } else {
@@ -445,6 +450,7 @@ fn fixed_device(node: VirtualNode) -> Option<(Word, Word, Word)> {
         VirtualNode::DevKeyboard => (0, 13, 64),
         VirtualNode::DevMouse => (0, 13, 65),
         VirtualNode::DevDrm => (0, 226, 0),
+        VirtualNode::DevRender => (0, 226, 128),
         _ => return None,
     })
 }

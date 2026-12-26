@@ -426,3 +426,58 @@ independent DRM open to import the inherited fd and signal point 19. The
 parent woke from a wait for 18 and observed 19. Both processes exited cleanly.
 One earlier 4-vCPU instance again stopped before the loader and its monitor
 closed before the register dump. No CPU work was counted as a device fence.
+
+### VirtGPU transport design
+
+The Mesa 26.0.3 source used to inspect the ABI selects the simulated syncobj
+and submit paths inside vn_renderer_virtgpu.c. It needs a pollable fence fd
+from EXECBUFFER, including an empty submission on ring 0. The client library
+itself manages the Vulkan command ring and reply data in exported HOST3D
+blobs. The Linux DRM syncobj tests therefore do not prove Venus compatibility.
+
+Use libvirglrenderer as a graphics-session worker in the Linux personality
+to reuse its process isolation, Mesa loader and LLVM dependencies. Have the
+worker publish the real Venus capset. Keep the broker local to its graphics
+session, authenticate its registration and retain resource identities in
+Alter. Register only for an opted-in launch. An independent render node
+should offer no KMS ownership. libdrm can discover a platform device through
+the character-device subsystem link and MODALIAS. No physical PCI identity
+is required. Keep this path separate from the Linux vtest reference.
+Verify context creation, actual shared blobs, asynchronous fence retirement,
+renderer loss and teardown before enabling an application profile. This
+is an intermediate Linux adapter. Native IPC access and hardware execution
+remain separate requirements.
+
+First worker build succeeded. Host regressions remain at 439 passes. Two
+manual launches exceeded the shell's 96-byte input limit. The second
+trace confirmed truncation after the first ICD argument. Use the staged
+alter-virtgpu.sh to configure both manifests and exec the worker as the
+session leader. The test rejects a shell-only exit.
+
+### Mesa Venus on the DRM render node
+
+The session worker links virglrenderer 1.2.0 with the render server and
+asynchronous context fence callbacks. The unmodified Mesa 26.0.8 guest
+loads its virtio ICD with VN_DEBUG unset. In the 1-vCPU vulkaninfo trace
+the client issued six GETPARAM calls, one GET_CAPS, two MAPs and 170
+EXECBUFFERs. The result was Vulkan 1.2.0, MESA_VENUS, CPU (llvmpipe).
+The [reproduction steps](../thirdparty/venus/README.md) keep the application,
+renderer and virgl_render_server in separate guest processes. The two memory
+types observed in the rendering runs are SHM for command and reply traffic
+and coherent DMA-BUF for CPU-accessible device memory.
+
+KVM guest runs with exit diagnostics and no per-syscall tracing, 64 measured
+frames per workload. The Vulkan fixture also checked the virtual KMS output
+on the Honoka display. The OpenGL test checked EGL and OpenGL 4.6 core with
+Zink and Venus by GL_RENDERER and validated pixels from a pbuffer.
+
+| vCPUs | Display | Vulkan init ms | Submit µs | Wait µs | Zink init ms | GL draw + read µs |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | Standard VGA | 1058.60 | 29.67 | 921.47 | 1702.78 | 1419.14 |
+| 4 | VirtIO MSI-X | 2126.79 | 50.79 | 896.07 | 4004.54 | 5656.72 |
+
+These are single samples with different scanout devices. The Zink result
+motivates matched runs with per-stage profiling. No hardware rendering,
+native transport, swapchain presentation or desktop integration is inferred.
+Host regression totals reached 442, including the loss of an active worker,
+wrong completion token, rejected blobs and ownership of the copied command.

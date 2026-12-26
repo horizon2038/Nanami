@@ -32,6 +32,8 @@ pub struct SyncWait {
 }
 
 pub struct Device {
+    pub broker: Option<alloc::rc::Rc<super::virtgpu::Broker>>,
+    pub render: Option<alloc::boxed::Box<super::virtgpu::Render>>,
     pub syncs: BTreeMap<u32, SyncObject>,
     pub next_sync: u32,
     pub session: Word,
@@ -49,6 +51,8 @@ impl Device {
     pub fn new(session: Word, master: bool) -> Self {
         Self {
             session,
+            broker: None,
+            render: None,
             syncs: BTreeMap::new(),
             next_sync: 1,
             master,

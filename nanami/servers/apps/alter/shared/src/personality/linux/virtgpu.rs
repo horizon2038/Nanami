@@ -1,0 +1,478 @@
+//! Venus transport for a graphics session. The guest can neither register
+//! for another process tree nor issue KMS requests through its render node.
+use super::*;
+use crate::state::poll_objects::{
+    drm::{Buffer, Device},
+    virtgpu::*,
+    DmaBuf, Object,
+};
+use crate::state::readiness::{PollFd, ReadinessWait, READY_DRM_SYNC, READY_OBJECT};
+use alloc::{boxed::Box, rc::Rc, vec::Vec};
+use core::cell::Cell;
+
+const VENUS: u32 = 4;
+const REGISTER: u32 = 0x4010_4e70;
+const RECEIVE: u32 = 0x8030_4e71;
+const COMPLETE: u32 = 0x4010_4e72;
+const FENCE_OUT: u32 = 2;
+const RING_IDX: u32 = 4;
+const HOST3D: u32 = 2;
+const MAX_BYTES: Word = 64 * 1024 * 1024;
+
+pub(super) fn is_request(request: Word) -> bool {
+    matches!(request as u32, REGISTER | RECEIVE | COMPLETE)
+        || matches!(request & 0xffff, 0x6441..=0x644b)
+}
+
+fn word(input: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(input[offset..offset + 4].try_into().unwrap())
+}
+fn wide(input: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(input[offset..offset + 8].try_into().unwrap())
+}
+
+fn card(r: &Runtime, id: Word) -> Result<&Device, i32> {
+    match r.poll_objects.get(id) {
+        Some(Object::Drm(device)) => Ok(device),
+        _ => Err(EBADF),
+    }
+}
+
+pub(super) fn registered(r: &Runtime, session: Word) -> Option<Rc<Broker>> {
+    r.poll_objects.iter().find_map(|(_, object)| match object {
+        Object::Drm(device) if device.session == session => device.broker.clone(),
+        _ => None,
+    })
+}
+
+pub(super) fn open(r: &mut Runtime, pid: Word, flags: Word) -> Result<Word, i32> {
+    let session = ensure_graphics_session(r, pid)?;
+    let broker = registered(r, session).ok_or(ENODEV)?;
+    let mut device = Device::new(session, false);
+    device.render = Some(Box::new(Render {
+        broker: Rc::downgrade(&broker),
+        context: 0,
+        rings: 0,
+        resources: Default::default(),
+        lost: Default::default(),
+    }));
+    eventfd::allocate(r, pid, LinuxFileKind::Drm, Object::Drm(device), flags)
+}
+
+pub(super) fn ioctl(
+    r: &mut Runtime,
+    pid: Word,
+    ctx: LinuxSyscallContext,
+) -> Result<Option<Word>, i32> {
+    let file = r.linux_file(pid, ctx.args[0]).ok_or(EBADF)?;
+    if file.kind != LinuxFileKind::Drm {
+        return Err(ENOTTY);
+    }
+    let id = file.resource;
+    let command = ctx.args[1] as u32;
+    let address = ctx.args[2];
+    let device = card(r, id)?;
+    if matches!(command, REGISTER | RECEIVE | COMPLETE) {
+        if device.render.is_some() {
+            return Err(EACCES);
+        }
+        if command == REGISTER {
+            if !device.master
+                || graphics_session(r, device.session)?.root_pid != pid
+                || registered(r, device.session).is_some()
+            {
+                return Err(EACCES);
+            }
+            let mut info = [0; 16];
+            copyin_bytes(r, pid, address, &mut info)?;
+            let size = word(&info, 8) as Word;
+            if word(&info, 0) != 1
+                || size == 0
+                || size > MAX_CAPS
+                || word(&info, 12) as Word != MAX_COMMAND
+            {
+                return Err(EINVAL);
+            }
+            let mut caps = alloc::vec![0; size];
+            copyin_bytes(r, pid, address.checked_add(16).ok_or(EFAULT)?, &mut caps)?;
+            let device = r.poll_objects.drm_mut(id).ok_or(EBADF)?;
+            device.broker = Some(Rc::new(Broker {
+                caps,
+                version: word(&info, 4),
+                queue: Default::default(),
+            }));
+            device.master = false;
+        } else {
+            let broker = device.broker.clone().ok_or(EACCES)?;
+            if command == RECEIVE {
+                receive(r, pid, address, &broker)?;
+            } else {
+                complete(r, pid, address, &broker)?;
+            }
+        }
+        return Ok(Some(0));
+    }
+    let render = device.render.as_ref().ok_or(ENOTTY)?;
+    if render.lost.get() {
+        return Err(EIO);
+    }
+    let broker = render.broker.upgrade().ok_or(ENODEV)?;
+    let number = command & 255;
+    let size = ((command >> 16) & 0x3fff) as usize;
+    if command & 0xc000_ff00 != 0xc000_6400
+        || !matches!(
+            (number, size),
+            (0x41 | 0x43 | 0x45 | 0x4b, 16) | (0x42, 40 | 64) | (0x49, 24) | (0x4a, 48)
+        )
+    {
+        return Err(ENOTTY);
+    }
+    let mut data = [0; 64];
+    copyin_bytes(r, pid, address, &mut data[..size])?;
+    match number {
+        0x43 => {
+            let value: u32 = match wide(&data, 0) {
+                1..=4 | 6 => 1,
+                5 | 8 | 9 => 0,
+                7 => 1 << VENUS,
+                _ => return Err(EINVAL),
+            };
+            copyout_owned(r, pid, wide(&data, 8) as Word, &value.to_le_bytes())?;
+        }
+        0x49 => {
+            if word(&data, 0) != VENUS || word(&data, 4) > broker.version || word(&data, 20) != 0 {
+                return Err(EINVAL);
+            }
+            let length = (word(&data, 16) as Word).min(broker.caps.len());
+            if length == 0 {
+                return Err(EINVAL);
+            }
+            copyout_owned(r, pid, wide(&data, 8) as Word, &broker.caps[..length])?;
+        }
+        0x4b => {
+            if render.context != 0 {
+                return Err(EBUSY);
+            }
+            let count = word(&data, 0) as usize;
+            if count == 0 || count > 3 || word(&data, 4) != 0 {
+                return Err(EINVAL);
+            }
+            let mut params = [0; 48];
+            copyin_bytes(r, pid, wide(&data, 8) as Word, &mut params[..count * 16])?;
+            let mut mask = 0;
+            let mut rings = 1;
+            for pair in params[..count * 16].chunks_exact(16) {
+                let key = wide(pair, 0);
+                let value = wide(pair, 8);
+                match (key, value) {
+                    (1, 4) | (3, 0) => {}
+                    (2, 1..=64) => rings = value as u32,
+                    _ => return Err(EINVAL),
+                }
+                if mask & (1 << key) != 0 {
+                    return Err(EINVAL);
+                }
+                mask |= 1 << key;
+            }
+            if mask & 2 == 0 {
+                return Err(EINVAL);
+            }
+            let context = u32::try_from(id).map_err(|_| ENOSPC)?;
+            let header = Header {
+                op: OPEN,
+                context,
+                flags: rings,
+                ..Header::default()
+            };
+            return enqueue(r, pid, ctx, id, &broker, header, Vec::new());
+        }
+        _ if render.rings == 0 => return Err(EINVAL),
+        0x41 => {
+            let handle = word(&data, 8);
+            if word(&data, 12) != 0 || !render.resources.contains_key(&handle) {
+                return Err(EINVAL);
+            }
+            let token = u64::from(handle) * LINUX_PAGE_SIZE as u64;
+            copyout_owned(r, pid, address, &token.to_le_bytes())?;
+        }
+        0x45 => {
+            let handle = word(&data, 0);
+            let resource = render.resources.get(&handle).ok_or(ENOENT)?;
+            let bytes = device.buffers.get(&handle).ok_or(ENOENT)?.view.bytes;
+            data[4..8].copy_from_slice(&resource.to_le_bytes());
+            data[8..12].copy_from_slice(&(bytes as u32).to_le_bytes());
+            data[12..16].copy_from_slice(&HOST3D.to_le_bytes());
+            copyout_owned(r, pid, address, &data[..16])?;
+        }
+        0x4a => {
+            let bytes = wide(&data, 16);
+            let flags = word(&data, 4);
+            if word(&data, 0) != HOST3D
+                || flags & !3 != 0
+                || bytes == 0
+                || bytes > MAX_BYTES as u64
+                || bytes % LINUX_PAGE_SIZE as u64 != 0
+                || wide(&data, 24) != 0
+                || wide(&data, 32) != 0
+            {
+                return Err(EINVAL);
+            }
+            if render.resources.len() >= MAX_RESOURCES {
+                return Err(ENOSPC);
+            }
+            let resource = {
+                let mut queue = broker.queue.borrow_mut();
+                queue.next_resource = queue.next_resource.checked_add(1).ok_or(ENOSPC)?;
+                queue.next_resource
+            };
+            let header = Header {
+                op: BLOB,
+                context: render.context,
+                resource,
+                flags,
+                bytes,
+                blob: wide(&data, 40),
+                ..Header::default()
+            };
+            return enqueue(r, pid, ctx, id, &broker, header, Vec::new());
+        }
+        0x42 => {
+            let flags = word(&data, 0);
+            let length = word(&data, 4) as usize;
+            let count = word(&data, 24) as usize;
+            let ring = word(&data, 32);
+            if flags & !(FENCE_OUT | RING_IDX) != 0
+                || count > MAX_RESOURCES
+                || length > MAX_COMMAND
+                || length % 4 != 0
+                || ring >= render.rings
+                || (flags & RING_IDX == 0 && ring != 0)
+                || wide(&data, 40) != 0
+            {
+                return Err(EINVAL);
+            }
+            if count != 0 {
+                let mut handles = alloc::vec![0; count * 4];
+                copyin_bytes(r, pid, wide(&data, 16) as Word, &mut handles)?;
+                for handle in handles.chunks_exact(4) {
+                    if !render.resources.contains_key(&word(handle, 0)) {
+                        return Err(ENOENT);
+                    }
+                }
+            }
+            let mut command = alloc::vec![0; length];
+            if length > 0 {
+                copyin_bytes(r, pid, wide(&data, 8) as Word, &mut command)?;
+            }
+            let header = Header {
+                op: SUBMIT,
+                context: render.context,
+                flags,
+                ring,
+                length: length as u32,
+                ..Header::default()
+            };
+            return enqueue(r, pid, ctx, id, &broker, header, command);
+        }
+        _ => return Err(ENOTTY),
+    }
+    Ok(Some(0))
+}
+
+fn enqueue(
+    r: &mut Runtime,
+    pid: Word,
+    ctx: LinuxSyscallContext,
+    id: Word,
+    broker: &Rc<Broker>,
+    mut header: Header,
+    command: Vec<u8>,
+) -> Result<Option<Word>, i32> {
+    let lost = card(r, id)?.render.as_ref().ok_or(ENODEV)?.lost.clone();
+    {
+        let mut queue = broker.queue.borrow_mut();
+        if !queue.has_capacity() {
+            return Err(EAGAIN);
+        }
+        queue.next_token = queue.next_token.checked_add(1).ok_or(ENOSPC)?;
+        header.token = queue.next_token;
+    }
+    let mut completion = Completion {
+        pending: None,
+        fence: None,
+        lost,
+    };
+    let result = if header.op == SUBMIT {
+        if header.flags & FENCE_OUT != 0 {
+            let address = ctx.args[2].checked_add(28).ok_or(EFAULT)?;
+            let fence = Fence::new(Cell::new(None));
+            let fd = eventfd::allocate(
+                r,
+                pid,
+                LinuxFileKind::DrmFence,
+                Object::DrmFence(fence.clone()),
+                LINUX_O_CLOEXEC,
+            )?;
+            if let Err(error) = copyout_owned(r, pid, address, &(fd as u32).to_le_bytes()) {
+                close_linux_fd(r, pid, fd)?;
+                return Err(error);
+            }
+            completion.fence = Some(fence);
+        }
+        Some(0)
+    } else {
+        let slot = r.managed_slot(pid).ok_or(ESRCH)?;
+        let pending = Rc::new(Pending {
+            pid,
+            output: ctx.args[2],
+            status: Cell::new(None),
+        });
+        let wait = ReadinessWait {
+            context: ctx,
+            unix_io_resource: 0,
+            entries: [PollFd::EMPTY; PollFd::INLINE],
+            count: 0,
+            sources: READY_DRM_SYNC,
+            files_generation: 0,
+            unix_interests: Default::default(),
+            deadline: None,
+            select: false,
+        };
+        if !r.park_readiness_wait(pid, wait) {
+            return Err(ENOMEM);
+        }
+        if header.op == OPEN {
+            // Reserve the identity before another thread sharing the same
+            // file description can race a second CONTEXT_INIT.
+            r.poll_objects
+                .drm_mut(id)
+                .ok_or(EBADF)?
+                .render
+                .as_mut()
+                .ok_or(ENODEV)?
+                .context = header.context;
+        }
+        completion.pending = Some(Rc::downgrade(&pending));
+        r.readiness_waiters.gpu.insert(slot, pending);
+        None
+    };
+    broker.queue.borrow_mut().jobs.push_back(Job {
+        header,
+        command,
+        completion: Some(completion),
+    });
+    r.readiness_changes |= READY_OBJECT;
+    Ok(result)
+}
+
+fn receive(r: &mut Runtime, pid: Word, address: Word, broker: &Broker) -> Result<(), i32> {
+    let mut queue = broker.queue.borrow_mut();
+    let job = queue.jobs.front().ok_or(EAGAIN)?;
+    copyout_owned(r, pid, address, &job.header.encode())?;
+    if !job.command.is_empty() {
+        copyout_owned(r, pid, address.checked_add(48).ok_or(EFAULT)?, &job.command)?;
+    }
+    let job = queue.jobs.pop_front().ok_or(EAGAIN)?;
+    if let Some(completion) = job.completion {
+        queue
+            .active
+            .insert(job.header.token, (job.header, completion));
+    }
+    Ok(())
+}
+
+fn complete(r: &mut Runtime, pid: Word, address: Word, broker: &Rc<Broker>) -> Result<(), i32> {
+    let mut data = [0; 16];
+    copyin_bytes(r, pid, address, &mut data)?;
+    let (header, completion) = broker
+        .queue
+        .borrow_mut()
+        .active
+        .remove(&wide(&data, 0))
+        .ok_or(ENOENT)?;
+    let ok = word(&data, 8) == 0;
+    let status = if !ok {
+        Err(EIO)
+    } else if header.op == SUBMIT {
+        Ok(())
+    } else if let Some(pending) = completion.pending.as_ref().and_then(|p| p.upgrade()) {
+        install(r, pid, broker, header, word(&data, 12) as Word, &pending)
+    } else {
+        Err(ESRCH)
+    };
+    if ok && status.is_err() {
+        let mut queue = broker.queue.borrow_mut();
+        if header.op == BLOB {
+            queue.retire(UNREF, header.context, header.resource);
+        }
+        if header.op == OPEN {
+            queue.retire(CLOSE, header.context, 0);
+        }
+    }
+    completion.finish(status.err().unwrap_or(0));
+    r.readiness_changes |= READY_OBJECT | READY_DRM_SYNC;
+    Ok(())
+}
+
+fn install(
+    r: &mut Runtime,
+    pid: Word,
+    broker: &Rc<Broker>,
+    header: Header,
+    fd: Word,
+    pending: &Pending,
+) -> Result<(), i32> {
+    let id = header.context as Word;
+    let device = card(r, id)?;
+    let render = device.render.as_ref().ok_or(ENODEV)?;
+    if !render.broker.ptr_eq(&Rc::downgrade(broker)) {
+        return Err(EACCES);
+    }
+    if header.op == OPEN {
+        let render = r
+            .poll_objects
+            .drm_mut(id)
+            .ok_or(EBADF)?
+            .render
+            .as_mut()
+            .ok_or(ENODEV)?;
+        render.context = header.context;
+        render.rings = header.flags;
+        return Ok(());
+    }
+    let file = r.linux_file(pid, fd).ok_or(EBADF)?;
+    let mut view = match file.kind {
+        LinuxFileKind::MemoryFile => DmaBuf {
+            memory: file.resource,
+            offset: 0,
+            bytes: memfd::export_size(r, file)?,
+            writable: true,
+        },
+        LinuxFileKind::DmaBuf => dma_buf::view(r, file)?,
+        _ => return Err(EBADF),
+    };
+    if !view.writable || header.bytes > view.bytes as u64 {
+        return Err(EINVAL);
+    }
+    view.bytes = header.bytes as Word;
+    if render.resources.len() >= MAX_RESOURCES {
+        return Err(ENOSPC);
+    }
+    let handle = device.next_handle;
+    let next = handle.checked_add(1).ok_or(ENOSPC)?;
+    let mut output = [0; 8];
+    output[..4].copy_from_slice(&handle.to_le_bytes());
+    output[4..].copy_from_slice(&header.resource.to_le_bytes());
+    copyout_owned(
+        r,
+        pending.pid,
+        pending.output.checked_add(8).ok_or(EFAULT)?,
+        &output,
+    )?;
+    let device = r.poll_objects.drm_mut(id).ok_or(EBADF)?;
+    let render = device.render.as_mut().ok_or(ENODEV)?;
+    render.resources.insert(handle, header.resource);
+    device.next_handle = next;
+    device.buffers.insert(handle, Buffer { view, open: true });
+    Ok(())
+}

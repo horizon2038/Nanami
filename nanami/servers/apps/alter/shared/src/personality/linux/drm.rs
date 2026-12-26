@@ -163,23 +163,31 @@ pub(super) fn ioctl(
 ) -> Result<Word, i32> {
     let (number, bytes, direction) = layout(request)?;
     let id = file.resource;
-    device(runtime, id)?;
+    let render = device(runtime, id)?.render.is_some();
+    if render && !matches!(number, 0x00 | 0x01 | 0x09 | 0x0c | 0x2d) {
+        return Err(EACCES);
+    }
     let mut data = [0; CONTROL_BYTES];
     if direction & 1 != 0 {
         super::copyin_bytes(runtime, pid, argument, &mut data[..bytes])?;
     }
     match number {
         0x00 => {
+            let (name, description) = if render {
+                (b"virtio_gpu".as_slice(), b"Nanami Venus transport".as_slice())
+            } else {
+                (b"nanami".as_slice(), b"Alter software KMS".as_slice())
+            };
             for (length, pointer, text) in [
-                (16, 24, b"nanami".as_slice()),
+                (16, 24, name),
                 (32, 40, b"".as_slice()),
-                (48, 56, b"Alter software KMS".as_slice()),
+                (48, 56, description),
             ] {
                 let count = get64(&data, length).min(text.len());
                 output(runtime, pid, get64(&data, pointer), &text[..count])?;
                 put64(&mut data, length, text.len());
             }
-            put32(&mut data, 0, 1);
+            put32(&mut data, 0, u32::from(!render));
             put32(&mut data, 4, 0);
             put32(&mut data, 8, 0);
         }
@@ -210,6 +218,8 @@ pub(super) fn ioctl(
         }
         0x0c => {
             let value = match get64(&data, 0) {
+                1 | 3 | 4 if render => 0,
+                5 if render => 2, // export only
                 1 | 4 | 6 => 1,        // dumb buffers, shadow preference, monotonic timestamps
                 3 => 24,               // preferred dumb-buffer depth
                 5 => 3,                // PRIME import and export of coherent RAM
@@ -749,7 +759,8 @@ pub(super) fn read(
 }
 
 pub(super) fn ready(runtime: &Runtime, id: Word) -> bool {
-    device(runtime, id).is_ok_and(|device| !device.events.is_empty())
+    device(runtime, id).is_ok_and(|device| !device.events.is_empty()
+        || device.broker.as_ref().is_some_and(|b| !b.queue.borrow().jobs.is_empty()))
 }
 
 fn collect_buffer(runtime: &mut Runtime, id: Word, handle: u32) {
@@ -763,6 +774,10 @@ fn collect_buffer(runtime: &mut Runtime, id: Word, handle: u32) {
         && !device.framebuffers.values().any(|fb| fb.handle == handle)
     {
         if let Some(buffer) = device.buffers.remove(&handle) {
+            if let Some(render) = &mut device.render {
+                render.release(handle);
+                runtime.readiness_changes |= crate::state::readiness::READY_OBJECT;
+            }
             super::memfd::collect(runtime, buffer.view.memory);
         }
     }
@@ -777,8 +792,12 @@ pub(super) fn release(runtime: &mut Runtime, file: LinuxFile) {
             .collect(),
         Err(_) => return,
     };
+    let worker = device(runtime, file.resource).is_ok_and(|d| d.broker.is_some());
     super::eventfd::release(runtime, file);
     if runtime.poll_objects.get(file.resource).is_none() {
+        if worker {
+            runtime.readiness_changes |= crate::state::readiness::READY_DRM_SYNC;
+        }
         for memory in buffers {
             super::memfd::collect(runtime, memory);
         }

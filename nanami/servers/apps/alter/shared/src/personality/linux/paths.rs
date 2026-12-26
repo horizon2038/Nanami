@@ -162,6 +162,7 @@ pub(super) fn current_virtual_node(runtime: &Runtime, pid: Word, len: Word) -> O
     super::procfs::lookup(runtime, pid, path)
         .and_then(super::procfs::node)
         .or_else(|| virtual_fs::lookup(path, graphics_enabled(runtime, pid)))
+        .or_else(|| super::graphics_session::render_node(runtime, pid, path))
 }
 
 pub(super) fn guest_root_for_process(runtime: &Runtime, pid: Word) -> Result<&[u8], i32> {

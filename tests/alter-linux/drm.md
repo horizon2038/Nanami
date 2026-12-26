@@ -38,12 +38,13 @@ copies rather than Alpha process-memory-copy RPCs. Damage is published through
 Honoka's shared queue; this path does not enable periodic fbdev capture.
 Sparse pages are materialized only as needed.
 
-This is a software legacy-KMS backend, not full GPU/DRI compatibility. Atomic
-KMS, universal planes, hardware cursors, render nodes, GEM global
-names, GPU command submission and dynamic mode changes are not advertised.
-Framebuffer IDs/handles are local to a DRM description; a second open
-creates its own framebuffer IDs. PRIME shares the underlying RAM. Unsupported capabilities and ioctls
-fail explicitly. Use software rendering/cursors and a configured `kmsdev`,
+The card implements software legacy KMS. Atomic KMS, universal planes,
+hardware cursors, GEM global names and dynamic mode changes remain unsupported.
+An optional [Venus worker](../../thirdparty/venus/README.md) adds a separate
+renderD128 node for its graphics session. The worker supplies the capset and
+processes the VirtGPU command stream. It does not implement modesetting.
+Each DRM open has local handles and framebuffer IDs. PRIME shares the
+underlying RAM. Unsupported capabilities and ioctls fail explicitly. Use software rendering/cursors and a configured `kmsdev`,
 as in the [Debian profile](../../thirdparty/debian/profile/etc/X11/xorg-nanami.conf).
 That profile disables GLX/Mesa initialization: a software KMS device does not
 provide a 3D rendering driver. The X server uses its fb/shadow and Render paths.
@@ -122,6 +123,7 @@ before a signal. A blocked thread retains its own point snapshot and object
 references until completion, interruption or exit. The existing Alter
 readiness loop wakes it on a synchronization event or timer expiry.
 
-Only completed CPU work can be signaled. No pending GPU fences, exported
-sync_file, deadline hints, TRANSFER or SYNCOBJ_EVENTFD are implemented.
+These syncobjs represent completed CPU work. No syncobj to sync_file
+conversion, deadline hints, TRANSFER or SYNCOBJ_EVENTFD are implemented.
+VirtGPU EXECBUFFER can separately return a pollable completion fd.
 See the [guest syncobj test](../graphics/README.md).

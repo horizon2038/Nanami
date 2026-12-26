@@ -22,6 +22,8 @@ parser.add_argument("--expect-display-transactions", action="store_true",
                     help="require Honoka to validate an imported display image and finish its initial frame")
 parser.add_argument("--memory-mib", type=int, default=4096,
                     help="guest RAM size for memory-pressure fixtures")
+parser.add_argument("--key-interval", type=float, default=0.35,
+                    help="seconds between emulated key presses (at least 0.06)")
 parser.add_argument("--timeout", type=float, default=120, help="guest milestone timeout in seconds")
 parser.add_argument("--pcap", action="store_true", help="capture the test NIC for TCP diagnosis")
 parser.add_argument("--reorder-download", action="store_true", help="reorder one incoming segment per benchmark download")
@@ -30,7 +32,10 @@ parser.add_argument("--storage", choices=("ahci", "virtio", "usb"), default="ahc
 parser.add_argument("--program", action="append", help="guest basename and optional arguments (repeatable)")
 parser.add_argument("--graphics", action="store_true",
                     help="enable a 640x480 Honoka graphics session for --program")
-parser.add_argument("--venus-vtest", nargs="?", const="vulkan", choices=("vulkan", "zink", "info"),
+venus = parser.add_mutually_exclusive_group()
+venus.add_argument("--venus-drm", nargs="?", const="vulkan", choices=("vulkan", "zink", "info"),
+                   help="launch the session worker and use Mesa Venus through renderD128")
+venus.add_argument("--venus-vtest", nargs="?", const="vulkan", choices=("vulkan", "zink", "info"),
                     help="launch a local virglrenderer and require Mesa Venus with Lavapipe in Alter/Linux")
 parser.add_argument("--vulkan-kms", action="store_true",
                     help="run vk-check lvp kms and verify the triangle on the composited display")
@@ -69,22 +74,26 @@ parser.add_argument("--network", action="store_true", help="attach an isolated u
 parser.add_argument("--internet", action="store_true", help="allow outbound NAT for DNS/ICMP interoperability tests (no port forwarding)")
 parser.add_argument("--ui-stress", action="store_true", help="exercise scrollback wrap, page scrolling, clear, and command history; retain screenshots for inspection")
 args = parser.parse_args()
+venus_test = args.venus_drm or args.venus_vtest
 if args.graphics and not args.program:
     parser.error("--graphics requires --program")
-if args.vulkan_kms or args.venus_vtest:
+if args.vulkan_kms or venus_test:
     if args.program or args.ctrl_c_after is not None or args.capture_running_after is not None or args.nvim_pty:
         parser.error("Vulkan checks run their own program and display capture")
-    if args.venus_vtest:
-        if args.vulkan_kms and args.venus_vtest != "vulkan":
+    if venus_test:
+        if args.vulkan_kms and venus_test != "vulkan":
             parser.error("--vulkan-kms requires the Vulkan draw fixture")
-        test = "kms" if args.vulkan_kms else ("" if args.venus_vtest == "vulkan" else args.venus_vtest)
-        args.program = [f"busybox sh /bin/alter-venus.sh {test}".strip()]
+        test = "kms" if args.vulkan_kms else ("" if venus_test == "vulkan" else venus_test)
+        script = "alter-virtgpu" if args.venus_drm else "alter-venus"
+        args.program = [f"busybox sh /bin/{script}.sh {test}".strip()]
     else:
         args.program = ["vk-check lvp kms"]
-if args.venus_vtest and not args.diagnostics:
+if venus_test and not args.diagnostics:
     args.exit_diagnostics = True
 if args.exit_diagnostics and args.diagnostics:
     parser.error("choose --exit-diagnostics or --diagnostics")
+if not 0.06 <= args.key_interval <= 10:
+    parser.error("--key-interval must be between 0.06 and 10 seconds")
 if args.timeout <= 0:
     parser.error("--timeout must be positive")
 if args.memory_mib < 256:
@@ -316,13 +325,13 @@ with (logs / "qemu.log").open("w") as diagnostics:
 
         def type_keys(text):
             keys = {" ": "spc", "/": "slash", "-": "minus", ".": "dot", "\n": "ret",
-                    ":": "shift-semicolon", "=": "equal", "#": "shift-3", "!": "shift-1"}
+                    "_": "shift-minus", ":": "shift-semicolon", "=": "equal", "#": "shift-3", "!": "shift-1"}
             for character in text:
                 key = keys.get(character, character)
                 if character.isascii() and character.isupper():
                     key = "shift-" + character.lower()
                 send(f"sendkey {key} 50")
-                time.sleep(0.35)
+                time.sleep(args.key_interval)
 
         def type_command(command):
             type_keys(command + "\n")
@@ -346,7 +355,7 @@ with (logs / "qemu.log").open("w") as diagnostics:
             # Byte offsets drift with CRLF or UTF-8 serial output.
             start = len(serial.read_text(errors="replace"))
             flags = "-d" if args.exit_diagnostics else ("-t -d" if args.diagnostics else "-t")
-            if args.graphics or args.vulkan_kms or args.venus_vtest:
+            if args.graphics or args.vulkan_kms or venus_test:
                 flags += " -g --fb-size 640x480"
             type_command(f"alter {flags} /alter/linux/bin/{program}")
             if args.ctrl_c_after is not None:
@@ -383,8 +392,8 @@ with (logs / "qemu.log").open("w") as diagnostics:
             exited = wait_for(guest_exit)
             if exited[1] != "0":
                 raise RuntimeError(f"{program} exited with status {exited[1]}")
-            if args.venus_vtest:
-                client = {"vulkan": "vk-check", "info": "vulkaninfo", "zink": "gl-check"}[args.venus_vtest]
+            if venus_test:
+                client = {"vulkan": "vk-check", "info": "vulkaninfo", "zink": "gl-check"}[venus_test]
                 run = serial.read_text(errors="replace")[start:]
                 if not re.search(
                     r'exit pid=(\d+) syscall=\d+ status=0 [^\n]*tgid=\1 image="' + re.escape(client) + '"', run

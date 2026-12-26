@@ -374,6 +374,7 @@ fn rights(runtime: &mut Runtime, pid: Word, message: &Message) -> Result<Vec<Lin
                             | LinuxFileKind::SignalFd
                             | LinuxFileKind::DmaBuf
                             | LinuxFileKind::DrmSync
+                            | LinuxFileKind::DrmFence
                             | LinuxFileKind::MemoryFile
                             | LinuxFileKind::Epoll
                             | LinuxFileKind::IoUring

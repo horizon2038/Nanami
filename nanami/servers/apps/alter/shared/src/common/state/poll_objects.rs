@@ -6,6 +6,8 @@ use core::cell::RefCell;
 
 #[path = "drm.rs"]
 pub mod drm;
+#[path = "virtgpu.rs"]
+pub mod virtgpu;
 
 pub const OBJECT_LIMIT: usize = 2048;
 pub const WATCH_LIMIT: usize = super::LINUX_FD_MAX;
@@ -202,6 +204,7 @@ pub enum Object {
     Ring(IoUring),
     Drm(drm::Device),
     DrmSync(drm::SyncObject),
+    DrmFence(virtgpu::Fence),
 }
 
 pub struct Objects {

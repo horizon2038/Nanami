@@ -256,6 +256,13 @@ pub(super) fn readlink_from_current_path(
         return Err(EFAULT);
     }
     let path = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, path_len) };
+    if super::graphics_session::render_node(runtime, pid, path) == Some(super::VirtualNode::SysDrmSubsystem) {
+        if len == 0 { return Err(EINVAL); }
+        let target = b"/sys/bus/platform";
+        let size = len.min(target.len());
+        super::copyout_owned(runtime, pid, user_buffer, &target[..size])?;
+        return Ok(size);
+    }
     if let Some(fd) = super::procfs::self_fd(path) {
         if len == 0 { return Err(EINVAL); }
         let file = runtime.linux_file(pid, fd).filter(|file| file.has_posix_backend())

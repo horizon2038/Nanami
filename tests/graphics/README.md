@@ -322,3 +322,9 @@ and successful exit of the same renderer process. The two nanosecond
 totals include encoding, ring publication, renderer dispatch, wait,
 readback and decoding. The batch size is one or four respectively.
 These totals measure transport costs, independent of frame rendering.
+
+The native run also reports queue family, bytes verified, export/map
+time and the latency of submitting a transfer and waiting on its fence.
+The initial transfer writes a different word pattern to each of 16
+pages and requires all 65536 bytes to match. A signaled CPU timeline
+alone cannot satisfy this test.

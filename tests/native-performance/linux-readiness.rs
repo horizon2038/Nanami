@@ -6914,8 +6914,21 @@ impl Runtime {
         (pid == 42).then_some((self.scratch.as_ptr() as usize, self.scratch.len()))
     }
 }
+thread_local! {
+    static REJECT_GPU_PAGE: std::cell::Cell<Word> = const { std::cell::Cell::new(0) };
+    static REVOKED_GPU_PAGE: std::cell::Cell<Word> = const { std::cell::Cell::new(0) };
+}
+fn request_process_mapping_release(pid: Word, address: Word, bytes: Word) -> Result<(), RequestError> {
+    REVOKED_GPU_PAGE.set(address);
+    assert_eq!((pid, bytes), (42, 4096));
+    assert_ne!(address, 0);
+    Ok(())
+}
 fn request_mapping_share(pid: Word, address: Word, bytes: Word) -> Result<Word, RequestError> {
     assert_eq!((pid, bytes), (42, 4096));
+    if REJECT_GPU_PAGE.get() == address {
+        return Err(RequestError::Transport);
+    }
     Ok(address)
 }
 fn request_notification_port_copy(

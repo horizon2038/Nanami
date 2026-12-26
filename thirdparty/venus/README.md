@@ -147,3 +147,16 @@ before decoding a private reply snapshot. The same notification covers
 worker registration and exit. A 30-second deadline bounds the probe.
 A context fence orders Venus command processing. Rendering requires
 additional Vulkan synchronization.
+
+An EXPORT request contains the Venus handle ID of one allocated
+VkDeviceMemory and a page-aligned byte count. The worker exports that
+allocation as a mappable host resource in the same context. The
+supervisor applies the Linux blob access checks, rejects aliasing the
+command resource, shares each page and release-publishes the page
+vector with the completion token. A partial grant is rolled back using
+a private list of granted addresses. The caller must not assume that
+adjacent pages are contiguous in its address space. Host access in
+this probe requires a coherent type, transfer-to-host barrier and
+successful vkWaitForFences. The native client holds one mapped
+allocation at a time, up to 256 pages. The worker keeps the exported
+resources until context teardown.

@@ -9,11 +9,19 @@ static inline size_t nn_strlen(const char *s) {
 #include "vn_protocol_driver_transport.h"
 #include "vn_protocol_driver_instance.h"
 #include "vn_protocol_driver_device.h"
+#include "vn_protocol_driver_queue.h"
+#include "vn_protocol_driver_fence.h"
+#include "vn_protocol_driver_buffer.h"
+#include "vn_protocol_driver_device_memory.h"
+#include "vn_protocol_driver_command_pool.h"
+#include "vn_protocol_driver_command_buffer.h"
 
 // The opaque connection belongs to the caller throughout each synchronous
 // operation. The local pointers below are never sent over the transport.
 struct connection;
 extern uint64_t nn_venus_clock_ns(struct connection *);
+extern int nn_venus_map(struct connection *, uint64_t, size_t);
+extern volatile uint32_t *nn_venus_page(struct connection *, size_t);
 extern int nn_venus_control(struct connection *, const uint32_t *, size_t);
 extern int nn_venus_publish(struct connection *, const uint32_t *, size_t, uint32_t *);
 extern int nn_venus_read(struct connection *, uint32_t, uint32_t *, size_t);
@@ -23,11 +31,13 @@ struct nn_report {
     char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
     uint32_t samples;
     uint64_t single_ns, batched_ns;
+    uint32_t family, verified;
+    uint64_t map_ns, submit_ns;
 };
 
 struct stream {
     struct connection *connection;
-    uint64_t ring;
+    uint64_t ring, last_id;
     VkCommandStreamDescriptionMESA reply;
     uint32_t command[512], snapshot[1024];
     struct vn_cs_encoder enc;
@@ -94,6 +104,17 @@ static bool benchmark(struct stream *s, VkPhysicalDevice physical,
     return true;
 }
 
+// All handles in this context are allocated by the client.
+#define HANDLE(type, name) struct nn_object name##_id = {++s->last_id}; type name = (type)&name##_id
+#define RESULT(cmd, ...) (CALL(cmd, __VA_ARGS__) && \
+    vn_decode_##cmd##_reply(&s->dec, __VA_ARGS__) == VK_SUCCESS && !s->dec.failed && !s->dec.available)
+#define CHECK(stage, cmd, ...) do { \
+    vn_encode_##cmd(begin(s, true), REPLY, __VA_ARGS__); \
+    if (!RESULT(cmd, __VA_ARGS__)) return stage; \
+} while (0)
+
+#include "transfer.h"
+
 // Keep driver IDs distinct from process pointers. The first implementation
 // enumerates one physical device for the renderer selected by the launcher.
 static int enumerate(struct stream *s, struct nn_report *report) {
@@ -109,15 +130,14 @@ static int enumerate(struct stream *s, struct nn_report *report) {
     VkInstanceCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app,
     };
-    struct nn_object instance_id = {1}, physical_id = {2};
-    VkInstance instance = (VkInstance)&instance_id;
+    HANDLE(VkInstance, instance);
     vn_encode_vkCreateInstance(begin(s,true), REPLY, &info, NULL, &instance);
     if (!CALL(vkCreateInstance, &info, NULL, &instance) ||
         vn_decode_vkCreateInstance_reply(&s->dec, &info, NULL, &instance) != VK_SUCCESS ||
         s->dec.failed || !instance) return 3;
 
     uint32_t count = 1;
-    VkPhysicalDevice physical = (VkPhysicalDevice)&physical_id;
+    HANDLE(VkPhysicalDevice, physical);
     vn_encode_vkEnumeratePhysicalDevices(begin(s,true), REPLY, instance, &count, &physical);
     if (!CALL(vkEnumeratePhysicalDevices, instance, &count, &physical)) return 4;
     // Validate every variable-length field against the actual destination
@@ -143,6 +163,8 @@ static int enumerate(struct stream *s, struct nn_report *report) {
     if (!benchmark(s, physical, report, 1, &report->single_ns) ||
         !benchmark(s, physical, report, 4, &report->batched_ns)) return 11;
 
+    int status = transfer(s, physical, report);
+    if (status) return status;
     vn_encode_vkDestroyInstance(begin(s,false), 0, instance, NULL);
     return execute(s, VK_COMMAND_TYPE_vkDestroyInstance_EXT, 0) ? 0 : 9;
 }

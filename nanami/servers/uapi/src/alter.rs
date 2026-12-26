@@ -239,6 +239,9 @@ pub mod venus {
     pub const ATTACH: Word = (VERSION << 32) | 1;
     pub const SUBMIT: Word = (VERSION << 32) | 2;
     pub const CLOSE: Word = (VERSION << 32) | 3;
+    /// Exchange a VkDeviceMemory ID for a page vector after the fence.
+    pub const EXPORT: Word = (VERSION << 32) | 4;
+    pub const MAX_EXPORT_PAGES: Word = 256;
     pub const NOTIFICATION_SLOT: Word = 31;
     pub const EVENT: Word = 1;
     pub const CONTROL_OFFSET: Word = 8;

@@ -197,6 +197,59 @@ fn native_venus_requires_the_launch_owner_sealed_blob_and_one_live_submission() 
     use nanami_uapi::alter::venus as wire;
     use virtgpu::native::control;
 
+    let (mut r, worker, _) = native_worker();
+    let (cmd, reply) = control(&mut r, 42, 1, wire::ATTACH, 0, 0).unwrap();
+    assert!(cmd != 0 && reply != 0 && cmd != reply);
+    assert_eq!(control(&mut r, 42, 1, wire::ATTACH, 0, 0), Err(EACCES));
+    for (n, seq) in [(0, 1), (1, 1), (4096, 1), (8, 0), (8, 2)] {
+        assert_eq!(control(&mut r, 42, 1, wire::SUBMIT, n, seq), Err(EINVAL));
+    }
+    r.scratch[8..16].copy_from_slice(&1234u64.to_le_bytes());
+    control(&mut r, 42, 1, wire::SUBMIT, 8, 1).unwrap();
+    r.scratch[8] = 0;
+    assert_eq!(control(&mut r, 42, 1, wire::SUBMIT, 8, 2), Err(EACCES));
+    assert_eq!(call(&mut r, worker, COMPLETE, &mut [1, 0]), Err(ENOENT));
+    let mut message = [0; 7];
+    call(&mut r, worker, RECEIVE, &mut message).unwrap();
+    assert_eq!((message[0], message[6]), (1, 1234));
+    assert_eq!(call(&mut r, worker, COMPLETE, &mut [2, 0]), Err(ENOENT));
+    call(&mut r, worker, COMPLETE, &mut [1, 0]).unwrap();
+    assert_eq!(r.scratch[..8], 2u64.to_le_bytes());
+    assert_eq!(call(&mut r, worker, COMPLETE, &mut [1, 0]), Err(ENOENT));
+    assert_eq!(control(&mut r, 42, 1, wire::SUBMIT, 8, 1), Err(EINVAL));
+    let allocation = memfd::create(&mut r, 1, c"gpu".as_ptr() as usize, 2).unwrap();
+    let allocation_file = r.linux_file(1, allocation).unwrap();
+    memfd::truncate(&mut r, allocation_file, 8192).unwrap();
+    memfd::seals(&mut r, allocation_file, Some(2)).unwrap();
+    for n in [0, 1, 4095, 4097, (wire::MAX_EXPORT_PAGES + 1) * 4096] {
+        assert_eq!(control(&mut r, 42, 1, wire::EXPORT, n, 2), Err(EINVAL));
+    }
+    r.scratch[8..16].fill(0);
+    assert_eq!(control(&mut r, 42, 1, wire::EXPORT, 8192, 2), Err(EINVAL));
+    r.scratch[8..16].copy_from_slice(&55u64.to_le_bytes());
+    control(&mut r, 42, 1, wire::EXPORT, 8192, 2).unwrap();
+    call(&mut r, worker, RECEIVE, &mut message).unwrap();
+    assert_eq!(&message[..3], &[2, 55, 8192]);
+    assert_eq!(message[4] as u32, 2);
+    call(
+        &mut r,
+        worker,
+        COMPLETE,
+        &mut [2, (allocation as u64) << 32],
+    )
+    .unwrap();
+    assert_eq!(r.scratch[..8], 4u64.to_le_bytes());
+    for i in 0..2 {
+        let page = memfd::page(&r, allocation_file.resource, i).unwrap();
+        assert_eq!(r.scratch[i * 8 + 8..i * 8 + 16], page.to_le_bytes());
+    }
+    control(&mut r, 42, 1, wire::CLOSE, 0, 0).unwrap();
+    assert_eq!(control(&mut r, 42, 1, wire::SUBMIT, 8, 2), Err(EACCES));
+}
+
+fn native_worker() -> (Runtime, Word, Word) {
+    use nanami_uapi::alter::venus as wire;
+    use virtgpu::native::control;
     let mut r = runtime();
     r.managed[0].owner_pid = 42;
     assert_eq!(control(&mut r, 43, 1, wire::ATTACH, 0, 0), Err(EACCES));
@@ -226,25 +279,19 @@ fn native_venus_requires_the_launch_owner_sealed_blob_and_one_live_submission() 
     memfd::truncate(&mut r, file, 8192).unwrap();
     call(&mut r, worker, REGISTER, &mut registration).unwrap();
     assert_eq!(virtgpu::open(&mut r, 1, 0), Err(ENODEV));
-    let (cmd, reply) = control(&mut r, 42, 1, wire::ATTACH, 0, 0).unwrap();
-    assert!(cmd != 0 && reply != 0 && cmd != reply);
+    (r, worker, file.resource)
+}
+
+#[test]
+fn native_venus_failed_second_grant_revokes_the_first_and_closes_the_session() {
+    use nanami_uapi::alter::venus as wire;
+    use virtgpu::native::control;
+    let (mut r, _, memory) = native_worker();
+    let first = memfd::page(&r, memory, 0).unwrap();
+    REJECT_GPU_PAGE.set(memfd::page(&r, memory, 1).unwrap());
+    REVOKED_GPU_PAGE.set(0);
+    assert_eq!(control(&mut r, 42, 1, wire::ATTACH, 0, 0), Err(EIO));
+    REJECT_GPU_PAGE.set(0);
+    assert_eq!(REVOKED_GPU_PAGE.get(), first);
     assert_eq!(control(&mut r, 42, 1, wire::ATTACH, 0, 0), Err(EACCES));
-    for (n, seq) in [(0, 1), (1, 1), (4096, 1), (8, 0), (8, 2)] {
-        assert_eq!(control(&mut r, 42, 1, wire::SUBMIT, n, seq), Err(EINVAL));
-    }
-    r.scratch[8..16].copy_from_slice(&1234u64.to_le_bytes());
-    control(&mut r, 42, 1, wire::SUBMIT, 8, 1).unwrap();
-    r.scratch[8] = 0;
-    assert_eq!(control(&mut r, 42, 1, wire::SUBMIT, 8, 2), Err(EACCES));
-    assert_eq!(call(&mut r, worker, COMPLETE, &mut [1, 0]), Err(ENOENT));
-    let mut message = [0; 7];
-    call(&mut r, worker, RECEIVE, &mut message).unwrap();
-    assert_eq!((message[0], message[6]), (1, 1234));
-    assert_eq!(call(&mut r, worker, COMPLETE, &mut [2, 0]), Err(ENOENT));
-    call(&mut r, worker, COMPLETE, &mut [1, 0]).unwrap();
-    assert_eq!(r.scratch[..8], 2u64.to_le_bytes());
-    assert_eq!(call(&mut r, worker, COMPLETE, &mut [1, 0]), Err(ENOENT));
-    assert_eq!(control(&mut r, 42, 1, wire::SUBMIT, 8, 1), Err(EINVAL));
-    control(&mut r, 42, 1, wire::CLOSE, 0, 0).unwrap();
-    assert_eq!(control(&mut r, 42, 1, wire::SUBMIT, 8, 2), Err(EACCES));
 }

@@ -106,6 +106,7 @@ pub(super) fn ioctl(
                 let fd_at = address.checked_add(16 + size).ok_or(EFAULT)?;
                 let mut fd = [0; 4];
                 copyin_bytes(r, pid, fd_at, &mut fd)?;
+                queue.next_resource = nanami_uapi::alter::venus::RESOURCE;
                 queue.native = Some(native::register(
                     r,
                     id,
@@ -418,7 +419,7 @@ fn complete(r: &mut Runtime, pid: Word, address: Word, broker: &Rc<Broker>) -> R
     copyin_bytes(r, pid, address, &mut data)?;
     let token = wide(&data, 0);
     if broker.queue.borrow().native.is_some() {
-        return native::complete(r, broker, token, word(&data, 8) == 0);
+        return native::complete(r, pid, broker, token, word(&data, 8) == 0, word(&data, 12) as Word);
     }
     let (header, completion) = {
         let mut queue = broker.queue.borrow_mut();
@@ -489,21 +490,7 @@ fn install(
         render.rings = header.flags;
         return Ok(());
     }
-    let file = r.linux_file(pid, fd).ok_or(EBADF)?;
-    let mut view = match file.kind {
-        LinuxFileKind::MemoryFile => DmaBuf {
-            memory: file.resource,
-            offset: 0,
-            bytes: memfd::export_size(r, file)?,
-            writable: true,
-        },
-        LinuxFileKind::DmaBuf => dma_buf::view(r, file)?,
-        _ => return Err(EBADF),
-    };
-    if !view.writable || header.bytes > view.bytes as u64 {
-        return Err(EINVAL);
-    }
-    view.bytes = header.bytes as Word;
+    let view = exported_view(r, pid, fd, header.bytes)?;
     if render.resources.len() >= MAX_RESOURCES {
         return Err(ENOSPC);
     }
@@ -524,4 +511,23 @@ fn install(
     device.next_handle = next;
     device.buffers.insert(handle, Buffer { view, open: true });
     Ok(())
+}
+
+fn exported_view(r: &Runtime, pid: Word, fd: Word, bytes: u64) -> Result<DmaBuf, i32> {
+    let file = r.linux_file(pid, fd).ok_or(EBADF)?;
+    let mut view = match file.kind {
+        LinuxFileKind::MemoryFile => DmaBuf {
+            memory: file.resource,
+            offset: 0,
+            bytes: memfd::export_size(r, file)?,
+            writable: true,
+        },
+        LinuxFileKind::DmaBuf => dma_buf::view(r, file)?,
+        _ => return Err(EBADF),
+    };
+    if !view.writable || bytes > view.bytes as u64 {
+        return Err(EINVAL);
+    }
+    view.bytes = bytes as Word;
+    Ok(view)
 }

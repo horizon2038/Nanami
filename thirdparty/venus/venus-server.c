@@ -189,7 +189,9 @@ static int serve_native(int fd) {
                                                   6, "nanami")) return -1;
     int blob = -1;
     int rc = -1;
+    uint32_t last_resource = 0;
     if (create_blob(&stream, &blob)) goto finish;
+    last_resource = stream.resource;
     memcpy((uint8_t *)registration.caps + bytes, &blob, sizeof(blob));
     if (control(fd, REGISTER, &registration)) goto finish;
     for (;;) {
@@ -201,6 +203,18 @@ static int serve_native(int fd) {
         if (n != 1 || !(wait.revents & POLLIN) || control(fd, RECEIVE, &message)) break;
         if (message.req.context != stream.context) { errno = EPROTO; break; }
         if (message.req.op == CLOSE) { rc = 0; break; }
+        if (message.req.op == BLOB) {
+            if (!message.req.blob || !message.req.bytes ||
+                message.req.flags != VIRTGPU_BLOB_FLAG_USE_MAPPABLE ||
+                message.req.resource != last_resource + 1) { errno = EPROTO; break; }
+            int data_fd = -1;
+            int error = create_blob(&message.req, &data_fd);
+            if (!error) ++last_resource;
+            complete(fd, message.req.token, error, data_fd);
+            if (data_fd >= 0) close(data_fd);
+            if (error) break;
+            continue;
+        }
         if (message.req.op != SUBMIT || message.req.ring ||
             message.req.flags != VIRTGPU_EXECBUF_FENCE_FD_OUT) { errno = EPROTO; break; }
         dispatch(fd, &message.req, message.data, 0);
@@ -208,7 +222,7 @@ static int serve_native(int fd) {
 finish:
     if (blob >= 0) close(blob);
     virgl_renderer_context_destroy(stream.context);
-    if (blob >= 0) virgl_renderer_resource_unref(stream.resource);
+    while (last_resource) virgl_renderer_resource_unref(last_resource--);
     return rc;
 }
 

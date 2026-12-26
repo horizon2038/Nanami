@@ -460,7 +460,12 @@ with (logs / "qemu.log").open("w") as diagnostics:
                     serial.read_text(errors="replace")[start:])
                 if not metrics:
                     raise RuntimeError("Missing native Venus timing samples")
-                print(device[0].strip(), metrics[0].strip(), flush=True)
+                transfer = re.search(
+                    r"\[ *native\.venus\] family=\d+ verified=65536 map-ns=[1-9]\d* submit-wait-ns=[1-9]\d*\n",
+                    serial.read_text(errors="replace")[start:])
+                if not transfer:
+                    raise RuntimeError("Native Vulkan coherent transfer did not complete")
+                print(device[0].strip(), metrics[0].strip(), transfer[0].strip(), flush=True)
             exited = wait_for(guest_exit)
             if exited[1] != "0":
                 raise RuntimeError(f"{program} exited with status {exited[1]}")

@@ -967,3 +967,44 @@ readiness passed all 226 cases together. The codec currently probes
 Vulkan discovery through a native process. The Linux worker continues
 to supply virglrenderer and **software** rendering. A general-purpose
 native Vulkan API, queue work and Nanami WSI remain open.
+
+Three KVM boots per CPU count with profiling disabled gave the following
+total latencies in milliseconds. The four-command batch is an amortized
+comparison for independent reads. The results do not imply that a
+single Vulkan query can be deferred across synchronization boundaries.
+
+| vCPUs | 64 individual waits | 16 waits for 64 reads | median speedup |
+| --- | --- | --- | --- |
+| 1 | 33.746, 29.689, 30.433 | 9.729, 7.908, 7.905 | 3.85× |
+| 4 | 71.546, 116.216, 64.035 | 17.723, 27.900, 15.096 | 4.04× |
+
+Single-stream latency remains higher on four CPUs. Linux atomic KMS
+passed with independent triangle capture and worker and client exit 0
+on 1 and 4 vCPUs. The 1-vCPU log confirmed MSI-X. In three 4-vCPU
+attempts, concurrent ext2 output split the MSI-X enable record, so the
+separate MSI-X assertion timed out before invocation of the client.
+No interrupt claim is based on those interleaved records.
+
+### Native Vulkan queue and coherent transfer
+
+The next build selects a graphics/compute queue family, a compatible
+host-visible coherent memory type and a queue timeline. It exports
+a bound VkDeviceMemory through a renderer blob into per-page aliases.
+The queue records a distinct fill per page followed by a host-read
+barrier. A Vulkan fence must signal, then all 65536 bytes must match.
+A host protocol test checked invalid lengths and IDs, two actual page
+indices in the fixture, and reuse of the ordered completion protocol.
+
+KVM passed on both CPU counts with llvmpipe LLVM 21.1.8. The native
+process read back all 65536 bytes after queue submission and fence
+completion, then the worker exited successfully.
+
+| vCPUs | Export and map | Submit through fence | Checked bytes |
+| --- | --- | --- | --- |
+| 1 | 420460 ns | 904640 ns | 65536 |
+| 4 | 950360 ns | 2380640 ns | 65536 |
+
+These are single samples, including IPC and renderer scheduling.
+They measure neither GPU bandwidth nor Intel execution. The 227 Linux
+readiness cases passed, including an injected failure during the second
+initial mapping that checks revocation of the first grant.

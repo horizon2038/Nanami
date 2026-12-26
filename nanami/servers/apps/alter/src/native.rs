@@ -23,6 +23,10 @@ struct Report {
     samples: u32,
     single_ns: u64,
     batched_ns: u64,
+    family: u32,
+    verified: u32,
+    map_ns: u64,
+    submit_ns: u64,
 }
 
 extern "C" {
@@ -40,6 +44,7 @@ struct Connection<'a> {
     timer: Word,
     sender: Sender<'a>,
     reply: &'a [AtomicU32],
+    pages: [Word; wire::MAX_EXPORT_PAGES],
 }
 
 fn request(
@@ -83,10 +88,8 @@ impl Connection<'_> {
         {
             return Err(RequestError::InvalidArgument);
         }
-        self.token = self.token.checked_add(1).ok_or(RequestError::Protocol)?;
         // This launcher's argument block has already been consumed.
         let base = self.launcher.shm;
-        let status = unsafe { &*(base as *const AtomicU64) };
         unsafe {
             core::ptr::copy_nonoverlapping(
                 commands.as_ptr(),
@@ -94,8 +97,14 @@ impl Connection<'_> {
                 commands.len(),
             );
         }
+        self.submit(wire::SUBMIT, bytes)
+    }
+
+    fn submit(&mut self, operation: Word, bytes: Word) -> Result<(), RequestError> {
+        self.token = self.token.checked_add(1).ok_or(RequestError::Protocol)?;
+        let status = unsafe { &*(self.launcher.shm as *const AtomicU64) };
         status.store(0, Ordering::Release);
-        request(self.launcher, self.pid, wire::SUBMIT, bytes, self.token)?;
+        request(self.launcher, self.pid, operation, bytes, self.token)?;
         loop {
             wake()?;
             let done = status.load(Ordering::Acquire);
@@ -111,6 +120,40 @@ impl Connection<'_> {
             return Ok(());
         }
     }
+}
+
+// Host-coherent Vulkan memory can be scattered. Retain only the page
+// aliases issued by the supervisor for this allocation.
+#[no_mangle]
+extern "C" fn nn_venus_map(c: &mut Connection<'_>, id: u64, bytes: Word) -> i32 {
+    let count = bytes / wire::PAGE;
+    if id == 0
+        || count == 0
+        || count > c.pages.len()
+        || bytes % wire::PAGE != 0
+        || c.pages[0] != 0
+        || wire::CONTROL_OFFSET + count * 8 > c.launcher.shm_size
+    {
+        return -1;
+    }
+    let base = (c.launcher.shm + wire::CONTROL_OFFSET) as *const AtomicU64;
+    unsafe { &*base }.store(id, Ordering::Release);
+    if c.submit(wire::EXPORT, bytes).is_err() {
+        return -1;
+    }
+    for (i, slot) in c.pages[..count].iter_mut().enumerate() {
+        let address = unsafe { &*base.add(i) }.load(Ordering::Relaxed) as Word;
+        if address == 0 || address % wire::PAGE != 0 {
+            return -1;
+        }
+        *slot = address;
+    }
+    0
+}
+
+#[no_mangle]
+extern "C" fn nn_venus_page(c: &Connection<'_>, index: Word) -> *mut u32 {
+    c.pages.get(index).copied().unwrap_or(0) as *mut u32
 }
 
 #[no_mangle]
@@ -204,6 +247,7 @@ fn run(
         token: 0,
         sender: Sender::attach(words(ring, channel::DATA + wire::RING_BYTES))?,
         reply: words(reply, wire::PAGE),
+        pages: [0; wire::MAX_EXPORT_PAGES],
     };
     let mut report = Report {
         version: 0,
@@ -215,9 +259,22 @@ fn run(
         samples: 0,
         single_ns: 0,
         batched_ns: 0,
+        family: 0,
+        verified: 0,
+        map_ns: 0,
+        submit_ns: 0,
     };
     let stage =
         unsafe { nn_venus_probe((&raw mut connection).cast(), wire::RESOURCE, &mut report) };
+    let mut release_error = None;
+    for &address in connection.pages.iter().take_while(|&&a| a != 0) {
+        if let Err(error) = rt::request_mapping_release(address, wire::PAGE) {
+            release_error = Some(error);
+        }
+    }
+    if let Some(error) = release_error {
+        return Err(error);
+    }
     if stage != 0 {
         rt::println!(
             "[native.venus] codec stage={} token={} tail={}",
@@ -277,6 +334,8 @@ pub(super) fn probe(launcher: &AlterClient, pid: Word) -> Result<(), RequestErro
         report.single_ns,
         report.batched_ns
     );
+    rt::println!("[native.venus] family={} verified={} map-ns={} submit-wait-ns={}",
+        report.family, report.verified, report.map_ns, report.submit_ns);
     rt::println!("[native.venus] PASS renderer={} version={:#x} api={:#x} vendor={:#x} device={:#x} type={} name={}",
         pid,report.version,report.api,report.vendor,report.device,report.kind,name);
     Ok(())

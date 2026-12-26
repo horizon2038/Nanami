@@ -83,7 +83,12 @@ fn attach(r: &mut Runtime, owner: Word, pid: Word, session: Word) -> Result<(Wor
     let share = |address| {
         nanami_runtime::request_mapping_share(owner, address, wire::PAGE).map_err(|_| EIO)
     };
-    let pair = (share(command)?, share(reply)?);
+    let command_alias = share(command)?;
+    let reply_alias = share(reply).map_err(|e| {
+        let _ = nanami_runtime::request_process_mapping_release(owner, command_alias, wire::PAGE);
+        e
+    })?;
+    let pair = (command_alias, reply_alias);
     native.attached = true;
     native.closed = false;
     Ok(pair)
@@ -116,42 +121,65 @@ pub(crate) fn control(
     let mut q = broker.queue.borrow_mut();
     let queue = &mut *q;
     let native = queue.native.as_mut().ok_or(ENODEV)?;
-    if !native.attached || native.owner != owner || native.closed || native.submitted {
+    if !native.attached || native.owner != owner || native.closed || native.submitted.is_some() {
         return Err(EACCES);
     }
     if operation == wire::CLOSE && bytes == 0 && sequence == 0 {
         native.closed = true;
         queue.retire(CLOSE, wire::CONTEXT, 0);
     } else {
-        if operation != wire::SUBMIT
-            || bytes == 0
-            || bytes > wire::MAX_CONTROL
-            || bytes & 3 != 0
-            || bytes > size - wire::CONTROL_OFFSET
+        if bytes == 0
             || sequence == 0
             || sequence > Word::MAX / 2
             || sequence as u64 != queue.next_token + 1
         {
             return Err(EINVAL);
         }
-        // Snapshot exactly once. Do not retain a slice of client-writable memory.
-        let mut command = alloc::vec![0u8; bytes];
-        for (i, dst) in command.iter_mut().enumerate() {
-            *dst = unsafe {
-                core::ptr::read_volatile((address + wire::CONTROL_OFFSET + i) as *const u8)
-            };
-        }
-        native.submitted = true;
+        let mut header = Header {
+            token: sequence as u64,
+            context: wire::CONTEXT,
+            ..Header::default()
+        };
+        let available = size - wire::CONTROL_OFFSET;
+        let payload = address + wire::CONTROL_OFFSET;
+        let command = match operation {
+            wire::SUBMIT if bytes <= wire::MAX_CONTROL && bytes & 3 == 0 && bytes <= available => {
+                // Snapshot exactly once. Never retain a client-writable slice.
+                let mut command = alloc::vec![0u8; bytes];
+                for (i, dst) in command.iter_mut().enumerate() {
+                    *dst = unsafe { core::ptr::read_volatile((payload + i) as *const u8) };
+                }
+                header.op = SUBMIT;
+                header.flags = FENCE_OUT;
+                header.length = bytes as u32;
+                command
+            }
+            wire::EXPORT
+                if bytes % wire::PAGE == 0
+                    && bytes / wire::PAGE <= wire::MAX_EXPORT_PAGES
+                    && bytes / wire::PAGE <= available / 8 =>
+            {
+                let id = unsafe { &*(payload as *const AtomicU64) }.load(Ordering::Acquire);
+                if id == 0 {
+                    return Err(EINVAL);
+                }
+                if queue.next_resource as usize >= MAX_RESOURCES {
+                    return Err(ENOSPC);
+                }
+                queue.next_resource += 1;
+                header.op = BLOB;
+                header.resource = queue.next_resource;
+                header.flags = 1; // VIRTGPU_BLOB_FLAG_USE_MAPPABLE
+                header.blob = id;
+                header.bytes = bytes as u64;
+                Vec::new()
+            }
+            _ => return Err(EINVAL),
+        };
+        native.submitted = Some(header);
         queue.next_token = sequence as u64;
         queue.jobs.push_back(Job {
-            header: Header {
-                token: sequence as u64,
-                op: SUBMIT,
-                context: wire::CONTEXT,
-                flags: FENCE_OUT,
-                length: bytes as u32,
-                ..Header::default()
-            },
+            header,
             command,
             completion: None,
         });
@@ -160,23 +188,74 @@ pub(crate) fn control(
     Ok((0, 0))
 }
 
-pub(super) fn complete(r: &Runtime, broker: &Broker, token: u64, ok: bool) -> Result<(), i32> {
+fn export_pages(
+    r: &Runtime,
+    pid: Word,
+    native: &Native,
+    header: Header,
+    fd: Word,
+    address: Word,
+    bytes: Word,
+) -> Result<(), i32> {
+    let view = exported_view(r, pid, fd, header.bytes)?;
+    let pages = view.bytes / wire::PAGE;
+    if view.memory == native.memory
+        || view.offset % wire::PAGE != 0
+        || pages > (bytes - wire::CONTROL_OFFSET) / 8
+    {
+        return Err(EINVAL);
+    }
+    // The receiver owns completed aliases. Keep rollback addresses private
+    // until all the mappings have succeeded, even if its control block changes.
+    let mut aliases = Vec::with_capacity(pages);
+    for i in 0..pages {
+        let alias = memfd::page(r, view.memory, view.offset / wire::PAGE + i).and_then(|page| {
+            nanami_runtime::request_mapping_share(native.owner, page, wire::PAGE).map_err(|_| EIO)
+        });
+        match alias {
+            Ok(a) => aliases.push(a),
+            Err(e) => {
+                for a in aliases {
+                    let _ = nanami_runtime::request_process_mapping_release(
+                        native.owner,
+                        a,
+                        wire::PAGE,
+                    );
+                }
+                return Err(e);
+            }
+        }
+    }
+    for (i, a) in aliases.into_iter().enumerate() {
+        let ptr = (address + wire::CONTROL_OFFSET + i * 8) as *const AtomicU64;
+        unsafe { &*ptr }.store(a as u64, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+pub(super) fn complete(
+    r: &Runtime,
+    pid: Word,
+    broker: &Broker,
+    token: u64,
+    mut ok: bool,
+    fd: Word,
+) -> Result<(), i32> {
     let mut queue = broker.queue.borrow_mut();
     if !queue.jobs.is_empty() || queue.next_token != token {
         return Err(ENOENT);
     }
     let native = queue.native.as_mut().ok_or(ENODEV)?;
-    if !native.submitted {
-        return Err(ENOENT);
-    }
-    native.submitted = false;
-    native.closed = !ok;
+    let header = native.submitted.take().ok_or(ENOENT)?;
     let (address, bytes) = r.client_memory(native.owner).ok_or(ESRCH)?;
     if address == 0 || address & 7 != 0 || bytes < wire::CONTROL_OFFSET {
         return Err(EFAULT);
     }
-    // The first word of the owner's control mapping carries the fence
-    // sequence and the failure bit. The notification alone proves nothing.
+    if ok && header.op == BLOB {
+        ok = export_pages(r, pid, native, header, fd, address, bytes).is_ok();
+    }
+    native.closed = !ok;
+    // Release-publish every page address before reporting the token.
     unsafe { &*(address as *const AtomicU64) }
         .store((token << 1) | u64::from(!ok), Ordering::Release);
     wake(native.session)

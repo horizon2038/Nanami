@@ -102,7 +102,7 @@ pub struct Native {
     pub session: Word,
     pub owner: Word,
     pub attached: bool,
-    pub submitted: bool,
+    pub submitted: Option<Header>,
     pub closed: bool,
 }
 

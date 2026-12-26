@@ -295,6 +295,11 @@ impl Scanout {
         }
     }
 
+    pub fn vblank_counter(&self) -> Result<u32, RequestError> {
+        self.ensure_healthy()?;
+        Ok(gen9::frame(&self.hardware, self.mode))
+    }
+
     pub fn capabilities(&self) -> Word {
         use nanami_client::gfx::*;
         let mut flags = DISPLAY_CAP_NATIVE_SCANOUT

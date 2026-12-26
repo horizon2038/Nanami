@@ -895,3 +895,18 @@ python3 tests/alter-linux/qemu-smoke.py --image "$image" --accel kvm \
 
 Repeat with one vCPU. For the CPU compositor control, build without
 `NANAMI_HONOKA_VULKAN_ICD` and omit `--expect-honoka-vulkan`.
+
+### Physical frame counter
+
+On a machine using the native Intel driver, run `nanami-info display
+--vblank`. The command observes progress for one initial partial period
+and 16 intervals. It reports the initial and final wrapping 32-bit
+sequences, actual frame count (including any skipped frames) and the
+elapsed monotonic time. The client sleeps between unchanged samples.
+Treat a stopped pipe as a failure. These samples give an average period
+and cannot measure the exact start of blanking or interrupt latency.
+
+QEMU smoke tests with both `--gpu-resources` and
+`--expect-display-transactions` require an unsupported report for the
+VirtIO and framebuffer providers. A virtual timer or commit sequence
+must never pass this check as a physical vblank event.

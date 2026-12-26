@@ -922,6 +922,14 @@ with (logs / "qemu.log").open("w") as diagnostics:
             reorder.assert_reordered()
         if args.gpu_resources:
             start = len(serial.read_text(errors="replace"))
+            if args.expect_display_transactions:
+                # Both QEMU adapters here lack a physical frame counter.
+                type_command("nanami-info display --vblank")
+                vblank = wait_for(lambda text: re.search(
+                    r"\[ *display\.vblank\] (unsupported|first=)", text[start:]))
+                if vblank[1] != "unsupported":
+                    raise RuntimeError("Virtual display reported a hardware vblank")
+                print(f"PASS no physical vblank on {kind} (smp={args.smp})", flush=True)
             type_command("nanami-info display --resources")
             metric = wait_for(lambda text: re.search(
                 r"\[\s*gpu\.resources\] PASS samples=\d+ local-clock=(?:true|false) mean-ns=\[(?:\d+, ){5}\d+\]",

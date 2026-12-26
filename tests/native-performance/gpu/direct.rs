@@ -163,3 +163,28 @@ fn direct_requires_a_real_gpu_address_and_matching_layout() {
     display.detach_scanout(good).unwrap();
     display.release_surface(good).unwrap();
 }
+
+#[test]
+fn physical_counter_does_not_require_a_flip_or_a_lease() {
+    reset();
+    let mut display = scanout();
+    let mut shared = Shared { owner: 9 };
+    let mut gpu = adapter::Adapter {
+        display: &mut display,
+        shared: &mut shared,
+    };
+    let mut service = gpu_provider::Service::default();
+    assert_ne!(gpu.display().unwrap().info.features & VBLANK, 0);
+    let mut sample = |args| service.request(42, WAIT_VBLANK, args, &mut gpu);
+    assert!(sample([0; 4]).is_err());
+    assert!(sample([VERSION, 1, 0, 0]).is_err());
+    for frame in [u32::MAX, 0, 0, 5] {
+        MODEL.with_borrow_mut(|m| m.mmio[FRAME / 4] = frame);
+        assert_eq!(sample([VERSION, 0, 0, 0]), Ok((frame as Word, 0)));
+    }
+    assert_eq!(shared.owner, 9);
+    MODEL.with_borrow(|m| {
+        assert_eq!(m.sleeps, [40]);
+        assert_eq!(m.mmio[SURFACE / 4], 0);
+    });
+}

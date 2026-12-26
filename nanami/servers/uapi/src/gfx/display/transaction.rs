@@ -10,6 +10,8 @@ pub const IMPORT_IMAGE: Word = 0x5013;
 pub const RELEASE_IMAGE: Word = 0x5014;
 pub const TEST_COMMIT: Word = 0x5015;
 pub const COMMIT: Word = 0x5016;
+/// One hardware sample per request. [VERSION, 0, 0, 0] returns
+/// [wrapping 32-bit pipe sequence, 0]. Waiters park on the client.
 pub const WAIT_VBLANK: Word = 0x5017;
 // Opt in explicitly. COMMIT always releases its source before reply.
 // SCANOUT pins the new complete image and retires the previous point.
@@ -21,6 +23,7 @@ pub const FRAMEBUFFER: u8 = 1;
 pub const NATIVE: u8 = 2;
 pub const VIRTUAL: u8 = 3;
 pub const PAGE_FLIP: u64 = 1 << 1;
+pub const VBLANK: u64 = 1 << 3;
 pub const DIRECT_SCANOUT: u64 = 1 << 4;
 pub const DAMAGE_TRACKING: u64 = 1 << 6;
 pub const MAX_DAMAGE: usize = 3;

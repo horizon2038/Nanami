@@ -31,6 +31,11 @@ pub trait Backend {
     fn display(&self) -> Result<Display, RequestError> {
         Err(RequestError::Unsupported)
     }
+    /// Sample a free-running physical pipe. Never synthesize a tick
+    /// from a completed transaction or a timer.
+    fn vblank_counter(&self) -> Result<u32, RequestError> {
+        Err(RequestError::Unsupported)
+    }
     fn supported(&self) -> Word {
         CAP_ALL
     }

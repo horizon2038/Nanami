@@ -74,6 +74,9 @@ impl Service {
         let display = backend.display()?;
         match code {
             GET_DISPLAY_INFO if args == [VERSION, 0, 0, 0] => Ok(display.info.words()),
+            WAIT_VBLANK if args == [VERSION, 0, 0, 0] && display.info.features & VBLANK != 0 => {
+                Ok((backend.vblank_counter()? as Word, 0))
+            }
             GET_DISPLAY_INFO | WAIT_VBLANK => Err(RequestError::Unsupported),
             ENUMERATE_MODES | GET_SUPPORTED_FORMATS => {
                 if args[1..] != [0; 3] {

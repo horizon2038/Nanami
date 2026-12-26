@@ -3413,3 +3413,48 @@ the test intervals, including terminal and focus changes.
 Control release without the Vulkan worker passed the same five-window
 captured pixel checks on 1 and 4 vCPUs, including the updated border
 and interior. Neither control uses a physical Intel GPU.
+
+Additional CPU compositor checks with Linux Venus passed KMS and GBM
+(including cursor restoration), DRI3 Vulkan streaming and X11 Zink
+OpenGL on four vCPUs. X11 Vulkan passed on one. The Xfce run on four
+vCPUs displayed the correct triangle and exited vk-check, xfdesktop,
+xfwm4 and xfce4-session with status zero. dbus-run-session exited,
+then xfce4-panel received SIGHUP before its normal exit. The process
+check correctly failed. Investigate teardown order with syscall traces
+and keep the successful leader exit requirement.
+
+### Physical pipe observation
+
+Expose the existing Intel frame count through WAIT_VBLANK. The
+[Linux G4X+ counter reader](https://codebrowser.dev/linux/linux/drivers/gpu/drm/i915/display/intel_vblank.c.html#127)
+also uses PIPE_FRMCOUNT_G4X for vblank sequencing. The Intel path
+already verifies that the active pipe advances during startup. Read
+the wrapping 32-bit register per sample while the provider is healthy.
+Zero is a valid hardware value. Each transaction is nonblocking.
+Bound waiting at the client, accept forward progress within half the
+counter range, and return an error on backward jumps. A waiter needs
+no presentation lease. This observes counter changes, without claiming
+an interrupt timestamp or reporting virtual refreshes as physical.
+
+The 21 host suites passed 846 checks with nine opt-in skips. The MMIO
+model covered frame wrap and unchanged counters, and the client tests
+covered parking with an intervening display request, a sleep error,
+counter jumps, skipped frames and a stopped pipe. No physical proof
+is possible with the two available display adapters. The release boot
+reported physical vblank unsupported in all four QEMU runs. Resource
+and interprocess channel tests also passed. These CPU-only ping-pong
+means include scheduling and notifications, after one warm-up, over
+64 exchanges in each direction pair.
+
+| Display | vCPUs | 1 word ns | 64 words ns |
+| --- | ---: | ---: | ---: |
+| VGA framebuffer | 1 | 1715 | 2560 |
+| VGA framebuffer | 4 | 101491 | 91307 |
+| VirtIO | 1 | 1954 | 3301 |
+| VirtIO | 4 | 67757 | 70814 |
+
+This reproduces the SMP latency increase without an ICD, command
+submission or display traffic in the measured operation. With four
+vCPUs a larger payload had little impact compared with the scheduling
+and notification overhead. This is a one-run observation per cell on
+the WSL2 host above. It does not establish causality.

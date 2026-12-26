@@ -19,6 +19,7 @@ impl Backend for Adapter<'_> {
                 max_damage: MAX_DAMAGE as u8,
                 features: DAMAGE_TRACKING
                     | PAGE_FLIP
+                    | VBLANK
                     | if self.display.direct_available() {
                         DIRECT_SCANOUT
                     } else {
@@ -28,6 +29,9 @@ impl Backend for Adapter<'_> {
             layout,
             owner: self.shared.owner,
         })
+    }
+    fn vblank_counter(&self) -> Result<u32, RequestError> {
+        self.display.vblank_counter()
     }
     fn owner_alive(&mut self, owner: Word) -> Result<bool, RequestError> {
         nanami_runtime::request_process_alive(owner)

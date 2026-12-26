@@ -13,6 +13,46 @@ pub fn info(port: Word) -> Result<DisplayInfo, RequestError> {
     DisplayInfo::decode(a, b).ok_or(RequestError::Protocol)
 }
 
+/// Counter of the active display pipe, unrelated to commit serials.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VBlankEvent {
+    pub sequence: u32,
+}
+
+pub fn vblank(port: Word) -> Result<VBlankEvent, RequestError> {
+    let (sequence, reserved) = request(port, WAIT_VBLANK, [VERSION, 0, 0, 0], 2)?;
+    if sequence > u32::MAX as Word || reserved != 0 {
+        return Err(RequestError::Protocol);
+    }
+    Ok(VBlankEvent {
+        sequence: sequence as u32,
+    })
+}
+
+/// Complete immediately if a frame elapsed since the caller's sample.
+/// Otherwise park outside the display service. The caller supplies the
+/// sleeping primitive and a limit so a stopped pipe cannot stall it.
+/// Samples must be on the same pipe and less than 2^31 frames apart.
+pub fn wait_vblank(
+    port: Word,
+    after: VBlankEvent,
+    mut sleeps: usize,
+    mut park: impl FnMut() -> Result<(), RequestError>,
+) -> Result<Option<VBlankEvent>, RequestError> {
+    loop {
+        let current = vblank(port)?;
+        match current.sequence.wrapping_sub(after.sequence) {
+            0 if sleeps == 0 => return Ok(None),
+            0 => {
+                sleeps -= 1;
+                park()?;
+            }
+            1..=0x7fff_ffff => return Ok(Some(current)),
+            _ => return Err(RequestError::Protocol),
+        }
+    }
+}
+
 pub fn mode(port: Word, index: u32) -> Result<Option<Mode>, RequestError> {
     let (a, b) = request(port, ENUMERATE_MODES, [index as Word, 0, 0, 0], 2)?;
     if (a, b) == (0, 0) {

@@ -134,3 +134,55 @@ pub fn run(port: Word, timer: Word, text: &mut impl Write) -> Result<(), Request
         }
     }
 }
+
+/// Measure the time between observed hardware counter advances. The
+/// timer bounds polling and measures elapsed time, never supplies ticks.
+pub fn vblank(port: Word, timer: Word, text: &mut impl Write) -> Result<(), RequestError> {
+    use nanami_client::{gpu::display, timer as clock};
+    let mut reader = MonotonicReader::new();
+    reader.sample(timer)?;
+    nanami_runtime::request_notification_port_create(
+        SLOT_DELAY_NOTIFICATION,
+        clock::TIMER_NOTIFICATION_IDENTIFIER_BIT,
+    )?;
+    let next = |event| {
+        display::wait_vblank(port, event, 200, || {
+            clock::timer_service_sleep_on_notification_milliseconds(
+                timer,
+                1,
+                SLOT_DELAY_NOTIFICATION,
+            )
+        })?
+        .ok_or(RequestError::Transport)
+    };
+    // Discard the initial partial period.
+    let first = next(display::vblank(port)?)?;
+    let (start, hz) = reader.sample(timer)?;
+    let mut last = first;
+    let mut frames = 0u64;
+    for _ in 0..SAMPLES {
+        let event = next(last)?;
+        frames += event.sequence.wrapping_sub(last.sequence) as u64;
+        last = event;
+    }
+    let (end, end_hz) = reader.sample(timer)?;
+    if hz == 0 || hz != end_hz || end <= start {
+        return Err(RequestError::Protocol);
+    }
+    let elapsed = (end - start) as u128 * 1_000_000_000 / hz as u128;
+    nanami_runtime::println!(
+        "[display.vblank] first={} last={} samples={} frames={} elapsed-ns={}",
+        first.sequence,
+        last.sequence,
+        SAMPLES,
+        frames,
+        elapsed
+    );
+    let _ = writeln!(
+        text,
+        "  Hardware vblank, {} frames in {} us",
+        frames,
+        elapsed / 1000
+    );
+    Ok(())
+}

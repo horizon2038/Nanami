@@ -1,6 +1,7 @@
 #![allow(dead_code, unused_attributes)]
 extern crate self as nanami_client;
 extern crate self as nanami_runtime;
+pub use std::println;
 pub type Word = usize;
 pub use nanami_uapi::RequestError;
 pub const OS_RESPONSE_OK: Word = 0;
@@ -39,6 +40,9 @@ pub mod timer {
                 Some((slot, TIMER_NOTIFICATION_IDENTIFIER_BIT))
             );
             fake.private_sleeps += 1;
+            if let Some(frame) = &mut fake.pipe {
+                *frame = frame.wrapping_add(fake.frames_per_park);
+            }
         });
         Ok(())
     }
@@ -534,3 +538,72 @@ pub use resources::{ipc, request_notification_port_copy};
 
 #[path = "gpu/channel.rs"]
 mod channel;
+
+#[test]
+fn vblank_wait_yields_without_owning_the_display_and_handles_wrap() {
+    use display::{vblank, wait_vblank, VBlankEvent};
+    mock::reset();
+    assert_eq!(display::info(20).unwrap().features & display::VBLANK, 0);
+    assert!(vblank(20).is_err());
+    mock::FAKE.with_borrow_mut(|f| {
+        f.display_owner = 31;
+        f.pipe = Some(u32::MAX - 1);
+    });
+    let start = vblank(20).unwrap();
+    let mut parks = 0;
+    let event = wait_vblank(20, start, 3, || {
+        // Another request must complete while the first task waits.
+        assert_ne!(display::info(20)?.features & display::VBLANK, 0);
+        parks += 1;
+        if parks == 2 {
+            mock::FAKE.with_borrow_mut(|f| f.pipe = Some(0));
+        }
+        Ok(())
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(parks, 2);
+    assert_eq!(event.sequence, 0);
+    assert_eq!(
+        wait_vblank(20, start, 0, || unreachable!()),
+        Ok(Some(event))
+    );
+    assert_eq!(
+        wait_vblank(20, event, 2, || {
+            parks += 1;
+            Ok(())
+        }),
+        Ok(None)
+    );
+    assert_eq!(parks, 4);
+    assert_eq!(
+        wait_vblank(20, event, 1, || Err(RequestError::Transport)),
+        Err(RequestError::Transport)
+    );
+    assert_eq!(
+        wait_vblank(20, VBlankEvent { sequence: 1 }, 1, || unreachable!()),
+        Err(RequestError::Protocol)
+    );
+}
+
+#[test]
+fn vblank_benchmark_counts_skips_and_fails_on_stopped_pipe() {
+    mock::reset();
+    mock::FAKE.with_borrow_mut(|f| {
+        f.pipe = Some(u32::MAX - 3);
+        f.frames_per_park = 2;
+    });
+    let mut report = String::new();
+    display_bench::vblank(20, 24, &mut report).unwrap();
+    assert!(report.contains("32 frames in 1000 us"));
+    mock::FAKE.with_borrow(|f| assert_eq!(f.private_sleeps, 17));
+    mock::reset();
+    mock::FAKE.with_borrow_mut(|f| f.pipe = Some(7));
+    report.clear();
+    assert_eq!(
+        display_bench::vblank(20, 24, &mut report),
+        Err(RequestError::Transport)
+    );
+    assert!(report.is_empty());
+    mock::FAKE.with_borrow(|f| assert_eq!(f.private_sleeps, 200));
+}

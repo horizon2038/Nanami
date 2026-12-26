@@ -29,6 +29,8 @@ pub struct Fake {
     pub display_layout: Option<Layout>,
     pub display_owner: Word,
     pub direct: bool,
+    pub pipe: Option<u32>,
+    pub frames_per_park: u32,
     pub scanout: Option<Word>,
     pub scanout_address: Word,
     pub scanout_writes: Vec<Rect>,
@@ -106,13 +108,18 @@ impl Backend for Fake {
                 } else {
                     1
                 },
-                features: DAMAGE_TRACKING | if self.direct { DIRECT_SCANOUT } else { 0 },
+                features: DAMAGE_TRACKING
+                    | if self.direct { DIRECT_SCANOUT } else { 0 }
+                    | if self.pipe.is_some() { VBLANK } else { 0 },
             },
             layout: self
                 .display_layout
                 .unwrap_or_else(|| Layout::new(80, 40, 384).unwrap()),
             owner: self.display_owner,
         })
+    }
+    fn vblank_counter(&self) -> Result<u32, RequestError> {
+        self.pipe.ok_or(RequestError::Unsupported)
     }
     fn allocate_scanout(&mut self, owner: Word, layout: Layout) -> Result<provider::Allocation, RequestError> {
         if self.no_scanout_memory {
@@ -225,7 +232,7 @@ impl Fake {
 pub fn call(code: Word, args: [Word; 4], words: u8) -> Result<(Word, Word, Word), RequestError> {
     use nanami_uapi::gfx::display::transaction::*;
     let expected = match code {
-        GET_DISPLAY_INFO | ENUMERATE_MODES | GET_SUPPORTED_FORMATS | RELEASE_IMAGE | TEST_SCANOUT => 2,
+        GET_DISPLAY_INFO | WAIT_VBLANK | ENUMERATE_MODES | GET_SUPPORTED_FORMATS | RELEASE_IMAGE | TEST_SCANOUT => 2,
         SCANOUT => if args[1..] == [0; 3] { 2 } else { 5 },
         IMPORT_IMAGE | TEST_COMMIT | COMMIT => 5,
         resource::GET_PROTOCOL_INFO | resource::OPEN_SESSION | resource::CLOSE_SESSION => 2,

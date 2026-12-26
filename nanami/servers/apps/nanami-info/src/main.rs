@@ -48,7 +48,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         }
         _ => {
             let _ = text.write_str("usage: nanami-info memory|process|smp|platform|display|storage\n");
-            let _ = text.write_str("       nanami-info display --bench|--resources|--layers\n");
+            let _ = text.write_str("       nanami-info display --bench|--resources|--layers|--vblank\n");
             let _ = text.write_str("       nanami-info display --profile start|stop|vulkan\n");
         }
     }
@@ -164,7 +164,17 @@ fn write_display_info(text: &mut FixedText) {
                         display.features & gpu::display::DIRECT_SCANOUT != 0);
                 }
             }
-            if nanami_runtime::process_arg(2) == Some(b"--layers") {
+            if nanami_runtime::process_arg(2) == Some(b"--vblank") {
+                if capabilities & gfx::DISPLAY_CAP_TRANSACTIONS == 0
+                    || gpu::display::info(port)?.features & gpu::display::VBLANK == 0
+                {
+                    nanami_runtime::println!("[display.vblank] unsupported");
+                    return Err(nanami_runtime::RequestError::Unsupported);
+                }
+                registry::connect_timer_service(SLOT_TIMER_SERVICE)?;
+                let timer = nanami_runtime::ipc::process_slot_descriptor(SLOT_TIMER_SERVICE);
+                display_bench::vblank(port, timer, text)?;
+            } else if nanami_runtime::process_arg(2) == Some(b"--layers") {
                 if let Err(e) = layers::run(port) {
                     nanami_runtime::println!("[honoka.layers] failed {}",e);
                     return Err(e);

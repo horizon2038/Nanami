@@ -21,13 +21,53 @@ _Static_assert(sizeof(struct point) == 16, "point layout");
 typedef int (*observer)(int, uint64_t, uint64_t, uint32_t, uint32_t,
                         const struct drm_i915_gem_exec_object2 *, const struct span *, size_t,
                         const struct point *, size_t);
+typedef void (*allocator)(int, uint32_t, uint64_t, uint64_t);
 static observer live;
+static allocator created;
+typedef void (*mapper)(uint32_t);
+static mapper mapped;
 
 __attribute__((visibility("default")))
-void nanami_observe_mesa(observer callback);
-void nanami_observe_mesa(observer callback)
+void nanami_observe_mesa(observer callback, allocator create, mapper map);
+void nanami_observe_mesa(observer callback, allocator create, mapper map)
 {
     live = callback;
+    created = create;
+    mapped = map;
+}
+
+// Register the storage before the ICD receives a new handle. Both CPU
+// mappings use the same memfd range in this host-only integration.
+static int record_create(int fd, unsigned long request, void *arg)
+{
+    bool ext = _IOC_NR(request) == DRM_COMMAND_BASE + DRM_I915_GEM_CREATE_EXT;
+    int ret = ext ? i915_ioctl_gem_create_ext(fd, request, arg)
+                  : i915_ioctl_gem_create(fd, request, arg);
+    if (ret || !created)
+        return ret;
+    uint32_t handle = ext ? ((struct drm_i915_gem_create_ext *)arg)->handle
+                          : ((struct drm_i915_gem_create *)arg)->handle;
+    struct shim_fd *file = drm_shim_fd_lookup(fd);
+    if (!file) abort();
+    mtx_lock(&file->handle_lock);
+    struct hash_entry *entry = _mesa_hash_table_search(file->handles, (void *)(uintptr_t)handle);
+    if (!entry) abort();
+    const struct shim_bo *bo = entry->data;
+    struct span storage = {bo->mem_addr, bo->size};
+    mtx_unlock(&file->handle_lock);
+    created(shim_device.mem_fd, handle, storage.offset, storage.size);
+    return 0;
+}
+
+static int record_mapping(int fd, unsigned long request, void *arg)
+{
+    bool offset = _IOC_NR(request) == DRM_COMMAND_BASE + DRM_I915_GEM_MMAP_GTT;
+    int ret = offset ? i915_ioctl_gem_mmap_offset(fd, request, arg)
+                     : i915_ioctl_gem_mmap(fd, request, arg);
+    if (mapped && !ret)
+        mapped(offset ? ((struct drm_i915_gem_mmap_offset *)arg)->handle
+                      : ((struct drm_i915_gem_mmap *)arg)->handle);
+    return ret;
 }
 
 static int record_exec(int fd, unsigned long request, void *arg)
@@ -116,5 +156,9 @@ void drm_shim_driver_init(void);
 void drm_shim_driver_init(void)
 {
     init_test_device();
+    driver_ioctls[DRM_I915_GEM_CREATE] = record_create;
+    driver_ioctls[DRM_I915_GEM_CREATE_EXT] = record_create;
+    driver_ioctls[DRM_I915_GEM_MMAP] = record_mapping;
+    driver_ioctls[DRM_I915_GEM_MMAP_GTT] = record_mapping;
     driver_ioctls[DRM_I915_GEM_EXECBUFFER2] = record_exec;
 }

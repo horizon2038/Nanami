@@ -217,7 +217,7 @@ fn exercise(
     );
     context.allocate(1, PAGE_BYTES)?;
     context.allocate(2, PAGE_BYTES)?;
-    let result_page = context.map(2)?;
+    let result_page = context.map_driver(2)?;
     context.add_sync(1, Completion::Timeline(0))?;
     // Exercise the upper canonical half of the VM with a guard page
     // at its top. None of the render data has a global GGTT alias.
@@ -295,12 +295,15 @@ fn exercise(
             context.close(1)?;
             context.close(2)?;
         }
-        let valid = context.read(&result_page, 0, PAGE_BYTES, |bytes| {
-            bytes[..4] == first.to_le_bytes()
-                && bytes[PAGE_BYTES - 4..] == last.to_le_bytes()
-                && bytes[4..PAGE_BYTES - 4].iter().all(|&byte| byte == 0)
-        })?;
-        if !valid {
+        // SAFETY: this private one-page alias outlives its handle. The
+        // completed timeline point and context save precede every read.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(context.driver_address(&result_page)?, PAGE_BYTES)
+        };
+        if bytes[..4] != first.to_le_bytes()
+            || bytes[PAGE_BYTES - 4..] != last.to_le_bytes()
+            || bytes[4..PAGE_BYTES - 4].iter().any(|&byte| byte != 0)
+        {
             return Err(RequestError::Protocol);
         }
     }

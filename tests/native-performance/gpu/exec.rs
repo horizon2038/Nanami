@@ -163,6 +163,84 @@ fn cpu_access_coalesces_adjacent_writes_and_preserves_holes_until_bind() {
 }
 
 #[test]
+fn resident_driver_alias_owns_its_range_through_retirement_and_close() {
+    let hw = reset();
+    let mut ctx = limited(7, PAGE, |root, batch| {
+        let p = hw.0.borrow().ppgtt(root, batch) as *mut u8;
+        unsafe {
+            *p += 1;
+        }
+        Retirement::Retired
+    });
+    ctx.allocate(1, PAGE).unwrap();
+    let view = ctx.map(1).unwrap();
+    let lease = ctx.map_driver(1).unwrap();
+    assert!(ctx.map_driver(1).is_err());
+    assert!(ctx.read(&view, 0, 1, |_| ()).is_err());
+    assert!(ctx.write(&view, 0, 1, |_| ()).is_err());
+    let other = context(7, |_, _| unreachable!());
+    assert!(unsafe { other.driver_address(&lease) }.is_err());
+    let address = unsafe { ctx.driver_address(&lease).unwrap() };
+    let range = (address as Word, PAGE);
+    hw.0.borrow_mut().flushes.clear();
+    for i in [3, 17] {
+        unsafe {
+            address.add(8).write(i);
+        }
+        assert_eq!(ctx.submit(&REQUEST), Ok(Outcome::Complete));
+        assert_eq!(unsafe { address.add(8).read() }, i + 1);
+    }
+    assert_eq!(
+        hw.0.borrow()
+            .flushes
+            .iter()
+            .filter(|&&x| x == range)
+            .count(),
+        4
+    );
+    drop(view);
+    ctx.close(1).unwrap();
+    assert!(ctx.allocate(1, PAGE).is_err());
+    assert_eq!(unsafe { ctx.driver_address(&lease) }, Ok(address));
+    drop(lease);
+    ctx.allocate(1, PAGE).unwrap();
+    let view = ctx.map(1).unwrap();
+    assert_eq!(ctx.read(&view, 8, 1, |s| s[0]), Ok(0));
+}
+
+#[test]
+fn resident_alias_publishes_final_writes_and_stops_on_loss() {
+    let hw = reset();
+    let mut ctx = context(7, |_, _| Retirement::Uncertain(RequestError::Transport));
+    ctx.allocate(1, PAGE).unwrap();
+    let view = ctx.map(1).unwrap();
+    let lease = ctx.map_driver(1).unwrap();
+    unsafe {
+        ctx.driver_address(&lease).unwrap().add(8).write(0x31);
+    }
+    drop(lease);
+    assert_eq!(ctx.read(&view, 8, 1, |s| s[0]), Ok(0x31));
+    ctx.allocate(2, PAGE).unwrap();
+    let second = ctx.map_driver(2).unwrap();
+    let addr = unsafe { ctx.driver_address(&second) }.unwrap() as Word;
+    let objects = [Binding::new(2, 2 * PAGE, ADDRESS_48 | PINNED, PAGE), BATCH];
+    hw.0.borrow_mut().flushes.clear();
+    let request = ExecBuffer {
+        objects: &objects,
+        ..REQUEST
+    };
+    assert_eq!(ctx.submit(&request), Err(RequestError::Transport));
+    assert_eq!(
+        unsafe { ctx.driver_address(&second) },
+        Err(RequestError::Transport)
+    );
+    drop(second);
+    let events = &hw.0.borrow().flushes;
+    assert!(events.contains(&(view.local(), PAGE)));
+    assert_eq!(events.iter().filter(|&&e| e == (addr, PAGE)).count(), 1);
+}
+
+#[test]
 fn retirement_orders_device_write_before_cpu_access_and_loss_revokes_aliases() {
     let hw = reset();
     let mut done = false;

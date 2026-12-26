@@ -64,6 +64,7 @@ impl BufferPool {
                 pool: Weak::new(),
                 valid: Cell::new((0, bytes)),
                 dirty: Cell::new((0, 0)),
+                shared: Cell::new(false),
             }
         } else {
             let remaining = self
@@ -86,6 +87,9 @@ pub struct GpuBuffer {
     // update writes back the previous span, never the gap between them.
     valid: Cell<(Word, Word)>,
     dirty: Cell<(Word, Word)>,
+    // A resident ICD alias can dirty any CPU cache line between submissions.
+    // It excludes ordinary Rust slice views but does not pin other BOs.
+    shared: Cell<bool>,
     physical: Word,
     local: Word,
     bytes: Word,
@@ -102,6 +106,7 @@ impl GpuBuffer {
             pool: Weak::new(),
             valid: Cell::new((0, bytes)),
             dirty: Cell::new((0, 0)),
+            shared: Cell::new(false),
             physical,
             local,
             bytes,
@@ -117,7 +122,8 @@ impl GpuBuffer {
         bytes: Word,
         write: bool,
     ) -> Result<Word, RequestError> {
-        if !self.pool.ptr_eq(&Rc::downgrade(owner))
+        if self.shared.get()
+            || !self.pool.ptr_eq(&Rc::downgrade(owner))
             || bytes == 0
             || offset >= self.bytes
             || bytes > self.bytes - offset
@@ -152,8 +158,33 @@ impl GpuBuffer {
         Ok(start)
     }
 
+    pub fn share(&self, owner: &Rc<BufferPool>) -> Result<(), RequestError> {
+        self.cpu_access(owner, 0, self.bytes, false)?;
+        self.shared.set(true);
+        Ok(())
+    }
+
+    pub fn shared_address(&self, owner: &Rc<BufferPool>) -> Result<*mut u8, RequestError> {
+        if !self.shared.get() || !self.pool.ptr_eq(&Rc::downgrade(owner)) {
+            return Err(RequestError::InvalidArgument);
+        }
+        Ok(self.local as *mut u8)
+    }
+
+    pub fn unshare(&self) {
+        self.shared.set(false);
+        // Preserve unsubmitted ICD writes even across the last unmap.
+        // No CPU memory access here, including on uncertain retirement.
+        self.dirty.set((0, self.bytes));
+    }
+
     fn publish(&self) {
-        let (a, b) = self.dirty.replace((0, 0));
+        let dirty = self.dirty.replace((0, 0));
+        let (a, b) = if self.shared.get() {
+            (0, self.bytes)
+        } else {
+            dirty
+        };
         if a != b {
             crate::cache::flush_lines(self.local + a, b - a);
         }
@@ -296,6 +327,13 @@ impl<'a> Submission<'a> {
         let mut edit = tables.edit();
         for object in self.objects {
             edit.unmap(object.address(), object.buffer.bytes);
+            // Persistent aliases do not call cpu_access on each read.
+            // Invalidate only after definite retirement. The table edit's
+            // final barrier also orders these lines before CPU handoff.
+            if object.buffer.shared.get() {
+                crate::cache::flush_lines(object.buffer.local, object.buffer.bytes);
+                object.buffer.valid.set((0, object.buffer.bytes));
+            }
         }
         Ok(())
     }

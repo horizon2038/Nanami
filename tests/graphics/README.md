@@ -839,9 +839,18 @@ NANAMI_VK_CHECK="$PWD/out/intel/vk-check" taskset -c 0,2,4,6 \
 ```
 
 The host test spawns a fresh child for each PCI identity and registers
-a synchronous observer in the preloaded Mesa test library. The private
-driver borrows the submitter's actual object array. Check every byte
-of every BO while the Linux ICD still holds the handles. The child must
+a synchronous observer in the preloaded Mesa test library. The observer
+registers GEM storage at creation and tracks both legacy and offset
+CPU mappings. Only the test DMA allocator uses a shared Linux file
+mapping. The private driver borrows the submitter's actual object
+array. Every translated PTE must resolve to the expected page in the
+original allocation and all bytes must match an independent read
+while the ICD holds the handles. Set NANAMI_MESA_CLFLUSH=1 to run
+the driver's x86 cache instructions in the host process. PREPARE
+reports setup since the last call and handle resolution separately.
+SUBMIT excludes the byte comparison and includes VM bind and retire.
+The inert shim can reuse a probe handle. Its prior mapping stays
+pinned until the end of the child. The child must
 reach vk-check's pixel mismatch. A signal or a successful draw is a
 test failure. Keep libvk-check.so out of the guest.
 

@@ -36,19 +36,18 @@ struct Memory {
     physical: Word,
     local: Word,
     bytes: Word,
+    release: unsafe fn(Word, Word),
 }
 impl Drop for Memory {
     fn drop(&mut self) {
-        unsafe {
-            dealloc(
-                self.local as *mut u8,
-                MemoryLayout::from_size_align(self.bytes, PAGE).unwrap(),
-            );
-        }
+        unsafe { (self.release)(self.local, self.bytes) }
     }
 }
 struct Model {
     memory: Vec<Memory>,
+    // The optional host ICD test lends the next allocation a file-backed
+    // CPU alias. All physical translations remain private to this model.
+    next_grant: Option<Memory>,
     next_physical: Word,
     regs: BTreeMap<Word, u32>,
     ggtt: Vec<u64>,
@@ -79,6 +78,7 @@ impl Default for Model {
         ggtt[0] = 0xdead0001;
         Self {
             memory: Vec::new(),
+            next_grant: None,
             next_physical: 0x1000000,
             regs: [
                 (0x2209c, 0),
@@ -362,14 +362,23 @@ pub fn request_dma(bytes: Word) -> Result<(Word, Word), RequestError> {
         let mut model = model.borrow_mut();
         let physical = model.next_physical;
         model.next_physical += bytes;
-        let local =
-            unsafe { alloc_zeroed(MemoryLayout::from_size_align(bytes, PAGE).unwrap()) } as Word;
-        assert_ne!(local, 0);
-        model.memory.push(Memory {
+        let mut memory = model.next_grant.take().unwrap_or_else(|| Memory {
             physical,
-            local,
+            local: unsafe { alloc_zeroed(MemoryLayout::from_size_align(bytes, PAGE).unwrap()) }
+                as Word,
             bytes,
+            release: |ptr, len| unsafe {
+                dealloc(
+                    ptr as *mut u8,
+                    MemoryLayout::from_size_align(len, PAGE).unwrap(),
+                );
+            },
         });
+        memory.physical = physical;
+        assert_eq!(memory.bytes, bytes);
+        let local = memory.local;
+        assert_ne!(local, 0);
+        model.memory.push(memory);
         Ok((physical, local))
     })
 }

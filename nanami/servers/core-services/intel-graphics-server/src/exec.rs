@@ -95,6 +95,17 @@ impl Mapping {
     }
 }
 
+// Only the trusted, in-process driver can retain this mapping while
+// submitting work. It is deliberately neither Send nor Sync. Retain the
+// BO itself so that closing and reusing a GEM handle cannot redirect it.
+pub struct DriverMapping(Rc<GpuBuffer>);
+
+impl Drop for DriverMapping {
+    fn drop(&mut self) {
+        self.0.unshare();
+    }
+}
+
 pub struct Context<E> {
     id: u32,
     engine: E,
@@ -134,6 +145,25 @@ impl<E: Engine> Context<E> {
             .cloned()
             .map(Mapping)
             .ok_or(RequestError::InvalidArgument)
+    }
+
+    pub fn map_driver(&self, handle: u32) -> Result<DriverMapping, RequestError> {
+        let mapping = self.map(handle)?;
+        mapping.0.share(&self.pool)?;
+        Ok(DriverMapping(mapping.0))
+    }
+
+    /// Local pointer for the trusted ICD only. Never export through IPC.
+    ///
+    /// # Safety
+    /// Keep the mapping and this VM alive. Access only within the BO,
+    /// outside submission and before device loss. Serialize CPU accesses
+    /// to the same memory and discard the pointer before dropping the lease.
+    pub unsafe fn driver_address(&self, mapping: &DriverMapping) -> Result<*mut u8, RequestError> {
+        if self.lost {
+            return Err(RequestError::Transport);
+        }
+        mapping.0.shared_address(&self.pool)
     }
 
     // A CPU view borrows the entire VM exclusively for its duration.

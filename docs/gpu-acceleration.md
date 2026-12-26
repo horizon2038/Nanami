@@ -3621,3 +3621,56 @@ a Venus mask. The two KVM regression runs with a concurrent Vulkan
 compositor validated all 4,177,920 pixels, one image receipt and
 the displayed triangle in each boot. The CPU worker took 122.50 ms
 at one vCPU and 277.91 ms at four for 64 frames.
+
+### Resident Mesa buffer preparation
+
+Measured the previous host integration in release mode with the same
+seven ANV and HasVK configurations. Timed preparation begins before
+handle lookup and ends before fence setup. It includes allocations,
+zeroing and pread of every buffer from the ICD's backing file. For
+the second (draw and compute) submission, HasVK copied 2,711,552
+bytes and took 1.919 / 2.139 ms. ANV copied 4,681,728 bytes and took
+3.070 to 3.299 ms, median 3.123 ms. Only 13 of 662 and 11 of 1,143
+pages contained any nonzero byte. These are host model results with
+instrumented cache calls. The observer rejects execution.
+
+Using the same memfd pages from creation through submission with a
+distinct CPU alias removed staging from the observation path. Every
+byte still matched via an independent read in the engine observer.
+Setup for the second submission fell to 1.36 to 2.51 us with model
+cache calls. Allocation, mapping and zeroing now occur at GEM create
+and are excluded from this number. The test had to pin detached
+storage on handle reuse during device probing.
+
+With real host CLFLUSH and MFENCE, timing submit minus the observer's
+comparison includes both binding and unbinding the PPGTT and
+publishing and invalidating every persistently mapped range. Treating
+all allocations as CPU mapped, three sweeps gave median 246.62 us
+for six HasVK samples and 429.05 us for fifteen ANV samples. The
+observer still deliberately rejects execution.
+
+The integration now observes GEM_MMAP and GEM_MMAP_OFFSET before
+creating a persistent CPU mapping. HasVK maps 2,441,216 of 2,711,552
+submitted bytes, ANV 4,411,392 of 4,681,728. No pread occurs in
+submit preparation. Independent observer readback is still required.
+The corresponding medians were 254.06 and 392.97 us. The mapped byte
+count drops by 270,336 in both cases. Timing distributions overlap.
+
+The Intel VM allows one resident trusted driver alias per BO and
+prevents ordinary safe slice accesses while that alias exists. Only
+its own VM may resolve the CPU address. Closing the handle cannot
+redirect a live mapping. The RCS write probe uses this mapping for
+all seven readbacks. The pre-submit flush covers all possible CPU
+writes. Invalidate on confirmed retirement before returning to the
+ICD. Device loss blocks further address resolution. Acquired pointers
+belong exclusively to the trusted producer and must be discarded on
+loss. No mapping or Intel command address crosses an application IPC.
+
+The release MSI probe image booted with one and four vCPUs. Both
+Linux Vulkan X11 runs verified the cursor, triangle and registered
+Honoka image stream on VirtIO. The host suite passed 852 tests with
+nine opt-in cases omitted. Three additional Mesa tests passed with
+the live observer requiring the original CPU allocation address for
+each translated page. The memory file stands in for DMA only in the
+host test. An Intel device, resident ICD in the OS and hardware
+rendering remain unverified.

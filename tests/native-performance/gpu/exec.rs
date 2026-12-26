@@ -16,8 +16,17 @@ impl<F: FnMut(Word, Word) -> Retirement> Engine for Inspector<F> {
     }
 }
 fn context<F: FnMut(Word, Word) -> Retirement>(id: u32, inspect: F) -> Context<Inspector<F>> {
+    limited(id, 128 << 20, inspect)
+}
+
+fn limited<F: FnMut(Word, Word) -> Retirement>(
+    id: u32,
+    budget: Word,
+    inspect: F,
+) -> Context<Inspector<F>> {
     Context::new(
         id,
+        budget,
         Inspector {
             tables: ppgtt::PageTables::new(8).unwrap(),
             inspect,
@@ -49,6 +58,131 @@ const TIME: Point = Point {
     flags: SIGNAL,
     value: 5,
 };
+
+#[test]
+fn mapped_pages_outlive_close_and_are_scrubbed_before_handle_reuse() {
+    let hw = reset();
+    let mut ctx = limited(7, 2 * PAGE, |_, _| Retirement::Retired);
+    assert!(ctx.map(1).is_err());
+    assert!(ctx.allocate(1, 0).is_err());
+    assert!(ctx.allocate(1, PAGE - 1).is_err());
+    ctx.allocate(1, PAGE).unwrap();
+    let first = ctx.map(1).unwrap();
+    let second = ctx.map(1).unwrap();
+    let local = first.local();
+    assert_eq!(local, second.local());
+    unsafe {
+        std::ptr::write_bytes(local as *mut u8, 0xaa, PAGE);
+    }
+    ctx.close(1).unwrap();
+    assert!(ctx.map(1).is_err());
+    assert!(ctx.close(1).is_err());
+    assert_eq!(ctx.submit(&REQUEST), Err(RequestError::InvalidArgument));
+    drop(first);
+    ctx.allocate(1, PAGE).unwrap();
+    let other = ctx.map(1).unwrap();
+    assert_ne!(other.local(), local);
+    assert_eq!(ctx.allocate(2, PAGE), Err(RequestError::Unsupported));
+    let high = hw.0.borrow().memory.len();
+    assert!(
+        unsafe { std::slice::from_raw_parts(second.local() as *const u8, PAGE) }
+            .iter()
+            .all(|&v| v == 0xaa)
+    );
+    drop(second);
+    ctx.allocate(2, PAGE).unwrap();
+    let recycled = ctx.map(2).unwrap();
+    assert_eq!(recycled.local(), local);
+    assert!(
+        unsafe { std::slice::from_raw_parts(recycled.local() as *const u8, PAGE) }
+            .iter()
+            .all(|&v| v == 0)
+    );
+    assert_eq!(hw.0.borrow().memory.len(), high);
+}
+
+#[test]
+fn late_unmap_after_device_loss_cannot_recycle_into_a_replacement_vm() {
+    let _hw = reset();
+    let mapping = {
+        let mut ctx = limited(7, PAGE, |_, _| {
+            Retirement::Uncertain(RequestError::Transport)
+        });
+        ctx.allocate(1, PAGE).unwrap();
+        let saved = ctx.map(1).unwrap();
+        assert_eq!(ctx.submit(&REQUEST), Err(RequestError::Transport));
+        saved
+    };
+    let local = mapping.local();
+    let mut other = limited(7, PAGE, |_, _| unreachable!());
+    drop(mapping);
+    other.allocate(1, PAGE).unwrap();
+    assert_ne!(other.map(1).unwrap().local(), local);
+}
+
+#[test]
+fn closed_objects_recycle_only_in_their_vm_and_sync_names_reset() {
+    let hw = reset();
+    let mut ctx = limited(7, 3 * PAGE, |_, _| Retirement::Retired);
+    ctx.allocate(1, PAGE).unwrap();
+    ctx.allocate(2, 2 * PAGE).unwrap();
+    let page = ctx.map(1).unwrap().local();
+    let double = ctx.map(2).unwrap().local();
+    ctx.close(1).unwrap();
+    ctx.close(2).unwrap();
+    assert_eq!(ctx.allocate(3, 3 * PAGE), Err(RequestError::Unsupported));
+    let mut other = limited(7, PAGE, |_, _| Retirement::Retired);
+    other.allocate(1, PAGE).unwrap();
+    assert_ne!(other.map(1).unwrap().local(), page);
+    let mut high = 0;
+    for i in 0..1024 {
+        ctx.allocate(1, PAGE).unwrap();
+        ctx.allocate(2, 2 * PAGE).unwrap();
+        assert_eq!(ctx.map(1).unwrap().local(), page);
+        assert_eq!(ctx.map(2).unwrap().local(), double);
+        ctx.add_sync(1, Completion::Binary(false)).unwrap();
+        assert_eq!(ctx.completion(1), Some(Completion::Binary(false)));
+        let result = ctx.submit(&ExecBuffer {
+            flags: BASE | FENCE_ARRAY,
+            points: &[BINARY],
+            ..REQUEST
+        });
+        assert_eq!(result, Ok(Outcome::Complete));
+        ctx.close(2).unwrap();
+        ctx.close(1).unwrap();
+        assert_eq!(ctx.completion(1), Some(Completion::Binary(true)));
+        ctx.destroy_sync(1).unwrap();
+        assert_eq!(ctx.completion(1), None);
+        assert!(ctx.destroy_sync(1).is_err());
+        let n = hw.0.borrow().memory.len();
+        if i == 0 {
+            high = n;
+        }
+        assert_eq!(n, high);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "release CPU benchmark of allocation, map, scrub, cache flush and close"]
+fn buffer_recycle_benchmark() {
+    for bytes in [PAGE, 16 * PAGE] {
+        for workers in [1, 4] {
+            let (median, p95, rate) = super::softpin_tests::measure_edits(workers, |timer| {
+                let mut ctx = limited(7, bytes, |_, _| unreachable!());
+                timer.run(|| {
+                    ctx.allocate(1, bytes).unwrap();
+                    let map = ctx.map(1).unwrap();
+                    std::hint::black_box(map.local());
+                    ctx.close(1).unwrap();
+                })
+            });
+            std::println!(
+                "recycle bytes={bytes} workers={workers} p50={median} p95={p95} cycles/s={rate}"
+            );
+        }
+    }
+}
 
 #[test]
 fn invalid_handles_flags_and_syncs_never_post() {
@@ -209,7 +343,9 @@ fn definite_rejection_unmaps_but_uncertain_retirement_quarantines_vm() {
             Retirement::Uncertain(RequestError::Transport)
         }
     });
-    let local = ctx.allocate(1, PAGE).unwrap();
+    ctx.allocate(1, PAGE).unwrap();
+    let mapping = ctx.map(1).unwrap();
+    let local = mapping.local();
     ctx.add_sync(1, Completion::Binary(false)).unwrap();
     let work = ExecBuffer {
         flags: BASE | FENCE_ARRAY,
@@ -224,6 +360,9 @@ fn definite_rejection_unmaps_but_uncertain_retirement_quarantines_vm() {
         assert_eq!(hardware.0.borrow().table_barriers, 3);
         assert_eq!(ctx.completion(1), Some(Completion::Binary(false)));
         assert!(ctx.allocate(2, PAGE).is_err());
+        assert!(ctx.map(1).is_err());
+        assert_eq!(ctx.close(1), Err(RequestError::Transport));
+        assert_eq!(ctx.destroy_sync(1), Err(RequestError::Transport));
     }
 }
 
@@ -280,9 +419,11 @@ fn inspect_trace(pci: &str, trace: &str) {
             };
             let handle = u32::try_from(handle).unwrap();
             assert!(size <= 64 << 20);
-            let &mut (local, bytes) = buffers
-                .entry(handle)
-                .or_insert_with(|| (ctx.allocate(handle, size).unwrap(), size));
+            let (mapping, bytes) = buffers.entry(handle).or_insert_with(|| {
+                ctx.allocate(handle, size).unwrap();
+                (ctx.map(handle).unwrap(), size)
+            });
+            let (local, bytes) = (mapping.local(), *bytes);
             assert_eq!(size, bytes);
             ranges.push((offset, local, size));
             objects.push(Binding {
@@ -349,14 +490,20 @@ fn inspect_trace(pci: &str, trace: &str) {
             continue;
         }
         assert!(!points.is_empty() && n > 2);
+        // Workers own independent VMs. Only metadata crosses threads.
+        let sizes: Vec<_> = request
+            .objects
+            .iter()
+            .map(|b| buffers[&b.handle].1)
+            .collect();
         for workers in [1, 4] {
             let (median, p95, rate) = super::softpin_tests::measure_edits(workers, |timer| {
                 let mut worker = context(request.context, |_, batch| {
                     std::hint::black_box(batch);
                     Retirement::Rejected(RequestError::Unsupported)
                 });
-                for b in request.objects {
-                    worker.allocate(b.handle, buffers[&b.handle].1).unwrap();
+                for (b, &size) in request.objects.iter().zip(&sizes) {
+                    worker.allocate(b.handle, size).unwrap();
                 }
                 for p in request.points {
                     worker
@@ -369,6 +516,16 @@ fn inspect_trace(pci: &str, trace: &str) {
         }
     }
     assert_eq!(count, 2);
+    // All observations have been rejected before engine execution.
+    // Release the captured handles while the CPU mappings are still live.
+    for (handle, (mapping, size)) in buffers {
+        ctx.close(handle).unwrap();
+        assert!(ctx.map(handle).is_err());
+        let local = mapping.local();
+        drop(mapping);
+        ctx.allocate(handle, size).unwrap();
+        assert_eq!(ctx.map(handle).unwrap().local(), local);
+    }
 }
 
 #[cfg(target_arch = "x86_64")]

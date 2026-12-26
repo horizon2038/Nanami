@@ -2533,3 +2533,49 @@ all six configurations. Each case produced two different 320×320
 frames with the expected background and texture, then exited
 successfully along with the compositor, X server and any worker.
 Weston's DRM backend and physical display output remain untested.
+
+### Private Intel BO and sync lifetimes
+
+Alpha registers the contiguous DMA run with process-owned frame
+capabilities. Its generic private mapping release can unmap it but
+defers physical retirement. For repeated creation and close, charge
+each grant against a per-VM byte budget including idle ranges. Reuse
+only exact sizes after the last CPU reference and handle are gone.
+Clear and flush the full allocation before reuse. There is no global
+pool. Unequal sizes can exhaust the budget even with idle pages.
+The synchronous submit owns the VM until it retires. Uncertain
+completion disables the VM, including close, map and allocation.
+Outstanding CPU mappings cannot return pages to a replacement VM.
+
+The trusted RCS probe budgets two pages, drops its batch mapping before
+submission and reads the result through a mapping retained across
+handle close. Sync handles close separately. This does not implement
+an exportable Intel DMA-BUF or a resident Mesa driver. The x86 host
+passed 84 normal graphics tests including 1024 create/map/submit/close
+cycles without new grants after warmup, lost-device late unmap and
+scrubbing. Both optional Mesa request tests passed, including handle
+recycling on the captured BO sizes. No hardware execution was involved.
+
+Run the gpu-blt test `buffer_recycle_benchmark` in release mode with
+`--ignored --nocapture --test-threads=1`. Each worker opens, maps,
+closes and drops a buffer 2048 times after warmup. Host pages stand
+in for the initial grant, with the production CLFLUSH and MFENCE.
+Medians of three runs pinned to CPUs 0,2,4,6 follow.
+
+| Bytes | Workers | p50 ns | p95 ns | Cycles/s |
+|---:|---:|---:|---:|---:|
+| 4096 | 1 | 1092 | 1182 | 863841 |
+| 4096 | 4 | 1423 | 1813 | 2508777 |
+| 65536 | 1 | 8325 | 9067 | 116023 |
+| 65536 | 4 | 18364 | 25667 | 197824 |
+
+Throughput scaled 2.90× for 4 KiB and 1.71× for 64 KiB. A separate
+CPUID-gated CLFLUSHOPT trial during KVM testing had a 64 KiB median
+of 8345 ns with one worker and 17963 ns with four versus 8525 ns
+and 16420 ns on the original path. No consistent improvement across
+worker counts, so the cache implementation is unchanged.
+
+The x86-64 release image with NANAMI_INTEL_RCS_PROBE=msi built.
+Linux X11 Vulkan on four vCPUs and the packaged XCB cube on one vCPU
+passed with stock Venus over Lavapipe and VirtIO MSI-X display. There
+was no Intel device in the VM to run the physical RCS probe.

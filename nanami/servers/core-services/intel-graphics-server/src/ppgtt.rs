@@ -8,8 +8,8 @@ const ENTRY: Word = core::mem::size_of::<u64>();
 const ENTRIES: Word = PAGE / ENTRY;
 const LEAF_SIZE: Word = PAGE * ENTRIES;
 const VA_SIZE: Word = 1 << 48;
-// request_dma has no release operation. Bound the per-VM high-water
-// mark at each level, and reuse empty tables for repeated binds.
+// Unmapping a private DMA extent defers physical reclamation in Alpha.
+// Bound the high-water mark and reuse empty tables for repeated binds.
 const MAX_TABLES: usize = 256;
 struct Table {
     region: Word,

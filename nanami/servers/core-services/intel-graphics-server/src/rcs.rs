@@ -187,6 +187,7 @@ pub fn probe(
     let queue = Queue::new(regs, Streamer::Render, entries, timer, policy)?;
     let mut context = exec::Context::new(
         1,
+        2 * PAGE_BYTES,
         RenderEngine {
             regs,
             queue,
@@ -194,8 +195,11 @@ pub fn probe(
             mode,
         },
     );
-    let local = context.allocate(1, PAGE_BYTES)?;
-    let output = context.allocate(2, PAGE_BYTES)?;
+    context.allocate(1, PAGE_BYTES)?;
+    context.allocate(2, PAGE_BYTES)?;
+    let batch = context.map(1)?;
+    let local = batch.local();
+    let result_page = context.map(2)?;
     context.add_sync(1, Completion::Binary(false))?;
     // Exercise the upper canonical half of the VM with a guard page
     // at its top. None of the render data has a global GGTT alias.
@@ -236,6 +240,7 @@ pub fn probe(
         core::ptr::copy_nonoverlapping(commands.as_ptr(), local as *mut u32, commands.len());
     }
     crate::cache::flush(local, core::mem::size_of_val(&commands));
+    drop(batch);
     let result = context.submit(&ExecBuffer {
         context: 1,
         flags: exec::NO_RELOC | exec::HANDLE_LUT | exec::FENCE_ARRAY,
@@ -251,6 +256,11 @@ pub fn probe(
     if result != Outcome::Complete || context.completion(1) != Some(Completion::Binary(true)) {
         return Err(RequestError::Protocol);
     }
+    context.destroy_sync(1)?;
+    context.close(1)?;
+    context.close(2)?;
+    // The readback mapping survives close of its original handle.
+    let output = result_page.local();
     crate::cache::flush(output, PAGE_BYTES);
     // SAFETY: both completion records and engine idle have been observed.
     for index in 0..PAGE_BYTES / 4 {

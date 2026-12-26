@@ -4,9 +4,9 @@
 extern crate alloc;
 use crate::{
     ppgtt::PageTables,
-    softpin::{GpuBuffer, Object, Submission},
+    softpin::{BufferPool, GpuBuffer, Object, Submission},
 };
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::{collections::BTreeMap, rc::Rc, vec::Vec};
 use nanami_runtime::{RequestError, Word};
 
 pub const NO_RELOC: u64 = 1 << 11;
@@ -63,33 +63,77 @@ pub trait Engine {
     fn post(&mut self, batch: Word) -> Retirement;
 }
 
+// A CPU mapping pins the original allocation even across handle reuse.
+// Never hand a raw CPU pointer to the client or use one after unmap.
+pub struct Mapping(Rc<GpuBuffer>);
+
+impl Mapping {
+    pub fn local(&self) -> Word {
+        self.0.local()
+    }
+}
+
 pub struct Context<E> {
     id: u32,
     engine: E,
-    buffers: BTreeMap<u32, GpuBuffer>,
+    // Field order matters. Drop this before any quarantined handles.
+    pool: Rc<BufferPool>,
+    buffers: BTreeMap<u32, Rc<GpuBuffer>>,
     syncs: BTreeMap<u32, Completion>,
     lost: bool,
 }
 
 impl<E: Engine> Context<E> {
-    pub fn new(id: u32, engine: E) -> Self {
+    pub fn new(id: u32, budget: Word, engine: E) -> Self {
         Self {
             id,
             engine,
+            pool: BufferPool::new(budget),
             buffers: BTreeMap::new(),
             syncs: BTreeMap::new(),
             lost: false,
         }
     }
 
-    pub fn allocate(&mut self, handle: u32, bytes: Word) -> Result<Word, RequestError> {
+    pub fn allocate(&mut self, handle: u32, bytes: Word) -> Result<(), RequestError> {
         if self.lost || handle == 0 || self.buffers.contains_key(&handle) {
             return Err(RequestError::InvalidArgument);
         }
-        let buffer = GpuBuffer::allocate(bytes)?;
-        let local = buffer.local();
-        self.buffers.insert(handle, buffer);
-        Ok(local)
+        self.buffers.insert(handle, self.pool.allocate(bytes)?);
+        Ok(())
+    }
+
+    pub fn map(&self, handle: u32) -> Result<Mapping, RequestError> {
+        if self.lost {
+            return Err(RequestError::Transport);
+        }
+        self.buffers
+            .get(&handle)
+            .cloned()
+            .map(Mapping)
+            .ok_or(RequestError::InvalidArgument)
+    }
+
+    pub fn close(&mut self, handle: u32) -> Result<(), RequestError> {
+        // No outstanding work can be retired by a close. After an
+        // uncertain post all mappings stay quarantined with the VM.
+        if self.lost {
+            return Err(RequestError::Transport);
+        }
+        self.buffers
+            .remove(&handle)
+            .map(drop)
+            .ok_or(RequestError::InvalidArgument)
+    }
+
+    pub fn destroy_sync(&mut self, handle: u32) -> Result<(), RequestError> {
+        if self.lost {
+            return Err(RequestError::Transport);
+        }
+        self.syncs
+            .remove(&handle)
+            .map(drop)
+            .ok_or(RequestError::InvalidArgument)
     }
 
     pub fn add_sync(&mut self, handle: u32, initial: Completion) -> Result<(), RequestError> {

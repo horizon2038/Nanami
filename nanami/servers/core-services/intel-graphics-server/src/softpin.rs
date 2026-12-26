@@ -3,7 +3,12 @@
 //! a buffer. Neither physical addresses nor commands come from an IPC.
 extern crate alloc;
 use crate::{gen9::PAGE_BYTES as PAGE, ppgtt};
-use alloc::vec::Vec;
+use alloc::{
+    collections::BTreeMap,
+    rc::{Rc, Weak},
+    vec::Vec,
+};
+use core::cell::{Cell, RefCell};
 use nanami_runtime::{RequestError, Word};
 
 const VA_SIZE: Word = 1 << 48;
@@ -18,7 +23,63 @@ pub const PINNED: u64 = 1 << 4;
 const ASYNC: u64 = 1 << 6;
 const CAPTURE: u64 = 1 << 7;
 
+// Alpha grants contiguous DMA extents. Releasing a private mapping
+// defers its owned frame capabilities, so repeated close/create must
+// reuse the grant inside the VM. Budget includes idle and mapped BOs.
+pub struct BufferPool {
+    remaining: Cell<Word>,
+    // An exact-size lookup never exposes invisible padding to a batch.
+    // Only the owning context keeps this cache alive.
+    free: RefCell<BTreeMap<(Word, Word), Word>>, // (bytes, local) -> physical
+}
+
+impl BufferPool {
+    pub fn new(budget: Word) -> Rc<Self> {
+        Rc::new(Self {
+            remaining: Cell::new(budget),
+            free: RefCell::new(BTreeMap::new()),
+        })
+    }
+
+    pub fn allocate(self: &Rc<Self>, bytes: Word) -> Result<Rc<GpuBuffer>, RequestError> {
+        let spare = {
+            let mut free = self.free.borrow_mut();
+            let key = free
+                .range((bytes, 0)..=(bytes, Word::MAX))
+                .next()
+                .map(|(&key, _)| key);
+            key.and_then(|key| free.remove_entry(&key))
+        };
+        let mut buffer = if let Some(((_, local), physical)) = spare {
+            // SAFETY: the last CPU reference and the handle are gone.
+            // The context only accepts new work after confirmed retirement.
+            unsafe {
+                core::ptr::write_bytes(local as *mut u8, 0, bytes);
+            }
+            crate::cache::flush(local, bytes);
+            GpuBuffer {
+                local,
+                physical,
+                bytes,
+                pool: Weak::new(),
+            }
+        } else {
+            let remaining = self
+                .remaining
+                .get()
+                .checked_sub(bytes)
+                .ok_or(RequestError::Unsupported)?;
+            let new = GpuBuffer::allocate(bytes)?;
+            self.remaining.set(remaining);
+            new
+        };
+        buffer.pool = Rc::downgrade(self);
+        Ok(Rc::new(buffer))
+    }
+}
+
 pub struct GpuBuffer {
+    pool: Weak<BufferPool>,
     physical: Word,
     local: Word,
     bytes: Word,
@@ -32,6 +93,7 @@ impl GpuBuffer {
         let (physical, local) = ppgtt::dma(bytes)?;
         crate::cache::flush(local, bytes);
         Ok(Self {
+            pool: Weak::new(),
             physical,
             local,
             bytes,
@@ -40,6 +102,18 @@ impl GpuBuffer {
 
     pub fn local(&self) -> Word {
         self.local
+    }
+}
+
+impl Drop for GpuBuffer {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.upgrade() {
+            // The pool dies with the VM, before its handle table. A
+            // late unmap can never recycle into a replacement context.
+            pool.free
+                .borrow_mut()
+                .insert((self.bytes, self.local), self.physical);
+        }
     }
 }
 

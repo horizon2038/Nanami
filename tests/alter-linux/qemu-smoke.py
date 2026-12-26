@@ -118,6 +118,8 @@ venus.add_argument("--native-webgpu", action="store_true",
                    help="run a native WGSL draw and dispatch on the private wgpu worker")
 venus.add_argument("--native-vulkan", action="store_true",
                     help="run a native Venus client against the Lavapipe renderer worker")
+parser.add_argument("--host-resources", action="store_true",
+                    help="record Linux host CPU time and RSS for this QEMU process")
 parser.add_argument("--gpu-resources", action="store_true",
                     help="verify native graphics resource sharing, timeline events and measurements")
 parser.add_argument("--expect-honoka-vulkan", action="store_true",
@@ -500,6 +502,38 @@ with (logs / "qemu.log").open("w") as diagnostics:
         def type_command(command):
             type_keys(command + "\n")
 
+        def host_snapshot():
+            if not args.host_resources:
+                return None
+            # Process-wide Linux counters include QEMU's vCPU and I/O
+            # threads. utime already includes guest_time on KVM hosts.
+            proc = pathlib.Path("/proc") / str(process.pid)
+            fields = (proc / "stat").read_text().rsplit(") ", 1)[1].split()
+            status = (proc / "status").read_text()
+            def kib(name):
+                value = re.search(rf"^{name}:\s+(\d+) kB$", status, re.MULTILINE)
+                if value is None:
+                    raise RuntimeError(f"Cannot read {name} from {proc}/status")
+                return int(value[1])
+            return (time.monotonic_ns(), int(fields[11]) + int(fields[12]),
+                    int(fields[40]), kib("VmRSS"), kib("VmHWM"))
+
+        def report_host(phase, before):
+            if before is None:
+                return
+            after = host_snapshot()
+            hz = os.sysconf("SC_CLK_TCK")
+            elapsed = after[0] - before[0]
+            cpu = (after[1] - before[1]) * 1_000_000_000 // hz
+            guest_ns = (after[2] - before[2]) * 1_000_000_000 // hz
+            sample = (f"QEMU phase={phase} smp={args.smp} elapsed-ns={elapsed} "
+                      f"cpu-ns={cpu} cpu-percent={100 * cpu / elapsed:.2f} "
+                      f"guest-ns={guest_ns} tick-hz={hz} rss-start-kib={before[3]} "
+                      f"rss-end-kib={after[3]} process-peak-kib={after[4]}")
+            with (logs / "host-resources.log").open("a") as report:
+                print(sample, file=report)
+            print(sample, flush=True)
+
         def composition_counts():
             start = len(serial.read_text(errors="replace"))
             type_command("nanami-info display --profile vulkan")
@@ -546,7 +580,9 @@ with (logs / "qemu.log").open("w") as diagnostics:
             guest = "freebsd" if args.freebsd_kms else "linux"
             if args.freebsd_kms:
                 flags += " -os freebsd"
-            type_command(f"alter {flags} /alter/{guest}/bin/{program}")
+            type_keys(f"alter {flags} /alter/{guest}/bin/{program}")
+            host_start = host_snapshot()
+            type_keys("\n")
             if args.ctrl_c_after is not None:
                 wait_for(lambda text: re.search(
                     r"managed rootfs process image=" + re.escape(program.split()[0]) + r" pid=(\d+)",
@@ -667,6 +703,7 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 print(device[0].strip(), metrics[0].strip(), transfer[0].strip(),
                       blends[0].strip(), frames[0].strip(), swap[0].strip(), flush=True)
             exited = wait_for(guest_exit)
+            report_host(f"program-{index}", host_start)
             if exited[1] != "0":
                 raise RuntimeError(f"{program} exited with status {exited[1]}")
             if native_client:
@@ -728,8 +765,10 @@ with (logs / "qemu.log").open("w") as diagnostics:
             type_command("nanami-info display --profile start")
             wait_for(lambda text: re.search(r"\[\s*honoka\.profile\] start local-clock=[01]", text[start:]))
             time.sleep(1)
+            host_start = host_snapshot()
             type_command("echo measured shell damage with translucent windows")
             time.sleep(1)
+            report_host("composition", host_start)
             type_command("nanami-info display --profile stop")
             for stage in ("composition", "transfer + vblank"):
                 metric = wait_for(lambda text: re.search(

@@ -2987,3 +2987,69 @@ After retaining earlier alarms the 1 / 4 vCPU measurements were
 second 64-tile sample averaged 889 / 2638 µs Vulkan submit and wait.
 The alarm call count improved with little change in these end-to-end
 timings. 666 host tests passed.
+After a 31 second pause the four-vCPU run also passed, with 229 new
+tiles. The 64 queries took 64.17 / 15.94 ms, 32 blends took 159.37 ms
+and rendering took 255.46 ms. Check the synchronous virglrenderer
+CPU timeline callback for an opportunity to return the previous
+completion and block for the next command in one call.
+
+The initial attempt to combine CPU fence acknowledgements with the next
+receive saw 0 exchanges in 270 controls on both 1 and 4 vCPUs. Although
+vkr_context_submit_fence retires ring zero inline, the proxy receives
+that retirement via a separate eventfd thread. Keep the isolated server
+and use the context eventfd from the native dispatch thread itself. A
+single native stream allows exactly one outstanding request. Regular
+Linux application workers keep concurrent asynchronous retirement.
+The unused thread-local optimization measured 26.01 / 48.31 ms single
+queries and 124.32 / 219.40 ms rendering, illustrating the variation
+between runs even without changing the number of exchanges.
+
+### Native eventfd and exchange
+
+Use virgl_renderer_context_get_poll_fd for the private native context,
+then virgl_renderer_context_poll after POLLIN. Require a matching
+context, ring and token in the callback. The private CPU timeline is
+serialized by the one outstanding native request, so this path does
+not require a separate thread. Leave ordinary Linux clients on the
+asynchronous renderer. NATIVE_EXCHANGE acknowledges one successful
+SUBMIT and enters the receive path. A restarted wait may repeat the
+previous token only until it consumes the next command. The launcher
+must not get another notification for that token. Keep COMPLETE for
+descriptor exports and failure.
+
+All 667 host tests passed, including EINTR restart and stale tokens.
+The first 1 / 4 vCPU Vulkan runs combined 269 of 270 controls each.
+Both ran on the CPU device, validated pixels and presented the triangle.
+The 64-frame totals were 132.16 / 220.05 ms and the blend totals
+54.53 / 125.49 ms. This change removes one renderer thread but these
+totals alone establish no consistent end-to-end speedup.
+
+### Decision on the exchange experiment
+
+Reversed-order KVM pairs on host CPUs 1,3,5,7,9,11 with virtio-blk,
+4 GiB, a native Venus client and the opt-in Vulkan compositor.
+Both clients used CPU Lavapipe. Each run checked 4,177,920 pixels
+in 64 frames and included 32 blends and four presents. The reference
+still had the inert TLS check. It counted no combined transactions
+in 270 controls, compared with 269 for the experiment.
+
+| vCPUs | Combined | Render ms | QEMU CPU ms | Guest ms | Wall ms | Peak KiB |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | no  | 125.40 | 680 | 520 | 2353 | 898028 |
+| 1 | yes | 144.04 | 730 | 530 | 2336 | 873620 |
+| 4 | yes | 278.95 | 2250 | 1330 | 2738 | 873604 |
+| 4 | no  | 245.75 | 2160 | 1230 | 2735 | 897920 |
+| 4 | no  | 271.35 | 2350 | 1440 | 2737 | 898508 |
+| 4 | yes | 304.10 | 2530 | 1630 | 2937 | 876204 |
+| 1 | yes | 137.04 | 680 | 490 | 2137 | 872832 |
+| 1 | no  | 122.00 | 660 | 470 | 2135 | 898428 |
+
+Use `--host-resources` for Linux process counters at 100 ticks/s
+here. Guest time is included in CPU. The wall interval from Enter to
+guest exit detection includes a display hold, screen capture and
+200 ms polling. Process peak includes boot. The separate idle check
+also passed after 31 s (229 tiles). Despite lower process peaks, the
+combined path lost all four matched render comparisons and consumed
+more QEMU CPU. Discard the exchange ioctl and synchronous context
+polling. Retain the blocking receive, asynchronous retirement and
+timer reuse. Keep the process counters for subsequent runs.

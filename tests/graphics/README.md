@@ -811,3 +811,23 @@ driver borrows the submitter's actual object array. Check every byte
 of every BO while the Linux ICD still holds the handles. The child must
 reach vk-check's pixel mismatch. A signal or a successful draw is a
 test failure. Keep libvk-check.so out of the guest.
+
+## Linux host CPU and memory measurements for QEMU
+
+Pass `--host-resources` to the Alter/Linux QEMU smoke test on a Linux
+host with procfs. Keep the CPU set, vCPU count, firmware and guest
+memory fixed when comparing images. For each program, the interval
+starts immediately before sending Return and ends on observing the
+guest's exit. It includes loading, rendering, any intentional display
+hold, screen captures, serial detection latency and shutdown of the
+program. The smoke test checks the serial log every 200 ms. For
+`--profile-composition`, the interval covers the typed echo command
+and one second to drain the final damage.
+
+Read `host-resources.log` in the associated test directory. CPU time
+covers all QEMU threads and includes Linux KVM guest time. The latter
+is also reported separately. One fully used logical CPU is 100%.
+Tick frequency comes from SC_CLK_TCK. RSS is QEMU's process resident
+set at each endpoint. The peak is VmHWM since process start, including
+boot. These measurements cannot attribute memory or CPU consumption
+to a particular guest process or GPU allocation.

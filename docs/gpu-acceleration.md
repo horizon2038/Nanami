@@ -2064,3 +2064,51 @@ import. QueueSubmit2 and sparse bind tracking are build-tested only.
 Use the private render server for workloads that export a fence before
 a host-signaled wait. The distribution renderer remains a comparison
 target with the failure described above.
+
+### Xfce and native regression checks
+
+The stock Venus DRI3 runs passed Xfwm4 window recognition, Honoka
+capture and clean Xfce logout at one and four vCPUs. The small root
+still logs absent system bus, thumbnail and accessibility services and
+xfdesktop file-info assertions. This check covers the Vulkan window
+and session lifecycle with compositing disabled.
+
+| vCPUs | Acquire µs | Present µs | Submit µs | Fence wait µs |
+|---:|---:|---:|---:|---:|
+| 1 | 5963.38 | 923.49 | 2403.95 | 4806.03 |
+| 4 | 4451.76 | 589.86 | 1098.49 | 3924.61 |
+
+The close-before-Present test passed 65 presentations at one vCPU,
+including fence re-export and alias verification. The native Vulkan
+regression checked 4,177,920 pixels across 64 frames, four presentations
+and a coherent 64 KiB transfer at each CPU count. Render times were
+147.45 and 272.82 ms. The one-vCPU run overlapped a host unit test.
+
+### Linux virtual CRTC sequence events
+
+Implement [GET_SEQUENCE and QUEUE_SEQUENCE](https://codebrowser.dev/linux/linux/drivers/gpu/drm/drm_vblank.c.html#2073)
+at the advertised 60 Hz phase. Compute ticks from absolute sequence
+numbers to avoid accumulating rounding error. Pending events are sorted
+within the open description, with stable order on equal deadlines.
+Only descriptions with pending events join the timer index. Reserve the
+readable FIFO at submission, including room for pending events. On alarm
+failure or a bad output pointer withdraw the new event. The existing
+clock alarm wakes object waiters when a scheduled event becomes ready.
+This needs no polling task or kernel change. The virtual clock continues
+through mode changes. Flip events still indicate a completed CPU copy.
+
+The eight Linux host suites passed 503 tests including rollback, close,
+slot moves, an intentionally indivisible clock frequency and a quota
+shared by flips and sequence events. The KVM guest used libdrm and the
+stock Venus software stack. Each sample includes 16 scheduled events.
+Lag runs from the virtual boundary through the read and clock sample.
+
+| Path | vCPUs | Mean lag µs | Max lag µs |
+|---|---:|---:|---:|
+| Atomic | 1 | 561.80 | 796.47 |
+| Atomic | 4 | 1444.89 | 11577.44 |
+| Legacy flip | 4 | 695.42 | 888.42 |
+
+The four-vCPU atomic run contains a long tail. The legacy sample on
+the same clock path did not reproduce it. Repeat before attributing
+this to modesetting. No physical vblank was measured.

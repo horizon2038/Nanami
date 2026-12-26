@@ -72,6 +72,7 @@ struct ReadinessWait {
 mod state {
     pub mod readiness {
         pub const READY_TIMER: usize = 16;
+        pub const READY_OBJECT: usize = 32;
     }
 }
 fn wake_readiness_waiters(_: &mut Runtime, _: Word) {}
@@ -98,7 +99,7 @@ impl PollObjects {
     fn timer_deadline(&self) -> Option<Word> {
         None
     }
-    fn expire_timers(&mut self, _: Word) {}
+    fn expire_timers(&mut self, _: Word) -> bool { false }
 }
 mod signals_runtime {
     pub fn pump(_: &mut super::Runtime, _: usize) {}

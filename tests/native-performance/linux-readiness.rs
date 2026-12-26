@@ -5990,7 +5990,7 @@ fn typed_drm_inotify_and_pidfd_updates_keep_all_membership_and_timer_bounds_warm
     poll_objects::take_epoll_inspections();
     poll_objects::take_ring_inspections();
     for step in 0..100 {
-        objects.drm_mut(drm).unwrap().sequence = step;
+        objects.drm_mut(drm).unwrap().next_framebuffer = step;
         objects.inotify_by_id_mut(notify).unwrap().next_watch = step + 1;
         objects.pidfd_mut(pid).unwrap().exited = step & 1 != 0;
         assert!(objects.drm_mut(notify).is_none());

@@ -12,6 +12,8 @@ use alloc::vec::Vec;
 mod atomic;
 #[path = "drm/prime.rs"]
 mod prime;
+#[path = "drm/sequence.rs"]
+mod sequence;
 
 const CRTC: u32 = 1;
 const ENCODER: u32 = 2;
@@ -99,7 +101,7 @@ fn mode(runtime: &Runtime, id: Word) -> Result<[u8; MODE_BYTES], i32> {
     let vertical = height.checked_add(45).ok_or(EINVAL)?;
     let mut data = [0; MODE_BYTES];
     let clock =
-        u32::try_from(horizontal as u64 * vertical as u64 * 60 / 1000).map_err(|_| EINVAL)?;
+        u32::try_from(horizontal as u64 * vertical as u64 * ALTER_FB_PRESENT_HZ as u64 / 1000).map_err(|_| EINVAL)?;
     put32(&mut data, 0, clock);
     for (offset, value) in [
         (4, width),
@@ -113,7 +115,7 @@ fn mode(runtime: &Runtime, id: Word) -> Result<[u8; MODE_BYTES], i32> {
     ] {
         data[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
     }
-    put32(&mut data, 24, 60);
+    put32(&mut data, 24, ALTER_FB_PRESENT_HZ as u32);
     put32(&mut data, 32, (1 << 3) | (1 << 6)); // preferred, driver-supplied
     let name = alloc::format!("{}x{}", width, height);
     data[36..36 + name.len()].copy_from_slice(name.as_bytes());
@@ -134,6 +136,7 @@ fn layout(request: Word) -> Result<(Word, Word, Word), i32> {
         0x0d => (16, 1),
         0x1e | 0x1f => (0, 0),
         0x2d | 0x2e => (12, 3),
+        0x3b | 0x3c => (24, 3),
         0xa0 => (64, 3),
         0xa1 | 0xa2 => (104, 3),
         0xa6 => (20, 3),
@@ -239,7 +242,8 @@ pub(super) fn ioctl(
                 0x13 | 0x14 => 1,      // binary and timeline syncobj
                 // Cursor dimensions must form a usable pair. There is no
                 // cursor plane here, so leave both queries unsupported.
-                2 | 7 | 0xa..=0x12 | 0x15 => 0, // no async flip or modifiers
+                0x12 => 1, // CRTC id in vblank events
+                2 | 7 | 0xa..=0x11 | 0x15 => 0, // no async flip or modifiers
                 _ => return Err(EINVAL),
             };
             put64(&mut data, 8, value);
@@ -258,6 +262,7 @@ pub(super) fn ioctl(
             }
             device_mut(runtime, id)?.master = false;
         }
+        0x3b | 0x3c => return sequence::ioctl(runtime, pid, id, number, argument, &mut data[..bytes]),
         0x2d => return prime::export(runtime, pid, id, argument, &mut data[..bytes], cloexec),
         0x2e => return prime::import(runtime, pid, id, argument, &mut data[..bytes]),
         0xa0 => {
@@ -621,26 +626,22 @@ fn add_framebuffer(
 // software completion queue. Reserve the event before making a visible change.
 fn flip(runtime: &mut Runtime, pid: Word, id: Word, framebuffer: u32, cookie: Option<Word>) -> Result<(), i32> {
     if cookie.is_some() {
-        let events = &mut device_mut(runtime, id)?.events;
-        if events.len() >= EVENT_LIMIT {
-            return Err(EBUSY);
-        }
-        events.try_reserve(1).map_err(|_| ENOMEM)?;
+        sequence::reserve(device_mut(runtime, id)?)?;
         refresh_clock(runtime)?;
     }
     present(runtime, pid, id, framebuffer)?;
     if let Some(cookie) = cookie {
         let now = (runtime.monotonic_ticks as u128 * 1_000_000
             / runtime.monotonic_tick_hz.max(1) as u128) as u64;
+        let sequence = sequence::current(runtime) as u32;
         let device = device_mut(runtime, id)?;
-        device.sequence = device.sequence.wrapping_add(1);
         let mut event = [0; EVENT_BYTES];
         put32(&mut event, 0, 2); // DRM_EVENT_FLIP_COMPLETE
         put32(&mut event, 4, EVENT_BYTES as u32);
         put64(&mut event, 8, cookie);
         put32(&mut event, 16, (now / 1_000_000) as u32);
         put32(&mut event, 20, (now % 1_000_000) as u32);
-        put32(&mut event, 24, device.sequence);
+        put32(&mut event, 24, sequence);
         put32(&mut event, 28, CRTC);
         device.events.push_back(event);
         runtime.readiness_changes |= crate::state::readiness::READY_OBJECT;

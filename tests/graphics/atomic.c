@@ -2,6 +2,9 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <poll.h>
+#include <inttypes.h>
+#include <time.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -74,4 +77,39 @@ void present_atomic(int fd, uint32_t connector, uint32_t crtc, uint32_t fb,
     CHECK(p && p->fb_id == fb && p->crtc_id == crtc);
     drmModeFreePlane(p);
     puts("PASS libdrm atomic modeset and mode lifetime");
+}
+
+// A flip acknowledges the software transfer. Check the separately
+// scheduled virtual CRTC clock through libdrm and a real blocking poll.
+void check_sequences(int fd, uint32_t crtc) {
+    uint64_t previous, last_ns;
+    CHECK(!drmCrtcGetSequence(fd, crtc, &previous, &last_ns));
+    enum { SAMPLES = 16 };
+    uint64_t total = 0, maximum = 0;
+    for (unsigned i = 0; i < SAMPLES; i++) {
+        uint64_t id = UINT64_C(0x12ae456700000000) | i;
+        uint64_t target;
+        uint32_t flags = i == 0 ? DRM_CRTC_SEQUENCE_RELATIVE : DRM_CRTC_SEQUENCE_NEXT_ON_MISS;
+        uint64_t request = i == 0 ? 2 : previous + 1;
+        CHECK(!drmCrtcQueueSequence(fd, crtc, flags, request, &target, id));
+        CHECK(target > previous);
+        struct pollfd pfd = {.fd = fd, .events = POLLIN};
+        CHECK(poll(&pfd, 1, 2000) == 1 && pfd.revents == POLLIN);
+        struct drm_event_crtc_sequence event;
+        CHECK(read(fd, &event, sizeof(event)) == sizeof(event));
+        struct timespec ts;
+        CHECK(!clock_gettime(CLOCK_MONOTONIC, &ts));
+        uint64_t now = (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+        CHECK(event.base.type == DRM_EVENT_CRTC_SEQUENCE && event.base.length == sizeof(event));
+        CHECK(event.sequence == target && event.user_data == id && event.time_ns > 0);
+        uint64_t stamp = event.time_ns;
+        CHECK(stamp > last_ns && stamp <= now);
+        CHECK(stamp == target * UINT64_C(1000000000) / 60);
+        total += now - stamp;
+        if (now - stamp > maximum) maximum = now - stamp;
+        last_ns = stamp;
+        previous = target;
+    }
+    printf("PASS virtual CRTC events=%d lag-mean-ns=%" PRIu64 " max-ns=%" PRIu64 "\n",
+           SAMPLES, total / SAMPLES, maximum);
 }

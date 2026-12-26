@@ -21,6 +21,7 @@ static void control(int fd, unsigned long request, void *data) {
     }
 }
 
+void check_sequences(int fd, uint32_t crtc);
 void present_atomic(int fd, uint32_t connector, uint32_t crtc, uint32_t fb,
                     const struct drm_mode_modeinfo *mode);
 
@@ -187,6 +188,7 @@ void present_kms(const uint32_t *pixels, uint32_t side, int use_gbm, int atomic)
         fprintf(stderr, "Missing or incorrect virtual flip completion\n");
         exit(EXIT_FAILURE);
     }
+    check_sequences(fd, controller);
     // Let the external display check capture this frame before teardown.
     sleep(5);
     if (munmap(base, buf.size)) {

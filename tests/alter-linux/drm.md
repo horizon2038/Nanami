@@ -24,7 +24,7 @@ fork, protection and unmap accounting. A framebuffer retains its backing after
 GEM handle close; mappings retain RAM after the last DRM description closes.
 Handles and mmap tokens are not reused within a description. Create failures
 do not publish an unowned buffer. Limits per description are 64 buffers, 64
-framebuffers and 64 unread flip events; each dumb buffer is at most 64 MiB.
+framebuffers and 64 total pending and unread events; each dumb buffer is at most 64 MiB.
 
 Presentation copies the selected buffer into the private Honoka canvas and
 notifies the compositor. A flip event acknowledges that software transfer,
@@ -37,6 +37,16 @@ The source pages are already shared with Alter, so presentation uses local
 copies rather than Alpha process-memory-copy RPCs. Damage is published through
 Honoka's shared queue; this path does not enable periodic fbdev capture.
 Sparse pages are materialized only as needed.
+
+The virtual CRTC follows the session's 60 Hz monotonic clock. Query
+DRM_IOCTL_CRTC_GET_SEQUENCE for the last boundary. Queue an absolute or
+relative target with DRM_IOCTL_CRTC_QUEUE_SEQUENCE. NEXT_ON_MISS advances
+a missed target to the next boundary. The descriptor becomes readable
+with a DRM_EVENT_CRTC_SEQUENCE containing the requested cookie, 64-bit
+sequence and scheduled timestamp. The flip sequence refers to the same
+clock, so two software flips in a refresh interval may share a sequence.
+Only outstanding events participate in the deadline index. The clock
+continues across virtual modesets and does not measure physical scanout.
 
 Enabling DRM_CLIENT_CAP_UNIVERSAL_PLANES exposes the primary plane.
 DRM_CLIENT_CAP_ATOMIC also exposes the fixed-mode plane, CRTC and

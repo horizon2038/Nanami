@@ -1,0 +1,129 @@
+use super::*;
+
+fn setup() -> (Runtime, LinuxFile, u32) {
+    let mut r = runtime();
+    let file = open(&mut r);
+    let (handle, pitch, _) = buffer(&mut r, file);
+    let framebuffer = fb(&mut r, file, handle, pitch);
+    modeset(&mut r, file, framebuffer);
+    r.monotonic_tick_hz = 1001;
+    r.monotonic_ticks = 1001;
+    (r, file, framebuffer)
+}
+
+fn wide(data: &[u8], offset: usize) -> Word {
+    Word::from_le_bytes(data[offset..offset + 8].try_into().unwrap())
+}
+
+fn queue(
+    r: &mut Runtime,
+    f: LinuxFile,
+    flags: u32,
+    target: Word,
+    cookie: Word,
+) -> Result<Word, i32> {
+    let mut data = [0; 24];
+    put(&mut data, 0, 1);
+    put(&mut data, 4, flags);
+    put64(&mut data, 8, target);
+    put64(&mut data, 16, cookie);
+    ioctl(r, f, 0x3c, &mut data)?;
+    Ok(wide(&data, 8))
+}
+
+fn event(r: &mut Runtime, f: LinuxFile, expected: Word, cookie: Word) {
+    let mut data = [0u8; 32];
+    assert!(drm::ready(r, f.resource));
+    assert_eq!(drm::read(r, 1, f, data.as_mut_ptr() as Word, 32), Ok(32));
+    assert_eq!((get(&data, 0), get(&data, 4)), (3, 32));
+    assert_eq!(wide(&data, 8), cookie);
+    assert_eq!(wide(&data, 16), expected * 1_000_000_000 / 60);
+    assert_eq!(wide(&data, 24), expected);
+}
+
+#[test]
+fn session_clock_and_event_ownership_survive_slot_moves_and_late_alarms() {
+    let (mut r, f, _) = setup();
+    let spare = open(&mut r);
+    let listener = open(&mut r);
+    for file in [f, listener] {
+        let mut data = [0; 24];
+        put(&mut data, 0, 1);
+        assert_eq!(ioctl(&mut r, file, 0x3b, &mut data), Ok(0));
+        assert_eq!(
+            (get(&data, 4), wide(&data, 8), wide(&data, 16)),
+            (1, 60, 1_000_000_000)
+        );
+    }
+    assert_eq!(queue(&mut r, listener, 0, 63, 9), Ok(63));
+    assert_eq!(queue(&mut r, listener, 1, 1, Word::MAX), Ok(61));
+    assert_eq!(queue(&mut r, listener, 2, 20, 2), Ok(61));
+    assert_eq!(queue(&mut r, listener, 3, 0, 3), Ok(61));
+    assert_eq!(queue(&mut r, listener, 0, 1, 4), Ok(60));
+    event(&mut r, listener, 60, 4);
+    r.poll_objects.remove(spare.resource);
+    assert_eq!(r.poll_objects.timer_deadline(), Some(1018));
+    assert!(!r.poll_objects.expire_timers(1017));
+    assert!(!drm::ready(&r, listener.resource));
+    assert!(r.poll_objects.expire_timers(1018));
+    assert!(!drm::ready(&r, f.resource));
+    assert_eq!(r.poll_objects.timer_deadline(), Some(1052));
+    assert!(r.poll_objects.expire_timers(5000));
+    for cookie in [Word::MAX, 2, 3] {
+        event(&mut r, listener, 61, cookie);
+    }
+    event(&mut r, listener, 63, 9);
+    assert_eq!(r.poll_objects.timer_deadline(), None);
+    assert!(!drm::ready(&r, listener.resource));
+}
+
+#[test]
+fn failed_queue_does_not_publish_or_steal_an_existing_deadline() {
+    let (mut r, f, _) = setup();
+    let mut data = [0; 24];
+    assert_eq!(ioctl(&mut r, f, 0x3b, &mut data), Err(ENOENT));
+    assert_eq!(ioctl(&mut r, f, 0x3c, &mut data), Err(ENOENT));
+    assert_eq!(queue(&mut r, f, 4, 1, 1), Err(EINVAL));
+    assert_eq!(queue(&mut r, f, 1, Word::MAX, 1), Err(EINVAL));
+    assert_eq!(queue(&mut r, f, 0, Word::MAX, 1), Err(EINVAL));
+    assert_eq!(queue(&mut r, f, 1, 60, 1), Ok(120));
+    r.alarm_error = true;
+    assert_eq!(queue(&mut r, f, 1, 1, 2), Err(EIO));
+    r.alarm_error = false;
+    r.reject_output = true;
+    assert_eq!(queue(&mut r, f, 1, 2, 3), Err(EFAULT));
+    assert_eq!(queue(&mut r, f, 1, 0, 4), Err(EFAULT));
+    assert_eq!(r.poll_objects.timer_deadline(), Some(2002));
+    assert!(!drm::ready(&r, f.resource));
+    r.files[0] = LinuxFile::EMPTY;
+    drm::release(&mut r, f);
+    assert_eq!(r.poll_objects.timer_deadline(), None);
+    assert!(!r.poll_objects.expire_timers(3000));
+}
+
+#[test]
+fn pending_events_share_the_flip_quota_and_capacity_is_reusable() {
+    let (mut r, f, fb) = setup();
+    for i in 0..64 {
+        assert_eq!(queue(&mut r, f, 1, 1, i), Ok(61));
+    }
+    let mut flip = [0; 24];
+    put(&mut flip, 0, 1);
+    put(&mut flip, 4, fb);
+    put(&mut flip, 8, 1);
+    assert_eq!(ioctl(&mut r, f, 0xb0, &mut flip), Err(EBUSY));
+    assert_eq!(queue(&mut r, f, 1, 0, 1), Err(EBUSY));
+    assert!(r.poll_objects.expire_timers(1018));
+    assert_eq!(queue(&mut r, f, 1, 1, 1), Err(EBUSY));
+    event(&mut r, f, 61, 0);
+    assert_eq!(ioctl(&mut r, f, 0xb0, &mut flip), Ok(0));
+    for i in 1..64 {
+        event(&mut r, f, 61, i);
+    }
+    let mut data = [0u8; 32];
+    assert_eq!(
+        drm::read(&mut r, 1, f, data.as_mut_ptr() as Word, 32),
+        Ok(32)
+    );
+    assert_eq!(get(&data, 0), 2);
+}

@@ -83,6 +83,8 @@ struct Runtime {
     scope_tick: u64,
     page_fail_at: Option<usize>,
     damage_error: bool,
+    alarm_error: bool,
+    reject_output: bool,
     page_calls: usize,
     damage: std::cell::RefCell<Vec<[usize; 4]>>,
     poll_objects: poll_objects::Objects,
@@ -101,6 +103,8 @@ fn runtime() -> Runtime {
         scope_tick: 0,
         page_fail_at: None,
         damage_error: false,
+        alarm_error: false,
+        reject_output: false,
         page_calls: 0,
         damage: Default::default(),
         poll_objects: poll_objects::Objects::new(),
@@ -146,6 +150,9 @@ mod drm_surface {
         if runtime.damage_error { Err(EIO) } else { Ok(()) }
     }
 }
+fn arm_clock_timer(runtime: &mut Runtime) -> Result<(), i32> {
+    if runtime.alarm_error { Err(EIO) } else { Ok(()) }
+}
 fn refresh_clock(_: &mut Runtime) -> Result<(), i32> {
     Ok(())
 }
@@ -167,6 +174,7 @@ fn copyin_bytes(runtime: &Runtime, pid: Word, from: Word, output: &mut [u8]) -> 
     copyin_into(runtime, pid, from, output.as_mut_ptr() as Word, output.len())
 }
 fn copyout_owned(runtime: &Runtime, pid: Word, to: Word, input: &[u8]) -> Result<(), i32> {
+    if runtime.reject_output { return Err(EFAULT); }
     copyin_into(runtime, pid, input.as_ptr() as Word, to, input.len())
 }
 fn request_process_memory_copy_within(
@@ -780,6 +788,8 @@ fn addfb2_rejects_out_of_view_pixels_and_wrapped_geometry() {
 #[path = "linux-drm-atomic.rs"]
 mod atomic;
 
+#[path = "linux-drm-sequence.rs"]
+mod sequence;
 
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/freebsd/drm.rs"]
 mod freebsd_drm;

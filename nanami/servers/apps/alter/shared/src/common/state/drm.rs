@@ -64,11 +64,29 @@ pub struct Device {
     pub buffers: BTreeMap<u32, Buffer>,
     pub framebuffers: BTreeMap<u32, Framebuffer>,
     pub current: u32,
-    pub sequence: u32,
+    // Reverse deadline order. An expired event moves into the readable
+    // FIFO without allocation. Only Objects changes timer membership.
+    pub(super) pending: alloc::vec::Vec<(Word, [u8; EVENT_BYTES])>,
     pub events: VecDeque<[u8; EVENT_BYTES]>,
 }
 
 impl Device {
+    pub fn pending_events(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub(super) fn deadline(&self) -> Option<Word> {
+        self.pending.last().map(|&(deadline, _)| deadline)
+    }
+
+    pub(super) fn expire(&mut self, now: Word) -> bool {
+        let before = self.pending.len();
+        while self.deadline().is_some_and(|deadline| deadline <= now) {
+            self.events.push_back(self.pending.pop().unwrap().1);
+        }
+        before != self.pending.len()
+    }
+
     pub fn new(session: Word, master: bool) -> Self {
         Self {
             session,
@@ -85,7 +103,7 @@ impl Device {
             buffers: BTreeMap::new(),
             framebuffers: BTreeMap::new(),
             current: 0,
-            sequence: 0,
+            pending: alloc::vec::Vec::new(),
             events: VecDeque::new(),
         }
     }

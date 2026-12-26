@@ -345,6 +345,12 @@ event queue empty. The real commit must yield the requested framebuffer
 and one flip event. The active mode remains queryable after dropping
 the caller's blob reference. The harness separately verifies the pixels.
 
+Legacy, GBM and atomic KMS checks call drmCrtcGetSequence and schedule
+16 CRTC events with drmCrtcQueueSequence. They block on poll, check the
+cookie, sequence and timestamp, and report mean and maximum time from
+the virtual refresh boundary to the CPU sample after read. These figures
+include guest scheduling and syscall overhead.
+
 ## Xfce session
 
 Use only a disposable x86-64 test root. This stage installs a test

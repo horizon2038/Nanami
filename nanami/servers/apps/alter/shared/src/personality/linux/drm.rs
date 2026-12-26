@@ -14,6 +14,7 @@ mod atomic;
 mod prime;
 #[path = "drm/sequence.rs"]
 mod sequence;
+pub(super) use sequence::wait_vblank;
 
 const CRTC: u32 = 1;
 const ENCODER: u32 = 2;
@@ -633,7 +634,7 @@ fn flip(runtime: &mut Runtime, pid: Word, id: Word, framebuffer: u32, cookie: Op
     if let Some(cookie) = cookie {
         let now = (runtime.monotonic_ticks as u128 * 1_000_000
             / runtime.monotonic_tick_hz.max(1) as u128) as u64;
-        let sequence = sequence::current(runtime) as u32;
+        let sequence = drm_refresh::current(runtime) as u32;
         let device = device_mut(runtime, id)?;
         let mut event = [0; EVENT_BYTES];
         put32(&mut event, 0, 2); // DRM_EVENT_FLIP_COMPLETE

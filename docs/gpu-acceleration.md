@@ -2112,3 +2112,40 @@ Lag runs from the virtual boundary through the read and clock sample.
 The four-vCPU atomic run contains a long tail. The legacy sample on
 the same clock path did not reproduce it. Repeat before attributing
 this to modesetting. No physical vblank was measured.
+
+The GBM checks passed at both CPU counts. The 16-event mean and
+maximum lag were 522.97 and 654.29 µs at one vCPU, 1037.85 and
+4851.21 µs at four. A separate four-vCPU X11 launch logged successful
+client and server exits but the host runner returned 143. Repeat the
+screen and exit checks on the image with legacy vblank support.
+
+### Legacy Linux vblank
+
+Use the [Linux wait and event conventions](https://codebrowser.dev/linux/linux/drivers/gpu/drm/drm_vblank.c.html#1745)
+for CRTC index zero. A relative zero query completes immediately.
+A future blocking request parks a deadline-only wait. At wake the
+supervisor reports the current sequence and timeval without consulting
+a possibly reused fd. Scheduled events retain the requesting open and
+share the same quota and timer index as 64-bit sequence events.
+Absolute 32-bit values are interpreted relative to the nearest wrap.
+
+All 505 Linux tests in the eight suites passed. In a real libdrm guest
+both 1 and 4 vCPU atomic runs passed a query, blocking two-frame wait,
+NEXTONMISS event, software rendering and capture. The four-vCPU stock
+X11 test also passed. To separate the cost of concurrent QEMU screen
+capture, run the same --vulkan-atomic guest a second time using
+`--graphics --program 'busybox sh /bin/alter-virtgpu.sh atomic' --exit-diagnostics`
+without --venus-drm. That command still starts the Venus renderer.
+Use this run for timing only. Retain the independent capture runs for
+correctness. As above, each lag sample covers 16 modern sequence events.
+
+| vCPUs | Concurrent capture | Mean µs | Max µs |
+|---:|:---|---:|---:|
+| 1 | yes | 1265.78 | 12140.72 |
+| 4 | yes | 1507.23 | 12282.39 |
+| 1 | no | 630.23 | 1014.03 |
+| 4 | no | 858.83 | 987.27 |
+
+The roughly 12 ms tails did not recur in either control. These short
+runs are consistent with measurement interference and do not prove a
+cause. Compare timings with capture disabled for longer experiments.

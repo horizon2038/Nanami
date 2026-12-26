@@ -215,7 +215,34 @@ fn start_wait(
     Ok(None)
 }
 
+pub(super) fn park_vblank(
+    runtime: &mut Runtime, pid: Word, context: LinuxSyscallContext, deadline: Word,
+) -> Result<(), i32> {
+    // A deadline-only wait owns no fd interest. Unrelated object changes
+    // cannot resume it, and normal signal/cancellation bookkeeping applies.
+    let wait = ReadinessWait {
+        context, unix_io_resource: 0, entries: [PollFd::EMPTY; PollFd::INLINE],
+        count: 0, sources: 0, files_generation: 0, unix_interests: Default::default(),
+        deadline: Some(deadline), select: false,
+    };
+    if !runtime.park_readiness_wait(pid, wait) {
+        return Err(super::ENOMEM);
+    }
+    if can_change_alarm(runtime, Some(deadline)) {
+        if let Err(error) = arm_clock_timer(runtime) {
+            runtime.clear_readiness_wait(pid);
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
 fn complete_wait(runtime: &mut Runtime, pid: Word, wait: &ReadinessWait, wide: &[PollFd]) -> Result<Word, i32> {
+    if wait.context.number == super::SYS_IOCTL
+        && wait.context.args[1] as u32 == super::drm_refresh::WAIT_VBLANK
+    {
+        return super::drm_refresh::reply(runtime, pid, wait.context.args[2]);
+    }
     if let Some(result) = super::unix::retry(runtime, pid, wait.context) {
         return result;
     }

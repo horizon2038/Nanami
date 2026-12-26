@@ -69,6 +69,8 @@ use framebuffer::*;
 
 #[path = "linux/drm.rs"]
 mod drm;
+#[path = "linux/drm/refresh.rs"]
+mod drm_refresh;
 #[path = "linux/drm_sync.rs"]
 mod drm_sync;
 #[path = "linux/virtgpu.rs"]
@@ -857,6 +859,16 @@ pub fn dispatch_syscall(
             context.args[4],
         ),
         SYS_BRK => sys_brk(runtime, native_pid, context.args[0]),
+        SYS_IOCTL if context.args[1] as u32 == drm_refresh::WAIT_VBLANK => {
+            match drm::wait_vblank(runtime, native_pid, context.args[0], context.args[2]) {
+                Ok(None) => Ok(0),
+                Ok(Some(deadline)) => match poll_wait::park_vblank(runtime, native_pid, context, deadline) {
+                    Ok(()) => return EmulationAction::Park,
+                    Err(errno) => Err(errno),
+                },
+                Err(errno) => Err(errno),
+            }
+        }
         SYS_IOCTL if virtgpu::is_request(runtime, native_pid, &context) => {
             match virtgpu::ioctl(runtime, native_pid, context) {
                 Ok(None) => return EmulationAction::Park,

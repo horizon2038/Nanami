@@ -127,3 +127,44 @@ fn pending_events_share_the_flip_quota_and_capacity_is_reusable() {
     );
     assert_eq!(get(&data, 0), 2);
 }
+
+#[test]
+fn legacy_query_deadline_and_event_wrap_share_the_same_clock() {
+    let (mut r, f, _) = setup();
+    let mut data = [0u8; 24];
+    let address = data.as_mut_ptr() as Word;
+    put(&mut data, 0, 1);
+    assert_eq!(drm::wait_vblank(&mut r, 1, 0, address), Ok(None));
+    assert_eq!((get(&data, 4), wide(&data, 8), wide(&data, 16)), (60, 1, 0));
+    put(&mut data, 0, 1);
+    put(&mut data, 4, 1);
+    assert_eq!(drm::wait_vblank(&mut r, 1, 0, address), Ok(Some(1018)));
+    assert_eq!(r.poll_objects.timer_deadline(), None);
+    for flags in [2, 0x4000_0000, 0x2000_0000, 0x0800_0000] {
+        put(&mut data, 0, flags);
+        assert_eq!(drm::wait_vblank(&mut r, 1, 0, address), Err(EINVAL));
+    }
+    r.monotonic_tick_hz = 60;
+    r.monotonic_ticks = u32::MAX as Word;
+    put(&mut data, 0, 0x0400_0000);
+    put(&mut data, 4, 0);
+    put64(&mut data, 8, Word::MAX);
+    assert_eq!(drm::wait_vblank(&mut r, 1, 0, address), Ok(None));
+    assert_eq!(r.poll_objects.timer_deadline(), Some(1 << 32));
+    assert!(!r.poll_objects.expire_timers(r.monotonic_ticks));
+    assert!(r.poll_objects.expire_timers(1 << 32));
+    let mut data = [0u8; 32];
+    assert_eq!(
+        drm::read(&mut r, 1, f, data.as_mut_ptr() as Word, 32),
+        Ok(32)
+    );
+    assert_eq!(
+        (
+            get(&data, 0),
+            wide(&data, 8),
+            get(&data, 24),
+            get(&data, 28)
+        ),
+        (1, Word::MAX, 0, 1)
+    );
+}

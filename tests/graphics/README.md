@@ -345,7 +345,9 @@ event queue empty. The real commit must yield the requested framebuffer
 and one flip event. The active mode remains queryable after dropping
 the caller's blob reference. The harness separately verifies the pixels.
 
-Legacy, GBM and atomic KMS checks call drmCrtcGetSequence and schedule
+Legacy, GBM and atomic KMS checks first call drmWaitVBlank for a query,
+a blocking two-frame wait and a next-on-miss event. They require a full
+64-bit cookie and the correct CRTC ID. They call drmCrtcGetSequence and schedule
 16 CRTC events with drmCrtcQueueSequence. They block on poll, check the
 cookie, sequence and timestamp, and report mean and maximum time from
 the virtual refresh boundary to the CPU sample after read. These figures

@@ -79,9 +79,36 @@ void present_atomic(int fd, uint32_t connector, uint32_t crtc, uint32_t fb,
     puts("PASS libdrm atomic modeset and mode lifetime");
 }
 
+static void check_wait_vblank(int fd, uint32_t crtc) {
+    drmVBlank query = {.request.type = DRM_VBLANK_RELATIVE};
+    CHECK(!drmWaitVBlank(fd, &query));
+    uint32_t before = query.reply.sequence;
+    drmVBlank wait = {.request = {.type = DRM_VBLANK_RELATIVE, .sequence = 2}};
+    CHECK(!drmWaitVBlank(fd, &wait));
+    CHECK((int32_t)(wait.reply.sequence - before) >= 2);
+    CHECK(wait.reply.tval_sec >= query.reply.tval_sec && wait.reply.tval_usec >= 0 &&
+          wait.reply.tval_usec < 1000000);
+    uint64_t cookie = UINT64_C(0xa891fe65b1234567);
+    drmVBlank request = {.request = {
+        .type = DRM_VBLANK_EVENT | DRM_VBLANK_NEXTONMISS,
+        .sequence = before, .signal = cookie,
+    }};
+    CHECK(!drmWaitVBlank(fd, &request));
+    CHECK((int32_t)(request.reply.sequence - wait.reply.sequence) > 0);
+    struct pollfd pfd = {.fd = fd, .events = POLLIN};
+    CHECK(poll(&pfd, 1, 2000) == 1 && pfd.revents == POLLIN);
+    struct drm_event_vblank event;
+    CHECK(read(fd, &event, sizeof(event)) == sizeof(event));
+    CHECK(event.base.type == DRM_EVENT_VBLANK && event.base.length == sizeof(event));
+    CHECK(event.sequence == request.reply.sequence && event.user_data == cookie &&
+          event.crtc_id == crtc && event.tv_usec < 1000000);
+    puts("PASS legacy vblank query, blocking wait and next-on-miss event");
+}
+
 // A flip acknowledges the software transfer. Check the separately
 // scheduled virtual CRTC clock through libdrm and a real blocking poll.
 void check_sequences(int fd, uint32_t crtc) {
+    check_wait_vblank(fd, crtc);
     uint64_t previous, last_ns;
     CHECK(!drmCrtcGetSequence(fd, crtc, &previous, &last_ns));
     enum { SAMPLES = 16 };

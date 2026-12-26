@@ -48,6 +48,14 @@ clock, so two software flips in a refresh interval may share a sequence.
 Only outstanding events participate in the deadline index. The clock
 continues across virtual modesets and does not measure physical scanout.
 
+For legacy DRM_IOCTL_WAIT_VBLANK, CRTC index zero supports queries,
+blocking waits, EVENT and NEXTONMISS. Absolute 32-bit targets are
+resolved in the closest epoch. A blocking call uses the existing
+readiness deadline and writes the sampled sequence and timeval at wake.
+The event path delivers DRM_EVENT_VBLANK through the same per-open
+queue as sequence and flip events. Other CRTCs and Unix signal delivery
+are unsupported.
+
 Enabling DRM_CLIENT_CAP_UNIVERSAL_PLANES exposes the primary plane.
 DRM_CLIENT_CAP_ATOMIC also exposes the fixed-mode plane, CRTC and
 connector properties. MODE_ID accepts a blob matching the advertised

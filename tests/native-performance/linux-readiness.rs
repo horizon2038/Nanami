@@ -1,5 +1,7 @@
 #![allow(dead_code, private_interfaces)]
 extern crate alloc;
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/drm/refresh.rs"]
+mod drm_refresh;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/record_locks.rs"]
 mod record_locks;
 #[path = "linux-record-locks.rs"]
@@ -293,6 +295,8 @@ const LINUX_POLLNVAL: i16 = 32;
 const LINUX_POLLRDNORM: i16 = 64;
 const LINUX_POLLWRNORM: i16 = 256;
 const LINUX_POLLRDHUP: i16 = 8192;
+const SYS_IOCTL: usize = 16;
+const ALTER_FB_PRESENT_HZ: usize = 60;
 const SYS_POLL: usize = 7;
 const SYS_SELECT: usize = 23;
 const SYS_PPOLL: usize = 271;
@@ -6959,3 +6963,29 @@ fn graphics_session(r: &Runtime, _: Word) -> Result<TestSession, i32> {
 mod virtgpu;
 #[path = "linux-virtgpu.rs"]
 mod virtgpu_tests;
+
+#[test]
+fn blocking_vblank_only_resumes_on_its_deadline_and_reports_clock_at_wake() {
+    let mut r = runtime();
+    let mut reply = [0u8; 24];
+    let context = LinuxSyscallContext {
+        number: SYS_IOCTL,
+        args: [4, drm_refresh::WAIT_VBLANK as Word, reply.as_mut_ptr() as Word, 0, 0, 0],
+    };
+    poll_wait::park_vblank(&mut r, 1, context, 117).unwrap();
+    assert_eq!(r.clock_deadline, Some(117));
+    r.monotonic_ticks = 116;
+    wake_readiness_waiters(&mut r, READY_TIMER | READY_OBJECT);
+    assert!(r.managed[0].readiness_wait.is_some());
+    assert_eq!(reply, [0; 24]);
+    r.monotonic_ticks = 135;
+    wake_readiness_waiters(&mut r, READY_TIMER);
+    assert!(r.managed[0].readiness_wait.is_none());
+    RETURNS.with(|v| assert_eq!(&*v.borrow(), &[(101, 0)]));
+    assert_eq!(u32::from_le_bytes(reply[4..8].try_into().unwrap()), 8);
+    assert_eq!(u64::from_le_bytes(reply[16..24].try_into().unwrap()), 133333);
+    r.alarm_error = true;
+    r.clock_deadline = None;
+    assert_eq!(poll_wait::park_vblank(&mut r, 1, context, 150), Err(EIO));
+    assert!(r.managed[0].readiness_wait.is_none());
+}

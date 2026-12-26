@@ -1,6 +1,8 @@
 //! Real DRM ioctl/ownership/event handlers; native memory/graphics IPC mocked.
 #![allow(dead_code, private_interfaces)]
 extern crate alloc;
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/drm/refresh.rs"]
+mod drm_refresh;
 extern crate self as nanami_runtime;
 type Word = usize;
 const LINUX_FD_MAX: usize = 64;

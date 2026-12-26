@@ -39,13 +39,21 @@ impl Vectors<'_> {
     }
 }
 
+// Native-width iovecs and aligned SCM_RIGHTS payloads are common to
+// both ABIs. The header widths, positions and socket level differ.
+#[derive(Clone, Copy)]
+struct Header {
+    address: Word,
+    freebsd: bool,
+}
+
 struct Message<'a> {
     vectors: Vectors<'a>,
     control: Word,
     control_len: Word,
     name: Word,
     name_len: Word,
-    header: Option<Word>,
+    header: Option<Header>,
 }
 
 fn length(message: &Message) -> Result<usize, i32> {
@@ -324,17 +332,22 @@ fn rights(runtime: &mut Runtime, pid: Word, message: &Message) -> Result<Vec<Lin
     // Snapshot ancillary bytes with one memory-copy RPC, not one RPC per FD.
     read_target_memory(runtime, pid, message.control, message.control_len).map_err(|_| EFAULT)?;
     let mut offset = 0;
+    let freebsd = message.header.is_some_and(|h| h.freebsd);
     while message.control_len - offset >= 16 {
-        let len = read_shm_u64(runtime, offset);
-        let level = read_shm_u32(runtime, offset + 8);
-        let kind = read_shm_u32(runtime, offset + 12);
+        let (len, level, kind) = if freebsd {
+            (read_shm_u32(runtime, offset) as Word, read_shm_u32(runtime, offset + 4),
+             read_shm_u32(runtime, offset + 8))
+        } else {
+            (read_shm_u64(runtime, offset), read_shm_u32(runtime, offset + 8),
+             read_shm_u32(runtime, offset + 12))
+        };
         if len < 16 || len > message.control_len - offset {
             return Err(EINVAL);
         }
-        if level != LINUX_SOL_SOCKET as u32 {
+        if level != (if freebsd { 0xffff } else { LINUX_SOL_SOCKET as u32 }) {
             return Err(EOPNOTSUPP);
         }
-        if kind == 2 {
+        if !freebsd && kind == 2 {
             // SCM_CREDENTIALS must match the current sender, even if the peer ignores it.
             if len != 28 {
                 return Err(EINVAL);
@@ -826,9 +839,16 @@ fn receive(
                 }
                 if !descriptors.is_empty() {
                     let rights = &mut control[cred_space..];
-                    rights[..8].copy_from_slice(&(len as u64).to_ne_bytes());
-                    rights[8..12].copy_from_slice(&(LINUX_SOL_SOCKET as u32).to_ne_bytes());
-                    rights[12..16].copy_from_slice(&1u32.to_ne_bytes());
+                    if header.freebsd {
+                        rights[..4].copy_from_slice(&(len as u32).to_ne_bytes());
+                        rights[4..8].copy_from_slice(&0xffffu32.to_ne_bytes());
+                        rights[8..12].copy_from_slice(&1u32.to_ne_bytes());
+                        rights[12..16].fill(0);
+                    } else {
+                        rights[..8].copy_from_slice(&(len as u64).to_ne_bytes());
+                        rights[8..12].copy_from_slice(&(LINUX_SOL_SOCKET as u32).to_ne_bytes());
+                        rights[12..16].copy_from_slice(&1u32.to_ne_bytes());
+                    }
                     for (index, fd) in descriptors.iter().enumerate() {
                         rights[16 + index * 4..20 + index * 4]
                             .copy_from_slice(&(*fd as u32).to_ne_bytes());
@@ -925,7 +945,7 @@ fn disconnected(
 fn write_receive_result(
     runtime: &Runtime,
     pid: Word,
-    header: Word,
+    header: Header,
     address_len: u32,
     control_len: Word,
     flags: u32,
@@ -933,11 +953,17 @@ fn write_receive_result(
 ) -> Result<(), i32> {
     let address_len = address_len.to_ne_bytes();
     let control_len = (control_len as u64).to_ne_bytes();
-    let flags = flags.to_ne_bytes();
+    let (width, result) = if header.freebsd {
+        let mut bsd = 0u32;
+        if flags & MSG_TRUNC as u32 != 0 { bsd |= 0x10; }
+        if flags & MSG_CTRUNC as u32 != 0 { bsd |= 0x20; }
+        (4, bsd)
+    } else { (8, flags) };
+    let flags = result.to_ne_bytes();
     let fields = [
-        (header + 8, &address_len[..]),
-        (header + 40, &control_len[..]),
-        (header + 48, &flags[..]),
+        (header.address + 8, &address_len[..]),
+        (header.address + 40, &control_len[..width]),
+        (header.address + 40 + width, &flags[..]),
     ];
     if let Some(payload) = payload {
         super::guest_memory::copyout_owned_many(
@@ -974,13 +1000,23 @@ pub(super) fn io(
     let a = context.args;
     let vector = match context.number {
         SYS_SENDMSG | SYS_RECVMSG => {
-            let [name, len, iov, count, control, control_len] =
-                read_message_words(runtime, pid, a[1]).map_err(|_| EFAULT)?;
+            let freebsd = runtime.managed_process(pid)
+                .is_some_and(|p| p.personality == crate::state::OsPersonality::FreeBsd);
+            let [name, len, iov, count, control, control_len] = if freebsd {
+                // FreeBSD's int iovlen and socklen_t controllen occupy
+                // only four bytes each. Never consume padding or flags.
+                read_target_memory(runtime, pid, a[1], 48).map_err(|_| EFAULT)?;
+                [read_shm_u64(runtime, 0), read_shm_u32(runtime, 8) as Word,
+                 read_shm_u64(runtime, 16), read_shm_u32(runtime, 24) as Word,
+                 read_shm_u64(runtime, 32), read_shm_u32(runtime, 40) as Word]
+            } else {
+                read_message_words(runtime, pid, a[1]).map_err(|_| EFAULT)?
+            };
             message.name = name;
             message.name_len = len as u32 as Word;
             message.control = control;
             message.control_len = control_len;
-            message.header = Some(a[1]);
+            message.header = Some(Header { address: a[1], freebsd });
             Some((iov, count))
         }
         SYS_READV | SYS_WRITEV => Some((a[1], a[2])),

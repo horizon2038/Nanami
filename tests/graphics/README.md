@@ -429,7 +429,8 @@ done
 
 The guest uses CPU pixels to isolate the display ABI. It checks the
 virtual card's identity, master changes, rejection of a malformed GEM
-close, resources, PRIME export and reimport, shared mappings, atomic
+close, resources, PRIME export, SCM_RIGHTS transfer after closing the
+exporter's DRM handle, reimport, shared mappings, atomic
 test-only validation and commit, page flip, poll and event consumption.
 The harness checks pixels on Honoka and the status of the actual process.
 The fixture returns the C source line on assertion failure. Add

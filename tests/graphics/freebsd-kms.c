@@ -4,6 +4,8 @@
 #include <sys/param.h>
 #include <sys/cpuset.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
 #include <dirent.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -24,6 +26,45 @@
 
 void present_atomic(int fd, uint32_t connector, uint32_t crtc, uint32_t fb,
                     const struct drm_mode_modeinfo *mode);
+
+// Close the only local DMA-BUF descriptor after sending it. The packet
+// must retain the backing allocation until a successful receive.
+static int transfer(int *fd) {
+    int pair[2];
+    CHECK(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
+    char tag = 'G';
+    struct iovec payload = {.iov_base = &tag, .iov_len = 1};
+    union {
+        struct cmsghdr align;
+        unsigned char bytes[CMSG_SPACE(sizeof(int))];
+    } control = {0};
+    struct msghdr msg = {
+        .msg_iov = &payload, .msg_iovlen = 1,
+        .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes),
+    };
+    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    CHECK(c);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), fd, sizeof(*fd));
+    CHECK(sendmsg(pair[0], &msg, 0) == 1);
+    CHECK(!close(*fd));
+    CHECK(!close(pair[0]));
+
+    tag = 0;
+    memset(control.bytes, 0xff, sizeof(control.bytes));
+    msg.msg_flags = -1;
+    CHECK(recvmsg(pair[1], &msg, MSG_CMSG_CLOEXEC) == 1);
+    CHECK(!msg.msg_flags && tag == 'G');
+    c = CMSG_FIRSTHDR(&msg);
+    CHECK(c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS &&
+          c->cmsg_len == CMSG_LEN(sizeof(int)) && !CMSG_NXTHDR(&msg, c));
+    memcpy(fd, CMSG_DATA(c), sizeof(*fd));
+    CHECK(fcntl(*fd, F_GETFD) == FD_CLOEXEC);
+    CHECK(!close(pair[1]));
+    return 0;
+}
 
 int main(void) {
     cpuset_t affinity;
@@ -76,6 +117,8 @@ int main(void) {
     CHECK(!drmPrimeHandleToFD(donor, sharing.handle, sharing.flags, &sharing.fd));
     CHECK(fcntl(sharing.fd, F_GETFD) == FD_CLOEXEC);
     CHECK(close(donor) == 0);
+    int error = transfer(&sharing.fd);
+    if (error) return error;
     struct drm_prime_handle imported = {.fd = sharing.fd};
     CHECK(!drmPrimeFDToHandle(fd, imported.fd, &imported.handle));
     struct drm_mode_map_dumb map = {.handle = imported.handle};

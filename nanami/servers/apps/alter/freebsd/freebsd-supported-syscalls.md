@@ -21,6 +21,11 @@ binary compatibility.
 
 `dup`, `dup2`, `pipe`, `fcntl`, `ioctl`, `poll`, and `select`.
 
+Connected Unix stream sockets support `socketpair`, `sendmsg` and
+`recvmsg` for passing descriptors via `SCM_RIGHTS`, including PRIME
+DMA-BUFs and `MSG_CMSG_CLOEXEC`. The tested path uses unnamed peers.
+Named sockets and FreeBSD credentials are outside this subset.
+
 ## Memory
 
 `mmap`, `mprotect`, `munmap`, and `break`.

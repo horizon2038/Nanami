@@ -25,6 +25,9 @@ const FREEBSD_SYS_CHDIR: Word = 12;
 const FREEBSD_SYS_MKNOD: Word = 14;
 const FREEBSD_SYS_BREAK: Word = 17;
 const FREEBSD_SYS_GETPID: Word = 20;
+const FREEBSD_SYS_RECVMSG: Word = 27;
+const FREEBSD_SYS_SENDMSG: Word = 28;
+const FREEBSD_SYS_SOCKETPAIR: Word = 135;
 const FREEBSD_SYS_GETUID: Word = 24;
 const FREEBSD_SYS_GETEUID: Word = 25;
 const FREEBSD_SYS_ACCESS: Word = 33;
@@ -191,6 +194,42 @@ pub fn dispatch_syscall(
         return EmulationAction::Return(-FREEBSD_ENOSYS);
     };
     translate_open_flags(&mut translated);
+    if context.number == FREEBSD_SYS_SOCKETPAIR {
+        let kind = context.args[1];
+        if context.args[0] != 1 || kind & !0x3000_000f != 0 {
+            return EmulationAction::Return(-FREEBSD_EINVAL);
+        }
+        translated.args[1] = kind & 15;
+        if kind & 0x1000_0000 != 0 {
+            translated.args[1] |= LINUX_O_CLOEXEC;
+        }
+        if kind & 0x2000_0000 != 0 {
+            translated.args[1] |= LINUX_O_NONBLOCK;
+        }
+    }
+    if matches!(context.number, FREEBSD_SYS_RECVMSG | FREEBSD_SYS_SENDMSG) {
+        let Some(file) = runtime.linux_file(native_pid, context.args[0]) else {
+            return EmulationAction::Return(-9);
+        };
+        if file.kind != crate::state::LinuxFileKind::SocketUnix {
+            return EmulationAction::Return(-38); // ENOTSOCK
+        }
+        let flags = context.args[2] as u32;
+        if flags & !(2 | 0x10 | 0x80 | 0x20000 | 0x40000) != 0 {
+            return EmulationAction::Return(-45); // EOPNOTSUPP
+        }
+        translated.args[2] = (flags & 2) as Word;
+        for (bsd, linux) in [
+            (0x10, 0x20),
+            (0x80, 0x40),
+            (0x20000, 0x4000),
+            (0x40000, 0x40000000),
+        ] {
+            if flags & bsd != 0 {
+                translated.args[2] |= linux;
+            }
+        }
+    }
     if context.number == FREEBSD_SYS_IOCTL {
         let Some(request) = drm::request(context.args[1]) else {
             return EmulationAction::Return(-25); // ENOTTY
@@ -209,7 +248,13 @@ pub fn dispatch_syscall(
     let action = linux::dispatch_syscall(runtime, native_pid, translated);
     if matches!(
         context.number,
-        FREEBSD_SYS_IOCTL | FREEBSD_SYS_READ | FREEBSD_SYS_POLL | FREEBSD_SYS_MMAP
+        FREEBSD_SYS_IOCTL
+            | FREEBSD_SYS_READ
+            | FREEBSD_SYS_POLL
+            | FREEBSD_SYS_MMAP
+            | FREEBSD_SYS_SOCKETPAIR
+            | FREEBSD_SYS_SENDMSG
+            | FREEBSD_SYS_RECVMSG
     ) {
         if let EmulationAction::Return(result) = action {
             return EmulationAction::Return(translate_error(result));
@@ -224,7 +269,14 @@ fn translate_error(result: isize) -> isize {
         -38 => -FREEBSD_ENOSYS,
         -71 => -92,  // EPROTO
         -75 => -84,  // EOVERFLOW
+        -88 => -38,  // ENOTSOCK
+        -90 => -40,  // EMSGSIZE
+        -91 => -41,  // EPROTOTYPE
+        -93 => -43,  // EPROTONOSUPPORT
+        -94 => -44,  // ESOCKTNOSUPPORT
         -95 => -45,  // EOPNOTSUPP
+        -104 => -54, // ECONNRESET
+        -107 => -57, // ENOTCONN
         -110 => -60, // ETIMEDOUT
         -125 => -85, // ECANCELED
         value => value,
@@ -233,6 +285,9 @@ fn translate_error(result: isize) -> isize {
 
 fn translate_syscall_context(context: LinuxSyscallContext) -> Option<LinuxSyscallContext> {
     let number = match context.number {
+        FREEBSD_SYS_SOCKETPAIR => linux::SYS_SOCKETPAIR,
+        FREEBSD_SYS_RECVMSG => linux::SYS_RECVMSG,
+        FREEBSD_SYS_SENDMSG => linux::SYS_SENDMSG,
         FREEBSD_SYS_READ => linux::SYS_READ,
         FREEBSD_SYS_WRITE => linux::SYS_WRITE,
         FREEBSD_SYS_OPEN => linux::SYS_OPEN,

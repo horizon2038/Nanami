@@ -14,6 +14,21 @@ import time
 # The legacy launch metadata uses this byte limit (common/abi.rs).
 ALTER_IMAGE_NAME_MAX = 24
 
+def msix_enabled(text):
+    if "controlq MSI-X enabled" in text or re.search(
+            r"virtio-gpu\.perf\][^\n]* (?:irqs=[1-9][0-9]*|msix=true)", text):
+        return True
+    # Other vCPUs can insert bytes even inside the driver name. Require
+    # the complete readback message in order within a short serial burst.
+    # Neither the IRQ grant nor scanout alone establishes queue routing.
+    record = "[virtio-gpu] controlq MSI-X enabled"
+    for start in (m.start() for m in re.finditer(r"\[", text)):
+        burst = iter(text[start:start + 4 * len(record)])
+        if all(byte in burst for byte in record):
+            return True
+    return False
+
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--image", type=pathlib.Path, required=True)
 parser.add_argument("--smp", type=int, default=4)
@@ -351,11 +366,6 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 # Require positive evidence from a completed frame if either
                 # boot record was split by concurrent serial writers.
                 wait_for(lambda log: f"display transactions presented kind={kind}" in log)
-            # Early boot logs may interleave byte by byte on SMP. A nonzero
-            # IRQ count is independent positive evidence of queue interrupts.
-            def msix_enabled(text):
-                return "controlq MSI-X enabled" in text or re.search(
-                    r"virtio-gpu\.perf\][^\n]* (?:irqs=[1-9][0-9]*|msix=true)", text)
             if args.expect_virtio_msix:
                 wait_for(msix_enabled)
             if args.virtio_gpu_no_msix and msix_enabled(text):

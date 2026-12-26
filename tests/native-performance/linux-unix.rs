@@ -159,6 +159,8 @@ mod abi {
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/diagnostics.rs"]
 mod diagnostics;
 mod state {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum OsPersonality { Linux, FreeBsd }
     pub(crate) use crate::Process as ManagedProcess;
     pub const LINUX_FD_MAX: usize = crate::LINUX_FD_MAX;
     pub use crate::{poll_objects, readiness, unix_sockets};
@@ -174,6 +176,7 @@ mod filesystem {
     }
 }
 struct Process {
+    personality: state::OsPersonality,
     pid: Word,
     tgid: Word,
     image_name: [u8; 4],
@@ -226,6 +229,7 @@ impl Runtime {
             managed: [10, 20]
                 .into_iter()
                 .map(|pid| Process {
+                    personality: state::OsPersonality::Linux,
                     pid,
                     tgid: pid,
                     image_name: *b"surf",
@@ -3566,3 +3570,39 @@ fn passcred_budgets_aligned_control_space_before_installing_rights() {
 #[path = "guest-record-transport.rs"]
 mod guest_records;
 use guest_records::*;
+
+#[test]
+fn freebsd_rights_use_32bit_lengths_and_leave_the_next_word_untouched() {
+    let mut r = Runtime::new();
+    r.managed_process_mut(10).unwrap().personality = state::OsPersonality::FreeBsd;
+    let [sender, receiver] = pair(&mut r, 1);
+    let fd = eventfd::allocate(&mut r, 10, LinuxFileKind::DmaBuf,
+        poll_objects::Object::DmaBuf(poll_objects::DmaBuf {
+            memory: 123, offset: 4096, bytes: 8192, writable: true,
+        }), 0).unwrap();
+    let id = r.linux_file(10, fd).unwrap().resource;
+    let mut byte = 42u8;
+    let mut vector = Iov { pointer: &mut byte as *mut u8 as Word, len: 1 };
+    let mut control = [20u32, 0xffff, 1, 0, fd as u32, 0];
+    let mut header = [0, 0, &mut vector as *mut _ as Word, 0xdead_beef_0000_0001,
+        control.as_mut_ptr() as Word, 0xffff_ffff_0000_0018, Word::MAX];
+    let pointer = header.as_mut_ptr() as Word;
+    control[0] = 15;
+    assert_eq!(call(&mut r, 10, SYS_SENDMSG, [sender as Word, pointer, 0, 0, 0, 0]),
+               EmulationAction::Return(-(EINVAL as isize)));
+    control[0] = 20;
+    assert_eq!(call(&mut r, 10, SYS_SENDMSG, [sender as Word, pointer, 0, 0, 0, 0]),
+               EmulationAction::Return(1));
+    close_linux_fd(&mut r, 10, fd).unwrap();
+    control.fill(u32::MAX);
+    byte = 0;
+    assert_eq!(call(&mut r, 10, SYS_RECVMSG, [receiver as Word, pointer, MSG_CMSG_CLOEXEC, 0, 0, 0]),
+               EmulationAction::Return(1));
+    assert_eq!((byte, header[5], header[6]), (42, 24, Word::MAX));
+    assert_eq!(&control[..4], &[20, 0xffff, 1, 0]);
+    let received = control[4] as Word;
+    let file = r.linux_file(10, received).unwrap();
+    assert_eq!((file.resource, file.flags & LINUX_FD_CLOEXEC), (id, LINUX_FD_CLOEXEC));
+    close_linux_fd(&mut r, 10, received).unwrap();
+    assert!(r.poll_objects.get(id).is_none());
+}

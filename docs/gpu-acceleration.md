@@ -1221,3 +1221,23 @@ syscalls in the traces. Modern directory enumeration currently covers
 virtual directories, excluding devpts and the guest-root overlay.
 Linux Zink on four vCPUs and vulkaninfo on one also passed with the
 shared virtual directory iterator.
+
+### Unix descriptor transfer and Linux regression
+
+FreeBSD amd64 socketpair, sendmsg and recvmsg now translate the 48-byte
+msghdr, 32-bit cmsg length, SOL_SOCKET, flag bits and error values. The
+existing Unix queues own all in-flight references. FreeBSD libc/libdrm
+sent a PRIME FD, closed the original FD and sender, received it with
+MSG_CMSG_CLOEXEC and imported it into another DRM open. CPU pixels and
+process exit passed on one and four vCPUs. This uses an unnamed stream
+pair within one process. FreeBSD Mesa rendering is unverified. Further
+work prioritizes Linux.
+
+The shared Unix host suite passed 87 cases including invalid length,
+ABI padding and release after the last close. Two four-vCPU Linux DRI3
+boots stalled in the MSI-X assertion before launching Xorg. An ext2
+message split the queue vector readback record in both traces. Match
+the full ordered message within a bounded serial burst when contiguous
+evidence is missing. Replayed both traces and checked rejection of
+failure messages. Linux DRI3 passed on the next run with the independent
+pixel check and zero exits from vk-check, Xorg, xinit and venus-server.

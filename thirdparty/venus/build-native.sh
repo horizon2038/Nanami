@@ -34,3 +34,9 @@ for shader in triangle.vert triangle.frag verify.comp; do
     glslangValidator -V --vn "$name" -o "$out/$name.h" "$fixture/$shader"
 done
 compile "$fixture/native-client.c" smoke nanami_venus_smoke
+# This consumer must compile against the public headers without the
+# generated encoders or the client's private include paths.
+"${CC:-clang}" -std=c11 -O2 -ffreestanding -fno-stack-protector \
+    -mno-red-zone -mno-sse -mno-sse2 -Wall -Wextra -Werror -I"$here/native" \
+    -c "$fixture/native-present.c" -o "$out/present.o"
+ar rcs "$out/libnanami_venus_smoke.a" "$out/present.o"

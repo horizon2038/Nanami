@@ -1,6 +1,12 @@
 #include "internal.h"
 #include "wsi.h"
+#include "commands.h"
 #include "transfer.h"
+
+uint64_t nn_venus_now(const struct nn_venus_device *session) {
+    struct platform *p = platform_of(session->device);
+    return p ? nn_venus_clock_ns(p->stream->connection) : 0;
+}
 
 // Keep driver IDs distinct from process pointers. The first implementation
 // enumerates one physical device for the renderer selected by the launcher.
@@ -69,4 +75,22 @@ int nn_venus_run(struct connection *connection, uint32_t resource, VkDeviceSize 
     int status = enumerate(s, staging_bytes, app_fn, userdata);
     vn_encode_vkDestroyRingMESA(begin(s,false), 0, s->ring);
     return control(s) ? status : 10;
+}
+
+int nn_venus_read_staging(const struct nn_venus_device *session, size_t offset,
+                          void *dst, size_t bytes) {
+    struct platform *p = platform_of(session->device);
+    if (!p || p->lost || !dst || offset > p->capacity || bytes > p->capacity - offset) return -1;
+    uint8_t *out = dst;
+    while (bytes) {
+        const volatile uint32_t *page = nn_venus_page(p->stream->connection, offset / 4096);
+        if (!page) return -1;
+        size_t part = 4096 - offset % 4096;
+        if (part > bytes) part = bytes;
+        memcpy(out, (const uint8_t *)page + offset % 4096, part);
+        out += part;
+        offset += part;
+        bytes -= part;
+    }
+    return 0;
 }

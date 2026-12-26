@@ -128,7 +128,20 @@ struct present_image {
     VkDeviceMemory memory;
     bool acquired;
 };
+// Client storage quotas per stream. Vulkan command packet memory is
+// disjoint for each recording, including interleaved recordings.
+enum { MAX_RECORDINGS = 8, MAX_BINARY_SEMAPHORES = 16 };
+struct recording {
+    struct nn_object object;
+    uint32_t data[256];
+    struct vn_cs_encoder enc;
+    bool recording;
+    bool executable;
+};
+
 struct platform {
+    struct recording commands[MAX_RECORDINGS];
+    struct nn_object semaphores[MAX_BINARY_SEMAPHORES];
     struct stream *stream;
     VkInstance instance;
     VkPhysicalDevice physical;

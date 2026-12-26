@@ -200,3 +200,13 @@ The full build also emits libnanami_venus_smoke.a. The optional Alter
 probe calls the same driver entry point and supplies tests from
 [the native workload](../../tests/graphics/native-client.c). Its
 protocol-level assertions use the internal header for instrumentation.
+
+[The presentation example](../../tests/graphics/native-present.c) uses
+the public API. The client supports up to eight primary command buffers
+from the supplied pool and 16 binary semaphores per session. Independent
+recordings each accumulate 1 KiB of commands and flush on demand.
+An individual encoded command must fit that buffer. Pipeline barriers
+accept up to eight image barriers and translate the presentation layout
+to GENERAL for the offscreen renderer. Use the presentation layout only
+with swapchain images. This subset includes clear, image copy and
+pipeline barrier commands. It cannot load arbitrary Vulkan programs.

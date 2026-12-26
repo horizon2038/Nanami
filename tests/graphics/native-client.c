@@ -1,18 +1,7 @@
 // A white-box transport benchmark and end-to-end native Vulkan workload.
 #include "internal.h"
 
-struct nn_report {
-    uint32_t version, api, vendor, device, type;
-    char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
-    uint32_t samples;
-    uint64_t single_ns, batched_ns;
-    uint32_t family, verified;
-    uint64_t map_ns, submit_ns;
-    uint32_t frames, checked;
-    uint64_t render_ns;
-    uint32_t presented, images;
-    uint64_t present_ns;
-};
+#include "native-present.h"
 
 // Compare identical Vulkan reads with a different number of waits.
 // Each reply must be present in full, from the expected physical device.
@@ -121,7 +110,7 @@ static int exercise(const struct nn_venus_device *session, void *userdata) {
         }
     }
 
-    return render_frames(s, report, device, session->memory, queue, buffer, pool, fence);
+    return render_frames(s, report, device, session->memory, queue, buffer, pool, fence, session);
 }
 
 int nn_venus_probe(struct connection *connection, uint32_t resource, struct nn_report *report) {

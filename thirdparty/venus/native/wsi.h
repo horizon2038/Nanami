@@ -211,6 +211,8 @@ VkResult vkGetSwapchainImagesKHR(VkDevice device, VkSwapchainKHR chain,
     return *count == p->count ? VK_SUCCESS : VK_INCOMPLETE;
 }
 
+static struct recording *find_recording(struct platform *, VkCommandBuffer);
+
 VkResult vkQueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo *submits, VkFence fence) {
     struct platform *p = platform_of(queue);
     if (!p || p->queue != queue || p->lost) return VK_ERROR_DEVICE_LOST;
@@ -219,6 +221,15 @@ VkResult vkQueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo *submit
     for (uint32_t i = 0; i < count; ++i) {
         if (submits[i].sType != VK_STRUCTURE_TYPE_SUBMIT_INFO || submits[i].pNext)
             return VK_ERROR_FEATURE_NOT_PRESENT;
+        const VkSubmitInfo *info = &submits[i];
+        if ((info->commandBufferCount && !info->pCommandBuffers) ||
+            (info->signalSemaphoreCount && !info->pSignalSemaphores) ||
+            (info->waitSemaphoreCount && (!info->pWaitSemaphores || !info->pWaitDstStageMask)))
+            return VK_ERROR_INITIALIZATION_FAILED;
+        for (uint32_t j = 0; j < info->commandBufferCount; ++j) {
+            const struct recording *r = find_recording(p, info->pCommandBuffers[j]);
+            if (!r || !r->executable) return VK_ERROR_INITIALIZATION_FAILED;
+        }
     }
     vn_encode_vkQueueSubmit(begin(s, true), REPLY, queue, count, submits, fence);
     if (s->enc.failed) return VK_ERROR_OUT_OF_HOST_MEMORY;

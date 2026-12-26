@@ -101,6 +101,7 @@ static int with_device(struct stream *s, struct nn_venus_device *session,
     session->map_ns = finish - start;
     VkCommandPoolCreateInfo pool_info = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = session->family,
+        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
     };
     HANDLE(VkCommandPool, pool);
     CHECK(23, vkCreateCommandPool, device, &pool_info, NULL, &pool);

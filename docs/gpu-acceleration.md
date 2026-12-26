@@ -1101,3 +1101,21 @@ for 64 frames, 9.604 / 17.289 ms for four presentations). A separate
 exports nn_venus_run and the initial 12 surface, queue and swapchain
 entry points. The tests still require internal encoders for command
 recording and resource setup.
+
+### Standard command recording entry points
+
+Move the swapchain consumer into a separate C translation unit using
+the public driver and Vulkan headers. Each command buffer has independent
+encoder storage. Start recording two buffers, issue both barriers,
+then a blue clear and an image copy, and end in reverse order.
+Check the first and last words on each presentation, in addition to
+the final screen capture. A separate compile first detected a test
+extent declared only inside the private renderer test. Move this to
+the common fixture header.
+
+The separate consumer passed under KVM with one and four vCPUs.
+Both runs validated four presentations, the final composited screen
+and clean worker exit. The 64 offscreen intervals summed to 139.080
+and 298.802 ms, and the four present intervals to 8.472 and 20.977 ms,
+respectively. These are individual runs on llvmpipe. Pipeline and
+resource setup for the offscreen workload still uses private encoders.

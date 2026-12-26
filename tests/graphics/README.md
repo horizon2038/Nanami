@@ -352,3 +352,9 @@ presentation without reacquisition. It also exercises VK_INCOMPLETE
 with a one-element array. The present interval includes both Vulkan
 transfers, semaphore ordering, fence completion and the copy to Honoka.
 The screenshot checks the final presentation.
+
+The separately compiled [presentation test](native-present.c) records
+two primary buffers in interleaved order using the public Vulkan
+commands. One clears to blue and the other copies the rendered image.
+The test reads the first and last pixels after each present. This catches
+stale transfers and accidental reuse of another buffer's recording.

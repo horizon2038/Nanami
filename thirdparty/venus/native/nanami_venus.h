@@ -23,6 +23,10 @@ struct nn_venus_device {
     VkDeviceSize capacity;
     uint64_t map_ns;
 };
+uint64_t nn_venus_now(const struct nn_venus_device *session);
+// Read only after a host visibility barrier and completion of queue work.
+int nn_venus_read_staging(const struct nn_venus_device *session, size_t offset,
+                          void *dst, size_t bytes);
 typedef int (*nn_venus_application)(const struct nn_venus_device *, void *userdata);
 
 // Start and finish one context on the supplied native transport. A

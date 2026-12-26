@@ -15,6 +15,9 @@ typedef struct VkNanamiSurfaceCreateInfoNNM {
     VkExtent2D extent;
 } VkNanamiSurfaceCreateInfoNNM;
 
+#ifdef __cplusplus
+extern "C"
+#endif
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateNanamiSurfaceNNM(
     VkInstance instance, const VkNanamiSurfaceCreateInfoNNM *info,
     const VkAllocationCallbacks *allocator, VkSurfaceKHR *surface);

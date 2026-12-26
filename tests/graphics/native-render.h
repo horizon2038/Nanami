@@ -4,8 +4,6 @@
 #include "frag.h"
 #include "comp.h"
 
-enum { SIDE = 256, FRAME_BYTES = SIDE * SIDE * 4, FRAME_COUNT = 64 };
-
 static bool frame_matches(struct stream *s, struct nn_report *report) {
     const unsigned words = 4096 / sizeof(uint32_t);
     for (unsigned base = 0; base < SIDE * SIDE; base += words) {
@@ -23,11 +21,10 @@ static bool frame_matches(struct stream *s, struct nn_report *report) {
     return true;
 }
 
-#include "native-present.h"
-
 static int render_frames(struct stream *s, struct nn_report *report, VkDevice device,
                          const VkPhysicalDeviceMemoryProperties *properties,
-                         VkQueue queue, VkBuffer out, VkCommandPool commands, VkFence fence) {
+                         VkQueue queue, VkBuffer out, VkCommandPool commands, VkFence fence,
+                         const struct nn_venus_device *session) {
     VkFormat format = VK_FORMAT_B8G8R8A8_UNORM;
     HANDLE(VkImage, image);
     VkImageCreateInfo image_info = {
@@ -248,7 +245,7 @@ static int render_frames(struct stream *s, struct nn_report *report, VkDevice de
         ++report->frames;
     }
 
-    int status = present_frames(s, report, image);
+    int status = present_frames(session, report, image);
     if (status) return status;
     enc = begin(s, false);
     vn_encode_vkFreeCommandBuffers(enc, 0, device, commands, 1, &cmd);

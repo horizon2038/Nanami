@@ -1,6 +1,8 @@
 #include "wsi.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <strings.h>
 
 static void require(int ok, const char *operation) {
     if (ok) return;
@@ -20,8 +22,39 @@ static void open_headless(struct swapchain *chain, VkInstance instance) {
     }, NULL, &chain->surface));
 }
 
+static xcb_atom_t atom(xcb_connection_t *conn, const char *name) {
+    xcb_intern_atom_reply_t *reply = xcb_intern_atom_reply(conn,
+        xcb_intern_atom(conn, 1, strlen(name), name), NULL);
+    require(reply && reply->atom, name);
+    xcb_atom_t id = reply->atom;
+    free(reply);
+    return id;
+}
+
+static void check_xfwm(xcb_connection_t *conn, xcb_window_t root) {
+    xcb_atom_t check = atom(conn, "_NET_SUPPORTING_WM_CHECK");
+    xcb_window_t manager = root;
+    for (int i = 0; i < 2; ++i) {
+        xcb_get_property_reply_t *r = xcb_get_property_reply(conn,
+            xcb_get_property(conn, 0, manager, check, XCB_ATOM_WINDOW, 0, 1), NULL);
+        require(r && r->format == 32 && r->value_len == 1, "EWMH window manager");
+        xcb_window_t owner;
+        memcpy(&owner, xcb_get_property_value(r), sizeof(owner));
+        free(r);
+        require(owner && owner != root && (!i || owner == manager), "EWMH owner");
+        manager = owner;
+    }
+    xcb_get_property_reply_t *r = xcb_get_property_reply(conn,
+        xcb_get_property(conn, 0, manager, atom(conn, "_NET_WM_NAME"),
+                         XCB_GET_PROPERTY_TYPE_ANY, 0, 32), NULL);
+    require(r && r->format == 8 && r->value_len >= 5 &&
+            !strncasecmp(xcb_get_property_value(r), "Xfwm4", 5), "Xfwm4");
+    printf("Xfce window manager=%.*s\n", (int)r->value_len, (char *)xcb_get_property_value(r));
+    free(r);
+}
+
 static void open_window(struct swapchain *chain, VkInstance instance, VkPhysicalDevice gpu,
-                        uint32_t family, uint32_t side) {
+                        uint32_t family, uint32_t side, int xfce) {
     int index = 0;
     xcb_connection_t *conn = chain->connection = xcb_connect(NULL, &index);
     require(conn && !xcb_connection_has_error(conn), "xcb_connect");
@@ -31,9 +64,14 @@ static void open_window(struct swapchain *chain, VkInstance instance, VkPhysical
     xcb_screen_t *screen = screens.data;
     require(vkGetPhysicalDeviceXcbPresentationSupportKHR(gpu, family, conn, screen->root_visual),
             "XCB presentation");
+    if (xfce) check_xfwm(conn, screen->root);
+    // Keep Xorg's software cursor out of the pixel comparison.
+    require(!xcb_request_check(conn, xcb_warp_pointer_checked(
+        conn, XCB_NONE, screen->root, 0, 0, 0, 0, 0, 0)), "move test pointer");
     chain->window = xcb_generate_id(conn);
     require(!xcb_request_check(conn, xcb_create_window_checked(
-        conn, screen->root_depth, chain->window, screen->root, 24, 24, side, side, 0,
+        conn, screen->root_depth, chain->window, screen->root,
+        (screen->width_in_pixels - side) / 2, (screen->height_in_pixels - side) / 2, side, side, 0,
         XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, 0, NULL)), "create window");
     require(!xcb_request_check(conn, xcb_map_window_checked(conn, chain->window)), "map window");
     VK(vkCreateXcbSurfaceKHR(instance, &(VkXcbSurfaceCreateInfoKHR){
@@ -43,9 +81,9 @@ static void open_window(struct swapchain *chain, VkInstance instance, VkPhysical
 }
 
 void open_swapchain(struct swapchain *chain, VkInstance instance, VkPhysicalDevice gpu,
-                    VkDevice device, uint32_t family, VkFormat format, uint32_t side, int x11) {
+                    VkDevice device, uint32_t family, VkFormat format, uint32_t side, int x11, int xfce) {
     if (x11) {
-        open_window(chain, instance, gpu, family, side);
+        open_window(chain, instance, gpu, family, side, xfce);
     } else {
         open_headless(chain, instance);
     }

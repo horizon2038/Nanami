@@ -193,13 +193,14 @@ static VkPhysicalDevice select_device(VkInstance instance, const char *target) {
 
 int main(int argc, char **argv) {
     int dri3 = argc == 3 && !strcmp(argv[2], "dri3");
-    int x11 = argc == 3 && !strcmp(argv[2], "x11");
+    int xfce = argc == 3 && !strcmp(argv[2], "xfce");
+    int x11 = xfce || (argc == 3 && !strcmp(argv[2], "x11"));
     int swap = x11 || (argc == 3 && !strcmp(argv[2], "swap"));
     int gbm = argc == 3 && !strcmp(argv[2], "gbm");
     int atomic = argc == 3 && !strcmp(argv[2], "atomic");
     int kms = argc == 3 && !strcmp(argv[2], "kms");
     if (argc != 2 && !swap && !kms && !gbm && !dri3 && !atomic) {
-        fprintf(stderr, "Usage: %s lvp|venus-lvp|intel|venus-intel [kms|gbm|swap|x11|dri3|atomic]\n", argv[0]);
+        fprintf(stderr, "Usage: %s lvp|venus-lvp|intel|venus-intel [kms|gbm|swap|x11|dri3|atomic|xfce]\n", argv[0]);
         return 2;
     }
     uint64_t start = now_ns();
@@ -246,7 +247,7 @@ int main(int argc, char **argv) {
     VkImage offscreen = VK_NULL_HANDLE;
     VkDeviceMemory storage = VK_NULL_HANDLE;
     if (swap) {
-        open_swapchain(&chain, instance, gpu, device, family, format, SIDE, x11);
+        open_swapchain(&chain, instance, gpu, device, family, format, SIDE, x11, xfce);
     } else {
         VK(vkCreateImage(device, &(VkImageCreateInfo){
             .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,

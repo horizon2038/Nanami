@@ -258,3 +258,47 @@ fail, then validates a successful test leaves the plane disabled and the
 event queue empty. The real commit must yield the requested framebuffer
 and one flip event. The active mode remains queryable after dropping
 the caller's blob reference. The harness separately verifies the pixels.
+
+## Xfce session
+
+Use only a disposable x86-64 test root. This stage installs a test
+account, the Debian desktop settings and a session autostart entry.
+Start with the Xorg and CPU-WSI stages above. The tested Ubuntu 26.04
+host provided GTK 3, dbus-run-session, dbus-daemon, shared-mime-info,
+Adwaita, librsvg's GdkPixbuf loader, DejaVu fonts and GLib schemas.
+Extract matching xfce4-session, xfwm4, xfce4-panel, xfdesktop4,
+xfce4-settings, thunar, xfconf and their data and library packages
+into one tree with dpkg-deb -x. Include their shared dependencies if
+absent on the host. The stage uses ldd on trusted files.
+
+For this small root build the distribution's gdk-pixbuf source with
+in-process PNG decoding. This avoids requiring a separate Glycin
+sandbox just to read the session icons. Install Meson, Ninja, GLib,
+libpng and libjpeg development files for that build.
+
+```sh
+meson setup out/icons path/to/gdk-pixbuf-2.44.5 --prefix=/usr --wrap-mode=nofallback \
+  -Dglycin=disabled -Dpng=enabled -Djpeg=enabled -Dbuiltin_loaders=all \
+  -Dtests=false -Dinstalled_tests=false -Dintrospection=disabled -Dman=false \
+  -Dthumbnailer=disabled
+ninja -C out/icons
+bash tests/graphics/stage-xfce.sh out/lvp-root out/xfce/tree \
+  out/icons/gdk-pixbuf/libgdk_pixbuf-2.0.so.0
+```
+
+Rebuild the rootfs and disk image (448 MiB in the measured fixture).
+
+```sh
+for smp in 1 4; do
+  python3 tests/alter-linux/qemu-smoke.py --image out/lvp.img --accel kvm \
+    --gpu virtio --smp "$smp" --venus-drm --venus-cpu-wsi --vulkan-xfce \
+    --exit-diagnostics --timeout 110
+done
+```
+
+The client checks the Xfwm4 EWMH identity, then creates a regular
+managed window. The test moves the software cursor to the screen
+corner, checks the complete image on Honoka and requests logout.
+It requires successful exits from the Vulkan client, Xfwm4, panel,
+desktop, session manager, logout tool, Xorg and xinit. This tests
+software presentation through Xfce with compositing disabled.

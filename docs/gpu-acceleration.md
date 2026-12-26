@@ -801,3 +801,37 @@ on a build without framebuffer profiling.
 
 With framebuffer profiling off, the same four-vCPU DRI3 run passed
 the pixel check and every required process exit check.
+
+### Desktop test bring-up
+
+The first Xfce session launched the panel, Xfwm4, xfdesktop and the
+Vulkan autostart client. libwnck aborted xfce4-session while loading
+the default icon. This fixture lacked the external image decoding stack
+of Ubuntu's Glycin build. No valid Vulkan frame was captured.
+
+With Ubuntu's 2.44.5 GdkPixbuf built with its PNG and JPEG loaders,
+Xfce launched the check from XDG autostart on a private D-Bus. The
+client verified both EWMH pointers and Xfwm4's name. The driver was
+Venus over llvmpipe on the Alter render node, using CPU XCB WSI.
+The test captured the window on Honoka, checked every triangle row,
+and observed successful client, window manager, panel, desktop, session
+manager, logout utility, Xorg and xinit leader exits on 1 and 4 vCPUs.
+
+| vCPUs | acquire mean | present call mean | submit mean | fence mean |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 6.902 ms | 0.580 ms | 0.766 ms | 5.930 ms |
+| 4 | 6.957 ms | 0.654 ms | 0.538 ms | 4.469 ms |
+
+One 64-frame run each, VirtIO display, exit logging, no display
+profiling. Acquire can include FIFO throttling. These call durations
+do not give scanout latency. This minimal root lacks accessibility
+bus and power management helpers. The session issues warnings and
+probes pm-is-supported in short-lived children that fail. Some panel
+helpers and settings clients receive SIGHUP at logout. Hardware
+acceleration and accelerated desktop compositing remain unverified.
+
+The four-vCPU distribution Xorg XCB test also passed with the
+desktop packages installed.
+
+Both CPU counts passed again after stripping the build RUNPATH and
+including C.UTF-8 locale data, with all required leader exits enforced.

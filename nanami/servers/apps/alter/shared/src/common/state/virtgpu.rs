@@ -19,6 +19,10 @@ pub const CLOSE: u32 = 5;
 // Operation 6 belongs to native WebGPU DISPATCH.
 pub const IMPORT: u32 = 7;
 pub const IMPORT_ABI: u32 = 5;
+pub const LINEAR_ABI: u32 = 6;
+pub const LINEAR: u32 = 8;
+pub const TO_HOST: u32 = 9;
+pub const FROM_HOST: u32 = 10;
 pub const MAX_COMMAND: usize = 65536;
 pub const MAX_CAPS: usize = 4096;
 pub const MAX_JOBS: usize = 256;
@@ -233,11 +237,24 @@ impl Drop for Broker {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct Linear {
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub cpp: u32,
+}
+
+pub struct Resource {
+    pub id: u32,
+    pub linear: Option<Linear>,
+}
+
 pub struct Render {
     pub broker: Weak<Broker>,
     pub context: u32,
     pub rings: u32,
-    pub resources: BTreeMap<u32, u32>,
+    pub resources: BTreeMap<u32, Resource>,
     pub lost: Rc<Cell<bool>>,
 }
 
@@ -248,7 +265,7 @@ impl Render {
                 broker
                     .queue
                     .borrow_mut()
-                    .retire(UNREF, self.context, resource);
+                    .retire(UNREF, self.context, resource.id);
             }
         }
     }
@@ -265,8 +282,8 @@ impl Drop for Render {
             if self.rings != 0 {
                 queue.retire(CLOSE, self.context, 0);
             }
-            for &resource in self.resources.values() {
-                queue.retire(UNREF, self.context, resource);
+            for resource in self.resources.values() {
+                queue.retire(UNREF, self.context, resource.id);
             }
         }
     }

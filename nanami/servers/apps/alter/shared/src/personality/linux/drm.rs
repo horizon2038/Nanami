@@ -234,7 +234,7 @@ pub(super) fn ioctl(
                 5 if render => {
                     let importer = device(runtime, id)?.render.as_ref()
                         .and_then(|render| render.broker.upgrade())
-                        .is_some_and(|broker| broker.abi == crate::state::poll_objects::virtgpu::IMPORT_ABI);
+                        .is_some_and(|broker| broker.abi >= crate::state::poll_objects::virtgpu::IMPORT_ABI);
                     2 | Word::from(importer)
                 }
                 1 | 4 | 6 => 1,        // dumb buffers, shadow preference, monotonic timestamps

@@ -21,6 +21,24 @@ impl Submission {
         Self { import: Some(view), ..Self::default() }
     }
 
+    // Each transfer reads one copy of the buffer and writes the other.
+    // Pin earlier readers and writers before publishing this completion.
+    pub(super) fn transfer(r: &mut Runtime, view: DmaBuf) -> Result<Self, i32> {
+        let reservations = &mut r.poll_objects.dma_reservations;
+        let mut submission = Self::default();
+        let prior = reservations.snapshot(view, true);
+        if prior.get().is_none() {
+            submission.waits.push(prior);
+        }
+        let fence = Fence::new(Cell::new(None));
+        let update = reservations
+            .prepare(view, true, &Snapshot::Single(fence.clone()))
+            .ok_or(ENOMEM)?;
+        submission.writes.push(update);
+        submission.buffer_fence = Some(fence);
+        Ok(submission)
+    }
+
     pub(super) fn read(r: &Runtime, pid: Word, id: Word, args: &[u8; 64]) -> Result<Self, i32> {
         let mut sync = Self::default();
         let input = word(args, 40) as usize;

@@ -33,11 +33,16 @@ pub struct WaitPoint {
     pub pinned: Option<super::syncobj::Snapshot>,
 }
 
-pub struct SyncWait {
-    pub points: alloc::vec::Vec<WaitPoint>,
-    pub all: bool,
-    pub available: bool,
-    pub first: Word,
+pub enum SyncWait {
+    Points {
+        points: alloc::vec::Vec<WaitPoint>,
+        all: bool,
+        available: bool,
+        first: Word,
+    },
+    // Retain the DMA reservation as it was at ioctl entry, even if the
+    // GEM handle is closed and its numeric slot is reused while waiting.
+    Buffer(super::syncobj::Snapshot),
 }
 
 /// A virtual session has one immutable mode. Distinct blob IDs refer

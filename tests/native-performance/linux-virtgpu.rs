@@ -518,9 +518,11 @@ fn last_render_close_stops_live_rings_before_releasing_their_blobs() {
     let (worker, client) = setup_abi(&mut r, 2);
     let id = r.files[client].resource;
     let render = r.poll_objects.drm_mut(id).unwrap().render.as_mut().unwrap();
-    render.resources.insert(1, 13);
-    render.resources.insert(2, 14);
-    render.resources.insert(3, 15);
+    for (handle, id) in [(1, 13), (2, 14), (3, 15)] {
+        render
+            .resources
+            .insert(handle, poll_objects::virtgpu::Resource { id, linear: None });
+    }
     render.release(2);
     r.poll_objects.remove(id);
     let mut request = [0; 6];
@@ -768,12 +770,19 @@ fn prime_import_rejects_unsupported_workers_flags_and_readonly_access() {
         if abi < 5 {
             assert_eq!(call(&mut r, client, PRIME_IMPORT, &mut args), Err(EACCES));
         } else {
-            assert_eq!(call(&mut r, client, PRIME_IMPORT, &mut [0, worker as u64]), Err(EBADF));
+            assert_eq!(
+                call(&mut r, client, PRIME_IMPORT, &mut [0, worker as u64]),
+                Err(EBADF)
+            );
             args[0] = 1 << 32;
             assert_eq!(call(&mut r, client, PRIME_IMPORT, &mut args), Err(EINVAL));
             view.writable = false;
-            let ro = eventfd::allocate(&mut r, 1, LinuxFileKind::DmaBuf, Object::DmaBuf(view), 0).unwrap();
-            assert_eq!(call(&mut r, client, PRIME_IMPORT, &mut [0, ro as u64]), Err(EACCES));
+            let ro = eventfd::allocate(&mut r, 1, LinuxFileKind::DmaBuf, Object::DmaBuf(view), 0)
+                .unwrap();
+            assert_eq!(
+                call(&mut r, client, PRIME_IMPORT, &mut [0, ro as u64]),
+                Err(EACCES)
+            );
         }
         assert_eq!(call(&mut r, worker, RECEIVE, &mut [0; 6]), Err(EAGAIN));
     }
@@ -807,4 +816,173 @@ fn prime_import_timeout_reclaims_views_and_retires_only_dispatched_resources() {
         assert!(r.poll_objects.get(view.memory).is_none());
         assert_eq!(call(&mut r, worker, RECEIVE, &mut job), Err(EAGAIN));
     }
+}
+
+const WAIT_BO: Word = 0xc0086448;
+
+#[test]
+fn wait_bo_snapshots_readers_and_writers_without_waiting_for_later_work() {
+    use poll_objects::{syncobj::Snapshot, virtgpu::Fence};
+    let mut r = runtime();
+    let (worker, client) = setup_abi(&mut r, 5);
+    let (fd, view) = import_window(&mut r);
+    let mut args = [0, fd as u64];
+    assert_eq!(call(&mut r, client, PRIME_IMPORT, &mut args), Ok(None));
+    let mut job = [0; 6];
+    call(&mut r, worker, RECEIVE, &mut job).unwrap();
+    call(&mut r, worker, COMPLETE, &mut [job[0], 0]).unwrap();
+    handle_readiness_changes(&mut r);
+    let handle = args[0];
+    assert_eq!(call(&mut r, client, WAIT_BO, &mut [0]), Err(ENOENT));
+    assert_eq!(call(&mut r, client, WAIT_BO, &mut [handle]), Ok(Some(0)));
+    let reader = Fence::default();
+    let later = Fence::default();
+    r.poll_objects
+        .dma_reservations
+        .prepare(view, false, &Snapshot::Single(reader.clone()))
+        .unwrap()
+        .publish();
+    assert_eq!(
+        call(&mut r, client, WAIT_BO, &mut [handle | 1 << 32]),
+        Err(EBUSY)
+    );
+    assert!(r.readiness_waiters.drm_sync.is_empty());
+    let mut exec = [4, 0, &handle as *const u64 as u64, 1, 0, 0, 0, 0];
+    assert_eq!(call(&mut r, client, EXEC, &mut exec), Ok(Some(0)));
+    call(&mut r, worker, RECEIVE, &mut job).unwrap();
+    assert_eq!(call(&mut r, client, WAIT_BO, &mut [handle]), Ok(None));
+    r.poll_objects
+        .dma_reservations
+        .prepare(view, true, &Snapshot::Single(later.clone()))
+        .unwrap()
+        .publish();
+    call(&mut r, worker, COMPLETE, &mut [job[0], 0]).unwrap();
+    handle_readiness_changes(&mut r);
+    assert_eq!(r.readiness_waiters.drm_sync.len(), 1);
+    reader.set(Some(Default::default()));
+    wake_readiness_waiters(&mut r, READY_DRM_SYNC);
+    assert!(r.readiness_waiters.drm_sync.is_empty());
+    RETURNS.with_borrow(|ret| assert_eq!(ret.last().unwrap().1, 0));
+    assert_eq!(
+        call(&mut r, client, WAIT_BO, &mut [handle | 1 << 32]),
+        Err(EBUSY)
+    );
+    assert_eq!(call(&mut r, client, WAIT_BO, &mut [handle]), Ok(None));
+    r.monotonic_ticks = r.clock_deadline.unwrap();
+    wake_readiness_waiters(&mut r, READY_TIMER);
+    RETURNS.with_borrow(|ret| assert_eq!(ret.last().unwrap().1, -(EBUSY as isize)));
+    assert!(r.readiness_waiters.drm_sync.is_empty());
+    later.set(Some(Default::default()));
+    assert_eq!(call(&mut r, client, WAIT_BO, &mut [handle]), Ok(Some(0)));
+}
+
+const CREATE_LINEAR: Word = 0xc0386444;
+const FROM_HOST: Word = 0xc02c6446;
+const TO_HOST: Word = 0xc02c6447;
+const BGRA: [u64; 7] = [
+    2 | 1 << 32,
+    8 | 30 << 32,
+    32 | 1 << 32,
+    1,
+    0,
+    0,
+    4096 | 128 << 32,
+];
+
+#[test]
+fn linear_creation_validates_full_extent_before_queueing_and_requires_a_capable_worker() {
+    let mut r = runtime();
+    let (worker, client) = setup_abi(&mut r, 5);
+    assert_eq!(
+        call(&mut r, client, CREATE_LINEAR, &mut { BGRA }),
+        Err(ENOTTY)
+    );
+    assert_eq!(call(&mut r, worker, RECEIVE, &mut [0; 6]), Err(EAGAIN));
+    let mut r = runtime();
+    let (worker, client) = setup_abi(&mut r, 6);
+    for (index, field) in [
+        (0, 3),
+        (0, 2 | 255 << 32),
+        (1, 0),
+        (1, u64::MAX << 32),
+        (2, 0),
+        (2, 33 | 1 << 32),
+        (3, 1 | 1 << 32),
+        (4, 4),
+        (5, 1),
+        (6, 4096 | 116 << 32),
+        (6, u32::MAX as u64),
+    ] {
+        let mut args = BGRA;
+        args[index] = field;
+        assert_eq!(call(&mut r, client, CREATE_LINEAR, &mut args), Err(EINVAL));
+    }
+    assert_eq!(call(&mut r, worker, RECEIVE, &mut [0; 6]), Err(EAGAIN));
+}
+
+#[test]
+fn transfer_offset_and_box_are_independent_and_completion_orders_the_next_copy() {
+    let mut r = runtime();
+    let (worker, client) = setup_abi(&mut r, 6);
+    let (fd, _) = import_window(&mut r);
+    let mut create = BGRA;
+    assert_eq!(call(&mut r, client, CREATE_LINEAR, &mut create), Ok(None));
+    let mut job = [0; 6];
+    call(&mut r, worker, RECEIVE, &mut job).unwrap();
+    assert_eq!((job[3] as u32, job[1], job[2]), (8, 30 | 32 << 32, 4096));
+    call(&mut r, worker, COMPLETE, &mut [job[0], (fd as u64) << 32]).unwrap();
+    handle_readiness_changes(&mut r);
+    let resource = job[4] as u32;
+    let handle = create[5] & 0xffff_ffff;
+    assert_ne!(handle, 0);
+    assert_eq!(create[5] >> 32, resource as u64);
+    let mut info = [handle, u64::MAX];
+    call(&mut r, client, 0xc0106445, &mut info).unwrap();
+    assert_eq!(info, [create[5], 4096]);
+    // 3 rows x 7 BGRA pixels beginning at (4,5), guest offset 8.
+    let request = [handle | 4 << 32, 5, 7 | 3 << 32, 1, 8, 0];
+    for (index, value) in [
+        (0, handle | 24 << 32),
+        (1, 30),
+        (1, 1 << 32),
+        (2, 0),
+        (2, u64::MAX),
+        (3, 1 << 32),
+        (3, 2),
+        (4, 4096 - 256 - 28 + 1),
+        (4, 1 << 32),
+        (5, 1),
+    ] {
+        let mut bad = request;
+        bad[index] = value;
+        assert_eq!(call(&mut r, client, TO_HOST, &mut bad), Err(EINVAL));
+    }
+    assert_eq!(call(&mut r, client, WAIT_BO, &mut [handle]), Ok(Some(0)));
+    assert_eq!(call(&mut r, client, TO_HOST, &mut { request }), Ok(Some(0)));
+    assert_eq!(
+        call(&mut r, client, FROM_HOST, &mut { request }),
+        Ok(Some(0))
+    );
+    assert_eq!(
+        call(&mut r, client, WAIT_BO, &mut [handle | 1 << 32]),
+        Err(EBUSY)
+    );
+    call(&mut r, worker, RECEIVE, &mut job).unwrap();
+    assert_eq!(job[3] as u32, 9);
+    assert_eq!(job[4] as u32, resource);
+    assert_eq!((job[1], job[2], job[5]), (8 | 656 << 32, 28 | 3 << 32, 128));
+    assert_eq!(call(&mut r, worker, RECEIVE, &mut [0; 6]), Err(EAGAIN));
+    assert_eq!(call(&mut r, client, WAIT_BO, &mut [handle]), Ok(None));
+    call(&mut r, worker, COMPLETE, &mut [job[0], 0]).unwrap();
+    handle_readiness_changes(&mut r);
+    assert_eq!(r.readiness_waiters.drm_sync.len(), 1);
+    call(&mut r, worker, RECEIVE, &mut job).unwrap();
+    assert_eq!(job[3] as u32, 10);
+    call(&mut r, worker, COMPLETE, &mut [job[0], 0]).unwrap();
+    handle_readiness_changes(&mut r);
+    assert!(r.readiness_waiters.drm_sync.is_empty());
+    assert_eq!(
+        call(&mut r, client, WAIT_BO, &mut [handle | 1 << 32]),
+        Ok(Some(0))
+    );
 }

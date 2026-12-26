@@ -146,6 +146,15 @@ queries the last submitted value, transfers a prefix to another object
 and exchanges a point-specific sync_file across handle destruction.
 Separate eventfds must report submission and completion exactly once,
 including a sparse point above 32 bits and a read after handle destruction.
+With the matching v6 worker it checks linear RESOURCE_CREATE, INFO,
+MAP, both transfer directions and WAIT. A subrectangle has unrelated
+guest and host offsets. Read the full image back after clearing the
+guest copy and check every pixel, including untouched borders. The
+timed loop alternates 64 pairs of 256 KiB transfers with two waits
+and 64 with only a final wait. Both use disjoint guest ranges. Timing
+excludes client fill, erase and verification. The copies run on the
+worker CPU.
+
 The worker test also creates a host-visible Venus blob, exports two
 PRIME aliases and exercises DMA_BUF_IOCTL_IMPORT_SYNC_FILE and
 DMA_BUF_IOCTL_EXPORT_SYNC_FILE. It uses the exported fd as an input

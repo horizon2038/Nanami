@@ -18,6 +18,8 @@ const VENUS: u32 = 4;
 const REGISTER: u32 = 0x4010_4e70;
 const RECEIVE: u32 = 0x8030_4e71;
 const COMPLETE: u32 = 0x4010_4e72;
+#[path = "virtgpu/linear.rs"]
+mod linear;
 #[path = "virtgpu/submission.rs"]
 mod submission;
 use submission::Submission;
@@ -124,7 +126,7 @@ pub(super) fn ioctl(
                 }
                 Vec::new()
             } else {
-                if !matches!(abi, 1 | 2 | 3 | IMPORT_ABI)
+                if !matches!(abi, 1 | 2 | 3 | IMPORT_ABI | LINEAR_ABI)
                     || size == 0
                     || size > MAX_CAPS
                     || word(&info, 12) as Word != MAX_COMMAND
@@ -177,7 +179,8 @@ pub(super) fn ioctl(
     if command & 0xc000_ff00 != 0xc000_6400
         || !matches!(
             (number, size),
-            (0x2e, 12) | (0x41 | 0x43 | 0x45 | 0x4b, 16) | (0x42, 40 | 64) | (0x49, 24) | (0x4a, 48)
+            (0x2e, 12) | (0x41 | 0x43 | 0x45 | 0x4b, 16) | (0x42, 40 | 64) | (0x44, 56) | (0x46 | 0x47, 44)
+                | (0x48, 8) | (0x49, 24) | (0x4a, 48)
         )
     {
         return Err(ENOTTY);
@@ -250,17 +253,35 @@ pub(super) fn ioctl(
             let token = u64::from(handle) * LINUX_PAGE_SIZE as u64;
             copyout_owned(r, pid, address, &token.to_le_bytes())?;
         }
+        0x44 | 0x46 | 0x47 if broker.abi != LINEAR_ABI => return Err(ENOTTY),
+        0x44 => {
+            let header = linear::create(&broker, render, &data)?;
+            return enqueue(r, pid, ctx, id, &broker, header, Vec::new(), Submission::default());
+        }
+        0x46 | 0x47 => {
+            let op = if number == 0x46 { FROM_HOST } else { TO_HOST };
+            let (header, view) = linear::transfer(device, render, op, &data)?;
+            let submission = Submission::transfer(r, view)?;
+            return enqueue(r, pid, ctx, id, &broker, header, Vec::new(), submission);
+        }
+        0x48 => {
+            let handle = word(&data, 0);
+            let buffer = device.buffers.get(&handle).filter(|b| b.open).ok_or(ENOENT)?;
+            let snapshot = r.poll_objects.dma_reservations.snapshot(buffer.view, true);
+            return drm_sync::wait_buffer(r, pid, ctx, snapshot, word(&data, 4) & 1 != 0);
+        }
         0x45 => {
             let handle = word(&data, 0);
             let resource = render.resources.get(&handle).ok_or(ENOENT)?;
             let bytes = device.buffers.get(&handle).ok_or(ENOENT)?.view.bytes;
-            data[4..8].copy_from_slice(&resource.to_le_bytes());
+            let memory = if resource.linear.is_some() { 0 } else { HOST3D };
+            data[4..8].copy_from_slice(&resource.id.to_le_bytes());
             data[8..12].copy_from_slice(&(bytes as u32).to_le_bytes());
-            data[12..16].copy_from_slice(&HOST3D.to_le_bytes());
+            data[12..16].copy_from_slice(&memory.to_le_bytes());
             copyout_owned(r, pid, address, &data[..16])?;
         }
         0x2e => {
-            if broker.abi != IMPORT_ABI {
+            if broker.abi < IMPORT_ABI {
                 return Err(EACCES);
             }
             if word(&data, 4) != 0 {
@@ -393,7 +414,10 @@ fn enqueue(
         fence: submission.buffer_fence.clone(),
         lost,
     };
-    let result = if header.op == SUBMIT {
+    let result = if matches!(header.op, TO_HOST | FROM_HOST) {
+        submission.publish(r, &mut header, &mut completion);
+        Some(0)
+    } else if header.op == SUBMIT {
         header.flags &= !FENCE_IN;
         if header.flags & FENCE_OUT != 0 {
             let address = ctx.args[2].checked_add(28).ok_or(EFAULT)?;
@@ -479,7 +503,7 @@ fn receive(r: &mut Runtime, pid: Word, address: Word, broker: &Broker) -> Result
     let index = queue.ready_index().ok_or(EAGAIN)?;
     let job = &queue.jobs[index];
     let header = job.header.encode();
-    if broker.abi == IMPORT_ABI && job.header.op == IMPORT {
+    if job.header.op == IMPORT {
         let pending = job.completion.as_ref().and_then(|c| c.pending.as_ref())
             .and_then(|p| p.upgrade());
         let Some(view) = pending.and_then(|p| p.import) else {
@@ -554,7 +578,7 @@ fn complete(r: &mut Runtime, pid: Word, address: Word, broker: &Rc<Broker>) -> R
     let ok = word(&data, 8) == 0;
     let status = if !ok {
         Err(EIO)
-    } else if header.op == SUBMIT {
+    } else if matches!(header.op, SUBMIT | TO_HOST | FROM_HOST) {
         Ok(())
     } else if let Some(pending) = completion.pending.as_ref().and_then(|p| p.upgrade()) {
         install(r, pid, broker, header, word(&data, 12) as Word, &pending)
@@ -563,7 +587,7 @@ fn complete(r: &mut Runtime, pid: Word, address: Word, broker: &Rc<Broker>) -> R
     };
     if ok && status.is_err() {
         let mut queue = broker.queue.borrow_mut();
-        if matches!(header.op, BLOB | IMPORT) {
+        if matches!(header.op, BLOB | IMPORT | LINEAR) {
             queue.retire(UNREF, header.context, header.resource);
         }
         if header.op == OPEN {
@@ -641,13 +665,19 @@ fn install(
         copyout_owned(
             r,
             pending.pid,
-            pending.output.checked_add(8).ok_or(EFAULT)?,
+            pending.output.checked_add(if header.op == LINEAR { 40 } else { 8 }).ok_or(EFAULT)?,
             &output,
         )?;
     }
     let device = r.poll_objects.drm_mut(id).ok_or(EBADF)?;
     let render = device.render.as_mut().ok_or(ENODEV)?;
-    render.resources.insert(handle, header.resource);
+    let linear = (header.op == LINEAR).then_some(Linear {
+        width: header.blob as u32,
+        height: (header.blob >> 32) as u32,
+        pitch: header.ring,
+        cpp: header.flags,
+    });
+    render.resources.insert(handle, Resource { id: header.resource, linear });
     device.next_handle = next;
     device.buffers.insert(handle, Buffer { view, open: true });
     Ok(())

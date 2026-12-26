@@ -489,17 +489,15 @@ fn array(
         copyout_owned(r, pid, u64_at(input, 8) as Word, &values)?;
     } else if wait {
         let first = ctx.args[2].checked_add(count_offset + 8).ok_or(EFAULT)?;
-        let pending = SyncWait {
+        if flags & (FOR_SUBMIT | AVAILABLE) == 0 && points.iter().any(|point| !submitted(point)) {
+            return Err(EINVAL);
+        }
+        let pending = SyncWait::Points {
             points,
             first,
             all: flags & ALL != 0,
             available: flags & AVAILABLE != 0,
         };
-        if flags & (FOR_SUBMIT | AVAILABLE) == 0
-            && pending.points.iter().any(|point| !submitted(point))
-        {
-            return Err(EINVAL);
-        }
         return start_wait(r, pid, ctx, pending, u64_at(input, header) as i64);
     } else {
         if number != 0xc4 {
@@ -557,18 +555,24 @@ fn reached(point: &mut WaitPoint, available: bool) -> bool {
 // Return a guest write only for WAIT_ANY. A reached point stays reached
 // even if the corresponding handle is destroyed or reset before WAIT_ALL.
 fn completion(pending: &mut SyncWait) -> Option<Option<(Word, u32)>> {
-    let available = pending.available;
-    if pending.all {
-        pending
-            .points
-            .retain_mut(|point| !reached(point, available));
-        pending.points.is_empty().then_some(None)
-    } else {
-        let index = pending
-            .points
-            .iter_mut()
-            .position(|point| reached(point, available))?;
-        Some(Some((pending.first, index as u32)))
+    match pending {
+        SyncWait::Buffer(snapshot) => snapshot.get().map(|_| None),
+        SyncWait::Points {
+            points,
+            first,
+            all,
+            available,
+        } => {
+            if *all {
+                points.retain_mut(|point| !reached(point, *available));
+                points.is_empty().then_some(None)
+            } else {
+                let index = points
+                    .iter_mut()
+                    .position(|point| reached(point, *available))?;
+                Some(Some((*first, index as u32)))
+            }
+        }
     }
 }
 
@@ -604,6 +608,36 @@ fn start_wait(
         }
         Some(ticks)
     };
+    park(r, pid, context, pending, deadline)
+}
+
+pub(super) fn wait_buffer(
+    r: &mut Runtime,
+    pid: Word,
+    context: LinuxSyscallContext,
+    snapshot: Snapshot,
+    nowait: bool,
+) -> Result<Option<Word>, i32> {
+    // Linux virtgpu waits for all existing readers and writers, including
+    // fences imported via PRIME. A signaled fence ends the wait even on error.
+    if snapshot.get().is_some() {
+        return Ok(Some(0));
+    }
+    if nowait {
+        return Err(EBUSY);
+    }
+    refresh_clock(r)?;
+    let deadline = poll_deadline(r.monotonic_ticks, r.monotonic_tick_hz, 15_000_000_000);
+    park(r, pid, context, SyncWait::Buffer(snapshot), Some(deadline))
+}
+
+fn park(
+    r: &mut Runtime,
+    pid: Word,
+    context: LinuxSyscallContext,
+    pending: SyncWait,
+    deadline: Option<Word>,
+) -> Result<Option<Word>, i32> {
     let slot = r.managed_slot(pid).ok_or(ESRCH)?;
     let wait = ReadinessWait {
         context,
@@ -651,7 +685,10 @@ pub(super) fn retry(
         return finish(r, pid, first);
     }
     if deadline.is_some_and(|ticks| ticks <= r.monotonic_ticks) {
-        return Err(ETIME);
+        return Err(match pending {
+            SyncWait::Buffer(_) => EBUSY,
+            SyncWait::Points { .. } => ETIME,
+        });
     }
     Ok(None)
 }

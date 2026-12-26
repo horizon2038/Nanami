@@ -6,6 +6,7 @@
 #include <linux/sync_file.h>
 #include <linux/dma-buf.h>
 #include <sys/socket.h>
+#include <sys/mman.h>
 #include <sys/eventfd.h>
 #include <sys/epoll.h>
 #include <string.h>
@@ -210,6 +211,81 @@ static void shared_blob_fences(int fd, int dependency) {
     puts("PASS PRIME DMA-BUF explicit and BO-list fences");
 }
 
+// Legacy buffers have distinct guest and renderer memory. An alias or an
+// unimplemented copy would fail once the client overwrites its mapping.
+static void transfer_check(int fd) {
+    enum { SIDE = 256, PITCH = SIDE * 4, SIZE = SIDE * PITCH, CAPACITY = 2 * SIZE, PAIRS = 64 };
+    struct drm_virtgpu_resource_create create = {
+        .target = 2, .format = 1, .bind = 1 << 3, // PIPE_TEXTURE_2D, BGRA8, sampler view
+        .width = SIDE, .height = SIDE, .depth = 1, .array_size = 1,
+        .size = CAPACITY, .stride = PITCH,
+    };
+    CHECK(ioctl(fd, DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, &create) == 0);
+    CHECK(create.bo_handle && create.res_handle);
+    struct drm_virtgpu_resource_info info = {.bo_handle = create.bo_handle};
+    CHECK(ioctl(fd, DRM_IOCTL_VIRTGPU_RESOURCE_INFO, &info) == 0);
+    CHECK(info.res_handle == create.res_handle && !info.blob_mem && info.size == CAPACITY);
+    struct drm_virtgpu_map map = {.handle = create.bo_handle};
+    CHECK(ioctl(fd, DRM_IOCTL_VIRTGPU_MAP, &map) == 0);
+    uint32_t *image = mmap(NULL, CAPACITY, PROT_READ | PROT_WRITE, MAP_SHARED, fd, map.offset);
+    CHECK(image != MAP_FAILED);
+    struct drm_virtgpu_3d_wait wait = {.handle = create.bo_handle, .flags = VIRTGPU_WAIT_NOWAIT};
+    CHECK(ioctl(fd, DRM_IOCTL_VIRTGPU_WAIT, &wait) == 0);
+    wait.flags = 0;
+    struct drm_virtgpu_3d_transfer_to_host upload = {
+        .bo_handle = create.bo_handle, .box = {.x = 3, .y = 7, .w = 31, .h = 43, .d = 1},
+        .offset = 4 * (2 * SIDE + 1),
+    };
+    struct drm_virtgpu_3d_transfer_from_host download = {
+        .bo_handle = create.bo_handle, .box = {.w = SIDE, .h = SIDE, .d = 1},
+    };
+    for (unsigned i = 0; i < SIZE / 4; ++i) image[i] = 0xff000000u | i;
+    CHECK(ioctl(fd, DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST, &upload) == 0);
+    CHECK(ioctl(fd, DRM_IOCTL_VIRTGPU_WAIT, &wait) == 0);
+    memset(image, 0x55, SIZE);
+    CHECK(ioctl(fd, DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST, &download) == 0);
+    CHECK(ioctl(fd, DRM_IOCTL_VIRTGPU_WAIT, &wait) == 0);
+    for (unsigned y = 0; y < SIDE; ++y)
+        for (unsigned x = 0; x < SIDE; ++x) {
+            uint32_t expected = 0;
+            if (x >= 3 && x < 34 && y >= 7 && y < 50)
+                expected = 0xff000000u | ((y - 5) * SIDE + x - 2);
+            CHECK(image[y * SIDE + x] == expected);
+        }
+    download.offset = SIZE + 1;
+    CHECK(ioctl(fd, DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST, &download) == -1 && errno == EINVAL);
+    download.offset = 0;
+    upload.box = download.box;
+    upload.offset = 0;
+    // Use disjoint upload and readback halves to compare identical
+    // transfers with one or two waits. Alternate order across iterations.
+    download.offset = SIZE;
+    uint32_t *result = image + SIZE / 4;
+    int64_t elapsed[2] = {0};
+    for (unsigned i = 0; i < PAIRS; ++i) {
+        for (unsigned j = 0; j < 2; ++j) {
+            unsigned batch = (i + j) & 1;
+            unsigned value = 2 * i + j + 1;
+            memset(image, value, SIZE);
+            memset(result, 0, SIZE);
+            int64_t t = now();
+            CHECK(ioctl(fd, DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST, &upload) == 0);
+            if (!batch) CHECK(ioctl(fd, DRM_IOCTL_VIRTGPU_WAIT, &wait) == 0);
+            CHECK(ioctl(fd, DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST, &download) == 0);
+            CHECK(ioctl(fd, DRM_IOCTL_VIRTGPU_WAIT, &wait) == 0);
+            elapsed[batch] += now() - t;
+            for (unsigned k = 0; k < SIZE / 4; ++k)
+                CHECK(result[k] == value * 0x01010101u);
+        }
+    }
+    CHECK(munmap(image, CAPACITY) == 0);
+    struct drm_gem_close close_bo = {.handle = create.bo_handle};
+    CHECK(ioctl(fd, DRM_IOCTL_GEM_CLOSE, &close_bo) == 0);
+    CHECK(ioctl(fd, DRM_IOCTL_VIRTGPU_WAIT, &wait) == -1 && errno == ENOENT);
+    printf("PASS VirtGPU %u pairs %u bytes ns=%lld queued=%lld\n",
+           PAIRS, SIZE, (long long)elapsed[0], (long long)elapsed[1]);
+}
+
 static void render_fence(void) {
     int fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
     CHECK(fd >= 0);
@@ -221,6 +297,7 @@ static void render_fence(void) {
         .num_params = 2, .ctx_set_params = (uintptr_t)params,
     };
     CHECK(ioctl(fd, DRM_IOCTL_VIRTGPU_CONTEXT_INIT, &context) == 0);
+    transfer_check(fd);
     struct drm_syncobj_create sync = {0};
     CHECK(ioctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &sync) == 0);
     struct drm_virtgpu_execbuffer submit = {

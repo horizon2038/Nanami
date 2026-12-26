@@ -2249,3 +2249,46 @@ before the boot loader, with 34 and 65 second timeouts.
 A third VGA run with taskset -c 0,2,4,6,8,10 and the same 65 s timeout
 passed all three checks at four vCPUs. This isolates the observed
 stalls to firmware startup. The cause remains undetermined.
+
+### Linux VirtGPU linear resources and waits
+
+Added RESOURCE_CREATE, TRANSFER_TO_HOST, TRANSFER_FROM_HOST and WAIT
+for the Linux render node. Follow the [Linux transfer checks](https://codebrowser.dev/linux/linux/drivers/gpu/drm/virtio/virtgpu_ioctl.c.html#225)
+and [buffer wait semantics](https://codebrowser.dev/linux/linux/drivers/gpu/drm/virtio/virtgpu_ioctl.c.html#339).
+Reuse the existing GEM mapping and DMA reservations, including imports.
+WAIT takes a snapshot, so a later submit cannot extend an existing
+wait. The supervisor sleeps on the existing readiness index. A blocked
+context does not prevent independent work. See the
+[worker protocol](../thirdparty/venus/README.md) for the wire layout.
+
+The v6 worker attaches a real linear DMA-BUF via virglrenderer. The
+client maps different RAM. Worker CPU copies move only the requested
+bytes. Supported formats are R8 and uncompressed four-byte BGRA, BGRX,
+RGBA and RGBX in the initialized Venus context. No VirGL capset, tiled
+images, multisample resolves or general HOST3D blob transfer layouts
+are advertised. The Vulkan blob path continues to use direct sharing.
+
+508 host tests passed. The guest passed a 31 x 43 pixel offset transfer
+with independent guest and host coordinates. Erase the guest buffer,
+read back the entire image, then check both contents and zero borders.
+In an initial 64-pair test with two waits, a single 256 KiB guest
+window and erasure after each upload, transfer and wait time totaled
+23.812 ms at one vCPU and 91.841 ms at four. The initial four-vCPU
+launch stopped after 43 firmware bytes. The retry and a four-vCPU
+stock X11 regression passed with host affinity 0,2,4,6,8,10.
+
+For the paired comparison use disjoint 256 KiB upload and download
+windows, alternating the order of the two policies on every iteration.
+Time only the ioctls. Each column covers 64 pairs, 32 MiB per policy,
+with every word checked. Use the same host affinity for both boots.
+
+| vCPUs | Wait after each transfer ms | Wait only after readback ms | Reduction |
+|---:|---:|---:|---:|
+| 1 | 23.508 | 16.711 | 28.9% |
+| 4 | 111.628 | 85.866 | 23.1% |
+
+The second policy relies on reservation dependencies to make the
+readback see its upload. It saves one client wait per pair. The
+single-stream workload remained slower on SMP. These numbers include
+worker dispatch, CPU copies and completion. No physical DMA engine
+participated. Reproduce with --venus-drm sync using the v6 worker.

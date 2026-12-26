@@ -62,8 +62,8 @@ Alter wakes parked callers on the relevant completion. It also supports
 timeline fence chains, sync_file merging and reservations on listed
 coherent RAM buffers. Hardware-backed implicit synchronization is open.
 
-Limitations include 256 queued or active operations per worker, 256 blobs
-per context, a 64 MiB maximum blob, the Venus capset only and a single
+Limitations include 256 queued or active operations per worker, 256 resources
+per context, 64 MiB per resource, the Venus capset only and a single
 worker per application tree. Teardown retains ordering of resource detach
 and context destruction. Closing the worker invalidates outstanding waits
 and fences. Synchronous control requests have a 30 s deadline.
@@ -71,8 +71,8 @@ The Linux session worker is not a system-wide native GPU driver service.
 
 ## Worker protocol negotiation
 
-REGISTER negotiates v5, then v2 and v1 on EINVAL. Versions 3 and 4
-belong to private native launchers. Only v5 advertises PRIME import
+REGISTER tries v6, v5, v2 and v1 in order on EINVAL. Versions 3 and 4
+belong to private native launchers. Versions 5 and 6 advertise PRIME import
 on the render node. IMPORT (7) transfers a fresh close-on-exec DMA-BUF
 descriptor in the blob field on RECEIVE. The worker passes it into
 virgl_renderer_resource_import_blob, closes it on failure and attaches
@@ -81,7 +81,7 @@ token and status. Alter retains the original window throughout the
 call. The last UNREF releases the renderer reference. A late successful
 reply after cancellation also receives UNREF.
 
-Both v2 and v5 use the same submission protocol. A v1 worker sends
+Versions 2, 5 and 6 use the same submission protocol. A v1 worker sends
 COMPLETE for every SUBMIT. In v2 the single serial consumer acknowledges a
 successful **unfenced** submission with its next RECEIVE, even if the queue
 has become empty. The server retains one token to report an immediate
@@ -89,6 +89,28 @@ dispatch error. On failure the worker must send COMPLETE with that token
 before requesting another job. OPEN, BLOB and all fence requests retain
 their explicit completions, possibly out of order. Neither version treats
 command acceptance as evidence that the GPU has finished rendering.
+
+## Linear transfers
+
+Version 6 also handles non-blob RESOURCE_CREATE (8), TRANSFER_TO_HOST
+(9) and TRANSFER_FROM_HOST (10) on an initialized Venus context.
+Create accepts linear byte buffers and single-layer R8 or four-channel
+BGRA/BGRX/RGBA/RGBX UNORM 2D resources. A guest mapping and the attached
+host DMA-BUF have independent, shrink-sealed backing. The renderer
+owns both mappings until UNREF. These are CPU transfers. Ordinary
+Venus blob commands keep using their shared mappings.
+
+For creation the blob field carries width and height, low word first.
+The bytes field gives the page-rounded size. Flags carry bytes per
+pixel and ring carries the pitch. COMPLETE exports the guest memfd.
+For a transfer the two packed pairs are guest and host byte offsets
+in blob, bytes per row and row count in bytes. Ring carries the pitch.
+The worker checks both spans before copying. The supervisor publishes
+one DMA reservation fence per transfer and dispatches after the
+previous readers and writers have completed. No pixel data passes
+through the ioctl control queue. The associated WAIT snapshots the
+current reservation on entry. It parks on fence notifications or
+reports EBUSY for a pending NOWAIT or an expired 15-second wait.
 
 ## CPU renderer WSI build
 

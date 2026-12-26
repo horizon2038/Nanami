@@ -20,10 +20,10 @@
 #include <unistd.h>
 #include <virgl/virglrenderer.h>
 
-/* Private worker ABI v5. Only the owner of the graphics session may bind.
+/* Private worker ABI v6. Only the owner of the graphics session may bind.
  * Command bytes follow the header. No process pointers cross the boundary. */
-enum { ABI = 5, MAX_COMMAND = 65536, MAX_CAPS = 4096 };
-enum { OPEN = 1, BLOB, SUBMIT, UNREF, CLOSE, IMPORT = 7 };
+enum { ABI = 6, MAX_COMMAND = 65536, MAX_CAPS = 4096 };
+enum { OPEN = 1, BLOB, SUBMIT, UNREF, CLOSE, IMPORT = 7, LINEAR, TO_HOST, FROM_HOST };
 struct capabilities { uint32_t abi, version, bytes, limit; };
 struct request {
     uint64_t token, blob, bytes;
@@ -40,6 +40,8 @@ static int control(int fd, unsigned long request, void *arg) {
     do { rc = ioctl(fd, request, arg); } while (rc < 0 && errno == EINTR);
     return rc;
 }
+
+#include "linear.h"
 
 static void complete(int fd, uint64_t token, int rc, int blob) {
     struct reply reply = {token, rc == 0 ? 0 : -EIO, blob};
@@ -85,6 +87,13 @@ static void dispatch(int fd, struct request *req, void *command, int implicit_ac
     case BLOB:
         rc = create_blob(req, &blob);
         break;
+    case LINEAR:
+        rc = linear_create(req, &blob);
+        break;
+    case TO_HOST:
+    case FROM_HOST:
+        rc = linear_transfer(req);
+        break;
     case IMPORT: {
         // RECEIVE transfers a new descriptor to this process. On success
         // virglrenderer owns it until UNREF, including across GEM close.
@@ -110,6 +119,7 @@ static void dispatch(int fd, struct request *req, void *command, int implicit_ac
         break;
     case UNREF:
         virgl_renderer_ctx_detach_resource(req->context, req->resource);
+        linear_release(virgl_renderer_resource_get_priv(req->resource));
         virgl_renderer_resource_unref(req->resource);
         return;
     case CLOSE:
@@ -138,14 +148,11 @@ static int serve(int fd, int client, int start) {
     if (!bytes || bytes > MAX_CAPS) { errno = EOPNOTSUPP; return -1; }
     registration.info = (struct capabilities){ABI, version, bytes, MAX_COMMAND};
     virgl_renderer_fill_caps(VIRTGPU_DRM_CAPSET_VENUS, version, registration.caps);
-    if (control(fd, REGISTER, &registration) < 0) {
-        if (errno != EINVAL) return -1;
-        registration.info.abi = 2;
-        if (control(fd, REGISTER, &registration) < 0) {
-            if (errno != EINVAL) return -1;
-            registration.info.abi = 1;
-            if (control(fd, REGISTER, &registration) < 0) return -1;
-        }
+    const uint32_t versions[] = {ABI, 5, 2, 1};
+    for (size_t i = 0; ; ++i) {
+        registration.info.abi = versions[i];
+        if (control(fd, REGISTER, &registration) == 0) break;
+        if (errno != EINVAL || i + 1 == sizeof(versions) / sizeof(versions[0])) return -1;
     }
     if (write(start, "1", 1) != 1) return -1;
     close(start);

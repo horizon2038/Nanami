@@ -15,6 +15,12 @@ mod gpu_provider;
 pub use gpu_provider::{cpu_copy, cpu_fill, Allocation, Buffer};
 #[path = "../../nanami/servers/core-services/intel-graphics-server/src/blt.rs"]
 mod blt;
+#[path = "../../nanami/servers/core-services/intel-graphics-server/src/execlist.rs"]
+mod execlist;
+#[path = "../../nanami/servers/core-services/intel-graphics-server/src/ppgtt.rs"]
+mod ppgtt;
+#[path = "../../nanami/servers/core-services/intel-graphics-server/src/rcs.rs"]
+mod rcs;
 use nanami_uapi::gfx::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RequestError {

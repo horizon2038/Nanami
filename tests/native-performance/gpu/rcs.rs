@@ -1,0 +1,235 @@
+//! Check the driver's packet encoding, addresses and retirement policy.
+//! No claims about execution, forcewake or ordering on physical silicon.
+use super::*;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Fault {
+    None,
+    NoFence,
+    NoContextSave,
+    MisleadingIdleEvent,
+    InvalidMode,
+    ShortStore,
+    StrayStore,
+    NoResetAck,
+}
+
+struct Render {
+    hardware: Hardware,
+    fault: Fault,
+    port: Vec<u32>,
+    resets: usize,
+}
+
+impl Render {
+    fn setup(fault: Fault) -> (Self, blt::Engine, topology::Topology) {
+        let mut hardware = reset();
+        let bcs = blt::Engine::after_gt_retirement(&mut hardware, 8192, 0).unwrap();
+        hardware.write(0x9120, (1 << 25) | (8 << 20));
+        let topology = topology::Topology::read(&hardware).unwrap();
+        (
+            Self {
+                hardware,
+                fault,
+                port: Vec::new(),
+                resets: 0,
+            },
+            bcs,
+            topology,
+        )
+    }
+
+    fn execute(&self, model: &mut Model) {
+        assert_eq!(&self.port[..3], &[0, 0, 1]);
+        assert_eq!(self.port[3] & 4095, 0x119);
+        let base = (self.port[3] as usize) & !4095;
+        let words = |addr, count| unsafe { std::slice::from_raw_parts(addr as *const u32, count) };
+        let context = words(model.ggtt(base + PAGE), PAGE / 4);
+        assert_eq!(context[2], 0x2244);
+        assert_eq!(context[7], 40);
+        assert_eq!(context[9] as usize, base + 22 * PAGE);
+        assert_eq!(&context[0x1c..0x1e], &[0x21c8, 0x980]);
+        assert_eq!(&context[0x41..0x44], &[0x11000001, 0x20c8, 0]);
+        assert_eq!(&context[0x54..0x56], &[0x209c, 1 << 24]);
+        assert_eq!(context[0xaa], 0x05000000);
+        let root = (context[0x31] as usize) << 32 | context[0x33] as usize;
+        let status = model.regs[&0x2080] as usize;
+        assert_eq!(status, base + 23 * PAGE);
+        let ring = words(model.ggtt(context[9] as usize), 10);
+        let batch = base + 24 * PAGE;
+        assert_eq!(&ring[..4], &[0x04000001, 0x18800101, batch as u32, 0]);
+        assert_eq!(
+            &ring[4..],
+            &[0x7a000004, 0x01104020, (status + 512) as u32, 0, 1, 0]
+        );
+        // Walk each page table independently. The ring, context and
+        // completion storage must be inaccessible via this batch's VM.
+        for address in (base..batch).step_by(PAGE) {
+            let mut physical = root;
+            for shift in [39, 30, 21, 12] {
+                let entry = unsafe {
+                    (model.local(physical) as *const u64)
+                        .add((address >> shift) & 511)
+                        .read()
+                };
+                if entry & 1 == 0 {
+                    break;
+                }
+                assert_ne!(shift, 12, "private control storage leaked into PPGTT");
+                physical = entry as usize & !4095;
+            }
+        }
+        let expected_dest = batch + PAGE;
+        let packet = words(model.ppgtt(root, batch), 10);
+        for (n, offset) in [0, PAGE - 4].into_iter().enumerate() {
+            let store = &packet[4 * n..][..4];
+            assert_eq!(
+                &store[..3],
+                &[0x10000002, (expected_dest + offset) as u32, 0]
+            );
+            assert_ne!(store[3], 0);
+            if n == 1 && self.fault == Fault::ShortStore {
+                continue;
+            }
+            let addr = model.ppgtt(root, store[1] as usize);
+            unsafe { (addr as *mut u32).write(store[3]) };
+        }
+        assert_ne!(packet[3], packet[7]);
+        assert_eq!(packet[8], 0x05000000);
+        if self.fault == Fault::StrayStore {
+            unsafe { (model.ppgtt(root, expected_dest + 8) as *mut u32).write(1) };
+        }
+        if self.fault != Fault::NoFence {
+            unsafe { (model.ggtt(ring[6] as usize) as *mut u32).write(ring[8]) };
+        }
+        model.regs.insert(
+            0x209c,
+            if self.fault == Fault::InvalidMode {
+                u32::MAX
+            } else {
+                1 << 9
+            },
+        );
+        if !matches!(self.fault, Fault::NoContextSave | Fault::NoResetAck) {
+            let status = if self.fault == Fault::MisleadingIdleEvent {
+                0x11
+            } else {
+                0x18
+            };
+            model.regs.insert(0x2370, status);
+            model.regs.insert(0x2374, 1);
+            model.regs.insert(0x23a0, 0);
+        }
+    }
+}
+
+impl Registers for Render {
+    fn read(&self, offset: Word) -> u32 {
+        self.hardware.read(offset)
+    }
+    fn write(&mut self, offset: Word, value: u32) {
+        let mut model = self.hardware.0.borrow_mut();
+        match offset {
+            0x2230 => {
+                self.port.push(value);
+                if self.port.len() == 4 {
+                    self.execute(&mut model);
+                }
+            }
+            0x20d0 => {
+                let ready = value & 1 != 0 && self.fault != Fault::NoResetAck;
+                model.regs.insert(offset, if ready { 3 } else { 0 });
+            }
+            0x941c => {
+                assert_eq!(value, 2);
+                assert_eq!(model.regs[&0x20d0], 3);
+                self.resets += 1;
+            }
+            0x2000..=0x2fff => {
+                model.regs.insert(offset, value);
+            }
+            gen9::GGTT_FLUSH_CONTROL => {
+                model.regs.insert(offset, value);
+            }
+            _ => panic!("unexpected write outside RCS: {offset:#x}"),
+        }
+    }
+    fn pte(&self, index: Word) -> u64 {
+        self.hardware.pte(index)
+    }
+    fn write_pte(&mut self, index: Word, value: u64) {
+        self.hardware.write_pte(index, value);
+    }
+}
+
+#[test]
+fn private_batch_has_its_own_logical_context_and_two_mapped_pages() {
+    let (mut hw, owner, topology) = Render::setup(Fault::None);
+    let prior = hw.hardware.0.borrow().ggtt[..7].to_vec();
+    assert_eq!(rcs::probe(&mut hw, 8192, 0, &topology, &owner), Ok(()));
+    assert_eq!(hw.port.len(), 4);
+    assert_eq!(hw.resets, 0);
+    assert_eq!(hw.hardware.0.borrow().ggtt[..7], prior);
+}
+
+#[test]
+fn incomplete_fences_or_saves_only_request_render_reset_and_keep_dma_pinned() {
+    for fault in [
+        Fault::NoFence,
+        Fault::NoContextSave,
+        Fault::MisleadingIdleEvent,
+        Fault::InvalidMode,
+        Fault::NoResetAck,
+    ] {
+        let (mut hw, owner, topology) = Render::setup(fault);
+        let base = gen9::free_span(&hw, 8192, 26).unwrap();
+        assert_eq!(
+            rcs::probe(&mut hw, 8192, 0, &topology, &owner),
+            Err(RequestError::Transport)
+        );
+        assert_eq!(hw.resets, if fault == Fault::NoResetAck { 0 } else { 2 });
+        assert_eq!(hw.read(0x20d0), 0);
+        for page in base..base + 26 {
+            assert_ne!(hw.pte(page) & 1, 0);
+        }
+    }
+}
+
+#[test]
+fn rcs_completion_does_not_override_bad_output_or_damaged_canaries() {
+    for fault in [Fault::ShortStore, Fault::StrayStore] {
+        let (mut hw, owner, topology) = Render::setup(fault);
+        assert_eq!(
+            rcs::probe(&mut hw, 8192, 0, &topology, &owner),
+            Err(RequestError::Protocol)
+        );
+        assert_eq!(hw.resets, 0);
+    }
+}
+
+#[test]
+fn probe_requires_ownership_forcewake_and_an_idle_single_slice_gt() {
+    for (register, value) in [
+        (0x203c, 1),
+        (0x20d0, 4),
+        (0x941c, 8),
+        (0xd84, 0),
+        (0x130044, u32::MAX),
+    ] {
+        let (mut hw, owner, topology) = Render::setup(Fault::None);
+        hw.hardware.0.borrow_mut().regs.insert(register, value);
+        assert!(rcs::probe(&mut hw, 8192, 0, &topology, &owner).is_err());
+        assert!(hw.port.is_empty());
+        assert_eq!(hw.resets, 0);
+    }
+    let (mut hw, owner, mut topology) = Render::setup(Fault::None);
+    topology.slices = 3;
+    assert!(rcs::probe(&mut hw, 8192, 0, &topology, &owner).is_err());
+    let mut hw = reset();
+    let owner = blt::Engine::new(&mut hw, 8192, 0).unwrap();
+    topology.slices = 1;
+    assert_eq!(
+        rcs::probe(&mut hw, 8192, 0, &topology, &owner),
+        Err(RequestError::Unsupported)
+    );
+}

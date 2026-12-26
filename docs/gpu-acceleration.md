@@ -850,3 +850,45 @@ Register references are the [i915 GT definitions](https://codebrowser.dev/linux/
 and [Gen9 SSEU discovery](https://codebrowser.dev/linux/linux/drivers/gpu/drm/i915/gt/intel_sseu.c.html#377).
 This decoder covers the GT layout on the current PCI list, excluding
 Gen9 LP and Broadwell.
+
+The topology-only OS image built successfully. After separating the
+streamer queues, the existing BCS and Intel host tests still passed
+(17 and 46). No RCS execution is inferred from the BCS test.
+
+### Gen9 render streamer bring-up
+
+Set `NANAMI_INTEL_RCS_PROBE=1` on the OS build for a one-shot boot
+test. The default stays off. The service must already own the GT
+through the existing Coffee Lake GT1/GT2 retirement handshake, hold
+both forcewake acknowledgments, pass the BCS self-test, and observe
+a single-slice GT and a disabled render ring. The probe has no IPC
+interface for client commands, pointers or physical addresses.
+
+BCS and RCS use separate private queues, context status cursors,
+page tables and DMA. The Gen9 RCS context reserves 22 pages and uses
+the render register image. Only the private batch and output pages
+are mapped in its PPGTT. The ring calls a batch containing MI stores
+at opposite ends of the output page. A stalled PIPE_CONTROL writes
+the completion ID to a separate GGTT status page. Require that ID,
+a matching context-complete record, an idle streamer and all 1024
+expected output words. A timeout requests an acknowledged render-only
+reset and retains the mappings. No retries on an uncertain context.
+A successful boot must print `Gen9 RCS PPGTT batch write and completion verified`.
+The probe does not advertise any new acceleration capability.
+
+The test build completed. The two Intel host suites passed 67 tests,
+including independent checks of packet fields, page walks, private
+context isolation, writes, canaries, missing completion, invalid MMIO,
+reset acknowledgments and refusal before takeover. VirtIO and standard
+VGA passed the native display, resource and channel workload on 1 and
+4 vCPUs. The 64-dword channel round trips were 3.19 and 101.18 µs
+on VirtIO and 3.46 and 76.98 µs on VGA respectively, one run each.
+These are software regressions. Neither the host register model nor
+KVM exercised physical Intel execution. A successful MI boot test
+would still leave ANV, shader execution and hardware rendering open.
+
+The [Gen9 context layout](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/gt/intel_lrc.c#L316),
+[context size](https://codebrowser.dev/linux/linux/drivers/gpu/drm/i915/gt/intel_engine_cs.c.html#47),
+[GT reset domains](https://codebrowser.dev/linux/linux/drivers/gpu/drm/i915/gt/intel_gt_regs.h.html#665)
+and Mesa 26.0.3 gen80/gen90 XML were used to check register and packet
+fields. See also [Intel command reference links](gpu.md).

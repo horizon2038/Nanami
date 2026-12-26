@@ -493,9 +493,15 @@ impl Scanout {
             match crate::topology::Topology::read(&self.hardware) {
                 Ok(topology) => {
                     nanami_runtime::println!(
-                    "[intel-graphics] Gen9 slice-mask={:#x} subslice-mask={:#x} EUs={} masks={:x?}",
-                    topology.slices, topology.subslices, topology.eu_count(), topology.eu_masks
-                )
+                        "[intel-graphics] Gen9 slice-mask={:#x} subslice-mask={:#x} EUs={} masks={:x?}",
+                        topology.slices, topology.subslices, topology.eu_count(), topology.eu_masks
+                    );
+                    if option_env!("NANAMI_INTEL_RCS_PROBE") == Some("1") {
+                        match crate::rcs::probe(&mut self.hardware, entries, self.timer, &topology, &engine) {
+                            Ok(()) => nanami_runtime::println!("[intel-graphics] Gen9 RCS PPGTT batch write and completion verified"),
+                            Err(error) => nanami_runtime::println!("[intel-graphics] Gen9 RCS probe unavailable: {}", error),
+                        }
+                    }
                 }
                 Err(error) => nanami_runtime::println!(
                     "[intel-graphics] Gen9 topology unavailable: {}",

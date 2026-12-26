@@ -15,8 +15,16 @@ use std::{
 macro_rules! println { ($($arg:tt)*) => {{ let _ = format_args!($($arg)*); }}; }
 #[path = "../../nanami/servers/core-services/intel-graphics-server/src/blt.rs"]
 mod blt;
+#[path = "../../nanami/servers/core-services/intel-graphics-server/src/execlist.rs"]
+mod execlist;
 #[path = "../../nanami/servers/core-services/intel-graphics-server/src/gen9.rs"]
 mod gen9;
+#[path = "../../nanami/servers/core-services/intel-graphics-server/src/ppgtt.rs"]
+mod ppgtt;
+#[path = "../../nanami/servers/core-services/intel-graphics-server/src/rcs.rs"]
+mod rcs;
+#[path = "../../nanami/servers/core-services/intel-graphics-server/src/topology.rs"]
+mod topology;
 use gen9::Registers;
 use nanami_uapi::gpu::{Layout, Rect};
 const PAGE: usize = 4096;
@@ -874,3 +882,6 @@ fn private_ppgtt_rejects_double_mapping_and_can_unmap_then_rebind() {
     assert!(engine.map(1usize << 32, physical, PAGE).is_err());
     assert!(engine.map(gpu + 1, physical, PAGE).is_err());
 }
+
+#[path = "gpu/rcs.rs"]
+mod render_tests;

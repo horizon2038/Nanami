@@ -124,6 +124,7 @@ pub enum LinuxFileKind {
     EvdevMouse,
     Framebuffer,
     Drm,
+    DmaBuf,
     EventFd,
     TimerFd,
     SignalFd,

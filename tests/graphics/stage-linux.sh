@@ -18,8 +18,4 @@ fi
 # Preserve absolute lookup paths and sonames even on usr-merged hosts.
 [[ "$4" = /* ]]
 cp -L --parents "$4" /lib64/ld-linux-x86-64.so.2 "$root"
-LC_ALL=C ldd "${files[@]}" | awk '
-    /=> not found/ { print > "/dev/stderr"; failed = 1 }
-    /=> \// { print $3 }
-    END { exit failed }
-' | sort -u | xargs -r cp -L --parents -t "$root"
+bash "$(dirname "$0")/stage-dependencies.sh" "$root" "${files[@]}"

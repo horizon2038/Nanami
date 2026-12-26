@@ -85,3 +85,12 @@ resolver/network; external ICMP is not a pass condition because QEMU user
 networking can restrict it independently of the guest API. Snapshot mode
 preserves the source image. Set both `TMPDIR` and `QEMU_TMPDIR` to a private temporary directory and
 remove it after copying desired logs.
+
+## Shared CPU buffers
+
+With graphics enabled, /dev/udmabuf supports single-region UDMABUF_CREATE
+for shrink-sealed RAM files. A DMA-BUF fd can travel over SCM_RIGHTS, map
+shared pages, query the size and synchronize CPU access to coherent RAM.
+It retains the exported region through descriptor aliases and queued rights.
+These exports are independent of the KMS card. See the
+[Venus fixture](../graphics/README.md) for an end-to-end example.

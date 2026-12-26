@@ -67,3 +67,42 @@ The KMS variant additionally launches with graphics enabled, requires Nanami's
 virtual DRM card and checks a page flip event and the RGB output on the QEMU
 display. It presents by copying on the CPU after readback. The test pauses
 five seconds to allow screen capture and teardown is checked by exit status.
+
+## Local Venus client and renderer in Alter/Linux
+
+Add the following after stage-linux.sh and before the image build above.
+Use a static x86-64 BusyBox and a matching virglrenderer installation with
+virgl_test_server on PATH and /usr/libexec/virgl_render_server. The Zink
+test additionally needs GLVND, EGL and OpenGL development headers.
+
+```sh
+bash tests/graphics/stage-venus.sh out/lvp-root /path/to/static/busybox \
+  /usr/share/vulkan/icd.d/virtio_icd.json /usr/lib/x86_64-linux-gnu/libvulkan_virtio.so
+sh tests/graphics/build-zink.sh out/graphics
+bash tests/graphics/stage-zink.sh out/lvp-root out/graphics/gl-check
+```
+
+After rebuilding with the populated root, run the guest tests.
+
+```sh
+for smp in 1 4; do
+  python3 tests/alter-linux/qemu-smoke.py --image out/lvp.img --accel kvm \
+    --smp "$smp" --gpu virtio --expect-virtio-msix --exit-diagnostics \
+    --venus-vtest --vulkan-kms --timeout 150
+done
+```
+
+Replace `--venus-vtest --vulkan-kms` with `--venus-vtest info` for
+vulkaninfo, `--venus-vtest` for an offscreen Vulkan run or
+`--venus-vtest zink` for the EGL pbuffer and OpenGL test.
+`--exit-diagnostics` enables Alter's exit records without tracing each
+syscall. Use `--diagnostics` for full serial tracing when investigating
+errors. The final shell screenshot contains the renderer identification
+and process timings.
+
+The fixture starts the packaged virgl_test_server and selects Lavapipe for
+the renderer. The client loads Mesa's virtio ICD with VN_DEBUG=vtest.
+The two processes communicate through guest UNIX sockets and shared RAM.
+An actual graphics-enabled guest is needed for /dev/udmabuf and KMS.
+The vtest protocol bypasses DRM VirtGPU. Neither the presence of a QEMU
+VirtIO scanout nor the Venus driver ID establishes hardware acceleration.

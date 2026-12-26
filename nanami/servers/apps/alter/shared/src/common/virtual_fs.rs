@@ -61,6 +61,7 @@ pub enum VirtualNode {
     DevShm,
     ProcFd,
     ProcFdEntry,
+    DevUdmaBuf,
 }
 
 pub const PROC_ROOT_ENTRIES: Word = 8;
@@ -128,6 +129,7 @@ impl VirtualNode {
             54 => Some(Self::DevShm),
             55 => Some(Self::ProcFd),
             56 => Some(Self::ProcFdEntry),
+            57 => Some(Self::DevUdmaBuf),
             _ => None,
         }
     }
@@ -246,6 +248,7 @@ pub fn root_mounts(private_root: bool) -> &'static [DirectoryEntry] {
 
 pub fn lookup(path: &[u8], graphics_enabled: bool) -> Option<VirtualNode> {
     match path {
+        b"/dev/udmabuf" if graphics_enabled => Some(VirtualNode::DevUdmaBuf),
         b"/dev/dri" if graphics_enabled => Some(VirtualNode::DevDri),
         b"/dev/dri/card0" if graphics_enabled => Some(VirtualNode::DevDrm),
         b"/sys/class/drm" if graphics_enabled => Some(VirtualNode::SysClassDrm),
@@ -339,6 +342,7 @@ pub fn directory_entry(
                 name: if index == 9 { b"tty0" } else { b"tty1" },
                 node: VirtualNode::DevConsole,
             },
+            13 if graphics_enabled => DirectoryEntry { name: b"udmabuf", node: VirtualNode::DevUdmaBuf },
             11 if graphics_enabled => DirectoryEntry { name: b"dri", node: VirtualNode::DevDri },
             i if i == if graphics_enabled { 12 } else { 8 } =>
                 DirectoryEntry { name: b"shm", node: VirtualNode::DevShm },

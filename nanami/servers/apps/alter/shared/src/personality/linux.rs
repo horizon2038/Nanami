@@ -69,6 +69,8 @@ use framebuffer::*;
 
 #[path = "linux/drm.rs"]
 mod drm;
+#[path = "linux/dma_buf.rs"]
+mod dma_buf;
 
 #[path = "linux/network_wait.rs"]
 mod network_wait;

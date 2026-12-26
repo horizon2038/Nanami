@@ -181,7 +181,16 @@ pub struct PidFd {
     pub nonblocking: bool,
 }
 
+/// A page-aligned, immutable window onto a shrink-sealed RAM file.
+#[derive(Clone, Copy, Debug)]
+pub struct DmaBuf {
+    pub memory: Word,
+    pub offset: Word,
+    pub bytes: Word,
+}
+
 pub enum Object {
+    DmaBuf(DmaBuf),
     Counter(EventCounter),
     Timer(Timer),
     Signals(SignalFd),

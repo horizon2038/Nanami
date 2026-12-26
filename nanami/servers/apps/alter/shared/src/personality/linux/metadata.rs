@@ -174,6 +174,9 @@ fn lookup_metadata(
                 (0, 0, POSIX_FILE_TYPE_PIPE, 0, 0)
             }
             LinuxFileKind::Posix => return posix_fd_stat(runtime, file),
+            LinuxFileKind::DmaBuf => (
+                file.resource, super::dma_buf::view(runtime, file)?.bytes, posix::POSIX_FILE_TYPE_REGULAR, 0, 0,
+            ),
             LinuxFileKind::MemoryFile => (
                 file.resource,
                 super::memfd::size(runtime, file)?,
@@ -288,10 +291,15 @@ pub(super) fn sys_fstat(
         write_linux_stat(runtime, pid, stat_ptr, stat, None)?;
         return Ok(0);
     }
-    if file.kind == LinuxFileKind::MemoryFile {
+    if matches!(file.kind, LinuxFileKind::MemoryFile | LinuxFileKind::DmaBuf) {
+        let size = if file.kind == LinuxFileKind::DmaBuf {
+            super::dma_buf::view(runtime, file)?.bytes
+        } else {
+            super::memfd::size(runtime, file)?
+        };
         let stat = (
             file.resource,
-            super::memfd::size(runtime, file)?,
+            size,
             posix::POSIX_FILE_TYPE_REGULAR,
             0,
             0,

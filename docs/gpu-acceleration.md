@@ -321,3 +321,62 @@ attempt timed out with only 43 bytes of OVMF escape sequences before boot.
 A fresh boot with the same 4-vCPU image and `--virtio-gpu-iommu` declined
 ACCESS_PLATFORM before scanout, selected the framebuffer transaction path
 and passed events-test.
+
+## Alter/Linux Venus investigation
+
+The first 1-vCPU run launched Mesa Venus, virgl_test_server with Venus and
+virgl_render_server as distinct guest processes. It reached context creation.
+The terminal showed virgl_renderer_resource_export_blob returning -22 and
+the server closed the connection. Strace recorded repeated zero-byte reads
+by the client until the host harness timed out. Mesa 26.0.8's vtest read loop
+checks a negative return but does not progress on EOF. This matches the
+outer Linux host failure without udmabuf. Mesa's llvmpipe opens /dev/udmabuf,
+creates a shrink-sealed memfd and exports a page-aligned region. Verify this
+path using real descriptor transfer, shared mapping and pixel readback.
+
+### Venus across Alter processes
+
+Implemented single-region UDMABUF_CREATE for the graphics personality.
+The [Linux exporter](https://github.com/torvalds/linux/blob/master/drivers/dma-buf/udmabuf.c)
+requires a shrink seal. The descriptor retains the backing memory, supports
+SCM_RIGHTS, shared mmap and the restricted size query. DMA_BUF_IOCTL_SYNC
+orders CPU accesses on coherent RAM. The [DMA-BUF interface](https://docs.kernel.org/driver-api/dma-buf.html)
+also covers device attachments and implicit synchronization. Neither is
+provided here. There is no physical DMA mapping or CREATE_LIST.
+
+Tracing on 1 vCPU showed four successful exports and an onscreen triangle.
+With syscall tracing disabled, QEMU KVM VirtIO VGA with MSI-X and a 640×480
+Alter window produced the following single samples. Both ran the same
+256×256 Vulkan draw, compute and mapped readback for 64 measured iterations,
+then a software KMS flip verified by the host screenshot. The client, server
+and shell reported zero status. Two earlier 4-vCPU launches stopped in OVMF
+before any OS output and are excluded.
+
+| vCPUs | Init ms | Mean submit µs | Mean wait µs |
+| ---: | ---: | ---: | ---: |
+| 1 | 911.21 | 25.25 | 845.61 |
+| 4 | 3484.70 | 57.35 | 1189.97 |
+
+The unmodified Mesa client reported Venus, driver ID 22, CPU device type 4,
+vendor 0x10005. The renderer used Lavapipe with LLVM 21.1.8. The additional
+vCPUs did not improve this serialized workload. This test uses vtest in
+Alter/Linux. It does not exercise a Nanami render node, a native GPU server,
+a Vulkan swapchain or hardware acceleration.
+
+### OpenGL over Venus
+
+The same root with Mesa's Zink DRI module and GLVND passed surfaceless EGL,
+GLSL and 64 OpenGL draws with RGBA readback. The check requires the Zink,
+Venus and llvmpipe names in GL_RENDERER and verifies both colors per frame.
+On 1 vCPU with standard VGA, vulkaninfo --summary independently reported
+Vulkan 1.2.0 with DRIVER_ID_MESA_VENUS, CPU. The GL context reported OpenGL
+4.6 core. Initialization took 1674.91 ms and mean draw plus readback was
+1407.53 µs. A separate host Linux sample using direct Zink on Lavapipe
+reported 151.06 ms and 3034.81 µs. These environments differ in CPU count
+and Vulkan transport. They do not isolate overhead. The host regression
+suites passed 432 tests across seven Alter/Linux targets.
+
+At 4 vCPUs with VirtIO VGA and MSI-X the same Zink guest test passed
+with 2872.71 ms initialization and 2124.15 µs mean draw plus readback.
+The launcher checks the actual GL or Vulkan client exit as well as the
+shell. The one-shot vtest server terminates its renderer workers on disconnect.

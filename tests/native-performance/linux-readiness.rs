@@ -318,6 +318,7 @@ const LINUX_PAGE_SIZE: Word = 4096;
 const LINUX_PROT_NONE: Word = 0;
 const LINUX_PROT_READ: Word = 1;
 const LINUX_PROT_WRITE: Word = 2;
+const LINUX_PROT_EXEC: Word = 4;
 const LINUX_MAP_FIXED: Word = 16;
 const LINUX_MAP_ANONYMOUS: Word = 32;
 const LINUX_MREMAP_MAYMOVE: Word = 1;
@@ -392,6 +393,7 @@ enum LinuxFileKind {
     EvdevMouse,
     Framebuffer,
     Drm,
+    DmaBuf,
     Empty,
     EventFd,
     Inotify,
@@ -844,6 +846,8 @@ mod futex;
 mod descriptors;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/memfd.rs"]
 mod memfd;
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/dma_buf.rs"]
+mod dma_buf;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/memory_sync.rs"]
 mod memory_sync;
 #[path = "linux-file-page-ranges.rs"]
@@ -6872,3 +6876,6 @@ fn unix_poll_placement_hint_excludes_timeouts_and_fires_once_per_task() {
     }
     assert!(!PollLocality::new().note(READY_UNIX_READ, false, 1));
 }
+
+#[path = "linux-dma-buf.rs"]
+mod dma_buf_tests;

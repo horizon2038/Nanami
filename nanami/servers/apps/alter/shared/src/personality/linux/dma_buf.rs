@@ -1,0 +1,122 @@
+//! Linux user-space DMA-BUF export of coherent system RAM. A descriptor
+//! references a checked range of the original memfd, never a byte snapshot.
+use super::*;
+use crate::state::poll_objects::{DmaBuf, Object};
+use core::sync::atomic::{fence, Ordering};
+
+pub(super) fn view(runtime: &Runtime, file: LinuxFile) -> Result<DmaBuf, i32> {
+    match runtime.poll_objects.get(file.resource) {
+        Some(Object::DmaBuf(view)) if file.kind == LinuxFileKind::DmaBuf => Ok(*view),
+        _ => Err(EBADF),
+    }
+}
+
+pub(super) fn create(runtime: &mut Runtime, pid: Word, request: &[u8; 24]) -> Result<Word, i32> {
+    let fd = u32::from_le_bytes(request[..4].try_into().unwrap()) as Word;
+    let flags = u32::from_le_bytes(request[4..8].try_into().unwrap());
+    let offset = u64::from_le_bytes(request[8..16].try_into().unwrap()) as Word;
+    let bytes = u64::from_le_bytes(request[16..].try_into().unwrap()) as Word;
+    const CLOEXEC: u32 = 1;
+    if flags & !CLOEXEC != 0 || bytes == 0 || (bytes | offset) & (LINUX_PAGE_SIZE - 1) != 0 {
+        return Err(EINVAL);
+    }
+    let file = runtime.linux_file(pid, fd).ok_or(EBADF)?;
+    let size = memfd::export_size(runtime, file)?;
+    if offset.checked_add(bytes).is_none_or(|end| end > size) {
+        return Err(EINVAL);
+    }
+    eventfd::allocate(
+        runtime,
+        pid,
+        LinuxFileKind::DmaBuf,
+        Object::DmaBuf(DmaBuf {
+            memory: file.resource,
+            offset,
+            bytes,
+        }),
+        if flags & CLOEXEC != 0 {
+            LINUX_O_CLOEXEC
+        } else {
+            0
+        },
+    )
+}
+
+pub(super) fn map(
+    runtime: &mut Runtime,
+    pid: Word,
+    address: Word,
+    bytes: Word,
+    prot: Word,
+    flags: Word,
+    file: LinuxFile,
+    offset: Word,
+) -> Result<Word, i32> {
+    let window = view(runtime, file)?;
+    if bytes == 0
+        || flags & 3 != 1
+        || prot & LINUX_PROT_EXEC != 0
+        || offset
+            .checked_add(bytes)
+            .is_none_or(|end| end > window.bytes)
+    {
+        return Err(EINVAL);
+    }
+    let backing = LinuxFile {
+        kind: LinuxFileKind::MemoryFile,
+        resource: window.memory,
+        posix_fd: window.memory,
+        ..LinuxFile::EMPTY
+    };
+    // The window and its end were validated at creation and shrink is sealed.
+    memfd::map(
+        runtime,
+        pid,
+        address,
+        bytes,
+        prot,
+        flags,
+        backing,
+        window.offset + offset,
+    )
+}
+
+pub(super) fn seek(
+    runtime: &Runtime,
+    file: LinuxFile,
+    offset: Word,
+    whence: Word,
+) -> Result<Word, i32> {
+    let window = view(runtime, file)?;
+    match (offset, whence) {
+        (0, 0) => Ok(0),
+        (0, 2) => Ok(window.bytes),
+        _ => Err(EINVAL),
+    }
+}
+
+pub(super) fn sync(runtime: &Runtime, file: LinuxFile, flags: u64) -> Result<Word, i32> {
+    view(runtime, file)?;
+    const RW: u64 = 3;
+    const END: u64 = 4;
+    if flags & RW == 0 || flags & !(RW | END) != 0 {
+        return Err(EINVAL);
+    }
+    // Normal, coherent pages shared by CPUs. No device-local or noncoherent
+    // storage enters this path. External execution fences are independent.
+    fence(if flags & END != 0 {
+        Ordering::Release
+    } else {
+        Ordering::Acquire
+    });
+    Ok(0)
+}
+
+pub(super) fn release(runtime: &mut Runtime, file: LinuxFile) {
+    if let Ok(window) = view(runtime, file) {
+        eventfd::release(runtime, file);
+        if runtime.poll_objects.get(file.resource).is_none() {
+            memfd::collect(runtime, window.memory);
+        }
+    }
+}

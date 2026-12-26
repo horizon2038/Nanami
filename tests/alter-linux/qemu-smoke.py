@@ -28,6 +28,8 @@ parser.add_argument("--reorder-download", action="store_true", help="reorder one
 parser.add_argument("--storage", choices=("ahci", "virtio", "usb"), default="ahci",
                     help="root-disk transport for driver/PCI regression tests")
 parser.add_argument("--program", action="append", help="guest basename and optional arguments (repeatable)")
+parser.add_argument("--venus-vtest", nargs="?", const="vulkan", choices=("vulkan", "zink", "info"),
+                    help="launch a local virglrenderer and require Mesa Venus with Lavapipe in Alter/Linux")
 parser.add_argument("--vulkan-kms", action="store_true",
                     help="run vk-check lvp kms and verify the triangle on the composited display")
 parser.add_argument("--ctrl-c-after", type=float,
@@ -42,6 +44,8 @@ parser.add_argument("--nvim-colors", action="store_true",
                     help="with --nvim-editor, verify automatic RGB and indexed-color pixels")
 parser.add_argument("--nvim-pty", action="store_true",
                     help="run the PTY fixture, then Neovim :terminal with BusyBox, Ctrl-C, resize and exit")
+parser.add_argument("--exit-diagnostics", action="store_true",
+                    help="log guest exits without per-syscall tracing for measured --program runs (-d)")
 parser.add_argument("--diagnostics", action="store_true", help="send explicit Alter traces to serial (-t -d)")
 parser.add_argument("--gpu-resources", action="store_true",
                     help="verify native graphics resource sharing, timeline events and measurements")
@@ -63,10 +67,20 @@ parser.add_argument("--network", action="store_true", help="attach an isolated u
 parser.add_argument("--internet", action="store_true", help="allow outbound NAT for DNS/ICMP interoperability tests (no port forwarding)")
 parser.add_argument("--ui-stress", action="store_true", help="exercise scrollback wrap, page scrolling, clear, and command history; retain screenshots for inspection")
 args = parser.parse_args()
-if args.vulkan_kms:
+if args.vulkan_kms or args.venus_vtest:
     if args.program or args.ctrl_c_after is not None or args.capture_running_after is not None or args.nvim_pty:
-        parser.error("--vulkan-kms runs its own program and display capture")
-    args.program = ["vk-check lvp kms"]
+        parser.error("Vulkan checks run their own program and display capture")
+    if args.venus_vtest:
+        if args.vulkan_kms and args.venus_vtest != "vulkan":
+            parser.error("--vulkan-kms requires the Vulkan draw fixture")
+        test = "kms" if args.vulkan_kms else ("" if args.venus_vtest == "vulkan" else args.venus_vtest)
+        args.program = [f"busybox sh /bin/alter-venus.sh {test}".strip()]
+    else:
+        args.program = ["vk-check lvp kms"]
+if args.venus_vtest and not args.diagnostics:
+    args.exit_diagnostics = True
+if args.exit_diagnostics and args.diagnostics:
+    parser.error("choose --exit-diagnostics or --diagnostics")
 if args.timeout <= 0:
     parser.error("--timeout must be positive")
 if args.memory_mib < 256:
@@ -205,6 +219,24 @@ monitor = None
 with (logs / "qemu.log").open("w") as diagnostics:
     process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=diagnostics)
     try:
+        monitor = process.stdin
+        def send(command):
+            if command is not None:
+                monitor.write(command.encode() + b"\n")
+                monitor.flush()
+            # Drain the prompt so HMP cannot block on a full pipe.
+            received = b""
+            while b"(qemu)" not in received:
+                if not select.select([process.stdout], [], [], 5)[0]:
+                    raise RuntimeError("QEMU monitor timed out")
+                chunk = os.read(process.stdout.fileno(), 4096)
+                if not chunk:
+                    raise RuntimeError("QEMU monitor closed")
+                received += chunk
+            return received
+
+        send(None)  # Consume the initial prompt before the first request.
+
         def wait_for(predicate, timeout=None):
             if timeout is None:
                 timeout = args.timeout
@@ -217,7 +249,12 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 if result:
                     return result
                 time.sleep(0.2)
-            raise RuntimeError("Guest timed out; see serial.log and screen.png")
+            # Firmware stalls can leave only terminal control codes on
+            # serial. Record the vCPU state even if the loader never started.
+            with (logs / "timeout.log").open("wb") as report:
+                for query in ("info status", "info cpus", "info registers -a"):
+                    report.write(send(query))
+            raise RuntimeError("Guest timed out; see serial.log, timeout.log and screen.png")
 
         # SMP can split the one-off font line inside a word. This is only the
         # input-delivery gate; a guest must still execute and exit successfully.
@@ -225,7 +262,6 @@ with (logs / "qemu.log").open("w") as diagnostics:
                  or "[              honoka] initial render done" in text)
         # Let the initial shell window become focused before typing.
         time.sleep(2)
-        monitor = process.stdin
         if args.expect_display_transactions:
             text = serial.read_text(errors="replace")
             kind = "virtual" if args.gpu == "virtio" and not args.virtio_gpu_iommu else "framebuffer"
@@ -264,19 +300,6 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 raise RuntimeError("Virtio control queue failed during desktop initialization")
             print(f"PASS virtio-gpu common protocol (smp={args.smp})", flush=True)
 
-        def send(command):
-            monitor.write(command.encode() + b"\n")
-            monitor.flush()
-            # Drain the prompt so HMP cannot block on a full pipe.
-            received = b""
-            while b"(qemu)" not in received:
-                if not select.select([process.stdout], [], [], 5)[0]:
-                    raise RuntimeError("QEMU monitor timed out")
-                chunk = os.read(process.stdout.fileno(), 4096)
-                if not chunk:
-                    raise RuntimeError("QEMU monitor closed")
-                received += chunk
-
         def type_keys(text):
             keys = {" ": "spc", "/": "slash", "-": "minus", ".": "dot", "\n": "ret",
                     ":": "shift-semicolon", "=": "equal", "#": "shift-3", "!": "shift-1"}
@@ -308,8 +331,8 @@ with (logs / "qemu.log").open("w") as diagnostics:
             # Match against the same decoded/newline-normalized text used below.
             # Byte offsets drift with CRLF or UTF-8 serial output.
             start = len(serial.read_text(errors="replace"))
-            flags = "-t -d" if args.diagnostics else "-t"
-            if args.vulkan_kms:
+            flags = "-d" if args.exit_diagnostics else ("-t -d" if args.diagnostics else "-t")
+            if args.vulkan_kms or args.venus_vtest:
                 flags += " -g --fb-size 640x480"
             type_command(f"alter {flags} /alter/linux/bin/{program}")
             if args.ctrl_c_after is not None:
@@ -346,6 +369,13 @@ with (logs / "qemu.log").open("w") as diagnostics:
             exited = wait_for(guest_exit)
             if exited[1] != "0":
                 raise RuntimeError(f"{program} exited with status {exited[1]}")
+            if args.venus_vtest:
+                client = {"vulkan": "vk-check", "info": "vulkaninfo", "zink": "gl-check"}[args.venus_vtest]
+                run = serial.read_text(errors="replace")[start:]
+                if not re.search(
+                    r'exit pid=(\d+) syscall=\d+ status=0 [^\n]*tgid=\1 image="' + re.escape(client) + '"', run
+                ):
+                    raise RuntimeError(f"Missing successful exit of {client}")
             print(f"PASS {program} (smp={args.smp})", flush=True)
             time.sleep(1)
         if reorder is not None:

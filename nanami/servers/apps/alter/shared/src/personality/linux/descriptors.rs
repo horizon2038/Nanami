@@ -111,6 +111,9 @@ pub(super) fn sys_lseek(
     {
         return if whence <= 2 { Ok(0) } else { Err(EINVAL) };
     }
+    if file.kind == LinuxFileKind::DmaBuf {
+        return super::dma_buf::seek(runtime, file, offset, whence);
+    }
     if file.kind == LinuxFileKind::MemoryFile {
         return super::memfd::seek(runtime, file, offset, whence);
     }
@@ -255,6 +258,9 @@ pub(super) fn sys_fcntl(
             if super::pty::is_pty(file) {
                 return super::pty::flags(runtime, file, None);
             }
+            if file.kind == LinuxFileKind::DmaBuf {
+                return Ok(super::LINUX_O_RDWR);
+            }
             if file.kind == LinuxFileKind::MemoryFile {
                 return super::memfd::status_flags(runtime, file, None);
             }
@@ -390,6 +396,7 @@ pub(super) fn linux_file_kind_name(kind: LinuxFileKind) -> &'static str {
         LinuxFileKind::EvdevKeyboard => "evdev-keyboard",
         LinuxFileKind::EvdevMouse => "evdev-mouse",
         LinuxFileKind::Framebuffer => "framebuffer",
+        LinuxFileKind::DmaBuf => "dma-buf",
         LinuxFileKind::Drm => "drm",
         LinuxFileKind::Inotify => "inotify",
         LinuxFileKind::PidFd => "pidfd",
@@ -431,6 +438,7 @@ pub(super) fn duplicate_linux_file(
         | LinuxFileKind::VirtualFile
         | LinuxFileKind::EvdevKeyboard
         | LinuxFileKind::EvdevMouse
+        | LinuxFileKind::DmaBuf
         | LinuxFileKind::Drm
         | LinuxFileKind::Framebuffer
         | LinuxFileKind::Posix => Ok(file),
@@ -498,6 +506,7 @@ pub(super) fn release_file_description(runtime: &mut Runtime, file: LinuxFile) {
         LinuxFileKind::SocketUnix => super::unix::collect(runtime),
         LinuxFileKind::PtyMaster | LinuxFileKind::PtySlave => super::pty::collect(runtime, file),
         LinuxFileKind::MemoryFile => super::memfd::collect(runtime, file.resource),
+        LinuxFileKind::DmaBuf => super::dma_buf::release(runtime, file),
         LinuxFileKind::Drm => super::drm::release(runtime, file),
         LinuxFileKind::Inotify => super::inotify::release(runtime, file),
         LinuxFileKind::IoUring => super::io_uring::release(runtime, file),

@@ -321,11 +321,27 @@ pub(super) fn status_flags(
     Ok(LINUX_O_RDWR | memory.status_flags)
 }
 
+fn exported(runtime: &Runtime, id: Word) -> bool {
+    runtime.poll_objects.iter().any(|(_, object)|
+        matches!(object, Object::DmaBuf(view) if view.memory == id))
+}
+
+pub(super) fn export_size(runtime: &Runtime, file: LinuxFile) -> Result<Word, i32> {
+    if file.kind != LinuxFileKind::MemoryFile { return Err(EBADF); }
+    let memory = object(runtime, file.resource)?;
+    if memory.sysv.is_some() || memory.anonymous || memory.backing.is_some()
+        || memory.seals & (SEAL_SHRINK | SEAL_WRITE) != SEAL_SHRINK {
+        return Err(EINVAL);
+    }
+    Ok(memory.size)
+}
+
 pub(super) fn seals(
     runtime: &mut Runtime,
     file: LinuxFile,
     add: Option<Word>,
 ) -> Result<Word, i32> {
+    let has_exports = add.is_some_and(|bits| bits & SEAL_WRITE != 0) && exported(runtime, file.resource);
     let memory = object_mut(runtime, file.resource)?;
     let Some(add) = add else {
         return Ok(memory.seals);
@@ -338,12 +354,12 @@ pub(super) fn seals(
     }
     if add & SEAL_WRITE != 0
         && memory.seals & SEAL_WRITE == 0
-        && memory
+        && (has_exports || memory
             .maps
             .iter()
             // Memfd descriptions are O_RDWR, so every unsealed shared VMA
             // may later become writable, even if initially mapped read-only.
-            .any(|mapping| mapping.shared)
+            .any(|mapping| mapping.shared))
     {
         return Err(EBUSY);
     }
@@ -1392,6 +1408,7 @@ pub(super) fn collect(runtime: &mut Runtime, id: Word) {
     }
     if runtime.poll_objects.iter().any(|(_, object)| {
         matches!(object, Object::Drm(device) if device.buffers.values().any(|buffer| buffer.memory == id))
+            || matches!(object, Object::DmaBuf(view) if view.memory == id)
     }) {
         return;
     }

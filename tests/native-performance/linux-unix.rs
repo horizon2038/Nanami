@@ -117,6 +117,7 @@ enum LinuxFileKind {
     TimerFd,
     SignalFd,
     MemoryFile,
+    DmaBuf,
     IoUring,
     Epoll,
     VirtualDirectory,
@@ -514,7 +515,7 @@ mod descriptors {
     use super::*;
     pub(super) fn release_file_description(r: &mut Runtime, file: LinuxFile) {
         r.released.push(file);
-        if matches!(file.kind, LinuxFileKind::EventFd | LinuxFileKind::PidFd) {
+        if matches!(file.kind, LinuxFileKind::EventFd | LinuxFileKind::PidFd | LinuxFileKind::DmaBuf) {
             eventfd::release(r, file);
         }
     }
@@ -1837,6 +1838,33 @@ fn pidfd_rights_survive_sender_close_and_keep_the_same_process_reference() {
     assert_eq!((file.kind, file.resource, file.flags & LINUX_FD_CLOEXEC),
         (LinuxFileKind::PidFd, id, LINUX_FD_CLOEXEC));
     assert!(matches!(runtime.poll_objects.get(id), Some(poll_objects::Object::PidFd(reference)) if reference.pid == 123));
+    close_linux_fd(&mut runtime, 10, received).unwrap();
+    assert!(runtime.poll_objects.get(id).is_none());
+}
+#[test]
+fn dma_buf_rights_retain_the_export_window_across_sender_close() {
+    let mut runtime = Runtime::new();
+    let [sender, receiver] = pair(&mut runtime, 1);
+    let fd = eventfd::allocate(&mut runtime, 10, LinuxFileKind::DmaBuf,
+        poll_objects::Object::DmaBuf(poll_objects::DmaBuf {
+            memory: 123, offset: 4096, bytes: 8192,
+        }), 0).unwrap();
+    let id = runtime.linux_file(10, fd).unwrap().resource;
+    assert_eq!(send_rights(&mut runtime, sender, &[fd as i32], b"p"), EmulationAction::Return(1));
+    close_linux_fd(&mut runtime, 10, fd).unwrap();
+    assert!(runtime.poll_objects.get(id).is_some());
+    let mut payload = [0; 1];
+    let mut control = [0; 24];
+    let mut iov = [Iov { pointer: payload.as_mut_ptr() as Word, len: payload.len() }];
+    let mut message = header(&mut iov, &mut control);
+    assert_eq!(call(&mut runtime, 10, SYS_RECVMSG,
+        [receiver as Word, &mut message as *mut _ as Word, MSG_CMSG_CLOEXEC, 0, 0, 0]),
+        EmulationAction::Return(1));
+    let received = i32::from_ne_bytes(control[16..20].try_into().unwrap()) as Word;
+    let file = runtime.linux_file(10, received).unwrap();
+    assert_eq!((file.kind, file.resource, file.flags & LINUX_FD_CLOEXEC),
+        (LinuxFileKind::DmaBuf, id, LINUX_FD_CLOEXEC));
+    assert!(matches!(runtime.poll_objects.get(id), Some(poll_objects::Object::DmaBuf(reference)) if (reference.memory, reference.offset, reference.bytes) == (123, 4096, 8192)));
     close_linux_fd(&mut runtime, 10, received).unwrap();
     assert!(runtime.poll_objects.get(id).is_none());
 }

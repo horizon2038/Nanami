@@ -184,6 +184,7 @@ pub(super) fn fd_readiness(
         }
         LinuxFileKind::Posix
         | LinuxFileKind::MemoryFile
+        | LinuxFileKind::DmaBuf
         | LinuxFileKind::VirtualFile
         | LinuxFileKind::Framebuffer => read | write,
         LinuxFileKind::VirtualDirectory => read,

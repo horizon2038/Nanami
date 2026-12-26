@@ -6,6 +6,7 @@ import os
 import re
 import select
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -148,7 +149,9 @@ parser.add_argument("--gpu-resources", action="store_true",
                     help="verify native graphics resource sharing, timeline events and measurements")
 parser.add_argument("--gpu-resource-runs", type=int, default=1,
                     help="number of independent --gpu-resources launches on the same boot")
-parser.add_argument("--expect-channel-placement", choices=("same", "split", "bsp"),
+parser.add_argument("--gpu-channel-peers", type=int, default=1,
+                    help="successive peer processes per --gpu-resources sender, 1 through 64")
+parser.add_argument("--expect-channel-placement", choices=("same", "split", "bsp", "mixed"),
                     help="check initial guest CPUs of the channel peers (bsp requires SMP diagnostic)")
 parser.add_argument("--honoka-layers", action="store_true",
                     help="verify all pixels of five overlapping windows before and after partial damage")
@@ -191,6 +194,10 @@ if args.venus_profile and not args.venus_drm:
     parser.error("--venus-profile requires --venus-drm")
 if args.lp_threads is not None and (not args.venus_profile or args.lp_threads < 0):
     parser.error("--lp-threads requires --venus-profile and a non-negative count")
+if not 1 <= args.gpu_channel_peers <= 64 or (args.gpu_channel_peers > 1 and not args.gpu_resources):
+    parser.error("--gpu-channel-peers requires --gpu-resources and a count of 1 through 64")
+if args.expect_channel_placement == "mixed" and args.gpu_channel_peers < 2:
+    parser.error("mixed placement requires at least two peers per sender")
 if args.gpu_resource_runs < 1 or (not args.gpu_resources and (
         args.gpu_resource_runs != 1 or args.expect_channel_placement)):
     parser.error("channel placement and repeated runs require --gpu-resources with a positive count")
@@ -968,31 +975,59 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 print(f"PASS no physical vblank on {kind} (smp={args.smp})", flush=True)
             for run_index in range(args.gpu_resource_runs):
                 start = len(serial.read_text(errors="replace"))
-                type_keys("nanami-info display --resources")
+                peers = args.gpu_channel_peers
+                type_keys("nanami-info display --resources" + (f" {peers}" if peers > 1 else ""))
                 before = host_snapshot()
                 type_keys("\n")
                 metric = wait_for(lambda text: re.search(
                     r"\[\s*gpu\.resources\] PASS samples=\d+ local-clock=(?:true|false) mean-ns=\[(?:\d+, ){5}\d+\]",
                     text[start:]))
-                channel = wait_for(lambda text: re.search(
-                    r"\[\s*gpu\.channel\] (?:PASS pid=(\d+) peer=(\d+) samples=\d+ batch=\d+ "
-                    r"roundtrip-ns=\[\d+, \d+\]|[^\n]*failed[^\n]*)", text[start:]))
-                if not channel[1] or channel[1] == channel[2]:
-                    raise RuntimeError(f"Native GPU channel failed {channel[0]}")
+                peer_record = re.compile(
+                    r"\[\s*gpu\.channel\] (?:PASS pid=(\d+) peer=(\d+) samples=64 batch=64 "
+                    r"roundtrip-ns=\[([1-9]\d*), ([1-9]\d*)\]|[^\n]*failed[^\n]*)")
+                def check_peers(text):
+                    records = list(peer_record.finditer(text[start:]))
+                    for record in records:
+                        if not record[1] or record[1] == record[2]:
+                            raise RuntimeError(f"Native GPU channel failed {record[0]}")
+                    return records if len(records) >= peers else None
+
+                channels = wait_for(check_peers)
+                if (len({c[1] for c in channels}) != 1
+                        or len({c[2] for c in channels}) != peers):
+                    raise RuntimeError("Expected one sender and distinct peer process IDs")
                 report_host(f"resources-{run_index}", before)
                 boot = serial.read_text(errors="replace")
                 slots = dict(re.findall(r"spawn pid=(\d+) [^\n]*? cpu=(\d+) ", boot[start:]))
-                cpus = [slots.get(pid, "?") for pid in channel.group(1, 2)]
                 placement = args.expect_channel_placement
-                if placement:
+                groups = {"same": [], "split": []}
+                if peers > 1:
+                    print(f"PASS native resource checks (smp={args.smp}) {metric[0]}", flush=True)
+                for channel in channels:
+                    cpus = [slots.get(pid, "?") for pid in channel.group(1, 2)]
+                    if placement and "?" in cpus:
+                        raise RuntimeError(f"Missing peer spawn placement for {channel[0]}")
+                    if "?" not in cpus:
+                        key = "same" if cpus[0] == cpus[1] else "split"
+                        groups[key].append(tuple(map(int, channel.group(3, 4))))
+                    if peers == 1:
+                        print(f"PASS native resource checks (smp={args.smp}) {metric[0]} {channel[0]} "
+                              f"spawn-cpus={','.join(cpus)}", flush=True)
+                if placement == "bsp":
                     diagnostic = f"all-processes-core=0 kernel-cores={args.smp} kernel-smp-unchanged=true"
-                    same = cpus[0] == cpus[1]
-                    if ("?" in cpus or same != (placement != "split")
-                            or (placement == "bsp" and (diagnostic not in boot or
-                                set(re.findall(r"spawn pid=\d+ [^\n]*? cpu=(\d+) ", boot)) != {"0"}))):
-                        raise RuntimeError(f"Expected {placement} channel peers, got CPUs {cpus}")
-                print(f"PASS native resource checks (smp={args.smp}) {metric[0]} {channel[0]} "
-                      f"spawn-cpus={','.join(cpus)}", flush=True)
+                    if (diagnostic not in boot or
+                            set(re.findall(r"spawn pid=\d+ [^\n]*? cpu=(\d+) ", boot)) != {"0"}):
+                        raise RuntimeError("Expected the BSP-only diagnostic image")
+                elif placement == "mixed":
+                    if not all(groups.values()):
+                        raise RuntimeError("Need same-CPU and cross-CPU samples from this sender")
+                elif placement and len(groups[placement]) != peers:
+                    raise RuntimeError(f"Expected all {placement} channel peers")
+                if peers > 1:
+                    for key, values in groups.items():
+                        if values:
+                            times = [statistics.median(column) for column in zip(*values)]
+                            print(f"Channel {key} peers={len(values)} median-ns={times}", flush=True)
                 time.sleep(1)
         if args.honoka_layers:
             scenes = [expected_layers(updated) for updated in (False, True)]

@@ -3674,3 +3674,35 @@ the live observer requiring the original CPU allocation address for
 each translated page. The memory file stands in for DMA only in the
 host test. An Intel device, resident ICD in the OS and hardware
 rendering remain unverified.
+
+### Same-sender placement on a normal boot
+
+One nanami-info process now starts peers sequentially, reaps each
+one and closes its session before launching the next. Neither guest
+scheduling nor the VM worker policy changes. The harness correlates
+both PIDs with Alpha spawn records. Each cell below is a median of
+64-round-trip means for one word, in microseconds. At four vCPUs each
+sender reached three same-CPU and six different-CPU peers per launch.
+All guests used the same release image, with virtio storage and
+display, on the WSL2 host. Host CPU mask 1,3,5,7,9,11 throughout.
+
+| backend | vCPUs | sender CPU | same CPU | different CPUs |
+| --- | ---: | --- | ---: | ---: |
+| KVM | 1 | 0 | 2.000 | unavailable |
+| KVM | 4 | 2 | 1.947 | 87.212 |
+| TCG | 4 | 2 | 32.459 | 184.187 |
+| KVM second boot | 4 | 2,3,1 | 1.876 to 1.921 | 71.661 to 73.980 |
+| KVM pinned 1,3,5,7 | 4 | 2,3,1 | 1.856 to 1.870 | 64.256 to 67.354 |
+
+The first four-vCPU KVM sender measured 3.221 and 86.662 us for 64
+words. Changing the payload size cannot explain the one-word penalty.
+TCG with the same guest and QEMU's max CPU model shows a penalty even
+without KVM. It is not a native Linux KVM control. KVM used the host
+CPU model. Neither test isolates the contribution of Hyper-V or WSL2.
+A paired Linux KVM measurement outside Hyper-V is still needed.
+
+The upper bound of 64 peers completed on KVM at four vCPUs, with
+21 local and 43 remote samples (2.006 / 100.191 us). The guest
+prints a single mean to stay within the shell output buffer and
+reports each sample on serial. The default single-peer interface
+also passed on fresh one- and four-vCPU KVM boots.

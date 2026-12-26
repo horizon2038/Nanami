@@ -32,8 +32,8 @@ fn check(value: bool) -> Result<(), RequestError> {
     value.then_some(()).ok_or(RequestError::Protocol)
 }
 
-fn spawn(exec: Word, identity: &str) -> Result<Word, RequestError> {
-    let (base, size) = exec::exec_attach_shared_memory(exec, 4096)?;
+fn spawn(exec: Word, shared: (Word, Word), identity: &str) -> Result<Word, RequestError> {
+    let (base, size) = shared;
     let mut args = FixedText::new();
     write!(args, "nanami-info\0--gpu-peer\0{}\0", identity)
         .map_err(|_| RequestError::InvalidArgument)?;
@@ -123,15 +123,51 @@ fn exchange(session: &Session, child: Word, timer: Word) -> Result<[u128; 2], Re
 }
 
 pub fn run(display: Word, timer: Word, text: &mut impl Write) -> Result<(), RequestError> {
+    let peers = match rt::process_arg(3) {
+        None => 1,
+        Some(bytes) => core::str::from_utf8(bytes)
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|n| (1..=64).contains(n))
+            .ok_or(RequestError::InvalidArgument)?,
+    };
     let pid = rt::get_self_pid()?;
     registry::connect_exec_service(EXEC)?;
     rt::request_notification_port_create(LOCAL, 1)?;
+    let shared = exec::exec_attach_shared_memory(port(EXEC), 4096)?;
+    let mut sums = [0u128; 2];
+    for i in 0..peers {
+        if i != 0 {
+            // The old child has exited and been reaped. A queued reply
+            // badge must not be mistaken for the next peer's handshake.
+            ipc::notification_poll(port(LOCAL))?;
+        }
+        let means = measure_peer(display, timer, pid, shared)?;
+        for (sum, mean) in sums.iter_mut().zip(means) {
+            *sum += mean;
+        }
+    }
+    let averages = sums.map(|sum| sum / peers as u128);
+    let _ = writeln!(
+        text,
+        "  IPC round trip ns (1/{} words, {} peers) {:?}",
+        BATCH, peers, averages
+    );
+    Ok(())
+}
+
+fn measure_peer(
+    display: Word,
+    timer: Word,
+    pid: Word,
+    shared: (Word, Word),
+) -> Result<[u128; 2], RequestError> {
     let mut session = Session::open(display)?;
     let mut name = FixedText::new();
     write!(name, "{}.{}", pid, session.id()).map_err(|_| RequestError::InvalidArgument)?;
     let name = core::str::from_utf8(name.as_bytes()).map_err(|_| RequestError::Protocol)?;
     let exec = port(EXEC);
-    let child = spawn(exec, name)?;
+    let child = spawn(exec, shared, name)?;
     let result = exchange(&session, child, timer);
     if result.is_err() {
         let _ = timer::timer_service_set_alarm_ticks(timer, LOCAL, None);
@@ -153,7 +189,6 @@ pub fn run(display: Word, timer: Word, text: &mut impl Write) -> Result<(), Requ
     session.close()?;
     let means = result?;
     check(exited && status == 0)?;
-    let _ = writeln!(text, "  IPC round trip ns (1/{} words) {:?}", BATCH, means);
     rt::println!(
         "[gpu.channel] PASS pid={} peer={} samples={} batch={} roundtrip-ns={:?}",
         pid,
@@ -162,7 +197,7 @@ pub fn run(display: Word, timer: Word, text: &mut impl Write) -> Result<(), Requ
         BATCH,
         means
     );
-    Ok(())
+    Ok(means)
 }
 
 pub fn peer() -> Result<(), RequestError> {

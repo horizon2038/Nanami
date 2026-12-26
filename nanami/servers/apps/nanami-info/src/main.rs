@@ -48,7 +48,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         }
         _ => {
             let _ = text.write_str("usage: nanami-info memory|process|smp|platform|display|storage\n");
-            let _ = text.write_str("       nanami-info display --bench|--resources|--layers|--vblank\n");
+            let _ = text.write_str("       nanami-info display --bench|--resources [peers]|--layers|--vblank\n");
             let _ = text.write_str("       nanami-info display --profile start|stop|vulkan\n");
         }
     }

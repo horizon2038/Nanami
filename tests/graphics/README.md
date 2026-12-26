@@ -966,6 +966,30 @@ guest measurements. Host counters span the complete command including
 resource creation, peer startup and exit, and driver polling by the
 harness. They do not isolate the IPC loop.
 
+To measure both placements within one normal guest, run the following
+with a CPU mask appropriate for the host. This keeps each sender alive
+as it connects to nine fresh peers. No affinity change is made inside
+the guest. Use `nanami-info display --resources 9` from the shell for
+a single sender. The optional number of peers is bounded to 1 through
+64. The default remains one peer.
+
+```sh
+taskset -c "$mask" python3 tests/alter-linux/qemu-smoke.py \
+    --image "$image" --accel kvm --smp 4 --storage virtio \
+    --gpu virtio --expect-display-transactions --gpu-resources \
+    --gpu-resource-runs 3 --gpu-channel-peers 9 \
+    --expect-channel-placement mixed --kvm-stats --timeout 85
+```
+
+The harness requires one sender and nine distinct peers per run,
+with both local and remote CPU assignments. Compare the two medians
+printed per sender. For a single-vCPU control use `same` in place of
+`mixed`. To measure the emulator on the same host, replace `--accel kvm`
+with `--accel tcg`, remove `--kvm-stats` and increase the timeout.
+A TCG run changes the CPU model and the execution engine. To test
+a WSL2-specific hypothesis, rerun the KVM cases on native Linux
+with equivalent hardware, topology, QEMU, firmware and CPU mask.
+
 Build a second diagnostic image with `NANAMI_SAME_CORE_DIAGNOSTIC=1`
 as in [the same-core isolation test](../usb/README.md#same-core-isolation-opt-in-no-kernel-changes).
 Run the four-vCPU command with `--expect-channel-placement bsp` and

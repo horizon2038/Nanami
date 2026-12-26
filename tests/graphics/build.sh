@@ -8,4 +8,4 @@ for shader in triangle.vert triangle.frag verify.comp; do
     name=${shader##*.}
     glslangValidator -V --vn "$name" -o "$out/$name.h" "$src/$shader"
 done
-"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -O2 -I"$out" "$src/vulkan.c" -l:libvulkan.so.1 -o "$out/vk-check"
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -O2 -I"$out" "$src/vulkan.c" "$src/kms.c" -l:libvulkan.so.1 -o "$out/vk-check"

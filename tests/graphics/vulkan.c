@@ -12,6 +12,7 @@
 #include "comp.h"
 
 enum { SIDE = 256, BYTES = SIDE * SIDE * 4, FRAMES = 64 };
+void present_kms(const uint32_t *pixels, uint32_t side);
 static VkDevice device;
 static VkPhysicalDeviceMemoryProperties memory;
 
@@ -187,8 +188,8 @@ static VkPhysicalDevice select_device(VkInstance instance, const char *target) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2) {
-        fprintf(stderr, "Usage: %s lvp|venus-lvp|intel|venus-intel\n", argv[0]);
+    if (argc != 2 && (argc != 3 || strcmp(argv[2], "kms"))) {
+        fprintf(stderr, "Usage: %s lvp|venus-lvp|intel|venus-intel [kms]\n", argv[0]);
         return 2;
     }
     uint64_t start = now_ns();
@@ -356,6 +357,9 @@ int main(int argc, char **argv) {
             submit_ns += submitted - before;
             wait_ns += completed - submitted;
         }
+    }
+    if (argc == 3) {
+        present_kms(mapping, SIDE);
     }
     printf("PASS triangle+compute backend=%s frames=%d init-ns=%" PRIu64
            " submit-mean-ns=%" PRIu64 " fence-mean-ns=%" PRIu64 "\n",

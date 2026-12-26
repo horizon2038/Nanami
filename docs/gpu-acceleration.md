@@ -175,3 +175,23 @@ negative Intel selector rejected the host CPU ICD. The four-vCPU cases took
 longer on this small serial workload. This experiment measures Linux software
 rendering only. Nanami protocol transport, concurrent workloads and physical
 hardware need separate measurements.
+
+## Nanami Alter/Linux Vulkan bring-up
+
+On 2026-12-26 the Linux x86-64 fixture and unmodified Ubuntu Mesa 26.0.8
+Lavapipe ICD ran on Nanami through Alter/Linux in KVM. Both 1 and 4 vCPUs
+reported driver 13, device type CPU and passed 64 measured frames of the
+offscreen draw, compute and readback. The single-vCPU run with serial traces
+had mean submit and wait times of 48.2 µs and 2807.2 µs. The four-vCPU run
+with terminal traces measured 513.0 µs and 1416.2 µs. Do not infer scaling
+from these different trace modes. One earlier four-vCPU attempt stopped in
+OVMF before the loader. This direct in-process software test bypasses the
+planned GPU Server, Venus transport and native Vulkan WSI.
+
+The extended fixture passed on both standard VGA (1 vCPU) and VirtIO 2D
+(4 vCPUs). It modesets a virtual 640×480 desktop, converts coherent readback
+to XRGB8888 on the CPU and checks a software KMS page flip event. Independent
+QEMU captures of the Honoka output matched the 256×256 red and green triangle
+apart from the rasterization edge. Both processes exited successfully after
+removing the framebuffer. This path includes two CPU copies and does not
+exercise a Vulkan swapchain, direct sharing, Venus or hardware rendering.

@@ -7,7 +7,7 @@ and XORs each pixel with its index in a compute shader. The host checks every
 pixel except the diagonal edge, including both colors. Clearing the mapping
 before each submission prevents a skipped frame from passing on stale data.
 
-Build with a C11 compiler, Vulkan headers, the Vulkan loader and glslangValidator.
+Build with a C11 compiler, Linux DRM and Vulkan headers, the Vulkan loader and glslangValidator.
 The shaders are compiled during the build and embedded as SPIR-V. For the Linux
 software comparison, install Mesa Lavapipe, the Mesa virtio ICD and
 virgl_test_server with Venus. The ICD names can vary by distribution.
@@ -41,3 +41,29 @@ measurement, with one frame in flight. Report submit and fence wall times
 separately. Pixel checks, command recording and pipeline creation are excluded.
 An asynchronous submit can move most of the cost into the fence wait. These
 figures do not measure pure serialization time or sustained frame throughput.
+
+## Alter/Linux on Nanami
+
+On an x86-64 Linux host, stage the test and trusted system libraries into
+an unused directory. The staging script uses GNU cp and ldd. Match the
+Lavapipe library path with the ICD manifest. The final argument optionally
+adds vulkaninfo and its dependencies.
+
+```sh
+bash tests/graphics/stage-linux.sh out/lvp-root out/graphics/vk-check \
+  /usr/share/vulkan/icd.d/lvp_icd.json /usr/lib/x86_64-linux-gnu/libvulkan_lvp.so \
+  /usr/bin/vulkaninfo
+cargo xtask build --no-linux-bins --no-freebsd-bins --linux-rootfs-dir out/lvp-root \
+  --size-mib 320 --rootfs-block-size 4096 --rebuild-rootfs \
+  --rootfs out/lvp-root.img --output-image out/lvp.img
+python3 tests/alter-linux/qemu-smoke.py --image out/lvp.img --accel kvm --smp 1 \
+  --gpu std --expect-display-transactions --diagnostics --vulkan-kms
+python3 tests/alter-linux/qemu-smoke.py --image out/lvp.img --accel kvm --smp 4 \
+  --gpu virtio --expect-display-transactions --diagnostics --vulkan-kms
+```
+
+For offscreen checks replace `--vulkan-kms` with `--program 'vk-check lvp'`.
+The KMS variant additionally launches with graphics enabled, requires Nanami's
+virtual DRM card and checks a page flip event and the RGB output on the QEMU
+display. It presents by copying on the CPU after readback. The test pauses
+five seconds to allow screen capture and teardown is checked by exit status.

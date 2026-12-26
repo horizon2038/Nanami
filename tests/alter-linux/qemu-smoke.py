@@ -28,6 +28,8 @@ parser.add_argument("--reorder-download", action="store_true", help="reorder one
 parser.add_argument("--storage", choices=("ahci", "virtio", "usb"), default="ahci",
                     help="root-disk transport for driver/PCI regression tests")
 parser.add_argument("--program", action="append", help="guest basename and optional arguments (repeatable)")
+parser.add_argument("--vulkan-kms", action="store_true",
+                    help="run vk-check lvp kms and verify the triangle on the composited display")
 parser.add_argument("--ctrl-c-after", type=float,
                     help="send real Ctrl-C this many seconds after each checked guest starts")
 parser.add_argument("--capture-running-after", type=float,
@@ -55,6 +57,10 @@ parser.add_argument("--network", action="store_true", help="attach an isolated u
 parser.add_argument("--internet", action="store_true", help="allow outbound NAT for DNS/ICMP interoperability tests (no port forwarding)")
 parser.add_argument("--ui-stress", action="store_true", help="exercise scrollback wrap, page scrolling, clear, and command history; retain screenshots for inspection")
 args = parser.parse_args()
+if args.vulkan_kms:
+    if args.program or args.ctrl_c_after is not None or args.capture_running_after is not None or args.nvim_pty:
+        parser.error("--vulkan-kms runs its own program and display capture")
+    args.program = ["vk-check lvp kms"]
 if args.timeout <= 0:
     parser.error("--timeout must be positive")
 if args.memory_mib < 256:
@@ -88,7 +94,7 @@ repo = pathlib.Path(__file__).resolve().parents[2]
 logs = pathlib.Path(tempfile.mkdtemp(prefix="nanami-alter-test-"))
 
 
-def verify_ppm_color(path, color):
+def read_ppm(path):
     # QEMU's binary PPM avoids a host image-library dependency. Count complete
     # RGB pixels, not byte substrings that could straddle adjacent pixels.
     deadline = time.monotonic() + 5
@@ -108,6 +114,32 @@ def verify_ppm_color(path, color):
         raise RuntimeError(f"QEMU screenshot was not completed: {path}")
     if magic != b"P6" or maximum != b"255":
         raise RuntimeError(f"Unexpected QEMU PPM format: {path}")
+    return width, height, pixels
+
+
+def has_triangle(path):
+    width, height, pixels = read_ppm(path)
+    # Locate the fixture inside the moving Honoka window, then check both
+    # sides of the rasterized diagonal. Allow either edge fill convention.
+    green = bytes((0, 255, 0))
+    red = bytes((255, 0, 0))
+    start = pixels.find(green * 255)
+    while start >= 0:
+        y, x = divmod(start // 3, width)
+        if start % 3 == 0 and x + 256 <= width and y + 256 <= height:
+            for row in range(256):
+                offset = start + row * width * 3
+                line = pixels[offset:offset + 256 * 3]
+                if not line.startswith(green * (255 - row)) or not line.endswith(red * row):
+                    break
+            else:
+                return True
+        start = pixels.find(green * 255, start + 3)
+    return False
+
+
+def verify_ppm_color(path, color):
+    _, _, pixels = read_ppm(path)
     # Shell currently uses opacity 224. Most of its test window lies over the
     # white desktop; allow the exact compositor blend as well as opaque pixels.
     blended = bytes((channel * 224 + 255 * (255 - 224) + 127) // 255 for channel in color)
@@ -262,6 +294,8 @@ with (logs / "qemu.log").open("w") as diagnostics:
             # Byte offsets drift with CRLF or UTF-8 serial output.
             start = len(serial.read_text(errors="replace"))
             flags = "-t -d" if args.diagnostics else "-t"
+            if args.vulkan_kms:
+                flags += " -g --fb-size 640x480"
             type_command(f"alter {flags} /alter/linux/bin/{program}")
             if args.ctrl_c_after is not None:
                 wait_for(lambda text: re.search(
@@ -284,6 +318,16 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 if not spawned:
                     return None
                 return re.search(r"exit pid=" + spawned[1] + r" syscall=\d+ status=(\d+)", text)
+            if args.vulkan_kms:
+                screenshot = logs / "triangle.ppm"
+                def verify_frame(text):
+                    if guest_exit(text):
+                        raise RuntimeError("vk-check exited before a valid triangle appeared")
+                    screenshot.unlink(missing_ok=True)
+                    send(f"screendump {screenshot}")
+                    return has_triangle(screenshot)
+                wait_for(verify_frame)
+                print("PASS Vulkan triangle on Honoka display", flush=True)
             exited = wait_for(guest_exit)
             if exited[1] != "0":
                 raise RuntimeError(f"{program} exited with status {exited[1]}")

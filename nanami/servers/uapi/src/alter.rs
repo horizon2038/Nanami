@@ -246,6 +246,10 @@ pub mod venus {
     pub const EVENT: Word = 1;
     pub const CONTROL_OFFSET: Word = 8;
     pub const MAX_CONTROL: Word = 1024;
+    /// ATTACH with this byte count asks for the Venus capset extension
+    /// mask at CONTROL_OFFSET. A zero request keeps the legacy handshake.
+    pub const EXTENSION_WORDS: Word = 32;
+    pub const EXTENSION_BYTES: Word = EXTENSION_WORDS * 4;
     pub const PAGE: Word = 4096;
     pub const RING_BYTES: Word = 2048;
 

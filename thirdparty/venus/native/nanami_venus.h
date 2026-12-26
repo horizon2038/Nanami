@@ -10,6 +10,19 @@ extern "C" {
 // Resources are borrowed for the duration of the callback. Only the
 // integer IDs of renderer objects are encoded in the command stream.
 struct connection;
+// Physical renderer properties, independent of the display endpoint.
+// The FD bits describe bidirectional opaque-FD support in the ICD.
+// They do not confer access to files or enable features on VkDevice.
+#define NN_EXTERNAL_MEMORY    (1u << 0)
+#define NN_EXTERNAL_SEMAPHORE (1u << 1)
+#define NN_TIMELINE_SEMAPHORE (1u << 2)
+#define NN_HOST_VISIBLE       (1u << 3)
+#define NN_IMAGE_MODIFIERS    (1u << 4)
+struct nn_venus_info {
+    uint32_t vendor_id, device_id, device_type, api_version;
+    uint32_t driver_version, driver_id, features, queried;
+    uint8_t device_uuid[VK_UUID_SIZE], driver_uuid[VK_UUID_SIZE];
+};
 struct nn_venus_device {
     VkInstance instance;
     VkPhysicalDevice physical;
@@ -22,6 +35,7 @@ struct nn_venus_device {
     VkBuffer staging;
     VkDeviceSize capacity;
     uint64_t map_ns;
+    struct nn_venus_info info;
 };
 uint64_t nn_venus_now(const struct nn_venus_device *session);
 // Read only after a host visibility barrier and completion of queue work.
@@ -33,6 +47,9 @@ struct nn_venus_compositor;
 typedef int (*nn_venus_paint)(struct nn_venus_compositor *, void *);
 int nn_venus_with_compositor(const struct nn_venus_device *, nn_venus_paint, void *);
 // Packed VkPhysicalDeviceType and vendor ID for backend diagnostics.
+// Access a read-only snapshot taken during enumeration. Valid only in
+// the application callback, including when called from another language.
+const struct nn_venus_info *nn_venus_device_info(const struct nn_venus_device *);
 uint64_t nn_venus_compositor_device(const struct nn_venus_device *);
 struct nn_venus_plane {
     void *address;

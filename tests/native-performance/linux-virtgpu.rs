@@ -214,6 +214,30 @@ fn v2_fence_callback_can_arrive_after_another_request() {
 }
 
 #[test]
+fn native_venus_negotiates_only_complete_explicit_extension_masks() {
+    use nanami_uapi::alter::venus as wire;
+    use virtgpu::native::control;
+    let (mut r, _, _) = native_worker();
+    assert_eq!(control(&mut r, 42, 1, wire::ATTACH, 4, 0), Err(EINVAL));
+    let bytes = wire::EXTENSION_BYTES;
+    let at = wire::CONTROL_OFFSET;
+    r.scratch[at..at + bytes].fill(0xff);
+    control(&mut r, 42, 1, wire::ATTACH, bytes, 0).unwrap();
+    assert_eq!(&r.scratch[at..at + bytes], &[0; wire::EXTENSION_BYTES]);
+
+    for (valid, size) in [(true, bytes), (true, bytes - 1), (false, bytes)] {
+        let (mut r, _, _) = graphics_worker_caps(false, valid, size);
+        control(&mut r, 42, 1, wire::ATTACH, bytes, 0).unwrap();
+        let mut expected = [0u8; wire::EXTENSION_BYTES];
+        if valid && size == bytes {
+            expected[0] = 1;
+            expected[159 / 8] = 0x80;
+        }
+        assert_eq!(&r.scratch[at..at + bytes], &expected);
+    }
+}
+
+#[test]
 fn native_venus_requires_the_launch_owner_sealed_blob_and_one_live_submission() {
     use nanami_uapi::alter::venus as wire;
     use virtgpu::native::control;
@@ -369,6 +393,10 @@ fn native_worker() -> (Runtime, Word, Word) {
 }
 
 fn graphics_worker(webgpu: bool) -> (Runtime, Word, Word) {
+    graphics_worker_caps(webgpu, false, 0)
+}
+
+fn graphics_worker_caps(webgpu: bool, valid: bool, bytes: usize) -> (Runtime, Word, Word) {
     use nanami_uapi::alter::venus as wire;
     use virtgpu::native::control;
     let mut r = runtime();
@@ -388,9 +416,21 @@ fn graphics_worker(webgpu: bool) -> (Runtime, Word, Word) {
     let file = r.linux_file(1, fd).unwrap();
     memfd::truncate(&mut r, file, 4096).unwrap();
     let mut registration = if webgpu {
-        [4 | (1u64 << 32), (wire::PAGE as u64) << 32, fd as u64, 0]
+        vec![4 | (1u64 << 32), (wire::PAGE as u64) << 32, fd as u64, 0]
+    } else if bytes == 0 {
+        vec![3, 8 | ((MAX_COMMAND as u64) << 32), 0x4455, fd as u64]
     } else {
-        [3, 8 | ((MAX_COMMAND as u64) << 32), 0x4455, fd as u64]
+        let size = 20 + bytes;
+        let mut data = vec![0u8; (16 + size + 4).next_multiple_of(8)];
+        data[0] = 3;
+        data[8..12].copy_from_slice(&(size as u32).to_le_bytes());
+        data[12..16].copy_from_slice(&(MAX_COMMAND as u32).to_le_bytes());
+        data[36] = u8::from(valid);
+        data[36 + 159 / 8] = 0x80;
+        data[16 + size..20 + size].copy_from_slice(&(fd as u32).to_le_bytes());
+        data.chunks_exact(8)
+            .map(|v| u64::from_le_bytes(v.try_into().unwrap()))
+            .collect()
     };
     assert_eq!(
         call(&mut r, worker, REGISTER, &mut registration),

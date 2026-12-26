@@ -40,6 +40,7 @@ extern int nn_venus_map(struct connection *, uint64_t, size_t);
 extern volatile uint32_t *nn_venus_page(struct connection *, size_t);
 extern int nn_venus_control(struct connection *, const uint32_t *, size_t);
 extern size_t nn_venus_ring_bytes(void);
+extern int nn_venus_protocol_extension(struct connection *, uint32_t);
 extern int nn_venus_indirect(struct connection *, const uint32_t *, size_t, size_t, size_t *);
 extern int nn_venus_publish(struct connection *, const uint32_t *, size_t, uint32_t *);
 extern int nn_venus_read(struct connection *, uint32_t, uint32_t *, size_t);

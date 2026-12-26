@@ -39,6 +39,26 @@ def msix_enabled(text):
         or serial_record(text, "[virtio-gpu] controlq MSI-X enabled"))
 
 
+def venus_identity(text, service, expected):
+    match = re.search(
+        rf"\[ *{service}\.venus\] Vulkan type=(\d+) vendor=(0x[\da-f]+) "
+        r"device=(0x[\da-f]+) driver=(\d+) revision=(0x[\da-f]+) api=(0x[\da-f]+) "
+        r"features=(0x[\da-f]+) queried=(0x[\da-f]+) uuid=([\da-f]{32}) driver-uuid=([\da-f]{32})\n",
+        text)
+    if not match:
+        return None
+    kind, vendor, device, driver, _, api, features, queried = (
+        int(field, 0) for field in match.groups()[:8])
+    if (api < 0x402000 or queried & 0xf != 0xf or features & ~queried
+            or not features & 8 or not int(match[9], 16) or not int(match[10], 16)):
+        raise RuntimeError(f"Inconsistent Vulkan device report from {service}: {match[0]}")
+    if expected == "lavapipe" and (kind, vendor, driver) != (4, 0x10005, 13):
+        raise RuntimeError(f"Expected Mesa Lavapipe from {service}: {match[0]}")
+    if expected == "intel" and (kind not in (1, 2) or vendor != 0x8086 or not device or driver != 6):
+        raise RuntimeError(f"Expected Mesa Intel Vulkan from {service}: {match[0]}")
+    return match
+
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--image", type=pathlib.Path, required=True)
 parser.add_argument("--smp", type=int, default=4)
@@ -136,6 +156,8 @@ parser.add_argument("--expect-honoka-images", action="store_true",
                     help="require a Linux KMS commit using a registered Honoka image stream")
 parser.add_argument("--expect-honoka-vulkan", action="store_true",
                     help="require continued Vulkan composition of translucent shell damage")
+parser.add_argument("--expect-honoka-driver", choices=("lavapipe", "intel"),
+                    help="require the specified Vulkan driver identity with --expect-honoka-vulkan")
 parser.add_argument("--profile-composition", action="store_true",
                     help="record Honoka frame timings during a fixed shell workload")
 parser.add_argument("--honoka-idle-seconds", type=int, default=0,
@@ -194,6 +216,8 @@ if args.webgpu_lvp or args.freebsd_kms:
     args.program = ["kms-bsd" if args.freebsd_kms else "busybox sh /bin/alter-virtgpu.sh webgpu-lvp"]
     args.graphics = True
     args.exit_diagnostics = not args.diagnostics
+if args.expect_honoka_driver and not args.expect_honoka_vulkan:
+    parser.error("--expect-honoka-driver requires --expect-honoka-vulkan")
 if args.honoka_idle_seconds < 0 or (args.honoka_idle_seconds and not args.expect_honoka_vulkan):
     parser.error("a nonnegative idle period requires --expect-honoka-vulkan")
 native_client = args.native_vulkan or args.native_webgpu
@@ -675,8 +699,8 @@ with (logs / "qemu.log").open("w") as diagnostics:
             return int(match[1]), int(match[2])
 
         if args.expect_honoka_vulkan:
-            driver = wait_for(lambda text: re.search(
-                r"\[\s*honoka\.venus\] Vulkan type=(\d+) vendor=(0x[0-9a-f]+)", text))
+            driver = wait_for(lambda text: venus_identity(text, "honoka", args.expect_honoka_driver))
+            print(driver[0].strip(), flush=True)
             wait_for(lambda text: re.search(
                 r"\[\s*honoka\] Vulkan tiles=1 pixels=[1-9]\d* alpha=224", text))
             before_composition = composition_counts()
@@ -807,6 +831,10 @@ with (logs / "qemu.log").open("w") as diagnostics:
                         raise RuntimeError("Missing WebGPU software adapter identity")
                     print(device[0].strip(), flush=True)
             if args.native_vulkan:
+                identity = venus_identity(serial.read_text(errors="replace")[start:], "native", "lavapipe")
+                if not identity:
+                    raise RuntimeError("Missing native Vulkan capability report")
+                print(identity[0].strip(), flush=True)
                 metrics = re.search(
                     r"\[ *native\.venus\] properties=64 single-ns=([1-9]\d*) batch4-ns=([1-9]\d*)\n",
                     serial.read_text(errors="replace")[start:])

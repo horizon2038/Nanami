@@ -519,6 +519,15 @@ for smp in 1 4; do
 done
 ```
 
+On an image built with the Honoka Vulkan worker, add
+`--expect-honoka-vulkan --expect-honoka-driver lavapipe` to verify
+both renderer identities. The test requires valid UUIDs, capability
+masks, Vulkan 1.2 or later, and host-visible memory. The optional
+`--expect-honoka-driver intel` check requires Mesa driver ID 6, Intel
+vendor 0x8086, a device ID and an integrated or discrete GPU. This is
+an identity check only. The native application fixture selects
+Lavapipe independently and requires CPU type 4 and Mesa driver ID 13.
+
 This requires a native Vulkan instance, a CPU physical device matching
 the staged Lavapipe ICD, 64 validated property replies per measurement,
 and successful exit of the same renderer process. The two nanosecond

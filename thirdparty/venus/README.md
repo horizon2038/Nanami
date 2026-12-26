@@ -217,6 +217,35 @@ submission per context. The CPU-timeline completion wakes the private
 notification port. The client checks the token, ring head and fatal bit
 before decoding a private reply snapshot. The same notification covers
 worker registration and exit. A 30-second deadline bounds the probe.
+The optional ATTACH payload requests the 32-word vk_extension_mask1
+from the worker's registered Venus capset. The launcher snapshots
+these words before its first control command. Legacy launchers request
+zero bytes. A short or unversioned mask permits only core queries.
+Each stream selects its own extensions. There is no mutable process
+or driver-wide extension mask.
+
+Inside the application callback, nn_venus_device_info returns an
+immutable session-owned description. Copy it before returning. The
+Rust mirror nanami_venus::device::DeviceInfo has the same 64-byte ABI.
+Both UUIDs use Vulkan byte order. One round trip retrieves properties,
+memory types and the capability data below. A set bit in queried
+means the renderer was asked. Only features records a positive answer.
+DeviceInfo::supports returns None for an empty or unqueried mask.
+
+| Bit | Query |
+| ---: | --- |
+| 0 | Opaque FD buffer import and export with STORAGE_BUFFER and TRANSFER_DST |
+| 1 | Opaque FD binary semaphore import and export |
+| 2 | Timeline semaphore feature |
+| 3 | At least one host-visible memory type |
+| 4 | Nonempty BGRA8 UNORM DRM modifier list when protocol extension 159 is present |
+
+These results describe the ICD behind the worker. Transport permissions,
+a particular compatible memory type, explicit synchronization and
+scanout require separate checks. The full native build also runs
+tests/graphics/native-device.c with HOST_CC (default clang) to check
+wire data in the release configuration.
+
 The native worker uses NATIVE_RECEIVE for a blocking dequeue. It
 accepts one queued command immediately or sleeps until the supervisor
 supplies the header and payload. The parked call retains the identity

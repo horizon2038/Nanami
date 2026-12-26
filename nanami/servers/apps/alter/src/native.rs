@@ -27,6 +27,7 @@ struct Report {
     blends: u32,
     pixels: u32,
     blend_ns: u64,
+    info: nanami_venus::device::DeviceInfo,
 }
 
 extern "C" {
@@ -63,6 +64,7 @@ pub(super) fn probe(launcher: &AlterClient, pid: Word) -> Result<(), RequestErro
         blends: 0,
         pixels: 0,
         blend_ns: 0,
+        info: Default::default(),
     };
     let control = nanami_venus::Launcher {
         port: launcher.port,
@@ -122,6 +124,7 @@ pub(super) fn probe(launcher: &AlterClient, pid: Word) -> Result<(), RequestErro
         report.presented,
         report.present_ns
     );
+    rt::println!("[native.venus] Vulkan {}", report.info);
     rt::println!("[native.venus] PASS renderer={} version={:#x} api={:#x} vendor={:#x} device={:#x} type={} name={}",
         pid,report.version,report.api,report.vendor,report.device,report.kind,name);
     Ok(())

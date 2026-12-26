@@ -2,6 +2,11 @@
 #include "wsi.h"
 #include "commands.h"
 #include "transfer.h"
+#include "device.h"
+
+const struct nn_venus_info *nn_venus_device_info(const struct nn_venus_device *session) {
+    return session ? &session->info : NULL;
+}
 
 uint64_t nn_venus_now(const struct nn_venus_device *session) {
     struct platform *p = platform_of(session->device);
@@ -42,16 +47,16 @@ static int enumerate(struct stream *s, VkDeviceSize bytes, nn_venus_application 
     if ((rc != VK_SUCCESS && rc != VK_INCOMPLETE) || s->dec.failed || !physical || count != 1)
         return 6;
 
-    VkPhysicalDeviceProperties properties = {0};
-    vn_encode_vkGetPhysicalDeviceProperties(begin(s,true), REPLY, physical, &properties);
-    if (!CALL(vkGetPhysicalDeviceProperties, physical, &properties)) return 7;
-    vn_decode_vkGetPhysicalDeviceProperties_reply(&s->dec, physical, &properties);
-    if (s->dec.failed || !properties.deviceName[0]) return 8;
+    VkPhysicalDeviceProperties2 properties = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+    };
+    VkPhysicalDeviceMemoryProperties memory = {0};
     struct nn_venus_device session = {
         .instance = instance, .physical = physical, .version = version,
-        .properties = &properties, .capacity = bytes,
+        .properties = &properties.properties, .memory = &memory, .capacity = bytes,
     };
-    int status = with_device(s, &session, app_fn, data);
+    int status = inspect_device(s, physical, &properties, &memory, &session.info)
+               ? with_device(s, &session, app_fn, data) : 7;
     vn_encode_vkDestroyInstance(begin(s,false), 0, instance, NULL);
     return execute(s, VK_COMMAND_TYPE_vkDestroyInstance_EXT, 0) ? status : 9;
 }

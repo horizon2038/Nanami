@@ -2,6 +2,7 @@
 //! run in this process. Only virglrenderer and its ICD use the Linux ABI.
 #![no_std]
 
+pub mod device;
 mod surface;
 pub mod webgpu;
 
@@ -27,6 +28,7 @@ pub struct Launcher {
 struct Venus<'a, 'b> {
     connection: &'a mut Connection<'b>,
     sender: Sender<'a>,
+    extensions: [u32; wire::EXTENSION_WORDS],
 }
 
 struct Connection<'a> {
@@ -221,6 +223,16 @@ unsafe extern "C" fn nn_venus_control(c: &mut Venus<'_, '_>, data: *const u32, b
 }
 
 #[no_mangle]
+extern "C" fn nn_venus_protocol_extension(c: &Venus<'_, '_>, number: u32) -> i32 {
+    i32::from(
+        number != 0
+            && c.extensions
+                .get(number as usize / 32)
+                .is_some_and(|word| word & (1 << (number % 32)) != 0),
+    )
+}
+
+#[no_mangle]
 extern "C" fn nn_venus_ring_bytes() -> Word {
     wire::RING_BYTES
 }
@@ -367,6 +379,10 @@ pub unsafe fn with_worker(
             let mut venus = Venus {
                 connection,
                 sender: Sender::attach(words)?,
+                extensions: core::array::from_fn(|i| {
+                    let ptr = (launcher.shm + wire::CONTROL_OFFSET + i * 4) as *const AtomicU32;
+                    (&*ptr).load(Ordering::Acquire)
+                }),
             };
             let stage = invoke((&raw mut venus).cast(), wire::RESOURCE);
             if stage != 0 {
@@ -400,6 +416,14 @@ unsafe fn with_graphics_worker(
     {
         return Err(RequestError::InvalidArgument);
     }
+    let bytes = if attach == wire::ATTACH {
+        wire::EXTENSION_BYTES
+    } else {
+        0
+    };
+    if bytes > launcher.shm_size - wire::CONTROL_OFFSET {
+        return Err(RequestError::InvalidArgument);
+    }
     let slot = wire::NOTIFICATION_SLOT;
     rt::request_notification_port_create(slot, timer::TIMER_NOTIFICATION_IDENTIFIER_BIT)?;
     let (now, hz) = timer::timer_service_monotonic_ticks(timer)?;
@@ -409,7 +433,7 @@ unsafe fn with_graphics_worker(
     timer::timer_service_set_alarm_ticks(timer, slot, Some(end))?;
     let _deadline = Deadline(timer);
     let (ring, reply) = loop {
-        let pages = request(launcher, pid, attach, 0, 0)?;
+        let pages = request(launcher, pid, attach, bytes, 0)?;
         if pages != (0, 0) {
             break pages;
         }

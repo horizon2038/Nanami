@@ -3575,3 +3575,49 @@ reversed on the second comparison. Typing covered 206, 206, 206
 and 204 tiles respectively on four vCPUs. No consistent typing
 speedup was demonstrated. Keep the reduced dispatch count for wide
 damage and isolated windows. Small clips already fit in one tile.
+
+### Native device identity and feature negotiation
+
+The first native capability exchange combined physical properties,
+identity, driver, timeline features, external FD properties and
+memory types in one ordered submission. At four vCPUs both the
+Honoka worker and the application reported CPU type 4, vendor
+0x10005, driver 13, revision 0x6800008 and API 0x40414f. Both UUID
+pairs matched. Initial flags 0xd out of 0xf included bidirectional
+opaque FD buffer support, timeline semaphores and host-visible memory.
+The separate opaque FD semaphore check was negative. No image
+modifier query was sent in this run. The 64-frame validation checked
+4,177,920 pixels in 277.24 ms, 35 blends took 198.19 ms. This was
+software rendering with the normal SMP scheduler.
+
+Extending ATTACH with an optional 128-byte capset mask passed 850
+tests across 21 suites, including legacy, partial, unversioned and
+valid masks. Nine opt-in cases were excluded. The release host decoder
+test exposed an aliasing dependency when built with Clang -O2 without
+-fno-strict-aliasing. Copy the common Vulkan header into a local
+VkBaseOutStructure. All truncated replies and malformed count-only
+array headers were rejected and the intact reply decoded correctly.
+
+After rebuilding, both KVM boots with virtio display and storage
+reported queried 0x1f and features 0x1d independently for both
+renderers. BGRA8 UNORM had a nonempty modifier list. This says
+nothing about importing a particular image into a display engine.
+Both boots checked the displayed triangle, four presentation receipts,
+4,177,920 readback pixels and a 65,536-byte coherent transfer.
+The following are single samples with normal guest scheduling.
+
+| vCPUs | 64 queries ms | batches of four ms | 35 blends ms | 64 frames ms | Honoka composition mean ms | transfer mean ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 25.75 | 7.07 | 67.46 | 129.42 | 1.254 | 0.366 |
+| 4 | 46.88 | 11.58 | 145.86 | 204.80 | 3.176 | 0.550 |
+
+Composition samples cover 104 shell frames per boot. QEMU process
+CPU time during the application was 720 and 1,830 ms. The stricter
+test checks driver identity separately from presentation. No
+physical GPU was in either run.
+
+The native WebGPU worker continues to attach without requesting
+a Venus mask. The two KVM regression runs with a concurrent Vulkan
+compositor validated all 4,177,920 pixels, one image receipt and
+the displayed triangle in each boot. The CPU worker took 122.50 ms
+at one vCPU and 277.91 ms at four for 64 frames.

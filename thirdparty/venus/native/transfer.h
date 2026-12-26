@@ -55,13 +55,7 @@ static int with_device(struct stream *s, struct nn_venus_device *session,
     vn_decode_vkGetDeviceQueue2_reply(&s->dec, device, &get, &queue);
     if (!queue || s->dec.failed || s->dec.available) return 14;
 
-    VkPhysicalDeviceMemoryProperties properties = {0};
-    vn_encode_vkGetPhysicalDeviceMemoryProperties(begin(s,true), REPLY, physical, &properties);
-    if (!CALL(vkGetPhysicalDeviceMemoryProperties, physical, &properties)) return 15;
-    vn_decode_vkGetPhysicalDeviceMemoryProperties_reply(&s->dec, physical, &properties);
-    if (s->dec.failed || s->dec.available || properties.memoryTypeCount > VK_MAX_MEMORY_TYPES)
-        return 15;
-
+    const VkPhysicalDeviceMemoryProperties *properties = session->memory;
     enum { PAGE_BYTES = 4096 };
     VkBufferCreateInfo buffer_info = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = session->capacity,
@@ -84,13 +78,13 @@ static int with_device(struct stream *s, struct nn_venus_device *session,
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .allocationSize = (req.size + PAGE_BYTES - 1) & ~(VkDeviceSize)(PAGE_BYTES - 1),
     };
-    while (alloc.memoryTypeIndex < properties.memoryTypeCount) {
+    while (alloc.memoryTypeIndex < properties->memoryTypeCount) {
         unsigned i = alloc.memoryTypeIndex;
         if ((req.memoryTypeBits & (1u << i)) &&
-            (properties.memoryTypes[i].propertyFlags & mask) == mask) break;
+            (properties->memoryTypes[i].propertyFlags & mask) == mask) break;
         ++alloc.memoryTypeIndex;
     }
-    if (alloc.memoryTypeIndex == properties.memoryTypeCount) return 18;
+    if (alloc.memoryTypeIndex == properties->memoryTypeCount) return 18;
     HANDLE(VkDeviceMemory, memory);
     CHECK(19, vkAllocateMemory, device, &alloc, NULL, &memory);
     if (!memory) return 19;
@@ -114,7 +108,7 @@ static int with_device(struct stream *s, struct nn_venus_device *session,
     struct platform platform = {
         .stream = s, .instance = instance, .physical = physical,
         .device = device, .queue = queue, .family = session->family,
-        .memory_type_count = properties.memoryTypeCount,
+        .memory_type_count = properties->memoryTypeCount,
         .pool = pool, .staging = buffer, .capacity = buffer_info.size, .copy_done = fence,
     };
     s->platform = &platform;
@@ -122,7 +116,6 @@ static int with_device(struct stream *s, struct nn_venus_device *session,
     session->queue = queue;
     session->pool = pool;
     session->staging = buffer;
-    session->memory = &properties;
     int result = app_fn(session, data);
     if (platform.swapchain && !platform.lost) release_swapchain(&platform);
     s->platform = NULL;

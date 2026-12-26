@@ -2,7 +2,7 @@
 //! Only short context commands (ring setup, waits and teardown) transit
 //! the supervisor. Vulkan calls go directly through the shared vkr ring.
 use super::*;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use nanami_uapi::alter::venus as wire;
 
 // Slots 16..19 correspond one-to-one with the four graphics sessions.
@@ -57,12 +57,24 @@ pub(super) fn register(
     })
 }
 
+// venus_hw.h places vk_extension_mask1 after five u32 fields. Only
+// advertise explicitly negotiated extensions. Older capsets are usable
+// with the core-only codec, as are short or unversioned masks.
+pub(super) fn protocol_mask(caps: &[u8]) -> [u32; wire::EXTENSION_WORDS] {
+    const OFFSET: usize = 5 * 4;
+    if caps.len() < OFFSET + wire::EXTENSION_BYTES || word(caps, OFFSET) & 1 == 0 {
+        return [0; wire::EXTENSION_WORDS];
+    }
+    core::array::from_fn(|i| word(caps, OFFSET + i * 4))
+}
+
 fn attach(
     r: &mut Runtime,
     owner: Word,
     pid: Word,
     session: Word,
     webgpu: bool,
+    extensions: Option<Word>,
 ) -> Result<(Word, Word), i32> {
     let destination = slot(session)?;
     if !r.graphics[session - 1].native_waiter {
@@ -101,6 +113,12 @@ fn attach(
         let _ = nanami_runtime::request_process_mapping_release(owner, command_alias, wire::PAGE);
         e
     })?;
+    if let Some(base) = extensions {
+        for (i, value) in protocol_mask(&broker.caps).into_iter().enumerate() {
+            let ptr = (base + i * 4) as *const AtomicU32;
+            unsafe { &*ptr }.store(value, Ordering::Release);
+        }
+    }
     let pair = (command_alias, reply_alias);
     native.attached = true;
     native.closed = false;
@@ -127,8 +145,22 @@ pub(crate) fn control(
     if graphics_session(r, session)?.root_pid != pid {
         return Err(EACCES);
     }
-    if matches!(operation, wire::ATTACH | webgpu::ATTACH) && bytes == 0 && sequence == 0 {
-        return attach(r, owner, pid, session, operation == webgpu::ATTACH);
+    if matches!(operation, wire::ATTACH | webgpu::ATTACH) && sequence == 0 {
+        let extensions = match (operation, bytes) {
+            (_, 0) => None,
+            (wire::ATTACH, wire::EXTENSION_BYTES) if bytes <= size - wire::CONTROL_OFFSET => {
+                Some(address + wire::CONTROL_OFFSET)
+            }
+            _ => return Err(EINVAL),
+        };
+        return attach(
+            r,
+            owner,
+            pid,
+            session,
+            operation == webgpu::ATTACH,
+            extensions,
+        );
     }
     let broker = registered(r, session).ok_or(ENODEV)?;
     let mut q = broker.queue.borrow_mut();

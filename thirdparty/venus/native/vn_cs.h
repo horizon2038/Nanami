@@ -64,13 +64,14 @@ static inline void vn_cs_handle_store_id(void **handle, uint64_t id, VkObjectTyp
     if (*handle && ((struct nn_object *)*handle)->id != id) *handle = NULL;
 }
 
-// This codec exposes core Vulkan 1.2 structures without optional chains.
+// Local codec whitelist. Callers must also check the negotiated renderer
+// mask before linking optional structures into a pNext chain.
+enum { NN_DRM_FORMAT_MODIFIER = 159 };
 static inline bool vn_cs_renderer_protocol_has_api_version(uint32_t v) {
     return v <= VK_API_VERSION_1_2;
 }
 static inline bool vn_cs_renderer_protocol_has_extension(uint32_t number) {
-    (void)number;
-    return false;
+    return number == NN_DRM_FORMAT_MODIFIER;
 }
 
 #endif

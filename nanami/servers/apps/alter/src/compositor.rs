@@ -28,7 +28,7 @@ extern "C" {
         callback: Callback,
         data: *mut c_void,
     ) -> i32;
-    fn nn_venus_compositor_device(device: *mut c_void) -> u64;
+    fn nn_venus_device_info(device: *mut c_void) -> *const nanami_venus::device::DeviceInfo;
     fn nn_venus_with_compositor(device: *mut c_void, paint: Callback, data: *mut c_void) -> i32;
     fn nn_venus_blend_layers(
         compositor: *mut c_void,
@@ -64,12 +64,10 @@ pub(super) fn run(launcher: &AlterClient, pid: Word) -> Result<(), RequestError>
 }
 
 unsafe extern "C" fn setup(device: *mut c_void, timer: *mut c_void) -> i32 {
-    let id = nn_venus_compositor_device(device);
-    rt::println!(
-        "[honoka.venus] Vulkan type={} vendor={:#x}",
-        id >> 32,
-        id as u32
-    );
+    let Some(info) = nn_venus_device_info(device).as_ref() else {
+        return 1;
+    };
+    rt::println!("[honoka.venus] Vulkan {}", info);
     nn_venus_with_compositor(device, serve, timer)
 }
 

@@ -30,6 +30,12 @@ compile "$here/native/client.c" client nanami_venus
 if [[ ${3:-} == --library-only ]]; then exit 0; fi
 
 fixture="$here/../../tests/graphics"
+# Exercise the release wire decoder on the build host. This does not
+# require a Vulkan device, a loader or a Nanami runtime.
+"${HOST_CC:-clang}" -std=c11 -O2 -Wall -Wextra -Werror -Wno-unused-function -DNDEBUG \
+    -I"$here/native" -I"$out" -isystem "$out/protocol" -isystem "$source_dir" \
+    "$fixture/native-device.c" -o "$out/native-device"
+"$out/native-device"
 for shader in triangle.vert triangle.frag verify.comp; do
     name=${shader##*.}
     glslangValidator -V --vn "$name" -o "$out/$name.h" "$fixture/$shader"

@@ -50,6 +50,13 @@ static int exercise(const struct nn_venus_device *session, void *userdata) {
     VkBuffer buffer = session->staging;
     VkFence fence = s->platform->copy_done;
     const VkPhysicalDeviceProperties *props = session->properties;
+    const struct nn_venus_info *info = nn_venus_device_info(session);
+    if (!info || info->device_type != (uint32_t)props->deviceType ||
+        info->vendor_id != props->vendorID || info->device_id != props->deviceID ||
+        info->api_version != props->apiVersion || info->driver_version != props->driverVersion ||
+        (info->features & ~info->queried) || !(info->features & NN_HOST_VISIBLE))
+        return 10;
+    report->info = *info;
     report->version = session->version;
     report->api = props->apiVersion;
     report->vendor = props->vendorID;

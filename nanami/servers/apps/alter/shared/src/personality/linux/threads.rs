@@ -71,12 +71,12 @@ pub(super) fn clone_vm(
     let parent_tgid = runtime.thread_group(parent_pid);
     let (parent_pcb, owner_pid, terminal_id, image_name, image_name_len,
         cwd, cwd_len, trace_enabled, diagnostics_enabled, personality,
-        graphics_enabled, graphics_session, framebuffer_size) = {
+        graphics_enabled, render_only, graphics_session, framebuffer_size) = {
         let parent = runtime.managed_process(parent_pid).ok_or(ESRCH)?;
         (parent.pcb, parent.owner_pid, parent.terminal_id,
          parent.image_name, parent.image_name_len, parent.cwd, parent.cwd_len,
          parent.trace_enabled, parent.diagnostics_enabled, parent.personality,
-         parent.graphics_enabled, parent.graphics_session, parent.framebuffer_size)
+         parent.graphics_enabled, parent.render_only, parent.graphics_session, parent.framebuffer_size)
     };
     let slot = runtime.next_pcb_slot().ok_or(ENOMEM)?;
     let parent_registers = crate::process::read_hardware_context(parent_pcb).map_err(|_| EIO)?;
@@ -140,6 +140,7 @@ pub(super) fn clone_vm(
         child.diagnostics_enabled = diagnostics_enabled;
         child.personality = personality;
         child.graphics_enabled = graphics_enabled;
+        child.render_only = render_only;
         child.graphics_session = graphics_session;
         child.framebuffer_size = framebuffer_size;
         write_clone_tid_pointers(

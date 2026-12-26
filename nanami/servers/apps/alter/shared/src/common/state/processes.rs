@@ -280,11 +280,12 @@ impl Runtime {
         true
     }
 
-    pub fn configure_graphics(&mut self, pid: Word, enabled: bool, size: FramebufferSize) -> bool {
+    pub fn configure_graphics(&mut self, pid: Word, enabled: bool, size: FramebufferSize, render_only: bool) -> bool {
         let Some(process) = self.managed_process_mut(pid) else {
             return false;
         };
         process.graphics_enabled = enabled;
+        process.render_only = enabled && render_only;
         process.framebuffer_size = size;
         true
     }

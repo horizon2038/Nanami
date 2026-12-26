@@ -180,7 +180,11 @@ pub(super) fn ioctl(
 ) -> Result<Word, i32> {
     let (number, bytes, direction) = layout(request)?;
     let id = file.resource;
-    let render = device(runtime, id)?.render.is_some();
+    let drm = device(runtime, id)?;
+    if graphics_session(runtime, drm.session)?.width == 0 {
+        return Err(ENODEV);
+    }
+    let render = drm.render.is_some();
     if render && !matches!(number, 0x00 | 0x01 | 0x09 | 0x0c | 0x2d) {
         return Err(EACCES);
     }

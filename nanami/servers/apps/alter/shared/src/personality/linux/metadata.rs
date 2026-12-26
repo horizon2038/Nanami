@@ -436,6 +436,9 @@ pub(super) fn virtual_node_stat_from_node(
     let (size, major, minor) = match node {
         VirtualNode::DevFramebuffer => {
             let session = ensure_graphics_session(runtime, pid)?;
+            if runtime.graphics[session - 1].window_id == 0 {
+                return Err(super::ENODEV);
+            }
             (graphics_session(runtime, session)?.framebuffer_bytes, 29, 0)
         }
         VirtualNode::ProcSelfExe => runtime

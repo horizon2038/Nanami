@@ -12,6 +12,9 @@ pub mod compositor;
 pub mod constants;
 #[path = "app/event_loop.rs"]
 mod event_loop;
+#[cfg(honoka_vulkan)]
+#[path = "app/vulkan.rs"]
+mod vulkan;
 #[path = "app/fbdev_clock.rs"]
 mod fbdev_clock;
 #[path = "app/font.rs"]
@@ -100,6 +103,13 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
     )
     .map_err(|e| log_error("[honoka] render notification copy failed: ", e))?;
 
+    #[cfg(honoka_vulkan)]
+    nanami_runtime::request_notification_port_copy(
+        own_pid,
+        SLOT_NOTIFICATION,
+        nanami_client::gfx::honoka::composition::COMPLETE_SLOT,
+        nanami_client::gfx::honoka::composition::EVENT,
+    )?;
     nanami_runtime::print!("[honoka] connect services start\n");
     let ports = connect_services()?;
     nanami_runtime::print!("[honoka] services connected\n");

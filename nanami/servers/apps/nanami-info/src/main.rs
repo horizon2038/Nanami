@@ -48,7 +48,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         _ => {
             let _ = text.write_str("usage: nanami-info memory|process|smp|platform|display|storage\n");
             let _ = text.write_str("       nanami-info display --bench|--resources\n");
-            let _ = text.write_str("       nanami-info display --profile start|stop\n");
+            let _ = text.write_str("       nanami-info display --profile start|stop|vulkan\n");
         }
     }
     write_output(text.as_bytes());
@@ -189,9 +189,15 @@ fn write_frame_profile(text: &mut FixedText) -> Result<(), nanami_runtime::Reque
     registry::connect_honoka_service_with_pid(SLOT_HONOKA_SERVICE)?;
     let port = nanami_runtime::ipc::process_slot_descriptor(SLOT_HONOKA_SERVICE);
     match nanami_runtime::process_arg(3) {
+        Some(b"vulkan") => {
+            let (tiles, pixels) = honoka_profile(port, HONOKA_PROFILE_VULKAN)?;
+            nanami_runtime::println!("[honoka.profile] Vulkan tiles={} pixels={}", tiles, pixels);
+            let _ = writeln!(text, "Vulkan composition completed {} tiles, {} pixels", tiles, pixels);
+        }
         Some(b"start") => {
             let (local, _) = honoka_profile(port, HONOKA_PROFILE_START)?;
             write_driver_profile(text, nanami_client::gfx::DISPLAY_PROFILE_START);
+            nanami_runtime::println!("[honoka.profile] start local-clock={}", local);
             let _ = writeln!(
                 text,
                 "Frame profiling started (wall time, not CPU utilization)."
@@ -223,6 +229,10 @@ fn write_frame_profile(text: &mut FixedText) -> Result<(), nanami_runtime::Reque
                 ("fbdev capture", HONOKA_PROFILE_CAPTURE, scans),
             ] {
                 let (total, max) = honoka_profile(port, operation)?;
+                nanami_runtime::println!(
+                    "[honoka.profile] stage={} samples={} total-ns={} max-ns={}",
+                    name, samples, total, max
+                );
                 if samples != 0 {
                     let _ = writeln!(
                         text,

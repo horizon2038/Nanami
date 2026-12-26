@@ -48,6 +48,37 @@ pub const HONOKA_REQUEST_ATTACH_IMAGE: Word = 0x7014;
 /// Window, slot, acquire value, packed damage (zero for full). A zero
 /// sequence means pending. Acceptance releases the previous slot only.
 pub const HONOKA_REQUEST_COMMIT_IMAGE: Word = 0x7015;
+
+/// Accepted once from the compositor child spawned by this Honoka instance.
+pub const HONOKA_REQUEST_ATTACH_COMPOSITOR: Word = 0x7016;
+
+/// One trusted producer and consumer per mailbox. Sequence zero is idle.
+/// Release/acquire on request and complete transfers ownership of both
+/// tightly packed planes. No process addresses are stored in shared memory.
+pub mod composition {
+    use super::Word;
+    use core::sync::atomic::AtomicU64;
+
+    pub const VERSION: Word = 1;
+    pub const BYTES: Word = 512 * 1024;
+    pub const HEADER_BYTES: Word = 64;
+    pub const PIXELS: Word = (BYTES - HEADER_BYTES) / 8;
+    pub const REQUEST_SLOT: Word = 32; // worker
+    pub const COMPLETE_SLOT: Word = 29; // Honoka
+    pub const EVENT: Word = 1 << 51;
+
+    #[repr(C, align(64))]
+    pub struct Header {
+        pub request: AtomicU64,
+        pub complete: AtomicU64,
+        pub count: AtomicU64,
+        pub opacity: AtomicU64,
+        pub failed: AtomicU64,
+        pub stop: AtomicU64,
+    }
+
+    const _: () = assert!(core::mem::size_of::<Header>() == HEADER_BYTES);
+}
 pub const HONOKA_IMAGE_SLOTS: usize = 2;
 
 /// Opt-in wall-time profiling. START returns whether a local clock is used;
@@ -63,6 +94,9 @@ pub const HONOKA_PROFILE_CAPTURE: Word = 4;
 pub const HONOKA_PROFILE_INPUT: Word = 5;
 /// (window RPCs excluding profiler queries, maximum RPC batch before a completed repaint).
 pub const HONOKA_PROFILE_RPC: Word = 6;
+/// Completed Vulkan tiles and pixels since compositor attachment.
+/// Unsupported on CPU-only builds and after worker failure.
+pub const HONOKA_PROFILE_VULKAN: Word = 7;
 
 pub const HONOKA_NOTIFICATION_PRESENT: Word = 1 << 48;
 

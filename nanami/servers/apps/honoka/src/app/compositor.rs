@@ -148,7 +148,13 @@ impl Window {
     }
 }
 
+#[cfg(honoka_vulkan)]
+#[path = "composition.rs"]
+mod composition;
+
 pub struct Compositor {
+    #[cfg(honoka_vulkan)]
+    frame: composition::Frame,
     framebuffer: Framebuffer,
     images: images::Surfaces,
     profile: Profile,
@@ -207,8 +213,21 @@ impl Compositor {
             draw_menu_bar(canvas, screen, theme, full);
             info_panel.draw(canvas, &text, full);
         });
+        #[cfg(honoka_vulkan)]
+        let framebuffer = {
+            let mut target = framebuffer;
+            match crate::vulkan::Worker::start(
+                exec_port, exec_shm, exec_shm_size, timer_port, env!("NANAMI_HONOKA_VULKAN_ICD"),
+            ) {
+                Ok(worker) => target.vulkan = Some(worker),
+                Err(error) => nanami_runtime::println!("[honoka] Vulkan startup failed {}", error),
+            }
+            target
+        };
         let mut this = Self {
             framebuffer,
+            #[cfg(honoka_vulkan)]
+            frame: composition::Frame::new(),
             images: images::Surfaces::default(),
             profile: Profile::new(timer_port),
             background,
@@ -252,7 +271,25 @@ impl Compositor {
         Some(this)
     }
 
+    #[cfg(honoka_vulkan)]
+    pub fn attach_compositor(
+        &mut self,
+        owner: Word,
+        version: Word,
+    ) -> Result<(Word, Word), nanami_runtime::RequestError> {
+        let worker = self.framebuffer.vulkan.as_mut()
+            .ok_or(nanami_runtime::RequestError::Unsupported)?;
+        let result = worker.attach(owner, version)?;
+        let screen = self.framebuffer.screen();
+        self.mark_dirty(Rect::new(0, 0, screen.width as i32, screen.height as i32));
+        Ok(result)
+    }
+
     pub fn render_if_needed(&mut self) -> bool {
+        #[cfg(honoka_vulkan)]
+        if self.frame.active() {
+            return self.resume_frame();
+        }
         self.flush_motion_damage();
         if self.dirty_count == 0 {
             return false;
@@ -273,12 +310,22 @@ impl Compositor {
         }
 
         let before = self.profile.now();
+        #[cfg(honoka_vulkan)]
+        if self.framebuffer.vulkan.as_ref().is_some_and(crate::vulkan::Worker::ready) {
+            self.frame.begin(&self.dirty_rects[..count], before);
+            return self.resume_frame();
+        }
         let mut i = 0usize;
         while i < count {
             self.render_rect(self.dirty_rects[i]);
             i += 1;
         }
 
+        self.present_frame(count, before);
+        false
+    }
+
+    fn present_frame(&mut self, count: usize, before: Option<u64>) {
         let composited = self.profile.now();
         let mut present_count = count;
         if self.framebuffer.merged_present() && count > self.framebuffer.present_batch_size() {
@@ -295,8 +342,6 @@ impl Compositor {
             }
         }
         self.profile.record(before, composited, count);
-
-        false
     }
 
     pub fn process_input(&mut self, event: InputEvent) -> bool {
@@ -322,6 +367,12 @@ impl Compositor {
         &mut self,
         operation: Word,
     ) -> Result<(Word, Word), nanami_runtime::RequestError> {
+        #[cfg(honoka_vulkan)]
+        if operation == nanami_client::gfx::honoka::HONOKA_PROFILE_VULKAN {
+            return self.framebuffer.vulkan.as_ref()
+                .and_then(crate::vulkan::Worker::counters)
+                .ok_or(nanami_runtime::RequestError::Unsupported);
+        }
         self.profile.request(operation)
     }
 
@@ -1152,10 +1203,16 @@ impl Compositor {
             );
         }
 
+        #[cfg(honoka_vulkan)]
+        let top = self.top_layer(dirty);
         let mut i = first_window;
         while i < MAX_WINDOWS {
             let window = self.windows[i];
             if window.used && window.visible && intersects(window.rect(), dirty) {
+                #[cfg(honoka_vulkan)]
+                if let Some(worker) = &self.framebuffer.vulkan {
+                    worker.enabled.set(self.frame.armed && Some(i) == top);
+                }
                 draw_window(
                     &self.framebuffer,
                     &self.text,
@@ -1168,6 +1225,18 @@ impl Compositor {
             i += 1;
         }
 
+        #[cfg(honoka_vulkan)]
+        if let Some(worker) = &self.framebuffer.vulkan {
+            worker.enabled.set(false);
+            if worker.pending() {
+                return;
+            }
+        }
+        self.draw_overlays(dirty);
+    }
+
+    fn draw_overlays(&self, dirty: Rect) {
+        let theme = self.theme;
         if self.drag_outline_visible {
             if let Some(index) = self.dragging_window {
                 draw_drag_outline(

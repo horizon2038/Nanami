@@ -5,6 +5,13 @@ use crate::compositor::Compositor;
 
 pub fn handle_request(request: ServiceRequest, compositor: &mut Compositor) -> (Word, Word, Word) {
     match request.code {
+        #[cfg(honoka_vulkan)]
+        nanami_client::gfx::honoka::HONOKA_REQUEST_ATTACH_COMPOSITOR => {
+            match compositor.attach_compositor(request.identifier, request.arg0) {
+                Ok((base, bytes)) => (nanami_runtime::OS_RESPONSE_OK, base, bytes),
+                Err(e) => (map_request_error_to_status(e), 0, 0),
+            }
+        }
         nanami_client::gfx::honoka::HONOKA_REQUEST_IMAGE_SESSION
         | nanami_client::gfx::honoka::HONOKA_REQUEST_ATTACH_IMAGE
         | nanami_client::gfx::honoka::HONOKA_REQUEST_COMMIT_IMAGE => {

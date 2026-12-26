@@ -45,6 +45,20 @@ fn cli_size_is_not_passed_to_the_guest() {
 }
 
 #[test]
+fn native_compositor_requires_an_exclusive_linux_graphics_session() {
+    let worker = parse(&[b"alter", b"-g", b"--honoka-compositor", b"/bin/worker"]).unwrap();
+    assert!(worker.compositor && worker.graphics);
+    assert_eq!((worker.first_arg, worker.argc), (3, 1));
+    assert!(parse(&[b"alter", b"--honoka-compositor", b"worker"]).is_err());
+    assert!(parse(&[b"alter", b"-g", b"--honoka-compositor", b"freebsd", b"worker"]).is_err());
+    for flag in [b"--native-vulkan".as_slice(), b"--native-webgpu"] {
+        assert!(parse(&[b"alter", b"-g", flag, b"--honoka-compositor", b"worker"]).is_err());
+        assert!(parse(&[b"alter", b"-g", flag, b"--fb-size", b"640x480", b"worker"]).is_ok());
+    }
+    assert!(parse(&[b"alter", b"-g", b"--honoka-compositor", b"--fb-size", b"640x480", b"worker"]).is_err());
+}
+
+#[test]
 fn existing_cli_and_os_selection_are_unchanged() {
     for args in [
         &[b"alter".as_slice(), b"-g", b"doom"][..],

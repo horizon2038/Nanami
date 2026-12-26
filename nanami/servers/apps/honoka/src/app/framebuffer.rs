@@ -107,6 +107,8 @@ pub struct Framebuffer {
     gpu: Option<gpu::Surface>,
     image: Option<gpu::display::Image>,
     gpu_failed: Cell<bool>,
+    #[cfg(honoka_vulkan)]
+    pub(crate) vulkan: Option<crate::vulkan::Worker>,
 }
 
 impl Framebuffer {
@@ -138,6 +140,8 @@ impl Framebuffer {
             gpu: None,
             image: None,
             gpu_failed: Cell::new(false),
+            #[cfg(honoka_vulkan)]
+            vulkan: None,
         })
     }
 
@@ -173,6 +177,8 @@ impl Framebuffer {
             gpu: Some(surface),
             image: None,
             gpu_failed: Cell::new(false),
+            #[cfg(honoka_vulkan)]
+            vulkan: None,
         }))
     }
 
@@ -599,6 +605,29 @@ impl Framebuffer {
 
         let packed_rgb888 = self.screen.packed_rgb888();
         let mut y = 0usize;
+        #[cfg(honoka_vulkan)]
+        if packed_rgb888 && alpha != u8::MAX {
+            if let Some(worker) = &self.vulkan {
+                use crate::vulkan::Plane;
+                let plane = |base: Word, size: Word, pitch: Word, x: Word, y: Word| {
+                    if pitch < row_bytes { return None; }
+                    let offset = y.checked_mul(pitch)?.checked_add(x.checked_mul(4)?)?;
+                    let end = offset.checked_add((height - 1).checked_mul(pitch)?)?
+                        .checked_add(row_bytes)?;
+                    if end > size { return None; }
+                    base.checked_add(end)?;
+                    Some(Plane { address: base + offset, pitch })
+                };
+                let source = src_stride_pixels.checked_mul(4)
+                    .and_then(|pitch| plane(src_vaddr, src_bytes, pitch, src_x, src_y));
+                let destination = plane(self.vaddr, self.bytes, self.screen.stride_bytes, dst_x, dst_y);
+                if let (Some(src), Some(dst)) = (source, destination) {
+                    if unsafe { worker.submit(dst, src, width, height, alpha) } {
+                        return;
+                    }
+                }
+            }
+        }
         while y < height {
             let sy = src_y.saturating_add(y);
             let row_offset = sy

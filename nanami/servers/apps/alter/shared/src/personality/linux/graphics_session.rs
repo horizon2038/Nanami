@@ -21,7 +21,10 @@ pub(super) fn input_resource(runtime: &Runtime, pid: Word, node: Word) -> Result
 
 pub(super) fn ensure_input(runtime: &mut Runtime, pid: Word) -> Result<(), i32> {
     if graphics_enabled(runtime, pid) {
-        ensure_graphics_session(runtime, pid)?;
+        let session = ensure_graphics_session(runtime, pid)?;
+        if runtime.graphics[session - 1].window_id == 0 {
+            return Err(ENODEV);
+        }
         return Ok(());
     }
     if runtime.input_port != 0 && runtime.input_queue != 0 {
@@ -65,6 +68,19 @@ pub(super) fn ensure_graphics_session(runtime: &mut Runtime, pid: Word) -> Resul
     let Some(index) = runtime.graphics.iter().position(|entry| !entry.active) else {
         return Err(ENOMEM);
     };
+    if runtime.managed_process(pid).ok_or(ESRCH)?.render_only {
+        // Private Venus and WebGPU launchers own their WSI. Allocating an
+        // additional fb0 here steals input focus from the real application.
+        runtime.graphics[index] = crate::state::GraphicsSession {
+            active: true, root_pid, ..crate::state::GraphicsSession::EMPTY
+        };
+        let id = index + 1;
+        runtime.set_graphics_session(pid, id);
+        if root_pid != pid {
+            runtime.set_graphics_session(root_pid, id);
+        }
+        return Ok(id);
+    }
     if runtime.honoka_port == 0 {
         runtime.honoka_pid =
             nanami_client::registry::connect_honoka_service_with_pid(SLOT_HONOKA_SERVICE)
@@ -205,7 +221,9 @@ pub(super) fn cleanup_graphics_for_process(runtime: &mut Runtime, pid: Word) {
         return;
     }
     let session = runtime.graphics[index];
-    let _ = honoka::honoka_destroy_window(session.honoka_port, session.window_id);
+    if session.window_id != 0 {
+        let _ = honoka::honoka_destroy_window(session.honoka_port, session.window_id);
+    }
     if session.damage_queue != 0 {
         let _ = nanami_runtime::request_mapping_release(
             session.damage_queue,

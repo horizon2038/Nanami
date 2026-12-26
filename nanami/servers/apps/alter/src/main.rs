@@ -7,6 +7,8 @@ use nanami_runtime::Word;
 mod cli;
 #[cfg(native_venus)]
 mod native;
+#[cfg(native_venus)]
+mod compositor;
 #[path = "../shared/src/common/framebuffer_size.rs"]
 mod framebuffer_size;
 use cli::{parse_cli, AlterOs, Launch};
@@ -60,7 +62,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
             return Ok(());
         }
     };
-    if (launch.native_vulkan || launch.native_webgpu) && !cfg!(native_venus) {
+    if (launch.native_vulkan || launch.native_webgpu || launch.compositor) && !cfg!(native_venus) {
         terminal.write_line(b"alter: native graphics probes unavailable");
         return Ok(());
     }
@@ -93,6 +95,11 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
     }
     if launch.graphics {
         flags |= ALTER_LAUNCH_FLAG_GRAPHICS;
+        if launch.compositor
+            || (launch.framebuffer_size.is_none() && (launch.native_vulkan || launch.native_webgpu))
+        {
+            flags |= framebuffer_size::ALTER_LAUNCH_FLAG_RENDER_ONLY;
+        }
     }
     if launch.framebuffer_size.is_some() {
         flags |= ALTER_LAUNCH_FLAG_FB_SIZE;
@@ -118,8 +125,10 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
     }
 
     #[cfg(native_venus)]
-    if launch.native_vulkan || launch.native_webgpu {
-        let result = if launch.native_webgpu {
+    if launch.native_vulkan || launch.native_webgpu || launch.compositor {
+        let result = if launch.compositor {
+            compositor::run(&alter, pid)
+        } else if launch.native_webgpu {
             native::webgpu_probe(&alter, pid)
         } else {
             native::probe(&alter, pid)

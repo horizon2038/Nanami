@@ -367,6 +367,10 @@ name = "honoka-motion"
 path = "honoka-motion/main.rs"
 
 [[test]]
+name = "honoka-vulkan"
+path = "honoka-vulkan.rs"
+
+[[test]]
 name = "honoka-events"
 path = "honoka-events.rs"
 

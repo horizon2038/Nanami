@@ -18,13 +18,15 @@ def serial_record(text, record):
     # Other vCPUs can insert bytes even inside a tag. Match the complete
     # record in order within a short serial burst, allowing tag padding.
     # nanami-runtime/debug.rs right-aligns the tag in a 20-byte field.
-    # Include that padding in both the match and the SMP burst budget.
+    # A compositor child can print its spawn and Linux image records in
+    # the middle of the shell tag, even when preempting a single vCPU.
+    # Keep a bounded search including both intervening records.
     tag, message = record[1:].split("]", 1)
     padded = f"[{tag:>20}]{message}"
     if record in text or padded in text:
         return True
     for start in (m.start() for m in re.finditer(r"\[", text)):
-        burst = iter(text[start:start + 4 * len(padded)])
+        burst = iter(text[start:start + 8 * len(padded)])
         if all(byte in burst for byte in padded):
             return True
     return False
@@ -118,6 +120,12 @@ venus.add_argument("--native-vulkan", action="store_true",
                     help="run a native Venus client against the Lavapipe renderer worker")
 parser.add_argument("--gpu-resources", action="store_true",
                     help="verify native graphics resource sharing, timeline events and measurements")
+parser.add_argument("--expect-honoka-vulkan", action="store_true",
+                    help="require continued Vulkan composition of translucent shell damage")
+parser.add_argument("--profile-composition", action="store_true",
+                    help="record Honoka frame timings during a fixed shell workload")
+parser.add_argument("--honoka-idle-seconds", type=int, default=0,
+                    help="pause between Vulkan composition counters and the guest workload")
 parser.add_argument("--native-info", action="store_true",
                     help="also capture pci-info, its numeric/verbose modes and net-info for visual inspection")
 parser.add_argument("--expect-framebuffer", action="store_true",
@@ -169,6 +177,8 @@ if args.webgpu_lvp or args.freebsd_kms:
     args.program = ["kms-bsd" if args.freebsd_kms else "busybox sh /bin/alter-virtgpu.sh webgpu-lvp"]
     args.graphics = True
     args.exit_diagnostics = not args.diagnostics
+if args.honoka_idle_seconds < 0 or (args.honoka_idle_seconds and not args.expect_honoka_vulkan):
+    parser.error("a nonnegative idle period requires --expect-honoka-vulkan")
 native_client = args.native_vulkan or args.native_webgpu
 if native_client:
     if output or venus_test or args.program or args.ctrl_c_after is not None or args.nvim_editor or args.nvim_pty:
@@ -490,9 +500,29 @@ with (logs / "qemu.log").open("w") as diagnostics:
         def type_command(command):
             type_keys(command + "\n")
 
+        def composition_counts():
+            start = len(serial.read_text(errors="replace"))
+            type_command("nanami-info display --profile vulkan")
+            def check_compositor(text):
+                if any(mark in text for mark in ("Vulkan disabled", "Vulkan startup failed",
+                                                  "[        honoka.venus] service failed")):
+                    raise RuntimeError("Honoka could not continue Vulkan composition")
+                return re.search(r"\[\s*honoka\.profile\] Vulkan tiles=(\d+) pixels=(\d+)\n",
+                                 text[start:])
+            match = wait_for(check_compositor)
+            time.sleep(1)
+            return int(match[1]), int(match[2])
+
+        if args.expect_honoka_vulkan:
+            driver = wait_for(lambda text: re.search(
+                r"\[\s*honoka\.venus\] Vulkan type=(\d+) vendor=(0x[0-9a-f]+)", text))
+            wait_for(lambda text: re.search(
+                r"\[\s*honoka\] Vulkan tiles=1 pixels=[1-9]\d* alpha=224", text))
+            before_composition = composition_counts()
+            time.sleep(args.honoka_idle_seconds)
         programs = args.program
         if programs is None:
-            if args.nvim_pty or args.gpu_resources:
+            if args.nvim_pty or args.gpu_resources or args.profile_composition:
                 programs = []
             elif args.nvim_editor:
                 programs = ["nvim --headless -u /dev/null -i NONE -c q"]
@@ -678,6 +708,43 @@ with (logs / "qemu.log").open("w") as diagnostics:
                         raise RuntimeError(f"Missing successful exit of {image}")
             print(f"PASS {program} (smp={args.smp})", flush=True)
             time.sleep(1)
+        if programs and (args.profile_composition or args.expect_honoka_vulkan):
+            # Closing the foreground client intentionally clears keyboard
+            # focus. Return to the shell content before typing diagnostics.
+            # As in the Negoto desktop harness, keep each PS/2 displacement
+            # small and let the queue drain between relative moves.
+            for _ in range(30):
+                send("mouse_move -100 -100")
+                time.sleep(0.08)
+            for _ in range(5):
+                send("mouse_move 40 40")
+                time.sleep(0.1)
+            send("mouse_button 1")
+            time.sleep(0.15)
+            send("mouse_button 0")
+            time.sleep(0.5)
+        if args.profile_composition:
+            start = len(serial.read_text(errors="replace"))
+            type_command("nanami-info display --profile start")
+            wait_for(lambda text: re.search(r"\[\s*honoka\.profile\] start local-clock=[01]", text[start:]))
+            time.sleep(1)
+            type_command("echo measured shell damage with translucent windows")
+            time.sleep(1)
+            type_command("nanami-info display --profile stop")
+            for stage in ("composition", "transfer + vblank"):
+                metric = wait_for(lambda text: re.search(
+                    r"\[\s*honoka\.profile\] stage=" + re.escape(stage) +
+                    r" samples=([1-9]\d*) total-ns=([1-9]\d*) max-ns=([1-9]\d*)\n", text[start:]))
+                print(f"PASS {stage} frames={metric[1]} mean-ns={int(metric[2]) // int(metric[1])} "
+                      f"max-ns={metric[3]} (smp={args.smp})", flush=True)
+            time.sleep(1)
+        if args.expect_honoka_vulkan:
+            end_tiles, end_pixels = composition_counts()
+            tiles, pixels = end_tiles - before_composition[0], end_pixels - before_composition[1]
+            if tiles <= 0 or pixels <= 0:
+                raise RuntimeError("No new Vulkan tiles were displayed")
+            print(f"PASS Honoka Vulkan type={driver[1]} vendor={driver[2]} "
+                  f"tiles={tiles} pixels={pixels} (smp={args.smp})", flush=True)
         if reorder is not None:
             reorder.assert_reordered()
         if args.gpu_resources:

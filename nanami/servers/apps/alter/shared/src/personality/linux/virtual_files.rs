@@ -432,6 +432,9 @@ fn open_virtual_resource(
         VirtualNode::DevDrm => return super::drm::open(runtime, pid, linux_flags),
         VirtualNode::DevFramebuffer => {
             let session = ensure_graphics_session(runtime, pid)?;
+            if runtime.graphics[session - 1].window_id == 0 {
+                return Err(super::ENODEV);
+            }
             let mut file = LinuxFile::virtual_node(LinuxFileKind::Framebuffer, node.id(), fd_flags);
             file.resource = session;
             file

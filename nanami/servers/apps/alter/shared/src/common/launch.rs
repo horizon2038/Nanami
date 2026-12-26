@@ -7,7 +7,9 @@ mod stack;
 use stack::prepare_initial_stack;
 
 use super::context::RootfsContext;
-use super::framebuffer_size::{FramebufferSize, ALTER_LAUNCH_FLAG_FB_SIZE};
+use super::framebuffer_size::{
+    FramebufferSize, ALTER_LAUNCH_FLAG_FB_SIZE, ALTER_LAUNCH_FLAG_RENDER_ONLY,
+};
 use crate::abi::*;
 use crate::arch::PLATFORM_NUL;
 use crate::elf::ElfMetadata;
@@ -244,7 +246,10 @@ pub fn handle_spawn_linux(runtime: &mut Runtime, request: ServiceRequest) -> Rep
             let trace_enabled = (request.arg3 & ALTER_LAUNCH_FLAG_STRACE) != 0;
             let _ = runtime.set_trace_enabled(pid, trace_enabled);
             let _ = runtime.set_diagnostics_enabled(pid, diagnostics);
-            let _ = runtime.configure_graphics(pid, graphics, info.framebuffer_size);
+            let _ = runtime.configure_graphics(
+                pid, graphics, info.framebuffer_size,
+                request.arg3 & ALTER_LAUNCH_FLAG_RENDER_ONLY != 0,
+            );
             let _ = runtime.set_personality(pid, personality);
             if a9n_abi::arch::process_control_block::resume(pcb).is_err() {
                 nanami_runtime::println!(
@@ -402,7 +407,10 @@ fn spawn_rootfs_linux_image(
             let trace_enabled = (request.arg3 & ALTER_LAUNCH_FLAG_STRACE) != 0;
             let _ = runtime.set_trace_enabled(pid, trace_enabled);
             let _ = runtime.set_diagnostics_enabled(pid, diagnostics);
-            let _ = runtime.configure_graphics(pid, graphics, info.framebuffer_size);
+            let _ = runtime.configure_graphics(
+                pid, graphics, info.framebuffer_size,
+                request.arg3 & ALTER_LAUNCH_FLAG_RENDER_ONLY != 0,
+            );
             let _ = runtime.set_personality(pid, personality);
             if let Some(context) = info.context.as_ref() {
                 let Some(process) = runtime.managed_process_mut(pid) else {
@@ -534,6 +542,12 @@ fn parse_launch_arguments(
         return None;
     }
     let has_size = flags & ALTER_LAUNCH_FLAG_FB_SIZE != 0;
+    if flags & ALTER_LAUNCH_FLAG_RENDER_ONLY != 0 && (has_size
+        || flags & ALTER_LAUNCH_FLAG_GRAPHICS == 0
+        || personality_from_flags(flags) != OsPersonality::Linux)
+    {
+        return None;
+    }
     let header_bytes = if has_size { 24 } else { 16 };
     if len < header_bytes
         || offset.checked_add(len)? > runtime.client_shm_size as usize

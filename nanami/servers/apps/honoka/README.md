@@ -67,3 +67,52 @@ cargo xtask rootfs --rebuild-rootfs
 Compositor changes must be verified in QEMU at the configured desktop
 resolution. Check full-screen composition, cursor movement, window dragging,
 transparency, repeated text updates, and close/reap behavior.
+
+## Optional Vulkan composition
+
+The default build blends translucent content on the CPU. To enable the
+Vulkan path, build the [native Venus libraries](../../../../thirdparty/venus/README.md)
+and include the matching Linux renderer, virglrenderer, Vulkan loader and
+ICD in the graphics root. Set both variables for the image build.
+
+```sh
+export NANAMI_VENUS_NATIVE="$PWD/out/venus-native"
+export NANAMI_HONOKA_VULKAN_ICD=/usr/share/vulkan/icd.d/lvp_icd.json
+```
+
+The ICD path is an absolute path inside Alter/Linux. The example selects
+Lavapipe and runs on the CPU. Only enable this path with a trusted renderer
+and graphics root. A compromised renderer can see the submitted pixels.
+Check the device type and vendor in the `honoka.venus` serial record.
+`nanami-info display --profile vulkan` queries the completed tile and
+pixel counts for the attached worker. Display transfer capabilities are
+independent of the Vulkan renderer.
+
+Honoka starts a dedicated native launcher through exec. The Linux
+render-only session uses the same DRM worker protocol without a second
+desktop window. Honoka accepts one attach from its child's authenticated
+PID after Vulkan initialization. The resulting 512 KiB shared region
+holds two packed RGB spans and a cache-line header. Each side release
+publishes its sequence after writing its data. Notifications wake the
+other process and the acquire load verifies the exact sequence. No
+client or display mapping is granted to the worker.
+
+For the top intersecting translucent window, Honoka snapshots the
+affected source and background rows before returning to the service
+loop. The worker submits the compute blend and returns the resulting
+pixels after the fence signals. Honoka then draws the cursor and drag
+outline, and presents the original damage once all affected rows are
+ready. New damage is queued independently. Pending jobs retain only
+the permanent canvas destination, so a client can detach or resize
+its source during execution. On failure or a missed 250 ms deadline
+the in-flight band is redrawn on the CPU and the worker is disabled.
+Startup, lower layers, opaque copies, decorations and unsupported
+formats use the existing CPU paths. This is a staged implementation
+with extra copies and a single in-flight tile per display.
+
+For a KVM test add `--expect-honoka-vulkan` to the Alter/Linux smoke
+test with `--native-vulkan` or `--native-webgpu`. Add
+`--honoka-idle-seconds 31` to cross the renderer's idle poll deadline.
+The test verifies the independent display capture, worker identity and
+progress of composition counters before and after the client. Use
+`--profile-composition` for a repeatable translucent shell workload.

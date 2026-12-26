@@ -1,0 +1,366 @@
+//! Exercise Honoka's mailbox and fallback with deterministic service effects.
+//! Renderer execution and pixel verification live in the KVM tests.
+extern crate self as nanami_client;
+extern crate self as nanami_runtime;
+
+use gfx::honoka::composition as wire;
+pub use nanami_uapi::gfx;
+pub use std::println;
+use std::{cell::RefCell, sync::atomic::Ordering};
+pub type Word = usize;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RequestError {
+    InvalidArgument,
+    Protocol,
+    Transport,
+}
+impl std::fmt::Display for RequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+#[path = "../../nanami/servers/apps/honoka/src/app/vulkan.rs"]
+mod vulkan;
+use vulkan::{Completion, Plane, Worker};
+
+#[repr(C, align(64))]
+#[derive(Clone)]
+struct Line([u8; 64]);
+#[derive(Default)]
+struct State {
+    storage: Vec<Line>,
+    requests: usize,
+    released: bool,
+    now: Word,
+    timeout: bool,
+    fault: bool,
+}
+thread_local! { static STATE: RefCell<State> = RefCell::default(); }
+
+pub mod exec {
+    use super::*;
+    pub fn exec_spawn_path_arguments(
+        _: Word,
+        _: Word,
+        _: Word,
+        _: Word,
+        _: Word,
+    ) -> Result<Word, RequestError> {
+        Ok(42)
+    }
+}
+
+pub fn request_notification_port_create(_: Word, _: Word) -> Result<(), RequestError> {
+    Ok(())
+}
+pub fn request_notification_port_copy(
+    owner: Word,
+    _: Word,
+    _: Word,
+    _: Word,
+) -> Result<(), RequestError> {
+    assert_eq!(owner, 42);
+    Ok(())
+}
+pub fn request_shared_memory(owner: Word, bytes: Word) -> Result<(Word, Word), RequestError> {
+    assert_eq!(owner, 42);
+    assert_eq!(bytes, wire::BYTES);
+    STATE.with_borrow_mut(|s| {
+        s.storage = vec![Line([0; 64]); bytes / 64];
+        Ok((s.storage.as_mut_ptr() as Word, 4096))
+    })
+}
+pub fn request_mapping_release(_: Word, _: Word) -> Result<(), RequestError> {
+    STATE.with_borrow_mut(|s| s.released = true);
+    Ok(())
+}
+pub mod timer {
+    use super::*;
+    pub const TIMER_NOTIFICATION_IDENTIFIER_BIT: Word = 1 << 40;
+    pub fn timer_service_monotonic_ticks(_: Word) -> Result<(Word, Word), RequestError> {
+        Ok((STATE.with_borrow(|s| s.now), 1000))
+    }
+    pub fn timer_service_set_alarm_ticks(
+        _: Word,
+        _: Word,
+        _: Option<Word>,
+    ) -> Result<(), RequestError> {
+        Ok(())
+    }
+}
+pub mod ipc {
+    use super::*;
+    pub fn process_slot_descriptor(slot: Word) -> Word {
+        slot
+    }
+    pub fn notification_notify(_: Word) -> Result<(), RequestError> {
+        STATE.with_borrow_mut(|s| unsafe {
+            let addr = s.storage.as_mut_ptr().cast::<u8>();
+            let header = &*addr.cast::<wire::Header>();
+            if header.stop.load(Ordering::Acquire) != 0 {
+                return Ok(());
+            }
+            s.requests += 1;
+            let request = header.request.load(Ordering::Acquire);
+            assert_eq!(s.requests as u64, request);
+            let count = header.count.load(Ordering::Relaxed) as usize;
+            assert!(count > 0 && count <= wire::PIXELS);
+            assert_eq!(header.opacity.load(Ordering::Relaxed), 127);
+            if request == 2 && s.timeout {
+                return Ok(());
+            }
+            let output = addr.add(wire::HEADER_BYTES).cast::<u32>();
+            for i in 0..count {
+                assert_eq!(*output.add(i), 1);
+                assert_eq!(*output.add(wire::PIXELS + i), 7);
+                *output.add(i) = 4;
+            }
+            if request == 2 && s.fault {
+                header.failed.store(1, Ordering::Relaxed);
+            }
+            header.complete.store(request, Ordering::Release);
+            Ok(())
+        })
+    }
+}
+
+fn start() -> Worker {
+    let mut bytes = [0u8; 256];
+    let addr = bytes.as_mut_ptr() as Word;
+    assert!(Worker::start(1, addr, bytes.len(), 2, "bad").is_err());
+    assert!(Worker::start(1, addr, 32, 2, "/icd").is_err());
+    let worker = Worker::start(1, addr, bytes.len(), 2, "/icd").unwrap();
+    assert_eq!(u64::from_le_bytes(bytes[24..32].try_into().unwrap()), 6);
+    assert!(bytes[40..].starts_with(
+        b"alter\0-g\0--honoka-compositor\0/alter/linux/bin/venus-server\0/icd\0--native\0"
+    ));
+    worker
+}
+
+#[test]
+fn only_spawned_child_gets_one_mailbox() {
+    let mut worker = start();
+    for (pid, version) in [(0, wire::VERSION), (41, wire::VERSION), (42, 0)] {
+        assert!(worker.attach(pid, version).is_err());
+    }
+    assert_eq!(worker.attach(42, wire::VERSION), Ok((4096, wire::BYTES)));
+    assert!(worker.attach(42, wire::VERSION).is_err());
+    assert!(worker.attach(0, wire::VERSION).is_err());
+}
+
+fn run(timeout: bool, fault: bool) {
+    let mut worker = start();
+    worker.attach(42, wire::VERSION).unwrap();
+    STATE.with_borrow_mut(|s| {
+        s.timeout = timeout;
+        s.fault = fault;
+    });
+    let width = 257;
+    let band = wire::PIXELS / width;
+    let rows = band * 2 + 1;
+    let mut src = vec![7u32; rows * (width + 3)];
+    let mut dst = vec![1u32; rows * (width + 1)];
+    let source = Plane {
+        address: src.as_mut_ptr() as Word,
+        pitch: (width + 3) * 4,
+    };
+    let target = Plane {
+        address: dst.as_mut_ptr() as Word,
+        pitch: (width + 1) * 4,
+    };
+    worker.enabled.set(true);
+    assert!(!unsafe { worker.submit(target, source, width, rows, 127) });
+    let mut done = 0;
+    while done < rows {
+        let advance = |plane: Plane| Plane {
+            address: plane.address + plane.pitch * done,
+            ..plane
+        };
+        let count = (rows - done).min(band);
+        assert!(unsafe { worker.submit(advance(target), advance(source), width, count, 127) });
+        assert!(!unsafe { worker.submit(advance(target), advance(source), width, count, 127) });
+        assert!(worker.pending());
+        assert_eq!(worker.counters().unwrap().1, done * width);
+        if timeout && done == band {
+            STATE.with_borrow_mut(|s| s.now = 125);
+            assert_eq!(worker.poll(), Completion::Pending);
+            STATE.with_borrow_mut(|s| s.now = 250);
+        }
+        match worker.poll() {
+            Completion::Pending => panic!("expected completion or failure"),
+            Completion::Ready => done += count,
+            Completion::Redraw => break,
+        }
+    }
+    assert_eq!(done, if timeout || fault { band } else { rows });
+    if timeout || fault {
+        assert_eq!(worker.counters(), None);
+    } else {
+        assert_eq!(worker.counters(), Some((3, rows * width)));
+    }
+    for (y, row) in dst.chunks_exact(width + 1).enumerate() {
+        assert!(row[..width]
+            .iter()
+            .all(|&p| p == if y < done { 4 } else { 1 }));
+        assert_eq!(row[width], 1);
+    }
+    if fault || timeout {
+        assert!(!unsafe { worker.submit(target, source, width, band, 127) });
+    }
+    STATE.with_borrow(|s| {
+        assert_eq!(s.requests, if fault || timeout { 2 } else { 3 });
+        assert_eq!(s.released, timeout || fault);
+        assert_eq!(s.now, if timeout { 250 } else { 0 });
+    });
+}
+#[test]
+fn short_final_tile_preserves_row_padding() {
+    run(false, false)
+}
+#[test]
+fn late_alarm_then_timeout_leaves_suffix_untouched() {
+    run(true, false)
+}
+#[test]
+fn failed_tile_is_never_copied_back() {
+    run(false, true)
+}
+
+// Run the production suspended-frame traversal. Keep the window and
+// drawing fixtures local to this test of damage ownership.
+#[path = "../../nanami/servers/apps/honoka/src/app/composition.rs"]
+mod composition;
+const MAX_INDIVIDUAL_DIRTY_RECTS: usize = 2;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Rect {
+    y: i32,
+    width: i32,
+    height: i32,
+}
+impl Rect {
+    const EMPTY: Self = Self {
+        y: 0,
+        width: 0,
+        height: 0,
+    };
+}
+fn intersects(a: Rect, b: Rect) -> bool {
+    a.y < b.y + b.height && b.y < a.y + a.height
+}
+#[derive(Clone, Copy)]
+struct Window {
+    used: bool,
+    visible: bool,
+    opacity: u8,
+    local_fb: usize,
+    area: Rect,
+}
+impl Window {
+    fn rect(&self) -> Rect {
+        self.area
+    }
+    fn content_rect(&self) -> Rect {
+        self.area
+    }
+}
+struct Canvas {
+    vulkan: Option<Worker>,
+    destination: Plane,
+}
+struct Compositor {
+    framebuffer: Canvas,
+    windows: [Window; 1],
+    frame: composition::Frame,
+    dirty_rects: [Rect; 2],
+    presents: Vec<Rect>,
+    overlays: std::cell::Cell<usize>,
+}
+impl Compositor {
+    fn present_frame(&mut self, n: usize, before: Option<u64>) {
+        assert_eq!(before, Some(11));
+        self.presents.extend_from_slice(&self.dirty_rects[..n]);
+        self.dirty_rects[0] = Rect::EMPTY;
+    }
+    fn render_rect_unpartitioned(&self, part: Rect) {
+        assert!(self.frame.armed);
+        let mut src = vec![7u32; (part.width * part.height) as usize];
+        let mut target = self.framebuffer.destination;
+        target.address += target.pitch * part.y as usize;
+        let source = Plane {
+            address: src.as_mut_ptr() as Word,
+            pitch: target.pitch,
+        };
+        let worker = self.framebuffer.vulkan.as_ref().unwrap();
+        worker.enabled.set(true);
+        assert!(unsafe {
+            worker.submit(
+                target,
+                source,
+                part.width as usize,
+                part.height as usize,
+                127,
+            )
+        });
+        worker.enabled.set(false);
+        // The source is now released before the service loop resumes.
+    }
+    fn render_rect(&self, _: Rect) {
+        panic!("unexpected fallback")
+    }
+    fn draw_overlays(&self, _: Rect) {
+        self.overlays.set(self.overlays.get() + 1)
+    }
+    fn has_pending_render(&self) -> bool {
+        self.dirty_rects[0] != Rect::EMPTY
+    }
+}
+#[test]
+fn queued_damage_survives_presentation_and_source_detach() {
+    let mut worker = start();
+    worker.attach(42, wire::VERSION).unwrap();
+    let area = Rect {
+        y: 0,
+        width: 512,
+        height: 256,
+    };
+    let mut pixels = vec![1u32; 512 * 256];
+    let canvas = Canvas {
+        vulkan: Some(worker),
+        destination: Plane {
+            address: pixels.as_mut_ptr() as Word,
+            pitch: 512 * 4,
+        },
+    };
+    let mut c = Compositor {
+        framebuffer: canvas,
+        windows: [Window {
+            used: true,
+            visible: true,
+            opacity: 127,
+            local_fb: 1,
+            area,
+        }],
+        frame: composition::Frame::new(),
+        dirty_rects: [Rect::EMPTY; 2],
+        presents: Vec::new(),
+        overlays: std::cell::Cell::new(0),
+    };
+    c.frame.begin(&[area], Some(11));
+    assert!(!c.resume_frame());
+    assert!(pixels.iter().all(|&p| p == 1));
+    let later = Rect {
+        y: 9,
+        width: 13,
+        height: 10,
+    };
+    c.dirty_rects[0] = later;
+    assert!(!c.resume_frame());
+    assert!(!c.resume_frame());
+    assert!(c.presents.is_empty());
+    assert!(c.resume_frame());
+    assert_eq!(c.presents, [area]);
+    assert_eq!(c.dirty_rects[0], later);
+    assert_eq!(c.overlays.get(), 3);
+    assert!(pixels.iter().all(|&p| p == 4));
+}

@@ -2743,3 +2743,67 @@ at four, including first use. 64 draw/compute frames took 139.244 and
 278.004 ms. All four swapchain releases and independent Honoka screen
 checks passed per run. Both devices reported llvmpipe, type CPU.
 These are client tests. The Honoka process still used its CPU compositor.
+
+## Honoka Vulkan integration trials
+
+First opt-in experiment launched the native compositor via exec and
+bound a 512 KiB mailbox exclusively to the resulting PID. 92 host
+tests passed, including the timeout path. One vCPU composited 72
+shell tiles at opacity 224. During concurrent SPAWN_LINUX, between
+creation of the Linux process and its stack initialization, Honoka
+had to time out and finish on the CPU. A graphics session asks
+Honoka to create a window while the compositor needs that same
+supervisor to service Venus. The later four swapchain commits and
+triangle capture passed via CPU composition. On four vCPUs, serial
+interleaving hid shell readiness. An idle native renderer exited
+after its original 30 s poll deadline, and the next command failed.
+Change composition to resume through the ordinary service loop and
+check native owner liveness on idle timeout. No A9N changes.
+
+Resuming at the regular notification loop fixed concurrent launch on
+one vCPU. The compositor passed 64 tiles before the application, with
+no timeout through its four releases and independent display capture.
+On four vCPUs the renderer stayed alive beyond 30 seconds but the
+shell never ran the typed command. The screen capture shows an empty
+Alter window above the shell. The default graphics setup allocated
+fb0, input and focus for every renderer even when all WSI was owned by
+the native launcher. Use a render-only graphics session for these
+launches and reject framebuffer or input access in that session.
+
+The render-only launch flag reserves a graphics session without a
+window, keyboard, mouse, or virtual framebuffer. Native Venus and
+WebGPU request it unless the user explicitly requested a framebuffer.
+Ordinary Linux graphics sessions keep their existing display behavior.
+The desktop build opts in by selecting a trusted renderer ICD as
+described in the Honoka README. The compositor stages only the top
+intersecting translucent client, an established packed RGB format, and
+at most 65528 pixels per job. A new damage list accumulates while
+the snapshot is processed. The child sees no display or client mappings.
+The application can resize or detach during compute.
+
+662 tests passed in 14 host suites. The worker liveness tests also
+exercise an exited owner. The four-vCPU render-only test restored shell
+input. A follow-up query initially timed out because closing the WSI
+window clears focus. PS/2 relative events in small increments restored
+focus reliably. Another one-vCPU run interleaved both process launch
+records into the shell readiness tag. The bounded serial matcher now
+accepts this recorded interleaving. In the repeated four-vCPU KVM run
+the Vulkan triangle passed independent scanout verification with four
+image commits. Honoka completed 167 additional tiles (2686312 pixels)
+between successive counter samples. The renderer reported Vulkan
+device type 4, vendor 0x10005 (Mesa software rendering).
+
+With one vCPU and a 31 s pause in injected input, the native application
+again completed all draws and presentations. Honoka counters increased
+from 48 to 276 tiles and 589536 to 3745056 pixels, with no worker failure.
+The shell may repaint while no keys are being sent. This checks the
+long-lived desktop, independently of the native idle ownership tests.
+
+With `--profile-composition` the shell accepts the same sequence at
+100 ms per keystroke, with the same CPU affinity and VirtIO settings as
+the transfer runs. On the first Vulkan desktop image both runs reported
+104 frames and local clocks. Mean / maximum composition time in ms was
+1.129 / 7.268 on one vCPU and 3.656 / 19.251 on four. Presentation means
+were 0.313 / 0.535 ms. Composition includes time awaiting the worker and
+any service requests handled in that interval. Repeated 662 host tests
+after preserving explicitly requested native framebuffer sizes.

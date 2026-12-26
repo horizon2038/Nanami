@@ -1,6 +1,10 @@
 #include "storage.h"
 #include "compose.h"
 
+uint64_t nn_venus_compositor_device(const struct nn_venus_device *session) {
+    return ((uint64_t)session->properties->deviceType << 32) | session->properties->vendorID;
+}
+
 struct nn_venus_compositor {
     struct platform *platform;
     VkCommandBuffer command;

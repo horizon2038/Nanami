@@ -10,6 +10,7 @@ pub struct Launch {
     pub graphics: bool,
     pub native_vulkan: bool,
     pub native_webgpu: bool,
+    pub compositor: bool,
     pub framebuffer_size: Option<FramebufferSize>,
     pub os: AlterOs,
     pub first_arg: usize,
@@ -46,6 +47,7 @@ pub fn parse_cli<'a>(argc: usize, arg: impl Fn(usize) -> Option<&'a [u8]>) -> Re
     let mut graphics = false;
     let mut native_vulkan = false;
     let mut native_webgpu = false;
+    let mut compositor = false;
     let mut framebuffer_size = None;
     let mut os = AlterOs::Linux;
     while index < argc {
@@ -55,6 +57,7 @@ pub fn parse_cli<'a>(argc: usize, arg: impl Fn(usize) -> Option<&'a [u8]>) -> Re
             b"-g" | b"--graphics" => graphics = true,
             b"--native-vulkan" => native_vulkan = true,
             b"--native-webgpu" => native_webgpu = true,
+            b"--honoka-compositor" => compositor = true,
             b"--mode" => {
                 if mode.is_some() {
                     return Err(());
@@ -96,9 +99,10 @@ pub fn parse_cli<'a>(argc: usize, arg: impl Fn(usize) -> Option<&'a [u8]>) -> Re
     }
     if index >= argc
         || argc - index > ALTER_LAUNCH_MAX_ARGS
-        || (native_vulkan && native_webgpu)
-        || ((native_vulkan || native_webgpu) && (!graphics || !matches!(os, AlterOs::Linux)))
-        || (framebuffer_size.is_some() && !graphics)
+        || (native_vulkan as u8 + native_webgpu as u8 + compositor as u8 > 1)
+        || ((native_vulkan || native_webgpu || compositor)
+            && (!graphics || !matches!(os, AlterOs::Linux)))
+        || (framebuffer_size.is_some() && (!graphics || compositor))
         || (mode.is_some() && !matches!(os, AlterOs::Linux))
     {
         return Err(());
@@ -110,6 +114,7 @@ pub fn parse_cli<'a>(argc: usize, arg: impl Fn(usize) -> Option<&'a [u8]>) -> Re
         graphics,
         native_vulkan,
         native_webgpu,
+        compositor,
         framebuffer_size,
         os,
         first_arg: index,

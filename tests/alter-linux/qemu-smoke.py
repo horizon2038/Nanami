@@ -46,6 +46,8 @@ parser.add_argument("--venus-profile", action="store_true",
 parser.add_argument("--lp-threads", type=int,
                     help="override Lavapipe thread count for a --venus-profile run")
 presentation = parser.add_mutually_exclusive_group()
+presentation.add_argument("--vulkan-dri3", dest="vulkan_output", action="store_const", const="dri3",
+                         help="check DRI3 Open, PRIME pixmap roundtrip and X11 Present")
 presentation.add_argument("--vulkan-x11", dest="vulkan_output", action="store_const", const="x11",
                          help="start Xorg and check an XCB swapchain through virtual KMS")
 presentation.add_argument("--vulkan-swapchain", dest="vulkan_output", action="store_const", const="swap",
@@ -101,6 +103,8 @@ if args.lp_threads is not None and (not args.venus_profile or args.lp_threads < 
 if args.graphics and not args.program:
     parser.error("--graphics requires --program")
 output = args.vulkan_output
+if output == "dri3" and not args.venus_drm:
+    parser.error("--vulkan-dri3 requires --venus-drm")
 if output == "x11" and args.venus_vtest:
     parser.error("--vulkan-x11 supports direct or DRM clients")
 if output or venus_test:
@@ -416,7 +420,7 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 # The final name and thread group may arrive in a later
                 # serial read than the exit status. Await the whole record.
                 return re.search(r"exit pid=" + spawned[1] + r" syscall=\d+ status=(\d+)[^\n]*\n", text)
-            if output in ("kms", "gbm", "x11"):
+            if output in ("kms", "gbm", "x11", "dri3"):
                 screenshot = logs / "triangle.ppm"
                 def verify_frame(text):
                     if guest_exit(text):
@@ -433,7 +437,7 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 client = {"vulkan": "vk-check", "info": "vulkaninfo", "zink": "gl-check"}[venus_test or "vulkan"]
                 run = serial.read_text(errors="replace")[start:]
                 # xinit can return success even if the server aborted on teardown.
-                required = (client, "Xorg", "xinit") if output == "x11" else (client,)
+                required = (client, "Xorg", "xinit") if output in ("x11", "dri3") else (client,)
                 for image in required:
                     if not re.search(
                         r'exit pid=(\d+) syscall=\d+ status=0 [^\n]*tgid=\1 image="' + re.escape(image) + '"', run

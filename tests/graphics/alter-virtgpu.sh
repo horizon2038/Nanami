@@ -18,7 +18,7 @@ if [ "${1:-}" = profile ]; then
     shift
     export NANAMI_VENUS_PROFILE=1
     case "${1:-}" in
-        ''|zink|kms|gbm|swap|x11|info) ;;
+        ''|zink|kms|gbm|swap|x11|dri3|info) ;;
         *[!0-9]*) exit 2 ;;
         *) export LP_NUM_THREADS="$1"; shift ;;
     esac
@@ -28,7 +28,7 @@ case "${1:-}" in
     zink)
         export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink LIBGL_ALWAYS_SOFTWARE=1
         set -- gl-check venus-lvp ;;
-    x11) set -- /bin/busybox sh /bin/alter-xorg.sh venus-lvp ;;
+    x11|dri3) set -- /bin/busybox sh /bin/alter-xorg.sh venus-lvp "$1" ;;
     kms|gbm|swap|'') set -- vk-check venus-lvp "$@" ;;
     *) exit 2 ;;
 esac

@@ -118,6 +118,7 @@ enum LinuxFileKind {
     SignalFd,
     MemoryFile,
     DmaBuf,
+    Drm,
     DrmSync,
     DrmFence,
     IoUring,
@@ -517,7 +518,7 @@ mod descriptors {
     use super::*;
     pub(super) fn release_file_description(r: &mut Runtime, file: LinuxFile) {
         r.released.push(file);
-        if matches!(file.kind, LinuxFileKind::EventFd | LinuxFileKind::PidFd | LinuxFileKind::DmaBuf) {
+        if matches!(file.kind, LinuxFileKind::EventFd | LinuxFileKind::PidFd | LinuxFileKind::DmaBuf | LinuxFileKind::Drm) {
             eventfd::release(r, file);
         }
     }
@@ -1842,6 +1843,45 @@ fn pidfd_rights_survive_sender_close_and_keep_the_same_process_reference() {
     assert!(matches!(runtime.poll_objects.get(id), Some(poll_objects::Object::PidFd(reference)) if reference.pid == 123));
     close_linux_fd(&mut runtime, 10, received).unwrap();
     assert!(runtime.poll_objects.get(id).is_none());
+}
+#[test]
+fn dri3_can_transfer_only_render_nodes_and_retains_the_open_description() {
+    use poll_objects::{drm::Device, virtgpu::Render, Object};
+    let mut r = Runtime::new();
+    let [tx, rx] = pair(&mut r, 1);
+    for master in [false, true] {
+        let card = eventfd::allocate(&mut r, 10, LinuxFileKind::Drm, Object::Drm(Device::new(10, master)), 0).unwrap();
+        assert_eq!(send_rights(&mut r, tx, &[card as i32], b"x"),
+            EmulationAction::Return(-(EOPNOTSUPP as isize)));
+        close_linux_fd(&mut r, 10, card).unwrap();
+    }
+    let mut render = Device::new(10, false);
+    render.render = Some(Box::new(Render {
+        broker: Default::default(),
+        context: 0,
+        rings: 0,
+        resources: Default::default(),
+        lost: Default::default(),
+    }));
+    let fd = eventfd::allocate(&mut r, 10, LinuxFileKind::Drm, Object::Drm(render), 0).unwrap();
+    let id = r.linux_file(10, fd).unwrap().resource;
+    assert_eq!(send_rights(&mut r, tx, &[fd as i32], b"r"), EmulationAction::Return(1));
+    close_linux_fd(&mut r, 10, fd).unwrap();
+    let mut payload = [0; 1];
+    let mut control = [0; 24];
+    let mut iov = [Iov { pointer: payload.as_mut_ptr() as Word, len: payload.len() }];
+    let mut message = header(&mut iov, &mut control);
+    assert_eq!(call(&mut r, 10, SYS_RECVMSG,
+        [rx as Word, &mut message as *mut _ as Word, MSG_CMSG_CLOEXEC, 0, 0, 0]),
+        EmulationAction::Return(1));
+    assert_eq!(payload, *b"r");
+    let received = i32::from_ne_bytes(control[16..20].try_into().unwrap()) as Word;
+    let file = r.linux_file(10, received).unwrap();
+    assert_eq!((file.kind, file.resource, file.flags & LINUX_FD_CLOEXEC),
+        (LinuxFileKind::Drm, id, LINUX_FD_CLOEXEC));
+    assert!(matches!(r.poll_objects.get(id), Some(Object::Drm(device)) if device.render.is_some()));
+    close_linux_fd(&mut r, 10, received).unwrap();
+    assert!(r.poll_objects.get(id).is_none());
 }
 #[test]
 fn dma_buf_rights_retain_the_export_window_across_sender_close() {

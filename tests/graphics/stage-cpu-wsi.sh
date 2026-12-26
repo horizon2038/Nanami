@@ -7,6 +7,10 @@ so=$dir/libvulkan_virtio.so
 dest=$root/usr/lib/nanami/venus
 mkdir -p "$dest"
 cp -L "$so" "$dest/"
+so=$dest/libvulkan_virtio.so
+if readelf -d "$so" | grep -E 'RPATH|RUNPATH' >/dev/null; then
+    chrpath -d "$so"
+fi
 python3 - "$dir/virtio_icd.x86_64.json" "$dest/icd.json" <<'PY'
 import json
 from pathlib import Path

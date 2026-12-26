@@ -741,3 +741,28 @@ and software XCB path. This does not exercise hardware scanout or DRI3.
 
 After the line-completion fix, the one-vCPU direct Xorg smoke test
 passed again. Both signal and event workloads also passed at four vCPUs.
+
+### DRI3 and Present
+
+First 1-vCPU integration boot passed. The DDX returned a fresh VirtGPU
+render node over SCM_RIGHTS. The x86-64 client exported coherent PRIME
+storage, closed its donor card, imported the buffer as an X pixmap, and
+wrote the checked Venus draw through a descriptor returned by Xorg. The
+original mapping saw identical bytes. With all client mappings and fds
+closed, the X server copied the pixmap, sent Present CompleteNotify and
+IdleNotify, and the independent Honoka pixel test passed. This initial
+build replaced the test tree's modules, and Meson placed local sysroot
+paths in RUNPATH. Use isolated modules and remove build paths in staging.
+
+The checked upstream Xorg 21.1.22 archive, local DDX and separate module
+path passed at both CPU counts. Four negative cases covered a read-only
+import, pitch too small, allocation too short and a nonzero offset.
+Mean Present copy completion plus idle notification was 1299.57 µs
+on one vCPU and 747.00 µs on four. This is a single 64-request sample
+after one warmup using the same pixmap. Each request includes a checked
+XCB round trip. The test independently checks that the render node cannot
+take master. The UNIX socket suite passed 86 tests including refusal of
+both master and non-master display card transfer.
+
+The distribution DDX and private CPU-WSI Venus client still passed the
+four-vCPU XCB regression with the optional DRI3 files installed.

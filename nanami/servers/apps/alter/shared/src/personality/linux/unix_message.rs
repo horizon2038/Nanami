@@ -358,6 +358,13 @@ fn rights(runtime: &mut Runtime, pid: Word, message: &Message) -> Result<Vec<Lin
                 // identity from the calling process; legacy Internet sockets keep
                 // mutable bind/status metadata in the descriptor itself.
                 if !file.has_posix_backend()
+                    // DRI3 opens a fresh render node for its client. A card
+                    // can become DRM master or own the session's renderer,
+                    // even when it is not the master at send time.
+                    && !(file.kind == LinuxFileKind::Drm
+                        && matches!(runtime.poll_objects.get(file.resource),
+                            Some(crate::state::poll_objects::Object::Drm(device))
+                                if device.render.is_some() && !device.master && device.broker.is_none()))
                     && !(file.kind == LinuxFileKind::VirtualFile
                         && transferable_virtual_file(runtime, pid, file.resource))
                     && !matches!(

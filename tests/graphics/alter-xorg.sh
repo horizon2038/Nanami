@@ -9,6 +9,10 @@ case "${1:-lvp}" in
     venus-lvp) test -n "${VK_DRIVER_FILES:-}" ;;
     *) exit 2 ;;
 esac
-set -- /bin/vk-check "${1:-lvp}" x11
+config=/etc/X11/xorg-nanami.conf
+if [ "${2:-}" = dri3 ]; then
+    config=/etc/X11/xorg-nanami-dri3.conf
+fi
+set -- /bin/vk-check "${1:-lvp}" "${2:-x11}"
 exec /usr/bin/xinit "$@" -- /usr/lib/xorg/Xorg :0 -nolisten tcp -noreset -keeptty -dumbSched \
-    -config /etc/X11/xorg-nanami.conf -logfile /tmp/Xorg.0.log
+    -config "$config" -logfile /tmp/Xorg.0.log

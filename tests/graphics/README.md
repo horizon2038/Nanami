@@ -206,3 +206,42 @@ In the Venus case the renderer registers before launching xinit. That
 leaves the session card available to the Xorg modesetting driver. This
 XCB path exercises software WSI. DRI3 and hardware acceleration need
 separate checks.
+
+## DRI3 and Present
+
+The Vulkan fixture also links libxcb-dri3 and libxcb-present. Build the
+optional Xorg modesetting driver from a matching 21.1.22 source archive.
+Use Meson, Ninja, patch and the X server build dependencies including
+xorgproto, libdrm, xtrans, pixman, libxkbfile, libxfont2, libpciaccess,
+libxshmfence and OpenSSL development files. For private build sysroots
+install chrpath so staging can strip host paths from the DDX and Venus ICD.
+
+```sh
+bash thirdparty/xorg/build.sh xorg-server_21.1.22.orig.tar.gz out/xorg-ddx
+bash tests/graphics/stage-dri3.sh out/lvp-root out/xorg-ddx/build
+```
+
+This adds a separate module directory and Xorg configuration. After
+rebuilding the root and disk image, run the DRI3 test with the stock
+Venus Vulkan ICD and the registered renderer.
+
+```sh
+for smp in 1 4; do
+  python3 tests/alter-linux/qemu-smoke.py --image out/lvp.img --accel kvm \
+    --gpu virtio --smp "$smp" --venus-drm --vulkan-dri3
+done
+```
+
+The client requests a render node via DRI3 Open and checks its driver
+and inability to become DRM master. It rejects read-only, short-pitch,
+oversized and offset imports. It writes a checked BGRA8 Vulkan readback
+through the re-exported pixmap, closes all client handles and checks
+Present complete and idle events on a mapped window. The timed loop
+reuses the same pixmap. It measures serialized X11 Present copy and
+event round trips, independent of Vulkan draw time and physical scanout.
+
+Only coherent, writable, single-plane linear XRGB8888 and ARGB8888
+imports and their re-export are supported. Other pixmaps stay with fb.
+No glamor, hardware flips, implicit device fencing or arbitrary DMA-BUF
+layout support is implied. The regular Xorg fixture keeps the distribution
+driver and remains available without the DRI3 module.

@@ -14,6 +14,7 @@
 #include "wsi.h"
 
 enum { SIDE = 256, BYTES = SIDE * SIDE * 4, FRAMES = 64 };
+void present_dri3(const uint32_t *pixels, uint32_t side);
 void present_kms(const uint32_t *pixels, uint32_t side, int use_gbm);
 static VkDevice device;
 static VkPhysicalDeviceMemoryProperties memory;
@@ -191,12 +192,13 @@ static VkPhysicalDevice select_device(VkInstance instance, const char *target) {
 }
 
 int main(int argc, char **argv) {
+    int dri3 = argc == 3 && !strcmp(argv[2], "dri3");
     int x11 = argc == 3 && !strcmp(argv[2], "x11");
     int swap = x11 || (argc == 3 && !strcmp(argv[2], "swap"));
     int gbm = argc == 3 && !strcmp(argv[2], "gbm");
     int kms = argc == 3 && !strcmp(argv[2], "kms");
-    if (argc != 2 && !swap && !kms && !gbm) {
-        fprintf(stderr, "Usage: %s lvp|venus-lvp|intel|venus-intel [kms|gbm|swap|x11]\n", argv[0]);
+    if (argc != 2 && !swap && !kms && !gbm && !dri3) {
+        fprintf(stderr, "Usage: %s lvp|venus-lvp|intel|venus-intel [kms|gbm|swap|x11|dri3]\n", argv[0]);
         return 2;
     }
     uint64_t start = now_ns();
@@ -239,7 +241,7 @@ int main(int argc, char **argv) {
     VK(vkMapMemory(device, host, 0, BYTES, 0, &mapping));
 
     struct swapchain chain = {0};
-    VkFormat format = x11 ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
+    VkFormat format = (x11 || dri3) ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
     VkImage offscreen = VK_NULL_HANDLE;
     VkDeviceMemory storage = VK_NULL_HANDLE;
     if (swap) {
@@ -437,6 +439,7 @@ int main(int argc, char **argv) {
                x11 ? "XCB" : "Headless", count, acquire_ns / FRAMES, present_ns / FRAMES);
     }
     if (x11) sleep(5); // Leave the window mapped for the independent QEMU pixel check.
+    if (dri3) present_dri3(mapping, SIDE);
     if (kms || gbm) {
         present_kms(mapping, SIDE, gbm);
     }

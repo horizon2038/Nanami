@@ -132,8 +132,12 @@ With the worker installed, use `--venus-drm sync` instead of
 `--graphics --program sync-check`. This checks an actual VirtGPU
 ring-zero output fence, import and a second submission chained via
 both its input FD and input syncobj. Check input RESET and completion
-of the output FD and syncobj, re-export and poll after destruction. Build
-sync-check with the Linux drm.h and virtgpu_drm.h UAPI headers.
+of the output FD and syncobj, re-export and poll after destruction.
+The same run chains two additional control fences at 64-bit points,
+queries the last submitted value, transfers a prefix to another object
+and exchanges a point-specific sync_file across handle destruction.
+Build sync-check with recent Linux drm.h and virtgpu_drm.h UAPI headers
+including DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_TIMELINE.
 
 For the normal libdrm path, add the [session worker](../../thirdparty/venus/README.md)
 and use `--venus-drm` in place of `--venus-vtest`. The two modes are

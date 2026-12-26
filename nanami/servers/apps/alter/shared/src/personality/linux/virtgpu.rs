@@ -3,6 +3,7 @@
 use super::*;
 use crate::state::poll_objects::{
     drm::{Buffer, Device},
+    syncobj::Snapshot,
     virtgpu::*,
     DmaBuf, Object,
 };
@@ -357,7 +358,7 @@ fn enqueue(
                 r,
                 pid,
                 LinuxFileKind::DrmFence,
-                Object::DrmFence(fence.clone()),
+                Object::DrmFence(Snapshot::Single(fence.clone())),
                 LINUX_O_CLOEXEC,
             )?;
             if let Err(error) = copyout_owned(r, pid, address, &(fd as u32).to_le_bytes()) {

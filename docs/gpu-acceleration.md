@@ -1297,8 +1297,8 @@ the fence at export time. A submitted fence is immediately available but
 a completion wait pins it until retirement. VirtGPU callbacks wake parked
 syncobj consumers when present. The same Rc backs re-exported descriptors
 and pending waits. Closing, resetting or replacing the source cannot
-redirect an existing wait. Point-specific sync_file transfers and fence
-chains are still outside this subset.
+redirect an existing wait. The Linux timeline extension below adds point-specific
+sync_file transfers and fence chains.
 
 The seven Linux host suites passed 455 tests, including reset during
 a pending wait, invalid descriptor types, wait availability and FD
@@ -1339,7 +1339,7 @@ the supervisor. A pending input makes a queued job ineligible. Keep
 context order including destruction and allow a different context
 to dispatch. Poll and RECEIVE share one eligibility check. The worker
 never receives a guest FD number. One completion can satisfy multiple
-binary syncobjs and a sync_file. Output timeline chains are unsupported.
+binary syncobjs and a sync_file. The initial version supported only binary outputs.
 
 Host regression passed 457 tests. The KVM worker test passed on one and
 four vCPUs with chained control fences, input reset, exported output
@@ -1513,3 +1513,37 @@ One four-vCPU retry followed a firmware-only timeout. The private
 runs recorded 31 and 38 direct wakes respectively, plus one protocol
 notification on four vCPUs. The forced exit can race natural completion,
 so it does not establish that an in-flight hardware command was aborted.
+
+### Linux timeline synchronization
+
+Follow [DRM syncobj wait and queue semantics](https://docs.kernel.org/gpu/drm-mm.html#drm-sync-objects)
+and the [VirtGPU submission interface](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/virtio/virtgpu_submit.c).
+An output with point zero replaces the binary fence. Positive outputs
+append to the timeline and must increase. One worker callback can
+complete several distinct output handles. Only a contiguous prefix of
+signaled submissions advances the completed value. LAST_SUBMITTED and
+WAIT_AVAILABLE can observe a later point before it completes.
+A sparse target selects the first covering point and its predecessors.
+
+Transfer, sync_file export and queued input dependencies capture
+immutable sets of producer completion cells. Neither later submissions
+nor handle resets can redirect those waits. Keep single cells inline
+and flatten composite references to avoid recursive chains or reference
+cycles. Cap outstanding cells on a timeline at the worker queue bound.
+Validate and reserve before changing any client-visible state. Reject
+ambiguous multiple timeline outputs for the same object in one call.
+The immediate TRANSFER operation accepts zero flags. It does not park
+for an as-yet-unsubmitted source.
+
+Seven Linux host suites passed 463 tests. New cases cover reversed
+callback order on separate rings, values above 32 bits, gaps, input
+dependencies independent of later submissions, sync_file imports,
+point transfers, pinned waits across reset and source destruction.
+
+KVM at one and four vCPUs passed four VirtGPU control submissions,
+LAST_SUBMITTED, TRANSFER, point-specific import and export, and a wait
+on point 22 covered by point 23. The one-vCPU trace confirmed the
+worker callbacks and client ioctls. The plain sync-check regressions
+passed on legacy framebuffer (1 vCPU) and VirtIO (4 vCPUs) after the
+first regression command terminated before entering the fixture.
+These are control fences, distinct from Vulkan timeline semaphores.

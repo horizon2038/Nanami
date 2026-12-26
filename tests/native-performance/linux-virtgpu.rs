@@ -531,3 +531,72 @@ fn last_render_close_stops_live_rings_before_releasing_their_blobs() {
     }
     assert_eq!(call(&mut r, worker, RECEIVE, &mut request), Err(EAGAIN));
 }
+
+#[test]
+fn timeline_exec_waits_for_the_prefix_and_keeps_submitted_and_completed_points_distinct() {
+    use drm_sync_tests::{create, ioctl};
+    let mut r = runtime();
+    let (worker, client) = setup_abi(&mut r, 2);
+    let handle = create(&mut r, client, false);
+    let high = (1u64 << 40) + 9;
+    let query = |r: &mut Runtime, flag: u64| {
+        let mut value = u64::MAX;
+        let mut args = [
+            (&raw const handle) as u64,
+            (&raw mut value) as u64,
+            1 | flag << 32,
+        ];
+        ioctl(r, client, 0xcb, &mut args).unwrap();
+        value
+    };
+    let mut tokens = [0; 3];
+    for (index, point) in [5, high, high + 7].into_iter().enumerate() {
+        let output = [handle as u64, point];
+        let mut submit = [
+            4,
+            0,
+            0,
+            0,
+            (16 << 32) | index as u64,
+            1 << 32,
+            0,
+            output.as_ptr() as u64,
+        ];
+        call(&mut r, client, EXEC, &mut submit).unwrap();
+        let mut request = [0; 6];
+        call(&mut r, worker, RECEIVE, &mut request).unwrap();
+        tokens[index] = request[0];
+        assert_eq!(query(&mut r, 0), 0);
+        assert_eq!(query(&mut r, 1), point);
+        assert_eq!(call(&mut r, client, EXEC, &mut submit), Err(EINVAL));
+    }
+    let target = high - 1;
+    let mut wait = [
+        (&raw const handle) as u64,
+        (&raw const target) as u64,
+        0,
+        1,
+        0,
+    ];
+    assert_eq!(ioctl(&mut r, client, 0xca, &mut wait), Err(62));
+    wait[3] |= 4 << 32;
+    assert_eq!(ioctl(&mut r, client, 0xca, &mut wait), Ok(Some(0)));
+
+    // A later completion must not release a gap in the chain.
+    call(&mut r, worker, COMPLETE, &mut [tokens[1], 0]).unwrap();
+    assert_eq!(query(&mut r, 0), 0);
+    let input = [handle as u64, target];
+    let mut chained = [4, 0, 0, 0, 16 << 32, 1, input.as_ptr() as u64, 0];
+    call(&mut r, client, EXEC, &mut chained).unwrap();
+    let mut job = [0; 6];
+    assert_eq!(call(&mut r, worker, RECEIVE, &mut job), Err(EAGAIN));
+    call(&mut r, worker, COMPLETE, &mut [tokens[0], 0]).unwrap();
+    assert_eq!(query(&mut r, 0), high);
+    assert_eq!(query(&mut r, 1), high + 7);
+    // The chained submit requested only the prefix. The third point
+    // remains outstanding while the worker starts that submission.
+    call(&mut r, worker, RECEIVE, &mut job).unwrap();
+    assert_eq!(job[3] as u32, 3);
+    call(&mut r, worker, COMPLETE, &mut [tokens[2], 0]).unwrap();
+    assert_eq!(query(&mut r, 0), high + 7);
+}

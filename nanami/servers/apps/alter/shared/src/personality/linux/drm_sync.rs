@@ -4,12 +4,12 @@
 use super::*;
 use crate::state::poll_objects::{
     drm::{Device, SyncObject, SyncState, SyncWait, WaitPoint},
-    virtgpu::Fence,
+    syncobj::Snapshot,
     Object,
 };
 use crate::state::readiness::{PollFd, ReadinessWait, READY_DRM_SYNC};
 use alloc::vec::Vec;
-use core::cell::{Cell, RefCell};
+use core::cell::RefCell;
 
 const LIMIT: usize = 256;
 const ETIME: i32 = 62;
@@ -18,7 +18,7 @@ const FOR_SUBMIT: u32 = 2;
 const AVAILABLE: u32 = 4;
 
 pub(super) fn is_request(request: Word) -> bool {
-    matches!(request & 0xffff, 0x64bf..=0x64c5 | 0x64ca | 0x64cb | 0x64cd)
+    matches!(request & 0xffff, 0x64bf..=0x64c5 | 0x64ca..=0x64cd)
 }
 
 fn u32_at(bytes: &[u8], offset: usize) -> u32 {
@@ -85,6 +85,7 @@ pub(super) fn ioctl(
                 | (0xc4 | 0xc5, 16)
                 | (0xca, 40 | 48)
                 | (0xcb | 0xcd, 24)
+                | (0xcc, 32)
         )
     {
         return Err(ENOTTY);
@@ -103,11 +104,7 @@ pub(super) fn ioctl(
                 pid,
                 id,
                 address,
-                SyncObject::new(RefCell::new(if flags == 1 {
-                    SyncState::Complete(0)
-                } else {
-                    SyncState::Empty
-                })),
+                SyncObject::new(RefCell::new(SyncState::new(flags == 1))),
             )?;
         }
         0xc0 => {
@@ -125,20 +122,20 @@ pub(super) fn ioctl(
             if u32_at(&input, 12) != 0 {
                 return Err(EINVAL);
             }
-            // Binary sync_file and opaque handles have different
-            // lifetimes. Point-specific import needs a timeline chain.
-            if flags & !1 != 0 {
+            // A sync_file captures the prefix up to a point. Opaque fds
+            // continue to refer to the live timeline across submissions.
+            if flags != 0 && flags != 1 && !(flags == 3 && bytes == 24) {
                 return Err(EINVAL);
             }
+            if flags == 0 && u64_at(&input, 16) != 0 {
+                return Err(EINVAL);
+            }
+            let point = if flags == 3 { u64_at(&input, 16) } else { 0 };
             if number == 0xc1 {
                 let sync = lookup(r, id, handle)?;
                 let target = address.checked_add(8).ok_or(EFAULT)?;
-                let (kind, object) = if flags == 1 {
-                    let fence = match &*sync.borrow() {
-                        SyncState::Empty => return Err(EINVAL),
-                        SyncState::Complete(_) => Fence::new(Cell::new(Some(0))),
-                        SyncState::Submitted(fence) => fence.clone(),
-                    };
+                let (kind, object) = if flags & 1 != 0 {
+                    let fence = sync.borrow_mut().snapshot(point).ok_or(EINVAL)?;
                     (LinuxFileKind::DrmFence, Object::DrmFence(fence))
                 } else {
                     (LinuxFileKind::DrmSync, Object::DrmSync(sync))
@@ -150,14 +147,15 @@ pub(super) fn ioctl(
                 }
             } else {
                 let fd = r.linux_file(pid, u32_at(&input, 8) as Word).ok_or(EBADF)?;
-                if flags == 1 {
+                if flags & 1 != 0 {
                     let fence = match r.poll_objects.get(fd.resource) {
                         Some(Object::DrmFence(fence)) if fd.kind == LinuxFileKind::DrmFence => {
                             fence.clone()
                         }
                         _ => return Err(EINVAL),
                     };
-                    *lookup(r, id, handle)?.borrow_mut() = SyncState::Submitted(fence);
+                    let dest = lookup(r, id, handle)?;
+                    store_fence(&dest, point, fence)?;
                     r.readiness_changes |= READY_DRM_SYNC;
                     return Ok(Some(0));
                 }
@@ -170,9 +168,36 @@ pub(super) fn ioctl(
                 publish(r, pid, id, address, sync)?;
             }
         }
+        0xcc => {
+            if u32_at(&input, 24) != 0 || u32_at(&input, 28) != 0 {
+                return Err(EINVAL);
+            }
+            let src = lookup(r, id, handle)?;
+            let dest = lookup(r, id, u32_at(&input, 4))?;
+            let fence = src.borrow_mut().snapshot(u64_at(&input, 8)).ok_or(EINVAL)?;
+            store_fence(&dest, u64_at(&input, 16), fence)?;
+            r.readiness_changes |= READY_DRM_SYNC;
+        }
         _ => return array(r, pid, ctx, id, number, &input),
     }
     Ok(Some(0))
+}
+
+pub(super) fn prepare(sync: &SyncObject, point: u64, width: usize) -> Result<(), i32> {
+    let mut state = sync.borrow_mut();
+    if point != 0 && state.last().is_some_and(|last| last >= point) {
+        return Err(EINVAL);
+    }
+    if !state.reserve(point, width) {
+        return Err(ENOMEM);
+    }
+    Ok(())
+}
+
+fn store_fence(sync: &SyncObject, point: u64, fence: Snapshot) -> Result<(), i32> {
+    prepare(sync, point, fence.width())?;
+    sync.borrow_mut().publish(point, fence);
+    Ok(())
 }
 
 fn array(
@@ -219,9 +244,11 @@ fn array(
         let sync = lookup(r, id, u32_at(&handles, i * 4))?;
         let value = if timeline { u64_at(&values, i * 8) } else { 0 };
         if number == 0xcb {
-            let point = match &*sync.borrow() {
-                SyncState::Complete(point) => *point,
-                _ => 0,
+            let mut state = sync.borrow_mut();
+            let point = if flags == 1 {
+                state.last().unwrap_or(0)
+            } else {
+                state.current()
             };
             values[i * 8..][..8].copy_from_slice(&point.to_le_bytes());
         }
@@ -248,17 +275,24 @@ fn array(
         }
         return start_wait(r, pid, ctx, pending, u64_at(input, header) as i64);
     } else {
+        if number != 0xc4 {
+            for (index, point) in points.iter().enumerate() {
+                if points[..index].iter().any(|earlier| {
+                    (earlier.target != 0 || point.target != 0)
+                        && SyncObject::ptr_eq(&earlier.sync, &point.sync)
+                }) {
+                    return Err(EINVAL);
+                }
+                prepare(&point.sync, point.target, 1)?;
+            }
+        }
         for point in points {
             let mut state = point.sync.borrow_mut();
-            *state = match number {
-                0xc4 => SyncState::Empty,
-                0xc5 => SyncState::Complete(0),
-                0xcd => SyncState::Complete(match *state {
-                    SyncState::Complete(current) => current.max(point.target),
-                    _ => point.target,
-                }),
-                _ => return Err(ENOTTY),
-            };
+            if number == 0xc4 {
+                state.reset();
+            } else {
+                state.publish(point.target, Snapshot::Ready(0));
+            }
         }
         r.readiness_changes |= READY_DRM_SYNC;
     }
@@ -266,29 +300,29 @@ fn array(
 }
 
 fn submitted(point: &WaitPoint) -> bool {
-    match &*point.sync.borrow() {
-        SyncState::Empty => false,
-        SyncState::Complete(value) => *value >= point.target,
-        SyncState::Submitted(_) => point.target == 0,
-    }
+    point
+        .sync
+        .borrow()
+        .last()
+        .is_some_and(|last| last >= point.target)
 }
 
 fn reached(point: &mut WaitPoint, available: bool) -> bool {
     if let Some(fence) = &point.pinned {
         return fence.get().is_some();
     }
-    if !submitted(point) {
+    if available {
+        return submitted(point);
+    }
+    // The wait keeps its prefix even if the object is reset or re-used.
+    let Some(fence) = point.sync.borrow_mut().snapshot(point.target) else {
         return false;
+    };
+    if fence.get().is_some() {
+        return true;
     }
-    // A wait binds to the submitted fence. Replacing the syncobj later
-    // cannot complete, cancel or redirect a wait already in progress.
-    if let SyncState::Submitted(fence) = &*point.sync.borrow() {
-        if !available && fence.get().is_none() {
-            point.pinned = Some(fence.clone());
-            return false;
-        }
-    }
-    true
+    point.pinned = Some(fence);
+    false
 }
 
 // Return a guest write only for WAIT_ANY. A reached point stays reached

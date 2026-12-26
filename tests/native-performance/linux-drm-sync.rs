@@ -6,7 +6,12 @@ fn open(r: &mut Runtime) -> Word {
     eventfd::allocate(r, 1, LinuxFileKind::Drm, drm, 0).unwrap()
 }
 
-fn ioctl(r: &mut Runtime, fd: Word, nr: Word, data: &mut [u64]) -> Result<Option<Word>, i32> {
+pub(super) fn ioctl(
+    r: &mut Runtime,
+    fd: Word,
+    nr: Word,
+    data: &mut [u64],
+) -> Result<Option<Word>, i32> {
     let code = 0xc0006400 | nr | (data.len() << 19);
     assert!(drm_sync::is_request(code));
     let ctx = LinuxSyscallContext {
@@ -16,7 +21,7 @@ fn ioctl(r: &mut Runtime, fd: Word, nr: Word, data: &mut [u64]) -> Result<Option
     drm_sync::ioctl(r, 1, ctx)
 }
 
-fn create(r: &mut Runtime, fd: Word, signaled: bool) -> u32 {
+pub(super) fn create(r: &mut Runtime, fd: Word, signaled: bool) -> u32 {
     let mut arg = [(signaled as u64) << 32];
     assert_eq!(ioctl(r, fd, 0xbf, &mut arg), Ok(Some(0)));
     arg[0] as u32
@@ -159,7 +164,7 @@ fn a_pending_sync_file_is_available_before_completion_and_waits_survive_replacem
         &mut r,
         1,
         LinuxFileKind::DrmFence,
-        poll_objects::Object::DrmFence(producer.clone()),
+        poll_objects::Object::DrmFence(poll_objects::syncobj::Snapshot::Single(producer.clone())),
         0,
     )
     .unwrap();
@@ -186,4 +191,60 @@ fn a_pending_sync_file_is_available_before_completion_and_waits_survive_replacem
     wake_readiness_waiters(&mut r, READY_DRM_SYNC);
     assert!(r.managed[0].readiness_wait.is_none());
     RETURNS.with_borrow(|v| assert_eq!(v.last().unwrap().1, 0));
+}
+
+#[test]
+fn transfer_and_sync_file_hold_a_timeline_prefix_through_reset_and_handle_close() {
+    use poll_objects::{syncobj::Snapshot, virtgpu::Fence, Object};
+    let mut r = runtime();
+    let fd = open(&mut r);
+    let src = create(&mut r, fd, false);
+    let dest = create(&mut r, fd, false);
+    let first = Fence::new(core::cell::Cell::new(None));
+    let second = Fence::new(core::cell::Cell::new(None));
+    let later = Fence::new(core::cell::Cell::new(None));
+    for (point, cell) in [(4, &first), (12, &second), (20, &later)] {
+        let snapshot = eventfd::allocate(
+            &mut r,
+            1,
+            LinuxFileKind::DrmFence,
+            Object::DrmFence(Snapshot::Single(cell.clone())),
+            0,
+        )
+        .unwrap();
+        let mut import = [src as u64 | (3 << 32), snapshot as u64, point];
+        ioctl(&mut r, fd, 0xc2, &mut import).unwrap();
+        close_linux_fd(&mut r, 1, snapshot).unwrap();
+    }
+    let mut transfer = [src as u64 | ((dest as u64) << 32), 21, 7, 0];
+    assert_eq!(ioctl(&mut r, fd, 0xcc, &mut transfer), Err(EINVAL));
+    transfer[1] = 9;
+    ioctl(&mut r, fd, 0xcc, &mut transfer).unwrap();
+    let mut export = [dest as u64 | (3 << 32), 0, 7];
+    ioctl(&mut r, fd, 0xc1, &mut export).unwrap();
+    let snapshot = export[1] as usize;
+    let file = r.files[snapshot];
+    let target = 7u64;
+    let mut wait = [
+        (&raw const dest) as u64,
+        (&raw const target) as u64,
+        i64::MAX as u64,
+        1,
+        0,
+    ];
+    assert_eq!(ioctl(&mut r, fd, 0xca, &mut wait), Ok(None));
+    ioctl(&mut r, fd, 0xc4, &mut [(&raw const dest) as u64, 1]).unwrap();
+    ioctl(&mut r, fd, 0xc0, &mut [src as u64]).unwrap();
+    second.set(Some(0));
+    wake_readiness_waiters(&mut r, READY_DRM_SYNC);
+    assert!(r.managed[0].readiness_wait.is_some());
+    let poll = |r: &mut Runtime| {
+        readiness::fd_readiness(r, 1, snapshot, file, LINUX_POLLIN, &mut false).unwrap()
+    };
+    assert_eq!(poll(&mut r), 0);
+    first.set(Some(0));
+    wake_readiness_waiters(&mut r, READY_DRM_SYNC);
+    assert!(r.managed[0].readiness_wait.is_none());
+    assert_ne!(poll(&mut r) & LINUX_POLLIN, 0);
+    assert!(later.get().is_none());
 }

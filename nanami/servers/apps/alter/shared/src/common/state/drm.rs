@@ -25,18 +25,12 @@ pub struct Framebuffer {
 // descriptions and pending waits each own a reference.
 pub type SyncObject = alloc::rc::Rc<core::cell::RefCell<SyncState>>;
 
-pub enum SyncState {
-    Empty,
-    Complete(u64),
-    // Imported binary sync_file. The completion cell belongs to the
-    // producer even if every fd and the producer's DRM handle are closed.
-    Submitted(super::virtgpu::Fence),
-}
+pub use super::syncobj::SyncState;
 
 pub struct WaitPoint {
     pub sync: SyncObject,
     pub target: u64,
-    pub pinned: Option<super::virtgpu::Fence>,
+    pub pinned: Option<super::syncobj::Snapshot>,
 }
 
 pub struct SyncWait {

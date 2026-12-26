@@ -110,7 +110,7 @@ impl Completion {
 
 pub struct Job {
     pub header: Header,
-    pub waits: Vec<Fence>,
+    pub waits: Vec<super::syncobj::Snapshot>,
     pub command: Vec<u8>,
     pub completion: Option<Completion>,
 }

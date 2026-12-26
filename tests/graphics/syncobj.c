@@ -29,6 +29,60 @@ static void destroy(int fd, uint32_t handle) {
 
 // Submit a real Venus control fence, without a Vulkan workload. Import
 // the returned sync_file and check that a snapshot survives reset.
+static void timeline_fences(int fd) {
+    struct drm_syncobj_create src = {0}, dst = {0};
+    CHECK(ioctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &src) == 0);
+    CHECK(ioctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &dst) == 0);
+    const uint64_t high = (UINT64_C(1) << 40) + 17;
+    struct drm_virtgpu_execbuffer_syncobj output = {.handle = src.handle, .point = 5};
+    struct drm_virtgpu_execbuffer submit = {
+        .flags = VIRTGPU_EXECBUF_RING_IDX, .syncobj_stride = sizeof(output),
+        .num_out_syncobjs = 1, .out_syncobjs = (uintptr_t)&output,
+    };
+    CHECK(ioctl(fd, DRM_IOCTL_VIRTGPU_EXECBUFFER, &submit) == 0);
+    struct drm_virtgpu_execbuffer_syncobj input = {.handle = src.handle, .point = 4};
+    output.point = high;
+    submit.num_in_syncobjs = 1;
+    submit.in_syncobjs = (uintptr_t)&input;
+    CHECK(ioctl(fd, DRM_IOCTL_VIRTGPU_EXECBUFFER, &submit) == 0);
+    uint64_t point = 0;
+    struct drm_syncobj_timeline_array query = {
+        .handles = (uintptr_t)&src.handle, .points = (uintptr_t)&point, .count_handles = 1,
+        .flags = DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED,
+    };
+    CHECK(ioctl(fd, DRM_IOCTL_SYNCOBJ_QUERY, &query) == 0 && point == high);
+    struct drm_syncobj_transfer transfer = {
+        .src_handle = src.handle, .dst_handle = dst.handle,
+        .src_point = high - 1, .dst_point = 11,
+    };
+    CHECK(ioctl(fd, DRM_IOCTL_SYNCOBJ_TRANSFER, &transfer) == 0);
+    struct drm_syncobj_handle snapshot = {
+        .handle = src.handle, .point = high,
+        .flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE |
+                 DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_TIMELINE,
+    };
+    CHECK(ioctl(fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &snapshot) == 0);
+    destroy(fd, src.handle);
+    struct drm_syncobj_handle import = {
+        .handle = dst.handle, .fd = snapshot.fd, .point = 23,
+        .flags = DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE |
+                 DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_TIMELINE,
+    };
+    CHECK(ioctl(fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &import) == 0);
+    CHECK(close(snapshot.fd) == 0);
+    point = 22;
+    struct drm_syncobj_timeline_wait wait = {
+        .handles = (uintptr_t)&dst.handle, .points = (uintptr_t)&point,
+        .count_handles = 1, .timeout_nsec = now() + 3000000000,
+    };
+    CHECK(ioctl(fd, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &wait) == 0);
+    query.handles = wait.handles;
+    query.flags = 0;
+    CHECK(ioctl(fd, DRM_IOCTL_SYNCOBJ_QUERY, &query) == 0 && point == 23);
+    destroy(fd, dst.handle);
+    puts("PASS VirtGPU 64-bit timeline, transfer and sync_file points");
+}
+
 static void render_fence(void) {
     int fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
     CHECK(fd >= 0);
@@ -88,6 +142,7 @@ static void render_fence(void) {
     struct pollfd poller = {.fd = exchange.fd, .events = POLLIN};
     CHECK(poll(&poller, 1, 0) == 1 && poller.revents == POLLIN);
     CHECK(close(exchange.fd) == 0);
+    timeline_fences(fd);
     CHECK(close(fd) == 0);
     puts("PASS VirtGPU sync_file import, completion and snapshot");
 }

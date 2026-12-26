@@ -1,16 +1,16 @@
 //! Snapshot explicit dependencies before making any client-visible changes.
-//! Only binary syncobj outputs are supported until the renderer can
-//! retain a chain of independently completed timeline points.
+//! Each output point retains a single renderer completion shared by all
+//! outputs of this submission. A wait pins its full timeline prefix.
 use super::*;
-use crate::state::poll_objects::drm::{SyncObject, SyncState};
+use crate::state::poll_objects::drm::SyncObject;
 
 const RESET: u32 = 1;
 
 #[derive(Default)]
 pub(super) struct Submission {
-    pub waits: Vec<Fence>,
+    pub waits: Vec<Snapshot>,
     resets: Vec<SyncObject>,
-    outputs: Vec<SyncObject>,
+    outputs: Vec<(SyncObject, u64)>,
 }
 
 impl Submission {
@@ -67,19 +67,17 @@ impl Submission {
                     return Err(EINVAL);
                 }
                 if is_output {
-                    if point != 0 {
-                        return Err(EOPNOTSUPP);
+                    if sync.outputs.iter().any(|(other, value)| {
+                        (*value != 0 || point != 0) && Rc::ptr_eq(object, other)
+                    }) {
+                        return Err(EINVAL);
                     }
-                    sync.outputs.push(object.clone());
+                    drm_sync::prepare(object, point, 1)?;
+                    sync.outputs.push((object.clone(), point));
                 } else {
-                    match &*object.borrow() {
-                        SyncState::Complete(current) if *current >= point => {}
-                        SyncState::Submitted(fence) if point == 0 => {
-                            if fence.get().is_none() {
-                                sync.waits.push(fence.clone());
-                            }
-                        }
-                        _ => return Err(EINVAL),
+                    let fence = object.borrow_mut().snapshot(point).ok_or(EINVAL)?;
+                    if fence.get().is_none() {
+                        sync.waits.push(fence);
                     }
                     if flags & RESET != 0 {
                         sync.resets.push(object.clone());
@@ -99,15 +97,17 @@ impl Submission {
         completion: &mut Completion,
     ) {
         for object in &self.resets {
-            *object.borrow_mut() = SyncState::Empty;
+            object.borrow_mut().reset();
         }
         if !self.outputs.is_empty() {
             header.flags |= FENCE_OUT;
             let fence = completion
                 .fence
                 .get_or_insert_with(|| Fence::new(Cell::new(None)));
-            for object in &self.outputs {
-                *object.borrow_mut() = SyncState::Submitted(fence.clone());
+            for (object, point) in &self.outputs {
+                object
+                    .borrow_mut()
+                    .publish(*point, Snapshot::Single(fence.clone()));
             }
             if !r.readiness_waiters.drm_sync.is_empty() {
                 r.readiness_changes |= READY_DRM_SYNC;

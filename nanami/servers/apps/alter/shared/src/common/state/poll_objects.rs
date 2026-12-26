@@ -6,6 +6,8 @@ use core::cell::RefCell;
 
 #[path = "drm.rs"]
 pub mod drm;
+#[path = "syncobj.rs"]
+pub mod syncobj;
 #[path = "virtgpu.rs"]
 pub mod virtgpu;
 
@@ -204,7 +206,7 @@ pub enum Object {
     Ring(IoUring),
     Drm(drm::Device),
     DrmSync(drm::SyncObject),
-    DrmFence(virtgpu::Fence),
+    DrmFence(syncobj::Snapshot),
 }
 
 pub struct Objects {

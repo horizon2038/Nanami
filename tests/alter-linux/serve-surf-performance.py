@@ -1,4 +1,4 @@
-"""Local HTTP/JavaScript observer; Surf itself performs any HTTPS navigation."""
+"""Serve local browser fixtures over HTTP or HTTPS."""
 import argparse
 import http.server
 import pathlib
@@ -58,8 +58,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18086)
+    parser.add_argument("--tls", metavar=("CERT", "KEY"), nargs=2, type=pathlib.Path,
+                        help="Serve HTTPS with this test certificate chain and private key")
     args = parser.parse_args()
     with http.server.ThreadingHTTPServer((args.bind, args.port), Handler) as server:
+        if args.tls:
+            import ssl
+
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(*args.tls)
+            server.socket = context.wrap_socket(server.socket, server_side=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

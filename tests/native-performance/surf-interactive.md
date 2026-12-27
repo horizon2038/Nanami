@@ -157,6 +157,33 @@ epoch to the serial `alter.scope-caller` rows. Filter by image and PID for
 application counts. The scope also includes the observer, Xorg and other
 clients. Keep the whole diagnostic boot out of elapsed-time comparisons.
 
+### Local HTTPS check
+
+Use a disposable VM and a test certificate for a local fixture hostname.
+Keep the private key on the host. For example, map `desktop.test` to
+`10.0.2.2` inside a QEMU user-network guest and run the following on
+the host with the matching certificate and key.
+
+```sh
+python3 tests/alter-linux/serve-surf-performance.py --tls test.crt test.key
+```
+
+With a self-signed test certificate, first check that
+`curl -fsS https://desktop.test:18086/latency` rejects the untrusted
+certificate with code 60. Trust the test certificate only in the temporary
+guest. Repeat the request and then run
+`./surf-interactive https://desktop.test:18086/latency --latency`
+in Xfce. Check both HTTPS requests from WebKit, both X11 paint stages
+and `SURF-INTERACTIVE-STATUS=0`. Discard the guest overlay after the run.
+
+On four KVM vCPUs with VirtIO Venus at 1920×1080, curl returned 60
+before the test CA was added and succeeded afterwards. Surf
+2.1+git20250419-1 with WebKitGTK 2.54.5 loaded both URLs and passed
+both pixel checks. A separate run logging the negotiated protocol at
+the server on `8aec8a78` recorded TLS 1.3 on both WebKit requests.
+The guest also resolved `example.com` with `getent ahostsv4`. The
+browser stayed on the local fixture throughout this check.
+
 ### Public HTTPS measurement
 
 Record the packages inside the actual benchmark snapshot before comparing

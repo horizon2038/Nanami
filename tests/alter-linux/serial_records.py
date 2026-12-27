@@ -38,26 +38,32 @@ def serial_record_end(text, record):
     return None
 
 
-def boot_record(text, record):
+def boot_record(text, record, *, intact_tail=None):
     """Check a full registration or session summary, including the newline."""
     tag, message = record[1:].split("]", 1)
     if record + "\n" in text or f"[{tag:>20}]{message}\n" in text:
         return True
     # Nearby service names and registrations can spell the requested line
     # as a subsequence of unrelated startup messages. A writer can be
-    # interrupted more than once. Only search bursts containing an embedded
-    # tag and stop at the next tag in column zero. serial_record also caps
-    # the byte span and we require the complete line terminator.
+    # interrupted more than once. Stop at the next tag in column zero.
+    # Usually an embedded tag identifies an interleaved burst. A second
+    # writer may already be inside its line when the burst starts. Then
+    # require the caller's uninterrupted suffix and the full ordered
+    # record within the byte limit imposed by serial_record.
     for burst in re.split(r"(?<=\n)(?=\[)", text):
-        if "[" in burst[1:] and serial_record(burst, record + "\n"):
+        mixed = "[" in burst[1:] or (intact_tail is not None and intact_tail + "\n" in burst)
+        if mixed and serial_record(burst, record + "\n"):
             return True
     return False
 
 
 def display_ready(text, kind):
     """Honoka can report its transaction backend while the shell logs font setup."""
-    return (boot_record(text, f"[honoka] display transactions ready kind={kind}")
-            or boot_record(text, f"[honoka.perf] display transactions presented kind={kind}"))
+    for tag, verb in (("honoka", "ready"), ("honoka.perf", "presented")):
+        tail = f" transactions {verb} kind={kind}"
+        if boot_record(text, f"[{tag}] display{tail}", intact_tail=tail):
+            return True
+    return False
 
 
 def shell_ready(text):

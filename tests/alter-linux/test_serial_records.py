@@ -20,6 +20,18 @@ class BootRecords(unittest.TestCase):
         self.assertFalse(display_ready(shell + ready.replace("virtual", "framebuffer"), "virtual"))
         self.assertTrue(display_ready("[honoka.perf] display transactions presented kind=virtual\n", "virtual"))
 
+    def test_display_tag_interleaved_with_end_of_an_earlier_record(self):
+        # The other writer's opening bracket occurred before the previous
+        # newline. Only the Honoka opening bracket remains in this burst.
+        mixed = ("[ 7 1 5 2   i o -   q u a nhtounmo=k6a5]5 3d6i\ns\n"
+                 "play transactions ready kind=virtual\n")
+        self.assertTrue(display_ready(mixed, "virtual"))
+        self.assertFalse(display_ready(mixed, "framebuffer"))
+        self.assertFalse(display_ready(mixed[:-1], "virtual"))
+        self.assertFalse(display_ready(mixed.replace("play", "pl"), "virtual"))
+        self.assertFalse(display_ready(mixed.replace("play", "[shell] play"), "virtual"))
+        self.assertFalse(display_ready(mixed.replace("virtual", "virtual2"), "virtual"))
+
     def test_registration_during_another_cpu_load(self):
         # AArch64 can interleave the two tags and the registration itself.
         mixed = "".join(a + b for a, b in zip_longest(

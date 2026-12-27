@@ -6626,6 +6626,34 @@ fn futex_shared_alias_keys_wake_the_waiter_not_just_the_same_virtual_address() {
 }
 
 #[test]
+fn anonymous_futex_wakes_use_the_matching_domain_and_signed_linux_limit() {
+    for flag in [0, 128] {
+        for (count, expected) in [(0, 1), (Word::MAX, 1), (1 << 32 | 1, 1), (2, 2)] {
+            let mut r = runtime();
+            r.managed = (1..=3).map(|pid| Process {
+                pid, pcb: 100 + pid, vm_group: 1, ..Process::default()
+            }).collect();
+            let word = 42u32;
+            let address = &word as *const _ as Word;
+            let wait = LinuxSyscallContext { number: SYS_FUTEX, args: [address, flag, 42, 0, 0, 0] };
+            for pid in [1, 2] {
+                assert_eq!(futex::dispatch(&mut r, pid, wait), EmulationAction::Park);
+            }
+            let other = LinuxSyscallContext { args: [address, 1 | (flag ^ 128), 2, 0, 0, 0], ..wait };
+            assert_eq!(futex::dispatch(&mut r, 3, other), EmulationAction::Return(0));
+            assert_eq!(r.tasks.waiters().count(), 2);
+            let wake = LinuxSyscallContext { args: [address, 1 | flag, count, 0, 0, 0], ..wait };
+            assert_eq!(futex::dispatch(&mut r, 3, wake), EmulationAction::Return(expected));
+            assert_eq!(r.tasks.waiters().count(), 2 - expected as usize);
+            let rest = LinuxSyscallContext { args: [address, 10 | flag, 0, 0, 0, 1], ..wait };
+            assert_eq!(futex::dispatch(&mut r, 3, rest), EmulationAction::Return(2 - expected));
+            assert!(r.tasks.waiters().next().is_none());
+            assert_eq!(futex::dispatch(&mut r, 3, wake), EmulationAction::Return(0));
+        }
+    }
+}
+
+#[test]
 fn futex_deadline_ignores_untimed_completed_stale_and_nonfutex_waits() {
     let mut r = runtime();
     r.managed = (1..=64).map(|pid| Process {
@@ -6636,7 +6664,7 @@ fn futex_deadline_ignores_untimed_completed_stale_and_nonfutex_waits() {
     for pid in 1..=64 {
         r.tasks.ensure(pid).unwrap().wait = Some(task_sync::FutexWait {
             timeout_errno: ETIMEDOUT,
-            key: task_sync::FutexKey { queue: task_sync::WaitQueue::Address, scope: 1, address: pid * 4096, shared: false },
+            key: task_sync::FutexKey { queue: task_sync::WaitQueue::Address, scope: 1, address: pid * 4096, domain: task_sync::FutexDomain::Private },
             bitset: u32::MAX, deadline: None, result: None,
         });
     }
@@ -6652,7 +6680,7 @@ fn futex_deadline_ignores_untimed_completed_stale_and_nonfutex_waits() {
     r.tasks.ensure(6).unwrap().wait.as_mut().unwrap().result = Some(0);
     r.tasks.ensure(99).unwrap().wait = Some(task_sync::FutexWait {
         timeout_errno: ETIMEDOUT,
-        key: task_sync::FutexKey { queue: task_sync::WaitQueue::Address, scope: 1, address: 0, shared: false },
+        key: task_sync::FutexKey { queue: task_sync::WaitQueue::Address, scope: 1, address: 0, domain: task_sync::FutexDomain::Private },
         bitset: 1, deadline: Some(50), result: None,
     });
     // Only pid 2 is both timed and currently blocked in this syscall.
@@ -6676,7 +6704,7 @@ fn futex_pump_reuses_walk_slots_when_clearing_stale_waiters() {
             task.robust_list = pid * 16;
             task.wait = Some(task_sync::FutexWait {
                 timeout_errno: ETIMEDOUT,
-                key: task_sync::FutexKey { queue: task_sync::WaitQueue::Address, scope: pid, address: pid * 4096, shared: false },
+                key: task_sync::FutexKey { queue: task_sync::WaitQueue::Address, scope: pid, address: pid * 4096, domain: task_sync::FutexDomain::Private },
                 bitset: u32::MAX, deadline: None, result: None,
             });
         }
@@ -6716,7 +6744,7 @@ fn futex_pump_and_wake_keep_wait_state_without_temporary_allocations() {
     stale.clear_tid = 1234;
     stale.wait = Some(task_sync::FutexWait {
         timeout_errno: ETIMEDOUT,
-        key: task_sync::FutexKey { queue: task_sync::WaitQueue::Address, scope: 1, address: &value as *const _ as Word, shared: false },
+        key: task_sync::FutexKey { queue: task_sync::WaitQueue::Address, scope: 1, address: &value as *const _ as Word, domain: task_sync::FutexDomain::Private },
         bitset: u32::MAX, deadline: None, result: None,
     });
     assert_eq!(futex::dispatch(&mut r, 1, context), EmulationAction::Park);
@@ -6725,11 +6753,11 @@ fn futex_pump_and_wake_keep_wait_state_without_temporary_allocations() {
     assert_eq!(r.tasks.get(99).unwrap().clear_tid, 1234);
     assert!(r.managed[0].signal_waiting);
     let wake = LinuxSyscallContext { number: SYS_FUTEX,
-        args: [&value as *const _ as Word, 1 | 128, 0, 0, 0, 0] };
+        args: [context.args[0] + 4, 1 | 128, 0, 0, 0, 0] };
     let (result, zero) = allocations(|| futex::dispatch(&mut r, 2, wake));
     assert_eq!(result, EmulationAction::Return(0));
     assert!(r.managed[0].signal_waiting);
-    let wake = LinuxSyscallContext { args: [wake.args[0], wake.args[1], 1, 0, 0, 0], ..wake };
+    let wake = LinuxSyscallContext { args: [context.args[0], wake.args[1], 1, 0, 0, 0], ..wake };
     let (result, woken) = allocations(|| futex::dispatch(&mut r, 2, wake));
     assert_eq!(result, EmulationAction::Return(1));
     assert!(!r.managed[0].signal_waiting);
@@ -6794,10 +6822,10 @@ fn untimed_futex_registration_and_noop_or_untimed_wake_preserve_other_deadlines(
         args: [&word as *const _ as Word, 128, 42, 0, 0, 0] };
     assert_eq!(futex::dispatch(&mut r, 1, wait), EmulationAction::Park);
     let wake = LinuxSyscallContext { number: SYS_FUTEX,
-        args: [wait.args[0], 129, 0, 0, 0, 0] };
+        args: [wait.args[0] + 4, 129, 0, 0, 0, 0] };
     assert_eq!(futex::dispatch(&mut r, 2, wake), EmulationAction::Return(0));
     assert!(r.managed[0].signal_waiting);
-    let wake = LinuxSyscallContext { args: [wake.args[0], 129, 1, 0, 0, 0], ..wake };
+    let wake = LinuxSyscallContext { args: [wait.args[0], 129, 1, 0, 0, 0], ..wake };
     assert_eq!(futex::dispatch(&mut r, 2, wake), EmulationAction::Return(1));
     assert!(!r.managed[0].signal_waiting);
     assert_eq!(r.arms, [Some(250)]);
@@ -6815,7 +6843,7 @@ fn unrelated_untimed_futex_wakes_skip_task_lookups_but_drain_stopped_results() {
     for pid in 1..=64 {
         r.tasks.ensure(pid).unwrap().wait = Some(task_sync::FutexWait {
             key: task_sync::FutexKey {
-                queue: task_sync::WaitQueue::Address, scope: 1, address: pid * 4096, shared: false,
+                queue: task_sync::WaitQueue::Address, scope: 1, address: pid * 4096, domain: task_sync::FutexDomain::Private,
             },
             bitset: 1, timeout_errno: ETIMEDOUT, deadline: None, result: None,
         });
@@ -6894,7 +6922,7 @@ fn timed_futex_wake_cancels_deadlines_including_stopped_and_expired_other_keys()
         assert_eq!(futex::dispatch(&mut r, 1, wait), EmulationAction::Park);
         assert_eq!(r.arms, [Some(101)]);
         let wake = LinuxSyscallContext { number: SYS_FUTEX,
-            args: [wait.args[0], 129, 0, 0, 0, 0] };
+            args: [wait.args[0] + 4, 129, 0, 0, 0, 0] };
         assert_eq!(futex::dispatch(&mut r, 2, wake), EmulationAction::Return(0));
         assert_eq!(r.arms, [Some(101)]);
         if mode == 1 { r.managed[0].signals_mut().stopped = true; }
@@ -6902,7 +6930,8 @@ fn timed_futex_wake_cancels_deadlines_including_stopped_and_expired_other_keys()
             r.monotonic_ticks = 101;
             0 // A zero-count wake still pumps an independently expired waiter.
         } else { 1 };
-        let wake = LinuxSyscallContext { args: [wait.args[0], 129, count, 0, 0, 0], ..wake };
+        let address = if mode == 2 { wake.args[0] } else { wait.args[0] };
+        let wake = LinuxSyscallContext { args: [address, 129, count, 0, 0, 0], ..wake };
         assert_eq!(futex::dispatch(&mut r, 2, wake), EmulationAction::Return(count as isize));
         assert_eq!(r.arms, [Some(101), None]);
         assert_eq!(futex::next_deadline(&r), None);

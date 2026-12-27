@@ -13,11 +13,18 @@ pub enum WaitQueue {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FutexDomain {
+    Private,
+    SharedAnonymous,
+    SharedMemfd,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FutexKey {
     pub queue: WaitQueue,
     pub scope: Word,
     pub address: Word,
-    pub shared: bool,
+    pub domain: FutexDomain,
 }
 
 #[derive(Clone, Copy)]
@@ -140,7 +147,10 @@ mod tests {
             if pid % 3 != 0 {
                 task.wait = Some(FutexWait {
                     timeout_errno: 110,
-                    key: FutexKey { queue: WaitQueue::Address, scope: pid % 4, address: pid * 4096, shared: pid % 2 == 0 },
+                    key: FutexKey {
+                        queue: WaitQueue::Address, scope: pid % 4, address: pid * 4096,
+                        domain: if pid % 2 == 0 { FutexDomain::SharedMemfd } else { FutexDomain::Private },
+                    },
                     bitset: 1u32 << (pid % 32), deadline: (pid % 2 == 0).then_some(pid * 100),
                     result: (pid % 5 == 0).then_some(0),
                 });

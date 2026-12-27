@@ -1760,6 +1760,13 @@ Wakes on the other scope, offset and disjoint masks must select zero
 waiters. The final wait must time out even during repeated unmatched
 wakes. Expect `FUTEX-WAKE-MASK-PASS` before the 20-second watchdog.
 
+Run `futex-wake-scope.c` with the same build options. Two threads wait
+on the same anonymous word. Both `FUTEX_WAKE` and `FUTEX_WAKE_BITSET`
+must respect the private flag and the low 32 bits of the count. With
+the original `futex` syscall, a signed limit of zero or less wakes one
+matching thread if present. The host Linux check and the guest should
+both print `FUTEX-WAKE-SCOPE-PASS`.
+
 ## Thread CPU clock
 
 Build `thread-clock.c` with `cc -O2 -Wall -Wextra -Werror -pthread`.

@@ -1,7 +1,8 @@
 //! Serialized compare/register and wake at the Linux personality boundary.
-//! Shared keys use backing identity plus byte offset, never a process's alias VA.
+//! Memfd aliases use backing identity plus byte offset. Anonymous waits
+//! keep the private and unflagged queues distinct even at the same VA.
 use super::*;
-use crate::state::task_sync::{FutexKey, FutexWait, WaitQueue};
+use crate::state::task_sync::{FutexDomain, FutexKey, FutexWait, WaitQueue};
 
 const PRIVATE: Word = 128;
 const CLOCK_REALTIME: Word = 256;
@@ -21,7 +22,7 @@ pub(crate) fn key(runtime: &Runtime, pid: Word, address: Word, private: bool) ->
                     queue: WaitQueue::Address,
                     scope: id,
                     address: mapping.offset + address - mapping.base,
-                    shared: true,
+                    domain: FutexDomain::SharedMemfd,
                 });
             }
         }
@@ -30,7 +31,7 @@ pub(crate) fn key(runtime: &Runtime, pid: Word, address: Word, private: bool) ->
         queue: WaitQueue::Address,
         scope: runtime.vm_group(pid),
         address,
-        shared: false,
+        domain: if private { FutexDomain::Private } else { FutexDomain::SharedAnonymous },
     })
 }
 
@@ -287,7 +288,8 @@ pub(crate) fn wake_private_batch(
 ) -> Result<(), i32> {
     let scope = runtime.vm_group(pid);
     wake_matching(runtime, Word::MAX, |wait| {
-        wait.key.queue == WaitQueue::Address && !wait.key.shared && wait.key.scope == scope
+        wait.key.queue == WaitQueue::Address && wait.key.domain == FutexDomain::Private
+            && wait.key.scope == scope
             && addresses.chunks_exact(size_of::<Word>())
                 .any(|bytes| bytes == wait.key.address.to_ne_bytes())
     }).map(drop)
@@ -343,10 +345,10 @@ pub(super) fn dispatch(
             return Err(EINVAL);
         }
         if matches!(command, WAKE | WAKE_BITSET) {
-            if (value as i32) < 0 {
-                return Err(EINVAL);
-            }
-            return wake(runtime, key, value, bitset).map(Some);
+            // The original Linux futex ABI compares the signed 32-bit limit
+            // after selecting each waiter. A nonpositive limit can select one.
+            let count = (value as i32).max(1) as Word;
+            return wake(runtime, key, count, bitset).map(Some);
         }
         // The server accepts no wake syscall between this read and queue insertion.
         // A concurrent waker blocks in Alter IPC until registration is complete.

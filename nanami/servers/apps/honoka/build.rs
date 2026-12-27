@@ -5,10 +5,11 @@ fn main() {
     let icd = std::env::var("NANAMI_HONOKA_VULKAN_ICD").unwrap_or_default();
     let driver = std::env::var("NANAMI_HONOKA_VULKAN_DRIVER").unwrap_or_default();
     let renderer = match (driver.as_str(), icd.as_str()) {
-        ("", "") => return,
+        ("", "") if cfg!(feature = "graphics") => "gpu-service",
+        ("" | "cpu", "") => return,
         ("gpu-service", "") => "gpu-service",
         ("", path) if path.starts_with('/') => path,
-        _ => panic!("select an absolute renderer ICD or the gpu-service driver"),
+        _ => panic!("select an absolute renderer ICD, gpu-service or cpu"),
     };
     println!("cargo:rustc-env=NANAMI_HONOKA_RENDERER={renderer}");
     println!("cargo:rustc-cfg=honoka_vulkan");

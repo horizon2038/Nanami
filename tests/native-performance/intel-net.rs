@@ -449,6 +449,22 @@ fn pci_inventory_selects_only_present_drivers_and_spawn_name_fits_the_wire() {
 }
 
 #[test]
+fn display_probe_uses_pci_identity_independent_of_the_linked_renderer() {
+    for device in [0x1616, 0x1912, 0x5912, 0x3e91, 0x3e92] {
+        let mut pci = peripherals::Peripherals::default();
+        pci.observe(0x8086, device, 0x020000);
+        pci.observe(0x1234, device, 0x030000);
+        pci.observe(0x8086, 0x46d4, 0x030000);
+        assert_eq!(pci.display(), None);
+        pci.observe(0x8086, device, 0x030000);
+        assert_eq!(pci.display(), Some("intel-graphics-server"));
+        pci.observe(0x1af4, 0x1050, 0x030000);
+        pci.observe(0x8086, device, 0x030000);
+        assert_eq!(pci.display(), Some("./bin/virtio-gpu-server"));
+    }
+}
+
+#[test]
 fn arm_storage_uses_detected_transport_not_architecture_alone() {
     ARM_MMIO.with(|memory| memory.borrow_mut().fill(0));
     assert_eq!(arm_discovery::select_storage_driver(), Ok(None));

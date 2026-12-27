@@ -2,13 +2,20 @@
 
 This build provides Mesa ANV for Skylake, Kaby Lake (including Kaby
 Lake-R) and Coffee Lake, and HasVK for Broadwell. Hardware support is
-experimental. The [verification record](../../docs/gpu-linux-kvm.md)
+experimental. The [verification record](../../../../../docs/gpu-linux-kvm.md)
 distinguishes execution on a Linux host via VirtIO, offline checks and
 direct hardware operation.
 
 ## Build
 
-Run from the repository root on Linux x86-64. The reference build uses
+Use `cargo xtask servers --arch x86_64 --graphics` from the repository
+root. The [component recipe](recipe.toml) supplies the private drivers.
+The [Debian disk](../../../../../thirdparty/debian/README.md#build-a-disk)
+also enables this build and defaults to automatic interrupt selection.
+
+### Manual driver development
+
+For a separate development build, run from the repository root on Linux x86-64. The reference build uses
 Meson 1.7, Ninja, Python 3 with Mako, PyYAML and packaging, pkg-config,
 Clang/LLVM/LLD 19, LLVM development packages for the host with
 libclc and the SPIR-V translator, Zig 0.14.1, GNU binutils, make and
@@ -21,7 +28,7 @@ before unpacking and disables Meson wrap downloads.
 ```sh
 src=$PWD/downloads
 dir=$PWD/out/intel
-JOBS=3 bash thirdparty/mesa-intel/build-native.sh \
+JOBS=3 bash nanami/servers/core-services/intel-graphics-server/mesa/build-native.sh \
     "$src/mesa_26.0.3.orig.tar.xz" \
     "$src/virglrenderer_1.3.0.orig.tar.bz2" \
     "$src/libdrm_2.4.124.orig.tar.xz" \
@@ -29,7 +36,7 @@ JOBS=3 bash thirdparty/mesa-intel/build-native.sh \
 export NANAMI_INTEL_MESA="$dir/build/nanami"
 export NANAMI_INTEL_RCS_PROBE=auto
 export NANAMI_VENUS_NATIVE="$dir/client"
-bash thirdparty/venus/build-native.sh "$dir/mesa" "$NANAMI_VENUS_NATIVE"
+bash nanami/servers/libs/nanami-venus/native/build.sh "$dir/mesa" "$NANAMI_VENUS_NATIVE"
 ```
 
 The reference tarballs come from the Ubuntu Mesa and Debian
@@ -41,7 +48,7 @@ one when changing compiler versions. The script leaves system drivers,
 ICD manifests and the input source archives alone.
 
 With these variables exported, follow the
-[Debian image instructions](../debian/README.md#intel-gpu-profiles).
+[Debian image instructions](../../../../../thirdparty/debian/README.md#intel-gpu-profiles).
 The normal image continues to build without any of the three variables.
 The `auto` policy tries MSI. It uses bounded polling when conventional
 MSI is absent or when unmasking the common interrupt master could
@@ -64,7 +71,7 @@ Both archives link into intel-graphics-server. A PCI identity readback,
 GT fuses and the reset inventory determine which ICD may start.
 
 Mesa's Linux BO/exec/sync calls are replaced in private build copies by
-the [Intel server interface](../../nanami/servers/core-services/intel-graphics-server/mesa/nanami_intel.h).
+the [Intel server interface](nanami_intel.h).
 Each producer owns its handles, mapping
 leases, sync objects and saved RCS image. The driver owns the PPGTT,
 DMA budget and completion route. Device discovery, queue submission and
@@ -94,7 +101,7 @@ exported binary payloads inside the private ICD, including a signal
 still queued behind a timeline wait. Only an already satisfied temporary
 binary payload can be imported after the guest has waited on its FD.
 The ICD never opens a Linux descriptor. This does not enable opaque FD
-or timeline semaphore export. See [the test log](../../docs/gpu-linux-kvm.md).
+or timeline semaphore export. See [the test log](../../../../../docs/gpu-linux-kvm.md).
 
 For a queue wait on a future timeline point the private ICD uses Mesa's
 deferred submission list. Each device drains it on submit and on a CPU
@@ -107,13 +114,13 @@ An unresolved blocking CPU wait on this same stream is still unsupported.
 ## Host controls
 
 These optional tests require the Linux graphics fixture dependencies
-described in [tests/graphics](../../tests/graphics/README.md). The
+described in [tests/graphics](../../../../../tests/graphics/README.md). The
 resident test spawns separate processes and intentionally withholds
 execution. Successful pipeline compilation and rejection of unchanged
 memory are the expected outcomes.
 
 ```sh
-python3 -B thirdparty/venus/renderer/build.py \
+python3 -B nanami/servers/core-services/intel-graphics-server/venus/build.py \
     "$src/virglrenderer_1.3.0.orig.tar.bz2" "$dir/renderer"
 sh tests/graphics/renderer.sh "$dir/client" "$dir/renderer" "$NANAMI_INTEL_MESA"
 sh tests/graphics/build.sh "$dir/check"
@@ -127,4 +134,4 @@ cargo test --release --locked --manifest-path tests/native-performance/Cargo.tom
 NANAMI_MESA_INTEL is the test's Meson tree. NANAMI_INTEL_MESA is the
 server's archive directory one level below it. The resident test iterates
 the complete PCI inventory in nanami-uapi. Direct results
-require the [physical machine checks](../../docs/gpu-bare-metal.md).
+require the [physical machine checks](../../../../../docs/gpu-bare-metal.md).

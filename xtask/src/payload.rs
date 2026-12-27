@@ -10,6 +10,7 @@ pub struct App {
     pub manifest: PathBuf,
     pub core: bool,
     pub cpp: bool,
+    pub graphics: bool,
 }
 
 pub fn target_dir(root: &Path) -> PathBuf {
@@ -97,6 +98,24 @@ fn discover_at(
         let manifest = path.join("Cargo.toml");
         if manifest.is_file() {
             let value: toml::Value = toml::from_str(&fs::read_to_string(&manifest)?)?;
+            // A component can own Linux or FreeBSD helper crates. These are
+            // built for the guest ABI and must never enter the A9N payload.
+            if value
+                .get("package")
+                .and_then(|p| p.get("metadata"))
+                .and_then(|m| m.get("nanami"))
+                .and_then(|m| m.get("install"))
+                .and_then(toml::Value::as_bool)
+                == Some(false)
+            {
+                continue;
+            }
+            let graphics = args.graphics
+                && args.arch == Arch::X86_64
+                && value
+                    .get("features")
+                    .and_then(|f| f.get("graphics"))
+                    .is_some();
             if let Some(binary) = value
                 .get("package")
                 .and_then(|p| p.get("name"))
@@ -109,6 +128,7 @@ fn discover_at(
                         manifest,
                         core,
                         cpp: false,
+                        graphics,
                     });
                 } else if let Some(bins) = value.get("bin").and_then(toml::Value::as_array) {
                     for bin in bins {
@@ -129,6 +149,7 @@ fn discover_at(
                             manifest: manifest.clone(),
                             core,
                             cpp: false,
+                            graphics,
                         });
                     }
                 }
@@ -151,6 +172,7 @@ fn discover_at(
                 manifest: cpp,
                 core,
                 cpp: true,
+                graphics: false,
             });
         }
         discover_at(&path, &installed, core, args, apps)?;
@@ -322,6 +344,31 @@ mod tests {
         };
         assert_eq!(discover(root.path(), &arm).unwrap().len(), 1);
     }
+    #[test]
+    fn graphics_is_selected_by_target_and_guest_helpers_remain_outside_the_payload() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let crate::cli::Task::Servers(mut args) =
+            crate::cli::Cli::try_parse_from(["xtask", "servers", "--graphics"])
+                .unwrap()
+                .task
+        else {
+            panic!()
+        };
+        let apps = discover(root, &args).unwrap();
+        assert!(!apps.iter().any(|app| app.binary.starts_with("webgpu-")));
+        let enabled = apps
+            .iter()
+            .filter(|a| a.graphics)
+            .map(|a| a.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(enabled, ["alter", "honoka", "intel-graphics-server"]);
+        args.arch = Arch::Aarch64;
+        assert!(!discover(root, &args).unwrap().iter().any(|a| a.graphics));
+        args.graphics = false;
+        args.arch = Arch::X86_64;
+        assert!(!discover(root, &args).unwrap().iter().any(|a| a.graphics));
+    }
+
     #[test]
     fn validates_architecture_but_keeps_non_elf_payloads() {
         let mut elf = vec![0; 20];

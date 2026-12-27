@@ -19,11 +19,24 @@ jobs:
     name: Host regression tests
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      debian: ${{ steps.changed.outputs.debian }}
     steps:
       - uses: actions/checkout@v6
         with:
+          fetch-depth: 2
           submodules: recursive
           persist-credentials: false
+      - name: Select Debian cross-build checks
+        id: changed
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || ! git diff --quiet HEAD^ HEAD -- \
+              .github/workflows/build.yml thirdparty/debian xtask/ nanami/servers/foreign.rs \
+              nanami/servers/vendor nanami/servers/core-services/intel-graphics-server \
+              nanami/servers/libs/nanami-venus nanami/servers/apps/alter/shared/mesa tests/graphics; then
+            echo "debian=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: Install pinned Rust toolchain
         run: rustup show active-toolchain
       - name: Test host tools and protocols
@@ -32,6 +45,8 @@ jobs:
         run: cargo test --locked --manifest-path tests/native-performance/Cargo.toml -- --test-threads=1
       - name: Test GUI application window selection
         run: python3 -B tests/alter-linux/test_desktop_apps.py
+      - name: Test Debian image recipes
+        run: python3 -B -m unittest discover -s thirdparty/debian -p 'test_*.py'
 
   build:
     name: ${{ matrix.target.id }} / Release
@@ -120,3 +135,72 @@ jobs:
           path: out/artifacts/${{ matrix.target.id }}-release-artifacts/
           if-no-files-found: error
           retention-days: 14
+      - name: Build the unified Debian disk on Linux x86_64
+        if: matrix.target.arch == 'x86_64' && needs.test.outputs.debian == 'true'
+        run: |
+          ./thirdparty/debian/build.py disk --builder docker
+          (cd out/debian && sha256sum -c SHA256SUMS)
+      - name: Transfer target libraries and Debian userspace to the Apple Silicon build
+        if: matrix.target.arch == 'x86_64' && needs.test.outputs.debian == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: debian-amd64-inputs
+          path: |
+            out/dependencies/artifacts/
+            out/dependencies/trixie-amd64-graphics.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  debian-macos:
+    name: macOS arm64 to x86_64 UEFI / Debian
+    needs: [test, build]
+    if: needs.test.outputs.debian == 'true'
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: nightly-2026-03-25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Install Apple Silicon build tools
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rust-src --target x86_64-unknown-uefi
+          command -v ninja || brew install ninja
+          command -v nasm || brew install nasm
+          python3 -m venv "$RUNNER_TEMP/cmake"
+          "$RUNNER_TEMP/cmake/bin/pip" install --disable-pip-version-check cmake==3.31.6
+          echo "$RUNNER_TEMP/cmake/bin" >> "$GITHUB_PATH"
+          cd "$RUNNER_TEMP"
+          curl -q -fsSL --retry 3 -o llvm.tar.xz \
+            https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-ARM64.tar.xz
+          echo "d93bf12952d89fe4ec7501c40475718b722407da6a8d651f05c995863468e570  llvm.tar.xz" | shasum -a 256 -c -
+          mkdir llvm
+          prefix=LLVM-19.1.7-macOS-ARM64
+          tar -xJf llvm.tar.xz -C llvm --strip-components=1 \
+            "$prefix"/{include,lib} "$prefix"/bin/{clang,clang++,clang-19,clang-scan-deps,ld.lld,lld} \
+            "$prefix"/bin/llvm-{ar,config,nm,objcopy,objdump,ranlib,readelf,readobj,strip}
+          rm llvm.tar.xz
+          echo "$RUNNER_TEMP/llvm/bin" >> "$GITHUB_PATH"
+      # Hosted macOS has no Docker daemon. Reuse the Linux amd64 outputs,
+      # then compile all native services, link, and package on Apple Silicon.
+      - uses: actions/download-artifact@v8
+        with:
+          name: debian-amd64-inputs
+          path: out/dependencies
+      - name: Build the unified Debian disk on macOS arm64
+        run: |
+          set -euo pipefail
+          "$(llvm-config --bindir)/clang-scan-deps" --version
+          python3 -B -m unittest discover -s thirdparty/debian -p 'test_*.py'
+          ./thirdparty/debian/build.py disk --builder docker
+          (cd out/debian && shasum -a 256 -c SHA256SUMS)
+          for service in alter intel_graphics_server; do
+            file "nanami/servers/target/x86_64-unknown-a9n/release/$service" | grep 'ELF 64-bit.*x86-64'
+          done

@@ -4,22 +4,25 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[package.metadata.nanami]
+install = false
+
 [features]
 profile = []
 
 [lib]
-path = "../../nanami/servers/apps/alter/linux/workers/webgpu/lib.rs"
+path = "lib.rs"
 
 [[bin]]
 name = "webgpu-check"
-path = "../../tests/graphics/webgpu/src/main.rs"
+path = "../../../../../../../tests/graphics/webgpu/src/main.rs"
 
 [[bin]]
 name = "webgpu-worker"
-path = "../../nanami/servers/apps/alter/linux/workers/webgpu/worker.rs"
+path = "worker.rs"
 
 [dependencies]
-nanami-uapi = { path = "../../nanami/servers/uapi" }
+nanami-uapi = { path = "../../../../../uapi" }
 libc = "0.2"
 pollster = "0.4"
 wgpu = { version = "26", default-features = false, features = ["std", "vulkan", "wgsl"] }

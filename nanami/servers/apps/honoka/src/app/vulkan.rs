@@ -99,7 +99,7 @@ impl Worker {
         size: Word,
         timer: Word,
         renderer: &str,
-    ) -> Result<Self, RequestError> {
+    ) -> Result<Option<Self>, RequestError> {
         let offset = PROGRAM.len().next_multiple_of(8);
         let direct = renderer == gpu::GPU_SERVICE;
         let args = if direct {
@@ -113,6 +113,26 @@ impl Worker {
         if base == 0 || size < offset + launch {
             return Err(RequestError::InvalidArgument);
         }
+        // A display-only service can be present even without a renderer.
+        // Check before spawning a child or writing the launch buffer.
+        let gpu = if direct {
+            match rt::connect_service_by_name(gpu::GPU_SERVICE, GPU) {
+                Ok(()) => {}
+                Err(RequestError::Status(rt::OS_RESPONSE_INVALID_ARGUMENT)) => return Ok(None),
+                Err(error) => return Err(error),
+            }
+            let port = ipc::process_slot_descriptor(GPU);
+            let status = gpu::renderer_status(port)?;
+            if !status.state.accepts_clients() {
+                if status.state != gpu::renderer::State::Disabled {
+                    rt::println!("[honoka] GPU renderer unavailable: {:?}", status.state);
+                }
+                return Ok(None);
+            }
+            Some(port)
+        } else {
+            None
+        };
         let bytes = unsafe { core::slice::from_raw_parts_mut(base as *mut u8, offset + launch) };
         bytes[..PROGRAM.len()].copy_from_slice(PROGRAM);
         let mut cursor = offset + 24;
@@ -124,14 +144,8 @@ impl Worker {
         for (field, value) in bytes[offset..].chunks_exact_mut(8).zip([16, argc, 0]) {
             field.copy_from_slice(&value.to_le_bytes());
         }
-        let gpu = if direct {
-            rt::connect_service_by_name(gpu::GPU_SERVICE, GPU)?;
-            Some(ipc::process_slot_descriptor(GPU))
-        } else {
-            None
-        };
         let pid = exec::exec_spawn_path_arguments(exec, 0, PROGRAM.len(), offset, launch)?;
-        Ok(Self {
+        Ok(Some(Self {
             pid,
             exec,
             timer,
@@ -150,7 +164,7 @@ impl Worker {
             samples: Cell::new(0),
             pending: Cell::new(None),
             armed: Cell::new(None),
-        })
+        }))
     }
 
     pub fn attach(&mut self, owner: Word, version: Word) -> Result<(Word, Word), RequestError> {

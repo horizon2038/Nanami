@@ -1,0 +1,18 @@
+sources = ["mesa"]
+packages = ["build-essential", "clang-19", "glslang-tools", "xz-utils"]
+inputs = [
+    "nanami/servers/libs/nanami-venus/native/*.[ch]",
+    "nanami/servers/libs/nanami-venus/native/compose.comp",
+    "nanami/servers/libs/nanami-venus/native/build.sh",
+    "tests/graphics/native-*.[ch]", "tests/graphics/triangle.vert",
+    "tests/graphics/triangle.frag", "tests/graphics/verify.comp",
+]
+commands = [
+    ["mkdir", "{work}/mesa"],
+    ["tar", "-xf", "{mesa}", "--strip-components=1", "--no-same-owner", "-C", "{work}/mesa"],
+    ["bash", "nanami/servers/libs/nanami-venus/native/build.sh", "{work}/mesa", "{work}/client"],
+]
+
+[outputs]
+"libnanami_venus.a" = "client/libnanami_venus.a"
+"libnanami_venus_smoke.a" = "client/libnanami_venus_smoke.a"

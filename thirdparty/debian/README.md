@@ -1,5 +1,90 @@
 # Debian trixie on Alter/Linux
 
+## Build a disk
+
+Run this from a recursive Nanami checkout on Linux x86_64 or macOS
+with Apple Silicon. Use the [Nanami build tools](../../README.md#build-and-run),
+Python 3.11 or newer, curl and Docker with Linux amd64 support. The host
+needs no GPU. On macOS start Docker Desktop and enable x86_64 emulation.
+
+```sh
+./thirdparty/debian/build.py disk
+(cd out/debian && shasum -a 256 -c SHA256SUMS)
+```
+
+On Linux, `sha256sum -c SHA256SUMS` also works. Boot the whole
+`out/debian/nanami-debian.img` as an x86_64 UEFI disk. Choose either
+session in the Nanami shell. Exit the console or log out of Xfce
+before starting another session on the same writable root filesystem.
+
+```text
+negoto run -b /alter/linux/debian d
+negoto run -b /alter/linux/debian-desktop --resolution 1280x720 x
+```
+
+The same image handles all three configurations.
+
+| Device available to Nanami | Result |
+| --- | --- |
+| Supported Intel Gen8 or Gen9 Core GPU | Experimental Intel server with Mesa ANV or HasVK. See [the physical test guide](../../docs/gpu-bare-metal.md). Direct hardware execution is unverified. |
+| VirtIO-GPU with a Venus capset | Forward rendering through the [host renderer](../../docs/gpu-venus.md#distribution-mesa-with-virtio-venus). |
+| No usable render service | Drop Mesa overrides in /init. Xfce can use virtual KMS on the firmware framebuffer. |
+
+Alter presents the same DRM render node to applications for either GPU
+service. Run `nanami-gpu-check --local` on a physical Intel machine or
+`nanami-gpu-check --forwarded` for the Intel host path. The forwarded
+check needs independent host engine measurements to establish GPU use.
+Display and rendering are separate. The default Xorg configuration
+uses software scanout even when a Vulkan or Zink application uses a GPU.
+Honoka [selects its compositor](../../nanami/servers/apps/honoka/README.md#optional-vulkan-composition)
+independently of the guest application. The CPU handles composition
+when the display provider has no renderer.
+The old `debian-gpu` and `debian-desktop-gpu` bundle names select the
+same configurations on a complete disk. The disk omits both the
+no-execution observer and test autostart unless built for testing.
+
+### Build hosts and caches
+
+The pinned Rust toolchain builds Nanami on the host for x86_64 A9N
+and x86_64 UEFI. Put LLVM 19 (including llvm-config, clang-scan-deps
+and ld.lld), CMake 3.31, Ninja and NASM on PATH. Keep all of LLVM's
+tools in the same bindir. The [component recipes](../../nanami/servers/README.md#graphics-dependencies)
+produce the freestanding libraries for the servers. Debian's
+[guest recipe](graphics.toml) builds the amd64 Mesa client and checks.
+
+The default builder uses disposable Linux amd64 containers when
+Docker is installed. The sources and outputs travel through tar
+streams. No host directory or Docker socket is mounted. The rootfs
+bootstrap is separate from compilation. The Linux amd64 alternative
+`--builder native` needs mmdebstrap, the Debian archive keyring and
+the packages listed in all three recipes, including Linux LLVM 19
+tools on PATH. The Intel recipe downloads a private Zig 0.14.1.
+Set `JOBS` to control compiler parallelism (default 3).
+
+`out/dependencies/` holds the Debian archive, SHA-256 checked source
+archives and compiled dependencies. Use a fresh `--cache-dir` to
+refresh packages or after changing a native toolchain. An existing
+graphics rootfs can be selected with `--rootfs-tar PATH`. Rebuild
+offline with a populated cache and Cargo registry. Choose a new
+output directory to keep any edits on the previous disk.
+
+```sh
+./thirdparty/debian/build.py disk --offline --output out/debian-2
+```
+
+The build publishes the disk, SHA256SUMS and manifest.json together.
+Temporary copies of the rootfs and overlay are discarded. No local
+files are imported unless you pass `--shared-linux-dir PATH`.
+For a cross build without a local Docker daemon, copy the Docker
+builder's `artifacts/` and `trixie-amd64-graphics.tar` together into
+`out/dependencies/` and pass `--builder docker`. Only reuse a cache
+from a trusted build of the same revision. The host still compiles and
+links Nanami and creates both filesystems.
+The lower-level commands below omit `disk`, retain the rootfs
+and overlay, and preserve the original shared-linux import behavior.
+
+## Debian userspace
+
 This recipe adds a separate Debian 13 (`trixie`), amd64 userspace. It does not
 replace Tiny Core or boot a Linux kernel. The default mmdebstrap include list is:
 
@@ -74,8 +159,9 @@ The disposable container uses Bash for `/bin/sh` during bootstrap to handle
 mmdebstrap's multi-digit apt-hook descriptors under Rosetta. This does not
 change the target Debian rootfs's shell or package configuration.
 
-Use `--bootstrap-backend docker` to select the same route explicitly, including
-on Linux. `--docker-image IMAGE` can select a trusted Debian image or digest.
+Use `--bootstrap-backend docker` to select the same route explicitly. On
+Linux, mmdebstrap skips chroot mounts and the container runs without
+SYS_ADMIN. `--docker-image IMAGE` can select a trusted Debian image or digest.
 Docker bootstrap uses mmdebstrap's root mode; `--mode unshare` is native-only.
 `--print-bootstrap-command` prints the selected backend's command without
 starting it. A previously generated archive can be reused without `--bootstrap`;
@@ -407,8 +493,8 @@ X11 keyboard input, but the named features are not provided. The profile does
 not suppress those errors or claim that their services succeeded.
 
 See [Alter DRM/KMS](../../tests/alter-linux/drm.md) for the implemented ABI and
-its limits. The default profiles use the software graphics path. For a
-GPU session use the Intel profiles below. The desktop runs in userspace
+its limits. The low-level build without graphics uses the software path.
+The complete disk selects the render device automatically. The desktop runs in userspace
 without logind or systemd services.
 Filesystem change monitoring and replacement rename are provided by the native
 VFS. Inotify ACCESS remains unsupported because cached reads bypass the provider;
@@ -419,29 +505,28 @@ Reference: [mmdebstrap's trixie manual](https://manpages.debian.org/trixie/mmdeb
 
 ## Intel GPU profiles
 
-Build on Linux amd64. Start with the [private Intel and native Venus
-build](../mesa-intel/README.md#build). Keep the three Nanami variables,
+For a complete image, use [the unified disk command](#build-a-disk).
+For a manual build on Linux amd64, start with the [private Intel and native Venus
+build](../../nanami/servers/core-services/intel-graphics-server/mesa/README.md#build). Keep the three Nanami variables,
 `dir` and `src` from those instructions in this shell. Install the
 [graphics build dependencies](../../tests/graphics/README.md) for
 Vulkan, XCB, libdrm, EGL and GL. The checks run under the Debian
 userspace, so link against libraries and a libc compatible with trixie.
 
 ```sh
-bash thirdparty/venus/build-mesa.sh "$src/mesa_26.0.3.orig.tar.xz" "$dir/guest"
+bash nanami/servers/apps/alter/shared/mesa/build-mesa.sh "$src/mesa_26.0.3.orig.tar.xz" "$dir/guest"
 unset NANAMI_INTEL_TEST_OBSERVER NANAMI_HONOKA_VULKAN_DRIVER NANAMI_HONOKA_VULKAN_ICD
 export NANAMI_INTEL_MODESET=1
-python3 -B thirdparty/debian/build.py --bootstrap --with-graphics \
-    --rootfs-tar "$dir/trixie.tar" --no-shared-linux --output "$dir/debian"
-python3 -B thirdparty/debian/build.py --image --with-graphics \
+python3 -B thirdparty/debian/build.py --bootstrap --image --with-graphics \
     --with-graphics-checks --venus-build "$dir/guest" --no-shared-linux \
     --rootfs-tar "$dir/trixie.tar" --output "$dir/debian"
 sha256sum "$dir/debian/nanami-debian.img"
 ```
 
-If an appropriate graphics archive is available, skip bootstrap. A
+If an appropriate graphics archive is available, omit `--bootstrap`. A
 minimal trixie archive lacks the required Mesa packages. Use a fresh
 directory for the guest build. The desktop and console profiles share
-the same rootfs. The default profiles stay available. Only debian-gpu
+the same rootfs. With the individual flags above, only debian-gpu
 and debian-desktop-gpu select the private guest ICD under
 /usr/lib/nanami/venus when supplied. The loader uses Debian's virtio
 manifest otherwise. Both profiles execute /bin/sh /init directly.
@@ -455,7 +540,7 @@ See [testing on a physical PC](../../docs/gpu-bare-metal.md).
 
 To test Debian's distribution Mesa through QEMU, omit `--venus-build`
 from the image build and keep `--with-graphics`. Use the
-[Linux host render server](../venus/README.md#distribution-mesa-with-virtio-venus)
+[Linux host render server](../../docs/gpu-venus.md#distribution-mesa-with-virtio-venus)
 and add `--validate-venus` to the GPU smoke tests. Some host servers
 export memory without declaring a compatible handle type on the Vulkan
 buffer. A successful guest pixel check alone will miss that error.
@@ -469,7 +554,7 @@ is QEMU 11.1.4 with virglrenderer 1.3.0 built using `--qemu
 --coherent-dmabuf` as described in the host instructions above.
 
 ```sh
-bash thirdparty/xorg/build.sh xorg-server_21.1.16.orig.tar.gz "$dir/xorg"
+bash thirdparty/debian/xorg/build.sh xorg-server_21.1.16.orig.tar.gz "$dir/xorg"
 NANAMI_VIRTIO_CONTEXT_FENCES=1 python3 -B thirdparty/debian/build.py \
     --image --with-graphics --with-tests --xorg-build "$dir/xorg" \
     --no-shared-linux --rootfs-tar "$dir/trixie.tar" --output "$dir/dri3"
@@ -575,7 +660,9 @@ spurious success fails the control. See the
 [observations](../../docs/gpu-linux-kvm.md#private-intel-memory-sharing-on-debian).
 
 On Linux KVM with a working Venus-capable QEMU and an Intel render
-node, test the manual image with the following command. Repeat with
+node, test the manual image with the following commands. For a unified
+`disk` image, add `--default-bundles` to each interactive check and use
+`--image out/debian/nanami-debian.img`. Repeat with
 --smp 1 and --storage ahci. For the CI image use --debian without
 --interactive-gpu or use --debian-desktop --net user. Omitting
 --virtio-venus from the CI run checks the standard Debian profiles.
@@ -604,7 +691,9 @@ default Xfce wallpaper, shortcuts and initial window placement for this
 input test. No Debian network is needed for either manual profile.
 
 To exercise the same interactive image with the firmware framebuffer,
-use standard VGA. For example, boot the console and desktop separately.
+use standard VGA. Pass `--interactive-framebuffer virtio` to repeat
+with a display-only VirtIO-GPU. For example, boot the console and
+desktop separately.
 
 ```sh
 for profile in --debian --debian-desktop; do
@@ -621,6 +710,20 @@ runs `dpkg --print-architecture` and checks the successful return to the
 Nanami shell. No Venus session may bind. The desktop also requires a
 visible Xfce session and a terminal opened from the USB keyboard.
 This proves display compatibility only.
+
+To check software rendering separately, add `--interactive-software`
+to the `--debian --interactive-framebuffer` test. The matching
+interactive commands are
+
+```sh
+test ! -c /dev/dri/renderD128
+vk-check lvp
+LIBGL_ALWAYS_SOFTWARE=1 MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink gl-check lvp
+```
+
+The Vulkan check requires a CPU device with Mesa's LLVMpipe driver ID.
+The OpenGL check requires Zink on LLVMpipe. Both programs verify pixels.
+Neither result qualifies as hardware acceleration.
 
 Add `--interactive-apps` to the desktop command to try stock Debian
 `glxgears` and `vkcube` before the triangle checks. This test samples

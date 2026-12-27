@@ -30,8 +30,12 @@ parser.add_argument("--intel-observer", nargs="?", choices=("anv", "hasvk"), con
                     help="require a pixel mismatch on the separate, no-execution Intel test endpoint")
 parser.add_argument("--interactive-gpu", action="store_true",
                     help="type the user commands on an interactive Debian image without test autostart")
-parser.add_argument("--interactive-framebuffer", action="store_true",
-                    help="run the GPU profile with automatic framebuffer fallback on standard VGA")
+parser.add_argument("--interactive-framebuffer", nargs="?", choices=["vga", "virtio"], const="vga",
+                    help="check fallback on standard VGA (default) or a display-only VirtIO device")
+parser.add_argument("--interactive-software", action="store_true",
+                    help="also require Lavapipe Vulkan and Zink readback in the display-only console")
+parser.add_argument("--default-bundles", action="store_true",
+                    help="type the ordinary debian and debian-desktop commands on a unified disk")
 parser.add_argument("--interactive-glx", action="store_true",
                     help="also check a direct GLX context, readback and visible Zink window under Xfce")
 parser.add_argument("--interactive-apps", action="store_true",
@@ -123,6 +127,10 @@ if args.interactive_framebuffer and (args.virtio_venus or args.intel_observer
                                      or not (args.debian or args.debian_desktop)):
     parser.error("--interactive-framebuffer requires a Debian profile without a GPU provider")
 interactive = args.interactive_gpu or args.interactive_framebuffer
+if args.default_bundles and not interactive:
+    parser.error("--default-bundles requires an interactive Debian check")
+if args.interactive_software and not (args.interactive_framebuffer and args.debian):
+    parser.error("--interactive-software requires --debian and --interactive-framebuffer")
 if interactive and (args.debian_process_churn or args.drop_tls_packet):
     parser.error("Debian tool checks need the test image with desktop autostart")
 if args.interactive_glx and not (args.interactive_gpu and args.debian_desktop):
@@ -235,6 +243,8 @@ if args.virtio_venus:
     command[command.index("-display") + 1] = f"egl-headless,rendernode={args.virtio_venus}"
     command += ["-vga", "none",
                 "-device", "virtio-vga-gl,addr=2,blob=on,venus=on,hostmem=256M,xres=1920,yres=1080"]
+elif args.interactive_framebuffer == "virtio":
+    command += ["-vga", "none", "-device", "virtio-vga,addr=2,xres=1920,yres=1080"]
 elif args.interactive_framebuffer:
     command += ["-vga", "std"]
 if args.net == "user" or (args.net is None and args.normal_devices):
@@ -561,15 +571,18 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
             wait_for(prompt.ready)
             screenshot_at(logs / "monitor-status.png")
             if args.interactive_framebuffer:
-                wait_for(lambda text: "display transactions ready kind=framebuffer" in text
-                         or "fb-server] framebuffer mapped" in text)
+                kind = "virtual" if args.interactive_framebuffer == "virtio" else "framebuffer"
+                wait_for(lambda text: f"display transactions ready kind={kind}" in text
+                         or f"display transactions presented kind={kind}" in text
+                         or (kind == "framebuffer" and "fb-server] framebuffer mapped" in text))
             position = len(checked_serial())
             desktop = None
+            suffix = "" if args.default_bundles else "-gpu"
             if args.debian_desktop:
                 desktop = Desktop(logs)
-                desktop.start(enter, wait_for, send)
+                desktop.start(enter, wait_for, send, suffix)
             else:
-                enter("negoto run -b /alter/linux/debian-gpu d")
+                enter(f"negoto run -b /alter/linux/debian{suffix} d")
             # Both OCI bundles run /bin/sh /init. No parent holds card0.
             # A render provider need not be opened until the first client.
             wait_for(lambda text: re.search(
@@ -577,16 +590,28 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
             time.sleep(2)
             if args.interactive_framebuffer:
                 command = "test ! -c /dev/dri/renderD128 && dpkg --print-architecture && "
+                if args.interactive_software:
+                    # vk-check requires a CPU device and the LLVMpipe driver.
+                    # Force Zink for this process only, without overriding the ICD.
+                    keys.update({"_": "shift-minus", "=": "equal"})
+                    command += ("vk-check lvp && LIBGL_ALWAYS_SOFTWARE=1 MESA_LOADER_DRIVER_OVERRIDE=zink "
+                                "GALLIUM_DRIVER=zink gl-check lvp && ")
                 enter(command + ("xfce4-session-logout --logout" if desktop else "exit"), interval=0.19)
                 if desktop:
                     wait_for(lambda _: desktop.difference(desktop.sample(), desktop.native) < .1)
                     click_at(160, 95)
                 prompt.previous = None
                 wait_for(prompt.ready)
-                if "Venus service bound" in checked_serial()[position:]:
+                text = checked_serial()
+                if "Venus service bound" in text[position:]:
                     raise RuntimeError("A renderer was selected during the framebuffer control")
+                if args.default_bundles and re.search(
+                        r"honoka\.venus\]|honoka\] Vulkan (?:tiles=|startup failed|disabled)", text):
+                    raise RuntimeError("Honoka attempted Vulkan composition without a render service")
                 screenshot_at(logs / "framebuffer-return.png")
-                print(f"PASS Debian GPU profile on framebuffer without a render node (smp={args.smp})")
+                if args.interactive_software:
+                    print(f"PASS software Vulkan and Zink on Lavapipe (smp={args.smp})")
+                print(f"PASS Debian on {kind} display without a render node (smp={args.smp})")
                 raise SystemExit(0)
             # Xorg and desktop startup can use Venus before any test window
             # opens. Count only new DRM clients from the foreground workload.

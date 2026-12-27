@@ -145,7 +145,7 @@ impl Renderer {
             use nanami_client::gpu::renderer::{State, Status};
             return Ok(Status {
                 state: if self.native.count() == 0 { State::Disabled } else { State::Forwarded },
-                vendor: 0, device: 0, revision: 0, checked_pixels: 0,
+                ..Status::DISPLAY_ONLY
             }.encode());
         }
         if nanami_gpu::venus::render::accepts(args[0]) {

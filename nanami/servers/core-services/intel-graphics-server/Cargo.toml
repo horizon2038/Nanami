@@ -19,6 +19,7 @@ panic = "abort"
 [workspace]
 
 [features]
+graphics = ["nanami-venus?/graphics"]
 guest-observer = ["dep:nanami-venus"]
 
 # Explicitly built test binary. Never installed as a hardware driver.

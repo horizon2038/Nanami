@@ -236,7 +236,7 @@ impl Compositor {
             match crate::vulkan::Worker::start(
                 exec_port, exec_shm, exec_shm_size, timer_port, env!("NANAMI_HONOKA_RENDERER"),
             ) {
-                Ok(worker) => target.vulkan = Some(worker),
+                Ok(worker) => target.vulkan = worker,
                 Err(error) => nanami_runtime::println!("[honoka] Vulkan startup failed {}", error),
             }
             target

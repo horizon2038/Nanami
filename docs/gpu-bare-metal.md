@@ -6,10 +6,27 @@
 [検証記録](gpu-linux-kvm.md) の Intel N150 は、Linux ホストが GPU を管理する
 VirtIO 経由の測定で、ここで試す Nanami の Intel ドライバーとは経路が異なる。
 
+## ビルド
+
+サブモジュールを含む Nanami のソース、通常のビルド環境、Python 3.11 以降、
+Docker、curl を用意し、リポジトリ直下で実行する。macOS / Apple Silicon と
+Linux / x86_64 で同じコマンドを使う。出力先は x86_64 UEFI。
+
+```sh
+./thirdparty/debian/build.py disk
+(cd out/debian && shasum -a 256 -c SHA256SUMS)
+```
+
+実機用のディスクは `out/debian/nanami-debian.img`。Intel 用の Mesa、
+Venus と Debian 13 を組み込む。起動時に PCI 機器を調べてドライバーを選ぶ。
+VirtIO-GPU の仮想マシンと、描画用 GPU がない環境でも同じディスクを使える。
+初回はコンパイルに時間がかかる。再ビルド時は既存のディスクを保護するため、
+`--output out/debian-2` など別の出力先を指定する。
+詳細は [Debian のビルド手順](../thirdparty/debian/README.md#build-a-disk) を参照。
+GitHub Releases の標準イメージに Debian と Intel の Vulkan ドライバーは含まれない。
+
 ## 起動前
 
-- `out/nanami-debian-intel.img` は実機検証用の raw ディスクイメージ。
-  リポジトリ直下で `sha256sum -c out/nanami-debian-intel.img.sha256` を実行する。
 - 中身を消してよい専用 USB メモリを使う。書き込み先の機種名と容量を確認し、
   イメージ全体をディスクに書く。起動後もこの媒体上の ext2 に書き込む。
   既存 OS のディスクは作業対象外。重要なデータを持つ機器は試験前に外す。
@@ -54,7 +71,7 @@ alter --gpu-vulkan
 含まない。Debian を起動する前と、アプリをすべて閉じて Nanami に戻った後で
 `live` を比較する。別プロセスが共有中のメモリは最後の利用者が解放するまで残る。
 
-ビルド時に `NANAMI_INTEL_RCS_PROBE=auto` を指定すると、初回投入前に
+`disk` の既定値は `NANAMI_INTEL_RCS_PROBE=auto`。初回投入前に
 割り込み経路を確認する。MSI がない場合や、共有されている割り込み制御を
 有効にすると表示装置などの割り込みまで届く場合は、回数と時間に上限を設けて
 GPU の完了をポーリングする。どちらも GPU の実行結果を検査する。
@@ -76,7 +93,7 @@ GPU の完了をポーリングする。どちらも GPU の実行結果を検�
 Nanami の端末で次を実行する。
 
 ```sh
-negoto run -b /alter/linux/debian-gpu d
+negoto run -b /alter/linux/debian d
 ```
 
 Debian の bash で次を実行する。完了後に表示される
@@ -187,7 +204,7 @@ VirtIO で比較する場合はコンテキスト別の完了通知が必要で�
 Nanami に戻ってからデスクトップ用プロファイルを起動する。
 
 ```sh
-negoto run -b /alter/linux/debian-desktop-gpu --resolution 1280x720 x
+negoto run -b /alter/linux/debian-desktop --resolution 1280x720 x
 ```
 
 Xfce のパネルと背景が表示されたら Ctrl+Alt+T で端末を開き、
@@ -223,19 +240,26 @@ Xfwm と Nanami のデスクトップ全体の合成には CPU の処理が残�
 
 ## GPU を使えない場合も Debian を試す
 
-`/dev/dri/renderD128` がない環境でも、GPU 用の起動コマンドをそのまま使える。
+`/dev/dri/renderD128` がない環境でも、同じ起動コマンドを使える。
 Debian は通常の設定に戻り、Xfce は仮想 KMS を使う。ファームウェア画面を
-引き継いだ場合は `fb-server` が表示を担当する。表示できても GPU での
+引き継いだ場合は `fb-server` が表示を担当する。Honoka も起動時に描画サービスの
+状態を照会し、表示専用なら CPU で合成する。表示できても GPU での
 描画成功には数えない。デバイスの公開後に起きた実行エラーや画素不一致は、
 そのまま失敗として扱う。
 
-GPU 用の設定を最初から使わずに切り分ける場合は、Nanami のシェルで
-次のどちらかを実行する。コンソールからは `exit`、Xfce からはログアウトで戻る。
+コンソールからは `exit`、Xfce からはログアウトで戻る。
+旧名の `debian-gpu` と `debian-desktop-gpu` も同じ設定を参照する。
+
+GPU がないときに CPU 描画を確認するには、Debian のコンソールで次を実行する。
 
 ```sh
-negoto run -b /alter/linux/debian d
-negoto run -b /alter/linux/debian-desktop --resolution 1280x720 x
+test ! -c /dev/dri/renderD128
+vk-check lvp
+LIBGL_ALWAYS_SOFTWARE=1 MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink gl-check lvp
 ```
+
+Vulkan のデバイス種別が CPU の `4`、ドライバーが `llvmpipe` であることと、
+Vulkan と Zink の画素検査を確認する。ソフトウェア描画の結果として記録する。
 
 ## 失敗した場合
 

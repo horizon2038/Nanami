@@ -46,8 +46,7 @@ pub fn supported(vendor: u16, device: u16, class: u32, render: bool) -> Option<P
     platform(vendor, device, class).filter(|_| render || display_inventory(device).is_some())
 }
 
-/// Shared by PCI discovery and the driver. Ordinary images keep their
-/// existing display-only inventory unless a render probe is requested.
+/// Completion mode for the Intel server's command engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RenderProbe {
     Poll,

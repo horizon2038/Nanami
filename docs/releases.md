@@ -8,7 +8,7 @@
 - Add an experimental Intel Core Gen8 and Gen9 graphics driver, with platform detection, per-client address spaces, Execlists and private Mesa ANV and HasVK builds. Add display handoff, page flips and monitor diagnostics on supported Gen9 configurations.
 - Verify Intel hardware rendering through VirtIO Venus on Linux KVM with one and four vCPUs. Direct execution on the Core i3-8100 and other physical Intel systems remains unverified.
 
-The standard release images include native Nanami services and Alter. Debian, Mesa and the experimental Intel Vulkan renderer require a custom build. The kernel remains A9N v0.6.1.
+The standard release images include native Nanami services and Alter. Build the separate Debian disk with `./thirdparty/debian/build.py disk` from a recursive checkout. The same x86_64 UEFI disk supports the experimental Intel driver, external VirtIO Venus and the firmware framebuffer. Honoka starts its Vulkan compositor only when the render service accepts clients. The kernel remains A9N v0.6.1.
 
 ## v0.11.2
 

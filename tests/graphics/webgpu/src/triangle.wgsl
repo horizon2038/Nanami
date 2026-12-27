@@ -1,7 +1,8 @@
 @vertex
 fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
-    let corners = array(vec2f(-1, 1), vec2f(1, 1), vec2f(-1, -1));
-    return vec4f(corners[i], 0, 1);
+    let x = select(-1.0, 1.0, i == 1u);
+    let y = select(1.0, -1.0, i == 2u);
+    return vec4f(x, y, 0, 1);
 }
 
 @fragment

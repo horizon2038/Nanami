@@ -218,7 +218,6 @@ class DebianBuild(unittest.TestCase):
         command = build.docker_bootstrap_command(mirror, name="nanami-debian-test")
         self.assertEqual(command[:3], ["docker", "run", "--rm"])
         self.assertEqual(command[command.index("--platform") + 1], "linux/amd64")
-        self.assertEqual(command[command.index("--cap-add") + 1], "SYS_ADMIN")
         for forbidden in ["--privileged", "--mount", "--volume", "-v", "--network=host"]:
             self.assertNotIn(forbidden, command)
         self.assertEqual(command[-3:], ["trixie", "-", mirror])
@@ -229,6 +228,16 @@ class DebianBuild(unittest.TestCase):
         self.assertNotIn(mirror, build.DOCKER_SETUP)
         with self.assertRaisesRegex(ValueError, "native-only"):
             build.docker_bootstrap_command(mirror, mode="unshare")
+
+    def test_linux_skips_chroot_mounts_and_mac_keeps_the_desktop_setup(self):
+        with mock.patch.object(build.platform, "system", return_value="Linux"):
+            command = build.docker_bootstrap_command(build.DEFAULT_MIRROR, graphics=True)
+            self.assertNotIn("--cap-add", command)
+            self.assertIn("--skip=chroot/mount", command)
+        with mock.patch.object(build.platform, "system", return_value="Darwin"):
+            command = build.docker_bootstrap_command(build.DEFAULT_MIRROR)
+            self.assertEqual(command[command.index("--cap-add") + 1], "SYS_ADMIN")
+            self.assertNotIn("--skip=chroot/mount", command)
 
     def test_docker_export_publishes_archive_and_cleans_only_its_container(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -2,7 +2,7 @@
 # Keep the packaged modesetting module and default configuration intact.
 set -euo pipefail
 root=${1:?pass the guest root with an Xorg configuration}
-build=${2:?pass the build directory from thirdparty/xorg/build.sh}
+build=${2:?pass the build directory from thirdparty/debian/xorg/build.sh}
 config=$root/etc/X11
 if [ "$(grep -c 'Option "kmsdev"' "$config/xorg-nanami.conf")" != 1 ]; then
     echo "Expected one KMS device in xorg-nanami.conf" >&2

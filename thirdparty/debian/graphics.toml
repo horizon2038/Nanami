@@ -1,0 +1,29 @@
+# Linux client payload only. The same VirtGPU DRM ABI serves every renderer.
+sources = ["mesa"]
+packages = [
+    "build-essential", "pkg-config", "glslang-tools", "libvulkan-dev", "libdrm-dev", "libgbm-dev",
+    "libegl-dev", "libgl-dev", "libx11-dev", "libxcb-dri3-dev", "libxcb-present-dev",
+    "libxcb-sync-dev", "libxshmfence-dev", "xz-utils", "patch", "meson", "ninja-build",
+    "python3-mako", "python3-yaml", "python3-packaging", "python3-ply", "flex", "bison",
+    "spirv-tools", "spirv-headers", "libexpat1-dev", "libudev-dev", "zlib1g-dev", "libzstd-dev",
+    "libx11-xcb-dev", "libxrandr-dev", "libxcb-randr0-dev", "libxcb-shm0-dev", "libxcb-xfixes0-dev",
+]
+inputs = [
+    "nanami/servers/apps/alter/shared/mesa/build-mesa.sh",
+    "nanami/servers/apps/alter/shared/mesa/mesa-*.patch",
+    "tests/graphics/build.sh", "tests/graphics/build-zink.sh", "tests/graphics/*.h",
+    "tests/graphics/vulkan.c", "tests/graphics/kms.c", "tests/graphics/wsi.c",
+    "tests/graphics/dri3.c", "tests/graphics/atomic.c", "tests/graphics/zink.c",
+    "tests/graphics/triangle.vert", "tests/graphics/triangle.frag", "tests/graphics/verify.comp",
+]
+commands = [
+    ["bash", "nanami/servers/apps/alter/shared/mesa/build-mesa.sh", "{mesa}", "{work}/guest"],
+    ["sh", "tests/graphics/build.sh", "{work}/checks"],
+    ["sh", "tests/graphics/build-zink.sh", "{work}/checks"],
+]
+
+[outputs]
+"build/src/virtio/vulkan/libvulkan_virtio.so" = "guest/build/src/virtio/vulkan/libvulkan_virtio.so"
+"build/src/virtio/vulkan/virtio_icd.x86_64.json" = "guest/build/src/virtio/vulkan/virtio_icd.x86_64.json"
+"vk-check" = "checks/vk-check"
+"gl-check" = "checks/gl-check"

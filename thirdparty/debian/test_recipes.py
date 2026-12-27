@@ -1,0 +1,196 @@
+"""Exercise the complete disk interface without network access or a hypervisor."""
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import tarfile
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+import build
+from test_build import archive
+
+
+spec = importlib.util.spec_from_file_location("foreign", build.REPO / "xtask/foreign.py")
+foreign = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(foreign)
+GUEST = build.HERE / "graphics.toml"
+
+
+class RecipeTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.cache = self.root / "cache"
+        self.output = self.root / "disk"
+        self.options = ["disk", "--cache-dir", str(self.cache), "--output", str(self.output)]
+
+    def test_same_target_and_inputs_on_apple_silicon_and_linux(self):
+        for system, arch in (("Darwin", "arm64"), ("Linux", "x86_64")):
+            with self.subTest(system=system), mock.patch("platform.system", return_value=system), \
+                    mock.patch("platform.machine", return_value=arch), mock.patch("shutil.which", return_value="docker"):
+                args = build.arguments(self.options)
+                self.assertEqual(args.bootstrap_backend, "docker")
+                self.assertEqual(args.rootfs_tar, self.cache / "trixie-amd64-graphics.tar")
+                self.assertTrue(args.image and args.bootstrap and args.with_graphics and args.with_graphics_checks)
+                self.assertFalse(args.with_tests)
+                self.assertIsNone(args.shared_linux_dir)
+                cmd = build.docker_bootstrap_command(args.mirror, graphics=args.with_graphics)
+                self.assertEqual(cmd[cmd.index("--platform") + 1], "linux/amd64")
+                self.assertIn("--architectures=amd64", cmd)
+                self.assertTrue(any("mesa-vulkan-drivers" in x for x in cmd))
+        with mock.patch("platform.system", return_value="Linux"), mock.patch("platform.machine", return_value="x86_64"):
+            args = build.arguments([*self.options, "--mode", "unshare"])
+            self.assertEqual(args.bootstrap_backend, "native")
+        with mock.patch("platform.system", return_value="Darwin"), mock.patch("platform.machine", return_value="arm64"), \
+                mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+            build.arguments([*self.options, "--builder", "native"])
+
+    def test_disk_leaves_server_dependencies_to_cargo(self):
+        with mock.patch.dict(os.environ, {"NANAMI_INTEL_TEST_OBSERVER": "1"}, clear=True):
+            args = build.arguments([*self.options, "--builder", "docker"])
+            env = build.build_environment(args)
+        self.assertEqual(env["NANAMI_BUILD_BACKEND"], "docker")
+        self.assertEqual(env["NANAMI_BUILD_CACHE"], str(self.cache))
+        self.assertFalse(any(k.startswith(("NANAMI_INTEL_", "NANAMI_VENUS_")) for k in env))
+        recipe = foreign.tomllib.loads(GUEST.read_text())
+        paths = [p.relative_to(build.REPO).as_posix() for p in foreign.inputs(GUEST, recipe)]
+        self.assertFalse(any("intel-graphics-server" in p or "nanami-venus/native" in p for p in paths))
+        self.assertEqual(recipe["sources"], ["mesa"])
+        self.assertFalse(any(k.endswith(".a") for k in recipe["outputs"]))
+
+    def test_reject_conflicts_before_network_or_build(self):
+        for options in (["--offline"], ["--intel-observer"], ["--venus-build", "custom"],
+                        ["--rootfs-tar", str(self.root / "missing")], ["--builder", "docker", "--mode", "unshare"]):
+            with self.subTest(options=options), mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+                build.arguments([*self.options, *options])
+        self.output.mkdir()
+        with mock.patch.object(build, "bootstrap") as bootstrap, mock.patch("sys.stderr", io.StringIO()):
+            with self.assertRaises(SystemExit):
+                build.main(self.options)
+            bootstrap.assert_not_called()
+
+    def test_cached_sources_must_match_pins_before_reuse(self):
+        url = "https://example.invalid/source.tar"
+        checksum = hashlib.sha256(b"release").hexdigest()
+        with mock.patch.object(foreign.subprocess, "run") as run:
+            with self.assertRaisesRegex(ValueError, "offline"):
+                foreign.fetch(self.root, url, checksum, True)
+            path = self.root / "source.tar"
+            path.write_bytes(b"release")
+            self.assertEqual(foreign.fetch(self.root, url, checksum, True), path)
+            path.write_bytes(b"corrupt")
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                foreign.fetch(self.root, url, checksum, False)
+            self.assertEqual(path.read_bytes(), b"corrupt")
+            run.assert_not_called()
+
+    def test_container_output_must_match_requested_regular_files(self):
+        for i, entry in enumerate(("../outside", "other", "vk-check", "symlink")):
+            path = self.root / "export.tar"
+            with tarfile.open(path, "w") as output:
+                item = tarfile.TarInfo("vk-check" if entry == "symlink" else entry)
+                if entry == "symlink":
+                    item.type, item.linkname = tarfile.SYMTYPE, "../outside"
+                else:
+                    item.size = 1
+                output.addfile(item, io.BytesIO(b"x"))
+            with self.subTest(entry=entry), self.assertRaises(ValueError):
+                foreign.unpack(path, self.root / str(i), ("vk-check", "gl-check"))
+            self.assertFalse((self.root / "outside").exists())
+
+    def test_portable_outputs_are_checked_before_offline_reuse(self):
+        def compiler(manifest, recipe, paths, sources, work, result, image):
+            result.mkdir()
+            for name in recipe["outputs"]:
+                (result / name).parent.mkdir(parents=True, exist_ok=True)
+                (result / name).write_bytes(name.encode())
+
+        options = (GUEST, self.cache, "docker", build.DOCKER_IMAGE)
+        with mock.patch.object(foreign, "container_build", side_effect=compiler) as compile_, \
+                mock.patch.object(foreign, "fetch") as fetch, mock.patch("sys.stderr", io.StringIO()):
+            with self.assertRaisesRegex(ValueError, "offline"):
+                foreign.prepare(*options, offline=True)
+            fetch.assert_not_called()
+            cached = foreign.prepare(*options, offline=False)
+            with mock.patch("platform.system", return_value="Darwin"), mock.patch("platform.machine", return_value="arm64"):
+                self.assertEqual(foreign.prepare(*options, offline=True), cached)
+            registry = self.root / "test.toml"
+            pins = foreign.REGISTRY.read_text()
+            with mock.patch.object(foreign, "REGISTRY", registry):
+                registry.write_text(pins + '\n[unrelated]\nurl = "other"\n')
+                self.assertEqual(foreign.prepare(*options, offline=True), cached)
+                registry.write_text(pins.replace("[mesa]", '[mesa]\nrevision = "new"'))
+                with self.assertRaisesRegex(ValueError, "offline"):
+                    foreign.prepare(*options, offline=True)
+            compile_.assert_called_once()
+            (cached / "gl-check").write_bytes(b"damaged")
+            with self.assertRaisesRegex(ValueError, "damaged"):
+                foreign.prepare(*options, offline=True)
+
+    def test_concurrent_publication_preserves_one_complete_artifact(self):
+        ready = threading.Barrier(2, timeout=10)
+
+        def compiler(manifest, recipe, paths, sources, work, result, image):
+            result.mkdir()
+            for name in recipe["outputs"]:
+                (result / name).parent.mkdir(parents=True, exist_ok=True)
+                (result / name).write_bytes(name.encode())
+            ready.wait()
+
+        args = (GUEST, self.cache, "docker", build.DOCKER_IMAGE)
+        with mock.patch.object(foreign, "container_build", side_effect=compiler), \
+                mock.patch.object(foreign, "fetch"), ThreadPoolExecutor(max_workers=2) as pool:
+            builds = [pool.submit(foreign.prepare, *args, offline=False) for _ in range(2)]
+            first, second = (job.result() for job in builds)
+        self.assertEqual(first, second)
+        self.assertEqual(list(first.parent.iterdir()), [first])
+        self.assertEqual((first / "vk-check").read_bytes(), b"vk-check")
+
+    def test_automatic_profiles_share_one_disk_and_preserve_the_old_names(self):
+        self.cache.mkdir()
+        tar = self.cache / "trixie-amd64-graphics.tar"
+        archive(tar, [(name, b"test", None) for name in [
+            build.VENUS_ICD, "usr/lib/x86_64-linux-gnu/libvulkan_virtio.so",
+            "usr/lib/x86_64-linux-gnu/dri/zink_dri.so", "usr/bin/vulkaninfo"]])
+        artifact = self.cache / "amd64"
+        for name in foreign.tomllib.loads(GUEST.read_text())["outputs"]:
+            (artifact / name).parent.mkdir(parents=True, exist_ok=True)
+            data = b'{"ICD":{"library_path":"test"}}' if name.endswith(".json") else b"\x7fELF\x02\x01" + bytes(12) + b"\x3e\x00"
+            (artifact / name).write_bytes(data)
+        (artifact / "checksums.json").write_text("{}")
+
+        def xtask(command, **kwargs):
+            self.assertIn("--offline", command)
+            self.assertIn("--graphics", command)
+            self.assertEqual(kwargs["env"]["CARGO_NET_OFFLINE"], "true")
+            with tarfile.open(command[command.index("--linux-rootfs-tar") + 1]) as overlay:
+                for name in ("vk-check", "gl-check", "nanami-gpu-check"):
+                    self.assertTrue(overlay.getmember("debian/rootfs/usr/local/bin/" + name).mode & 0o111)
+                for name, desktop in (("debian", False), ("debian-desktop", True)):
+                    config = json.load(overlay.extractfile(name + "/config.json"))
+                    self.assertEqual(config, json.load(overlay.extractfile(name + "-gpu/config.json")))
+                    self.assertEqual(config, build.configuration(desktop, True, True))
+                self.assertIn("debian/rootfs/" + build.PRIVATE_ICD, overlay.getnames())
+            Path(command[command.index("--output-image") + 1]).write_bytes(b"disk")
+
+        args = [*self.options, "--offline", "--builder", "docker"]
+        with mock.patch.object(build.subprocess, "check_output", return_value=str(artifact)), \
+                mock.patch("sys.stdout", io.StringIO()):
+            with mock.patch.object(build.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "cargo")):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    build.main(args)
+            self.assertFalse(self.output.exists())
+            self.assertFalse(list(self.root.glob(".debian-*")))
+            with mock.patch.object(build.subprocess, "run", side_effect=xtask):
+                build.main(args)
+        self.assertEqual(sorted(p.name for p in self.output.iterdir()), ["SHA256SUMS", "manifest.json", "nanami-debian.img"])
+        self.assertEqual((self.output / "SHA256SUMS").read_text().split()[0], hashlib.sha256(b"disk").hexdigest())
+        self.assertEqual(json.loads((self.output / "manifest.json").read_text())["graphics"], "auto")

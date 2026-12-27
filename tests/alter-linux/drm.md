@@ -143,7 +143,7 @@ the map ioctl supplies an offset but mmap rejects device-only storage
 with EINVAL. A PRIME round trip cannot make it CPU-visible. Software
 KMS and DMA_BUF_IOCTL_SYNC require CPU-visible storage as well.
 
-The optional [CPU worker](../../thirdparty/venus/README.md) registers a
+The optional [CPU worker](../../docs/gpu-venus.md) registers a
 private transport for software rendering tests. A worker control fd
 cannot replace an active service queue. Closing the worker invalidates
 that transport without redirecting the application to another device.

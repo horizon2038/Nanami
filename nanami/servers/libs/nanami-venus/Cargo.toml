@@ -3,6 +3,9 @@ name = "nanami-venus"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+graphics = []
+
 [dependencies]
 nanami-client = { path = "../nanami-client" }
 nanami-runtime = { path = "../nanami-runtime" }

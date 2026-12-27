@@ -70,8 +70,17 @@ transparency, repeated text updates, and close/reap behavior.
 
 ## Optional Vulkan composition
 
-The default build blends translucent content on the CPU. To enable the
-Vulkan path, build the [native Venus libraries](../../../../thirdparty/venus/README.md)
+The standard build blends translucent content on the CPU. With
+`cargo xtask build --graphics`, including the unified Debian image, Honoka
+queries the registered render service once before starting its child.
+It uses the native Vulkan path for a verified local renderer or a
+Venus forwarding endpoint. A display-only service keeps the CPU path
+without starting a renderer. A forwarding endpoint still needs a host
+device check to establish whether hardware executes its commands.
+Set `NANAMI_HONOKA_VULKAN_DRIVER=cpu` when building a CPU composition
+control with GPU applications enabled.
+
+For the separate software worker test, build the [native Venus libraries](../../../../docs/gpu-venus.md)
 and include the matching Linux renderer, virglrenderer, Vulkan loader and
 ICD in the graphics root. Set both variables for the image build.
 

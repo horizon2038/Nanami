@@ -23,6 +23,30 @@ cargo xtask run
 Rebuilding can replace the boot disk. Back up guest data first.
 See `cargo xtask build --help` and `cargo xtask run --help` for options.
 
+### Debian on Alter/Linux
+
+From macOS on Apple Silicon or Linux on x86_64, use Python 3.11 or
+newer, Docker, curl and the normal Nanami build tools.
+
+```sh
+./thirdparty/debian/build.py disk
+```
+
+Boot `out/debian/nanami-debian.img` on an x86_64 UEFI system. This
+single disk includes the console and Xfce. Nanami detects graphics
+devices at boot. Alter exposes a VirtGPU DRM render node for a ready
+Intel or VirtIO Venus service. Without a renderer, the desktop can
+still use the firmware framebuffer.
+
+```text
+negoto run -b /alter/linux/debian d
+negoto run -b /alter/linux/debian-desktop --resolution 1280x720 x
+```
+
+See the [build options](thirdparty/debian/README.md#build-a-disk) and
+[physical Intel test guide](docs/gpu-bare-metal.md). Direct Intel GPU
+execution on the hardware below remains experimental and unverified.
+
 ## Tested hardware
 
 - Intel Core i3-8100T / 8 GB RAM

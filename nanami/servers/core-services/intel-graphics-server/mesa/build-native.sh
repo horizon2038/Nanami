@@ -92,7 +92,7 @@ meson setup "$out/drm-build" "$out/libdrm" "${cross[@]}" \
     -Dauto_features=disabled -Dtests=false -Dinstall-test-programs=false -Dudev=false
 ninja -C "$out/drm-build" -j"$JOBS" install
 sh "$here/native/build-musl.sh" "$out/musl" "$sysroot/musl"
-python3 "$here/../venus/renderer/build.py" "$2" "$out/venus" --native -j "$JOBS"
+python3 "$here/../venus/build.py" "$2" "$out/venus" --native -j "$JOBS"
 cp "$out/venus/renderer.o" "$sysroot/lib/nanami-venus-renderer.o"
 
 meson setup "$out/build" "$out/mesa" "${cross[@]}" --buildtype=release \

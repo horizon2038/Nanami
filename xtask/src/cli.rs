@@ -128,6 +128,9 @@ pub struct Common {
     pub boot_module: Vec<PathBuf>,
     #[arg(long)]
     pub skip_cpp: bool,
+    /// Build the native graphics libraries for x86_64 services. Device selection happens at boot.
+    #[arg(long)]
+    pub graphics: bool,
     #[arg(long)]
     pub verbose: bool,
     /// Print actions without building, writing files, or starting QEMU.

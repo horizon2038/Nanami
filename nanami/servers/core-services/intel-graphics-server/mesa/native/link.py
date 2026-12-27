@@ -1,5 +1,6 @@
 """Link identical resident Mesa objects for Nanami and the host ABI test."""
 import hashlib
+from itertools import pairwise
 import json
 from pathlib import Path
 import re
@@ -8,7 +9,6 @@ import subprocess
 
 
 HERE = Path(__file__).resolve().parent
-NATIVE = HERE.parents[2] / "nanami/servers/core-services/intel-graphics-server/mesa/native"
 CC = ["zig", "cc", "-target", "x86_64-linux-musl", "-fPIC", "-femulated-tls",
       "-O2", "-fno-sanitize=all", "-fno-stack-protector", "-ffreestanding",
       "-mno-red-zone", "-ffunction-sections", "-fdata-sections", "-fno-builtin"]
@@ -95,6 +95,20 @@ def adapt(name, text, once, splice):
     return text
 
 
+def toolchain_archives(log, output):
+    # With an empty cache Zig also links startup objects such as crt1.o.
+    # Only the link for our executable describes its C++ runtime.
+    commands = (shlex.split(line) for line in log.splitlines() if line.startswith("ld.lld "))
+    links = [args for args in commands if ("-o", str(output)) in pairwise(args)]
+    if len(links) != 1:
+        raise ValueError(f"expected one Zig link for {output}, found {len(links)}")
+    libs = ("libc++abi.a", "libc++.a", "libunwind.a", "libcompiler_rt.a")
+    selected = [arg for arg in links[0] if Path(arg).name in libs]
+    if tuple(Path(arg).name for arg in selected) != libs:
+        raise ValueError("unexpected C++ toolchain archives or link order")
+    return selected
+
+
 def prepare(root, sysroot):
     out = root / "nanami"
     # Ask the same toolchain for its actual C++ archives, never select a
@@ -104,11 +118,7 @@ def prepare(root, sysroot):
          "-fno-sanitize=all", "-fno-stack-protector", "-v", "-x", "c++",
          "-", "-o", out / "toolchain"], cwd=root, text=True, capture_output=True,
         input="int main() { return 0; }\n", check=True)
-    command, = [line for line in probe.stderr.splitlines() if line.startswith("ld.lld ")]
-    libs = ("libc++abi.a", "libc++.a", "libunwind.a", "libcompiler_rt.a")
-    cxx = [arg for arg in shlex.split(command) if Path(arg).name in libs]
-    if {Path(a).name for a in cxx} != set(libs):
-        raise ValueError("missing C++ toolchain archive")
+    cxx = toolchain_archives(probe.stderr, out / "toolchain")
     srcdir = Path(json.loads((root / "meson-info/meson-info.json").read_text())["directories"]["source"])
     abi = Path(json.loads(subprocess.check_output(["zig", "env"]))["lib_dir"]).resolve() / "libcxxabi"
     subprocess.run(["zig", "c++", *CC[2:], "-std=c++14", "-fno-exceptions", "-fno-rtti",
@@ -116,16 +126,16 @@ def prepare(root, sysroot):
                     abi / "src/cxa_exception_storage.cpp", "-o", out / "cxa.o"], cwd=root, check=True)
     renderer = sysroot / "lib/nanami-venus-renderer.o"
     if not renderer.is_file():
-        raise ValueError("run thirdparty/venus/renderer/build.py --native and install " + str(renderer))
+        raise ValueError("run nanami/servers/core-services/intel-graphics-server/venus/build.py --native and install " + str(renderer))
     runtime = [out / "cxa.o", renderer]
-    shaders = HERE.parents[2] / "tests/graphics"
+    shaders = HERE.parents[5] / "tests/graphics"
     for shader in ("triangle.vert", "triangle.frag", "verify.comp"):
         name = shader.split(".")[-1]
         subprocess.run(["glslangValidator", "-V", "--vn", name, "-o", out / (name + ".h"),
                         shaders / shader], check=True)
     for src in ("heap", "runtime", "probe", "check"):
         obj = out / (src + ".o")
-        subprocess.run([*CC, "-I", out, "-I", srcdir / "include", "-c", NATIVE / (src + ".c"),
+        subprocess.run([*CC, "-I", out, "-I", srcdir / "include", "-c", HERE / (src + ".c"),
                         "-o", obj], cwd=root, check=True)
         runtime.append(obj)
     return runtime, [*cxx[:-1], sysroot / "musl/lib/libc.a", cxx[-1]]
@@ -169,7 +179,7 @@ def finish(root, target, suffix, script, args, toolchain):
         subprocess.run(cmd, cwd=root, check=True, **kwargs)
 
     roots = ["--undefined=" + name for name in EXPORTS]
-    run("ld.lld", "-r", "-T", NATIVE / "init.ld", "--strip-debug", "--gc-sections",
+    run("ld.lld", "-r", "-T", HERE / "init.ld", "--strip-debug", "--gc-sections",
         *roots, "-o", partial, *runtime, *inputs, *libs)
     # Some lld versions keep debug relocations for relocatable output.
     run("llvm-objcopy", "--strip-debug", partial)

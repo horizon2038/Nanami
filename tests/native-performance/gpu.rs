@@ -956,6 +956,22 @@ fn renderer_reports_boot_failure_without_exposing_device_or_client_memory() {
 }
 
 #[test]
+fn display_only_provider_answers_status_without_advertising_venus() {
+    use gpu::{renderer::Status, venus};
+    let mut backend = mock::Fake::default();
+    let mut service = mock::provider::Service::default();
+    assert!(mock::provider::Service::handles(venus::REQUEST));
+    let query = [venus::STATUS, 0, 0, 0];
+    let (id, result) = service.request(7, venus::REQUEST, query, &mut backend).unwrap();
+    assert_eq!(Status::decode(id, result), Some(Status::DISPLAY_ONLY));
+    assert!(!Status::DISPLAY_ONLY.state.accepts_clients());
+    assert!(service.request(0, venus::REQUEST, query, &mut backend).is_err());
+    for args in [[venus::STATUS, 1, 0, 0], [venus::OPEN, 0, 0, 0], [venus::SUBMIT, 1, 0, 0]] {
+        assert!(service.request(7, venus::REQUEST, args, &mut backend).is_err());
+    }
+}
+
+#[test]
 fn renderer_status_requires_actual_readback_and_distinguishes_forwarding() {
     use gpu::renderer::{State::*, Status};
     let native = Status {
@@ -969,8 +985,11 @@ fn renderer_status_requires_actual_readback_and_distinguishes_forwarding() {
     assert_eq!(Status::decode(id, result | 1 << 8), None);
     assert_eq!(Status::decode(id, Forwarded as usize), None);
     assert_eq!(Status::decode(0, Forwarded as usize).unwrap().state, Forwarded);
+    assert!(Verified.accepts_clients());
+    assert!(Forwarded.accepts_clients());
     for state in [Disabled, QueueUnavailable, SubmissionFailed, DriverFailed, ReadbackFailed,
                   ServiceFailed, Lost] {
+        assert!(!state.accepts_clients());
         let failed = Status { state, checked_pixels: 0, ..native };
         let (a, b) = failed.encode();
         assert_eq!(Status::decode(a, b), Some(failed));

@@ -45,6 +45,34 @@ Rust package names use hyphens; imports use underscores
 (`nanami_runtime`, `nanami_client`, `nanami_uapi`).
 The wire numbers and Linux/FreeBSD guest ABIs are unchanged by this split.
 
+## Graphics dependencies
+
+Run `cargo xtask servers --arch x86_64 --graphics` to build the graphics
+components independently of a guest root filesystem. The ordinary
+target builds without the optional upstream libraries. The
+[Debian disk command](../../thirdparty/debian/README.md#build-a-disk)
+passes this feature automatically.
+
+- [intel-graphics-server](core-services/intel-graphics-server/mesa/recipe.toml)
+  builds its private ANV and HasVK archives with the Venus renderer.
+- Alter depends on [nanami-venus](libs/nanami-venus/native/recipe.toml)
+  for the native client. Its Linux and FreeBSD guest ICD build scripts
+  live under [Alter](apps/alter/shared/mesa/).
+- [Honoka](apps/honoka/README.md#optional-vulkan-composition) checks
+  renderer availability before it starts the native Vulkan worker.
+- [WebGPU](apps/alter/linux/workers/webgpu/README.md) is a separate
+  Linux worker. Its Cargo manifest opts out of native service packaging.
+
+The [source registry](vendor/graphics.toml) pins shared archives. Each
+component declares its commands, inputs and outputs in its own TOML file.
+The [build helper](../../xtask/foreign.py) uses Docker on Apple Silicon
+and on Linux with Docker installed. Linux x86_64 can also use local
+tools. Set `NANAMI_BUILD_BACKEND` to `docker` or `native` and
+`NANAMI_BUILD_CACHE` to override `out/dependencies`. The native builds
+and Docker builds have separate cache keys. Only the component selecting
+a library links it. At runtime the driver manager discovers the hardware
+and the driver verifies readiness before accepting a render session.
+
 ## Components and Packaging
 
 Boot services and manager-selected hardware drivers live in `core-services/`.

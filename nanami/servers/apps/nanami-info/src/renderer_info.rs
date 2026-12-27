@@ -164,7 +164,7 @@ pub fn write(text: &mut impl Write, port: Word, status: renderer::Status) {
             }
         }
     }
-    if matches!(status.state, State::Verified | State::Forwarded) {
+    if status.state.accepts_clients() {
         let _ = writeln!(text, "  Run alter --gpu-vulkan to check application rendering");
     }
 }

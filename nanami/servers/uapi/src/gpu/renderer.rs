@@ -340,6 +340,11 @@ pub enum State {
 }
 
 impl State {
+    /// A forwarded renderer accepts clients but may run on a CPU.
+    pub fn accepts_clients(self) -> bool {
+        matches!(self, Self::Verified | Self::Forwarded)
+    }
+
     pub fn startup_failed(self) -> bool {
         use State::*;
         matches!(self, QueueUnavailable | SubmissionFailed | DriverFailed | ReadbackFailed | ServiceFailed)
@@ -356,6 +361,15 @@ pub struct Status {
 }
 
 impl Status {
+    /// A functional display endpoint with no Vulkan device.
+    pub const DISPLAY_ONLY: Self = Self {
+        state: State::Disabled,
+        vendor: 0,
+        device: 0,
+        revision: 0,
+        checked_pixels: 0,
+    };
+
     pub fn encode(self) -> (usize, usize) {
         let id = self.vendor as usize | (self.device as usize) << 16 | (self.revision as usize) << 32;
         (id, self.state as usize | (self.checked_pixels as usize) << 32)

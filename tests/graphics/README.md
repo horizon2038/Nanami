@@ -203,7 +203,7 @@ dependency and checks the BO-list completion after GEM_CLOSE and last
 DMA-BUF close. Build with Linux dma-buf.h and recent DRM UAPI headers
 including DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_TIMELINE.
 
-For the normal libdrm path, add the [session worker](../../thirdparty/venus/README.md)
+For the normal libdrm path, add the [session worker](../../docs/gpu-venus.md)
 and use `--venus-drm` in place of `--venus-vtest`. The two modes are
 mutually exclusive. The worker and client select distinct ICDs. An optional
 `--key-interval 0.12` shortens command input in KVM.
@@ -292,7 +292,7 @@ Use `--vulkan-swapchain`, `--vulkan-gbm` or `--vulkan-kms` in
 `tests/alter-linux/qemu-smoke.py`. The last two modes also verify actual
 Honoka pixels from QEMU. Pass `--exit-diagnostics` for comparable timings.
 Use `--venus-drm` to select the standard Mesa VirtGPU client. For CPU
-WSI with Lavapipe also follow the [separate ICD build](../../thirdparty/venus/README.md)
+WSI with Lavapipe also follow the [separate ICD build](../../docs/gpu-venus.md)
 and use `--venus-cpu-wsi`. Device selection and workload failures are
 fatal. No failed test is retried with another ICD by the launcher.
 
@@ -382,7 +382,7 @@ bash tests/graphics/stage-weston.sh out/lvp-root out/weston/root
 
 Rebuild the disk image. Run the two cases separately for direct
 Lavapipe, the packaged Venus ICD and optionally the private CPU WSI
-build with Wayland enabled (see thirdparty/venus/README.md).
+build with Wayland enabled (see docs/gpu-venus.md).
 
 ```bash
 for smp in 1 4; do
@@ -416,7 +416,7 @@ libxshmfence and OpenSSL development files. For private build sysroots
 install chrpath so staging can strip host paths from the DDX and Venus ICD.
 
 ```sh
-bash thirdparty/xorg/build.sh xorg-server_21.1.22.orig.tar.gz out/xorg-ddx
+bash thirdparty/debian/xorg/build.sh xorg-server_21.1.22.orig.tar.gz out/xorg-ddx
 bash tests/graphics/stage-dri3.sh out/lvp-root out/xorg-ddx/build
 ```
 
@@ -544,7 +544,7 @@ list and can still receive SIGHUP during xinit teardown.
 
 ### Native client
 
-Follow the [native codec build](../../thirdparty/venus/README.md#native-nanami-transport)
+Follow the [native codec build](../../docs/gpu-venus.md#native-nanami-transport)
 and stage the same worker as for VirtGPU. Run without syscall tracing
 for timing comparisons.
 
@@ -629,8 +629,8 @@ the executable in the Linux root alongside vk-check and alter-virtgpu.sh.
 Keep the same ICDs, Vulkan loader and renderer worker as the DRM test.
 
 ```sh
-cargo build --manifest-path thirdparty/webgpu/Cargo.toml --release --locked
-install -m755 thirdparty/webgpu/target/release/webgpu-check "$root/bin/"
+cargo build --manifest-path nanami/servers/apps/alter/linux/workers/webgpu/Cargo.toml --release --locked
+install -m755 nanami/servers/apps/alter/linux/workers/webgpu/target/release/webgpu-check "$root/bin/"
 python3 tests/alter-linux/qemu-smoke.py --accel kvm --image "$image" --smp 1 --webgpu-lvp
 python3 tests/alter-linux/qemu-smoke.py --accel kvm --image "$image" --smp 1 --venus-drm webgpu
 ```
@@ -654,7 +654,7 @@ libgcc_s, glibc and a Vulkan ICD in the Alter/Linux root. The default
 uses Lavapipe.
 
 ```sh
-install -m755 thirdparty/webgpu/target/release/webgpu-worker "$root/bin/"
+install -m755 nanami/servers/apps/alter/linux/workers/webgpu/target/release/webgpu-worker "$root/bin/"
 for smp in 1 4; do
   python3 tests/alter-linux/qemu-smoke.py --image "$image" --accel kvm \
     --gpu virtio --expect-display-transactions --smp "$smp" --native-webgpu
@@ -680,7 +680,7 @@ for smp in 1 4; do
 done
 ```
 
-[Native API and worker limits](../../thirdparty/webgpu/README.md).
+[Native API and worker limits](../../nanami/servers/apps/alter/linux/workers/webgpu/README.md).
 The native program supplies the same shader and parameters as the Linux
 client and checks every result in the native address space. It submits
 a final draw with no compute pass for visual verification. The QEMU
@@ -724,7 +724,7 @@ Use the same sysroot as above, including the clang resource headers and
 static libraries. The amd64 FreeBSD 14.4 base.txz used here has SHA-256
 `769f60a6eea2938ad6b7943cfbcc17dfaf7d1f7ba59a32b869a00349302df853`.
 Use the libdrm 2.4.131 and Mesa 26.0.3 .tar.xz archives. The builder
-checks both digests and applies the patches in thirdparty/venus. It needs
+checks both digests and applies the patches in nanami/servers/apps/alter/shared/mesa. It needs
 Python 3.11+, Mesa's Python build dependencies, glslangValidator and
 the cross-build tools for the KMS case. Use a fresh build directory if
 the patches or sysroot change.
@@ -759,7 +759,7 @@ and compute verifier. The GL fixture uses the same ICD via static Zink
 and surfaceless EGL. No CPU driver is linked. The offscreen path requires
 no exported memory fd. These tests do not assert FreeBSD desktop WSI
 or direct Nanami ownership of the physical GPU. To measure Honoka
-separately, build the [native codec](../../thirdparty/venus/README.md#native-nanami-transport),
+separately, build the [native codec](../../docs/gpu-venus.md#native-nanami-transport),
 set `NANAMI_HONOKA_VULKAN_DRIVER=gpu-service` at OS build time and
 add `--expect-honoka-vulkan --expect-honoka-driver intel` to the Venus runs.
 
@@ -958,7 +958,7 @@ and device-local memory are outside the test.
 
 ## Pending cross-process Vulkan fence on Linux
 
-Build and stage the [private render server](../../thirdparty/venus/README.md#optional-linux-ring-notification-comparison).
+Build and stage the [private render server](../../docs/gpu-venus.md#optional-linux-ring-notification-comparison).
 Keep the stock Mesa client and normal ring notifications.
 
 ```sh
@@ -977,7 +977,7 @@ Only then can the writer signal the timeline. The reader requires
 poll wakeup, a completed sync_file and Vulkan fence and the expected
 contents of all 256 KiB. Each endpoint must report 16 pending imports.
 Both virglrenderer 1.2.0 with Lavapipe and 1.3.0 with host Intel ANV
-timed out without the [pending fence reset patch](../../thirdparty/venus/README.md#exporting-pending-vulkan-fences).
+timed out without the [pending fence reset patch](../../docs/gpu-venus.md#exporting-pending-vulkan-fences).
 
 ### VirtIO GPU service with Intel host rendering
 

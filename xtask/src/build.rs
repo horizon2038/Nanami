@@ -52,6 +52,9 @@ pub fn servers(root: &Path, args: &Common) -> Result<()> {
         if app.binary == "alter-linux" && args.arch == Arch::X86_64 {
             cmd.args(["--features", "embedded-receiver"]);
         }
+        if app.graphics {
+            cmd.args(["--features", "graphics"]);
+        }
         if args.profile == Profile::Release {
             cmd.arg("--release");
         }

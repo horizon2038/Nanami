@@ -1,9 +1,13 @@
 # Mesa Venus builds for Nanami
 
+The [Debian disk](../thirdparty/debian/README.md#build-a-disk) builds the
+guest ICD and both native components automatically. Use the steps below
+to develop individual components or set up the external QEMU renderer.
+
 For normal Linux clients, Alter exposes the VirtGPU DRM render node when
 the graphics session has access to a Venus-capable service. Mesa uses
 the standard Linux DRM transport. The application opens renderD128
-without taking DRM master. See [DRM discovery](../../tests/alter-linux/drm.md#virtgpu-discovery).
+without taking DRM master. See [DRM discovery](../tests/alter-linux/drm.md#virtgpu-discovery).
 
 ## Distribution Mesa with VirtIO Venus
 
@@ -15,7 +19,7 @@ It needs Meson, Ninja, libepoxy, libdrm, Vulkan and Linux development
 headers. Use a fresh build directory.
 
 ```sh
-bash thirdparty/venus/build-render-server.sh virglrenderer_1.3.0.orig.tar.bz2 out/renderer --qemu
+bash tests/graphics/virglrenderer/build.sh virglrenderer_1.3.0.orig.tar.bz2 out/renderer --qemu
 export RENDER_SERVER_EXEC_PATH="$PWD/out/renderer/build/server/virgl_render_server"
 export LD_LIBRARY_PATH="$PWD/out/renderer/build/src${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 ```
@@ -40,19 +44,19 @@ limitation. [Vulkan forbids that combination](https://docs.vulkan.org/refpages/l
 
 The server may export host-visible memory for a resource blob even
 when the guest requests an
-ordinary buffer. The [server patch](virglrenderer-1.2.0-blob-buffers.patch)
+ordinary buffer. The [server patch](../tests/graphics/virglrenderer/virglrenderer-1.2.0-blob-buffers.patch)
 uses the same handle selection as the allocator and checks the actual
 buffer usage before declaring that type at creation and at the
 maintenance4 requirements query. Explicit external handle requests
 remain intact. This concerns the host Vulkan allocation only. No new
 DRM ioctl or guest sharing permission is involved. Similarly, the
-[image patch](virglrenderer-1.2.0-blob-images.patch) checks the host
+[image patch](../tests/graphics/virglrenderer/virglrenderer-1.2.0-blob-images.patch) checks the host
 format and size bounds before adding a handle to a linear image with
 an undefined initial layout. It skips sparse, protected, dedicated-only
 and preinitialized images. Neither patch implements general external
 memory interoperability for arbitrary resources.
 
-Verify with [host synchronization validation](../../tests/graphics/README.md#host-validation-with-a-venus-guest).
+Verify with [host synchronization validation](../tests/graphics/README.md#host-validation-with-a-venus-guest).
 Collect the layer output even when the guest exits normally. A driver can
 return correct pixels while violating the
 [Vulkan buffer binding requirements](https://docs.vulkan.org/refpages/latest/refpages/source/VkBindBufferMemoryInfo.html).
@@ -61,7 +65,7 @@ storage, different external synchronization support and CPU presentation.
 
 ## Optional software worker
 
-The [Linux worker](../../nanami/servers/apps/alter/linux/workers/venus/venus-server.c)
+The [Linux worker](../nanami/servers/apps/alter/linux/workers/venus/venus-server.c)
 is a separate test path. It links to libvirglrenderer,
 initializes its Venus render server, reads the live Venus capset and binds
 it to this session. No virtual PCI data or host render device is required.
@@ -70,13 +74,13 @@ session by this registration.
 
 ## Reproduce
 
-Use the x86-64 [graphics fixture](../../tests/graphics/README.md). Stage
+Use the x86-64 [graphics fixture](../tests/graphics/README.md). Stage
 Lavapipe, Venus and optionally Zink before the following commands. Build
 with Linux UAPI headers and the matching virglrenderer development package.
 The tested configuration uses Ubuntu Mesa 26.0.8 and virglrenderer 1.2.0.
 
 ```sh
-sh thirdparty/venus/build.sh out/graphics
+sh nanami/servers/apps/alter/linux/workers/venus/build.sh out/graphics
 bash tests/graphics/stage-virtgpu.sh out/lvp-root out/graphics/venus-server
 ```
 
@@ -140,7 +144,7 @@ both masks. A watchdog covers lost notifications. Each renderer owns
 its pending requests independently of other applications.
 
 The optional private Mesa builds for Linux and FreeBSD share a
-[feedback barrier patch](mesa-26.0.3-feedback.patch). Two timeline
+[feedback barrier patch](../nanami/servers/apps/alter/shared/mesa/mesa-26.0.3-feedback.patch). Two timeline
 updates on the same Vulkan queue can overwrite the same eight-byte
 slot. The buffer barrier names both source memory writes and the
 destination transfer write without serializing other queues.
@@ -152,7 +156,7 @@ can reuse the local allocation. On overflow the encoder moves the
 prefix into shared storage once and stays pooled for subsequent
 recordings. Indirect descriptors refer exclusively to renderer
 resources. Other transports keep their original storage policy. See
-[command recording tests](../../docs/gpu-linux-kvm.md#recording-and-resetting-command-buffers).
+[command recording tests](gpu-linux-kvm.md#recording-and-resetting-command-buffers).
 
 After the last submitting description closes, a provider advertising
 DRAIN_UNPOSTED can receive DRAIN in place of the next POLL. This stops
@@ -160,7 +164,7 @@ new submissions and permits a failed completion for a queue dependency
 which has never reached hardware. Mappings and shared page grants have
 their own lifetime through UNREF and CLOSE. A provider without this
 capability continues normal polling. See the [client exit
-test](../../docs/gpu-linux-kvm.md#client-exit-behind-a-cpu-dependency).
+test](gpu-linux-kvm.md#client-exit-behind-a-cpu-dependency).
 
 ## Worker protocol negotiation
 
@@ -232,7 +236,7 @@ The packaged client needs renderer-side SYNC_FD semaphore import to offer
 VK_KHR_swapchain. With DMA_BUF_IOCTL_EXPORT_SYNC_FILE and SYNC_IOC_FILE_INFO
 available on Alter/Linux, Mesa 26.0.8 supports this path with Lavapipe.
 Use --venus-drm --vulkan-swapchain for the stock headless test.
-For --venus-drm --vulkan-x11 stage the [DRI3 modesetting module](../../tests/graphics/README.md#dri3-and-present).
+For --venus-drm --vulkan-x11 stage the [DRI3 modesetting module](../tests/graphics/README.md#dri3-and-present).
 The packaged ICD uses Xorg shared idle fences to reuse swapchain images.
 Keep the separate CPU build for systems without renderer SYNC_FD support
 and for software image comparisons. Build a second Venus
@@ -241,7 +245,7 @@ toolchain, the Mesa Python code-generation dependencies and X11, XCB, DRM,
 compression and XML development files. Use an empty build location.
 
 ```sh
-bash thirdparty/venus/build-mesa.sh mesa_26.0.3.orig.tar.xz out/venus-wsi
+bash nanami/servers/apps/alter/shared/mesa/build-mesa.sh mesa_26.0.3.orig.tar.xz out/venus-wsi
 bash tests/graphics/stage-cpu-wsi.sh out/lvp-root out/venus-wsi/build
 ```
 
@@ -295,7 +299,7 @@ and install clang, binutils, glslangValidator and Vulkan headers. The archive is
 freestanding. The generated code stays in the build directory.
 
 ```sh
-bash thirdparty/venus/build-native.sh out/venus-wsi/source out/venus-native
+bash nanami/servers/libs/nanami-venus/native/build.sh out/venus-wsi/source out/venus-native
 export NANAMI_VENUS_NATIVE="$PWD/out/venus-native"
 ```
 
@@ -385,7 +389,7 @@ resources until context teardown.
 
 ### Native surface subset
 
-The experimental [surface header](../../nanami/servers/libs/nanami-venus/native/nanami_surface.h) uses a
+The experimental [surface header](../nanami/servers/libs/nanami-venus/native/nanami_surface.h) uses a
 process-local structure type for VK_NNM_nanami_surface. The private
 platform supports one externally synchronized stream, one existing
 graphics and compute family, a fixed BGRA8 window, two or three images,
@@ -406,14 +410,14 @@ glslangValidator for the compositor shader. Only the optional smoke
 archive needs the graphics tests.
 
 ```sh
-bash thirdparty/venus/build-native.sh out/venus-wsi/source out/venus-native --library-only
+bash nanami/servers/libs/nanami-venus/native/build.sh out/venus-wsi/source out/venus-native --library-only
 ```
 
 Link libnanami_venus.a with the Rust nanami-venus transport. The native
 process must own the launch control mapping and dedicated worker.
 Reserve slots 27 and 31. Call nanami_venus::with_worker with a timer
 port, timeout in milliseconds and a synchronous callback. Forward its
-opaque pointer and resource ID to [nn_venus_run](../../nanami/servers/libs/nanami-venus/native/nanami_venus.h)
+opaque pointer and resource ID to [nn_venus_run](../nanami/servers/libs/nanami-venus/native/nanami_venus.h)
 with the desired staging size, application callback and local data.
 Use all handles during this callback only. Quiesce queue work and destroy
 application objects before returning. The application owns the optional
@@ -421,10 +425,10 @@ window returned by the transport and reaps the launched worker.
 
 The full build also emits libnanami_venus_smoke.a. The optional Alter
 probe calls the same driver entry point and supplies tests from
-[the native workload](../../tests/graphics/native-client.c). Its
+[the native workload](../tests/graphics/native-client.c). Its
 protocol-level assertions use the internal header for instrumentation.
 
-[The presentation example](../../tests/graphics/native-present.c) uses
+[The presentation example](../tests/graphics/native-present.c) uses
 the public API. The client supports up to eight primary command buffers
 from the supplied pool and 16 binary semaphores per session. Independent
 recordings each accumulate 1 KiB of commands and flush on demand.
@@ -444,7 +448,7 @@ package. The script verifies the SHA-256 before extraction. Set
 `JOBS` to limit parallel compilation.
 
 ```sh
-bash thirdparty/venus/build-render-server.sh virglrenderer_1.2.0.orig.tar.bz2 out/renderer
+bash tests/graphics/virglrenderer/build.sh virglrenderer_1.2.0.orig.tar.bz2 out/renderer
 bash tests/graphics/stage-cpu-wsi.sh out/lvp-root out/venus-wsi/build out/renderer/build
 ```
 
@@ -453,7 +457,7 @@ Substitute `virglrenderer_1.3.0.orig.tar.bz2` in the first command for
 patches retain their original filenames. Only 1.2 needs the glibc
 patch. To run a QEMU host server use the executable under
 `out/renderer/build/server` on the host. The optional [fixed mapping
-path](../../docs/gpu-linux-kvm.md#fixed-address-host-memory-experiment)
+path](gpu-linux-kvm.md#fixed-address-host-memory-experiment)
 also requires QEMU to be built with a libvirglrenderer exposing
 `virgl_renderer_resource_map_fixed`. Changing the server alone cannot
 add that capability to a QEMU binary.

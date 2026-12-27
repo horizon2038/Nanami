@@ -1,9 +1,9 @@
 # Native WebGPU worker
 
-The [worker and device implementation](../../nanami/servers/apps/alter/linux/workers/webgpu)
-run under Alter/Linux. This directory contains their Cargo build recipe.
+The [worker](worker.rs) and its Cargo build run under the Linux ABI.
+The Cargo manifest excludes the helper from the A9N service payload.
 
-[Build and boot tests](../../tests/graphics/README.md#webgpu-on-alterlinux)
+[Build and boot tests](../../../../../../../tests/graphics/README.md#webgpu-on-alterlinux)
 use a separate Cargo manifest so the target OS never needs Rust std.
 The wgpu dependency enables only Vulkan, std and WGSL. Restrict
 VK_DRIVER_FILES in the launch environment and check the adapter identity.
@@ -15,10 +15,10 @@ matches the physical PCI device and measures its render engine.
 
 ## Calling from native Rust
 
-Use [nanami_venus::webgpu](../../nanami/servers/libs/nanami-venus/src/webgpu.rs)
+Use [nanami_venus::webgpu](../../../../../libs/nanami-venus/src/webgpu.rs)
 with a fresh Alter graphics launch of webgpu-worker. The launcher owns the
 control mapping, worker process and timer port. Reserve notification slot
-31 and window slot 27. The [example](../../nanami/servers/apps/alter/src/native.rs)
+31 and window slot 27. The [example](../../../src/native.rs)
 creates an adapter query, a render target and a sequence of draws. After a
 draw succeeds use pixel(x, y) to read a BGRA word, or present() to copy
 the result to a native Honoka window. Keep the returned surface alive
@@ -42,7 +42,7 @@ a shrink-sealed two-page memfd. The first page carries requests, the
 second holds adapter information. A matching native application uses
 a typed attach and publishes a command by sequence number and length.
 The supervisor checks the launcher, worker session, sequence and maximum
-size. The worker snapshots the command once. See the [wire contract](../../nanami/servers/uapi/src/alter/webgpu.rs).
+size. The worker snapshots the command once. See the [wire contract](../../../../../uapi/src/alter/webgpu.rs).
 
 On integrated and CPU adapters offering MAPPABLE_PRIMARY_BUFFERS, the
 compute pass writes directly to the readback buffer. Other adapters
@@ -69,7 +69,7 @@ render-only shader verifies a non-aligned width and a multi-page result.
 
 ```sh
 VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json \
-  cargo test --manifest-path thirdparty/webgpu/Cargo.toml --locked --release \
+  cargo test --manifest-path nanami/servers/apps/alter/linux/workers/webgpu/Cargo.toml --locked --release \
   -- --include-ignored
 ```
 
@@ -88,7 +88,7 @@ following command. Pass `--reference /path/to/old/webgpu-check` to
 alternate two builds. For software select `--driver lvp` and its ICD.
 
 ```sh
-python3 tests/graphics/webgpu/measure.py thirdparty/webgpu/target/release/webgpu-check \
+python3 tests/graphics/webgpu/measure.py nanami/servers/apps/alter/linux/workers/webgpu/target/release/webgpu-check \
   --driver intel --icd /usr/share/vulkan/icd.d/intel_icd.json \
   --render-node /dev/dri/renderD128 --cores 1 4 --runs 9
 ```

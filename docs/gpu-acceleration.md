@@ -13,7 +13,7 @@ driver still needs a successful boot and pixel verification on that GPU.
 
 ## Where to resume
 
-Start with the [current interactive image](gpu-linux-kvm.md#standard-render-node-discovery-before-v0120)
+Start with the [unified Debian disk](../thirdparty/debian/README.md#build-a-disk)
 and the [Alter render device contract](../nanami/servers/apps/alter/README.md#render-devices).
 The primary physical target is a Core i3-8100 with integrated UHD 630.
 The direct driver selects a platform from PCI identity, GT topology and
@@ -26,9 +26,10 @@ stepping. No A9N change is needed to build the image.
 | VirtIO to Linux Intel | Independent i915 engine counters, draw and compute readback, [Debian and Xfce](gpu-linux-kvm.md#full-desktop-regression-before-sharing), [FreeBSD](gpu-linux-kvm.md#freebsd-opengl-launch), [WebGPU](gpu-linux-kvm.md#webgpu-through-the-gpu-service), [Honoka](gpu-linux-kvm.md#interactive-debian-with-gpu-composition) | Recheck transport-specific features against the host versions in the [fence results](gpu-linux-kvm.md#context-timeline-qualification) |
 | CPU | Separate Lavapipe, Zink on Lavapipe and framebuffer tests | Exclude these runs from hardware results |
 
-Rebuild the [private Intel archives](../thirdparty/mesa-intel/README.md)
-before the [Debian USB image](../thirdparty/debian/README.md#intel-gpu-profiles).
-Use the manual profile for a real machine. The observer is an isolated
+Run `./thirdparty/debian/build.py disk` for the interactive USB image.
+Cargo builds the [private Intel archives](../nanami/servers/core-services/intel-graphics-server/mesa/README.md)
+and native Venus client with their respective components. Use the
+ordinary Debian bundles on a real machine. The observer is an isolated
 CI program that must fail every pixel check. Record the image digest,
 the device status and the before/after batch counters with the Debian
 report. A GPU name alone does not qualify a hardware path. The latest
@@ -44,14 +45,14 @@ three different outcomes.
 
 | Phase | Implementation and evidence | Boundary |
 | --- | --- | --- |
-| 0 | [Architecture survey](#initial-inspection-and-evidence-2026-12-26), [Mesa and renderer build](../thirdparty/mesa-intel/README.md), [FreeBSD discovery](gpu-linux-kvm.md#alterfreebsd) | Pinned sources, x86-64 |
+| 0 | [Architecture survey](#initial-inspection-and-evidence-2026-12-26), [Mesa and renderer build](../nanami/servers/core-services/intel-graphics-server/mesa/README.md), [FreeBSD discovery](gpu-linux-kvm.md#alterfreebsd) | Pinned sources, x86-64 |
 | 1 | [Display transactions](#display-transaction-bring-up), negotiated modes and damage, framebuffer adapter and Honoka, [compatibility boots](gpu-linux-kvm.md#queued-display-and-intel-handoff-regression-results) | Plane and vblank support depends on the display endpoint |
 | 2 | [Session rights, handles, buffers, images and sync](#native-resource-protocol-v1), [channels](#native-cross-process-channel), [Linux sharing](gpu-linux-kvm.md#render-context-sharing-through-prime) | Cross-session grants and independent mappings retain an object until its last reference |
 | 3 | [Venus command transport and CPU Vulkan](#alterlinux-venus-investigation), [compositor](#honoka-vulkan-integration-trials) | Lavapipe remains a CPU control |
 | 4 | [DRM discovery, GEM, contexts, blobs and execution](../tests/alter-linux/drm.md), [syncobj](#linux-drm-syncobj-eventfd), Vulkan enumeration and checked compute | Virtual DRM on Alter/Linux |
 | 5 | [DRI3](#linux-dri3-streaming-from-vulkan), [stock X11](#stock-venus-x11-swapchain-on-linux), [Wayland](#linux-nested-wayland-test), [Xfce](gpu-linux-kvm.md#checking-xfce-scanout-independently), Zink via EGL and GLX, GBM | Desktop input and visible pixels tested. CPU display copies can coexist with accelerated applications |
 | 6 | [GT ownership](gpu-linux-kvm.md#gen9-reset-audit), [private queues and ANV](gpu-linux-kvm.md#gen9-queue-initialization-and-pci-coverage), [DMA and retirement](gpu-linux-kvm.md#debian-and-queue-setup-checks) | Physical MI writes, interrupts, context saves, reset and Vulkan readback on Nanami remain open |
-| 7 | [WSI, swapchains and image lifetime](#linux-kms-and-native-wsi-unified-image-ownership), [Honoka composition](gpu-linux-kvm.md#interactive-debian-with-gpu-composition), [WebGPU](gpu-linux-kvm.md#webgpu-through-the-gpu-service) | Separate CPU and forwarded Intel runs. GPU composition is opt-in |
+| 7 | [WSI, swapchains and image lifetime](#linux-kms-and-native-wsi-unified-image-ownership), [Honoka composition](gpu-linux-kvm.md#interactive-debian-with-gpu-composition), [WebGPU](gpu-linux-kvm.md#webgpu-through-the-gpu-service) | Separate CPU and forwarded Intel runs. The unified disk checks renderer readiness at startup |
 | 8 | [PCI coverage](gpu-linux-kvm.md#gen9-queue-initialization-and-pci-coverage), [Gen8/9 state](gpu-linux-kvm.md#initial-3d-state-on-gen8-and-gen9), [HasVK power requests](gpu-linux-kvm.md#broadwell-context-power-request) | PCI family, revision and fuse policy. Offline compiler coverage does not qualify a physical device |
 | 9 | [FreeBSD DRM/KMS](gpu-linux-kvm.md#alterfreebsd), [Mesa Venus, Vulkan and Zink](gpu-linux-kvm.md#freebsd-opengl-launch) | Tested amd64 clients and KMS fixture. The forwarded hardware measurement covers the host renderer |
 | 10 | [Scanout handoff](gpu-linux-kvm.md#splitting-render-and-scanout-ownership), [monitor timings](gpu-linux-kvm.md#cta-monitor-modes-on-the-inherited-intel-display), [queued flip](gpu-linux-kvm.md#queuing-a-direct-primary-plane-update), [cursor](gpu-linux-kvm.md#independent-pointer-plane) | Inherited Gen9 link and compatible primary plane. Refresh changes limited to the [validated same-clock subset](gpu-linux-kvm.md#opt-in-refresh-selection-on-a-single-gen9-core-display). Physical verification pending |
@@ -522,7 +523,7 @@ asynchronous context fence callbacks. The unmodified Mesa 26.0.8 guest
 loads its virtio ICD with VN_DEBUG unset. In the 1-vCPU vulkaninfo trace
 the client issued six GETPARAM calls, one GET_CAPS, two MAPs and 170
 EXECBUFFERs. The result was Vulkan 1.2.0, MESA_VENUS, CPU (llvmpipe).
-The [reproduction steps](../thirdparty/venus/README.md) keep the application,
+The [reproduction steps](gpu-venus.md) keep the application,
 renderer and virgl_render_server in separate guest processes. The two memory
 types observed in the rendering runs are SHM for command and reply traffic
 and coherent DMA-BUF for CPU-accessible device memory.
@@ -735,7 +736,7 @@ The smoke test can use those markers when startup messages are split.
 ### Ordered acquire signal
 
 Rebuilt the patched client from the checked Mesa archive using
-`thirdparty/venus/build-mesa.sh`. Publish the acquire signal to the same
+`nanami/servers/apps/alter/shared/mesa/build-mesa.sh`. Publish the acquire signal to the same
 Venus ring as the waiting submission. Check ring acceptance and preserve
 the synchronous diagnostic mode. With the same 64-frame verified workload,
 all four combinations passed. An earlier 1-vCPU run stalled before boot
@@ -1221,7 +1222,7 @@ a final unmodified draw, Honoka screen capture and worker exit. The
 memory took 135.173 and 244.106 ms respectively. This is a bounded
 native WGSL client backed by wgpu's Vulkan backend in a Linux ABI
 process. It does not exercise Vulkan through the freestanding C driver.
-See the [worker contract](../thirdparty/webgpu/README.md).
+See the [worker contract](../nanami/servers/apps/alter/linux/workers/webgpu/README.md).
 
 The two host worker tests passed, including a real Lavapipe render-only
 pipeline with a different shader, 65×19 target, 512-byte stride and
@@ -2114,7 +2115,7 @@ write is on the same Venus command ring as the blocking reset. Compare
 a private render server with asynchronous fence retirement while keeping
 the same distribution client and ordinary protocol notifications.
 
-The [private renderer](../thirdparty/venus/README.md#exporting-pending-vulkan-fences)
+The [private renderer](gpu-venus.md#exporting-pending-vulkan-fences)
 passed both runs with stock clients and standard protocol wakeups.
 At both ends 16 of 16 fence descriptors arrived pending, transitioned
 to readable and status 1, and passed the Vulkan wait and 256 KiB check.
@@ -2320,7 +2321,7 @@ Reuse the existing GEM mapping and DMA reservations, including imports.
 WAIT takes a snapshot, so a later submit cannot extend an existing
 wait. The supervisor sleeps on the existing readiness index. A blocked
 context does not prevent independent work. See the
-[worker protocol](../thirdparty/venus/README.md) for the wire layout.
+[worker protocol](gpu-venus.md) for the wire layout.
 
 The v6 worker attaches a real linear DMA-BUF via virglrenderer. The
 client maps different RAM. Worker CPU copies move only the requested

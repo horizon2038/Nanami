@@ -239,6 +239,7 @@ impl Service {
 
     pub fn handles(code: Word) -> bool {
         (GET_INFO..=PRESENT_BATCH).contains(&code)
+            || code == venus::REQUEST
             || (resource::GET_PROTOCOL_INFO..=resource::CREATE_MAPPED_IMAGE).contains(&code)
             || (transaction::GET_DISPLAY_INFO..=transaction::WAIT_SCANOUT).contains(&code)
     }
@@ -261,6 +262,12 @@ impl Service {
             return Err(RequestError::Unsupported);
         }
         match code {
+            // Render-capable providers dispatch Venus before this common
+            // display path. A 2D provider still answers discovery queries.
+            venus::REQUEST if args == [venus::STATUS, 0, 0, 0] => {
+                Ok(renderer::Status::DISPLAY_ONLY.encode())
+            }
+            venus::REQUEST => Err(RequestError::Unsupported),
             resource::GET_PROTOCOL_INFO..=resource::CREATE_MAPPED_IMAGE => {
                 self.resources.request(owner, code, args, backend)
             }

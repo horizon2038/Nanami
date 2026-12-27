@@ -1,0 +1,31 @@
+# Both Intel ICDs include the private Venus renderer. The host Mesa
+# generators are separate executables from the freestanding server objects.
+sources = ["mesa", "virglrenderer", "libdrm", "musl", "zig"]
+packages = [
+    "build-essential", "pkg-config", "glslang-tools", "libvulkan-dev", "libdrm-dev",
+    "xz-utils", "bzip2", "meson", "ninja-build", "python3-mako", "python3-yaml",
+    "python3-packaging", "python3-ply", "flex", "bison", "clang-19", "llvm-19-dev",
+    "lld-19", "libclang-19-dev", "libclang-cpp19-dev", "libclc-19", "libclc-19-dev",
+    "libllvmspirvlib-19-dev", "llvm-spirv-19", "spirv-tools", "spirv-headers",
+    "libelf-dev", "libexpat1-dev", "libudev-dev", "zlib1g-dev", "libzstd-dev",
+]
+inputs = [
+    "nanami/servers/core-services/intel-graphics-server/mesa/*.[ch]",
+    "nanami/servers/core-services/intel-graphics-server/mesa/*.py",
+    "nanami/servers/core-services/intel-graphics-server/mesa/*.inc",
+    "nanami/servers/core-services/intel-graphics-server/mesa/build-native.sh",
+    "nanami/servers/core-services/intel-graphics-server/mesa/native/*",
+    "nanami/servers/core-services/intel-graphics-server/mesa/native/musl/*.h",
+    "nanami/servers/core-services/intel-graphics-server/venus/*.inc",
+    "nanami/servers/core-services/intel-graphics-server/venus/build.py",
+    "nanami/servers/libs/nanami-venus/native/nanami_renderer.h",
+    "tests/graphics/triangle.vert", "tests/graphics/triangle.frag", "tests/graphics/verify.comp",
+]
+commands = [
+    ["bash", "nanami/servers/core-services/intel-graphics-server/mesa/build-native.sh",
+     "{mesa}", "{virglrenderer}", "{libdrm}", "{musl}", "{work}/intel"],
+]
+
+[outputs]
+"libnanami_anv.a" = "intel/build/nanami/libnanami_anv.a"
+"libnanami_hasvk.a" = "intel/build/nanami/libnanami_hasvk.a"

@@ -1,9 +1,6 @@
 #!/usr/bin/env python3
-"""Build a Debian trixie userspace with mmdebstrap, then package it for negoto.
-
-Bootstrap runs natively on Linux or in a disposable amd64 Docker container on
-macOS. Archive import and Nanami disk packaging run on the host in both cases.
-"""
+"""Build Debian trixie for Nanami. Use 'disk' for a complete x86_64 UEFI
+image. Individual options support importing and testing custom root filesystems."""
 import argparse
 import copy
 import hashlib
@@ -72,15 +69,20 @@ def bootstrap_backend(backend):
 def docker_bootstrap_command(mirror, mode="auto", image=DOCKER_IMAGE, name=None, graphics=False):
     if mode not in ("auto", "root"):
         raise ValueError("Docker bootstrap uses root mode; --mode unshare is native-only")
-    command = ["docker", "run", "--rm", "--platform", "linux/amd64",
-               "--cap-add", "SYS_ADMIN"]
+    command = ["docker", "run", "--rm", "--platform", "linux/amd64"]
+    bootstrap = bootstrap_command("-", mirror, "root", graphics)
+    if platform.system() == "Linux":
+        # The package set needs no mounted /proc, /sys or /dev in the chroot.
+        bootstrap.insert(1, "--skip=chroot/mount")
+    else:
+        # Preserve the Docker Desktop bootstrap used with Rosetta.
+        command.extend(["--cap-add", "SYS_ADMIN"])
     if name is not None:
         command.extend(["--name", name])
     # No host mounts, Docker socket, privileged mode, build cache or host chroot.
     # Only the resulting tar is streamed back through stdout. Diagnostics stay
     # on stderr so apt output cannot corrupt the archive.
-    return [*command, image, "/bin/sh", "-ec", DOCKER_SETUP, "nanami-debian",
-            *bootstrap_command("-", mirror, "root", graphics)]
+    return [*command, image, "/bin/sh", "-ec", DOCKER_SETUP, "nanami-debian", *bootstrap]
 
 
 def bootstrap(archive, mirror, mode="auto", backend="auto", image=DOCKER_IMAGE, graphics=False):
@@ -325,14 +327,15 @@ def install_graphics(entries, root, venus_build):
         (root / PRIVATE_ICD).write_text(json.dumps(metadata, indent=2) + "\n")
 
 
-def install_graphics_checks(root):
+def install_graphics_checks(root, binaries=None):
     """Install manual pixel checks without the destructive desktop test autostart."""
     directory = root / "usr/local/bin"
     directory.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".gpu-checks-", dir=root.parent) as temporary:
         for script, binary in (("build.sh", "vk-check"), ("build-zink.sh", "gl-check")):
-            subprocess.run(["sh", str(REPO / "tests/graphics" / script), temporary], check=True)
-            path = Path(temporary) / binary
+            if binaries is None:
+                subprocess.run(["sh", str(REPO / "tests/graphics" / script), temporary], check=True)
+            path = (binaries or Path(temporary)) / binary
             check_amd64(path)
             shutil.copyfile(path, directory / binary)
             (directory / binary).chmod(0o755)
@@ -342,7 +345,7 @@ def install_graphics_checks(root):
 
 
 def assemble(archive, output, shared_linux=None, graphics=False, venus_build=None, graphics_checks=False,
-             xorg_build=None):
+             xorg_build=None, check_binaries=None, auto_graphics=False):
     if not graphics and (venus_build is not None or graphics_checks or xorg_build is not None):
         raise ValueError("installing GPU software requires --with-graphics")
     if output.exists() or output.is_symlink():
@@ -391,21 +394,23 @@ def assemble(archive, output, shared_linux=None, graphics=False, venus_build=Non
             sys.modules[specification.name] = module
             specification.loader.exec_module(module)
             payload = module.install_shared_linux(root, shared_linux)
-        profiles = [("debian", False, False), ("debian-desktop", True, False)]
+        profiles = [("debian", False, auto_graphics), ("debian-desktop", True, auto_graphics)]
         if graphics:
             install_graphics(entries, root, venus_build)
             if xorg_build is not None:
                 # Resolve the module against the guest's libraries at runtime.
                 check_amd64(xorg_build / "build/hw/xfree86/drivers/modesetting/modesetting_drv.so")
-                subprocess.run(["bash", str(HERE.parent / "xorg/stage-dri3.sh"), str(root),
+                subprocess.run(["bash", str(HERE / "xorg/stage-dri3.sh"), str(root),
                                 str(xorg_build / "build")], check=True)
                 profile_paths.update((DRI3_DRIVER, "etc/X11/xorg-nanami-dri3.conf"))
             if graphics_checks:
-                install_graphics_checks(root)
+                install_graphics_checks(root, check_binaries)
                 profile_paths.update(("usr/local/bin/vk-check", "usr/local/bin/gl-check",
                                       "usr/local/bin/nanami-gpu-check"))
             if venus_build is not None:
                 profile_paths.update((PRIVATE_ICD, PRIVATE_LIBRARY))
+            # Old bundle names remain usable. On a complete disk they have
+            # exactly the same configuration as the ordinary entry points.
             profiles += [("debian-gpu", False, True), ("debian-desktop-gpu", True, True)]
         for name, desktop, gpu in profiles:
             directory = overlay / name
@@ -480,18 +485,23 @@ def desktop_probe(archive, output):
                         "debian/rootfs/usr/local/bin/nanami-debian-tools")
 
 
-def main():
+def arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", nargs="?", choices=("disk",),
+                        help="build out/debian/nanami-debian.img with console, Xfce and automatic graphics")
     parser.add_argument("--bootstrap", action="store_true", help="generate the archive (macOS: Docker; Linux: native mmdebstrap)")
-    parser.add_argument("--bootstrap-backend", choices=["auto", "native", "docker"], default="auto")
+    parser.add_argument("--bootstrap-backend", "--builder", choices=["auto", "native", "docker"], default="auto",
+                        help="build rootfs and native dependencies (disk prefers Docker when available)")
     parser.add_argument("--docker-image", default=DOCKER_IMAGE, help="amd64 Debian image used for Docker bootstrap")
-    parser.add_argument("--rootfs-tar", type=Path, default=HERE / "downloads/trixie-amd64.tar")
+    parser.add_argument("--rootfs-tar", type=Path, help="reuse an existing trixie amd64 tar, or create it with --bootstrap")
+    parser.add_argument("--cache-dir", type=Path,
+                        help="cache rootfs, verified sources and compiled libraries (disk defaults to out/dependencies)")
     parser.add_argument("--mirror", default=DEFAULT_MIRROR)
     parser.add_argument("--mode", choices=["auto", "unshare", "root"], default="auto")
     parser.add_argument("--print-bootstrap-command", action="store_true")
-    parser.add_argument("--output", type=Path, default=HERE / "build")
+    parser.add_argument("--output", type=Path, help="new destination directory, never overwrite guest data")
     parser.add_argument("--image", action="store_true", help="also build a bootable Nanami disk")
-    parser.add_argument("--with-tests", action="store_true", help="include the native negoto smoke helper (requires --image)")
+    parser.add_argument("--with-tests", action="store_true", help="include the native negoto smoke helper (disk or --image)")
     parser.add_argument("--with-graphics", action="store_true",
                         help="include Mesa Venus, Zink, Vulkan tools and two GPU-enabled profiles (CC targets Linux amd64)")
     parser.add_argument("--with-graphics-checks", action="store_true",
@@ -499,51 +509,80 @@ def main():
     parser.add_argument("--intel-observer", action="store_true",
                         help="negative control only, bind Alter to a test service with no GPU execution")
     parser.add_argument("--venus-build", type=Path,
-                        help="use the private ICD from thirdparty/venus/build-mesa.sh for the GPU profiles")
+                        help="use the private ICD from nanami/servers/apps/alter/shared/mesa/build-mesa.sh for the GPU profiles")
     parser.add_argument("--xorg-build", type=Path,
-                        help="use the DRI3 module from thirdparty/xorg/build.sh for the GPU desktop")
+                        help="use the DRI3 module from thirdparty/debian/xorg/build.sh for the GPU desktop")
     parser.add_argument("--size-mib", type=int, default=2048)
-    parser.add_argument("--offline", action="store_true", help="disable bootstrap and Cargo network access")
-    parser.add_argument("--shared-linux-dir", type=Path, default=REPO / "shared-linux")
+    parser.add_argument("--offline", action="store_true", help="use existing rootfs, graphics and Cargo caches only")
+    parser.add_argument("--shared-linux-dir", type=Path, help="explicitly import this host directory into a recipe")
     parser.add_argument("--no-shared-linux", action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.action == "disk":
+        if args.intel_observer or args.venus_build or args.xorg_build:
+            parser.error("custom drivers and --intel-observer require the individual build options without disk")
+        args.image = args.with_graphics = args.with_graphics_checks = True
+        args.output = args.output or REPO / "out/debian"
+        args.cache_dir = (args.cache_dir or REPO / "out/dependencies").absolute()
+        cross = (platform.system(), platform.machine()) != ("Linux", "x86_64")
+        if args.bootstrap_backend == "auto":
+            args.bootstrap_backend = "docker" if cross or (args.mode != "unshare" and shutil.which("docker")) else "native"
+        if cross and args.bootstrap_backend == "native":
+            parser.error("the native builder requires Linux x86_64, use --builder docker")
+        if args.mode == "unshare" and args.bootstrap_backend == "docker":
+            parser.error("--mode unshare is native-only")
+        if args.shared_linux_dir and not args.no_shared_linux and not args.shared_linux_dir.is_dir():
+            parser.error("--shared-linux-dir must name an existing directory")
+        if args.rootfs_tar is None:
+            args.rootfs_tar = args.cache_dir / "trixie-amd64-graphics.tar"
+            if not args.offline and not args.rootfs_tar.exists():
+                args.bootstrap = True
+    else:
+        args.rootfs_tar = args.rootfs_tar or (args.cache_dir or HERE / "downloads") / "trixie-amd64.tar"
+        args.output = args.output or HERE / "build"
+        args.shared_linux_dir = args.shared_linux_dir or REPO / "shared-linux"
     if (args.venus_build is not None or args.xorg_build is not None or args.with_graphics_checks) and not args.with_graphics:
         parser.error("--venus-build, --xorg-build and --with-graphics-checks require --with-graphics")
     if args.intel_observer and not (args.with_tests and args.venus_build and os.environ.get("NANAMI_INTEL_MESA")):
         parser.error("--intel-observer requires --with-tests, --venus-build and NANAMI_INTEL_MESA")
-    if args.print_bootstrap_command:
-        if bootstrap_backend(args.bootstrap_backend) == "docker":
-            command = docker_bootstrap_command(args.mirror, args.mode, args.docker_image,
-                                               graphics=args.with_graphics)
-            print(shlex.join(command) + " > " + shlex.quote(str(args.rootfs_tar)))
-        else:
-            print(shlex.join(bootstrap_command(args.rootfs_tar, args.mirror, args.mode, args.with_graphics)))
-        return
     if args.size_mib < 512:
         parser.error("--size-mib must be at least 512")
     if args.with_tests and not args.image:
         parser.error("--with-tests requires --image")
-    if args.bootstrap:
-        if args.offline:
-            parser.error("--bootstrap cannot be combined with --offline")
-        if args.output.exists() or args.output.is_symlink():
-            parser.error("output already exists; choose --output before bootstrapping")
-        bootstrap(args.rootfs_tar, args.mirror, args.mode, args.bootstrap_backend, args.docker_image,
-                  args.with_graphics)
-    if not args.rootfs_tar.is_file():
-        parser.error("rootfs archive is missing; use --bootstrap or --rootfs-tar")
-    shared = None if args.no_shared_linux or not args.shared_linux_dir.exists() else args.shared_linux_dir
-    output = assemble(args.rootfs_tar, args.output.absolute(), shared, args.with_graphics, args.venus_build,
-                      args.with_graphics_checks or (args.with_tests and args.with_graphics), args.xorg_build)
+    if args.bootstrap and args.offline:
+        parser.error("--bootstrap cannot be combined with --offline")
+    if not args.print_bootstrap_command and (args.output.exists() or args.output.is_symlink()):
+        parser.error(f"{args.output} already exists, choose a new --output to preserve guest data")
+    if not (args.bootstrap or args.print_bootstrap_command or args.rootfs_tar.is_file()):
+        parser.error(f"missing {args.rootfs_tar}, use --bootstrap or --rootfs-tar")
+    return args
+
+
+def build_environment(args):
+    system = os.environ.copy()
+    system.pop("NANAMI_INTEL_TEST_OBSERVER", None)
+    if args.offline:
+        system["CARGO_NET_OFFLINE"] = "true"
+    if args.action == "disk":
+        system.update(NANAMI_BUILD_CACHE=str(args.cache_dir), NANAMI_BUILD_BACKEND=args.bootstrap_backend,
+                      NANAMI_BUILD_IMAGE=args.docker_image)
+    return system
+
+
+def package(args, directory, graphics_dir=None):
+    shared = args.shared_linux_dir
+    if args.no_shared_linux or (shared and not shared.exists()):
+        shared = None
+    output = assemble(args.rootfs_tar, directory.absolute(), shared, args.with_graphics, graphics_dir or args.venus_build,
+                      args.with_graphics_checks or (args.with_tests and args.with_graphics), args.xorg_build,
+                      graphics_dir, auto_graphics=args.action == "disk")
     if args.image:
         cargo = os.environ.get("CARGO", "cargo")
-        payload = []
-        system = os.environ.copy()
-        system.pop("NANAMI_INTEL_TEST_OBSERVER", None)
+        payload = ["--graphics"] if args.action == "disk" else []
+        system = build_environment(args)
         if args.with_tests:
             desktop_probe(args.rootfs_tar, output)
             target = REPO / "nanami/servers/targets/x86_64/x86_64-unknown-a9n.json"
-            environment = os.environ.copy()
+            environment = system.copy()
             environment["CARGO_TARGET_DIR"] = str(REPO / "nanami/servers/target")
             environment.pop("RUSTFLAGS", None)
             environment["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join([
@@ -560,11 +599,59 @@ def main():
                 build_native("nanami/servers/core-services/intel-graphics-server/Cargo.toml",
                              "intel-icd-check", "--features", "guest-observer")
                 system["NANAMI_INTEL_TEST_OBSERVER"] = "1"
+        if args.action == "disk":
+            print("Building Nanami for x86_64 UEFI. The first Intel driver build can take several minutes.", flush=True)
         subprocess.run([cargo, "xtask", "build", "--skip-cpp", "--no-linux-bins", "--no-freebsd-bins",
                         *payload, "--linux-rootfs-tar", str(output / "overlay.tar"), "--rootfs-block-size", "4096", "--size-mib", str(args.size_mib),
                         "--rootfs", str(output / "rootfs.img"), "--output-image", str(output / "nanami-debian.img"),
                         *(["--offline"] if args.offline else [])], cwd=REPO, env=system, check=True)
+    return output
+
+
+def main(argv=None):
+    args = arguments(argv)
+    if args.print_bootstrap_command:
+        if bootstrap_backend(args.bootstrap_backend) == "docker":
+            command = docker_bootstrap_command(args.mirror, args.mode, args.docker_image,
+                                               graphics=args.with_graphics)
+            print(shlex.join(command) + " > " + shlex.quote(str(args.rootfs_tar)))
+        else:
+            print(shlex.join(bootstrap_command(args.rootfs_tar, args.mirror, args.mode, args.with_graphics)))
+        return
+    if args.bootstrap:
+        bootstrap(args.rootfs_tar, args.mirror, args.mode, args.bootstrap_backend, args.docker_image,
+                  args.with_graphics)
+    if args.action != "disk":
+        package(args, args.output)
+        return
+
+    print("Preparing the Debian amd64 Mesa client and graphics checks", flush=True)
+    graphics_dir = Path(subprocess.check_output(
+        [sys.executable, "-B", REPO / "xtask/foreign.py", "--prepare", HERE / "graphics.toml"],
+        cwd=REPO, env=build_environment(args), text=True).strip())
+    # Only publish a complete disk. The overlay and the second copy of the
+    # root filesystem can be discarded as soon as xtask finishes.
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".debian-", dir=args.output.parent) as tmp:
+        work = package(args, Path(tmp) / "work", graphics_dir)
+        result = Path(tmp) / "result"
+        result.mkdir()
+        disk = result / "nanami-debian.img"
+        (work / disk.name).rename(disk)
+        with disk.open("rb") as stream:
+            sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+        (result / "SHA256SUMS").write_text(f"{sha256}  {disk.name}\n")
+        manifest = json.loads((work / "manifest.json").read_text())
+        manifest["graphics"] = "auto"
+        manifest["guest_graphics_sha256"] = json.loads((graphics_dir / "checksums.json").read_text())
+        (result / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        result.rename(args.output)
+    print(f"Image ready: {args.output / disk.name}")
+    print(f"SHA-256: {sha256}")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, ValueError, subprocess.CalledProcessError, tarfile.TarError) as error:
+        sys.exit(f"Debian build failed: {error}")

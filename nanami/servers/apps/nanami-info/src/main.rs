@@ -128,21 +128,24 @@ fn write_renderer_info(text: &mut FixedText) {
     // The render service need not be the scanout provider.
     let status = nanami_runtime::connect_service_by_name(gpu::GPU_SERVICE, SLOT_GPU_SERVICE)
         .and_then(|_| gpu::renderer_status(nanami_runtime::ipc::process_slot_descriptor(SLOT_GPU_SERVICE)));
-    let Ok(status) = status else {
-        let _ = writeln!(text, "  Vulkan renderer status unavailable");
-        // A declined probe can exit before publishing the GPU service.
-        // Query only on this path, never during normal rendering.
-        use nanami_client::device;
-        if let Ok(Some(failure)) =
-            nanami_runtime::connect_service_by_name(device::DEVICE_MANAGER_SERVICE, SLOT_DEVICE_MANAGER)
-                .and_then(|_| device::display_failure(nanami_runtime::ipc::process_slot_descriptor(SLOT_DEVICE_MANAGER)))
-        {
-            renderer_info::write_display_failure(text, failure);
+    if let Ok(status) = status {
+        let port = nanami_runtime::ipc::process_slot_descriptor(SLOT_GPU_SERVICE);
+        renderer_info::write(text, port, status);
+        if status != gpu::renderer::Status::DISPLAY_ONLY {
+            return;
         }
-        return;
-    };
-    let port = nanami_runtime::ipc::process_slot_descriptor(SLOT_GPU_SERVICE);
-    renderer_info::write(text, port, status);
+    } else {
+        let _ = writeln!(text, "  Vulkan renderer status unavailable");
+    }
+    // A declined display probe may leave the framebuffer as the only
+    // provider. Report its predecessor's failure even on a working desktop.
+    use nanami_client::device;
+    if let Ok(Some(failure)) =
+        nanami_runtime::connect_service_by_name(device::DEVICE_MANAGER_SERVICE, SLOT_DEVICE_MANAGER)
+            .and_then(|_| device::display_failure(nanami_runtime::ipc::process_slot_descriptor(SLOT_DEVICE_MANAGER)))
+    {
+        renderer_info::write_display_failure(text, failure);
+    }
 }
 
 fn write_display_info(text: &mut FixedText) {

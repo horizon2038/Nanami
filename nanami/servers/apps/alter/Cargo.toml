@@ -3,6 +3,9 @@ name = "alter"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+graphics = ["nanami-venus/graphics"]
+
 [dependencies]
 nanami-venus = { path = "../../libs/nanami-venus" }
 nanami-runtime = { path = "../../libs/nanami-runtime" }

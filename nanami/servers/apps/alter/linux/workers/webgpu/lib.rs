@@ -281,7 +281,7 @@ mod tests {
                 a.features().contains(Features::MAPPABLE_PRIMARY_BUFFERS)
             }).unwrap();
             let shader = include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"), "/../../tests/graphics/webgpu/src/triangle.wgsl"
+                env!("CARGO_MANIFEST_DIR"), "/../../../../../../../tests/graphics/webgpu/src/triangle.wgsl"
             ));
             let mut target = Target::build(&adapter, 64, 64, shader, true, direct);
             assert_eq!(target.storage.is_none(), direct);

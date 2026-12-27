@@ -5,6 +5,7 @@ extern crate self as nanami_runtime;
 
 use gfx::honoka::composition as wire;
 pub use nanami_uapi::gfx;
+pub use nanami_uapi::os::OS_RESPONSE_INVALID_ARGUMENT;
 pub use std::println;
 use std::{cell::RefCell, sync::atomic::Ordering};
 pub type Word = usize;
@@ -12,6 +13,7 @@ pub type Word = usize;
 pub enum RequestError {
     InvalidArgument,
     Protocol,
+    Status(Word),
     Transport,
 }
 impl std::fmt::Display for RequestError {
@@ -53,6 +55,8 @@ fn pixel(pages: &mut [Page], index: usize) -> &mut u32 {
 
 #[derive(Default)]
 struct State {
+    renderer: Option<gpu::renderer::State>,
+    spawns: usize,
     pages: Vec<Page>,
     unmapped: Vec<Word>,
     imported: bool,
@@ -87,6 +91,7 @@ pub mod exec {
         _: Word,
         _: Word,
     ) -> Result<Word, RequestError> {
+        STATE.with_borrow_mut(|s| s.spawns += 1);
         Ok(42)
     }
 }
@@ -123,10 +128,19 @@ pub fn request_mapping_release(addr: Word, size: Word) -> Result<(), RequestErro
 }
 pub fn connect_service_by_name(name: &str, slot: Word) -> Result<(), RequestError> {
     assert_eq!((name, slot), (gpu::GPU_SERVICE, 31));
-    Ok(())
+    STATE.with_borrow(|s| s.renderer.map(|_| ()).ok_or(RequestError::Status(OS_RESPONSE_INVALID_ARGUMENT)))
 }
 pub mod gpu {
     pub use nanami_uapi::gpu::{renderer, GPU_SERVICE};
+    pub fn renderer_status(port: super::Word) -> Result<renderer::Status, super::RequestError> {
+        assert_eq!(port, 31);
+        let state = super::STATE.with_borrow(|s| s.renderer.unwrap());
+        let local = state == renderer::State::Verified;
+        Ok(renderer::Status {
+            state, vendor: if local { 0x8086 } else { 0 }, device: if local { 0x3e91 } else { 0 },
+            revision: 0, checked_pixels: if local { 65536 } else { 0 },
+        })
+    }
     pub mod staging {
         use super::super::*;
         pub unsafe fn import(port: Word, handle: Word, owner: Word, pages: &mut [Word]) -> Result<(), RequestError> {
@@ -247,7 +261,7 @@ fn start() -> Worker {
     let addr = bytes.as_mut_ptr() as Word;
     assert!(Worker::start(1, addr, bytes.len(), 2, "bad").is_err());
     assert!(Worker::start(1, addr, 32, 2, "/icd").is_err());
-    let worker = Worker::start(1, addr, bytes.len(), 2, "/icd").unwrap();
+    let worker = Worker::start(1, addr, bytes.len(), 2, "/icd").unwrap().unwrap();
     assert_eq!(u64::from_le_bytes(bytes[24..32].try_into().unwrap()), 6);
     assert!(bytes[40..].starts_with(
         b"alter\0-g\0--honoka-compositor\0/alter/linux/bin/venus-server\0/icd\0--native\0"
@@ -820,10 +834,28 @@ fn coincident_layers_remain_fused_across_a_capacity_boundary() {
 }
 
 #[test]
+fn automatic_composition_only_spawns_for_a_ready_renderer() {
+    use gpu::renderer::State::*;
+    for renderer in [None, Some(Disabled), Some(QueueUnavailable), Some(ReadbackFailed),
+                     Some(Lost), Some(Forwarded), Some(Verified)] {
+        STATE.with_borrow_mut(|s| *s = State { renderer, ..State::default() });
+        let mut block = [0xa5u8; 256];
+        let worker = Worker::start(1, block.as_mut_ptr() as Word, block.len(), 2, gpu::GPU_SERVICE).unwrap();
+        let ready = matches!(renderer, Some(Forwarded | Verified));
+        assert_eq!(worker.is_some(), ready);
+        STATE.with_borrow(|s| assert_eq!(s.spawns, usize::from(ready)));
+        if !ready {
+            assert_eq!(block, [0xa5; 256]);
+        }
+    }
+}
+
+#[test]
 fn service_staging_uses_authenticated_directory_and_releases_on_fault() {
-    STATE.with_borrow_mut(|s| *s = State::default());
+    STATE.with_borrow_mut(|s| *s = State { renderer: Some(gpu::renderer::State::Forwarded), ..State::default() });
     let mut block = [0u8; 256];
-    let mut worker = Worker::start(1, block.as_mut_ptr() as Word, block.len(), 2, gpu::GPU_SERVICE).unwrap();
+    let mut worker = Worker::start(1, block.as_mut_ptr() as Word, block.len(), 2, gpu::GPU_SERVICE)
+        .unwrap().unwrap();
     assert_eq!(u64::from_le_bytes(block[24..32].try_into().unwrap()), 2);
     assert!(block[40..].starts_with(b"alter\0--gpu-compositor\0"));
     worker.attach(42, wire::VERSION).unwrap();

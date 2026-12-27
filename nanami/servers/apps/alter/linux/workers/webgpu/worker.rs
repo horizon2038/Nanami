@@ -352,7 +352,9 @@ mod tests {
         assert!(write(&mut session, &[wire::CREATE, 0, 1, 0], "x").is_err());
         let source = r#"
             @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
-                return vec4f(array(vec2f(-1,-1),vec2f(-1,3),vec2f(3,-1))[i],0,1);
+                let x = select(-1.0, 3.0, i == 2u);
+                let y = select(-1.0, 3.0, i == 1u);
+                return vec4f(x, y, 0, 1);
             }
             @fragment fn fs() -> @location(0) vec4f { return vec4f(0,0,1,1); }
         "#;

@@ -193,7 +193,7 @@ fn child(icd: &Path, fixture: &Path) {
 }
 
 #[test]
-#[ignore = "requires trusted private Mesa ICDs from thirdparty/mesa-intel/build.py"]
+#[ignore = "requires trusted private Mesa ICDs from nanami/servers/core-services/intel-graphics-server/mesa/build.py"]
 fn mesa_resident_device() {
     let fixture =
         PathBuf::from(env::var_os("NANAMI_VK_CHECK").unwrap()).with_file_name("libvk-check.so");

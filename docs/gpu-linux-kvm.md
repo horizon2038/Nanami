@@ -201,7 +201,7 @@ BO pinned, including across close, until their exact final unmap. A lost
 VM refuses CPU access, reuse and late signals.
 
 The additional mesa_resident_device integration test ran private Linux
-ICDs linked with thirdparty/mesa-intel/build.py. Synthetic inventory came
+ICDs linked with nanami/servers/core-services/intel-graphics-server/mesa/build.py. Synthetic inventory came
 from Mesa's Intel test library. Mesa created, mapped, wrote and released
 its buffers via the driver's private callbacks. All seven PCI IDs passed
 the pipeline-only test with zero live handles and mappings at return.
@@ -731,7 +731,7 @@ image, AHCI SMP4 passed both checks (28,024,256 and 35,333,324 ns)
 and native Vulkan after the harness change.
 
 A clean cross build from the four digests in
-`thirdparty/mesa-intel/build-native.sh` completed with 3 jobs.
+`nanami/servers/core-services/intel-graphics-server/mesa/build-native.sh` completed with 3 jobs.
 The static archives independently built from Mesa 26.0.3 passed
 the resident test on all eight identities including both Coffee Lakes.
 The private renderer also linked in the x86_64 pc99 user image. The
@@ -1518,11 +1518,11 @@ signal later in the same Venus ring can run.
 
 For the controlled comparison, build the pinned virglrenderer 1.2.0
 from [Debian's archive](https://snapshot.debian.org/package/virglrenderer/1.2.0-1/)
-with thirdparty/venus/build-render-server.sh. In a separate build remove
+with tests/graphics/virglrenderer/build.sh. In a separate build remove
 only virglrenderer-1.2.0-fence.patch. With this change absent the
 1-vCPU stock guest timed out with no response to fence 0x2aa even
 while display responses advanced through 0x2f3. With the existing
-[asynchronous reset patch](../thirdparty/venus/README.md#exporting-pending-vulkan-fences)
+[asynchronous reset patch](gpu-venus.md#exporting-pending-vulkan-fences)
 and ordinary protocol kicks, both clients passed. These are separate
 host server builds. No distribution package or kernel was changed.
 
@@ -3103,7 +3103,7 @@ server reproduced `external memory failure in sync_file wakeup`
 followed by a socket EOF on both 1 and 4 vCPUs with the timestamp
 test image above. Plain two-way GPU writes to a shared memory object,
 timestamps, recording and the syncobj test had passed. Rebuild only
-the 1.3.0 render server with the same [asynchronous fence reset change](../thirdparty/venus/virglrenderer-1.2.0-fence.patch)
+the 1.3.0 render server with the same [asynchronous fence reset change](../tests/graphics/virglrenderer/virglrenderer-1.2.0-fence.patch)
 used [for 1.2](#context-timeline-qualification). With the same QEMU
 executable and client ICD the previously blocked test passed on both
 CPU counts. Both peers observed all 16 of their imported fences pending
@@ -3112,7 +3112,7 @@ ordinary external memory, wait-before-signal and Honoka also passed
 with positive host i915 engine time for the Vulkan workloads. The
 unmodified host server is still incompatible with this gated test.
 
-[build-render-server.sh](../thirdparty/venus/build-render-server.sh)
+[build-render-server.sh](../tests/graphics/virglrenderer/build.sh)
 now accepts both pinned tarballs. The 1.3 SHA-256 is
 `088040d130eaa0458a978fe7867fbfb1fcf1fdff52bf3b27a00658828bc4189f`.
 Both source builds passed with `JOBS=2`. The script rejected an
@@ -4137,7 +4137,7 @@ creation parameters did not declare that handle type.
 
 Repeat on the same virglrenderer 1.2.0 source with the existing fence
 and notification changes. Adding the
-[buffer patch](../thirdparty/venus/virglrenderer-1.2.0-blob-buffers.patch)
+[buffer patch](../tests/graphics/virglrenderer/virglrenderer-1.2.0-blob-buffers.patch)
 changes the result from 14 errors to zero on both boots. Three active
 synchronization-validation instances were required at each CPU count.
 The server shares the allocation handle selection with creation and
@@ -4147,7 +4147,7 @@ Explicit external requests keep their handle types. This is a change
 to the optional Linux host renderer. Alter has no need to decode a
 client's Vulkan stream to fix it. The native Intel renderer uses a
 separate managed allocation path. See the
-[build instructions](../thirdparty/venus/README.md#distribution-mesa-with-virtio-venus).
+[build instructions](gpu-venus.md#distribution-mesa-with-virtio-venus).
 
 ### Debian USB after removing the bind ioctl
 
@@ -4277,7 +4277,7 @@ following counts exclude the validation layer's own startup messages.
   the destination transfer write. Adding memory writes to the source
   access mask of the buffer barrier changed ten reports to zero.
   Both versions used the same ALL_COMMANDS to TRANSFER stages. The
-  [private Mesa patch](../thirdparty/venus/mesa-26.0.3-feedback.patch)
+  [private Mesa patch](../nanami/servers/apps/alter/shared/mesa/mesa-26.0.3-feedback.patch)
   scopes both sides of the dependency to the slot on Linux and FreeBSD.
   No queue-idle wait or per-frame IPC was added. Layer 1.4.309 reported
   zero on both variants.
@@ -4349,3 +4349,95 @@ terminal but the typed command lost its initial `sh`. The shell then
 tried to execute a non-executable script. The disposable desktop test
 now checks a short command over the PTY before entering the real one.
 Only that acknowledgement may be retried.
+
+## One Debian disk and component builds
+
+The initial split disk recipes duplicated the same Debian environment
+for different PCI devices. The replacement builds a single console and
+Xfce disk. The driver manager probes the machine, the Intel service
+owns its private ANV, HasVK and Venus renderer, and the native Vulkan
+library owns its client. Alter advertises the standard VirtGPU render
+node only when the session has a renderer. Without that node, /init
+clears the Mesa overrides and the virtual KMS session can use the
+framebuffer. A failed command on a ready GPU still fails the check.
+
+Two clean build failures were invisible with a warm toolchain. The
+standalone client needed Vulkan headers, now taken from its own Mesa
+archive. Zig 0.14.1 also invokes ld.lld to build crt1.o when its cache is
+empty. Selecting the link by the probe output gave the same four C++
+and compiler runtime archives on both cold and warm runs. The
+standalone amd64 Docker builds of the client and the Debian payload
+succeeded, as did an offline cross link of Alter.
+
+The previous interactive candidate `c5310e4e…f0ee` passed 12 USB
+console, Xfce and framebuffer tests at one and four vCPUs. The two
+additional stock application runs still failed strict validation on
+the vkcube preinitialized texture described above. A separate disk
+built with trixie's distribution ICD from 52e77c6a ran on the Intel
+host through stock QEMU. With the matching 1.3.0 host renderer and
+validation 1.4.363, that ICD produced three 8-byte semaphore
+write-after-write reports per boot. The common disk uses the patched
+Mesa client on both Intel and VirtIO.
+
+Validation 1.4.363 rejected a stride decoration on the dynamically
+indexed local vertex positions in the WGSL test (VUID 10684). The
+same shader failed on Lavapipe outside the VM. Both the WebGPU worker
+and the client now compute the vertex positions with select. The
+native and Linux checks passed with validation at both CPU counts on
+the Intel host, including the 4,177,920 pixel comparison. This
+addresses the shipped sample and does not establish that arbitrary
+WGSL will avoid that compiler issue.
+
+Two independently prepared Linux amd64 container runs produced the
+same SHA-256 digests for both native client archives, the guest ICD
+and manifest, and the two guest checks. The fresh guest executables
+also passed all 13 Intel and eight Lavapipe Vulkan validation modes
+directly on Linux with layer 1.4.363. Both Zink runs checked 64 frames.
+The default EGL driver selected Intel OpenGL and was correctly rejected.
+Using the Debian session's Zink overrides and, for the CPU run only,
+LIBGL_ALWAYS_SOFTWARE=1 selected the expected distinct renderers.
+
+### Choosing Honoka composition at startup
+
+The graphics build queries the GPU service before writing a launch
+buffer or spawning a Vulkan worker. Only Verified and Forwarded answer
+that they accept render clients. Forwarded alone cannot establish
+hardware use. A missing service or a display-only reply keeps CPU
+composition. On a local startup failure the state is still available
+to nanami-info. An explicit CPU composition build can use
+`NANAMI_HONOKA_VULKAN_DRIVER=cpu`.
+
+An isolated KVM trial replaced Honoka in the mixed test image. With
+standard VGA it exposed an error on both CPU counts. The framebuffer
+registered the GPU alias for 2D work, but rejected the status query
+with 0x1. The common display provider now handles read-only status
+and rejects all submit and open requests. A declined Intel display
+probe remains visible through the device manager. Repacking the
+isolated test with GNU cpio lost the leading ./ in ./nanami/boot-list.
+The repeat used the project's newc writer and the unchanged kernel.
+Standard VGA and display-only VirtIO reached shell input-ready at
+both CPU counts with no Vulkan worker or startup failure.
+
+With a real Venus provider, layer 1.4.363 accepted two instances at each
+CPU count. Five windows and 43,008 pixels of partial damage passed.
+Honoka composed 97 tiles / 2,231,256 pixels and 98 tiles / 2,293,200
+pixels respectively. Separate i915 clients measured 15.45 / 15.31 ms
+for Honoka and 34.94 / 34.87 ms for the native application at 1 / 4
+vCPUs. These are engine activity checks under build load, excluded
+from latency figures.
+
+On the previous USB disk with SHA-256
+`9ed3d22e460ef6aa9ed26896b4c4901453fd447b7b08fb4c337f8ffa0aab9b32`,
+the new interactive software test passed with standard VGA on one
+vCPU and display-only VirtIO on four. Each checked for the absence
+of a render node, verified the Debian architecture and ran Vulkan
+and Zink pixel checks on Lavapipe. These runs contribute no hardware
+coverage. The new disk still needs a repeat with the ordinary bundle
+names and automatic composition.
+
+Local regression tests after the service and dependency changes passed
+4,565 Rust tests (81 host tools and 4,484 native logic) with 51 ignored.
+Python discovery passed 365 with two skipped across the six suites
+in tests/macro, tests/native-performance, thirdparty/tinycore,
+thirdparty/debian, tests/negoto and tests/alter-linux. The five desktop
+tests also passed separately and are counted only once.

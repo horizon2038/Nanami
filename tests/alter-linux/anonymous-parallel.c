@@ -1,14 +1,20 @@
-/* Time simultaneous first writes to disjoint slices of one anonymous VMA. */
+/* Time simultaneous first accesses to disjoint slices of one anonymous VMA. */
 #define _GNU_SOURCE
 #include <inttypes.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
+#ifdef READ_FIRST
+enum { READS = 1 };
+#else
+enum { READS = 0 };
+#endif
 enum { PAGE = 4096, PAGES = 512, SLICE = PAGES * PAGE, MAX_WORKERS = 4, SAMPLES = 9 };
 static pthread_barrier_t ready, done;
 static volatile unsigned char *area;
@@ -32,7 +38,11 @@ static void *touch(void *arg) {
         volatile unsigned char *base = area + id * SLICE;
         for (int p = 0; p < PAGES; p += stride) {
             int page = alternate && (id & 1) ? PAGES - 1 - p : p;
-            base[page * PAGE] = (unsigned char)(1 + pass * MAX_WORKERS + id);
+            if (READS) {
+                if (base[page * PAGE]) _exit(12);
+            } else {
+                base[page * PAGE] = (unsigned char)(1 + pass * MAX_WORKERS + id);
+            }
         }
         sync_workers(&done);
     }
@@ -59,9 +69,14 @@ static int measure(int workers, int step, int reverse) {
         for (int i = 0; i < workers; ++i) {
             for (int p = 0; p < PAGES; ++p) {
                 int index = reverse && (i & 1) ? PAGES - 1 - p : p;
-                int expected = p % step == 0 ? 1 + pass * MAX_WORKERS + i : 0;
+                int expected = !READS && p % step == 0 ? 1 + pass * MAX_WORKERS + i : 0;
                 volatile unsigned char *at = area + i * SLICE + index * PAGE;
                 if (*at != expected || at[PAGE - 1] != 0) return 4;
+                if (READS && (p == 16 || p == 127)) {
+                    // A write after reading a shared zero page must be private.
+                    *at = (unsigned char)(i + 1);
+                    if (*at != i + 1) return 4;
+                }
             }
         }
         if (munmap((void *)area, size)) return 5;
@@ -81,11 +96,16 @@ static int measure(int workers, int step, int reverse) {
     return 0;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     if (sysconf(_SC_PAGESIZE) != PAGE) return 8;
-    int status = measure(1, 1, 0);
-    if (!status) status = measure(MAX_WORKERS, 1, 0);
-    if (!status) status = measure(MAX_WORKERS, 1, 1);
+    if (argc > 2 || (argc == 2 && strcmp(argv[1], "--sparse"))) return 9;
+    if (READS) puts("first-access=read");
+    int status = 0;
+    if (argc == 1) {
+        status = measure(1, 1, 0);
+        if (!status) status = measure(MAX_WORKERS, 1, 0);
+        if (!status) status = measure(MAX_WORKERS, 1, 1);
+    }
     if (!status) status = measure(MAX_WORKERS, 16, 0);
     if (status) return status;
     puts("ANONYMOUS-PARALLEL-PASS");

@@ -2492,6 +2492,14 @@ touches one page in sixteen. The program measures the cost of the first
 writes, including synchronization. It does not measure streaming memory
 bandwidth.
 
+Run `./anonymous-parallel --sparse` on a fresh boot to time the last
+row without running the sequential cases first. For a separate read
+test, compile the same source with `-DREAD_FIRST`. Require
+`first-access=read` and the same pass marker. The timed workers check
+that their first reads return zero. After the timed interval the main
+thread checks the data, writes to two pages per slice and checks the
+new values. A write into one slice must leave later slices untouched.
+
 ## Debian desktop memory and socket timings
 
 Build `desktop-ipc.c` with `cc -O2 -Wall -Wextra -Werror -o desktop-ipc desktop-ipc.c`.

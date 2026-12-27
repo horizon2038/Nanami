@@ -21,7 +21,7 @@ pub(crate) fn try_large_fault(
     let aligned = page & !(LARGE_PAGE - 1);
     let (base, bytes) = if read_hint {
         if aligned == 0 { return None; }
-        (page, table.take_read_extent(page, LARGE_PAGE - (page - aligned))?)
+        (page, table.take_read_extent(page, LARGE_PAGE)?)
     } else {
         if !table.take_first_touch(aligned, LARGE_PAGE) { return None; }
         (aligned, LARGE_PAGE)

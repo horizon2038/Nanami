@@ -2105,15 +2105,101 @@ fn read_ahead_requires_adjacent_faults_and_expires_with_the_mapping() {
     let table = r.process.mappings;
     table.remember_first_touch(n, 3*n);
     assert_eq!(table.take_read_extent(n, n), Some(4096));
-    assert_eq!(table.take_read_extent(n+8192, n-8192), Some(4096));
-    assert_eq!(table.take_read_extent(n+4096, n-4096), None);
-    assert_eq!(table.take_read_extent(n+12288, n-12288), Some(n-12288));
+    assert_eq!(table.take_read_extent(n+8192, n), Some(4096));
+    assert_eq!(table.take_read_extent(n+4096, n), None);
+    assert_eq!(table.take_read_extent(n+12288, n), Some(n-12288));
     assert_eq!(table.take_read_extent(2*n, n), Some(n));
     assert_eq!(table.take_read_extent(3*n, n), None);
     table.remember_first_touch(n, 3*n);
     assert_eq!(table.take_read_extent(n, n), Some(4096));
     assert!(r.remove_mapping(1, 2*n, n));
-    assert_eq!(table.take_read_extent(n+4096, n-4096), None);
+    assert_eq!(table.take_read_extent(n+4096, n), None);
+    r.process.mappings.release();
+}
+
+#[test]
+fn interleaved_readers_consume_disjoint_tails_once() {
+    let mut r = Runtime::new();
+    let n = large_fault::LARGE_PAGE;
+    assert!(r.add_anonymous_mapping(1, n, 4 * n, 3));
+    let table = r.process.mappings;
+    let peer = table;
+    table.remember_first_touch(n, 5 * n);
+    for i in [3, 1, 4, 2] {
+        assert_eq!(table.take_read_extent(i * n, n), Some(4096));
+        assert!(!peer.take_first_touch(i * n, n));
+    }
+    for i in [2, 4, 1, 3] {
+        assert_eq!(peer.take_read_extent(i * n + 4096, n), Some(n - 4096));
+        assert_eq!(table.take_read_extent(i * n + 8192, n), None);
+        assert!(!table.take_first_touch(i * n, n));
+    }
+    table.remember_first_touch(n, 5 * n);
+    assert!(peer.take_first_touch(3 * n, n));
+    assert_eq!(table.take_read_extent(n, n), Some(4096));
+    assert!(r.remove_mapping(1, 2 * n, n));
+    assert_eq!(peer.take_read_extent(n + 4096, n), None);
+    assert_eq!(peer.take_read_extent(4 * n, n), None);
+    r.process.mappings.release();
+}
+
+#[test]
+fn first_touch_slot_pressure_discards_prefixes_without_replaying_them() {
+    let mut r = Runtime::new();
+    let n = large_fault::LARGE_PAGE;
+    assert!(r.add_anonymous_mapping(1, n, 9 * n, 3));
+    let table = r.process.mappings;
+    table.remember_first_touch(n, 10 * n);
+    for i in [2, 4, 6, 8] {
+        assert!(table.take_first_touch(i * n, n));
+    }
+    assert_eq!(table.take_read_extent(7 * n, n), None);
+    for i in [1, 3, 5, 9] {
+        assert_eq!(table.take_read_extent(i * n, n), Some(4096));
+    }
+    for i in 1..=9 { assert!(!table.take_first_touch(i * n, n)); }
+    table.remember_first_touch(6 * n, 6 * n + 8192);
+    assert_eq!(table.take_read_extent(n + 4096, n), None);
+    assert_eq!(table.take_read_extent(6 * n + 1, n), None);
+    assert!(!table.take_first_touch(6 * n, n));
+    assert_eq!(table.take_read_extent(6 * n, n), Some(4096));
+    assert_eq!(table.take_read_extent(6 * n + 4096, n), Some(4096));
+    assert_eq!(table.take_read_extent(6 * n + 8192, n), None);
+    r.process.mappings.release();
+}
+
+#[test]
+fn a_first_touch_hint_never_offers_the_same_page_twice() {
+    let mut r = Runtime::new();
+    let n = large_fault::LARGE_PAGE;
+    let pages = 10 * n / 4096;
+    assert!(r.add_anonymous_mapping(1, n, 10 * n, 3));
+    let table = r.process.mappings;
+    let mut seed = 37_u32;
+    let mut used = vec![false; pages];
+    for round in 0..64 {
+        used.fill(false);
+        let end = pages - round;
+        table.remember_first_touch(n, n + end * 4096);
+        for _ in 0..128 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let page = n + (seed as usize % pages) * 4096;
+            let base = page & !(n - 1);
+            let (start, bytes) = if seed & (1 << 21) == 0 {
+                if !table.take_first_touch(base, n) { continue; }
+                (base, n)
+            } else {
+                let Some(bytes) = table.take_read_extent(page, n) else { continue; };
+                assert!(bytes == 4096 || page + bytes == base + n);
+                (page, bytes)
+            };
+            let from = (start - n) / 4096;
+            let to = from + bytes / 4096;
+            assert!(from < to && to <= end);
+            assert!(!used[from..to].contains(&true));
+            used[from..to].fill(true);
+        }
+    }
     r.process.mappings.release();
 }
 

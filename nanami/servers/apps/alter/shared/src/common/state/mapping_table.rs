@@ -93,6 +93,17 @@ pub(super) struct SinglePageFaults {
     edits: u8,
 }
 
+// Keep independent cursors when VM peers first touch separate 2 MiB
+// leaves of one reservation. A cursor is a hint, never proof of absence.
+const FIRST_TOUCH_SLOTS: usize = 4;
+
+#[derive(Clone, Copy)]
+struct FirstTouch {
+    next: Word,
+    end: Word,
+    after_read: bool,
+}
+
 struct Storage {
     // The active prefix owns virtual bytes, regardless of resident backing.
     // A wide sum also permits exact removal of overlapping legacy entries.
@@ -105,9 +116,8 @@ struct Storage {
     // Placement hint shared by CLONE_VM peers. Retain reservation history
     // after unmap: Alpha may still have a 4K table at an otherwise empty VA.
     reservation_cursor: Cell<Word>,
-    // The most recent reservation eligible for a large first-touch mapping.
-    // Shared by VM peers. It never certifies that physical backing is absent.
-    first_touch: Cell<Option<(Word, Word, bool)>>,
+    // Disjoint parts of the most recent eligible reservation.
+    first_touch: [Cell<Option<FirstTouch>>; FIRST_TOUCH_SLOTS],
     // Exact entry positions lacking each Linux R/W/X permission. Shared with
     // CLONE_VM aliases and maintained with the active prefix, never guest state.
     denied: Vec<[Word; 3]>,
@@ -137,7 +147,7 @@ impl Storage {
         let generation = next_generation();
         self.layout_generation = generation;
         self.generation.set(generation);
-        self.first_touch.set(None);
+        for slot in &self.first_touch { slot.set(None); }
     }
 }
 
@@ -428,34 +438,47 @@ impl MappingTable {
 
     pub fn remember_first_touch(&self, base: Word, end: Word) {
         if self.address != 0 && base < end {
-            unsafe { (*(self.address as *const Storage)).first_touch.set(Some((base, end, false))) }
+            let slots = unsafe { &(*(self.address as *const Storage)).first_touch };
+            slots[0].set(Some(FirstTouch { next: base, end, after_read: false }));
+            for slot in &slots[1..] { slot.set(None); }
         }
     }
 
-    /// Consume each candidate at most once. Skipped prefixes continue to use
-    /// normal page faults. A new VMA or a protection edit clears the hint.
-    pub fn take_first_touch(&self, base: Word, bytes: Word) -> bool {
-        if self.address == 0 { return false; }
-        let pending = unsafe { &(*(self.address as *const Storage)).first_touch };
-        let Some((start, end, _)) = pending.get() else { return false; };
-        if base < start || base >= end || bytes > end - base { return false; }
-        let next = base + bytes;
-        pending.set((next < end).then_some((next, end, false)));
-        true
+    pub fn take_first_touch(&self, base: Word, leaf_size: Word) -> bool {
+        self.take_extent(base, leaf_size, false).is_some()
     }
 
-    /// Return the length of the consumed first-touch hint. An isolated
-    /// read proposes just one page, an adjacent read may propose the
-    /// rest of the leaf. Alpha still checks for backing added by a peer.
-    pub fn take_read_extent(&self, page: Word, bytes: Word) -> Option<Word> {
-        if self.address == 0 || bytes < 4096 { return None; }
-        let pending = unsafe { &(*(self.address as *const Storage)).first_touch };
-        let (start, end, after_read) = pending.get()?;
-        if page < start || page >= end || end - page < 4096 { return None; }
-        let adjacent = after_read && page == start && bytes <= end - page;
-        let len = if adjacent { bytes } else { 4096 };
+    /// An isolated read proposes one page. An adjacent read may propose
+    /// the rest of the leaf. Alpha still checks for backing added by a peer.
+    pub fn take_read_extent(&self, page: Word, leaf_size: Word) -> Option<Word> {
+        self.take_extent(page, leaf_size, true)
+    }
+
+    fn take_extent(&self, page: Word, leaf_size: Word, read: bool) -> Option<Word> {
+        if self.address == 0 || leaf_size < 4096 || !leaf_size.is_power_of_two()
+            || page & 4095 != 0 { return None; }
+        let leaf = page & !(leaf_size - 1);
+        if !read && page != leaf { return None; }
+        let slots = unsafe { &(*(self.address as *const Storage)).first_touch };
+        let (slot, hint) = slots.iter().find_map(|slot| {
+            let hint = slot.get()?;
+            (hint.next <= page && page < hint.end).then_some((slot, hint))
+        })?;
+        let tail = leaf_size - (page - leaf);
+        let adjacent = hint.after_read && page == hint.next && tail <= hint.end - page;
+        let len = if read && !adjacent { 4096 } else { tail };
+        if len > hint.end - page { return None; }
+
+        // Consume before requesting backing, including on a lost reply.
+        // Never revisit a skipped page in this leaf. Earlier leaves can
+        // still be used by another thread if a spare cursor is available.
         let next = page + len;
-        pending.set((next < end).then_some((next, end, true)));
+        slot.set((next < hint.end).then_some(FirstTouch { next, end: hint.end, after_read: read }));
+        if hint.next < leaf {
+            if let Some(free) = slots.iter().find(|slot| slot.get().is_none()) {
+                free.set(Some(FirstTouch { end: leaf, ..hint }));
+            }
+        }
         Some(len)
     }
 
@@ -641,7 +664,7 @@ impl MappingTable {
                     generation: Cell::new(generation),
                     layout_generation: generation,
                     reservation_cursor: Cell::new(0),
-                    first_touch: Cell::new(None),
+                    first_touch: [const { Cell::new(None) }; FIRST_TOUCH_SLOTS],
                     denied: Vec::new(),
                     denied_counts: [0; 3],
                     locked: Vec::new(),

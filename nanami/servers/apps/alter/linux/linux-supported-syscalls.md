@@ -365,6 +365,17 @@ Fork starts a fresh history. The hint affects placement only.
 Explicit MAP_NORESERVE, MAP_POPULATE and MAP_FIXED requests keep their
 own policies.
 
+For an ordinary private anonymous RW reservation of at least 2 MiB,
+the x86-64 fault handler can propose shared zero pages after a pair of
+adjacent reads. The proposal stops at the next 2 MiB boundary. Up to
+four disjoint parts of the latest reservation keep their positions
+independently, so a reader in a later part need not discard an earlier
+reader's progress. A layout change clears all four positions.
+Sequential write faults use a separate table of 16 recent writers
+and can request a batch within a 64-page window. Neither hint changes
+access checks, the shared VM barrier or Alpha's backing checks. See
+[the KVM measurements](../../../../../tests/native-performance/alter-isolated-smp.md).
+
 Anonymous protection changes use Alpha's supervised backed-only protection
 flag. Absent pages remain absent and acquire their current VMA permissions on
 first access; native changes still acknowledge completion and retain rollback.

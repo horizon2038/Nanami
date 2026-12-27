@@ -308,6 +308,44 @@ still issued 512 wake calls. The workload mostly measures the cost of
 alternating stores and wakes. It says little about waking a task that
 actually slept on every turn.
 
+## Blocking handoffs and pthread broadcasts
+
+Twelve fresh boots compared main at `7fcec48a` with an experimental
+x86-64 receiver. Both builds ran the same tests, with two warmups and seven
+timed trials. With four vCPUs the order was trial, main, trial, main,
+main, trial. With one vCPU it was main, trial, main, trial, trial, main.
+Each cell gives the median of three boot medians in µs.
+
+* The first row measures time per independent wake across all callers.
+  The next two rows measure a round trip between alternating threads.
+* Building [futex-wake.c](../alter-linux/futex-wake.c) with
+  `-DCHECK_BLOCKING` requires both peers to sleep on each round trip.
+  Every sample reported 128 successful waits in 64 round trips. The cost
+  includes retrying a wake that arrived before its peer started waiting.
+* [cond-handoff.c](../alter-linux/cond-handoff.c) broadcasts a new
+  sequence number and waits for every worker to acknowledge it. The
+  last three rows divide the elapsed time by 512 completed replies.
+
+| Work | 1 vCPU main | 1 vCPU trial | 4 vCPUs main | 4 vCPUs trial |
+| --- | ---: | ---: | ---: | ---: |
+| Four independent wakers, 256 sleepers | 3.259 | 1.487 | 4.702 | 1.733 |
+| Alternating turns, 64 sleepers | 5.629 | 3.529 | 12.657 | 21.268 |
+| Alternating turns, 256 sleepers | 6.887 | 3.760 | 9.850 | 12.216 |
+| Two sleeps per round trip, no other sleepers | 107.368 | 107.191 | 139.899 | 140.966 |
+| Two sleeps per round trip, 256 other sleepers | 112.682 | 114.625 | 144.253 | 146.138 |
+| Broadcast, 1 worker | 98.549 | 98.859 | 63.341 | 64.392 |
+| Broadcast, 4 workers | 103.597 | 103.196 | 63.235 | 61.870 |
+| Broadcast, 16 workers | 92.159 | 91.784 | 56.966 | 58.868 |
+
+After 32 consecutive private wakes on one word returned zero, the trial
+could route further matching calls to a receiver on the caller’s CPU.
+The controller resumed handling calls before another thread could wait
+on that word. This reduced the time for long runs of independent wakes.
+On four vCPUs with 64 unrelated sleepers, the alternating pair took
+12.501–13.004 µs on main and 13.939–44.882 µs in the trial. The runs
+that required two sleeps showed little change. Alter keeps all wake
+requests on the controller.
+
 ## Reproduction
 
 The host was a four-core Intel N150 without SMT running Linux

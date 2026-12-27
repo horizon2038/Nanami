@@ -403,6 +403,72 @@ The equal split applies while the previous sender is still runnable,
 even when the receiver has already taken its turn. A stable total does
 not imply precise per-thread timing.
 
+## CPU time across a short chain of wakes
+
+The semaphore ring assigns one turn at a time. A separate single-vCPU
+trace recorded thread IDs and counter values for 21 complete rounds.
+The receiver woke the next thread before the sender parked in 74 of
+84 turns. Dumping this trace to the serial port delayed the final clock
+call. All timings below use uninstrumented builds.
+
+Repeat the preceding comparison at `ec86aff9` and `499e9f3e`. The latter
+recognizes two consecutive private single wakes within 4 ms in the same
+thread group, CPU and priority class. When the receiver wakes a third
+participant while its sender is still runnable, it can get the sender's
+unobserved share of their overlap. The [clock documentation](../../nanami/servers/apps/alter/linux/linux-supported-syscalls.md)
+lists the conditions and exclusions.
+
+Use three fresh boots per build and configuration, starting with one
+vCPU. Alternate new, old, old, new, new, old on each CPU count,
+interleaving the configurations after each pair. Each cell is the
+median of three boot medians, with seven runs per boot. All 84 runs
+passed the thread and process clock bounds. The first table shows
+milliseconds for each worker's 64 turns on one vCPU.
+
+| Work per turn | Work loops before | Thread clock before | Work loops after | Thread clock after |
+| --- | ---: | ---: | ---: | ---: |
+| 200 µs | 13.959 | 21.866 | 13.910 | 15.806 |
+| 400 µs | 26.605 | 40.598 | 26.430 | 29.653 |
+| 800 µs | 52.084 | 76.860 | 52.130 | 58.996 |
+| 1,600 µs | 103.402 | 65.745 | 103.382 | 99.603 |
+
+On one vCPU, the process clock advanced 206.123 ms before and
+205.617 ms after. Wall time was 205.824 and 205.577 ms. The thread
+clocks now rank these four workers in order of work performed. The
+longest turn's median per-run difference from elapsed work time
+went from −37.657 ms to −3.843 ms over 64 turns.
+
+The second table shows the same workload on four vCPUs. A wake
+between CPUs retains the ordinary per-CPU accounting. Runnable time
+can overlap even though the ring serializes the work loops.
+
+| Work per turn | Work loops before | Thread clock before | Work loops after | Thread clock after |
+| --- | ---: | ---: | ---: | ---: |
+| 200 µs | 13.582 | 16.471 | 13.554 | 16.607 |
+| 400 µs | 26.323 | 38.836 | 26.396 | 35.911 |
+| 800 µs | 52.038 | 64.820 | 52.256 | 64.202 |
+| 1,600 µs | 103.366 | 110.871 | 103.226 | 113.707 |
+
+The longest worker's difference rose from 7.689 to 10.580 ms on four
+vCPUs. Process time also exceeded wall time (235.728 vs 226.419 ms
+after the change). The work loops use a monotonic clock and include
+preemption. The thread clocks include work outside the loops. Neither
+measurement provides the missing kernel execution counters.
+
+Selected median latencies from the same boots, in microseconds per pair
+or worker reply, show mixed changes. For example, the four-worker
+broadcast on four vCPUs ranged from 22.811–23.422 µs before and
+22.352–25.187 µs after.
+
+| Work | 1 vCPU before | 1 vCPU after | 4 vCPUs before | 4 vCPUs after |
+| --- | ---: | ---: | ---: | ---: |
+| Two sleeps per round trip, no other sleepers | 24.247 | 24.112 | 66.115 | 63.670 |
+| Two sleeps per round trip, 64 other sleepers | 25.069 | 26.356 | 67.065 | 64.815 |
+| Two sleeps per round trip, 256 other sleepers | 29.831 | 28.794 | 68.225 | 66.723 |
+| Broadcast, 1 worker | 21.016 | 20.935 | 30.292 | 29.129 |
+| Broadcast, 4 workers | 17.105 | 17.193 | 22.971 | 25.114 |
+| Broadcast, 16 workers | 14.998 | 15.152 | 17.653 | 17.795 |
+
 ## Reproduction
 
 The host was a four-core Intel N150 without SMT running Linux

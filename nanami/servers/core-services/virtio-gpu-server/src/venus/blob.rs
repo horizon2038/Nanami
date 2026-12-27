@@ -123,6 +123,17 @@ impl Blob {
         if self.mapped {
             self.unmap(queue)?;
         }
+        self.detach(queue, context)
+    }
+
+    pub(super) fn detach(
+        &mut self,
+        queue: &mut Queue<Pci>,
+        context: u32,
+    ) -> Result<(), RequestError> {
+        if self.mapped {
+            return Err(RequestError::Protocol);
+        }
         if self.attached {
             resource(queue, DETACH_RESOURCE, context, self.resource)?;
             self.attached = false;

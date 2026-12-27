@@ -344,12 +344,9 @@ impl<C: Default> Server<C> {
             api::BLOB => {
                 let flags = size & (PAGE - 1);
                 let bytes = size - flags;
-                if flags & api::MAPPABLE == 0
-                    || flags & !(api::MAPPABLE | api::SHAREABLE) != 0
-                    || bytes == 0
-                    || bytes > api::MAX_BLOB
-                    || !slot.can_add(bytes)
-                {
+                let count = api::blob_pages(value as u64, bytes, flags)
+                    .ok_or(RequestError::InvalidArgument)?;
+                if !slot.can_add(bytes) {
                     return Err(RequestError::InvalidArgument);
                 }
                 slot.failed = true;
@@ -360,8 +357,13 @@ impl<C: Default> Server<C> {
                 {
                     return Err(RequestError::Protocol);
                 }
-                let count = bytes / PAGE;
-                super::endpoint::publish(slot.control, CONTROL_BYTES, bytes, pages)?;
+                if count == 0 {
+                    if !matches!(pages, Pages::DeviceOnly) {
+                        return Err(RequestError::Protocol);
+                    }
+                } else {
+                    super::endpoint::publish(slot.control, CONTROL_BYTES, bytes, pages)?;
+                }
                 // Only a published resource can be named by UNREF. The
                 // driver's private ledger owns any partially lent blob
                 // until CLOSE, even after a malformed directory.

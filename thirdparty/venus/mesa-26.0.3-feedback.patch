@@ -1,0 +1,15 @@
+--- a/src/virtio/vulkan/vn_feedback.c
++++ b/src/virtio/vulkan/vn_feedback.c
+@@ -471,8 +471,10 @@
+    const VkBufferMemoryBarrier buf_barrier_before = {
+       .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+       .pNext = NULL,
+-      /* slot memory has been made available via mem_barrier_before */
+-      .srcAccessMask = 0,
++      /* Repeated submissions write the same feedback slot. Scope this
++       * dependency to both writes, independently of the global release.
++       */
++      .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+       .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+       .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+       .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,

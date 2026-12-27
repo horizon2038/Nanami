@@ -59,9 +59,13 @@ pub struct Blob {
     context: Rc<Context>,
     id: u32,
     shareable: bool,
+    mappable: bool,
 }
 
 impl Blob {
+    pub fn mappable(&self) -> bool {
+        self.mappable
+    }
     pub fn resource(&self) -> u32 {
         self.id
     }
@@ -82,7 +86,8 @@ impl Context {
             return Ok(None);
         }
         call(self.port, [api::ATTACH, self.id, origin, id as Word])?;
-        Ok(Some(Blob { context: self.clone(), id, shareable: false }))
+        // Attachments use the original lease. They never grant new pages.
+        Ok(Some(Blob { context: self.clone(), id, shareable: false, mappable: false }))
     }
     /// # Safety
     /// A trusted GPU service owns the other end of the port. Reserve the
@@ -178,16 +183,11 @@ impl Context {
         bytes: Word,
         flags: u32,
     ) -> Result<(Blob, Vec<Word>), RequestError> {
-        if bytes == 0
-            || bytes > api::MAX_BLOB
-            || bytes % api::PAGE != 0
-            || flags as Word & !(api::MAPPABLE | api::SHAREABLE) != 0
-        {
-            return Err(RequestError::InvalidArgument);
-        }
+        let expected = api::blob_pages(blob, bytes, flags as Word)
+            .ok_or(RequestError::InvalidArgument)?;
         let mut pages = Vec::new();
         pages
-            .try_reserve_exact(bytes / api::PAGE)
+            .try_reserve_exact(expected)
             .map_err(|_| RequestError::Unsupported)?;
         let (resource, count) = call(
             self.port,
@@ -201,8 +201,9 @@ impl Context {
             context: self.clone(),
             id,
             shareable: blob != 0 && flags as Word & api::SHAREABLE != 0,
+            mappable: expected != 0,
         };
-        if count != bytes / api::PAGE {
+        if count != expected {
             return Err(RequestError::Protocol);
         }
         for i in 0..count {

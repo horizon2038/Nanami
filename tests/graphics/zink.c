@@ -5,8 +5,6 @@
 #include <EGL/eglext.h>
 #ifdef NANAMI_FREEBSD_STATIC
 #include <GL/glcorearb.h>
-#include <fcntl.h>
-#include <sys/ioctl.h>
 #else
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
@@ -75,8 +73,6 @@ int main(int argc, char **argv) {
     struct zink_context ctx = {0};
 #ifdef NANAMI_FREEBSD_STATIC
     check(!windowed && venus, "static surfaceless Venus");
-    int master = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
-    check(master >= 0 && ioctl(master, _IO('N', 0x76), 0) == 0, "FreeBSD GPU service");
     check(!setenv("MESA_LOADER_DRIVER_OVERRIDE", "zink", 1), "select Zink");
 #else
     if (windowed) {
@@ -185,9 +181,6 @@ int main(int argc, char **argv) {
     glDeleteShader(vert);
     glDeleteShader(frag);
     close_context(&ctx);
-#ifdef NANAMI_FREEBSD_STATIC
-    close(master);
-#endif
     printf("PASS Zink backend=%s frames=%d init-ns=%llu draw-read-mean-ns=%llu\n",
            argv[1], FRAMES, (unsigned long long)init, (unsigned long long)(elapsed / FRAMES));
 }

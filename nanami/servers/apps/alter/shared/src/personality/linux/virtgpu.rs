@@ -21,7 +21,6 @@ const COMPLETE: u32 = 0x4010_4e72;
 const TRANSFER_NEXT: u32 = 0xc030_4e73;
 const NATIVE_ALIVE: u32 = 0x4e74;
 const NATIVE_RECEIVE: u32 = 0x8030_4e75;
-const BIND_DRIVER: u32 = 0x4e76;
 // NNBL v1 maps supervised renderer storage. NNSB reports whether the
 // provider also accepts writable PRIME exports and context fences.
 // Completion notifications between the supervisor and the driver are
@@ -56,7 +55,7 @@ pub(super) fn is_request(r: &Runtime, pid: Word, ctx: &LinuxSyscallContext) -> b
                 && card(r, file.resource).is_ok_and(|device| device.render.is_some())
         });
     }
-    matches!(request as u32, REGISTER | webgpu::REGISTER_GPU | RECEIVE | COMPLETE | TRANSFER_NEXT | NATIVE_ALIVE | NATIVE_RECEIVE | BIND_DRIVER)
+    matches!(request as u32, REGISTER | webgpu::REGISTER_GPU | RECEIVE | COMPLETE | TRANSFER_NEXT | NATIVE_ALIVE | NATIVE_RECEIVE)
         || matches!(request & 0xffff, 0x6441..=0x644b)
 }
 
@@ -91,34 +90,49 @@ pub(super) fn write_fdinfo(r: &Runtime, id: Word, out: &mut impl core::fmt::Writ
 }
 
 pub(super) fn registered(r: &Runtime, session: Word) -> Option<Rc<Broker>> {
-    r.poll_objects.iter().find_map(|(_, object)| match object {
-        Object::Drm(device) if device.session == session => device.broker.clone(),
-        _ => None,
-    })
+    r.poll_objects.render_providers.get(&session)?.broker()
+}
+
+fn render_broker(provider: &Provider) -> Option<Rc<Broker>> {
+    let broker = provider.broker()?;
+    // A private native mailbox has no DRM transport. A WebGPU worker
+    // requesting a GPU has a separate, supervisor-selected provider.
+    {
+        let queue = broker.queue.borrow();
+        if let Some(native) = &queue.native {
+            return native.provider.clone();
+        }
+    }
+    Some(broker)
+}
+
+pub(super) fn available(r: &Runtime, session: Option<Word>) -> bool {
+    match session.and_then(|id| r.poll_objects.render_providers.get(&id)) {
+        Some(provider) => render_broker(provider).is_some(),
+        None => driver::adapter(r).is_ok(),
+    }
 }
 
 pub(super) fn open(r: &mut Runtime, pid: Word, flags: Word) -> Result<Word, i32> {
-    let session = ensure_graphics_session(r, pid)?;
-    let broker = registered(r, session).ok_or(ENODEV)?;
-    // A native command channel is private to the launcher. If WebGPU
-    // requested a GPU, open its separate service broker instead.
-    let provider = {
-        let queue = broker.queue.borrow();
-        match queue.native.as_ref() {
-            None => Rc::downgrade(&broker),
-            Some(native) => Rc::downgrade(native.provider.as_ref().ok_or(ENODEV)?),
-        }
+    let session = ensure_render_session(r, pid)?;
+    let (broker, new) = match r.poll_objects.render_providers.get(&session) {
+        Some(provider) => (render_broker(provider).ok_or(ENODEV)?, false),
+        None => (driver::provider(r, session)?, true),
     };
     let mut device = Device::new(session, false);
     device.render = Some(Box::new(Render {
-        broker: provider,
+        broker: Rc::downgrade(&broker),
         driver: None,
         context: 0,
         rings: 0,
         resources: Default::default(),
         lost: Default::default(),
     }));
-    eventfd::allocate(r, pid, LinuxFileKind::Drm, Object::Drm(device), flags)
+    let fd = eventfd::allocate(r, pid, LinuxFileKind::Drm, Object::Drm(device), flags)?;
+    if new {
+        r.poll_objects.render_providers.insert(session, Provider::Service(broker));
+    }
+    Ok(fd)
 }
 
 pub(super) fn ioctl(
@@ -134,24 +148,16 @@ pub(super) fn ioctl(
     let command = ctx.args[1] as u32;
     let address = ctx.args[2];
     let device = card(r, id)?;
-    if matches!(command, REGISTER | webgpu::REGISTER_GPU | RECEIVE | COMPLETE | TRANSFER_NEXT | NATIVE_ALIVE | NATIVE_RECEIVE | BIND_DRIVER) {
+    if matches!(command, REGISTER | webgpu::REGISTER_GPU | RECEIVE | COMPLETE | TRANSFER_NEXT | NATIVE_ALIVE | NATIVE_RECEIVE) {
         if device.render.is_some() {
             return Err(EACCES);
         }
-        if matches!(command, REGISTER | webgpu::REGISTER_GPU | BIND_DRIVER) {
+        if matches!(command, REGISTER | webgpu::REGISTER_GPU) {
             if !device.master
                 || graphics_session(r, device.session)?.root_pid != pid
                 || registered(r, device.session).is_some()
             {
                 return Err(EACCES);
-            }
-            if command == BIND_DRIVER {
-                if address != 0 { return Err(EINVAL); }
-                let provider = driver::provider(r, device.session)?;
-                let device = r.poll_objects.drm_mut(id).ok_or(EBADF)?;
-                device.broker = Some(provider);
-                device.master = false;
-                return Ok(Some(0));
             }
             let mut info = [0; 16];
             copyin_bytes(r, pid, address, &mut info)?;
@@ -199,15 +205,19 @@ pub(super) fn ioctl(
                 }
                 queue.native = Some(native);
             }
-            let device = r.poll_objects.drm_mut(id).ok_or(EBADF)?;
-            device.broker = Some(Rc::new(Broker {
-                caps,
+            let broker = Rc::new(Broker {
+                caps: caps.into(),
                 abi,
                 version: word(&info, 4),
                 features: 0,
                 queue: core::cell::RefCell::new(queue),
-            }));
+            });
+            let provider = Provider::Worker(Rc::downgrade(&broker));
+            let device = r.poll_objects.drm_mut(id).ok_or(EBADF)?;
+            let session = device.session;
+            device.broker = Some(broker);
             device.master = false;
+            r.poll_objects.render_providers.insert(session, provider);
         } else {
             let broker = device.broker.clone().ok_or(EACCES)?;
             if broker.abi == DRIVER_ABI { return Err(EACCES); }
@@ -332,6 +342,8 @@ pub(super) fn ioctl(
             if word(&data, 12) != 0 || !render.resources.contains_key(&handle) {
                 return Err(EINVAL);
             }
+            // VIRTGPU_MAP returns an offset. Check CPU visibility on
+            // the actual mmap, including attempts to supply an offset directly.
             let token = u64::from(handle) * LINUX_PAGE_SIZE as u64;
             copyout_owned(r, pid, address, &token.to_le_bytes())?;
         }
@@ -396,11 +408,10 @@ pub(super) fn ioctl(
         0x4a => {
             let bytes = wide(&data, 16);
             let flags = word(&data, 4);
+            let blob = wide(&data, 40);
             if word(&data, 0) != HOST3D
-                || flags & !3 != 0
-                || bytes == 0
+                || nanami_uapi::gpu::venus::render::blob_pages(blob, bytes as Word, flags as Word).is_none()
                 || bytes > MAX_BYTES as u64
-                || bytes % LINUX_PAGE_SIZE as u64 != 0
                 || wide(&data, 24) != 0
                 || wide(&data, 32) != 0
             {
@@ -413,7 +424,7 @@ pub(super) fn ioctl(
                 resource,
                 flags,
                 bytes,
-                blob: wide(&data, 40),
+                blob,
                 ..Header::default()
             };
             return enqueue(r, pid, ctx, id, &broker, header, Vec::new(), Submission::default());

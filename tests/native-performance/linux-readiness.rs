@@ -7007,6 +7007,10 @@ mod ipc {
 fn ensure_graphics_session(_: &mut Runtime, _: Word) -> Result<Word, i32> {
     Ok(1)
 }
+fn ensure_render_session(_: &mut Runtime, pid: Word) -> Result<Word, i32> {
+    // Each fixture PID represents a different process tree.
+    Ok(pid)
+}
 fn graphics_session(r: &Runtime, _: Word) -> Result<TestSession, i32> {
     Ok(r.graphics[0])
 }

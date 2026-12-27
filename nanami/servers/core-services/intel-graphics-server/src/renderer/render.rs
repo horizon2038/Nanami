@@ -212,7 +212,7 @@ impl<E: Engine> nanami_gpu::render::Driver for Device<'_, E> {
     ) -> Result<(u32, Pages<'a>), RequestError> {
         use nanami_gpu::venus::render::{MAPPABLE, SHAREABLE};
         let share = flags & SHAREABLE != 0;
-        if flags & !SHAREABLE != MAPPABLE || (share && blob == 0) {
+        if api::blob_pages(blob, bytes, flags).is_none() || (share && blob == 0) {
             return Err(RequestError::Unsupported);
         }
         self.grants.next = self.grants.next.checked_add(1).ok_or(RequestError::Unsupported)?;
@@ -248,6 +248,11 @@ impl<E: Engine> nanami_gpu::render::Driver for Device<'_, E> {
                 })?;
                 self.grants.entries.insert(id, grant);
             }
+        }
+        // Retain the private pin and export grant for device attachment.
+        // The supervisor must receive no memory loan for a GPU-only blob.
+        if flags & MAPPABLE == 0 {
+            return Ok((id, Pages::DeviceOnly));
         }
         rt::confirm_dma_exclusive(r.local, bytes)?;
         r.loan.supervised = true;

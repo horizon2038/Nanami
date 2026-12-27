@@ -3,6 +3,7 @@
 # libc intrinsics and handle storage. No host libvulkan is linked.
 set -euo pipefail
 here=$(realpath "$(dirname "$0")")
+client="$here/../../nanami/servers/libs/nanami-venus/native"
 source_dir=${1:?Mesa 26.0.3 source directory}/src/virtio/venus-protocol
 out=${2:?private build directory}
 mkdir -p "$out/protocol"
@@ -21,19 +22,19 @@ done
 compile() {
     "${CC:-clang}" -std=c11 -O2 -ffreestanding -fno-stack-protector -fno-strict-aliasing \
         -mno-red-zone -mno-sse -mno-sse2 -Wall -Wextra -Werror -DNDEBUG \
-        -I"$here/native" -I"$out" -isystem "$out/protocol" -isystem "$source_dir" \
+        -I"$client" -I"$out" -isystem "$out/protocol" -isystem "$source_dir" \
         -c "$1" -o "$out/$2.o"
     ar rcs "$out/lib$3.a" "$out/$2.o"
 }
-glslangValidator -V -Os -g0 --vn blend_spv -o "$out/compose.h" "$here/native/compose.comp"
-compile "$here/native/client.c" client nanami_venus
+glslangValidator -V -Os -g0 --vn blend_spv -o "$out/compose.h" "$client/compose.comp"
+compile "$client/client.c" client nanami_venus
 if [[ ${3:-} == --library-only ]]; then exit 0; fi
 
 fixture="$here/../../tests/graphics"
 # Exercise the release wire decoder on the build host. This does not
 # require a Vulkan device, a loader or a Nanami runtime.
 "${HOST_CC:-clang}" -std=c11 -O2 -Wall -Wextra -Werror -Wno-unused-function -DNDEBUG \
-    -I"$here/native" -I"$out" -isystem "$out/protocol" -isystem "$source_dir" \
+    -I"$client" -I"$out" -isystem "$out/protocol" -isystem "$source_dir" \
     "$fixture/native-device.c" -o "$out/native-device"
 "$out/native-device"
 for shader in triangle.vert triangle.frag verify.comp; do
@@ -44,6 +45,6 @@ compile "$fixture/native-client.c" smoke nanami_venus_smoke
 # This consumer must compile against the public headers without the
 # generated encoders or the client's private include paths.
 "${CC:-clang}" -std=c11 -O2 -ffreestanding -fno-stack-protector \
-    -mno-red-zone -mno-sse -mno-sse2 -Wall -Wextra -Werror -I"$here/native" \
+    -mno-red-zone -mno-sse -mno-sse2 -Wall -Wextra -Werror -I"$client" \
     -c "$fixture/native-present.c" -o "$out/present.o"
 ar rcs "$out/libnanami_venus_smoke.a" "$out/present.o"

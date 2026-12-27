@@ -117,15 +117,36 @@ session size. It rejects scaling, cropping, hardware cursors,
 GEM global names and dynamic mode changes. See the
 [libdrm atomic test](../graphics/README.md#atomic-virtual-kms).
 
-An optional [Venus worker](../../thirdparty/venus/README.md) adds a separate
-renderD128 node for its graphics session. The worker supplies the capset and
-processes the VirtGPU command stream. It does not implement modesetting.
-Each DRM open has local handles and framebuffer IDs. PRIME shares the
-underlying RAM. Unsupported capabilities and ioctls fail explicitly. Use software rendering and a configured `kmsdev`,
-as in the [Debian profile](../../thirdparty/debian/profile/etc/X11/xorg-nanami.conf).
-That profile disables GLX/Mesa initialization: a software KMS device does not
-provide a 3D rendering driver. The X server uses its fb/shadow and Render paths.
-Xorg/Wayland and Mesa support beyond these operations is not implied.
+### VirtGPU discovery
+
+With graphics permission, a client can enumerate `/dev/dri`, read
+`/sys/class/drm/renderD128/dev` and open `/dev/dri/renderD128` (226:128)
+without a launcher, a card fd or DRM master. Alter checks the Venus
+capset of the registered service before exposing the device. The render
+node reports `virtio_gpu` and supports VirtGPU GETPARAM, GET_CAPS,
+CONTEXT_INIT, resource creation and submission. A display-only endpoint
+does not enable it.
+
+The first open creates a queue for the graphics session. Each client
+has its own DRM file, handles and context. Last-session cleanup releases
+the provider. Buffer mappings and pending fences retain their own
+references. Render-only opens never allocate a display. The separate
+card0 endpoint handles Xorg KMS, inherited framebuffer output and input.
+
+The service distinguishes a shareable resource from a CPU mapping.
+A nonzero HOST3D allocation with only USE_SHAREABLE can be attached
+to another authorized render context. It still consumes its full
+byte quota. VirtIO skips the BAR reservation and MAP_BLOB. The
+supervisor receives a resource ID with zero page addresses. As in
+[Linux VirtGPU](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/virtio/virtgpu_vram.c),
+the map ioctl supplies an offset but mmap rejects device-only storage
+with EINVAL. A PRIME round trip cannot make it CPU-visible. Software
+KMS and DMA_BUF_IOCTL_SYNC require CPU-visible storage as well.
+
+The optional [CPU worker](../../thirdparty/venus/README.md) registers a
+private transport for software rendering tests. A worker control fd
+cannot replace an active service queue. Closing the worker invalidates
+that transport without redirecting the application to another device.
 
 ## Checks
 

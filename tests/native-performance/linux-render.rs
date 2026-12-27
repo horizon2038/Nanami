@@ -15,6 +15,7 @@ pub struct Trace {
     pages: Vec<Box<Page>>,
     pub submits: Vec<Vec<u8>>,
     controls: Vec<Word>,
+    pub unavailable: bool,
     pub shared_blobs: bool,
     pub timelines: bool,
     pub notice: Option<Word>,
@@ -43,6 +44,7 @@ fn request(port: Word, code: Word, args: [Word;4], words: u8) -> Result<(Word,Wo
         state.calls.push(args);
         let [op, id, value, len] = args;
         if op == api::CAPS {
+            if state.unavailable { return Err(RequestError::Transport); }
             let page = state.page();
             unsafe { (page as *mut u64).write(0x1948); }
             return Ok((page,8));
@@ -68,7 +70,7 @@ fn request(port: Word, code: Word, args: [Word;4], words: u8) -> Result<(Word,Wo
                 Ok(state.usage.unwrap())
             }
             api::BLOB => {
-                let n = len/4096;
+                let n = if len & api::MAPPABLE == 0 { 0 } else { len / api::PAGE };
                 assert!(n <= 512);
                 for i in 0..n {
                     let addr = state.page();

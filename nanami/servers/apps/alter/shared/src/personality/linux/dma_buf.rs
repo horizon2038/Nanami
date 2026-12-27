@@ -1,8 +1,15 @@
-//! Linux user-space DMA-BUF export of coherent system RAM. A descriptor
-//! references a checked range of the original memfd, never a byte snapshot.
+//! A DMA-BUF can name a coherent memory range or a device-only GPU allocation.
+//! A PRIME export does not by itself grant CPU access.
 use super::*;
 use crate::state::poll_objects::{DmaBuf, Object};
 use core::sync::atomic::{fence, Ordering};
+
+pub(super) fn check_cpu_access(runtime: &Runtime, window: DmaBuf) -> Result<(), i32> {
+    if runtime.poll_objects.render_leases.get(&window.memory).is_some_and(|lease| !lease.mappable()) {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
 
 pub(super) fn view(runtime: &Runtime, file: LinuxFile) -> Result<DmaBuf, i32> {
     match runtime.poll_objects.get(file.resource) {
@@ -67,6 +74,7 @@ pub(super) fn map_view(
     window: DmaBuf,
     offset: Word,
 ) -> Result<Word, i32> {
+    check_cpu_access(runtime, window)?;
     if !window.writable && prot & LINUX_PROT_WRITE != 0 {
         return Err(EACCES);
     }
@@ -116,6 +124,7 @@ pub(super) fn seek(
 
 pub(super) fn sync(runtime: &Runtime, file: LinuxFile, flags: u64) -> Result<Word, i32> {
     let window = view(runtime, file)?;
+    check_cpu_access(runtime, window)?;
     if flags & 2 != 0 && !window.writable {
         return Err(EACCES);
     }

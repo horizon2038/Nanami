@@ -1,0 +1,129 @@
+--- a/src/venus/vkr_image.c
++++ b/src/venus/vkr_image.c
+@@ -7,32 +7,91 @@
+
+ #include "vkr_image_gen.h"
+ #include "vkr_physical_device.h"
+
++/* Host-visible memory can be exported by vkr for CPU access to a
++ * linear image, including staging textures. Do not change optimal or
++ * modifier-based image layouts, explicit handle types or sparse images.
++ */
++static void
++vkr_prepare_blob_image(struct vkr_physical_device *dev,
++                       VkImageCreateInfo *info,
++                       VkExternalMemoryImageCreateInfo *storage)
++{
++   if (info->tiling != VK_IMAGE_TILING_LINEAR ||
++       info->initialLayout != VK_IMAGE_LAYOUT_UNDEFINED ||
++       (info->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_PROTECTED_BIT)))
++      return;
++
++   VkExternalMemoryImageCreateInfo *external =
++      vkr_find_struct(info->pNext, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
++   if (external && external->handleTypes)
++      return;
++
++   VkExternalMemoryHandleTypeFlagBits type = vkr_blob_export_type(dev, 0);
++   if (!type)
++      return;
++
++   VkPhysicalDeviceExternalImageFormatInfo request = {
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
++      .handleType = type,
++   };
++   VkPhysicalDeviceImageFormatInfo2 query = {
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
++      .pNext = &request,
++      .format = info->format,
++      .type = info->imageType,
++      .tiling = info->tiling,
++      .usage = info->usage,
++      .flags = info->flags,
++   };
++   VkExternalImageFormatProperties props = {
++      .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
++   };
++   VkImageFormatProperties2 result = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
++      .pNext = &props,
++   };
++   if (dev->proc_table.GetPhysicalDeviceImageFormatProperties2(
++          dev->base.handle.physical_device, &query, &result) != VK_SUCCESS)
++      return;
++
++   const VkImageFormatProperties *limits = &result.imageFormatProperties;
++   if (!(props.externalMemoryProperties.externalMemoryFeatures &
++         VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) ||
++       (props.externalMemoryProperties.externalMemoryFeatures &
++        VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) ||
++       info->extent.width > limits->maxExtent.width ||
++       info->extent.height > limits->maxExtent.height ||
++       info->extent.depth > limits->maxExtent.depth ||
++       info->arrayLayers > limits->maxArrayLayers || info->mipLevels > limits->maxMipLevels ||
++       !(info->samples & limits->sampleCounts))
++      return;
++
++   if (external) {
++      external->handleTypes = type;
++   } else {
++      *storage = (VkExternalMemoryImageCreateInfo){
++         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
++         .pNext = info->pNext,
++         .handleTypes = type,
++      };
++      info->pNext = storage;
++   }
++}
++
+ static void
+ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+                            struct vn_command_vkCreateImage *args)
+ {
+-   /* XXX If VkExternalMemoryImageCreateInfo is chained by the app, all is
+-    * good.  If it is not chained, we might still bind an external memory to
+-    * the image, because vkr_dispatch_vkAllocateMemory makes any HOST_VISIBLE
+-    * memory external.  That is a spec violation.
+-    *
+-    * The discussions in vkr_dispatch_vkCreateBuffer are applicable to both
+-    * buffers and images.  Additionally, drivers usually use
+-    * VkExternalMemoryImageCreateInfo to pick a well-defined image layout for
+-    * interoperability with foreign queues.  However, a well-defined layout
+-    * might not exist for some images.  When it does, it might still require a
+-    * dedicated allocation or might have a degraded performance.
+-    *
+-    * On the other hand, binding an external memory to an image created
+-    * without VkExternalMemoryImageCreateInfo usually works.  Yes, it will
+-    * explode if the external memory is accessed by foreign queues due to the
+-    * lack of a well-defined image layout.  But we never end up in that
+-    * situation because the app does not consider the memory external.
+-    */
+-
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   const VkImageCreateInfo *original = args->pCreateInfo;
++   VkImageCreateInfo info = *original;
++   VkExternalMemoryImageCreateInfo storage;
++   vkr_prepare_blob_image(dev->physical_device, &info, &storage);
++   args->pCreateInfo = &info;
+    vkr_image_create_and_add(dispatch->data, args);
++   args->pCreateInfo = original;
+ }
+
+ static void
+ vkr_dispatch_vkDestroyImage(struct vn_dispatch_context *dispatch,
+@@ -219,9 +278,14 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+
+    vn_replace_vkGetDeviceImageMemoryRequirements_args_handle(args);
+-   vk->GetDeviceImageMemoryRequirements(args->device, args->pInfo,
++   VkDeviceImageMemoryRequirements query = *args->pInfo;
++   VkImageCreateInfo info = *query.pCreateInfo;
++   VkExternalMemoryImageCreateInfo storage;
++   vkr_prepare_blob_image(dev->physical_device, &info, &storage);
++   query.pCreateInfo = &info;
++   vk->GetDeviceImageMemoryRequirements(args->device, &query,
+                                         args->pMemoryRequirements);
+ }
+
+ static void

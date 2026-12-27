@@ -16,6 +16,8 @@ pub struct Stream {
 }
 
 pub enum Pages<'a> {
+    /// The resource can be attached to a GPU context but has no CPU loan.
+    DeviceOnly,
     Linear(Word),
     Scatter(&'a [Word]),
 }

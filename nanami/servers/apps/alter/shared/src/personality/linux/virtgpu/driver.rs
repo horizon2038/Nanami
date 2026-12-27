@@ -1,6 +1,5 @@
-//! Direct GPU service binding. A graphics session leader opts in to a
-//! provider independent of CPU workers. Mesa still uses the ordinary render
-//! node, VirtGPU ioctls, mmap, sync_file and syncobj paths.
+//! VirtGPU render device backed by the supervisor's GPU service. Device
+//! discovery does not acquire DRM master, open a context or create a window.
 use super::*;
 use alloc::{collections::BTreeMap, rc::Weak};
 use core::cell::RefCell;
@@ -10,30 +9,49 @@ use nanami_client::gpu::{render as service, GPU_SERVICE};
 // The VM worker uses slot 38. Managed guest PCBs start at slot 40.
 const SLOT: Word = 39;
 
-pub(super) fn provider(r: &mut Runtime, session: Word) -> Result<Rc<Broker>, i32> {
-    if r.poll_objects.render_port == 0 {
-        // The no-execution integration test uses an isolated service name.
-        // Neither the Linux process nor its environment can override it.
-        let provider = if option_env!("NANAMI_INTEL_TEST_OBSERVER") == Some("1") {
+pub(super) fn adapter(r: &Runtime) -> Result<&Adapter, i32> {
+    let objects = &r.poll_objects;
+    if let Some(adapter) = objects.render_adapter.get() {
+        return Ok(adapter);
+    }
+    // The registry may become ready after Alter. Cache only a successful
+    // discovery. A display endpoint alone does not imply Venus support.
+    if objects.render_port.get() == 0 {
+        let name = if option_env!("NANAMI_INTEL_TEST_OBSERVER") == Some("1") {
             "intel-icd-test"
         } else {
             GPU_SERVICE
         };
-        nanami_runtime::connect_service_by_name(provider, SLOT).map_err(|_| ENODEV)?;
-        r.poll_objects.render_port = nanami_runtime::ipc::process_slot_descriptor(SLOT);
+        nanami_runtime::connect_service_by_name(name, SLOT).map_err(|_| ENODEV)?;
+        objects.render_port.set(nanami_runtime::ipc::process_slot_descriptor(SLOT));
     }
-    // SAFETY: the provider is bound by the registry. The guest supplies
-    // neither a service name nor an address, descriptor or capset.
-    let caps = unsafe { service::caps(r.poll_objects.render_port) }.map_err(|_| ENODEV)?;
-    if caps.is_empty() || caps.len() > MAX_CAPS { return Err(ENODEV); }
-    let features = service::features(r.poll_objects.render_port);
+    let port = objects.render_port.get();
+    // SAFETY: the registry supplies the trusted port. Only this supervisor
+    // reads the temporary grant. No guest can provide an address or capset.
+    let caps = unsafe { service::caps(port) }.map_err(|_| ENODEV)?;
+    if caps.is_empty() || caps.len() > MAX_CAPS {
+        return Err(ENODEV);
+    }
+    Ok(objects.render_adapter.get_or_init(|| Adapter {
+        caps: caps.into(),
+        features: service::features(port),
+    }))
+}
+
+pub(super) fn provider(r: &Runtime, session: Word) -> Result<Rc<Broker>, i32> {
+    let device = adapter(r)?;
+    let features = device.features;
     use nanami_uapi::gpu::venus::render::{SHARED_BLOBS, CONTEXT_FENCES};
     nanami_runtime::println!(
         "[alter.gpu] Venus service bound session={} capset={} sharing={} timelines={}",
-        session, caps.len(), features & SHARED_BLOBS != 0, features & CONTEXT_FENCES != 0
+        session, device.caps.len(), features & SHARED_BLOBS != 0, features & CONTEXT_FENCES != 0
     );
     Ok(Rc::new(Broker {
-        caps, abi: DRIVER_ABI, version: 0, features, queue: Default::default(),
+        caps: device.caps.clone(),
+        abi: DRIVER_ABI,
+        version: 0,
+        features,
+        queue: Default::default(),
     }))
 }
 
@@ -48,17 +66,19 @@ struct Context {
 
 impl Lease for service::Blob {
     fn resource(&self) -> u32 { self.resource() }
+    fn mappable(&self) -> bool { self.mappable() }
     fn origin(&self) -> Option<Word> { self.origin() }
 }
 
 struct Attachment {
     // Field drop order releases the destination before the source.
     target: service::Blob,
-    _source: Rc<dyn Lease>,
+    source: Rc<dyn Lease>,
 }
 
 impl Lease for Attachment {
     fn resource(&self) -> u32 { self.target.resource() }
+    fn mappable(&self) -> bool { self.source.mappable() }
 }
 
 impl Renderer for Context {
@@ -131,7 +151,7 @@ impl Renderer for Context {
         let Some(target) = self.client.attach(origin, id).map_err(|_| EIO)? else {
             return Ok(lease);
         };
-        let guard: Rc<dyn Lease> = Rc::new(Attachment { target, _source: lease });
+        let guard: Rc<dyn Lease> = Rc::new(Attachment { target, source: lease });
         imports.insert(id, Rc::downgrade(&guard));
         Ok(guard)
     }
@@ -146,13 +166,13 @@ fn renderer(r: &Runtime, header: Header, broker: &Rc<Broker>) -> Result<Rc<dyn R
 pub(super) fn control(r: &mut Runtime, broker: &Rc<Broker>, mut header: Header, pending: &Pending)
     -> Result<(), i32> {
     if header.op == OPEN {
-        let port = r.poll_objects.render_port;
+        let port = r.poll_objects.render_port.get();
         let render = r.poll_objects.drm_mut(header.context as Word).ok_or(EBADF)?
             .render.as_mut().ok_or(ENODEV)?;
         if render.driver.is_some() || !render.broker.ptr_eq(&Rc::downgrade(broker)) || port == 0 {
             return Err(EACCES);
         }
-        // SAFETY: bind established a private service slot for this supervisor.
+        // SAFETY: adapter discovery established the private service slot.
         let client = unsafe { service::Context::open(port) }.map_err(|e| {
             nanami_runtime::println!("[alter.gpu] context failed {}", e);
             EIO
@@ -189,7 +209,15 @@ pub(super) fn control(r: &mut Runtime, broker: &Rc<Broker>, mut header: Header, 
     } else {
         driver.blob(header.blob, bytes, header.flags)?
     };
-    if pages.len() != bytes / LINUX_PAGE_SIZE || lease.resource() == 0 { return Err(EIO); }
+    let expected = if header.op == LINEAR {
+        bytes / LINUX_PAGE_SIZE
+    } else {
+        nanami_uapi::gpu::venus::render::blob_pages(header.blob, bytes, header.flags as Word)
+            .ok_or(EINVAL)?
+    };
+    if pages.len() != expected || lease.mappable() != (expected != 0) || lease.resource() == 0 {
+        return Err(EIO);
+    }
     // Identity must match the renderer's true physical resource table.
     // This is essential when multiple clients use the same VirtIO device.
     header.resource = lease.resource();

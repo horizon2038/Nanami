@@ -2,7 +2,7 @@
 # Use the same Vulkan workload, shader inputs and pixel checker on the host.
 set -eu
 src=$(cd "$(dirname "$0")" && pwd)
-native="$src/../../thirdparty/mesa-intel/native"
+native="$src/../../nanami/servers/core-services/intel-graphics-server/mesa/native"
 out=${1:?pass build directory}
 mkdir -p "$out"
 for shader in triangle.vert triangle.frag verify.comp; do

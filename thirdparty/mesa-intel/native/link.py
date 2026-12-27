@@ -8,6 +8,7 @@ import subprocess
 
 
 HERE = Path(__file__).resolve().parent
+NATIVE = HERE.parents[2] / "nanami/servers/core-services/intel-graphics-server/mesa/native"
 CC = ["zig", "cc", "-target", "x86_64-linux-musl", "-fPIC", "-femulated-tls",
       "-O2", "-fno-sanitize=all", "-fno-stack-protector", "-ffreestanding",
       "-mno-red-zone", "-ffunction-sections", "-fdata-sections", "-fno-builtin"]
@@ -124,7 +125,7 @@ def prepare(root, sysroot):
                         shaders / shader], check=True)
     for src in ("heap", "runtime", "probe", "check"):
         obj = out / (src + ".o")
-        subprocess.run([*CC, "-I", out, "-I", srcdir / "include", "-c", HERE / (src + ".c"),
+        subprocess.run([*CC, "-I", out, "-I", srcdir / "include", "-c", NATIVE / (src + ".c"),
                         "-o", obj], cwd=root, check=True)
         runtime.append(obj)
     return runtime, [*cxx[:-1], sysroot / "musl/lib/libc.a", cxx[-1]]
@@ -168,7 +169,7 @@ def finish(root, target, suffix, script, args, toolchain):
         subprocess.run(cmd, cwd=root, check=True, **kwargs)
 
     roots = ["--undefined=" + name for name in EXPORTS]
-    run("ld.lld", "-r", "-T", HERE / "init.ld", "--strip-debug", "--gc-sections",
+    run("ld.lld", "-r", "-T", NATIVE / "init.ld", "--strip-debug", "--gc-sections",
         *roots, "-o", partial, *runtime, *inputs, *libs)
     # Some lld versions keep debug relocations for relocatable output.
     run("llvm-objcopy", "--strip-debug", partial)

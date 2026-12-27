@@ -223,10 +223,14 @@ Xfwm と Nanami のデスクトップ全体の合成には CPU の処理が残�
 
 ## GPU を使えない場合も Debian を試す
 
-`Nanami GPU service unavailable: No such device` で GPU 用プロファイルが
-終了した場合は、同じ USB の通常プロファイルで切り分けられる。Nanami の
-シェルで次のどちらかを実行する。コンソールからは `exit`、Xfce からは
-ログアウトで戻る。どちらも GPU 動作の確認には使えない。
+`/dev/dri/renderD128` がない環境でも、GPU 用の起動コマンドをそのまま使える。
+Debian は通常の設定に戻り、Xfce は仮想 KMS を使う。ファームウェア画面を
+引き継いだ場合は `fb-server` が表示を担当する。表示できても GPU での
+描画成功には数えない。デバイスの公開後に起きた実行エラーや画素不一致は、
+そのまま失敗として扱う。
+
+GPU 用の設定を最初から使わずに切り分ける場合は、Nanami のシェルで
+次のどちらかを実行する。コンソールからは `exit`、Xfce からはログアウトで戻る。
 
 ```sh
 negoto run -b /alter/linux/debian d

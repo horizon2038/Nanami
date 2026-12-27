@@ -8,9 +8,15 @@ import subprocess
 def verify(logs):
     loader = (logs / "qemu.log").read_text(errors="replace")
     report = (logs / "validation.log").read_text(errors="replace")
-    instances = len(re.findall(r"Insert instance layer .*VK_LAYER_KHRONOS_validation", loader))
+    # Different renderer processes can write two insertions before either
+    # writes its newline. Count individual layer names, not whole lines.
+    instances = len(re.findall(r'Insert instance layer "?VK_LAYER_KHRONOS_validation\b', loader))
     active = len(re.findall(r"Current Enables:.*VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT",
                             report))
+    # Recent layers list each enabled validator on a separate line. Count
+    # only startup blocks, never an incidental occurrence in a diagnostic.
+    for block in re.findall(r"Current Validation Enabled:\n((?:[ \t]+- [^\n]+\n?)+)", report):
+        active += bool(re.search(r"^[ \t]+- Synchronization[ \t]*$", block, re.MULTILINE))
     if not instances or instances != active:
         raise RuntimeError(f"Host validation missing or incomplete ({active}/{instances}), see {logs}")
     diagnostic = re.search(r"^.*(?:Validation (?:Error|Warning)|VUID-|SYNC-HAZARD|UNASSIGNED-|"
@@ -37,7 +43,7 @@ def capture_validation(logs):
                     try:
                         yield dict(VK_INSTANCE_LAYERS="VK_LAYER_KHRONOS_validation",
                                    VK_LOADER_DEBUG="layer",
-                                   VK_LAYER_ENABLES="VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT",
+                                   VK_LAYER_ENABLES="", VK_LAYER_VALIDATE_SYNC="1",
                                    VK_LAYER_DEBUG_ACTION="VK_DBG_LAYER_ACTION_LOG_MSG",
                                    VK_LAYER_REPORT_FLAGS="info,warn,error",
                                    VK_LAYER_LOG_FILENAME=str(fifo))

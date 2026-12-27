@@ -4034,3 +4034,318 @@ then launched the ordinary Debian profile, used the shell or Xfce
 and returned to Nanami. The display fallback is automatic. Switching
 from a GPU-only profile to a normal profile requires a separate command.
 These four boots verify application compatibility without GPU acceleration.
+
+## Standard render-node discovery before v0.12.0
+
+The first integration at `a2da44ce` still launched an extra Linux
+process which opened card0 as master, issued a private bind ioctl and
+held its file description while the application ran. The Nanami service
+was already known to Alter. Making its lifetime depend on the guest
+launcher kept a normal render-only client from discovering the device
+before the launcher ran. The release tag was held for this correction.
+
+Use the graphics permission already assigned to the process tree.
+Query the registry and the live Venus capset on DRM render-node or
+sysfs discovery. Store successful capabilities once per supervisor.
+Neither a display-only VirtIO device nor an unavailable service should
+publish a functioning render node. A failed first probe can be retried.
+The caller has no way to specify a service port or to supply its own
+capset through the normal device path.
+
+The first successful render open creates the session queue without
+taking DRM master or creating a window. Further opens in the same
+tree get distinct file descriptions and contexts. A later KMS open
+can attach the window to the same session. Releasing a display fd does
+not invalidate a render fd. On the last session exit, release the
+provider. A replacement in the same slot cannot revive a stale file.
+An explicitly registered worker retains its control-file lifetime.
+Closing it cannot silently redirect clients to the native provider.
+
+The Debian graphics profiles directly execute the same init as the
+ordinary profiles. They select Mesa through standard loader variables.
+The desktop uses its existing KMS configuration if no render node is
+present. The FreeBSD programs also start at libdrm or EGL discovery.
+Recheck the separate Linux and FreeBSD userlands, Xfce, the CPU worker,
+and both 1 and 4 vCPUs before tagging. This changes no A9N interface.
+
+### Source ownership and isolation checks
+
+The normal client path is now Linux or FreeBSD libdrm → Alter VirtGPU
+→ the Nanami GPU service → a Venus renderer. The
+[Alter implementation](../nanami/servers/apps/alter/shared/src/personality/linux/virtgpu.rs)
+also owns renderer lifetime and per-open state. The native codec lives
+with [nanami-venus](../nanami/servers/libs/nanami-venus/native). The
+[Intel Mesa integration](../nanami/servers/core-services/intel-graphics-server/mesa)
+and [Linux workers](../nanami/servers/apps/alter/linux/workers) live with
+their users. The third-party directories contain build recipes, package
+profiles and patches to upstream projects. Regenerate older development
+root filesystems that still launch `nanami-gpu`. Its private bind ioctl
+is gone.
+
+The moved native codec built byte-for-byte identically with the same
+inputs. Rebuild both Intel archives with the pinned Mesa generators.
+The no-execution check completed command generation and cleanup on 104
+distinct PCI IDs, including 3e91 and 3e92. Each of the ANV and HasVK
+observer images in the Debian console rejected unchanged pixels with
+one and four vCPUs. Final live page count was zero in all four controls.
+The observer emulates command completion and cannot qualify hardware.
+
+On host Linux, the same direct Vulkan test verified 65,536 pixels each
+on Intel 8086:46d4 and on the CPU driver. The renderer test checked
+64 fences, 4,177,920 pixels and four presentations per driver. Keep
+these direct host checks separate from the KVM runs and from Intel
+execution under Nanami.
+
+The first interactive test found QEMU HMP rejecting the capital D in
+`renderD128`. Typing the real path in Debian verified the character
+device and a sysfs read of `226:128`. The USB key harness now uses
+Shift for uppercase letters and fails on rejected keys. Discard the
+original absence check and rerun both positive and negative cases.
+A dropped D could make the negative check pass on a working GPU.
+
+### Desktop test readiness
+
+The earlier v0.12.0 candidate
+`2f0979222534341d524ea683faa760350f3f16b9e0e6a89482c504e08ee5f3b8`
+passed ten GPU boots and four VGA controls. It still had a guest
+launcher, so the VGA controls required a second, ordinary profile.
+It was superseded before publication.
+
+In the automated ANV observer Xfce control the screenshot showed
+`h /usr/local/bin/nanami-debian-tools` and status 127. The shell had
+lost the first character. The probe used to publish its ready file
+before exec of the interactive shell. Publish it from the first bash
+prompt and still verify the active Xfwm client and the terminal
+command's exit status. This affects only the test rootfs.
+
+### Distribution Mesa through Alter
+
+Test the same Debian 13 rootfs with graphics and tests enabled and
+without `--venus-build`. Both profiles execute `/bin/sh /init` directly.
+The Vulkan loader uses Debian's `virtio_icd.json`. Enable
+`--validate-venus` and check all host renderer processes. Neither
+guest pixels, clean shutdown nor i915 activity alone can qualify
+the binding calls.
+
+For 1 and 4 vCPUs, the Debian package passed the draw, compute, Zink
+and wait-before-signal checks on the distribution host renderer, yet
+the validation layer found 14 instances of
+[VUID 02726](https://docs.vulkan.org/refpages/latest/refpages/source/VkBindBufferMemoryInfo.html)
+on each boot. Virglrenderer can add a DMA-BUF export when allocating
+host-visible memory for a blob. With ordinary guest buffers the host
+creation parameters did not declare that handle type.
+
+Repeat on the same virglrenderer 1.2.0 source with the existing fence
+and notification changes. Adding the
+[buffer patch](../thirdparty/venus/virglrenderer-1.2.0-blob-buffers.patch)
+changes the result from 14 errors to zero on both boots. Three active
+synchronization-validation instances were required at each CPU count.
+The server shares the allocation handle selection with creation and
+the maintenance4 query. For ordinary buffers it checks support against
+the [actual flags and usage](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceExternalBufferInfo.html).
+Explicit external requests keep their handle types. This is a change
+to the optional Linux host renderer. Alter has no need to decode a
+client's Vulkan stream to fix it. The native Intel renderer uses a
+separate managed allocation path. See the
+[build instructions](../thirdparty/venus/README.md#distribution-mesa-with-virtio-venus).
+
+### Debian USB after removing the bind ioctl
+
+The manual x86-64 image with SHA-256
+`9ed3d22e460ef6aa9ed26896b4c4901453fd447b7b08fb4c337f8ffa0aab9b32`
+uses the rebuilt Intel archives, a private Venus ICD and the distribution
+Xorg. It has no GPU launcher or observer. See the
+[bare-metal instructions](gpu-bare-metal.md). This local artifact and
+the small CI release images have different root filesystems.
+
+Run each row at 1 and 4 vCPUs. For the first five, QEMU provides VirtIO
+Venus backed by Intel 8086:46d4. Require positive i915 render engine
+deltas per client and repeat the native Vulkan check after Debian exits
+(4,177,920 verified pixels). The Vulkan validation column counts active
+synchronization-validation instances per boot. A dash means that this
+run did not check validation output.
+
+| Interactive workload | Result at both CPU counts | Validation |
+| --- | --- | ---: |
+| Debian console, render-node discovery and timestamps | pass | 5 |
+| Console, external sharing and timeline | pass | 9 |
+| Console, command recording and transfer | pass | — |
+| Xfce, Vulkan, Zink EGL and GLX, timestamps | all three triangles on the Honoka screen | 7 |
+| Xfce, Debian glxgears and vkcube, then the three triangles | motion and GPU work per application | — |
+| Same GPU console profile on standard VGA | no render node, dpkg and exit | — |
+| Same GPU desktop profile on standard VGA | no render node, dpkg and logout | — |
+
+The VGA rows use Broadwell-v4 at 1 vCPU and Skylake-Client-v4 at 4.
+Neither is an Intel graphics device test. The ten accelerated boots
+and four framebuffer boots returned to the Nanami shell. On Xfce the
+test samples engine counters after desktop startup to exclude work
+by the X server. Neither a firmware image nor a successful fallback
+establishes that the bare-metal Intel path works.
+
+The separate automated Xfce image ran apt, Thunar, settings, About,
+an interactive terminal, keyboard and pointer input and cleanup at
+both CPU counts. Its GPU run measured three application clients each.
+The ANV and HasVK no-execution controls also ran both desktops. The
+client must reject unchanged pixels in Vulkan, EGL and GLX, and the
+last service close must release all pages. All four controls passed.
+
+### Separating sharing from CPU access
+
+For distribution Mesa on the desktop, the stock Xorg modesetting
+driver with AccelMethod none reported no DRI3 and failed XCB
+presentation. Rebuild the existing linear DRI3 module from the Xorg
+21.1.16 source in Debian trixie. On both CPU counts Xorg initialized
+DRI3 and Present. The GPU server then rejected the first 4 KiB
+SHAREABLE-only allocation (flags 2) during Xfce startup. The old
+render service required MAPPABLE on every blob. This also explains
+why the private ICD and the package's offscreen tests could succeed
+without exercising this case.
+
+The same distribution console tests with the host buffer patch also
+passed on virglrenderer 1.3.0 with three validation instances per CPU
+count. On the private ICD image all eight regular and GPU boots of the
+automated console and desktop profiles passed. The desktop tests
+used six validation instances and the console three per GPU boot.
+
+### Software controls for the direct-open change
+
+On VirtIO 2D with no Venus device, the Linux Lavapipe worker passed
+KMS scanout, Zink, Linux WebGPU and native WebGPU at 1 and 4 vCPUs.
+With a GPU-service build of Honoka the 1-vCPU native Vulkan harness
+stopped at the compositor's rejected service request (status 0x4)
+before testing the client. Keep this failure visible. Running a build
+that actually selects the Lavapipe ICD for Honoka passed native Vulkan
+with five windows and 43,008 checked pixels and native WebGPU at both
+CPU counts. The compositor reported CPU type 4, vendor 0x10005.
+These are CPU controls only.
+
+Device-only storage now retains the full resource and attachment
+accounting but publishes no CPU mapping. This let xfce4-about open
+its initial sharing allocation. On 1 and 4 vCPUs the packaged ICD
+then returned VK_ERROR_INITIALIZATION_FAILED creating an X11
+swapchain. An instrumented 1.3.0 host renderer identified the 256 KiB
+export with flags 2, memory type 0, properties 0x1 (device local).
+The adjacent 256 KiB readback allocation had flags 1 and properties
+0xf. The software KMS screen needs a coherent, CPU-visible linear
+pixmap. Never map device-only memory to make that import succeed.
+
+With CPU-visible coherent candidates for explicit DMA-BUF resources,
+the host saw three 256 KiB exports with flags 3 and memory properties
+0x7. The client reached a nonzero ring submission. The default
+transport rejected that submission as unsupported on both QEMU 10
+and QEMU 11. For the latter the device supports context fences, but
+the image did not enable the feature. See the
+[context timeline qualification](#context-timeline-qualification)
+for the reason to keep the conservative default.
+
+### Mixed client regressions
+
+With the guest launcher removed, the rebuilt mixed filesystem passed
+14 boots each at 1 and 4 vCPUs on QEMU 10.0.13 and Intel 8086:46d4
+with the patched 1.2.0 host renderer. Linux covered device discovery,
+Vulkan, Zink, two clients, recovery, external memory and KMS.
+FreeBSD covered Vulkan, Zink, PBO readback, threads and KMS. The
+last two boots exercised WebGPU from Linux and a native client.
+All 28 boots checked virtual display transactions, Honoka's Vulkan
+device and real i915 engine activity for the compositor. The info,
+thread and FreeBSD KMS probes do not qualify application rendering.
+
+### Debian DRI3 and validation controls
+
+The Xorg 21.1.16 modesetting module with linear imports is an
+optional external build. Supply its directory to the Debian builder
+with `--xorg-build`. With the trixie Mesa 25.0.7 packages, QEMU 11.1.4,
+`NANAMI_VIRTIO_CONTEXT_FENCES=1` in the image build, a coherent DMA-BUF
+renderer and a single vCPU, Vulkan, EGL and GLX each matched 65,280
+pixels. Xfce input and exit also passed. The 8-byte semaphore feedback
+hazard below prevents counting this as a clean synchronization run.
+Keep the packaged Xorg configuration for the framebuffer profile.
+
+Validation was repeated with two independent host layers. All of the
+following counts exclude the validation layer's own startup messages.
+
+* A direct Intel Vulkan reproducer re-signaled a binary semaphore 12
+  times, exporting a SYNC_FD before each reuse. Layer 1.4.309 reported
+  ten VUID 00067 errors with a queue-idle wait before the export and
+  zero without it. Layer 1.4.363 reported zero for both. A successful
+  [SYNC_FD export](https://docs.vulkan.org/refpages/latest/refpages/source/vkGetSemaphoreFdKHR.html)
+  transfers a copy and consumes the signal. Neither test used Nanami.
+* Layer 1.4.363 found nine write-after-write hazards in the distribution
+  DRI3 run. Direct Intel Vulkan reproduced them with twelve consecutive
+  submissions copying eight bytes into the same slot. The global
+  barrier released memory writes and the buffer barrier specified only
+  the destination transfer write. Adding memory writes to the source
+  access mask of the buffer barrier changed ten reports to zero.
+  Both versions used the same ALL_COMMANDS to TRANSFER stages. The
+  [private Mesa patch](../thirdparty/venus/mesa-26.0.3-feedback.patch)
+  scopes both sides of the dependency to the slot on Linux and FreeBSD.
+  No queue-idle wait or per-frame IPC was added. Layer 1.4.309 reported
+  zero on both variants.
+* Mixing QEMU's 1.1.0 libvirglrenderer with a 1.2.0 or 1.3.0 render
+  server advertised a device extension that the capset could not encode.
+  Tracing vkCreateDevice confirmed the attachment feedback loop dynamic
+  state extension name was present but the feature structure was missing.
+  The resulting Zink VUID 08862 disappeared with a matching 1.2.0 pair.
+  The single-vCPU FreeBSD Zink and PBO tests then passed 1.4.363.
+  The Linux Zink run still showed the eight-byte hazard above.
+
+### USB verification after device-only blob support
+
+The next USB image had SHA-256
+`216c71a3623a629fb3f0cf986a2cb774bafb660b66ebbfd78475b91382f1cde8`.
+On QEMU 10.0.13 with the system 1.1.0 renderer and validation layer
+1.4.309, both 1 and 4 vCPUs passed the console fdinfo and timestamp
+checks, sharing and timeline, command recording and transfers, and Xfce
+GLX (5, 8, 6 and 7 validation instances per boot, respectively).
+Both framebuffer profiles passed without a render node at each CPU
+count. The two extra application runs showed motion, separate i915
+engine deltas for glxgears and vkcube, and all three Xfce triangle
+scanouts. Strict validation failed on unused Zink color outputs and
+VUID 02728 for a preinitialized linear texture. Declaring the external
+handle on that image would violate [VUID 01443](https://docs.vulkan.org/refpages/latest/refpages/source/VkImageCreateInfo.html).
+Keep the guest's initial layout intact. The image export path is limited
+to UNDEFINED initial layouts and compatible external memory types.
+
+### Host fence control and trixie comparison
+
+The extra host validation run with layer 1.4.363 exposed a misuse of
+host events in the Linux Intel comparison. A standalone Vulkan test
+submitted a wait for an unsignaled event and then called vkSetEvent.
+Both the original wait and its synchronization2 variant failed the
+[current event requirements](https://docs.vulkan.org/refpages/latest/refpages/source/vkSetEvent.html).
+Moving the original Venus timeline wait unmodified to Linux stalled
+the SYNC_FD export. ANV could not submit it until the signal arrived.
+
+The [Linux control](../tests/graphics/external-fence.h) now lets the
+reader check an OPAQUE_FD fence and advance a shared timeline. The
+subsequent SYNC_FD is checked separately and its pending state is
+measured. The Venus checks continue to require a pending SYNC_FD
+before signaling. With both layers 1.4.309 and 1.4.363 all 13 Linux
+Intel and 8 Lavapipe modes passed `tests/graphics/validate-linux.sh`.
+The running glxgears program also emitted the unused color output
+warnings on ordinary Linux with Xvfb, Intel ANV and Zink. That control
+used `LIBGL_KOPPER_DRI2=true MESA_VK_WSI_DEBUG=sw` for X11 presentation.
+It also reported a write-after-read on an acquired image. The standalone
+program is outside the 13 mode count.
+
+Restricting linear texture support on the host would cause trixie's
+vkcube to stage a buffer into an optimal image. The
+[application source](https://github.com/KhronosGroup/Vulkan-Tools/blob/v1.4.304/cube/cube.c#L1695-L1718)
+still assumes PREINITIALIZED there. Validation reported VUID 12478.
+This experiment was discarded. The renderer keeps the device format
+features intact.
+
+A separate comparison changed just the distribution desktop's OCI
+environment by adding `VN_PERF=no_semaphore_feedback`. On QEMU 11.1.4,
+with the 1.3.0 renderer and library, layer 1.4.363, trixie's Xorg 21.1.16
+linear module, and context fences enabled, both CPU counts passed six
+validation instances, Xfce including apt, keyboard, mouse and cleanup,
+and three X11 comparisons of 65,280 pixels each. This isolates the
+feedback path in the packaged ICD. The distribution profile has no
+such override.
+
+In an earlier 4-vCPU run the Xfwm active client was already the
+terminal but the typed command lost its initial `sh`. The shell then
+tried to execute a non-executable script. The disposable desktop test
+now checks a short command over the PTY before entering the real one.
+Only that acknowledgement may be retried.

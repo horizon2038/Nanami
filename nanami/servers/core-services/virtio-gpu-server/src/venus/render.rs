@@ -6,7 +6,7 @@ use alloc::collections::BTreeMap;
 
 struct Resource {
     blob: Blob,
-    slot: aperture::Reservation,
+    slot: Option<aperture::Reservation>,
 }
 
 #[derive(Default)]
@@ -51,7 +51,7 @@ impl nanami_gpu::render::Driver for Device<'_> {
     }
 
     fn attachment(&mut self, c: &mut Context, id: u32, attach: bool) -> Result<(), RequestError> {
-        // One global VirtIO resource and one BAR mapping. The render
+        // One global VirtIO resource and at most one BAR mapping. The render
         // endpoint pins the original until the final DETACH is acknowledged.
         let command = if attach { ATTACH_RESOURCE } else { DETACH_RESOURCE };
         resource(&mut self.display.queue, command, c.id, id)
@@ -77,11 +77,20 @@ impl nanami_gpu::render::Driver for Device<'_> {
         flags: Word,
     ) -> Result<(u32, Pages<'a>), RequestError> {
         let id = self.display.resource_id()?;
-        let slot = self.aperture.allocate(blob != 0, bytes)?;
+        // Device-only allocations stay in the renderer. Do not reserve BAR
+        // space, issue MAP_BLOB or lend pages for a PRIME-only resource.
+        let slot = if flags & nanami_gpu::venus::render::MAPPABLE != 0 {
+            Some(self.aperture.allocate(blob != 0, bytes)?)
+        } else {
+            None
+        };
         let r = c.resources.entry(id).or_insert(Resource { blob: Blob::default(), slot });
         let queue = &mut self.display.queue;
         r.blob.attach(queue, c.id, id, blob, flags as u32, bytes)?;
-        self.aperture.place(&mut r.slot, |slot| {
+        let Some(slot) = &mut r.slot else {
+            return Ok((id, Pages::DeviceOnly));
+        };
+        self.aperture.place(slot, |slot| {
             r.blob.place(queue, slot.offset, slot.span, bytes, &mut slot.window)
         }).inspect_err(|error| {
             rt::println!(
@@ -89,7 +98,7 @@ impl nanami_gpu::render::Driver for Device<'_> {
                 id, bytes, flags, error
             );
         })?;
-        r.blob.loan.lend(peer, &r.slot.window, bytes, c.loans)?;
+        r.blob.loan.lend(peer, &slot.window, bytes, c.loans)?;
         Ok((id, Pages::Scatter(&r.blob.loan.pages)))
     }
 
@@ -117,9 +126,15 @@ impl nanami_gpu::render::Driver for Device<'_> {
             .resources
             .get_mut(&id)
             .ok_or(RequestError::InvalidArgument)?;
-        r.blob.release(&mut self.display.queue, c.id, &r.slot.window)?;
+        if let Some(slot) = &r.slot {
+            r.blob.release(&mut self.display.queue, c.id, &slot.window)?;
+        } else {
+            r.blob.detach(&mut self.display.queue, c.id)?;
+        }
         let r = c.resources.remove(&id).ok_or(RequestError::Protocol)?;
-        self.aperture.recycle(r.slot);
+        if let Some(slot) = r.slot {
+            self.aperture.recycle(slot);
+        }
         Ok(())
     }
 

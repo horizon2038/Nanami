@@ -209,13 +209,13 @@ def main():
     flags = ["-O2", "-std=gnu11", "-fPIC", "-ffunction-sections", "-fdata-sections",
              "-DHAVE_TIMESPEC_GET", "-DUTIL_ARCH_LITTLE_ENDIAN=1", "-DUTIL_ARCH_BIG_ENDIAN=0",
              "-DNDEBUG", "-D_GNU_SOURCE", "-Werror=implicit-function-declaration"]
-    includes = [generated, HERE, src, venus, src / "mesa", src / "mesa/compat",
+    includes = [generated, HERE, HERE.parents[2] / "nanami/servers/libs/nanami-venus/native", src, venus, src / "mesa", src / "mesa/compat",
                 src / "mesa/util", src / "mesa/pipe", src / "gallium/auxiliary",
                 src / "gallium/include", src / "drm/drm-uapi"]
     flags += ["-I" + str(path) for path in includes]
     if args.native:
         flags += ["-DNN_PRIVATE_IMPORT",
-                  "-I" + str(HERE.parent.parent / "mesa-intel" / "native")]
+                  "-I" + str(HERE.parents[2] / "nanami/servers/core-services/intel-graphics-server/mesa/native")]
     units = [u for u in sorted(generated.glob("vkr_*.c")) if u.name != "vkr_allocator.c"]
     units += [src / "mesa/util" / (n + ".c") for n in ["hash_table", "ralloc", "bitscan"]]
 

@@ -35,6 +35,8 @@ pub const DRIVER_ABI: u32 = 0;
 /// dma-buf export. Dropping the last lease releases it at the GPU service.
 pub trait Lease {
     fn resource(&self) -> u32;
+    /// Only CPU-visible leases grant pages to the supervisor.
+    fn mappable(&self) -> bool { true }
     // Only a shareable, provider-created memory allocation has an origin.
     fn origin(&self) -> Option<Word> { None }
 
@@ -291,8 +293,32 @@ impl Queue {
     }
 }
 
+// Immutable transport capabilities belong to the supervisor. Never share
+// queues, context numbers or buffer handles between graphics sessions.
+pub struct Adapter {
+    pub caps: Rc<[u8]>,
+    pub features: Word,
+}
+
+// A direct provider lives with its graphics session. An optional worker
+// lives only while its control file is open. Keeping a weak reference here
+// preserves hangup and pending-fence error delivery on worker exit.
+pub enum Provider {
+    Service(Rc<Broker>),
+    Worker(Weak<Broker>),
+}
+
+impl Provider {
+    pub fn broker(&self) -> Option<Rc<Broker>> {
+        match self {
+            Self::Service(broker) => Some(broker.clone()),
+            Self::Worker(worker) => worker.upgrade(),
+        }
+    }
+}
+
 pub struct Broker {
-    pub caps: Vec<u8>,
+    pub caps: Rc<[u8]>,
     pub abi: u32,
     pub version: u32,
     pub features: Word,

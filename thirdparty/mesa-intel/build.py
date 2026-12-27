@@ -14,6 +14,7 @@ import inventory
 
 
 HERE = Path(__file__).resolve().parent
+ADAPTER = HERE.parents[1] / "nanami/servers/core-services/intel-graphics-server/mesa"
 KMD = "intel/vulkan/i915/anv_kmd_backend.c"
 BATCH = "intel/vulkan/i915/anv_batch_chain.c"
 ALLOCATOR = "intel/vulkan/anv_allocator.c"
@@ -135,7 +136,7 @@ def build(root, sysroot=None):
         entry, = [e for e in entries if e["file"].endswith("/src/" + name)]
         original = (root / entry["file"]).resolve()
         if override:
-            source = HERE / override
+            source = ADAPTER / override
         else:
             source = directory / name.replace("/", "_")
             generated = backend(name, original.read_text())
@@ -152,7 +153,7 @@ def build(root, sysroot=None):
             if all(path.is_file() and path.stat().st_mtime_ns < obj.stat().st_mtime_ns
                    for path in files):
                 return entry["output"], str(obj.relative_to(root))
-        run(*cc[:cc.index("-MD")], "-I", HERE, "-iquote", original.parent,
+        run(*cc[:cc.index("-MD")], "-I", ADAPTER, "-I", HERE, "-iquote", original.parent,
             "-MD", "-MF", dep, "-c", source, "-o", obj)
         return entry["output"], str(obj.relative_to(root))
 

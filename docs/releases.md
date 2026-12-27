@@ -4,7 +4,7 @@
 
 - Add GPU sessions, shared buffers, timelines and display transactions. Keep the firmware framebuffer available when native display setup is unavailable.
 - Add Vulkan rendering through Mesa Venus, native swapchains and GPU composition in Honoka. Support OpenGL over Zink and a Vulkan-backed WebGPU integration.
-- Expose virtual DRM and KMS devices to Alter/Linux and Alter/FreeBSD. Add Debian trixie profiles and tests for Xfce, EGL, GLX, buffer sharing and synchronization.
+- Expose VirtGPU render nodes through normal Linux and FreeBSD DRM discovery. Keep rendering independent of DRM master and the lifetime of a display file. Add Debian trixie profiles with framebuffer fallback and tests for Xfce, EGL, GLX, buffer sharing and synchronization.
 - Add an experimental Intel Core Gen8 and Gen9 graphics driver, with platform detection, per-client address spaces, Execlists and private Mesa ANV and HasVK builds. Add display handoff, page flips and monitor diagnostics on supported Gen9 configurations.
 - Verify Intel hardware rendering through VirtIO Venus on Linux KVM with one and four vCPUs. Direct execution on the Core i3-8100 and other physical Intel systems remains unverified.
 

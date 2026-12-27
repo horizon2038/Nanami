@@ -985,7 +985,8 @@ Use QEMU with context fence dispatch (tested with 11.1.4), enable
 `NANAMI_VIRTIO_CONTEXT_FENCES=1` at image build time, and use a
 Venus-capable host with the pinned render server above. The server
 executable below runs on the Linux host. The guest image needs
-`nanami-gpu`, the graphics checks and a Venus ICD. For the Honoka
+the graphics checks and a Venus ICD. Alter discovers the provider on
+DRM enumeration and connects on the first render open. For the Honoka
 checks also build with `NANAMI_HONOKA_VULKAN_DRIVER=gpu-service`.
 
 ```sh
@@ -1277,7 +1278,8 @@ tests/graphics/validate-linux.sh "$dir/vk-check" intel /usr/share/vulkan/icd.d/i
 ```
 
 The script requires both loader insertion and the validation layer's
-startup report listing synchronization validation under Current Enables.
+startup report listing synchronization validation under Current Enables
+or Current Validation Enabled. It uses `VK_LAYER_VALIDATE_SYNC=1`.
 It rejects warnings and errors even if the program exits successfully.
 The Intel tests require local i915
 render time, except CPU mapping and queue-only checks. For
@@ -1287,16 +1289,23 @@ importer independently. Both measurements exclude initialization and
 both samples are outside the round-trip interval. Do not request engine
 timing for `external-map`, `external-queue` or `external-abandon`.
 
-Native Intel can defer kernel submission until the wait point is
-available. The Linux Intel fence control therefore uses a
-[host event](https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdWaitEvents.html)
-before the transfer. A thread waits for peer acknowledgment and releases
-the event even on timeout. Failure to acknowledge within 250 ms fails
-the control. Venus tests retain the host-controlled timeline wait at
-queue submission. Both require an unsignaled sync file at the reader,
-then Vulkan and Linux completion. Only the Venus path tests export
-ahead of a pending timeline point and abandonment before submission.
-Keep timing results from these two fence protocols separate.
+The Linux Intel control exchanges a timeline semaphore once per pair.
+The writer submits a wait and sends the reader an OPAQUE_FD reference
+to the unsignaled Vulkan fence. The reader imports it, requires a
+zero-timeout wait to expire, checks the previous timeline value, then
+signals the next value. This permits ANV to defer kernel submission
+until the timeline is ready. A second fence follows the same queue's
+work and supplies a real SYNC_FD. Each peer checks Linux and Vulkan
+completion. The measured number of SYNC_FDs pending at receipt can vary.
+This avoids signaling a [host event](https://docs.vulkan.org/refpages/latest/refpages/source/vkSetEvent.html)
+while a submitted command is waiting on it.
+
+The Venus test still requires the SYNC_FD itself to be pending on
+receipt. The reader also requires a zero-timeout Vulkan wait to expire
+before acknowledging it. Only then does the writer release its local
+timeline. This path exercises export ahead of a pending wait and
+abandonment before submission. Keep the timings of the two protocols
+separate.
 
 ### Host validation with a Venus guest
 

@@ -13,10 +13,11 @@ patch --batch --fuzz=0 -d "$out/source" -p1 <"$patch_file"
 patch --batch --fuzz=0 -d "$out/source" -p1 <"$(dirname "$0")/mesa-26.0.3-futex.patch"
 patch --batch --fuzz=0 -d "$out/source" -p1 <"$(dirname "$0")/mesa-26.0.3-supervised-blobs.patch"
 patch --batch --fuzz=0 -d "$out/source" -p1 <"$(dirname "$0")/mesa-26.0.3-blob-buffers.patch"
+patch --batch --fuzz=0 -d "$out/source" -p1 <"$(dirname "$0")/mesa-26.0.3-feedback.patch"
 patch --batch --fuzz=0 -d "$out/source" -p1 <"$(dirname "$0")/mesa-26.0.3-command-storage.patch"
 meson setup "$out/build" "$out/source" --wrap-mode=nodownload --buildtype=release \
     -Dplatforms="${NANAMI_VENUS_PLATFORMS:-x11}" -Dgallium-drivers= -Dvulkan-drivers=virtio -Dglx=disabled \
     -Degl=disabled -Dgbm=disabled -Dllvm=disabled -Dshared-glapi=disabled \
     -Dgles1=disabled -Dgles2=disabled -Dopengl=false -Dbuild-tests=false \
     -Dvideo-codecs= -Dvalgrind=disabled
-ninja -C "$out/build" src/virtio/vulkan/libvulkan_virtio.so src/virtio/vulkan/virtio_icd.x86_64.json
+ninja -C "$out/build" ${JOBS:+-j"$JOBS"} src/virtio/vulkan/libvulkan_virtio.so src/virtio/vulkan/virtio_icd.x86_64.json

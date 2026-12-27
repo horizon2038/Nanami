@@ -1,7 +1,68 @@
-# Venus worker for Alter/Linux
+# Mesa Venus builds for Nanami
 
-The graphics session leader can run a Linux application using Mesa's virtio
-ICD and its normal DRM transport. The worker links to libvirglrenderer,
+For normal Linux clients, Alter exposes the VirtGPU DRM render node when
+the graphics session has access to a Venus-capable service. Mesa uses
+the standard Linux DRM transport. The application opens renderD128
+without taking DRM master. See [DRM discovery](../../tests/alter-linux/drm.md#virtgpu-discovery).
+
+## Distribution Mesa with VirtIO Venus
+
+Use a Venus-capable QEMU build and a host Vulkan driver. On Linux the
+following command builds the private **host** render server. It leaves
+the guest's packaged Vulkan implementation and the host installation
+unchanged. The script accepts the pinned 1.2.0 and 1.3.0 source archives.
+It needs Meson, Ninja, libepoxy, libdrm, Vulkan and Linux development
+headers. Use a fresh build directory.
+
+```sh
+bash thirdparty/venus/build-render-server.sh virglrenderer_1.3.0.orig.tar.bz2 out/renderer --qemu
+export RENDER_SERVER_EXEC_PATH="$PWD/out/renderer/build/server/virgl_render_server"
+export LD_LIBRARY_PATH="$PWD/out/renderer/build/src${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+```
+
+Keep this environment local to the QEMU tests. The `--qemu` option
+needs EGL and GBM development files. Use a dynamically linked QEMU
+and check which libvirglrenderer the process actually loads. QEMU
+publishes the protocol mask through that library, whereas the render
+server enumerates device extensions. The two must agree. A 1.1.0
+library paired with a 1.2.0 server lost the feature structure for
+`VK_EXT_attachment_feedback_loop_dynamic_state` on the wire.
+Omit `--qemu` and the library path when building only the renderer
+for an existing matching library.
+
+The optional `--coherent-dmabuf` configuration targets software
+scanout on a unified-memory host GPU. It restricts memory type
+choices for explicit DMA-BUF resources to compatible device-local,
+host-visible coherent types when present. This cannot turn device-only
+allocations into a CPU mapping. This option preserves the host format
+features. Preinitialized linear images that need export remain a
+limitation. [Vulkan forbids that combination](https://docs.vulkan.org/refpages/latest/refpages/source/VkImageCreateInfo.html).
+
+The server may export host-visible memory for a resource blob even
+when the guest requests an
+ordinary buffer. The [server patch](virglrenderer-1.2.0-blob-buffers.patch)
+uses the same handle selection as the allocator and checks the actual
+buffer usage before declaring that type at creation and at the
+maintenance4 requirements query. Explicit external handle requests
+remain intact. This concerns the host Vulkan allocation only. No new
+DRM ioctl or guest sharing permission is involved. Similarly, the
+[image patch](virglrenderer-1.2.0-blob-images.patch) checks the host
+format and size bounds before adding a handle to a linear image with
+an undefined initial layout. It skips sparse, protected, dedicated-only
+and preinitialized images. Neither patch implements general external
+memory interoperability for arbitrary resources.
+
+Verify with [host synchronization validation](../../tests/graphics/README.md#host-validation-with-a-venus-guest).
+Collect the layer output even when the guest exits normally. A driver can
+return correct pixels while violating the
+[Vulkan buffer binding requirements](https://docs.vulkan.org/refpages/latest/refpages/source/VkBindBufferMemoryInfo.html).
+The private Mesa build described below is still useful for supervised
+storage, different external synchronization support and CPU presentation.
+
+## Optional software worker
+
+The [Linux worker](../../nanami/servers/apps/alter/linux/workers/venus/venus-server.c)
+is a separate test path. It links to libvirglrenderer,
 initializes its Venus render server, reads the live Venus capset and binds
 it to this session. No virtual PCI data or host render device is required.
 The tested renderer is Lavapipe. No device is exposed to another graphics
@@ -77,6 +138,12 @@ completion has a context-local ticket until the provider reports
 success or failure. WATCH notifications may coalesce. POLL consumes
 both masks. A watchdog covers lost notifications. Each renderer owns
 its pending requests independently of other applications.
+
+The optional private Mesa builds for Linux and FreeBSD share a
+[feedback barrier patch](mesa-26.0.3-feedback.patch). Two timeline
+updates on the same Vulkan queue can overwrite the same eight-byte
+slot. The buffer barrier names both source memory writes and the
+destination transfer write without serializing other queues.
 
 The guest ICD built by `build-mesa.sh` uses private CPU storage for
 supervised command buffers that fit the primary ring's direct limit.
@@ -318,7 +385,7 @@ resources until context teardown.
 
 ### Native surface subset
 
-The experimental [surface header](native/nanami_surface.h) uses a
+The experimental [surface header](../../nanami/servers/libs/nanami-venus/native/nanami_surface.h) uses a
 process-local structure type for VK_NNM_nanami_surface. The private
 platform supports one externally synchronized stream, one existing
 graphics and compute family, a fixed BGRA8 window, two or three images,
@@ -346,7 +413,7 @@ Link libnanami_venus.a with the Rust nanami-venus transport. The native
 process must own the launch control mapping and dedicated worker.
 Reserve slots 27 and 31. Call nanami_venus::with_worker with a timer
 port, timeout in milliseconds and a synchronous callback. Forward its
-opaque pointer and resource ID to [nn_venus_run](native/nanami_venus.h)
+opaque pointer and resource ID to [nn_venus_run](../../nanami/servers/libs/nanami-venus/native/nanami_venus.h)
 with the desired staging size, application callback and local data.
 Use all handles during this callback only. Quiesce queue work and destroy
 application objects before returning. The application owns the optional

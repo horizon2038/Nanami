@@ -4,7 +4,6 @@
 #include <sys/param.h>
 #include <sys/ioctl.h>
 #include <sys/pciio.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <unistd.h>
 #include <xf86drm.h>
@@ -17,12 +16,6 @@ extern PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance, const char *);
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
-    int master = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
-    if (master < 0 || ioctl(master, _IO('N', 0x76), 0)) {
-        perror("FreeBSD GPU service");
-        return 1;
-    }
-
     drmDevicePtr devices[8];
     int count = drmGetDevices2(0, devices, 8);
     int paired = 0;
@@ -41,7 +34,6 @@ int main(void)
 
     struct nn_probe report;
     int result = nn_check_rendering(vk_icdGetInstanceProcAddr, &report);
-    close(master);
     printf("FreeBSD Venus phase=%u status=%d vendor=%04x pci=%04x type=%u checked=%u\n",
            report.phase, result, report.vendor, report.pci, report.type, report.checked);
     if (result || report.vendor != 0x8086 || !report.pci ||

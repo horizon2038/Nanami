@@ -1,8 +1,11 @@
 """Debian import validation; no downloads, chroot, mmdebstrap or VM required."""
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import platform
+import shutil
 import tarfile
 import tempfile
 import unittest
@@ -59,7 +62,7 @@ class DebianBuild(unittest.TestCase):
                 env.pop("NANAMI_CHECK_ENGINE", None)
                 env["EXPECT"] = ("", "local", "forwarded")[index % 3]
                 mode = ["--" + env["EXPECT"]] if env["EXPECT"] else []
-                result = subprocess.run(["bash", build.HERE / "nanami-gpu-check", "--glx", "--timeline",
+                result = subprocess.run(["bash", build.GPU_CHECK, "--glx", "--timeline",
                                          "--record", "--transfer", "--timestamp", "--sharing", "--sync", "--profile", *mode],
                                         env=env, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 9 if fail else 0)
@@ -71,7 +74,7 @@ class DebianBuild(unittest.TestCase):
                 self.assertEqual("checks passed" in text, not fail)
 
     def test_gpu_accounting_modes_are_exclusive(self):
-        command = ["bash", build.HERE / "nanami-gpu-check", "--forwarded", "--local"]
+        command = ["bash", build.GPU_CHECK, "--forwarded", "--local"]
         result = subprocess.run(command, capture_output=True, text=True)
         self.assertEqual(result.returncode, 2)
         self.assertIn("only one GPU accounting source", result.stderr)
@@ -90,9 +93,32 @@ class DebianBuild(unittest.TestCase):
             archive(path)
             with self.assertRaisesRegex(ValueError, "requires --with-graphics"):
                 build.assemble(path, output, venus_build=Path(tmp))
+            with self.assertRaisesRegex(ValueError, "requires --with-graphics"):
+                build.assemble(path, output, xorg_build=Path(tmp))
             with self.assertRaisesRegex(ValueError, "virtio_icd"):
                 build.assemble(path, output, graphics=True)
             self.assertFalse(output.exists())
+
+    def test_graphics_settings_follow_the_render_node_for_the_console_and_xfce(self):
+        init = (build.HERE / "profile/init").read_text()
+        selection = init[init.index('if [ "${GALLIUM_DRIVER:-}"'):init.index("cd /")]
+        with tempfile.TemporaryDirectory() as tmp:
+            regular = Path(tmp) / "regular"
+            regular.touch()
+            for desktop in (False, True):
+                process = build.configuration(desktop, graphics=True, private_icd=True)["process"]
+                env = dict(entry.split("=", 1) for entry in process["env"])
+                for node, present in [(Path("/dev/null"), True), (regular, False),
+                                      (Path(tmp) / "missing", False)]:
+                    with self.subTest(desktop=desktop, node=node):
+                        script = selection.replace("/dev/dri/renderD128", '"$NODE"')
+                        output = subprocess.check_output(
+                            ["/bin/sh", "-eu", "-c", script + "\n/usr/bin/env"],
+                            env={**env, "NODE": str(node)}, text=True)
+                        for name in ("VK_DRIVER_FILES", "VK_ICD_FILENAMES", "GALLIUM_DRIVER",
+                                     "MESA_LOADER_DRIVER_OVERRIDE", "LIBGL_KOPPER_DRI2", "NANAMI_XORG_GLX"):
+                            self.assertEqual(any(line.startswith(name + "=") for line in output.splitlines()),
+                                             present and name in env)
 
     def test_only_graphics_bundles_select_the_private_venus_icd(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -106,14 +132,12 @@ class DebianBuild(unittest.TestCase):
             header = b"\x7fELF\x02\x01" + bytes(12) + b"\x3e\0"
             (directory / "libvulkan_virtio.so").write_bytes(header)
             (directory / "virtio_icd.x86_64.json").write_text('{"ICD":{"library_path":"/build/path"}}')
-            def compile_launcher(command, check):
+            def compile_check(command, check):
                 self.assertTrue(check)
-                if command[0] == "sh":
-                    name = {"build.sh": "vk-check", "build-zink.sh": "gl-check"}[Path(command[1]).name]
-                    (Path(command[-1]) / name).write_bytes(header)
-                else:
-                    Path(command[-1]).write_bytes(header)
-            with mock.patch.object(build.subprocess, "run", side_effect=compile_launcher):
+                self.assertEqual(command[0], "sh")
+                name = {"build.sh": "vk-check", "build-zink.sh": "gl-check"}[Path(command[1]).name]
+                (Path(command[-1]) / name).write_bytes(header)
+            with mock.patch.object(build.subprocess, "run", side_effect=compile_check):
                 build.assemble(path, output, graphics=True, venus_build=root, graphics_checks=True)
             with tarfile.open(output / "overlay.tar") as overlay:
                 def config(name):
@@ -124,9 +148,11 @@ class DebianBuild(unittest.TestCase):
                     self.assertEqual(gpu["annotations"]["io.nanami.graphics"], "true")
                     self.assertEqual(gpu["annotations"].get("io.nanami.graphics.render-only"),
                                      None if desktop else "true")
-                    self.assertEqual(gpu["process"]["args"], [
-                        "/" + build.GPU_LAUNCHER, "--icd", "/" + build.PRIVATE_ICD,
-                        *config(name)["process"]["args"]])
+                    self.assertEqual(gpu["process"]["args"], config(name)["process"]["args"])
+                    for var in ("VK_DRIVER_FILES", "VK_ICD_FILENAMES"):
+                        self.assertIn(f"{var}=/{build.PRIVATE_ICD}", gpu["process"]["env"])
+                        self.assertIn(f"{var}=/{build.VENUS_ICD}",
+                                      build.configuration(desktop, graphics=True)["process"]["env"])
                     self.assertIn("GALLIUM_DRIVER=zink", gpu["process"]["env"])
                     self.assertEqual("LIBGL_KOPPER_DRI2=true" in gpu["process"]["env"], desktop)
                     self.assertNotIn("LIBGL_KOPPER_DRI2=true", config(name)["process"]["env"])
@@ -135,13 +161,43 @@ class DebianBuild(unittest.TestCase):
                 manifest = json.load(overlay.extractfile("debian/rootfs/" + build.PRIVATE_ICD))
                 self.assertEqual(manifest["ICD"]["library_path"], "/" + build.PRIVATE_LIBRARY)
                 self.assertEqual(overlay.extractfile("debian/rootfs/" + build.VENUS_ICD).read(), b"test")
-                self.assertEqual(overlay.getmember("debian/rootfs/" + build.GPU_LAUNCHER).mode, 0o755)
+                self.assertNotIn("debian/rootfs/usr/local/bin/nanami-gpu", overlay.getnames())
+                self.assertNotIn("debian/rootfs/" + build.DRI3_DRIVER, overlay.getnames())
                 for name in ("vk-check", "gl-check", "nanami-gpu-check"):
                     self.assertEqual(overlay.getmember("debian/rootfs/usr/local/bin/" + name).mode, 0o755)
                 self.assertFalse(any("nanami-desktop-test" in name for name in overlay.getnames()))
 
+    @unittest.skipUnless(platform.system() == "Linux" and platform.machine() == "x86_64"
+                         and shutil.which("cc") and shutil.which("readelf"), "needs Linux ELF tools")
+    def test_dri3_uses_private_module_path_and_keeps_debian_mesa(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path, output = root / "debian.tar", root / "image"
+            packaged = "usr/lib/xorg/modules/drivers/modesetting_drv.so"
+            archive(path, [(name, b"debian", None) for name in [
+                packaged, build.VENUS_ICD, "usr/lib/x86_64-linux-gnu/libvulkan_virtio.so",
+                "usr/lib/x86_64-linux-gnu/dri/zink_dri.so", "usr/bin/vulkaninfo"]])
+            driver = root / "build/hw/xfree86/drivers/modesetting/modesetting_drv.so"
+            driver.parent.mkdir(parents=True)
+            subprocess.run(["cc", "-shared", "-fPIC", "-nostdlib", "-o", str(driver), "-x", "c", "-"],
+                           input=b"int test_module;", check=True)
+            build.assemble(path, output, graphics=True, xorg_build=root)
+            manifest = json.loads((output / "manifest.json").read_text())
+            self.assertEqual(manifest["dri3_driver_sha256"], hashlib.sha256(driver.read_bytes()).hexdigest())
+            self.assertNotIn("venus_sha256", manifest)
+            with tarfile.open(output / "overlay.tar") as overlay:
+                def read(name):
+                    return overlay.extractfile("debian/rootfs/" + name).read()
+                self.assertEqual(read(packaged), b"debian")
+                self.assertEqual(read(build.VENUS_ICD), b"debian")
+                self.assertEqual(read(build.DRI3_DRIVER), driver.read_bytes())
+                config = read("etc/X11/xorg-nanami-dri3.conf").decode()
+                self.assertLess(config.index("/usr/lib/nanami/dri3"), config.index("/usr/lib/xorg/modules"))
+                self.assertEqual(config.count('Option "NanamiRenderNode" "/dev/dri/renderD128"'), 1)
+                self.assertNotIn(b"NanamiRenderNode", read("etc/X11/xorg-nanami.conf"))
+
     def test_observer_is_opt_in_and_reserved_for_test_images(self):
-        for args in (["--intel-observer"], ["--with-graphics-checks"],
+        for args in (["--intel-observer"], ["--with-graphics-checks"], ["--xorg-build", "xorg"],
                      ["--with-graphics", "--image", "--venus-build", "icd", "--intel-observer"]):
             with self.subTest(args=args), mock.patch("sys.argv", ["build.py", *args]), \
                     mock.patch("sys.stderr", io.StringIO()) as stderr, self.assertRaises(SystemExit):

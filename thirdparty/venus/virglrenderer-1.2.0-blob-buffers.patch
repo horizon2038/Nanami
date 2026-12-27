@@ -1,0 +1,172 @@
+--- a/src/venus/vkr_physical_device.h
++++ b/src/venus/vkr_physical_device.h
+@@ -40,8 +40,26 @@
+    struct list_head devices;
+ };
+ VKR_DEFINE_OBJECT_CAST(physical_device, VK_OBJECT_TYPE_PHYSICAL_DEVICE, VkPhysicalDevice)
+
++/* A host-visible allocation can be exported for a resource blob even
++ * when the application did not request an external memory handle.
++ * Creation, requirements queries and allocation must agree on its type.
++ */
++static inline VkExternalMemoryHandleTypeFlagBits
++vkr_blob_export_type(const struct vkr_physical_device *dev,
++                     VkExternalMemoryHandleTypeFlags requested)
++{
++   if (dev->udmabuf_dev_fd >= 0)
++      return 0;
++   if (dev->is_dma_buf_fd_export_supported)
++      return VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++   if (dev->is_opaque_fd_export_supported &&
++       !(requested & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT))
++      return VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
++   return 0;
++}
++
+ void
+ vkr_context_init_physical_device_dispatch(struct vkr_context *ctx);
+
+ void
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -286,19 +286,12 @@
+        * If the client driver is using external memory and requesting dma_buf, without
+        * dma_buf fd export support, we must use gbm bo import path instead of forcing
+        * opaque fd export. e.g. the client driver uses external memory for wsi image.
+        */
+-      const bool no_dma_buf_export =
+-         !export_info ||
+-         !(export_info->handleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
+       const bool force_udmabuf_import = physical_dev->udmabuf_dev_fd >= 0;
+-      if (!force_udmabuf_import &&
+-          (physical_dev->is_dma_buf_fd_export_supported ||
+-           (physical_dev->is_opaque_fd_export_supported && no_dma_buf_export))) {
+-         const VkExternalMemoryHandleTypeFlagBits handle_type =
+-            physical_dev->is_dma_buf_fd_export_supported
+-               ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
+-               : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
++      const VkExternalMemoryHandleTypeFlagBits handle_type =
++         vkr_blob_export_type(physical_dev, export_info ? export_info->handleTypes : 0);
++      if (handle_type) {
+          if (export_info) {
+             export_info->handleTypes |= handle_type;
+          } else {
+             local_export_info = (const VkExportMemoryAllocateInfo){
+--- a/src/venus/vkr_buffer.c
++++ b/src/venus/vkr_buffer.c
+@@ -7,38 +7,74 @@
+
+ #include "vkr_buffer_gen.h"
+ #include "vkr_physical_device.h"
+
++/* Use the actual buffer flags and usage, including the maintenance5
++ * override. Only VkBufferUsageFlags2CreateInfo belongs on the query.
++ * The decoder owns any existing structures for the duration of the call.
++ */
++static void
++vkr_prepare_blob_buffer(struct vkr_physical_device *dev,
++                        VkBufferCreateInfo *info,
++                        VkExternalMemoryBufferCreateInfo *storage)
++{
++   VkExternalMemoryBufferCreateInfo *external =
++      vkr_find_struct(info->pNext, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
++   if (external && external->handleTypes)
++      return;
++
++   VkExternalMemoryHandleTypeFlagBits type = vkr_blob_export_type(dev, 0);
++   if (!type)
++      return;
++
++   VkPhysicalDeviceExternalBufferInfo query = {
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
++      .flags = info->flags,
++      .usage = info->usage,
++      .handleType = type,
++   };
++   const VkBufferUsageFlags2CreateInfo *usage =
++      vkr_find_struct(info->pNext, VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO);
++   VkBufferUsageFlags2CreateInfo usage2;
++   if (usage) {
++      usage2 = *usage;
++      usage2.pNext = NULL;
++      query.pNext = &usage2;
++   }
++
++   VkExternalBufferProperties props = {
++      .sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES,
++   };
++   dev->proc_table.GetPhysicalDeviceExternalBufferProperties(
++      dev->base.handle.physical_device, &query, &props);
++   if (!(props.externalMemoryProperties.externalMemoryFeatures &
++         VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT))
++      return;
++
++   if (external) {
++      external->handleTypes = type;
++   } else {
++      *storage = (VkExternalMemoryBufferCreateInfo){
++         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
++         .pNext = info->pNext,
++         .handleTypes = type,
++      };
++      info->pNext = storage;
++   }
++}
++
+ static void
+ vkr_dispatch_vkCreateBuffer(struct vn_dispatch_context *dispatch,
+                             struct vn_command_vkCreateBuffer *args)
+ {
+-   /* XXX If VkExternalMemoryBufferCreateInfo is chained by the app, all is
+-    * good.  If it is not chained, we might still bind an external memory to
+-    * the buffer, because vkr_dispatch_vkAllocateMemory makes any HOST_VISIBLE
+-    * memory external.  That is a spec violation.
+-    *
+-    * We could unconditionally chain VkExternalMemoryBufferCreateInfo.  Or we
+-    * could call vkGetPhysicalDeviceExternalBufferProperties and fail
+-    * vkCreateBuffer if the buffer does not support external memory.  But we
+-    * would still end up with spec violation either way, while having a higher
+-    * chance of causing compatibility issues.
+-    *
+-    * In practice, drivers usually ignore VkExternalMemoryBufferCreateInfo, or
+-    * use it to filter out memory types in VkMemoryRequirements that do not
+-    * support external memory.  Binding an external memory to a buffer created
+-    * without VkExternalMemoryBufferCreateInfo usually works.
+-    *
+-    * To formalize this, we are potentially looking for an extension that
+-    * supports exporting memories without making them external.  Because they
+-    * are not external, they can be bound to buffers created without
+-    * VkExternalMemoryBufferCreateInfo.  And because they are not external, we
+-    * need something that is not vkGetPhysicalDeviceExternalBufferProperties
+-    * to determine the exportability.  See
+-    * vkr_physical_device_init_memory_properties as well.
+-    */
+-
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   const VkBufferCreateInfo *original = args->pCreateInfo;
++   VkBufferCreateInfo info = *original;
++   VkExternalMemoryBufferCreateInfo storage;
++   vkr_prepare_blob_buffer(dev->physical_device, &info, &storage);
++   args->pCreateInfo = &info;
+    vkr_buffer_create_and_add(dispatch->data, args);
++   args->pCreateInfo = original;
+ }
+
+ static void
+ vkr_dispatch_vkDestroyBuffer(struct vn_dispatch_context *dispatch,
+@@ -139,9 +175,14 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+
+    vn_replace_vkGetDeviceBufferMemoryRequirements_args_handle(args);
+-   vk->GetDeviceBufferMemoryRequirements(args->device, args->pInfo,
++   VkDeviceBufferMemoryRequirements query = *args->pInfo;
++   VkBufferCreateInfo info = *query.pCreateInfo;
++   VkExternalMemoryBufferCreateInfo storage;
++   vkr_prepare_blob_buffer(dev->physical_device, &info, &storage);
++   query.pCreateInfo = &info;
++   vk->GetDeviceBufferMemoryRequirements(args->device, &query,
+                                          args->pMemoryRequirements);
+ }
+
+ void

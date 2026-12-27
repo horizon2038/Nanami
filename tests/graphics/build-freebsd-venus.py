@@ -77,7 +77,7 @@ def objects(build, targets):
 
 
 def link(out, sdk, src, build, cc):
-    probe = THIRD_PARTY / "mesa-intel/native"
+    probe = HERE.parents[1] / "nanami/servers/core-services/intel-graphics-server/mesa/native"
     flags = [*cc, "-O2", "-std=c11", f"-I{probe}", f"-I{out}", f"-I{src}/include",
              f"-I{sdk}/include", f"-I{sdk}/include/libdrm"]
     run(*flags, "-Wall", "-Wextra", "-Werror", "-fuse-ld=lld", "-static",
@@ -122,7 +122,8 @@ def main():
     drm, source = out / "libdrm", out / "mesa"
     extract(args.libdrm, LIBDRM, drm)
     patches = [THIRD_PARTY / "venus" / f"mesa-26.0.3-{suffix}.patch"
-               for suffix in ("cpu-wsi", "supervised-blobs", "blob-buffers", "freebsd-static")]
+               for suffix in ("cpu-wsi", "supervised-blobs", "blob-buffers", "feedback",
+                              "freebsd-static")]
     extract(args.mesa, MESA, source, patches)
     cross = out / "freebsd.ini"
     config = f"""[binaries]

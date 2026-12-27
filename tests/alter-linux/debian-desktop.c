@@ -338,9 +338,14 @@ static void *launch_desktop_apps(void *result) {
         }
         printf("[desktop.launch] command=%s launch-us=%lu\n", commands[i], monotonic_us() - begin);
     }
+    /* An active window can precede bash's PTY initialization. Publish
+     * readiness from the interactive shell as it issues its first prompt. */
     char *argv[] = {"/usr/bin/exo-open", "--launch", "TerminalEmulator", "/bin/sh", "-c",
         "printf 'Debian terminal on Alter/Linux\n'; "
-        "printf ok > /tmp/debian-desktop-terminal-ok; exec /bin/bash --noprofile --norc -i", 0};
+        "export PROMPT_COMMAND='unset PROMPT_COMMAND; "
+        "nanamiready() { printf ready > /tmp/debian-desktop-terminal-input; }; "
+        "printf ok > /tmp/debian-desktop-terminal-ok'; "
+        "exec /bin/bash --noprofile --norc -i", 0};
     int child = 0;
     *(int *)result = posix_spawn(&child, argv[0], 0, 0, argv, environ) == 0;
     return 0;

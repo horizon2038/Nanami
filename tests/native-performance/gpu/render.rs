@@ -74,7 +74,7 @@ impl Driver for Device {
         _: Word,
         _: u64,
         _: Word,
-        _: Word,
+        flags: Word,
     ) -> Result<(u32, Pages<'a>), RequestError> {
         if !self.duplicate {
             c.sequence += 1;
@@ -85,7 +85,12 @@ impl Driver for Device {
             c.sequence as Word * 16 * PAGE
         };
         let base = if self.global_ids { (c.id - FIRST_CONTEXT) * MAX_RESOURCES as u32 } else { 0 };
-        Ok((base + c.sequence, Pages::Linear(va)))
+        let pages = if flags == SHAREABLE && !self.malformed {
+            Pages::DeviceOnly
+        } else {
+            Pages::Linear(va)
+        };
+        Ok((base + c.sequence, pages))
     }
     fn submit(
         &mut self,
@@ -145,6 +150,33 @@ fn usage_only_reads_the_requested_live_supervisor_context() {
     }
     assert!(d.submissions.is_empty() && d.polls.is_empty());
     release_controls(&[first, second]);
+}
+
+#[test]
+fn device_only_sharing_retains_budget_and_pins_without_a_page_directory() {
+    let (mut s, mut d, src, first) = setup();
+    let (dst, second) = s.request(&mut d, 11, [OPEN, 0, 0, 0]).unwrap();
+    assert!(s.request(&mut d, 11, [BLOB, src, 0, PAGE | SHAREABLE]).is_err());
+    // A stale command or prior loan must never become a new page directory.
+    unsafe { (first as *mut Word).write(0x1234); }
+    for id in 1..=2 {
+        assert_eq!(s.request(&mut d, 11, [BLOB, src, id, MAX_BLOB | SHAREABLE]), Ok((id, 0)));
+    }
+    assert_eq!(unsafe { (first as *const Word).read() }, 0x1234);
+    assert!(s.request(&mut d, 11, [BLOB, src, 3, PAGE | SHAREABLE]).is_err());
+    s.request(&mut d, 11, [ATTACH, dst, src, 1]).unwrap();
+    assert!(s.request(&mut d, 11, [UNREF, src, 1, 0]).is_err());
+    s.request(&mut d, 11, [UNREF, dst, 1, 0]).unwrap();
+    s.request(&mut d, 11, [UNREF, src, 1, 0]).unwrap();
+    assert_eq!(s.request(&mut d, 11, [BLOB, src, 3, PAGE | MAPPABLE]), Ok((3, 1)));
+    assert_eq!(d.attachments, [(dst as u32, 1, true), (dst as u32, 1, false)]);
+    d.malformed = true;
+    assert_eq!(s.request(&mut d, 11, [BLOB, src, 4, PAGE | SHAREABLE]), Err(RequestError::Protocol));
+    for id in [src, dst] {
+        s.request(&mut d, 11, [CLOSE, id, 0, 0]).unwrap();
+    }
+    release_controls(&[first, second]);
+    assert!(s.idle());
 }
 
 #[test]

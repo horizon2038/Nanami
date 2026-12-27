@@ -7,13 +7,16 @@ publish = false
 [features]
 profile = []
 
+[lib]
+path = "../../nanami/servers/apps/alter/linux/workers/webgpu/lib.rs"
+
 [[bin]]
 name = "webgpu-check"
 path = "../../tests/graphics/webgpu/src/main.rs"
 
 [[bin]]
 name = "webgpu-worker"
-path = "src/worker.rs"
+path = "../../nanami/servers/apps/alter/linux/workers/webgpu/worker.rs"
 
 [dependencies]
 nanami-uapi = { path = "../../nanami/servers/uapi" }

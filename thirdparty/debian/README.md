@@ -442,13 +442,45 @@ If an appropriate graphics archive is available, skip bootstrap. A
 minimal trixie archive lacks the required Mesa packages. Use a fresh
 directory for the guest build. The desktop and console profiles share
 the same rootfs. The default profiles stay available. Only debian-gpu
-and debian-desktop-gpu launch the graphics session leader with the
-private guest ICD under /usr/lib/nanami/venus. The leader registers
-the GPU service before starting the application. The console uses
+and debian-desktop-gpu select the private guest ICD under
+/usr/lib/nanami/venus when supplied. The loader uses Debian's virtio
+manifest otherwise. Both profiles execute /bin/sh /init directly.
+Alter publishes the DRM render node when a Venus provider is available
+and owns the transport for the lifetime of the graphics session. No
+guest-side registration or DRM master is required. The console uses
 io.nanami.graphics.render-only, with no virtual monitor or modesetting.
 The modeset option compiles in the restricted Gen9 refresh control.
 Leave NANAMI_HONOKA_REFRESH_MILLIHZ unset for firmware timing at boot.
 See [testing on a physical PC](../../docs/gpu-bare-metal.md).
+
+To test Debian's distribution Mesa through QEMU, omit `--venus-build`
+from the image build and keep `--with-graphics`. Use the
+[Linux host render server](../venus/README.md#distribution-mesa-with-virtio-venus)
+and add `--validate-venus` to the GPU smoke tests. Some host servers
+export memory without declaring a compatible handle type on the Vulkan
+buffer. A successful guest pixel check alone will miss that error.
+This QEMU setup does not replace the private Intel drivers required
+for a direct hardware trial.
+
+The following optional setup exercises distribution Mesa's DRI3 path.
+Use the Xorg source matching the trixie server, a coherent, shared-memory
+Intel GPU and QEMU with context-specific fences. The tested host pair
+is QEMU 11.1.4 with virglrenderer 1.3.0 built using `--qemu
+--coherent-dmabuf` as described in the host instructions above.
+
+```sh
+bash thirdparty/xorg/build.sh xorg-server_21.1.16.orig.tar.gz "$dir/xorg"
+NANAMI_VIRTIO_CONTEXT_FENCES=1 python3 -B thirdparty/debian/build.py \
+    --image --with-graphics --with-tests --xorg-build "$dir/xorg" \
+    --no-shared-linux --rootfs-tar "$dir/trixie.tar" --output "$dir/dri3"
+```
+
+This stages a second modesetting module and Xorg configuration.
+Only the GPU desktop uses them. The framebuffer profile retains the
+packaged module, including when the render node is absent. This setup
+is experimental. See the [timeline constraints](../../docs/gpu-linux-kvm.md#context-timeline-qualification)
+and [distribution Mesa validation results](../../docs/gpu-linux-kvm.md#debian-dri3-and-validation-controls)
+before enabling it. Keep the default image settings for physical PCs.
 
 Inside the Debian GPU profile, `nanami-gpu-check` runs Vulkan and
 Zink pixel checks and prints the location of a private report under
@@ -582,11 +614,13 @@ for profile in --debian --debian-desktop; do
 done
 ```
 
-This control first requests the GPU profile and requires the session
-leader to exit with status 1. It then types the normal profile command,
+This control uses the same GPU profile commands. With no DRM render node,
+the session drops the Zink and loader overrides and uses the standard
+Xorg KMS configuration. The test checks the absence of the render node,
 runs `dpkg --print-architecture` and checks the successful return to the
 Nanami shell. No Venus session may bind. The desktop also requires a
 visible Xfce session and a terminal opened from the USB keyboard.
+This proves display compatibility only.
 
 Add `--interactive-apps` to the desktop command to try stock Debian
 `glxgears` and `vkcube` before the triangle checks. This test samples

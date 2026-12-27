@@ -220,7 +220,20 @@ pub fn desktop(client: &Client, files: &files::Files, timer: Word, gpu: bool, mo
         input,
         "X11 input or Xfce application checks failed; see desktop.clients"
     );
-    nanami_runtime::println!("DEBIAN-DESKTOP-APPS-READY panel=true desktop=true terminal=true thunar=true settings=true about=true active=terminal");
+    nanami_runtime::println!("DEBIAN-DESKTOP-APPS-READY panel=true desktop=true terminal=true thunar=true settings=true about=true active=terminal handshake=pty");
+    // The active-window property can precede actual delivery of X key
+    // events. Require a complete command through the terminal's PTY.
+    let ready_path = format!("{root}debian-desktop-terminal-input");
+    let mut ready = false;
+    for _ in 0..400 {
+        if files.read(&ready_path).is_ok_and(|bytes| bytes == b"ready") {
+            ready = true;
+            break;
+        }
+        timer::timer_service_sleep_milliseconds(timer, 100).unwrap();
+    }
+    assert!(ready, "Xfce terminal did not acknowledge keyboard input");
+    nanami_runtime::println!("DEBIAN-TERMINAL-READY");
     let profile = if test.is_some() { "observer" } else if gpu { "gpu" } else { "desktop" };
     let mut terminal_input = None;
     for turn in 0..1800 {

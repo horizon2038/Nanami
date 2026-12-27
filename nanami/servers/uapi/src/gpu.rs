@@ -233,8 +233,23 @@ pub mod venus {
         pub const MAX_RESOURCES: usize = 256;
         pub const MAPPABLE: Word = 1;
         pub const SHAREABLE: Word = 2;
-        /// A BLOB reply publishes one peer VA per page, a SUBMIT request
-        /// publishes a bounded command snapshot. Neither contains an fd.
+        /// A nonzero renderer allocation may be shared without exposing any
+        /// CPU addresses. A zero blob ID requests a new command stream.
+        pub fn blob_pages(blob: u64, bytes: Word, flags: Word) -> Option<Word> {
+            if bytes == 0 || bytes > MAX_BLOB || bytes % PAGE != 0
+                || flags & !(MAPPABLE | SHAREABLE) != 0
+            {
+                return None;
+            }
+            if flags & MAPPABLE != 0 {
+                Some(bytes / PAGE)
+            } else {
+                (blob != 0 && flags == SHAREABLE).then_some(0)
+            }
+        }
+        /// Mappable BLOB replies publish one peer VA per page. Device-only
+        /// replies return a resource ID and a count of zero. SUBMIT publishes
+        /// a bounded command snapshot. Neither operation transfers an fd.
         pub const CONTROL_BYTES: usize = MAX_BLOB / PAGE * 8;
         const _: () = assert!(CONTROL_BYTES >= MAX_COMMAND);
         pub const MAX_RINGS: Word = 64;

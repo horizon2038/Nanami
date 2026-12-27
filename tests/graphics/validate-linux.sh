@@ -12,7 +12,8 @@ esac
 test -r "$VK_DRIVER_FILES"
 unset VK_ICD_FILENAMES NANAMI_CHECK_ENGINE
 export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
-export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+unset VK_LAYER_ENABLES
+export VK_LAYER_VALIDATE_SYNC=1
 export VK_LAYER_DEBUG_ACTION=VK_DBG_LAYER_ACTION_LOG_MSG
 export VK_LAYER_LOG_FILENAME=stdout
 export VK_LAYER_REPORT_FLAGS=info,warn,error
@@ -28,7 +29,11 @@ check() {
     esac
     if ! timeout -k 2 45 "$binary" "$backend" "$@" >"$report" 2>&1 ||
        ! grep -Eq 'Insert instance layer .*VK_LAYER_KHRONOS_validation' "$report" ||
-       ! grep -Eq "Current Enables:.*$VK_LAYER_ENABLES" "$report" ||
+       ! awk '/Current Enables:.*VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT/ {found=1}
+              /Current Validation Enabled:/ {block=1; next}
+              block && /^[ \t]+- Synchronization[ \t]*$/ {found=1}
+              !/^[ \t]+- / {block=0}
+              END {exit !found}' "$report" ||
        grep -Eiq 'Validation (Error|Warning)|VUID-|SYNC-HAZARD|UNASSIGNED-|^ERROR|^WARNING' "$report"; then
         cat "$report" >&2
         echo "Validation failed for $backend ${1-offscreen}" >&2

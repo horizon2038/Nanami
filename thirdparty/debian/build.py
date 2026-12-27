@@ -31,10 +31,11 @@ PACKAGES = ["systemd-sysv", "xserver-xorg", "xinit", "xfce4", "xfce4-terminal",
             "netcat-openbsd", "wget"]
 GRAPHICS_PACKAGES = ["mesa-vulkan-drivers", "libgl1-mesa-dri", "libegl-mesa0",
                      "vulkan-tools", "mesa-utils", "x11-utils"]
+GPU_CHECK = REPO / "tests/graphics/nanami-gpu-check"
 VENUS_ICD = "usr/share/vulkan/icd.d/virtio_icd.json"
-GPU_LAUNCHER = "usr/local/bin/nanami-gpu"
 PRIVATE_ICD = "usr/lib/nanami/venus/icd.json"
 PRIVATE_LIBRARY = "usr/lib/nanami/venus/libvulkan_virtio.so"
+DRI3_DRIVER = "usr/lib/nanami/dri3/drivers/modesetting_drv.so"
 MAX_UNPACKED = 3 * 1024 ** 3
 DOCKER_IMAGE = "debian:trixie-slim"
 DOCKER_SETUP = """\
@@ -183,14 +184,15 @@ def configuration(desktop=False, graphics=False, private_icd=False):
                         "io.nanami.debian.suite": SUITE},
     }
     if graphics:
-        # Bind before forking any children. Only the Alter graphics session
-        # leader can select the provider. Keep the stock profiles independent.
         if not desktop:
             config["annotations"]["io.nanami.graphics.render-only"] = "true"
-        config["process"]["args"].insert(0, "/" + GPU_LAUNCHER)
-        if private_icd:
-            config["process"]["args"][1:1] = ["--icd", "/" + PRIVATE_ICD]
-        config["process"]["env"] += ["MESA_LOADER_DRIVER_OVERRIDE=zink", "GALLIUM_DRIVER=zink"]
+        # Both profiles start /init directly. Select a Mesa client through
+        # the Vulkan loader. Alter owns discovery and all GPU connections.
+        icd = "/" + (PRIVATE_ICD if private_icd else VENUS_ICD)
+        config["process"]["env"] += [
+            f"VK_DRIVER_FILES={icd}", f"VK_ICD_FILENAMES={icd}",
+            "MESA_LOADER_DRIVER_OVERRIDE=zink", "GALLIUM_DRIVER=zink",
+        ]
         if desktop:
             # The bundled modesetting DDX uses AccelMethod none. It has
             # no DRI3 modifier negotiation. Load Kopper's X11 Vulkan WSI
@@ -310,13 +312,6 @@ def install_graphics(entries, root, venus_build):
                  "usr/lib/x86_64-linux-gnu/dri/zink_dri.so", "usr/bin/vulkaninfo"):
         if name not in entries or entries[name].isdir():
             raise ValueError(f"missing {name} in Debian archive, bootstrap with --with-graphics")
-    path = root / GPU_LAUNCHER
-    path.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run([*shlex.split(os.environ.get("CC", "cc")), "-std=c11", "-O2",
-                    "-Wall", "-Wextra", "-Werror", str(HERE.parent / "venus/gpu-run.c"),
-                    "-o", str(path)], check=True)
-    check_amd64(path)
-    path.chmod(0o755)
     if venus_build is not None:
         # Leave Debian's package-managed driver and default loader search
         # path intact. Only the GPU bundles select this private ICD.
@@ -333,6 +328,7 @@ def install_graphics(entries, root, venus_build):
 def install_graphics_checks(root):
     """Install manual pixel checks without the destructive desktop test autostart."""
     directory = root / "usr/local/bin"
+    directory.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".gpu-checks-", dir=root.parent) as temporary:
         for script, binary in (("build.sh", "vk-check"), ("build-zink.sh", "gl-check")):
             subprocess.run(["sh", str(REPO / "tests/graphics" / script), temporary], check=True)
@@ -340,13 +336,14 @@ def install_graphics_checks(root):
             check_amd64(path)
             shutil.copyfile(path, directory / binary)
             (directory / binary).chmod(0o755)
-    check = directory / "nanami-gpu-check"
-    shutil.copyfile(HERE / check.name, check)
+    check = directory / GPU_CHECK.name
+    shutil.copyfile(GPU_CHECK, check)
     check.chmod(0o755)
 
 
-def assemble(archive, output, shared_linux=None, graphics=False, venus_build=None, graphics_checks=False):
-    if not graphics and (venus_build is not None or graphics_checks):
+def assemble(archive, output, shared_linux=None, graphics=False, venus_build=None, graphics_checks=False,
+             xorg_build=None):
+    if not graphics and (venus_build is not None or graphics_checks or xorg_build is not None):
         raise ValueError("installing GPU software requires --with-graphics")
     if output.exists() or output.is_symlink():
         raise ValueError("output already exists; choose a new build directory to preserve guest data")
@@ -397,10 +394,16 @@ def assemble(archive, output, shared_linux=None, graphics=False, venus_build=Non
         profiles = [("debian", False, False), ("debian-desktop", True, False)]
         if graphics:
             install_graphics(entries, root, venus_build)
-            profile_paths.add(GPU_LAUNCHER)
+            if xorg_build is not None:
+                # Resolve the module against the guest's libraries at runtime.
+                check_amd64(xorg_build / "build/hw/xfree86/drivers/modesetting/modesetting_drv.so")
+                subprocess.run(["bash", str(HERE.parent / "xorg/stage-dri3.sh"), str(root),
+                                str(xorg_build / "build")], check=True)
+                profile_paths.update((DRI3_DRIVER, "etc/X11/xorg-nanami-dri3.conf"))
             if graphics_checks:
                 install_graphics_checks(root)
-                profile_paths.update(("usr/local/bin/vk-check", "usr/local/bin/gl-check"))
+                profile_paths.update(("usr/local/bin/vk-check", "usr/local/bin/gl-check",
+                                      "usr/local/bin/nanami-gpu-check"))
             if venus_build is not None:
                 profile_paths.update((PRIVATE_ICD, PRIVATE_LIBRARY))
             profiles += [("debian-gpu", False, True), ("debian-desktop-gpu", True, True)]
@@ -441,6 +444,9 @@ def assemble(archive, output, shared_linux=None, graphics=False, venus_build=Non
                 manifest["venus_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
         if graphics:
             manifest["graphics_checks"] = graphics_checks
+        if xorg_build is not None:
+            with (root / DRI3_DRIVER).open("rb") as stream:
+                manifest["dri3_driver_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
         (staging / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         staging.rename(output)
     return output
@@ -494,13 +500,15 @@ def main():
                         help="negative control only, bind Alter to a test service with no GPU execution")
     parser.add_argument("--venus-build", type=Path,
                         help="use the private ICD from thirdparty/venus/build-mesa.sh for the GPU profiles")
+    parser.add_argument("--xorg-build", type=Path,
+                        help="use the DRI3 module from thirdparty/xorg/build.sh for the GPU desktop")
     parser.add_argument("--size-mib", type=int, default=2048)
     parser.add_argument("--offline", action="store_true", help="disable bootstrap and Cargo network access")
     parser.add_argument("--shared-linux-dir", type=Path, default=REPO / "shared-linux")
     parser.add_argument("--no-shared-linux", action="store_true")
     args = parser.parse_args()
-    if (args.venus_build is not None or args.with_graphics_checks) and not args.with_graphics:
-        parser.error("--venus-build and --with-graphics-checks require --with-graphics")
+    if (args.venus_build is not None or args.xorg_build is not None or args.with_graphics_checks) and not args.with_graphics:
+        parser.error("--venus-build, --xorg-build and --with-graphics-checks require --with-graphics")
     if args.intel_observer and not (args.with_tests and args.venus_build and os.environ.get("NANAMI_INTEL_MESA")):
         parser.error("--intel-observer requires --with-tests, --venus-build and NANAMI_INTEL_MESA")
     if args.print_bootstrap_command:
@@ -526,7 +534,7 @@ def main():
         parser.error("rootfs archive is missing; use --bootstrap or --rootfs-tar")
     shared = None if args.no_shared_linux or not args.shared_linux_dir.exists() else args.shared_linux_dir
     output = assemble(args.rootfs_tar, args.output.absolute(), shared, args.with_graphics, args.venus_build,
-                      args.with_graphics_checks or (args.with_tests and args.with_graphics))
+                      args.with_graphics_checks or (args.with_tests and args.with_graphics), args.xorg_build)
     if args.image:
         cargo = os.environ.get("CARGO", "cargo")
         payload = []

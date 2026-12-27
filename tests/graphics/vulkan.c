@@ -258,7 +258,8 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
     const char *fd_exts[4] = {VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
                               VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME};
     uint32_t fd_count = 2;
-    if (sync_fd) fd_exts[fd_count++] = VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME;
+    if (sync_fd || (fence_fd && !strcmp(argv[1], "intel")))
+        fd_exts[fd_count++] = VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME;
     if (fence_fd) fd_exts[fd_count++] = VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME;
     VkInstance instance;
     VK(vkCreateInstance(&(VkInstanceCreateInfo){

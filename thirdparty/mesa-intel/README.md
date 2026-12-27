@@ -64,7 +64,8 @@ Both archives link into intel-graphics-server. A PCI identity readback,
 GT fuses and the reset inventory determine which ICD may start.
 
 Mesa's Linux BO/exec/sync calls are replaced in private build copies by
-the interface in nanami_intel.h. Each producer owns its handles, mapping
+the [Intel server interface](../../nanami/servers/core-services/intel-graphics-server/mesa/nanami_intel.h).
+Each producer owns its handles, mapping
 leases, sync objects and saved RCS image. The driver owns the PPGTT,
 DMA budget and completion route. Device discovery, queue submission and
 readback go through the same adapter as application workloads.

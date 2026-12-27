@@ -31,7 +31,7 @@ parser.add_argument("--intel-observer", nargs="?", choices=("anv", "hasvk"), con
 parser.add_argument("--interactive-gpu", action="store_true",
                     help="type the user commands on an interactive Debian image without test autostart")
 parser.add_argument("--interactive-framebuffer", action="store_true",
-                    help="require GPU profile refusal and a working ordinary Debian profile on VGA")
+                    help="run the GPU profile with automatic framebuffer fallback on standard VGA")
 parser.add_argument("--interactive-glx", action="store_true",
                     help="also check a direct GLX context, readback and visible Zink window under Xfce")
 parser.add_argument("--interactive-apps", action="store_true",
@@ -121,7 +121,7 @@ if args.interactive_gpu and not args.virtio_venus:
     parser.error("--interactive-gpu requires a Debian profile and --virtio-venus")
 if args.interactive_framebuffer and (args.virtio_venus or args.intel_observer
                                      or not (args.debian or args.debian_desktop)):
-    parser.error("--interactive-framebuffer requires an ordinary Debian profile without a GPU provider")
+    parser.error("--interactive-framebuffer requires a Debian profile without a GPU provider")
 interactive = args.interactive_gpu or args.interactive_framebuffer
 if interactive and (args.debian_process_churn or args.drop_tls_packet):
     parser.error("Debian tool checks need the test image with desktop autostart")
@@ -285,7 +285,11 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
                 from interactive_gpu import check_gpu_exits
                 if re.search(r"alter\.gpu\] (?:.*error=|context failed)|virtio-gpu\] controlq failed|display present failed", plain):
                     raise RuntimeError("Debian GPU service failed, see serial.log")
-                check_gpu_exits(plain, args.interactive_fdinfo and not args.debian_desktop)
+                # The automated desktop copies the terminal's GPU report
+                # into serial after the command exits. Wait for that report
+                # or the guest's failure marker before stopping the VM.
+                if interactive or not args.debian_desktop or "DEBIAN-DESKTOP-PASS" in plain:
+                    check_gpu_exits(plain, args.interactive_fdinfo and not args.debian_desktop)
             if args.debian_desktop and any(marker in plain for marker in (
                     "[proc.fork.failed]", "fork failed stage=", "FATAL -> Failed to fork")):
                 raise RuntimeError("Debian fork failed; see serial.log")
@@ -477,7 +481,12 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
 
         def enter(line, interval=0.13):
             for key in line + "\n":
-                send(f"sendkey {keys.get(key, key)} 40")
+                # QEMU key names are lowercase. Dropping the D in renderD128
+                # would also make a negative framebuffer check pass spuriously.
+                code = f"shift-{key.lower()}" if "A" <= key <= "Z" else keys.get(key, key)
+                result = send(f"sendkey {code} 40")
+                if b"invalid parameter" in result.lower() or b"unknown key" in result.lower():
+                    raise RuntimeError(f"QEMU rejected key {code!r}")
                 time.sleep(interval)
 
         def compositor_counts():
@@ -533,7 +542,7 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
             guest += " --debian-desktop" if args.debian_desktop else " --debian"
         if args.intel_observer:
             guest += "-observer-bdw" if args.intel_observer == "hasvk" else "-observer"
-        if args.virtio_venus:
+        if args.virtio_venus and not interactive:
             guest += "-gpu"
             engine = IntelEngine(args.virtio_venus, process.pid)
             engine.start()
@@ -552,49 +561,37 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
             wait_for(prompt.ready)
             screenshot_at(logs / "monitor-status.png")
             if args.interactive_framebuffer:
-                # The same USB image should remain useful when no Intel
-                # device exists. First require the explicit GPU launch to
-                # fail, then exercise the stock bundle in a fresh session.
-                # Other cores may split the early fb-server log. Honoka
-                # independently reports the display it actually selected.
                 wait_for(lambda text: "display transactions ready kind=framebuffer" in text
                          or "fb-server] framebuffer mapped" in text)
-                position = len(checked_serial())
-                enter("negoto run -b /alter/linux/debian-gpu g")
-                wait_for(lambda text: re.search(
-                    r'alter/linux\] exit pid=\d+ syscall=\d+ status=1 [^\n]*image="nanami-gpu"',
-                    text[position:]))
-                # A failed command has a different status line. Keep the
-                # original status-zero prompt for the final success check.
-                wait_for(ShellPrompt(logs, capture).ready)
-                screenshot_at(logs / "gpu-refused.png")
-                position = len(checked_serial())
-                if args.debian_desktop:
-                    desktop = Desktop(logs)
-                    desktop.start(enter, wait_for, send, gpu=False)
-                    enter("dpkg --print-architecture && xfce4-session-logout --logout", interval=0.19)
-                    wait_for(lambda _: desktop.difference(desktop.sample(), desktop.native) < .1)
-                    click_at(160, 95)
-                else:
-                    enter("negoto run -b /alter/linux/debian d")
-                    wait_for(lambda text: re.search(r'context prepared pid=\d+ image=(?:sh|dash|bash)\b', text[position:]))
-                    time.sleep(2)
-                    enter("dpkg --print-architecture && exit")
-                prompt.previous = None
-                wait_for(prompt.ready)
-                if "Venus service bound" in checked_serial():
-                    raise RuntimeError("A renderer was selected during the framebuffer control")
-                screenshot_at(logs / "framebuffer-return.png")
-                print(f"PASS GPU profile refused, Debian on framebuffer and shell return (smp={args.smp})")
-                raise SystemExit(0)
+            position = len(checked_serial())
             desktop = None
             if args.debian_desktop:
                 desktop = Desktop(logs)
                 desktop.start(enter, wait_for, send)
             else:
                 enter("negoto run -b /alter/linux/debian-gpu d")
-            wait_for(lambda text: re.search(r"alter\.gpu\] Venus service bound session=\d+ capset=[1-9]\d*", text))
+            # Both OCI bundles run /bin/sh /init. No parent holds card0.
+            # A render provider need not be opened until the first client.
+            wait_for(lambda text: re.search(
+                r"context prepared pid=\d+ image=(?:sh|dash|bash)\b", text[position:]))
             time.sleep(2)
+            if args.interactive_framebuffer:
+                command = "test ! -c /dev/dri/renderD128 && dpkg --print-architecture && "
+                enter(command + ("xfce4-session-logout --logout" if desktop else "exit"), interval=0.19)
+                if desktop:
+                    wait_for(lambda _: desktop.difference(desktop.sample(), desktop.native) < .1)
+                    click_at(160, 95)
+                prompt.previous = None
+                wait_for(prompt.ready)
+                if "Venus service bound" in checked_serial()[position:]:
+                    raise RuntimeError("A renderer was selected during the framebuffer control")
+                screenshot_at(logs / "framebuffer-return.png")
+                print(f"PASS Debian GPU profile on framebuffer without a render node (smp={args.smp})")
+                raise SystemExit(0)
+            # Xorg and desktop startup can use Venus before any test window
+            # opens. Count only new DRM clients from the foreground workload.
+            engine = IntelEngine(args.virtio_venus, process.pid)
+            engine.start()
             # Only all selected checks succeeding can return to the native
             # shell. The following native command doesn't exist in Debian.
             minimum = 4 if args.interactive_sharing else 2
@@ -625,6 +622,7 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
                 command += " --sync"
             if args.interactive_profile:
                 command += " --profile"
+            command = "test -c /dev/dri/renderD128 && test -r /sys/class/drm/renderD128/dev && " + command
             if desktop:
                 if args.interactive_apps:
                     keys.update({"$": "shift-4", "?": "shift-slash"})
@@ -642,6 +640,8 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
                 desktop.check(wait_for, engine, click_at, glx=args.interactive_glx)
             else:
                 enter(command + " && exit")
+            wait_for(lambda text: re.search(
+                r"alter\.gpu\] Venus service bound session=\d+ capset=[1-9]\d*", text[position:]))
             wait_for(lambda _: engine.active_clients() >= minimum)
             # A queue marker can use the GPU too. Wait for the successful
             # foreground exit before sending any input to the next program.
@@ -726,9 +726,21 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
                 while time.monotonic() < deadline and "DEBIAN-X11-INPUT-PASS" not in checked_serial():
                     time.sleep(0.1)
             assert "DEBIAN-X11-INPUT-PASS" in checked_serial(), "X11 keyboard/pointer challenge failed"
-            wait_for(lambda text: "DEBIAN-DESKTOP-APPS-READY panel=true desktop=true terminal=true" in text)
+            apps = re.compile(r"DEBIAN-DESKTOP-APPS-READY panel=true desktop=true terminal=true[^\n]*\n")
+            wait_for(apps.search)
             # The guest checked Xfwm's active window. A click at the
             # desktop centre could select another, overlapping client.
+            if "handshake=pty" in apps.search(checked_serial()).group():
+                # Only repeat the idempotent shell handshake. Never retry
+                # the actual application, package or GPU checks.
+                for attempt in range(5):
+                    if "DEBIAN-TERMINAL-READY" in checked_serial():
+                        break
+                    enter("nanamiready", interval=0.2)
+                    deadline = time.monotonic() + 4
+                    while time.monotonic() < deadline and "DEBIAN-TERMINAL-READY" not in checked_serial():
+                        time.sleep(0.1)
+                assert "DEBIAN-TERMINAL-READY" in checked_serial(), "Terminal keyboard handshake failed"
             profile = "observer" if args.intel_observer else "gpu" if engine else "desktop"
             mode = "churn" if args.debian_process_churn else "normal"
             enter(f"sh /usr/local/bin/nanami-debian-tools --terminal {profile} {mode}", interval=0.25)

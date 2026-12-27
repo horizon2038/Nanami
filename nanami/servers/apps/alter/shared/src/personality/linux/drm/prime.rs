@@ -51,6 +51,9 @@ pub(super) fn import(
     }
     let file = runtime.linux_file(pid, get32(data, 8) as Word).ok_or(EBADF)?;
     let view = dma_buf::view(runtime, file)?;
+    // Display imports are read by the software KMS path. The VirtGPU
+    // render node has its own import path for device-only resources.
+    dma_buf::check_cpu_access(runtime, view)?;
     if view.bytes > MAX_BUFFER_BYTES {
         return Err(EINVAL);
     }

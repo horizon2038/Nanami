@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <drm/drm.h>
 #include <drm/virtgpu_drm.h>
+#include <linux/virtio_gpu.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -121,7 +122,7 @@ static void dispatch(int fd, struct request *req, void *command, int implicit_ac
     switch (req->op) {
     case OPEN: {
         static const char name[] = "nanami";
-        rc = virgl_renderer_context_create_with_flags(req->context, VIRTGPU_DRM_CAPSET_VENUS,
+        rc = virgl_renderer_context_create_with_flags(req->context, VIRTIO_GPU_CAPSET_VENUS,
                                                        sizeof(name) - 1, name);
         break;
     }
@@ -181,10 +182,10 @@ static int serve(int fd, int client, int start) {
     static struct { struct capabilities info; uint64_t caps[MAX_CAPS / 8]; } registration;
     static struct { struct request req; uint64_t data[MAX_COMMAND / 8]; } message;
     uint32_t version = 0, bytes = 0;
-    virgl_renderer_get_cap_set(VIRTGPU_DRM_CAPSET_VENUS, &version, &bytes);
+    virgl_renderer_get_cap_set(VIRTIO_GPU_CAPSET_VENUS, &version, &bytes);
     if (!bytes || bytes > MAX_CAPS) { errno = EOPNOTSUPP; return -1; }
     registration.info = (struct capabilities){ABI, version, bytes, MAX_COMMAND};
-    virgl_renderer_fill_caps(VIRTGPU_DRM_CAPSET_VENUS, version, registration.caps);
+    virgl_renderer_fill_caps(VIRTIO_GPU_CAPSET_VENUS, version, registration.caps);
     const uint32_t versions[] = {ABI, 6, 5, 2, 1};
     for (size_t i = 0; ; ++i) {
         registration.info.abi = versions[i];
@@ -255,15 +256,15 @@ static int serve_native(int fd) {
     } registration;
     static struct { struct request req; uint64_t data[MAX_COMMAND / 8]; } message;
     uint32_t version = 0, bytes = 0;
-    virgl_renderer_get_cap_set(VIRTGPU_DRM_CAPSET_VENUS, &version, &bytes);
+    virgl_renderer_get_cap_set(VIRTIO_GPU_CAPSET_VENUS, &version, &bytes);
     if (!bytes || bytes > MAX_CAPS) { errno = EOPNOTSUPP; return -1; }
     registration.info = (struct capabilities){3, version, bytes, MAX_COMMAND};
-    virgl_renderer_fill_caps(VIRTGPU_DRM_CAPSET_VENUS, version, registration.caps);
+    virgl_renderer_fill_caps(VIRTIO_GPU_CAPSET_VENUS, version, registration.caps);
 
     const struct request stream = {
         .context = 1, .resource = 1, .bytes = 8192, .flags = VIRTGPU_BLOB_FLAG_USE_MAPPABLE,
     };
-    if (virgl_renderer_context_create_with_flags(stream.context, VIRTGPU_DRM_CAPSET_VENUS,
+    if (virgl_renderer_context_create_with_flags(stream.context, VIRTIO_GPU_CAPSET_VENUS,
                                                   6, "nanami")) return -1;
     int blob = -1;
     int rc = -1;

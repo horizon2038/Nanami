@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
 # Compile only the DDX against a matching Xorg release. No host install.
 set -euo pipefail
-tarball=${1:?pass xorg-server_21.1.22.orig.tar.gz}
+tarball=${1:?pass the xorg-server 21.1.16 or 21.1.22 orig.tar.gz}
 out=${2:?pass a new output directory}
 here=$(dirname "$0")
 ddx=hw/xfree86/drivers/modesetting
-hash=f8e4f677b313642d9e175b7c69a8aa5453b85636166407232e8b55870c700fa0
-printf '%s  %s\n' "$hash" "$tarball" | sha256sum -c -
+digest=$(sha256sum <"$tarball")
+case ${digest%% *} in
+    59fa52b63f6f8747ee2c4716decb29ced249c4c574e2a18c96b7d3b1420f7fd9) version=21.1.16 ;;
+    f8e4f677b313642d9e175b7c69a8aa5453b85636166407232e8b55870c700fa0) version=21.1.22 ;;
+    *) echo "Unrecognized Xorg source SHA-256" >&2; exit 1 ;;
+esac
+echo "Verified Xorg $version"
 mkdir -p "$out"
 mkdir "$out/source"
 tar -xzf "$tarball" -C "$out/source" --strip-components=1

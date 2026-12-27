@@ -1,5 +1,5 @@
 //! Private, synchronous, in-process ABI for the trusted Mesa backend.
-//! See thirdparty/mesa-intel/nanami_intel.h. No address crosses an IPC.
+//! See mesa/nanami_intel.h. No address crosses an IPC.
 use super::*;
 use crate::{
     exec::{Binding, Point},

@@ -5,6 +5,14 @@ export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/nanami:/opt/nanami
 export HOME=/root USER=root LOGNAME=root LANG=C.UTF-8
 export TERM="${TERM:-nanami-256color}"
 umask 022
+
+# A graphics profile also works with a display-only DRM device. Let the
+# normal desktop and its framebuffer settings take over in that case.
+if [ "${GALLIUM_DRIVER:-}" = zink ] && [ ! -c /dev/dri/renderD128 ]; then
+    unset VK_DRIVER_FILES VK_ICD_FILENAMES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER
+    unset LIBGL_KOPPER_DRI2 NANAMI_XORG_GLX
+    printf '%s\n' 'No DRM render node. Using the standard Debian profile.'
+fi
 cd /
 mkdir -p /tmp /run /root /run/user/0
 chmod 1777 /tmp
@@ -23,12 +31,16 @@ if [ "${1:-}" = "--desktop" ]; then
     export MESA_DISK_CACHE_DATABASE_NUM_PARTS="${MESA_DISK_CACHE_DATABASE_NUM_PARTS:-1}"
     # Use the same KMS, input and Xfwm setup for both desktop profiles.
     modules=/etc/X11/nanami-kms.d
+    config=/etc/X11/xorg-nanami.conf
     if [ "${NANAMI_XORG_GLX:-}" = 1 ]; then
         modules=/etc/X11/nanami-graphics.d
+        if [ -f /etc/X11/xorg-nanami-dri3.conf ]; then
+            config=/etc/X11/xorg-nanami-dri3.conf
+        fi
     fi
     exec /usr/bin/xinit /usr/bin/dbus-run-session /usr/bin/xfce4-session -- \
         /usr/bin/Xorg :0 -nolisten tcp -noreset -keeptty -dumbSched \
-        -config /etc/X11/xorg-nanami.conf -configdir "$modules" -logfile /tmp/Xorg.0.log
+        -config "$config" -configdir "$modules" -logfile /tmp/Xorg.0.log
 fi
 printf '\nDebian trixie on Alter/Linux. Type exit to return to Nanami.\n'
 exec /bin/bash --noprofile --norc -i

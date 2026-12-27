@@ -13,7 +13,8 @@ driver still needs a successful boot and pixel verification on that GPU.
 
 ## Where to resume
 
-Start with the [current interactive image](gpu-linux-kvm.md#usb-image-with-ggtt-planning-and-validated-presentation).
+Start with the [current interactive image](gpu-linux-kvm.md#standard-render-node-discovery-before-v0120)
+and the [Alter render device contract](../nanami/servers/apps/alter/README.md#render-devices).
 The primary physical target is a Core i3-8100 with integrated UHD 630.
 The direct driver selects a platform from PCI identity, GT topology and
 stepping. No A9N change is needed to build the image.

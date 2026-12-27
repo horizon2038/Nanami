@@ -12,15 +12,19 @@ const EXEC: Word = 0xc0406442;
 const BLOB: Word = 0xc030644a;
 
 fn call(r: &mut Runtime, fd: Word, request: Word, arg: &mut [u64]) -> Result<Option<Word>, i32> {
+    call_for(r, 1, fd, request, arg)
+}
+
+fn call_for(r: &mut Runtime, pid: Word, fd: Word, request: Word, arg: &mut [u64]) -> Result<Option<Word>, i32> {
     let ctx = LinuxSyscallContext {
         number: 16,
         args: [fd, request, arg.as_mut_ptr() as Word, 0, 0, 0],
     };
-    virtgpu::ioctl(r, 1, ctx)
+    virtgpu::ioctl(r, pid, ctx)
 }
 
 fn register(r: &mut Runtime, abi: u64) -> (Word, Word) {
-    assert_eq!(virtgpu::open(r, 1, 0), Err(ENODEV));
+    assert!(virtgpu::registered(r, 1).is_none());
     let worker = eventfd::allocate(
         r,
         1,
@@ -481,7 +485,7 @@ fn webgpu_worker_and_service_render_nodes_have_distinct_queues() {
     assert_eq!(call(&mut r, master, op, &mut record), Err(EINVAL));
     record[0] = webgpu::WORKER_ABI as u64 | (webgpu::VERSION as u64) << 32;
     assert_eq!(call(&mut r, master, op, &mut record), Err(EINVAL)); // unsealed
-    assert_eq!(virtgpu::open(&mut r, 1, 0), Err(ENODEV));
+    assert!(virtgpu::registered(&r, 1).is_none());
     memfd::seals(&mut r, file, Some(2)).unwrap();
     assert_eq!(call(&mut r, master, op, &mut record), Ok(Some(0)));
     assert_eq!(call(&mut r, master, op, &mut record), Err(EACCES));
@@ -1263,10 +1267,6 @@ fn service_linear_transfer_across_pages_pins_both_stores_until_fence_signal() {
     use poll_objects::{syncobj::Snapshot, virtgpu::Fence};
     gpu::TRACE.with_borrow_mut(|trace| *trace = Default::default());
     let mut r = runtime();
-    let master = eventfd::allocate(&mut r, 1, LinuxFileKind::Drm,
-        Object::Drm(Device::new(1, true)), 0).unwrap();
-    let bind = LinuxSyscallContext { number: 16, args: [master, 0x4e76, 0, 0, 0, 0] };
-    assert_eq!(virtgpu::ioctl(&mut r, 1, bind), Ok(Some(0)));
     let client = virtgpu::open(&mut r, 1, 0).unwrap();
     let params = [1u64, 4, 2, 1];
     let mut args = [2, params.as_ptr() as u64];
@@ -1329,6 +1329,51 @@ fn service_linear_transfer_across_pages_pins_both_stores_until_fence_signal() {
 }
 
 #[test]
+fn gpu_only_prime_import_does_not_grant_cpu_access() {
+    use nanami_uapi::gpu::venus::render as api;
+    gpu::TRACE.with_borrow_mut(|trace| {
+        *trace = Default::default();
+        trace.shared_blobs = true;
+    });
+    let mut r = runtime();
+    let origin = virtgpu::open(&mut r, 1, 0).unwrap();
+    let target = virtgpu::open(&mut r, 1, 0).unwrap();
+    for fd in [origin, target] {
+        let params = [1u64, 4, 2, 1];
+        let mut args = [2, params.as_ptr() as u64];
+        assert_eq!(call(&mut r, fd, CONTEXT, &mut args), Ok(Some(0)));
+    }
+    let mut create = [2 | (2 << 32), 0, 4096, 0, 0, 0];
+    assert_eq!(call(&mut r, origin, BLOB, &mut create), Err(EINVAL));
+    create[5] = 99;
+    assert_eq!(call(&mut r, origin, BLOB, &mut create), Ok(Some(0)));
+    let handle = create[1] as u32;
+    let view = r.poll_objects.drm_mut(r.files[origin].resource).unwrap().buffers[&handle].view;
+    assert_eq!(memfd::page(&r, view.memory, 0), Err(EFAULT));
+    let fd = eventfd::allocate(&mut r, 1, LinuxFileKind::DmaBuf, Object::DmaBuf(view), 0).unwrap();
+    let file = r.files[fd];
+    assert_eq!(dma_buf::sync(&r, file, 1), Err(EINVAL));
+    assert_eq!(dma_buf::map(&mut r, 1, 0, 4096, 1, 1, file, 0), Err(EINVAL));
+    let mut args = [0, fd as u64];
+    assert_eq!(call(&mut r, target, PRIME_IMPORT, &mut args), Ok(Some(0)));
+    for (drm, gem) in [(origin, handle), (target, args[0] as u32)] {
+        let mut map = [0, gem as u64];
+        assert_eq!(call(&mut r, drm, 0xc0106441, &mut map), Ok(Some(0)));
+        assert_eq!(map[0], gem as u64 * 4096);
+        let buffer = r.poll_objects.drm_mut(r.files[drm].resource).unwrap().buffers[&gem];
+        assert_eq!(dma_buf::map_view(&mut r, 1, 0, 4096, 1, 1, buffer.view, 0), Err(EINVAL));
+        close_linux_fd(&mut r, 1, drm).unwrap();
+    }
+    release_window(&mut r, fd);
+    memfd::collect(&mut r, view.memory);
+    assert!(r.poll_objects.render_leases.is_empty());
+    gpu::TRACE.with_borrow(|t| {
+        let unrefs: Vec<_> = t.calls.iter().copied().filter(|c| c[0] == api::UNREF).collect();
+        assert_eq!(unrefs, [[api::UNREF, 94, 78, 0], [api::UNREF, 93, 78, 0]]);
+    });
+}
+
+#[test]
 fn service_prime_attaches_the_same_memory_and_retires_destination_before_source() {
     use nanami_uapi::gpu::venus::render as api;
     use poll_objects::DmaBuf;
@@ -1337,10 +1382,6 @@ fn service_prime_attaches_the_same_memory_and_retires_destination_before_source(
         trace.shared_blobs = true;
     });
     let mut r = runtime();
-    let master = eventfd::allocate(&mut r, 1, LinuxFileKind::Drm,
-        Object::Drm(Device::new(1, true)), 0).unwrap();
-    let bind = LinuxSyscallContext { number: 16, args: [master, 0x4e76, 0, 0, 0, 0] };
-    assert_eq!(virtgpu::ioctl(&mut r, 1, bind), Ok(Some(0)));
     let origin = virtgpu::open(&mut r, 1, 0).unwrap();
     let target = virtgpu::open(&mut r, 1, 0).unwrap();
     for fd in [origin, target] {
@@ -1396,9 +1437,6 @@ fn native_gpu_session_uses_its_actual_resource_and_releases_on_last_memory_refer
     let mut r = runtime();
     let master = eventfd::allocate(&mut r, 1, LinuxFileKind::Drm,
         Object::Drm(Device::new(1, true)), 0).unwrap();
-    let bind = LinuxSyscallContext { number: 16, args: [master, 0x4e76, 0, 0, 0, 0] };
-    assert_eq!(virtgpu::ioctl(&mut r, 1, bind), Ok(Some(0)));
-    assert_eq!(virtgpu::ioctl(&mut r, 1, bind), Err(EACCES));
     assert_eq!(call(&mut r, master, RECEIVE, &mut [0;6]), Err(EACCES));
     let client = virtgpu::open(&mut r, 1, 0).unwrap();
     let mut result = 0u64;
@@ -1455,8 +1493,6 @@ fn fdinfo_queries_only_a_supported_live_hardware_context() {
         let mut r = runtime();
         let master = eventfd::allocate(&mut r, 1, LinuxFileKind::Drm,
             Object::Drm(Device::new(1, true)), 0).unwrap();
-        let bind = LinuxSyscallContext { number: 16, args: [master, 0x4e76, 0, 0, 0, 0] };
-        assert_eq!(virtgpu::ioctl(&mut r, 1, bind), Ok(Some(0)));
         let client = virtgpu::open(&mut r, 1, 0).unwrap();
         let info = |r: &Runtime, fd| {
             let mut text = String::new();
@@ -1496,10 +1532,6 @@ fn service_fence_notification_selects_one_timeline_and_requires_confirmed_retire
         });
         let mut r = runtime();
         r.monotonic_tick_hz = 1000;
-        let master = eventfd::allocate(&mut r, 1, LinuxFileKind::Drm,
-            Object::Drm(Device::new(1, true)), 0).unwrap();
-        let bind = LinuxSyscallContext { number: 16, args: [master, 0x4e76, 0, 0, 0, 0] };
-        assert_eq!(virtgpu::ioctl(&mut r, 1, bind), Ok(Some(0)));
         let client = virtgpu::open(&mut r, 1, 0).unwrap();
         let params = [1u64, 4, 2, 64];
         let mut args = [2, params.as_ptr() as u64];
@@ -1549,10 +1581,6 @@ fn service_timelines_publish_pending_sync_files_and_reap_only_completed_points()
     });
     let mut r = runtime();
     r.monotonic_tick_hz = 1000;
-    let master = eventfd::allocate(&mut r, 1, LinuxFileKind::Drm,
-        Object::Drm(Device::new(1, true)), 0).unwrap();
-    let bind = LinuxSyscallContext { number: 16, args: [master, 0x4e76, 0, 0, 0, 0] };
-    assert_eq!(virtgpu::ioctl(&mut r, 1, bind), Ok(Some(0)));
     let client = virtgpu::open(&mut r, 1, 0).unwrap();
     let params = [1u64, 4, 2, 64];
     let mut args = [2, params.as_ptr() as u64];
@@ -1591,4 +1619,83 @@ fn service_timelines_publish_pending_sync_files_and_reap_only_completed_points()
         assert_eq!(t.calls.iter().filter(|c| c[0] == api::POLL).count(), 3);
         assert_eq!(t.calls.last(), Some(&[api::CLOSE, 93, 0, 0]));
     });
+}
+
+#[test]
+fn render_discovery_retries_missing_venus_and_caches_only_verified_capabilities() {
+    use nanami_uapi::gpu::venus::render as api;
+    let mut r = runtime();
+    gpu::TRACE.with_borrow_mut(|t| {
+        *t = Default::default();
+        t.unavailable = true;
+    });
+    assert!(!virtgpu::available(&r, None));
+    assert_eq!(virtgpu::open(&mut r, 1, 0), Err(ENODEV));
+    assert!(r.poll_objects.render_providers.is_empty());
+    assert!(r.poll_objects.is_empty());
+    gpu::TRACE.with_borrow_mut(|t| {
+        t.unavailable = false;
+        t.calls.clear();
+    });
+    assert!(virtgpu::available(&r, None));
+    assert!(virtgpu::available(&r, Some(1)));
+    assert!(r.poll_objects.render_providers.is_empty());
+    assert!(r.poll_objects.is_empty());
+    let client = virtgpu::open(&mut r, 1, 0).unwrap();
+    let mut caps = [0u64];
+    let mut query = [4, caps.as_mut_ptr() as u64, 8];
+    assert_eq!(call(&mut r, client, 0xc0186449, &mut query), Ok(Some(0)));
+    assert_eq!(caps, [0x1948]);
+    close_linux_fd(&mut r, 1, client).unwrap();
+    assert!(r.poll_objects.is_empty());
+    let reopened = virtgpu::open(&mut r, 1, 0).unwrap();
+    close_linux_fd(&mut r, 1, reopened).unwrap();
+    gpu::TRACE.with_borrow(|t| {
+        assert_eq!(t.calls.iter().map(|c| c[0]).collect::<Vec<_>>(), [api::CAPS, api::FEATURES]);
+    });
+}
+
+#[test]
+fn render_sessions_share_immutable_caps_only_and_do_not_require_a_master() {
+    use std::rc::Rc;
+    gpu::TRACE.with_borrow_mut(|t| *t = Default::default());
+    let mut r = runtime();
+    r.managed[1].pid = 2;
+    let first = virtgpu::open(&mut r, 1, 0).unwrap();
+    let second = virtgpu::open(&mut r, 2, 0).unwrap();
+    let a = virtgpu::registered(&r, 1).unwrap();
+    let b = virtgpu::registered(&r, 2).unwrap();
+    assert!(Rc::ptr_eq(&a.caps, &b.caps));
+    assert!(!Rc::ptr_eq(&a, &b));
+    assert!(r.poll_objects.iter().all(|(_, object)| matches!(object,
+        Object::Drm(d) if !d.master && d.broker.is_none() && d.render.is_some())));
+    let old = LinuxSyscallContext { number: 16, args: [first, 0x4e76, 0, 0, 0, 0] };
+    assert!(!virtgpu::is_request(&r, 1, &old));
+    let master = eventfd::allocate(&mut r, 1, LinuxFileKind::Drm,
+        Object::Drm(Device::new(1, true)), 0).unwrap();
+    assert_eq!(call(&mut r, master, REGISTER, &mut [0; 2]), Err(EACCES));
+    close_linux_fd(&mut r, 1, master).unwrap();
+    assert!(Rc::ptr_eq(&a, &virtgpu::registered(&r, 1).unwrap()));
+    drop(a);
+    r.poll_objects.render_providers.remove(&1);
+    let mut value = 0u64;
+    let mut query = [3, (&raw mut value) as u64];
+    assert_eq!(call(&mut r, first, 0xc0106443, &mut query), Err(ENODEV));
+    assert_eq!(call_for(&mut r, 2, second, 0xc0106443, &mut query), Ok(Some(0)));
+    let replacement = virtgpu::open(&mut r, 1, 0).unwrap();
+    assert_eq!(call(&mut r, first, 0xc0106443, &mut query), Err(ENODEV));
+    assert_eq!(call(&mut r, replacement, 0xc0106443, &mut query), Ok(Some(0)));
+}
+
+#[test]
+fn worker_exit_never_redirects_its_session_to_another_renderer() {
+    let mut r = runtime();
+    gpu::TRACE.with_borrow_mut(|t| *t = Default::default());
+    let (worker, client) = register(&mut r, 1);
+    assert!(virtgpu::available(&r, Some(1)));
+    close_linux_fd(&mut r, 1, worker).unwrap();
+    assert!(!virtgpu::available(&r, Some(1)));
+    assert_eq!(virtgpu::open(&mut r, 1, 0), Err(ENODEV));
+    close_linux_fd(&mut r, 1, client).unwrap();
+    gpu::TRACE.with_borrow(|t| assert!(t.calls.is_empty()));
 }

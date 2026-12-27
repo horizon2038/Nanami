@@ -1,20 +1,17 @@
 // Submit a real buffer write behind a host-controlled dependency.
-// The consumer must see the exported fence pending before the producer
-// can release the queue. No sleeps or assumptions about renderer speed.
+// The consumer must see the exported fence pending before the queue
+// can proceed. No sleeps or assumptions about renderer speed.
 #include <poll.h>
-#include <pthread.h>
 
 struct shared_fences {
     VkSemaphore gate;
-    VkEvent event;
-    VkCommandPool pool;
-    VkCommandBuffer wait_event;
-    VkFence signal, wait;
+    uint64_t sequence;
+    VkFence reference, signal, wait;
     PFN_vkGetFenceFdKHR get;
     PFN_vkImportFenceFdKHR import;
 };
 
-static struct shared_fences open_fences(VkPhysicalDevice gpu) {
+static struct shared_fences open_fences(VkPhysicalDevice gpu, int shared) {
     const VkExternalFenceHandleTypeFlagBits type = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT;
     VkExternalFenceProperties caps = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_FENCE_PROPERTIES};
     vkGetPhysicalDeviceExternalFenceProperties(gpu, &(VkPhysicalDeviceExternalFenceInfo){
@@ -37,12 +34,27 @@ static struct shared_fences open_fences(VkPhysicalDevice gpu) {
     VK(vkCreateFence(device, &info, NULL, &pair.signal));
     info.pNext = NULL;
     VK(vkCreateFence(device, &info, NULL, &pair.wait));
+    VkSemaphoreTypeCreateInfo timeline = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+        .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+    };
+    VkExportSemaphoreCreateInfo share = {
+        .sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
+        .handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT,
+    };
+    if (shared) {
+        VkExternalSemaphoreProperties props = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES};
+        vkGetPhysicalDeviceExternalSemaphoreProperties(gpu, &(VkPhysicalDeviceExternalSemaphoreInfo){
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO,
+            .handleType = share.handleTypes, .pNext = &timeline,
+        }, &props);
+        uint32_t flags = VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT |
+                         VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT;
+        external_require((props.externalSemaphoreFeatures & flags) == flags, "cross-process timeline");
+        timeline.pNext = &share;
+    }
     VK(vkCreateSemaphore(device, &(VkSemaphoreCreateInfo){
-        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
-        .pNext = &(VkSemaphoreTypeCreateInfo){
-            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
-            .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
-        },
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &timeline,
     }, NULL, &pair.gate));
     return pair;
 }
@@ -51,83 +63,76 @@ static void close_fences(struct shared_fences *pair) {
     vkDestroyFence(device, pair->signal, NULL);
     vkDestroyFence(device, pair->wait, NULL);
     vkDestroySemaphore(device, pair->gate, NULL);
-    if (pair->event) {
-        vkDestroyCommandPool(device, pair->pool, NULL);
-        vkDestroyEvent(device, pair->event, NULL);
+    if (pair->reference) vkDestroyFence(device, pair->reference, NULL);
+}
+
+// ANV can defer submission until the timeline point becomes available.
+// An opaque fd references a fence even before it acquires a sync_file.
+// Observe that pending reference in the peer before releasing the gate.
+static struct shared_fences peer_fences(VkPhysicalDevice gpu, const char *backend,
+                                         int socket, int receiver) {
+    int shared = !strcmp(backend, "intel");
+    struct shared_fences pair = open_fences(gpu, shared);
+    if (!shared) return pair;
+
+    // Share one timeline for the whole test. Each reader signals the
+    // point awaited by its peer. A timeline import is permanent.
+    const VkExternalSemaphoreHandleTypeFlagBits handle = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+    if (receiver) {
+        PFN_vkImportSemaphoreFdKHR import =
+            (PFN_vkImportSemaphoreFdKHR)vkGetDeviceProcAddr(device, "vkImportSemaphoreFdKHR");
+        external_require(import != NULL, "timeline import dispatch");
+        VK(import(device, &(VkImportSemaphoreFdInfoKHR){
+            .sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,
+            .semaphore = pair.gate, .handleType = handle, .fd = transfer_fd(socket, -1),
+        }));
+    } else {
+        PFN_vkGetSemaphoreFdKHR get =
+            (PFN_vkGetSemaphoreFdKHR)vkGetDeviceProcAddr(device, "vkGetSemaphoreFdKHR");
+        external_require(get != NULL, "timeline export dispatch");
+        int fd;
+        VK(get(device, &(VkSemaphoreGetFdInfoKHR){
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR,
+            .semaphore = pair.gate, .handleType = handle,
+        }, &fd));
+        external_require(fd >= 0, "timeline descriptor");
+        transfer_fd(socket, fd);
     }
+    const VkExternalFenceHandleTypeFlagBits type = VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT;
+    VkExternalFenceProperties caps = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_FENCE_PROPERTIES};
+    vkGetPhysicalDeviceExternalFenceProperties(gpu, &(VkPhysicalDeviceExternalFenceInfo){
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_FENCE_INFO, .handleType = type,
+    }, &caps);
+    const uint32_t required = VK_EXTERNAL_FENCE_FEATURE_IMPORTABLE_BIT |
+                              VK_EXTERNAL_FENCE_FEATURE_EXPORTABLE_BIT;
+    external_require((caps.externalFenceFeatures & required) == required, "opaque fence capabilities");
+    VK(vkCreateFence(device, &(VkFenceCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+        .pNext = &(VkExportFenceCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO, .handleTypes = type,
+        },
+    }, NULL, &pair.reference));
+    return pair;
 }
 
-// Native Linux ANV may defer the kernel submission until it can import
-// the timeline wait. In that case exporting a sync file would wait for
-// the same CPU that is trying to export it. Put the dependency *in* the
-// submitted command stream on this control path. Venus retains the
-// stricter wait-before-submit test below.
-static void prepare_host_event(struct shared_fences *pair, uint32_t family) {
-    VK(vkCreateEvent(device, &(VkEventCreateInfo){
-        .sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO,
-    }, NULL, &pair->event));
-    VK(vkCreateCommandPool(device, &(VkCommandPoolCreateInfo){
-        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = family,
-    }, NULL, &pair->pool));
-    VK(vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pair->pool,
-        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1,
-    }, &pair->wait_event));
-    VK(vkBeginCommandBuffer(pair->wait_event, &(VkCommandBufferBeginInfo){
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-    }));
-    vkCmdWaitEvents(pair->wait_event, 1, &pair->event, VK_PIPELINE_STAGE_HOST_BIT,
-                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, NULL, 0, NULL, 0, NULL);
-    VK(vkEndCommandBuffer(pair->wait_event));
-    puts("Pending fence gate: native host event");
-}
-
-struct event_ack {
-    VkEvent event;
-    int socket, received;
-    VkResult signal;
-};
-
-static void *release_event(void *data) {
-    struct event_ack *ack = data;
-    struct pollfd pfd = {.fd = ack->socket, .events = POLLIN};
-    // Release the GPU on timeout, failed export, or peer exit. None of
-    // those outcomes counts as a successful pending fence handshake.
-    ack->received = poll(&pfd, 1, 250) == 1 && pfd.revents == POLLIN;
-    ack->signal = vkSetEvent(device, ack->event);
-    return NULL;
-}
-
-static void send_host_fence(struct shared_fences *f, int socket, VkQueue queue, VkCommandBuffer cmd) {
-    // The previous iteration's queue idle guarantees that both the
-    // event and its command buffer are available for reuse.
-    VK(vkResetEvent(device, f->event));
-    struct event_ack ack = {.event = f->event, .socket = socket};
-    pthread_t thread;
-    external_require(pthread_create(&thread, NULL, release_event, &ack) == 0, "event thread");
-    VkCommandBuffer commands[] = {f->wait_event, cmd};
-    VkResult status = vkQueueSubmit(queue, 1, &(VkSubmitInfo){
-        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-        .commandBufferCount = cmd ? 2 : 1, .pCommandBuffers = commands,
-    }, f->signal);
-    int fd = -1;
-    if (status == VK_SUCCESS) {
-        status = f->get(device, &(VkFenceGetFdInfoKHR){
-            .sType = VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR, .fence = f->signal,
-            .handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
-        }, &fd);
-    }
-    int sent = status == VK_SUCCESS && fd >= 0 && pass_fd(socket, fd);
-    external_require(pthread_join(thread, NULL) == 0, "event join");
-    VK(ack.signal);
-    VK(status);
-    external_require(sent && ack.received, "host event pending fence acknowledgment");
-    exchange(socket, 'P', 0);
+static int export_fence(struct shared_fences *f, VkFence fence, VkExternalFenceHandleTypeFlagBits type) {
+    int fd;
+    VK(f->get(device, &(VkFenceGetFdInfoKHR){
+        .sType = VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR, .fence = fence,
+        .handleType = type,
+    }, &fd));
+    external_require(fd >= 0, "fence descriptor");
+    return fd;
 }
 
 static void export_pending(struct shared_fences *f, int socket, VkQueue queue,
                            VkCommandBuffer cmd, uint64_t point) {
     const VkPipelineStageFlags stages = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    int ref = -1;
+    if (f->reference) {
+        VK(vkResetFences(device, 1, &f->reference));
+        ref = export_fence(f, f->reference, VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT);
+    }
     VK(vkQueueSubmit(queue, 1, &(VkSubmitInfo){
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = cmd != VK_NULL_HANDLE, .pCommandBuffers = &cmd,
         .pNext = &(VkTimelineSemaphoreSubmitInfo){
@@ -135,31 +140,34 @@ static void export_pending(struct shared_fences *f, int socket, VkQueue queue,
             .waitSemaphoreValueCount = 1, .pWaitSemaphoreValues = &point,
         },
         .waitSemaphoreCount = 1, .pWaitSemaphores = &f->gate, .pWaitDstStageMask = &stages,
-    }, f->signal));
-    int fd;
-    VK(f->get(device, &(VkFenceGetFdInfoKHR){
-        .sType = VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR, .fence = f->signal,
-        .handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
-    }, &fd));
-    external_require(fd >= 0, "pending fence export");
-    transfer_fd(socket, fd);
+    }, f->reference ? f->reference : f->signal));
+    if (f->reference) {
+        transfer_fd(socket, ref);
+    } else {
+        transfer_fd(socket, export_fence(f, f->signal, VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT));
+    }
 }
 
 static void send_fence(struct shared_fences *f, int socket, VkQueue queue,
                        VkCommandBuffer cmd, uint64_t point) {
-    if (f->event) {
-        send_host_fence(f, socket, queue, cmd);
-        return;
-    }
+    if (f->reference) point = ++f->sequence;
     export_pending(f, socket, queue, cmd, point);
-    // Release the gate even if the peer hung or failed validation.
+    // Venus releases a local gate on acknowledgment or timeout.\n    // Native peers acknowledge after signaling the shared timeline.
     struct pollfd ack = {.fd = socket, .events = POLLIN};
     int ready = poll(&ack, 1, 10000);
-    VK(vkSignalSemaphore(device, &(VkSemaphoreSignalInfo){
-        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, .semaphore = f->gate, .value = point,
-    }));
+    if (!f->reference) {
+        VK(vkSignalSemaphore(device, &(VkSemaphoreSignalInfo){
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, .semaphore = f->gate, .value = point,
+        }));
+    }
     external_require(ready == 1 && (ack.revents & POLLIN), "consumer acknowledgment");
     exchange(socket, 'P', 0);
+    if (f->reference) {
+        // A second fence follows the gated write on the same queue.
+        // Exporting it consumes its payload, leaving the reference intact.
+        VK(vkQueueSubmit(queue, 0, NULL, f->signal));
+        transfer_fd(socket, export_fence(f, f->signal, VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT));
+    }
 }
 
 static int receive_pending(int socket) {
@@ -176,7 +184,7 @@ static int receive_pending(int socket) {
 // left the producer. Retain the imported mapping until abrupt exit.
 static void abandon_fence(VkPhysicalDevice gpu, VkQueue queue, int socket, int child) {
     if (child) {
-        struct shared_fences pair = open_fences(gpu);
+        struct shared_fences pair = open_fences(gpu, 0);
         export_pending(&pair, socket, queue, VK_NULL_HANDLE, 1);
         exchange(socket, 'X', 0);
         _exit(ABRUPT_EXIT);
@@ -194,23 +202,52 @@ static void abandon_fence(VkPhysicalDevice gpu, VkQueue queue, int socket, int c
     puts("PASS abandoned pending fence reported EIO and peer queue remained usable");
 }
 
-static void receive_fence(struct shared_fences *f, int socket) {
-    int fd = receive_pending(socket);
+static void import_fence(struct shared_fences *f, int fd, VkExternalFenceHandleTypeFlagBits type) {
+    VK(f->import(device, &(VkImportFenceFdInfoKHR){
+        .sType = VK_STRUCTURE_TYPE_IMPORT_FENCE_FD_INFO_KHR, .fence = f->wait,
+        .flags = VK_FENCE_IMPORT_TEMPORARY_BIT, .handleType = type, .fd = fd,
+    }));
+}
+
+static unsigned receive_fence(struct shared_fences *f, int socket) {
+    int fd;
+    unsigned pending = 1;
+    if (f->reference) {
+        import_fence(f, transfer_fd(socket, -1), VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT);
+        external_require(vkWaitForFences(device, 1, &f->wait, VK_TRUE, 0) == VK_TIMEOUT,
+                         "pending opaque Vulkan fence");
+        uint64_t value;
+        VK(vkGetSemaphoreCounterValue(device, f->gate, &value));
+        external_require(value == f->sequence, "timeline advanced before peer signal");
+        ++f->sequence;
+        VK(vkSignalSemaphore(device, &(VkSemaphoreSignalInfo){
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, .semaphore = f->gate, .value = f->sequence,
+        }));
+        exchange(socket, 'P', 1);
+        fd = transfer_fd(socket, -1);
+        struct sync_file_info info = {0};
+        external_require(ioctl(fd, SYNC_IOC_FILE_INFO, &info) == 0 &&
+                         info.status >= 0 && info.num_fences, "exported sync_file");
+        pending = info.status == 0;
+        VK(vkWaitForFences(device, 1, &f->wait, VK_TRUE, UINT64_C(1000000000)));
+        VK(vkResetFences(device, 1, &f->wait));
+    } else {
+        fd = receive_pending(socket);
+    }
     struct pollfd pfd = {.fd = fd, .events = POLLIN};
     int copy = fcntl(fd, F_DUPFD_CLOEXEC, 0);
     external_require(copy >= 0, "duplicate fence");
-    VK(f->import(device, &(VkImportFenceFdInfoKHR){
-        .sType = VK_STRUCTURE_TYPE_IMPORT_FENCE_FD_INFO_KHR, .fence = f->wait,
-        .flags = VK_FENCE_IMPORT_TEMPORARY_BIT,
-        .handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT, .fd = copy,
-    }));
-    external_require(vkWaitForFences(device, 1, &f->wait, VK_TRUE, 0) == VK_TIMEOUT,
-                     "pending Vulkan fence");
-    exchange(socket, 'P', 1);
+    import_fence(f, copy, VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT);
+    if (!f->reference) {
+        external_require(vkWaitForFences(device, 1, &f->wait, VK_TRUE, 0) == VK_TIMEOUT,
+                         "pending Vulkan fence");
+        exchange(socket, 'P', 1);
+    }
     external_require(poll(&pfd, 1, 10000) == 1 && pfd.revents == POLLIN, "sync_file wakeup");
     struct sync_file_info info = {0};
     external_require(ioctl(fd, SYNC_IOC_FILE_INFO, &info) == 0 && info.status == 1 &&
                      info.num_fences && close(fd) == 0, "completed sync_file");
     VK(vkWaitForFences(device, 1, &f->wait, VK_TRUE, UINT64_C(1000000000)));
     VK(vkResetFences(device, 1, &f->wait));
+    return pending;
 }

@@ -1,0 +1,218 @@
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -170,6 +170,19 @@
+
+    VkPhysicalDevice handle = physical_dev->base.handle.physical_device;
+    vk->GetPhysicalDeviceMemoryProperties(handle, &physical_dev->memory_properties);
++
++   /* The virtual display reads linear PRIME pixmaps on the CPU. Only
++    * real coherent device-local choices can also satisfy that contract.
++    */
++   const VkMemoryPropertyFlags required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++                                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
++                                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
++   const VkPhysicalDeviceMemoryProperties *memory = &physical_dev->memory_properties;
++   physical_dev->coherent_dmabuf_types = 0;
++   for (uint32_t i = 0; i < memory->memoryTypeCount; i++) {
++      if ((memory->memoryTypes[i].propertyFlags & required) == required)
++         physical_dev->coherent_dmabuf_types |= 1u << i;
++   }
+
+    /* XXX When a VkMemoryType has VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, we
+     * assume any VkDeviceMemory with the memory type can be made external and
+--- a/src/venus/vkr_physical_device.h
++++ b/src/venus/vkr_physical_device.h
+@@ -28,6 +28,7 @@
+    bool KHR_external_semaphore_fd;
+
+    VkPhysicalDeviceMemoryProperties memory_properties;
++   uint32_t coherent_dmabuf_types;
+    VkPhysicalDeviceIDProperties id_properties;
+    bool is_dma_buf_fd_export_supported;
+    bool is_opaque_fd_export_supported;
+@@ -59,6 +60,19 @@
+    return 0;
+ }
+
++/* Never manufacture a new type or force a device-only allocation to
++ * become mappable. A device without a compatible type cannot supply
++ * CPU scanout. Other uses of its DMA-BUF resources remain valid.
++ */
++static inline void
++vkr_coherent_dmabuf_requirements(const struct vkr_physical_device *dev,
++                                 VkMemoryRequirements *req)
++{
++   uint32_t allowed = req->memoryTypeBits & dev->coherent_dmabuf_types;
++   if (allowed)
++      req->memoryTypeBits = allowed;
++}
++
+ void
+ vkr_context_init_physical_device_dispatch(struct vkr_context *ctx);
+
+--- a/src/venus/vkr_buffer.h
++++ b/src/venus/vkr_buffer.h
+@@ -10,6 +10,7 @@
+
+ struct vkr_buffer {
+    struct vkr_object base;
++   bool coherent_dmabuf;
+ };
+ VKR_DEFINE_OBJECT_CAST(buffer, VK_OBJECT_TYPE_BUFFER, VkBuffer)
+
+--- a/src/venus/vkr_buffer.c
++++ b/src/venus/vkr_buffer.c
+@@ -62,17 +62,28 @@
+    }
+ }
+
++static bool
++vkr_buffer_is_dmabuf(const VkBufferCreateInfo *info)
++{
++   const VkExternalMemoryBufferCreateInfo *external =
++      vkr_find_struct(info->pNext, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
++   return external && external->handleTypes == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++}
++
+ static void
+ vkr_dispatch_vkCreateBuffer(struct vn_dispatch_context *dispatch,
+                             struct vn_command_vkCreateBuffer *args)
+ {
++   const bool dmabuf = vkr_buffer_is_dmabuf(args->pCreateInfo);
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    const VkBufferCreateInfo *original = args->pCreateInfo;
+    VkBufferCreateInfo info = *original;
+    VkExternalMemoryBufferCreateInfo storage;
+    vkr_prepare_blob_buffer(dev->physical_device, &info, &storage);
+    args->pCreateInfo = &info;
+-   vkr_buffer_create_and_add(dispatch->data, args);
++   struct vkr_buffer *obj = vkr_buffer_create_and_add(dispatch->data, args);
++   if (obj)
++      obj->coherent_dmabuf = dmabuf;
+    args->pCreateInfo = original;
+ }
+
+@@ -91,8 +102,11 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+
++   const bool dmabuf = vkr_buffer_from_handle(args->buffer)->coherent_dmabuf;
+    vn_replace_vkGetBufferMemoryRequirements_args_handle(args);
+    vk->GetBufferMemoryRequirements(args->device, args->buffer, args->pMemoryRequirements);
++   if (dmabuf)
++      vkr_coherent_dmabuf_requirements(dev->physical_device, args->pMemoryRequirements);
+ }
+
+ static void
+@@ -103,8 +117,11 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+
++   const bool dmabuf = vkr_buffer_from_handle(args->pInfo->buffer)->coherent_dmabuf;
+    vn_replace_vkGetBufferMemoryRequirements2_args_handle(args);
+    vk->GetBufferMemoryRequirements2(args->device, args->pInfo, args->pMemoryRequirements);
++   if (dmabuf)
++      vkr_coherent_dmabuf_requirements(dev->physical_device, &args->pMemoryRequirements->memoryRequirements);
+ }
+
+ static void
+@@ -175,6 +192,7 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+
++   const bool dmabuf = vkr_buffer_is_dmabuf(args->pInfo->pCreateInfo);
+    vn_replace_vkGetDeviceBufferMemoryRequirements_args_handle(args);
+    VkDeviceBufferMemoryRequirements query = *args->pInfo;
+    VkBufferCreateInfo info = *query.pCreateInfo;
+@@ -183,6 +201,8 @@
+    query.pCreateInfo = &info;
+    vk->GetDeviceBufferMemoryRequirements(args->device, &query,
+                                          args->pMemoryRequirements);
++   if (dmabuf)
++      vkr_coherent_dmabuf_requirements(dev->physical_device, &args->pMemoryRequirements->memoryRequirements);
+ }
+
+ void
+--- a/src/venus/vkr_image.h
++++ b/src/venus/vkr_image.h
+@@ -10,6 +10,7 @@
+
+ struct vkr_image {
+    struct vkr_object base;
++   bool coherent_dmabuf;
+ };
+ VKR_DEFINE_OBJECT_CAST(image, VK_OBJECT_TYPE_IMAGE, VkImage)
+
+--- a/src/venus/vkr_image.c
++++ b/src/venus/vkr_image.c
+@@ -79,17 +79,28 @@
+    }
+ }
+
++static bool
++vkr_image_is_dmabuf(const VkImageCreateInfo *info)
++{
++   const VkExternalMemoryImageCreateInfo *external =
++      vkr_find_struct(info->pNext, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
++   return external && external->handleTypes == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++}
++
+ static void
+ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+                            struct vn_command_vkCreateImage *args)
+ {
++   const bool dmabuf = vkr_image_is_dmabuf(args->pCreateInfo);
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    const VkImageCreateInfo *original = args->pCreateInfo;
+    VkImageCreateInfo info = *original;
+    VkExternalMemoryImageCreateInfo storage;
+    vkr_prepare_blob_image(dev->physical_device, &info, &storage);
+    args->pCreateInfo = &info;
+-   vkr_image_create_and_add(dispatch->data, args);
++   struct vkr_image *obj = vkr_image_create_and_add(dispatch->data, args);
++   if (obj)
++      obj->coherent_dmabuf = dmabuf;
+    args->pCreateInfo = original;
+ }
+
+@@ -108,8 +119,11 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+
++   const bool dmabuf = vkr_image_from_handle(args->image)->coherent_dmabuf;
+    vn_replace_vkGetImageMemoryRequirements_args_handle(args);
+    vk->GetImageMemoryRequirements(args->device, args->image, args->pMemoryRequirements);
++   if (dmabuf)
++      vkr_coherent_dmabuf_requirements(dev->physical_device, args->pMemoryRequirements);
+ }
+
+ static void
+@@ -120,8 +134,11 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+
++   const bool dmabuf = vkr_image_from_handle(args->pInfo->image)->coherent_dmabuf;
+    vn_replace_vkGetImageMemoryRequirements2_args_handle(args);
+    vk->GetImageMemoryRequirements2(args->device, args->pInfo, args->pMemoryRequirements);
++   if (dmabuf)
++      vkr_coherent_dmabuf_requirements(dev->physical_device, &args->pMemoryRequirements->memoryRequirements);
+ }
+
+ static void
+@@ -278,6 +295,7 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+
++   const bool dmabuf = vkr_image_is_dmabuf(args->pInfo->pCreateInfo);
+    vn_replace_vkGetDeviceImageMemoryRequirements_args_handle(args);
+    VkDeviceImageMemoryRequirements query = *args->pInfo;
+    VkImageCreateInfo info = *query.pCreateInfo;
+@@ -286,6 +304,8 @@
+    query.pCreateInfo = &info;
+    vk->GetDeviceImageMemoryRequirements(args->device, &query,
+                                         args->pMemoryRequirements);
++   if (dmabuf)
++      vkr_coherent_dmabuf_requirements(dev->physical_device, &args->pMemoryRequirements->memoryRequirements);
+ }
+
+ static void

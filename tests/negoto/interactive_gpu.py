@@ -101,9 +101,8 @@ class Desktop:
             self.last = current
         return self.difference(current, self.native) > .2 and time.monotonic() - self.since >= 2
 
-    def start(self, enter, wait_for, send, *, gpu=True):
-        profile = "debian-desktop-gpu" if gpu else "debian-desktop"
-        enter(f"negoto run -b /alter/linux/{profile} --resolution 1280x720 x")
+    def start(self, enter, wait_for, send):
+        enter("negoto run -b /alter/linux/debian-desktop-gpu --resolution 1280x720 x")
         wait_for(lambda text: "Honoka image stream session=" in text and "extent=1280x720" in text)
         # The blank X root can remain entirely still while Xfce loads.
         # Wait for the richer palette of the stock desktop background.

@@ -46,39 +46,47 @@ pub(super) fn ensure_input(runtime: &mut Runtime, pid: Word) -> Result<(), i32> 
     Ok(())
 }
 
-pub(super) fn ensure_graphics_session(runtime: &mut Runtime, pid: Word) -> Result<Word, i32> {
-    if !graphics_enabled(runtime, pid) {
+fn session_for_tree(runtime: &Runtime, pid: Word) -> Result<(Word, Option<usize>), i32> {
+    let process = runtime.managed_process(pid).ok_or(ESRCH)?;
+    if !process.graphics_enabled {
         return Err(ENOENT);
     }
-    if let Some(process) = runtime.managed_process(pid) {
-        if process.graphics_session != 0 {
-            return Ok(process.graphics_session);
-        }
+    if let Some(index) = process.graphics_session.checked_sub(1) {
+        let session = runtime.graphics.get(index).filter(|s| s.active).ok_or(ENODEV)?;
+        return Ok((session.root_pid, Some(index)));
     }
-    let root_pid = process_tree_root(runtime, pid)?;
-    let mut index = 0usize;
-    while index < runtime.graphics.len() {
-        if runtime.graphics[index].active && runtime.graphics[index].root_pid == root_pid {
-            let id = index as Word + 1;
-            let _ = runtime.set_graphics_session(pid, id);
-            return Ok(id);
+    let root = process_tree_root(runtime, pid)?;
+    let index = runtime.graphics.iter().position(|s| s.active && s.root_pid == root);
+    Ok((root, index))
+}
+
+// A render node needs a lifetime and a protection domain, never a window.
+// A later card0, framebuffer or input open can attach the display to the
+// same session without changing any render file description.
+pub(super) fn ensure_render_session(runtime: &mut Runtime, pid: Word) -> Result<Word, i32> {
+    let (root_pid, current) = session_for_tree(runtime, pid)?;
+    let index = match current {
+        Some(index) => index,
+        None => {
+            let index = runtime.graphics.iter().position(|s| !s.active).ok_or(ENOMEM)?;
+            runtime.graphics[index] = crate::state::GraphicsSession {
+                active: true, root_pid, ..crate::state::GraphicsSession::EMPTY
+            };
+            // Children may discover the device before their parent.
+            if root_pid != pid {
+                runtime.set_graphics_session(root_pid, index + 1);
+            }
+            index
         }
-        index += 1;
-    }
-    let Some(index) = runtime.graphics.iter().position(|entry| !entry.active) else {
-        return Err(ENOMEM);
     };
-    if runtime.managed_process(pid).ok_or(ESRCH)?.render_only {
-        // Private Venus and WebGPU launchers own their WSI. Allocating an
-        // additional fb0 here steals input focus from the real application.
-        runtime.graphics[index] = crate::state::GraphicsSession {
-            active: true, root_pid, ..crate::state::GraphicsSession::EMPTY
-        };
-        let id = index + 1;
-        runtime.set_graphics_session(pid, id);
-        if root_pid != pid {
-            runtime.set_graphics_session(root_pid, id);
-        }
+    runtime.set_graphics_session(pid, index + 1);
+    Ok(index + 1)
+}
+
+pub(super) fn ensure_graphics_session(runtime: &mut Runtime, pid: Word) -> Result<Word, i32> {
+    let id = ensure_render_session(runtime, pid)?;
+    let index = id - 1;
+    if runtime.graphics[index].window_id != 0 || runtime.managed_process(pid).ok_or(ESRCH)?.render_only {
         return Ok(id);
     }
     if runtime.honoka_port == 0 {
@@ -133,42 +141,14 @@ pub(super) fn ensure_graphics_session(runtime: &mut Runtime, pid: Word) -> Resul
         let _ = honoka::honoka_destroy_window(port, window);
         return Err(map_request_error(error));
     }
-    runtime.graphics[index] = crate::state::GraphicsSession {
-        native_waiter: false,
-        console: crate::common::console::Console::EMPTY,
-        active: true,
-        root_pid,
-        honoka_port: port,
-        present_notification,
-        window_id: window,
-        width: size.width,
-        height: size.height,
-        damage_queue: 0,
-        framebuffer: 0,
-        framebuffer_bytes: size.bytes(),
-        input_queue,
-        input_keys: [0; crate::state::ALTER_EVDEV_KEY_BYTES],
-        keyboard_events: [0; crate::state::ALTER_EVDEV_QUEUE_CAPACITY],
-        keyboard_head: 0,
-        keyboard_tail: 0,
-        mouse_events: [0; crate::state::ALTER_EVDEV_QUEUE_CAPACITY],
-        mouse_head: 0,
-        mouse_tail: 0,
-        mouse_x: 0,
-        mouse_y: 0,
-        mouse_position_valid: false,
-        guest_pid: 0,
-        guest_framebuffer: 0,
-        guest_framebuffer_bytes: 0,
-        honoka_polls_framebuffer: false,
-    };
-    let id = index as Word + 1;
-    let _ = runtime.set_graphics_session(pid, id);
-    // The context leader owns the window even if a forked X server opened fb0.
-    // It must participate in normal exit cleanup and pass the session to peers.
-    if root_pid != pid {
-        let _ = runtime.set_graphics_session(root_pid, id);
-    }
+    let session = &mut runtime.graphics[index];
+    session.honoka_port = port;
+    session.present_notification = present_notification;
+    session.window_id = window;
+    session.width = size.width;
+    session.height = size.height;
+    session.framebuffer_bytes = size.bytes();
+    session.input_queue = input_queue;
     Ok(id)
 }
 
@@ -224,6 +204,7 @@ pub(super) fn cleanup_graphics_for_process(runtime: &mut Runtime, pid: Word) {
     if session.window_id != 0 {
         let _ = honoka::honoka_destroy_window(session.honoka_port, session.window_id);
     }
+    runtime.poll_objects.render_providers.remove(&session_id);
     runtime.drm_images.remove(session_id);
     if session.damage_queue != 0 {
         let _ = nanami_runtime::request_mapping_release(
@@ -241,15 +222,13 @@ pub(super) fn cleanup_graphics_for_process(runtime: &mut Runtime, pid: Word) {
 }
 
 pub(crate) fn render_enabled(r: &Runtime, pid: Word) -> bool {
-    if !graphics_enabled(r, pid) { return false; }
-    let Ok(root) = process_tree_root(r, pid) else { return false; };
-    r.graphics.iter().enumerate().any(|(i, s)| s.active && s.root_pid == root
-        && super::virtgpu::registered(r, i + 1).is_some())
+    let Ok((_, index)) = session_for_tree(r, pid) else { return false; };
+    super::virtgpu::available(r, index.map(|i| i + 1))
 }
 
 pub(super) fn render_node(r: &Runtime, pid: Word, path: &[u8]) -> Option<super::VirtualNode> {
     // FreeBSD libdrm uses PCIOCGETCONF to identify the virtual transport.
-    // Export only the guest device in sessions with a registered renderer.
+    // Export only the guest device when the session can use Venus.
     if path == b"/dev/pci" && r.managed_process(pid)
         .is_some_and(|p| p.personality == crate::state::OsPersonality::FreeBsd) {
         return render_enabled(r, pid).then_some(super::VirtualNode::DevPci);

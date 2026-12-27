@@ -90,6 +90,7 @@ case "${1:-}" in
     *) exit 2 ;;
 esac
 if [ "$target" = venus-intel ]; then
-    exec /bin/nanami-gpu --icd "$client" "$@"
+    export VK_DRIVER_FILES="$client" VK_ICD_FILENAMES="$client"
+    exec "$@"
 fi
 exec /bin/venus-server "$icds/lvp_icd.json" "$client" "$@"

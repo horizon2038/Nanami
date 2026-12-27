@@ -34,8 +34,7 @@ static void external_require(int ok, const char *message) {
     }
 }
 
-// The host event test must release its event before handling a send error.
-static int pass_fd(int socket, int fd) {
+static int transfer_fd(int socket, int fd) {
     char mark = 'M';
     struct iovec iov = {&mark, 1};
     union { struct cmsghdr h; char bytes[CMSG_SPACE(sizeof(fd))]; } control = {0};
@@ -50,7 +49,8 @@ static int pass_fd(int socket, int fd) {
         c->cmsg_len = CMSG_LEN(sizeof(fd));
         memcpy(CMSG_DATA(c), &fd, sizeof(fd));
         int sent = sendmsg(socket, &msg, MSG_NOSIGNAL) == 1;
-        return close(fd) == 0 && sent;
+        external_require(close(fd) == 0 && sent, "sendmsg and close exported fd");
+        return -1;
     }
     external_require(recvmsg(socket, &msg, MSG_CMSG_CLOEXEC) == 1 && mark == 'M' &&
                      !(msg.msg_flags & MSG_CTRUNC), "recvmsg");
@@ -60,13 +60,6 @@ static int pass_fd(int socket, int fd) {
     memcpy(&fd, CMSG_DATA(c), sizeof(fd));
     external_require(fcntl(fd, F_GETFD) == FD_CLOEXEC, "imported fd");
     return fd;
-}
-
-static int transfer_fd(int socket, int fd) {
-    int result = pass_fd(socket, fd);
-    if (fd < 0) return result;
-    external_require(result, "sendmsg and close exported fd");
-    return -1;
 }
 
 // A successful Vulkan import takes ownership of the supplied fd.
@@ -190,18 +183,18 @@ static int export_semaphore(struct shared_semaphores *sem) {
 
 // No GPU data writes here. Exercise pending export, wakeup, payload
 // reset, temporary import and reuse separately from data visibility.
-static void external_queues(VkPhysicalDevice gpu, VkQueue queue, uint32_t family, int socket,
+static void external_queues(VkPhysicalDevice gpu, VkQueue queue, int socket,
                             int receiver, const char *backend) {
-    struct shared_fences fences = open_fences(gpu);
-    if (!strcmp(backend, "intel")) prepare_host_event(&fences, family);
+    struct shared_fences fences = peer_fences(gpu, backend, socket, receiver);
     struct shared_semaphores sem = open_semaphores(gpu);
     VkPipelineStageFlags stages = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    unsigned pending = 0;
     for (unsigned i = 0; i < 8; ++i) {
         int writer = (int)(i & 1) == receiver;
         if (writer) {
             send_fence(&fences, socket, queue, VK_NULL_HANDLE, i / 2 + 1);
         } else {
-            receive_fence(&fences, socket);
+            pending += receive_fence(&fences, socket);
             receive_semaphore(&sem, socket);
         }
         VK(vkQueueSubmit(queue, 1, &(VkSubmitInfo){
@@ -214,10 +207,15 @@ static void external_queues(VkPhysicalDevice gpu, VkQueue queue, uint32_t family
         external_require(vkGetFenceStatus(device, fences.signal) == VK_NOT_READY,
                          "exported fence must stay reset");
     }
-    close_fences(&fences);
     vkDestroySemaphore(device, sem.signal, NULL);
     vkDestroySemaphore(device, sem.wait, NULL);
-    puts("SYNC_FD pending fences=4 binary semaphore imports=4");
+    if (fences.reference) {
+        printf("OPAQUE_FD pending fences=4 SYNC_FD imports=4 pending-at-receive=%u "
+               "binary semaphore imports=4\n", pending);
+    } else {
+        puts("SYNC_FD pending fences=4 binary semaphore imports=4");
+    }
+    close_fences(&fences);
 }
 
 static void verify_fill(const uint32_t *words, size_t count, uint32_t value, unsigned round) {
@@ -260,7 +258,7 @@ static void external_buffer(VkPhysicalDevice gpu, VkQueue queue, uint32_t family
         transfer_fd(socket, fd);
     }
     if (mode == SHARED_MAP || queue_test(mode)) {
-        if (queue_test(mode)) external_queues(gpu, queue, family, socket, receiver, backend);
+        if (queue_test(mode)) external_queues(gpu, queue, socket, receiver, backend);
         // CPU access only. Check the whole allocation from both processes,
         // including the import after the exporter has freed its VkDeviceMemory.
         volatile uint32_t *words = mapping;
@@ -297,10 +295,7 @@ static void external_buffer(VkPhysicalDevice gpu, VkQueue queue, uint32_t family
     struct shared_semaphores sem = {0};
     if (sync_fd) sem = open_semaphores(gpu);
     struct shared_fences fences = {0};
-    if (fence_fd) {
-        fences = open_fences(gpu);
-        if (!strcmp(backend, "intel")) prepare_host_event(&fences, family);
-    }
+    if (fence_fd) fences = peer_fences(gpu, backend, socket, receiver);
     VkCommandBuffer commands[2];
     VK(vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool,
@@ -332,8 +327,7 @@ static void external_buffer(VkPhysicalDevice gpu, VkQueue queue, uint32_t family
         if (!writer && sync_fd) {
             pending += receive_semaphore(&sem, socket);
         } else if (!writer && fence_fd) {
-            receive_fence(&fences, socket);
-            pending++;
+            pending += receive_fence(&fences, socket);
         } else if (!writer) {
             exchange(socket, 'W', 0);
         }
@@ -443,6 +437,7 @@ static void external_buffer(VkPhysicalDevice gpu, VkQueue queue, uint32_t family
     }
     if (sync_fd || fence_fd) {
         VK(vkQueueWaitIdle(queue));
+        if (fences.reference) printf("OPAQUE_FD pending fences=%u\n", ROUNDS);
         printf("SYNC_FD imports=%u pending-at-receive=%u\n", ROUNDS, pending);
     }
     if (!engine_check_for(&engine, backend, 1, role)) exit(EXIT_FAILURE);

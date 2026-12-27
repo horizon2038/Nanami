@@ -116,3 +116,24 @@ to use an explicit size; legacy launches still use the original wire format.
 
 See `tests/alter-linux/framebuffer.md` in the repository root for regression
 tests. No kernel or Honoka protocol extension is required.
+
+### Render devices
+
+With graphics access, Linux and FreeBSD applications can discover a
+VirtGPU render node through libdrm. Alter queries the Nanami GPU service
+for a usable Venus capset. When present, Mesa opens `/dev/dri/renderD128`
+and issues VirtGPU ioctls. Linux also exposes the corresponding DRM
+entries in sysfs. FreeBSD uses its own device enumeration and ioctl ABI.
+The service can use a different physical GPU without changing this ABI.
+
+Opening a render node requires neither a window nor DRM master. Alter
+owns the connection for the process tree and creates separate file
+descriptions for independent opens. Closing `/dev/dri/card0` does not
+revoke an open render node. A display-only service keeps the KMS and
+framebuffer paths available without advertising Venus.
+
+The [Debian profiles](../../../../thirdparty/debian/README.md#intel-gpu-profiles)
+start their normal init directly. The [Linux workers](linux/workers)
+are optional programs for the software renderer and WebGPU. They do
+not participate in standard DRM discovery. See the
+[VirtGPU tests](../../../../tests/alter-linux/drm.md#virtgpu-discovery).

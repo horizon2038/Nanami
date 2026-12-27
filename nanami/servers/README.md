@@ -66,7 +66,8 @@ direct. `intel-graphics-server` selects its backend by PCI ID; the first backend
 implements inherited-mode Gen9 scanout with GGTT-backed double buffering,
 VBT-aware active-output discovery and monitor EDID over GMBUS/I2C-over-AUX.
 Honoka submits one vblank flip per composed frame on this backend. Monitor
-detailed-timing queries are read-only, not an implemented modesetting API.
+queries are read-only. The optional Gen9 refresh control has a narrower
+[set of supported configurations](../../docs/gpu-linux-kvm.md#opt-in-refresh-selection-on-a-single-gen9-core-display).
 Other display configurations use `fb-server`. See
 [device drivers](../../docs/device-drivers.md) for the protocol, ownership rules,
 supported modes and validation limits.
@@ -85,7 +86,17 @@ It implements standard virtio 2D resource/backing/transfer/scanout commands via
 a fenced split queue. Shared CPU/DMA surfaces avoid an extra presentation copy;
 fill/copy use the CPU and accelerated flags remain zero. Driver Manager selects
 it automatically on QEMU; normal x86_64 `xtask run` now uses virtio-vga, with
-`--gpu std` available for GOP fallback. No A9N changes or virgl/DRM API are added.
+`--gpu std` available for GOP fallback.
+
+Rendering is negotiated independently. A Venus-capable service supplies
+the capset, contexts, shared buffers and fences. The native client lives
+in [nanami-venus](libs/nanami-venus). [Alter](apps/alter/README.md#render-devices)
+implements the Linux and FreeBSD DRM ABIs, including VirtGPU discovery.
+An opt-in Honoka build uses Vulkan for composition. The VirtIO backend
+can forward commands to a host renderer. The experimental Intel backend
+links private Mesa libraries into the graphics server. See the
+[validation results](../../docs/gpu-acceleration.md#where-to-resume)
+for the separate hardware, software and model checks.
 
 Normal services/apps under `apps/` are installed into ext2 `/bin`.
 Nested paths join with `-`: `apps/alter/linux` becomes `/bin/alter-linux`.

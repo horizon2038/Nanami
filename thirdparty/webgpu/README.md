@@ -1,5 +1,8 @@
 # Native WebGPU worker
 
+The [worker and device implementation](../../nanami/servers/apps/alter/linux/workers/webgpu)
+run under Alter/Linux. This directory contains their Cargo build recipe.
+
 [Build and boot tests](../../tests/graphics/README.md#webgpu-on-alterlinux)
 use a separate Cargo manifest so the target OS never needs Rust std.
 The wgpu dependency enables only Vulkan, std and WGSL. Restrict

@@ -1061,8 +1061,8 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
                         application_engine.require_progress("Alter/Linux PRIME", minimum=2)
                     elif venus_test not in ("info", "sync", "blob"):
                         application_engine.require_progress("Alter/Linux")
-                    if not re.search(r'exit pid=(\d+) syscall=\d+ status=0 [^\n]*tgid=\1 image="nanami-gpu"', run):
-                        raise RuntimeError("GPU service launcher did not exit cleanly")
+                    if 'image="nanami-gpu"' in run:
+                        raise RuntimeError("Unexpected guest GPU launcher instead of direct DRM discovery")
                 if args.diagnostics and output == "x11":
                     verify_xorg_cursor(run)
                 if venus_test in ("multi", "recovery", "external", "external-sync", "external-fence"):

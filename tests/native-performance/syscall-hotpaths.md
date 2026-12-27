@@ -1,5 +1,9 @@
 # Alter/Linux poll and clock_gettime review (2026-09-17)
 
+For subsequent changes to CPU clocks, see the current
+[Linux clock implementation](../../nanami/servers/apps/alter/linux/linux-supported-syscalls.md).
+The historical results below predate virtual per-thread and process clocks.
+
 This changes user space only. A9N, the fault/reply ABI, and syscall register
 writeback are unchanged. It does not expose HPET, TSC, or a virtual timer to
 guests. The follow-up also updates the supplied `doomgeneric/` input backend.

@@ -167,7 +167,16 @@ finish. Discard trial 0 for each case and compare the median of trials
 workers left on the same CPU after a burst, even when aggregate syscall
 throughput improves.
 
+Validate one log with `python3 tests/native-performance/smp_transition.py
+--cpus 4 stdout`. Add `--require-spread` to require every vCPU in the
+middle sample of each trial, including the warmup. The parser preserves
+all three APIC IDs per worker and reports the median elapsed nanoseconds
+after warmup.
+
 ## Concurrent throughput
+
+See [Alter/Linux on one and four KVM CPUs](alter-isolated-smp.md) for
+isolated-mode results and the follow-up test after a large thread group.
 
 Run on x86-64 guests with synchronized TSCs, one socket, no SMT and APIC
 IDs numbered from zero. Use ordinary placement on Nanami for this test.

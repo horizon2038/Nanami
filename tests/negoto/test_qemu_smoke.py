@@ -177,6 +177,26 @@ class LaunchObservationTests(unittest.TestCase):
         exec(compile(module, "runner-observation", "exec"), environment)
         return environment[name]
 
+    def test_compositor_counters_precede_shell_handoff(self):
+        output = ["[honoka.profile] Vulkan tiles=7 pixels=20\n"]
+        events = []
+
+        def enter(command):
+            events.append(command)
+            output.append("[honoka.profile] Vulkan tiles=8 pixels=32\n")
+
+        def ready(text):
+            self.assertIn("pixels=32", text)
+            events.append("shell ready")
+            return True
+
+        counts = self.runner_function(
+            "compositor_counts", re=re, checked_serial=lambda: "".join(output),
+            enter=enter, prompt=SimpleNamespace(ready=ready),
+            wait_for=lambda predicate: self.assertTrue(predicate("".join(output))))
+        self.assertEqual(counts(), (8, 32))
+        self.assertEqual(events, ["nanami-info display --profile vulkan", "shell ready"])
+
     def test_timeline_is_opt_in_and_requires_files_ping_mode(self):
         source = Path(__file__).with_name("qemu-smoke.py").read_text()
         guards = [node for node in ast.parse(source).body

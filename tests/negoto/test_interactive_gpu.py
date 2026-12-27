@@ -117,6 +117,12 @@ class ShellPromptTests(unittest.TestCase):
         self.assertFalse(prompt.observe(*self.frame(x=40, y=36)))
         self.assertTrue(prompt.observe(*self.frame(x=40, y=36, cursor=False, clock=3)))
 
+    def test_each_command_needs_a_fresh_cursor_transition(self):
+        prompt = ShellPrompt(Path("."), None)
+        for _ in range(2):
+            self.assertFalse(prompt.observe(*self.frame()))
+            self.assertTrue(prompt.observe(*self.frame(cursor=False)))
+
     def test_error_exit_is_not_a_successful_handoff(self):
         prompt = ShellPrompt(Path("."), None)
         self.assertFalse(prompt.observe(*self.frame()))

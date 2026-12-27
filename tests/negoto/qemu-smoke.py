@@ -235,7 +235,9 @@ if args.normal_devices:
     command[command.index("hpet=on,i8042=off")] = "hpet=on"
 if args.virtio_venus or args.interactive_framebuffer:
     sys.path.insert(0, str(repo / "tests/alter-linux"))
+    from shell_prompt import ShellPrompt
     from venus_capture import capture
+    prompt = ShellPrompt(logs, capture)
     command += ["-vnc", f"unix:{os.path.relpath(logs / 'vnc.sock')}"]
 if args.virtio_venus:
     from venus_engine import IntelEngine, venus_identity
@@ -504,6 +506,9 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
             enter("nanami-info display --profile vulkan")
             counts = re.compile(r"honoka\.profile\] Vulkan tiles=(\d+) pixels=(\d+)\n")
             wait_for(lambda text: counts.search(text, position))
+            # Honoka logs the reply while nanami-info still owns input.
+            # Wait for the native shell before typing the next command.
+            wait_for(prompt.ready)
             return tuple(map(int, counts.search(checked_serial(), position).groups()))
 
         if args.expect_honoka_vulkan:
@@ -559,15 +564,12 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
 
         if interactive:
             from interactive_gpu import Desktop, check_gpu_exits
-            from shell_prompt import ShellPrompt
-            prompt = ShellPrompt(logs, capture)
             enter("nanami-info display --gpu")
             wait_for(prompt.ready)
             screenshot_at(logs / "renderer-status.png")
             # Capture the display path separately. VirtIO can forward 3D
             # without exposing the connector behind the host display.
             enter("nanami-info display --monitor")
-            prompt.previous = None
             wait_for(prompt.ready)
             screenshot_at(logs / "monitor-status.png")
             if args.interactive_framebuffer:
@@ -600,7 +602,6 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
                 if desktop:
                     wait_for(lambda _: desktop.difference(desktop.sample(), desktop.native) < .1)
                     click_at(160, 95)
-                prompt.previous = None
                 wait_for(prompt.ready)
                 text = checked_serial()
                 if "Venus service bound" in text[position:]:

@@ -59,7 +59,12 @@ class ShellPrompt:
                               for i, line in enumerate(lines) if i > 0)
             if self.reference is None:
                 self.reference = signature
-            return self.reference == signature
+            if self.reference != signature:
+                return False
+            # Two observations from different commands cannot establish
+            # that the shell is blinking again after the second command.
+            self.previous = None
+            return True
         return False
 
     def ready(self, _):

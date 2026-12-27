@@ -1,5 +1,17 @@
 # Nanami Releases
 
+## v0.12.1
+
+- Fix the AArch64 boot failure in v0.11.2 and v0.12.0. Alpha now tracks permanent heap and stack mappings separately, leaving the temporary frame slots available on systems with 4 KiB pages.
+- Boot both release images in QEMU with one and four vCPUs before publishing. Check the handoff from Booter to Alpha, the root filesystem and the configured services.
+- Support the xHCI controller in Ubuntu 24.04's QEMU and recognize interleaved service registration messages during SMP boot tests.
+- Wait for the Nanami shell to regain input after compositor queries in the Debian GPU tests.
+- Report the ext2 root filesystem capacity and the complete disk size in the Debian build output and `manifest.json`.
+
+The kernel remains A9N v0.6.1. The AArch64 image is for headless QEMU. The standard images omit Debian and the optional Mesa libraries.
+
+To build [Debian with Xfce for x86_64 UEFI](https://github.com/horizon2038/Nanami/blob/v0.12.1/thirdparty/debian/README.md#build-a-disk), run `./thirdparty/debian/build.py disk` from a recursive checkout. The default root is 2048 MiB. Use `--size-mib 4096` for a 4 GiB root. The same disk supports VirtIO Venus, the experimental Intel driver and framebuffer display. Direct GPU execution on physical Intel systems remains unverified. The [optional Xfce application validation issues](https://github.com/horizon2038/Nanami/blob/v0.12.1/docs/gpu-linux-kvm.md#stock-xfce-applications) from v0.12.0 remain open.
+
 ## v0.12.0
 
 - Add GPU sessions, shared buffers, timelines and display transactions. Keep the firmware framebuffer available when native display setup is unavailable.
@@ -95,9 +107,9 @@ The prebuilt images include native Nanami services and Alter. Debian and other g
 `.github/workflows/release.yml` follows A9N's annotated-tag release model.
 Pushing a `vMAJOR.MINOR.PATCH` tag validates the annotation and checks that the
 tag matches `nanami/Cargo.toml`. The reusable `build.yml` runs host regression
-tests, builds both supported targets in Release mode, and uploads their
-artifacts. Only after both builds succeed does the release job publish a GitHub
-Release, using the annotated tag's message as the release notes.
+tests, builds both supported targets in Release mode, boots each with one and
+four vCPUs, and uploads the artifacts. Once these checks succeed, the release
+job publishes a GitHub Release using the annotated tag's message as its notes.
 
 The build workflow also runs on pull requests, pushes to `main`/`develop`, and
 manual dispatch. These runs upload build artifacts without publishing a release.
@@ -107,8 +119,8 @@ Build jobs have read-only repository permissions; only the publication job gets
 For example, after committing the version and release changes:
 
 ```sh
-git tag -a v0.12.0 -F /path/to/release-notes.txt
-git push origin v0.12.0
+git tag -a v0.12.1 -F /path/to/release-notes.txt
+git push origin v0.12.1
 ```
 
 Use an English bullet list for `release-notes.txt`. Do not create a lightweight
@@ -131,7 +143,7 @@ checksums afterwards:
 
 ```sh
 sha256sum --check SHA256SUMS
-tar -xzf nanami-v0.12.0-x86_64-pc99.tar.gz -C /path/to/empty-directory
+tar -xzf nanami-v0.12.1-x86_64-pc99.tar.gz -C /path/to/empty-directory
 cd /path/to/empty-directory
 sha256sum --check SHA256SUMS
 ```

@@ -5032,3 +5032,69 @@ matched the GPT sector count and the disk size matched the file length.
 Both builds passed GPT, FAT, ext2, EFI and graphics payload checks.
 These virtual-machine boots do not qualify the direct Intel driver on
 a Core i3-8100.
+
+### Space visible in Debian after reboot
+
+On QEMU 10.0.13 with KVM, use an empty qcow2 overlay over each raw
+disk. Boot the regular Debian console on USB with four vCPUs and save
+`df -k /` and `stat -f /` in a file under `/root`. Append a marker,
+run `sync` and exit. Reuse the same overlay with one vCPU and AHCI,
+check the marker and append the second `df -k /` result. The root
+filesystem also contains Nanami's files.
+
+| Root MiB | Total KiB | Available KiB on USB | Available KiB after reboot |
+| ---: | ---: | ---: | ---: |
+| 2048 | 2,097,152 | 1,171,760 | 1,171,756 |
+| 4096 | 4,194,304 | 3,260,464 | 3,260,460 |
+
+The 2 GiB disk was the [original interactive build](#interactive-disk-at-3b779ba5).
+The 4 GiB build with the Alpha fix had SHA-256
+`ed7e60b199296e73d9aae79f13ccc9db1d80c2eae0c4f1c0ded21efaa2ddd74e`.
+The marker and both samples were present after shutting down QEMU.
+The saved free block counts agreed with the ext2 superblocks. Both
+overlays passed `qemu-img check` and their root partitions passed
+`e2fsck -fn`.
+
+A separate 8,000,000,000-byte overlay on the 4 GiB disk also retained
+the file across two USB boots. Both found 8,388,608 sectors starting at
+LBA 133120. Debian's `df -h /` rounded the available space to 3.2G
+and reported a total size of 4.0G. The extra space remained unallocated.
+The test used OVMF and virtual 512-byte sectors. Physical USB firmware
+and boot behavior still need testing.
+
+### Preparing v0.12.1
+
+The [standard image checks](https://github.com/horizon2038/Nanami/actions/runs/52089305160)
+on `19f4276c` booted both architectures with one and four vCPUs.
+On the local host, 12 consecutive four-vCPU runs passed on the
+AArch64 image with the updated Alpha and the original kernel and
+root disk. The AArch64 service list is headless.
+
+Rebuild the Debian disks with `disk --offline --builder docker`,
+a populated cache and a fresh output directory per size. Changing
+the version to 0.12.1 changed the embedded Booter, which includes
+Alpha. The local A9N executable, EFI loader and ext2 contents were
+identical to the preceding builds at the corresponding sizes.
+
+| Root MiB | SHA-256 of local disk | SHA-256 of ext2 partition |
+| ---: | --- | --- |
+| 2048 | `6163628317766d71f3f12843cdf918e8acce623609412988a15086b416637407` | `d07e312ff1c07c01390eefa5bfff7a9cae5da287ec49f7396b23018348263fec` |
+| 4096 | `c4beaf9da2b9844b4cc5fffbf2c7ddb63e7a37538669bfe10ad1a6acbc82e540` | `73710ba754d22c3c1f99d75b14035c41973c765e3e4a08f8e99be5ee9fd6e4f8` |
+
+Both passed GPT, FAT, ext2 and graphics payload checks. Each booted
+on KVM over USB, AHCI and VirtIO Block with one and four vCPUs.
+All 12 serial logs reported v0.12.1, LBA 133120 and the expected root
+sector count. The emulated CPU models were Broadwell-v4 for one vCPU
+and Skylake-Client-v4 for four. This exercises the CPU and storage
+paths. It provides no evidence of a physical Broadwell or Skylake GPU.
+
+During a separate four-vCPU rerun of the previous disk, the Debian
+sharing checks passed but the native command after the compositor
+query lost its first key. The screen showed the first character
+before the exit status of `nanami-info` and the remaining command at
+the next prompt. The test now requires a fresh cursor transition after
+each compositor query. The 4 GiB disk above passed the sharing and
+timeline tests, native Vulkan after Debian and nine host synchronization
+validation instances at each CPU count. The host was the Intel N150
+using VirtIO Venus with Debian's 1.1.0-2 renderer and validation layer
+1.4.309. Hardware qualification on the i3-8100 remains open.

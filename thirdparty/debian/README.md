@@ -58,6 +58,8 @@ EFI and GPT. The build reports the exact image size in bytes. Both
 sizes are saved in `manifest.json` as `rootfs_size_mib` and
 `disk_size_bytes`. Writing the image to a larger drive leaves the
 remaining space unallocated. A new build starts with a fresh filesystem.
+Run `df -h /` in Debian to see the remaining space shared with Nanami.
+Use `df -k /` for a closer estimate in KiB before installing packages.
 [Measured free space](../../docs/gpu-linux-kvm.md#sizing-the-debian-root-filesystem)
 depends on the packages in the archive.
 

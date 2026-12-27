@@ -1,6 +1,52 @@
 import unittest
+from itertools import zip_longest
 
-from serial_records import DISPLAY_BENCH, honoka_ready, serial_record, shell_ready
+from serial_records import DISPLAY_BENCH, boot_record, honoka_ready, serial_record, shell_ready
+
+
+class BootRecords(unittest.TestCase):
+    terminal = "[terminal-service] service registered: terminal-service"
+    registration = "[    terminal-service] service registered: terminal-service\n"
+    loading = "[      system-manager] loading posix-service path=/bin/posix-server\n"
+
+    def test_registration_during_another_cpu_load(self):
+        # AArch64 can interleave the two tags and the registration itself.
+        mixed = "".join(a + b for a, b in zip_longest(
+            self.loading[11:], self.registration, fillvalue=""))
+        burst = self.loading[:11] + mixed
+        self.assertNotIn("service registered: terminal-service", burst)
+        self.assertTrue(boot_record(burst, self.terminal))
+        self.assertFalse(boot_record(burst, "[alter] service registered: alter-linux"))
+        self.assertFalse(boot_record(burst.split("\n")[0], self.terminal))
+
+    def test_first_writer_finishes_before_the_other_tag(self):
+        line = "[               alter] service registered: alter-linux\n"
+        record = "[alter] service registered: alter-linux"
+        burst = line[:10] + "[      sys" + line[10:]
+        self.assertTrue(boot_record(burst, record))
+        self.assertTrue(boot_record(burst + "[               alter] file-window-bytes=4194304\n", record))
+        self.assertFalse(boot_record(burst.replace("alter-linux", "alter-freebsd"), record))
+
+    def test_one_registration_split_across_two_system_manager_messages(self):
+        record = "[alter] service registered: alter-linux"
+        burst = ("[          [      system-manager] loaded /nanami/session-list\n"
+                 "     alter] service registered: alter-l[      system-manager] session summary ok=0 failed=0\n"
+                 "inux\n")
+        self.assertTrue(boot_record(burst, record))
+        self.assertFalse(boot_record(burst[:-5], record))
+
+    def test_incomplete_and_unrelated_records(self):
+        self.assertTrue(boot_record(self.registration, self.terminal))
+        self.assertTrue(boot_record(self.terminal + "\n", self.terminal))
+        for end in range(len(self.registration)):
+            self.assertFalse(boot_record(self.registration[:end], self.terminal))
+        # A broad subsequence search could infer registration by joining
+        # the POSIX registration to the next service's loading line.
+        lines = ("[    terminal-service] bootstrap\n"
+                 "[        posix-server] service registered: posix-service\n"
+                 "[      system-manager] loading terminal-service path=/bin/terminal-service\n")
+        self.assertTrue(serial_record(lines, self.terminal))
+        self.assertFalse(boot_record(lines, self.terminal))
 
 
 class DisplayRecords(unittest.TestCase):

@@ -221,7 +221,7 @@ if args.scope_disk_readout or args.app_syscall_scope:
     disk = f"format=qcow2,file={overlay}"
 command = ["qemu-system-x86_64", "-machine", "hpet=on,i8042=off", "-cpu", cpu, "-smp", str(args.smp),
            "-m", "4G", "-display", "none", "-serial", f"file:{serial}", "-monitor", "stdio", "-nic", "none",
-           "-fw_cfg", "name=opt/ovmf/X-PciMmio64Mb,string=0", "-device", "qemu-xhci,id=xhci,addr=6,msi=off,msix=off",
+           "-fw_cfg", "name=opt/ovmf/X-PciMmio64Mb,string=0", "-device", "qemu-xhci,id=xhci,addr=6",
            "-device", "usb-kbd,bus=xhci.0,port=1", "-device", "usb-mouse,bus=xhci.0,port=2",
            "-drive", f"if=pflash,format=raw,readonly=on,file={firmware / 'OVMF_CODE.fd'}",
            "-drive", f"if=pflash,format=raw,file={logs / 'OVMF_VARS.fd'}",

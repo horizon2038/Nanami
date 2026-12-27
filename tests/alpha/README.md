@@ -32,6 +32,21 @@ before collecting each archive. This covers the
 [4 KiB bootstrap regression](../native-performance/bootstrap-frame-hash.md#permanent-4-kib-mappings-at-boot)
 seen in the AArch64 images from v0.11.2 and v0.12.0.
 
+Multiple CPUs can interleave character output even between a carriage
+return and a line feed. The smoke test reads the bytes directly. For
+registrations and the headless session summary it first checks for a
+complete line. If another writer interrupted a line, it checks all bytes
+of the tagged message in order within the mixed output, stopping at the
+next line starting with a tag. This avoids inferring a registration from
+separate launch and service messages. Run the log parser tests with
+`python3 -B -m unittest discover -s tests/alter-linux -p 'test_serial_records.py'`.
+
+The x86_64 launcher and the Debian smoke test use the default interrupt
+capabilities of QEMU's xHCI model. Ubuntu 24.04's QEMU 8.2.2 rejects
+`msi=off,msix=off` on that device before firmware starts. Driver Manager
+already [disables message interrupts and configures INTx](../../nanami/servers/core-services/driver-manager/src/arch/x86_64/usb.rs).
+Both QEMU 8.2.2 and 10.0.13 booted the USB disk with `irq=true` on xHCI.
+
 KVM requires a host with accessible `/dev/kvm`; its default CPU model is `host`.
 Use `--cpu` to override it. The runner defaults to the launcher's `auto`
 accelerator selection when `--accel` is omitted. Logs include the exact QEMU

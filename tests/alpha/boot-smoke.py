@@ -42,6 +42,9 @@ if args.arch == "aarch64" and args.storage is not None:
 if args.u_boot is not None and (args.arch != "aarch64" or not args.u_boot.is_file()):
     parser.error("--u-boot requires an AArch64 firmware file")
 repo = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(repo / "tests/alter-linux"))
+from serial_records import boot_record
+
 output = pathlib.Path(tempfile.mkdtemp(prefix="nanami-alpha-boot-"))
 serial = output / "serial.log"
 print(f"Test logs: {output}", flush=True)
@@ -88,22 +91,25 @@ with (output / "qemu.log").open("w") as errors, (output / "monitor.log").open("w
         while time.monotonic() < deadline:
             if process.poll() is not None:
                 raise RuntimeError("QEMU exited; see qemu.log")
-            text = serial.read_text(errors="replace") if serial.exists() else ""
+            # CR and LF from one CPU can be separated by another CPU's
+            # output. Universal newline decoding would add a phantom line.
+            text = serial.read_bytes().decode(errors="replace").replace("\r", "") if serial.exists() else ""
             if re.search(r"panic|construction failed|bootstrap failed|resumed unexpectedly|mount failed|boot-list (?:spawn failed|invalid)|\[domain\] launch failed|DOMAIN-\w+-FAIL|HANDOVER-\w+-FAIL|IMPORT-\w+-FAIL|BUFFER-\w+-FAIL|EVENT-\w+-FAIL|CAPABILITY-PROBE-FAIL|spawn summary ok=\d+ failed=[1-9]", text, re.I):
                 raise RuntimeError("Guest boot failed; see serial.log")
             markers = ["[boot] Alpha Booter preparing independent Alpha", "[boot] handoff ready", "[boot] launcher suspended; Alpha owns independent address space"]
             positions = [text.find(marker) for marker in markers]
-            ready = "session summary ok=0 failed=0" if args.arch == "aarch64" else "[              honoka] online"
-            if all(position >= 0 for position in positions) and ready in text:
+            ready = (boot_record(text, "[system-manager] session summary ok=0 failed=0")
+                     if args.arch == "aarch64" else "[              honoka] online" in text)
+            if all(position >= 0 for position in positions) and ready:
                 assert positions == sorted(positions), "Invalid handoff order"
-                if "service registered: vfs-service" not in text:
+                if not boot_record(text, "[ext2-server] service registered: vfs-service"):
                     time.sleep(0.15)
                     continue
                 if args.arch == "aarch64" and not args.expect_suspend:
                     # Alter registers only after connecting to POSIX and
                     # attaching its shared buffers through real POSIX IPC.
                     # That also proves POSIX readiness if its log interleaves.
-                    services = ["terminal-service", "alter-linux"]
+                    services = ["[alter] service registered: alter-linux"]
                     terminal_dependency = (
                         args.expect_buffers and re.search(r"\[domain\] parent=0 child=\d+ label=buffers budget=536870912 started", text)
                     ) or (
@@ -111,12 +117,11 @@ with (output / "qemu.log").open("w") as errors, (output / "monitor.log").open("w
                     ) or (
                         args.expect_events and re.search(r"\[domain\] parent=0 child=\d+ label=events budget=536870912 started", text)
                     )
-                    if terminal_dependency:
-                        # These shipped fixtures use after=terminal-service.
-                        # Its actual launch proves Alpha observed registration,
-                        # even if that component's serial line interleaves.
-                        services = ["alter-linux"]
-                    if any(f"service registered: {service}" not in text for service in services):
+                    # A running after=terminal-service fixture already proves
+                    # that Alpha observed the terminal registration.
+                    if not terminal_dependency:
+                        services.append("[terminal-service] service registered: terminal-service")
+                    if not all(boot_record(text, service) for service in services):
                         time.sleep(0.15)
                         continue
                 if args.expect_handover and "HANDOVER-PROBE-PASS stable-handle=true old-stopped=true calls=4 no-replay=true wo-client=true closed=true" not in text:

@@ -189,11 +189,13 @@ fn arguments(root: &Path, args: &Run, host: Host) -> Result<Vec<String>> {
         let xhci = !args.no_usb_input || args.storage == Storage::Usb;
         // The controller must precede devices whose bus is xhci.0.
         if xhci {
+            // Driver Manager owns PCI interrupt configuration. QEMU 8.2
+            // exposes no msi/msix switches on the qemu-xhci model.
             result.extend([
                 "-fw_cfg".into(),
                 "name=opt/ovmf/X-PciMmio64Mb,string=0".into(),
                 "-device".into(),
-                "qemu-xhci,id=xhci,addr=6,msi=off,msix=off".into(),
+                "qemu-xhci,id=xhci,addr=6".into(),
             ]);
         }
         result.extend([
@@ -330,6 +332,7 @@ mod tests {
             .iter()
             .position(|a| a.starts_with("qemu-xhci"))
             .unwrap();
+        assert!(!args[controller].contains(",msi"));
         let disk = args
             .iter()
             .position(|a| a.starts_with("usb-storage"))

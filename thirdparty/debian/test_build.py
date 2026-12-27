@@ -116,9 +116,30 @@ class DebianBuild(unittest.TestCase):
                             ["/bin/sh", "-eu", "-c", script + "\n/usr/bin/env"],
                             env={**env, "NODE": str(node)}, text=True)
                         for name in ("VK_DRIVER_FILES", "VK_ICD_FILENAMES", "GALLIUM_DRIVER",
-                                     "MESA_LOADER_DRIVER_OVERRIDE", "LIBGL_KOPPER_DRI2", "NANAMI_XORG_GLX"):
+                                     "MESA_LOADER_DRIVER_OVERRIDE", "LIBGL_KOPPER_DRI2"):
                             self.assertEqual(any(line.startswith(name + "=") for line in output.splitlines()),
                                              present and name in env)
+                        self.assertEqual("NANAMI_XORG_GLX=1" in output.splitlines(), desktop)
+
+    def test_graphics_desktop_keeps_glx_but_only_selects_dri3_with_a_render_node(self):
+        init = (build.HERE / "profile/init").read_text()
+        selection = init[init.index('if [ "${GALLIUM_DRIVER:-}"'):init.index("cd /")]
+        xorg = init[init.index("    modules="):init.index("    exec /usr/bin/xinit")]
+        script = (selection + xorg).replace("/dev/dri/renderD128", '"$NODE"').replace("/etc/X11", '"$X11"')
+        process = build.configuration(desktop=True, graphics=True)["process"]
+        env = dict(entry.split("=", 1) for entry in process["env"])
+        with tempfile.TemporaryDirectory() as tmp:
+            dri3 = Path(tmp) / "xorg-nanami-dri3.conf"
+            for installed in (False, True):
+                if installed:
+                    dri3.touch()
+                for node in ("/dev/null", tmp + "/missing"):
+                    with self.subTest(node=node, installed=installed):
+                        selected = subprocess.check_output(
+                            ["/bin/sh", "-eu", "-c", script + 'echo "$modules $config"'],
+                            env={**env, "NODE": node, "X11": tmp}, text=True).splitlines()[-1]
+                        config = dri3 if installed and node == "/dev/null" else Path(tmp) / "xorg-nanami.conf"
+                        self.assertEqual(selected, f"{tmp}/nanami-graphics.d {config}")
 
     def test_only_graphics_bundles_select_the_private_venus_icd(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -198,8 +198,8 @@ def configuration(desktop=False, graphics=False, private_icd=False):
         if desktop:
             # The bundled modesetting DDX uses AccelMethod none. It has
             # no DRI3 modifier negotiation. Load Kopper's X11 Vulkan WSI
-            # for both EGL and GLX. Keep the ordinary Xorg profile free
-            # of GLX provider discovery when it has no renderer.
+            # for both EGL and GLX. The complete desktop also ships the
+            # software GLX provider for systems without a render node.
             config["process"]["env"] += ["LIBGL_KOPPER_DRI2=true", "NANAMI_XORG_GLX=1"]
     return config
 

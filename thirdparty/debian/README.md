@@ -28,7 +28,7 @@ The same image handles all three configurations.
 | --- | --- |
 | Supported Intel Gen8 or Gen9 Core GPU | Experimental Intel server with Mesa ANV or HasVK. See [the physical test guide](../../docs/gpu-bare-metal.md). Direct hardware execution is unverified. |
 | VirtIO-GPU with a Venus capset | Forward rendering through the [host renderer](../../docs/gpu-venus.md#distribution-mesa-with-virtio-venus). |
-| No usable render service | Drop Mesa overrides in /init. Xfce can use virtual KMS on the firmware framebuffer. |
+| No usable render service | Xfce uses virtual KMS. Mesa provides software OpenGL through llvmpipe and Vulkan through Lavapipe. |
 
 Alter presents the same DRM render node to applications for either GPU
 service. Run `nanami-gpu-check --local` on a physical Intel machine or
@@ -353,9 +353,11 @@ read-only `e2fsck -fn` validation.
 The desktop profile explicitly selects `/dev/dri/card0`, Xorg's `modesetting`
 driver with software rendering, the virtual KMS cursor and private evdev devices. It does
 not depend on PCI discovery, logind, udev, glamor or GPU render nodes.
-On the complete disk, /init selects the GLX module directory when the
-session has a render node. The framebuffer path and the basic image keep
-GLX disabled. Both configurations disable Xfwm compositing. Pointer
+The complete disk loads GLX even on a display-only device. Without a
+render node, `/init` clears Venus, Zink and Kopper overrides and uses
+Debian's packaged modesetting driver. Only a session with a render node
+can select the optional DRI3 module. The basic image keeps GLX disabled.
+Both configurations disable Xfwm compositing. Pointer
 acceleration is left to Nanami rather than applied twice. `/init` creates a
 missing/empty D-Bus machine ID, then runs `xfce4-session` inside a session bus.
 It does not start systemd or a system bus, or invoke the optional
@@ -735,6 +737,31 @@ Nanami shell. No Venus session may bind. The desktop also requires a
 visible Xfce session and a terminal opened from the USB keyboard.
 This proves display compatibility only.
 
+On a complete disk built after v0.12.1, check the default software
+drivers and two moving application windows without setting any Mesa
+environment variables.
+
+```sh
+python3 -B tests/negoto/qemu-smoke.py --debian-desktop --default-bundles \
+    --interactive-framebuffer vga --interactive-apps \
+    --image out/debian/nanami-debian.img --storage usb --accel kvm --smp 4 --timeout 180
+```
+
+The Xfce terminal must report llvmpipe in `glxinfo -B` and a CPU
+llvmpipe device in `vkcube`. For each application, the runner requires
+three distinct frames followed by disappearance of the window. It checks
+the timeout status of glxgears, the exit status of vkcube and the return
+to the native shell. Use `--interactive-framebuffer virtio` to test a
+display-only VirtIO device with the same image.
+
+Add `--host-process-stats` to either interactive desktop test on Linux
+to record `xfce-startup.json` in the test log directory. The stream and
+desktop intervals start after typing the launch command. The terminal
+interval starts immediately before Ctrl+Alt+T. Screen observations include
+the two-second settling check and host polling. The CPU time is for the
+QEMU process, including guest execution. Separate renderer processes
+are outside that measurement. Use isolated runs for comparisons.
+
 To check software rendering separately, add `--interactive-software`
 to the `--debian --interactive-framebuffer` test. The matching
 interactive commands are
@@ -749,7 +776,15 @@ The Vulkan check requires a CPU device with Mesa's LLVMpipe driver ID.
 The OpenGL check requires Zink on LLVMpipe. Both programs verify pixels.
 Neither result qualifies as hardware acceleration.
 
-Add `--interactive-apps` to the desktop command to try stock Debian
+For the same check in windows, use `--debian-desktop` with
+`--interactive-framebuffer` and `--interactive-software`. The test
+checks Vulkan, Zink/EGL and Zink/GLX in sequence. Each program reads
+back its framebuffer and X11 window. The host verifies that each
+triangle reaches Honoka and disappears before the next program starts.
+With `--interactive-apps`, the unmodified demos run first. Only the
+subsequent Zink checks select the Vulkan-backed OpenGL driver.
+
+Add `--interactive-apps` to the `--interactive-gpu` desktop command to try stock Debian
 `glxgears` and `vkcube` before the triangle checks. This test samples
 the unscaled desktop in the host, looking for the rotating gears and
 textured faces in trixie's demos. It checks motion across three samples

@@ -17,6 +17,31 @@ def check_gpu_exits(serial, expect_no_local=False, final=False):
         raise RuntimeError(f"Unexpected GPU test exits {errors}, expected {expected}")
 
 
+def run_framebuffer(enter, wait_for, desktop, *, apps, pixels):
+    """Only leave the shell if every selected display-only check passed."""
+    command = "test ! -c /dev/dri/renderD128 && dpkg --print-architecture && "
+    if apps:
+        desktop.software_apps(enter, wait_for)
+        command = "test $? -eq 0 && " + command
+    if pixels:
+        # Run the default applications before explicitly choosing Zink.
+        # The lvp checks verify the CPU backend without overriding the ICD.
+        zink = "LIBGL_ALWAYS_SOFTWARE=1 MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink"
+        if desktop:
+            for label, line in (
+                ("Vulkan", command + "NANAMI_CHECK_X11=1 vk-check lvp x11"),
+                ("EGL", f"test $? -eq 0 && export NANAMI_CHECK_X11=1 LIBGL_KOPPER_DRI2=true {zink} "
+                        "&& gl-check lvp x11"),
+                ("GLX", "test $? -eq 0 && gl-check lvp glx"),
+            ):
+                enter(line, interval=0.19)
+                desktop.software_window(wait_for, label)
+            command = "test $? -eq 0 && "
+        else:
+            command += f"vk-check lvp && {zink} gl-check lvp && "
+    enter(command + ("xfce4-session-logout --logout" if desktop else "exit"), interval=0.19)
+
+
 def app_pixels(name, before, current):
     """Find the new gears or cube texture anywhere on the sampled desktop."""
     if len(current) != len(before):
@@ -101,20 +126,32 @@ class Desktop:
             self.last = current
         return self.difference(current, self.native) > .2 and time.monotonic() - self.since >= 2
 
-    def start(self, enter, wait_for, send, suffix):
+    def start(self, enter, wait_for, send, suffix, *, snapshot=None):
+        samples = {}
+
+        def mark(stage):
+            if snapshot is not None:
+                samples[stage] = snapshot()
+
         enter(f"negoto run -b /alter/linux/debian-desktop{suffix} --resolution 1280x720 x")
+        mark("command")
         wait_for(lambda text: "Honoka image stream session=" in text and "extent=1280x720" in text)
+        mark("stream")
         # The blank X root can remain entirely still while Xfce loads.
         # Wait for the richer palette of the stock desktop background.
         palette = len(set(self.native))
         wait_for(lambda text: self.settled(text) and len(set(self.last)) > palette)
+        mark("desktop")
         # Use Xfce's default terminal shortcut. A newly opened terminal
         # changes a large part of the wallpaper. Recheck after it settles.
         desktop = self.last
         capture(self.logs / "xfce.png")
+        mark("shortcut")
         send("sendkey ctrl-alt-t 60")
         wait_for(lambda text: self.settled(text) and self.difference(self.last, desktop) > .05)
+        mark("terminal")
         capture(self.logs / "xfce-terminal.png")
+        return samples
 
     def apps(self, enter, wait_for, engine):
         # These are stock Debian binaries. Do not alter their environment,
@@ -134,6 +171,43 @@ class Desktop:
                 return finished
 
             wait_for(observe)
+
+    def software_apps(self, enter, wait_for):
+        # Check Mesa's default choices in the terminal. Bash pipefail
+        # preserves failures of the program feeding each renderer check.
+        for name, command in (
+            ("glxgears", "set -o pipefail && glxinfo -B | grep -i 'OpenGL renderer string: llvmpipe' "
+                         "&& timeout 16 glxgears"),
+            ("vkcube", "test $? -eq 124 && vkcube --c 180 2>&1 | grep -i 'Selected GPU .*llvmpipe.*cpu'"),
+        ):
+            before = self.sample()
+            samples = []
+            enter(command, interval=0.19)
+
+            def observe(_):
+                pixels = app_pixels(name, before, self.sample())
+                if len(samples) == 3:
+                    return not pixels
+                if pixels and all(len(old ^ pixels) >= 8 for old in samples):
+                    samples.append(pixels)
+                    if len(samples) == 3:
+                        self.frame.replace(self.logs / f"xfce-{name}.ppm")
+                        print(f"PASS Xfce {name} motion on software display", flush=True)
+                return False
+
+            wait_for(observe)
+
+    def software_window(self, wait_for, label):
+        # There is no render node to count clients on. Run one program
+        # at a time and require its triangle to leave the display.
+        def visible(_):
+            capture(self.frame)
+            return has_triangle(self.frame)
+
+        wait_for(visible)
+        self.frame.replace(self.logs / f"xfce-{label}.ppm")
+        wait_for(lambda text: not visible(text))
+        print(f"PASS Xfce software {label} triangle on Honoka scanout", flush=True)
 
     def check(self, wait_for, engine, click_at, *, glx=False):
         labels = ("Vulkan", "Zink", "GLX") if glx else ("Vulkan", "Zink")

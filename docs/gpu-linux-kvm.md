@@ -5098,3 +5098,162 @@ timeline tests, native Vulkan after Debian and nine host synchronization
 validation instances at each CPU count. The host was the Intel N150
 using VirtIO Venus with Debian's 1.1.0-2 renderer and validation layer
 1.4.309. Hardware qualification on the i3-8100 remains open.
+
+### GLX on display-only Debian systems
+
+After v0.12.1, the unified Xfce profile keeps GLX available when
+`/dev/dri/renderD128` is absent. The same disk selects a GPU through
+DRM if a render service exists. Only the optional DRI3 configuration
+needs a render node. The basic image still uses the KMS-only module
+list. See [the interactive checks](../thirdparty/debian/README.md)
+and [the physical system guide](gpu-bare-metal.md#gpu-を使えない場合も-debian-を試す).
+
+On standard VGA, the 2048 MiB v0.12.1 disk at 3ecde976 reached Xfce
+and passed offscreen CPU pixel checks. Yet glxinfo found no RGB GLX
+visual or FBConfig, and glxgears exited with status 1. The fallback in
+`/init` removed the GLX setting together with the Venus and Zink
+overrides. The following results use the updated profile.
+
+| Root MiB | SHA-256 of local disk |
+| ---: | --- |
+| 2048 | `aa0f44d4aa1d7b8e8ed546e5475f9c3f50e654d1a3a868372c708ab91d58ca53` |
+| 4096 | `5bbd4db35830f3aa6c60075dd22eb192b68181098d84d53dfaacd7451f8101b5` |
+
+Both disks passed GPT, FAT and ext2 checks and booted on USB, AHCI and
+VirtIO Block at one and four vCPUs. The EFI application, A9N binary,
+`init.elf` and graphics payload digests matched v0.12.1. One interleaved
+VirtIO Block record required a repeat to read the complete root extent.
+
+* A VGA run on the smaller disk at both CPU counts saved glxinfo and
+  vkcube output to separate temporary overlays. Mesa 25.0.7 reported
+  OpenGL 4.5 on llvmpipe with `Accelerated: no` and the Vulkan device
+  was llvmpipe with `type: Cpu`.
+* On the larger disk, `--interactive-framebuffer` with `--debian-desktop
+  --interactive-apps --default-bundles` verified the renderer names,
+  three changing frames each for glxgears and vkcube, both exits and
+  logout. This covered VGA and display-only VirtIO at each CPU count.
+  The four console controls with `--interactive-software` passed the
+  offscreen Lavapipe and Zink readbacks. No render service was bound.
+* One four-vCPU VirtIO run timed out before the desktop launch. The
+  shell font message had interleaved with Honoka's display record.
+  Matching the complete record within a bounded burst recognized all
+  35 saved display logs, including this one, and rejected the opposite
+  display type in every case. A fresh boot passed the full check.
+* A separate `disk --with-tests` build at 2048 MiB passed the networked
+  Xfce tests at both CPU counts with and without a forwarded Intel GPU.
+  This covers a signed package index update, fastfetch installation and
+  reinstall, Thunar, settings, the terminal, keyboard, pointer and
+  cleanup. Xorg initialized DRISWRAST on the software path. Both GPU
+  runs also required Vulkan, EGL and GLX pixels, positive i915 render
+  time on independent clients and seven host synchronization validation
+  instances per boot.
+
+The extra v0.12.1 validation run of the [stock applications](#stock-xfce-applications)
+with Debian's 1.1.0-2 host renderer reproduced the ten Zink warnings
+and one vkcube VUID 02728 at each CPU count. Both functional checks
+finished and both strict checks failed. The display-only profile
+change does not modify the forwarded GPU renderer.
+
+On the 4096 MiB disk the five forwarded Intel checks below ran at
+both CPU counts. A client counts once per distinct pair of process
+and DRM client IDs with a positive increase in i915 render time at
+0000:00:02.0. This includes the compositor and the native renderer
+after Debian exited. All ten boots returned to the shell.
+
+| Additional interactive options | Clients per boot | Validation instances per boot |
+| --- | ---: | ---: |
+| Desktop GLX and timestamps | 6 | 8 |
+| Desktop GLX and applications | 7 | Off |
+| Console fdinfo and timestamps | 6 | 6 |
+| Console sharing and timeline | 7 | 9 |
+| Console command recording and transfer | 7 | 7 |
+
+The 66 clients used ANV on the Intel N150 through VirtIO Venus. All
+60 validation instances on the eight instrumented boots passed with
+the 1.1.0-2 host renderer and layer 1.4.309. In the two application
+boots glxgears and vkcube each showed three changing frames with their
+own increasing engine counters. The console fdinfo control rejected a
+claim of local GPU work with exit status 79 on both runs. These are
+functional tests, with possible concurrent load on the host.
+
+Four additional Xfce boots used the same 4096 MiB disk without a
+render node. Each of VGA and VirtIO 2D ran with one and four vCPUs.
+The `--interactive-software` checks exercised Vulkan on Lavapipe and
+Zink over Lavapipe through EGL and GLX. Each check required a successful
+application exit after framebuffer and X11 pixel comparison, plus a
+visible triangle in an independent capture of the entire display.
+All twelve triangles appeared and disappeared in sequence. Two boots
+also ran the stock demos before selecting Zink. Those boots and the
+four application-only boots gave six successful software motion checks
+for each demo. None of these figures count towards hardware coverage.
+
+### Measuring the cost of software GLX
+
+A single Intel N150 ran one KVM guest at a time. Compare the 4096 MiB
+v0.12.1 disk (A, no GLX visuals on VGA) with the corrected disk (B).
+Both booted from USB with 4 GiB RAM, standard VGA and no render node.
+The guest disk and firmware variables started fresh each time. Host
+page caches were left in place. There were no other local test VMs or
+builds. The order was A B B A A B with one vCPU, B A A B B A with four.
+For each run, substitute the corresponding image and CPU count.
+
+```sh
+python3 -B tests/negoto/qemu-smoke.py --debian-desktop --default-bundles \
+    --interactive-framebuffer vga --host-process-stats --image "$image" \
+    --storage usb --accel kvm --smp "$cpus" --timeout 155
+```
+
+The runner saves `xfce-startup.json` with five Linux process snapshots.
+Both stream and desktop measurements start when the keyboard helper
+returns from typing the launch command, about 130 ms after sending
+Enter. The stream measurement ends on observing Honoka's 1280 × 720
+image stream in the serial log. The desktop measurement ends after the
+Xfce wallpaper settles. The terminal measurement is independent, from
+Ctrl+Alt+T to a settled terminal. Visual observations include a two-second
+settling test, host capture and 200 ms polling. These times
+exclude firmware and Nanami boot.
+
+The table reports seconds, medians of three boots, and the range for
+desktop wall time. Wall time uses the outer snapshot bounds. CPU time
+is QEMU user plus system time up to the desktop observation. The guest
+column is the part already included in user time. All process counters
+used 100 ticks per second and were checked for monotonicity and stable
+process identity.
+
+| vCPUs | Disk | Stream | Desktop (range) | QEMU CPU | Of which guest | Terminal |
+| ---: | :--- | ---: | ---: | ---: | ---: | ---: |
+| 1 | A | 0.407 | 9.767 (9.520–9.779) | 8.68 | 4.03 | 4.106 |
+| 1 | B | 2.428 | 11.542 (11.432–11.766) | 10.81 | 4.71 | 3.950 |
+| 4 | A | 0.409 | 8.286 (8.116–8.345) | 12.88 | 5.47 | 3.921 |
+| 4 | B | 2.838 | 10.745 (10.632–10.861) | 15.83 | 6.56 | 4.155 |
+
+Enabling software GLX added 1.78 seconds (18%) to median desktop
+startup on one vCPU and 2.46 seconds (30%) on four. At both CPU
+counts most of the extra time elapsed before the first image stream
+record. The terminal ranges overlapped. Xorg's log in the separate
+networked tests showed 3.02 and 3.28 seconds from starting the GLX
+extension to initializing the DRISWRAST provider, under concurrent
+load. Those two observations are outside this timing series.
+
+Four separate diagnostic boots enabled QEMU's `blk_co_preadv` trace
+from just before typing the command through the settled desktop. The
+sum of request lengths and number of trace records matched the changes
+in `rd_bytes` and `rd_operations` for `disk` in `info blockstats`.
+These include startup reads during the 130 ms after Enter. Trace
+overhead is excluded from the timings above.
+
+| vCPUs | Disk | MiB read | Read requests | 64 KiB reads |
+| ---: | :--- | ---: | ---: | ---: |
+| 1 | A | 62.852 | 1,976 | 774 |
+| 1 | B | 259.195 | 5,238 | 3,873 |
+| 4 | A | 62.855 | 1,977 | 774 |
+| 4 | B | 259.195 | 5,238 | 3,873 |
+
+For each file, match the read offsets to its data blocks from
+`debugfs stat` after adding the 65 MiB partition offset. The two B
+boots each read all 31,659 blocks of LLVM 19.1, 10,393 of Gallium
+25.0.7 and 6,776 of Z3 exactly once. Neither A boot read those
+blocks. At 4 KiB per block this accounts for 190.73 MiB or 97% of
+the additional bytes. A larger cache for repeat reads would not
+remove this initial load. The byte counts do not apportion elapsed
+time between I/O, mapping, linking and GLX initialization.

@@ -54,6 +54,12 @@ def boot_record(text, record):
     return False
 
 
+def display_ready(text, kind):
+    """Honoka can report its transaction backend while the shell logs font setup."""
+    return (boot_record(text, f"[honoka] display transactions ready kind={kind}")
+            or boot_record(text, f"[honoka.perf] display transactions presented kind={kind}"))
+
+
 def shell_ready(text):
     if "shell] input-ready" in text:
         return True

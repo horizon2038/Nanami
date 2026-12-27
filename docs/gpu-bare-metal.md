@@ -294,6 +294,20 @@ LIBGL_ALWAYS_SOFTWARE=1 MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink gl-
 Vulkan のデバイス種別が CPU の `4`、ドライバーが `llvmpipe` であることと、
 Vulkan と Zink の画素検査を確認する。ソフトウェア描画の結果として記録する。
 
+v0.12.1 公開後の `main` で作成した統合ディスクでは、GPU がない場合も
+Xfce で GLX を利用できる。Ctrl+Alt+T で端末を開き、環境変数を変更せずに試す。
+
+```sh
+glxinfo -B
+timeout 16 glxgears
+vkcube --c 180
+```
+
+`OpenGL renderer string` が `llvmpipe` で、`Accelerated: no` と表示されることを
+確認する。歯車は 16 秒で終了する。立方体は `type: Cpu` で 180 フレーム表示される。
+v0.12.1 タグから作成したディスクでは、描画ノードがないと GLX が無効になり、
+`glxgears` は RGB visual を取得できず終了する。
+
 ## 失敗した場合
 
 `nanami-info display --gpu` で停止した処理を確認する。

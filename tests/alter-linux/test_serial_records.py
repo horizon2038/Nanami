@@ -1,13 +1,24 @@
 import unittest
 from itertools import zip_longest
 
-from serial_records import DISPLAY_BENCH, boot_record, honoka_ready, serial_record, shell_ready
+from serial_records import DISPLAY_BENCH, boot_record, display_ready, honoka_ready, serial_record, shell_ready
 
 
 class BootRecords(unittest.TestCase):
     terminal = "[terminal-service] service registered: terminal-service"
     registration = "[    terminal-service] service registered: terminal-service\n"
     loading = "[      system-manager] loading posix-service path=/bin/posix-server\n"
+
+    def test_display_registration_during_shell_startup(self):
+        shell = "[               shell] font init end heap-used=0x0 heap-rem=0x8fffe0 heap-total=0x8fffe0\n"
+        ready = "[              honoka] display transactions ready kind=virtual\n"
+        mixed = shell[:40] + "".join(a + b for a, b in zip_longest(shell[40:], ready, fillvalue=""))
+        self.assertNotIn("display transactions ready kind=virtual", mixed)
+        self.assertTrue(display_ready(mixed, "virtual"))
+        self.assertFalse(display_ready(mixed, "framebuffer"))
+        self.assertFalse(display_ready(mixed.rstrip(), "virtual"))
+        self.assertFalse(display_ready(shell + ready.replace("virtual", "framebuffer"), "virtual"))
+        self.assertTrue(display_ready("[honoka.perf] display transactions presented kind=virtual\n", "virtual"))
 
     def test_registration_during_another_cpu_load(self):
         # AArch64 can interleave the two tags and the registration itself.

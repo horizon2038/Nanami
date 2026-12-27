@@ -6,12 +6,12 @@ export HOME=/root USER=root LOGNAME=root LANG=C.UTF-8
 export TERM="${TERM:-nanami-256color}"
 umask 022
 
-# A graphics profile also works with a display-only DRM device. Let the
-# normal desktop and its framebuffer settings take over in that case.
+# On a display-only device let Mesa discover its software drivers. The
+# graphics desktop still needs GLX to present ordinary OpenGL windows.
 if [ "${GALLIUM_DRIVER:-}" = zink ] && [ ! -c /dev/dri/renderD128 ]; then
     unset VK_DRIVER_FILES VK_ICD_FILENAMES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER
-    unset LIBGL_KOPPER_DRI2 NANAMI_XORG_GLX
-    printf '%s\n' 'No DRM render node. Using the standard Debian profile.'
+    unset LIBGL_KOPPER_DRI2
+    printf '%s\n' 'No DRM render node. Using software rendering.'
 fi
 cd /
 mkdir -p /tmp /run /root /run/user/0
@@ -34,7 +34,7 @@ if [ "${1:-}" = "--desktop" ]; then
     config=/etc/X11/xorg-nanami.conf
     if [ "${NANAMI_XORG_GLX:-}" = 1 ]; then
         modules=/etc/X11/nanami-graphics.d
-        if [ -f /etc/X11/xorg-nanami-dri3.conf ]; then
+        if [ -c /dev/dri/renderD128 ] && [ -f /etc/X11/xorg-nanami-dri3.conf ]; then
             config=/etc/X11/xorg-nanami-dri3.conf
         fi
     fi

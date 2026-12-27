@@ -33,13 +33,13 @@ parser.add_argument("--interactive-gpu", action="store_true",
 parser.add_argument("--interactive-framebuffer", nargs="?", choices=["vga", "virtio"], const="vga",
                     help="check fallback on standard VGA (default) or a display-only VirtIO device")
 parser.add_argument("--interactive-software", action="store_true",
-                    help="also require Lavapipe Vulkan and Zink readback in the display-only console")
+                    help="check Lavapipe and Zink pixels in the display-only console or Xfce session")
 parser.add_argument("--default-bundles", action="store_true",
                     help="type the ordinary debian and debian-desktop commands on a unified disk")
 parser.add_argument("--interactive-glx", action="store_true",
                     help="also check a direct GLX context, readback and visible Zink window under Xfce")
 parser.add_argument("--interactive-apps", action="store_true",
-                    help="run the stock glxgears and vkcube applications before Xfce pixel checks")
+                    help="verify stock glxgears and vkcube motion under Xfce with GPU or software rendering")
 parser.add_argument("--interactive-fdinfo", action="store_true",
                     help="also check that the guest attributes no local GPU time to remote rendering")
 parser.add_argument("--interactive-timestamp", action="store_true",
@@ -62,7 +62,7 @@ parser.add_argument("--smp", type=int, choices=[1, 4], default=4)
 parser.add_argument("--accel", choices=["tcg", "kvm", "hvf"], default="tcg")
 parser.add_argument("--cpu", help="override CPU model (max for TCG, host for KVM/HVF)")
 parser.add_argument("--host-process-stats", action="store_true",
-                    help="diagnostic Linux QEMU CPU-accounting snapshots around app launch")
+                    help="Linux QEMU CPU-accounting snapshots around app launch or interactive Xfce startup")
 parser.add_argument("--host-cpus",
                     help="Linux KVM host CPU list for taskset, e.g. 0,2,4,6,8 (record as a distinct baseline)")
 parser.add_argument("--host-vcpu-cpus", help="diagnostic per-vCPU CPU list, e.g. 0,2,4,6; requires --host-io-cpu")
@@ -129,14 +129,14 @@ if args.interactive_framebuffer and (args.virtio_venus or args.intel_observer
 interactive = args.interactive_gpu or args.interactive_framebuffer
 if args.default_bundles and not interactive:
     parser.error("--default-bundles requires an interactive Debian check")
-if args.interactive_software and not (args.interactive_framebuffer and args.debian):
-    parser.error("--interactive-software requires --debian and --interactive-framebuffer")
+if args.interactive_software and not args.interactive_framebuffer:
+    parser.error("--interactive-software requires --interactive-framebuffer")
 if interactive and (args.debian_process_churn or args.drop_tls_packet):
     parser.error("Debian tool checks need the test image with desktop autostart")
 if args.interactive_glx and not (args.interactive_gpu and args.debian_desktop):
     parser.error("--interactive-glx requires --interactive-gpu and --debian-desktop")
-if args.interactive_apps and not (args.interactive_gpu and args.debian_desktop):
-    parser.error("--interactive-apps requires --interactive-gpu and --debian-desktop")
+if args.interactive_apps and not (interactive and args.debian_desktop):
+    parser.error("--interactive-apps requires --debian-desktop and --interactive-gpu or --interactive-framebuffer")
 if args.interactive_fdinfo and not args.interactive_gpu:
     parser.error("--interactive-fdinfo requires --interactive-gpu")
 if args.interactive_timestamp and not args.interactive_gpu:
@@ -184,8 +184,8 @@ if args.app_launch_rtt and (not args.tinycore_app_launch_perf or args.app_launch
     parser.error("--app-launch-rtt requires --tinycore-app-launch-perf and --app-launch-ready ping")
 if args.app_launch_rtt and args.app_launch_timeline:
     parser.error("--app-launch-rtt cannot overlap timeline screenshots and keyboard input")
-if args.host_process_stats and not args.tinycore_app_launch_perf:
-    parser.error("--host-process-stats requires --tinycore-app-launch-perf")
+if args.host_process_stats and not (args.tinycore_app_launch_perf or (interactive and args.debian_desktop)):
+    parser.error("--host-process-stats requires --tinycore-app-launch-perf or an interactive Debian desktop")
 if args.host_cpus is not None:
     if args.accel != "kvm" or not hasattr(os, "sched_getaffinity"):
         parser.error("--host-cpus requires Linux KVM")
@@ -235,6 +235,8 @@ if args.normal_devices:
     command[command.index("hpet=on,i8042=off")] = "hpet=on"
 if args.virtio_venus or args.interactive_framebuffer:
     sys.path.insert(0, str(repo / "tests/alter-linux"))
+    from interactive_gpu import check_gpu_exits
+    from serial_records import display_ready
     from shell_prompt import ShellPrompt
     from venus_capture import capture
     prompt = ShellPrompt(logs, capture)
@@ -294,7 +296,6 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
                     r"intel\.check\] (?:Linux )?failed\b", plain):
                 raise RuntimeError("Intel negative control failed during execution or cleanup, see serial.log")
             if args.virtio_venus:
-                from interactive_gpu import check_gpu_exits
                 if re.search(r"alter\.gpu\] (?:.*error=|context failed)|virtio-gpu\] controlq failed|display present failed", plain):
                     raise RuntimeError("Debian GPU service failed, see serial.log")
                 # The automated desktop copies the terminal's GPU report
@@ -302,6 +303,8 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
                 # or the guest's failure marker before stopping the VM.
                 if interactive or not args.debian_desktop or "DEBIAN-DESKTOP-PASS" in plain:
                     check_gpu_exits(plain, args.interactive_fdinfo and not args.debian_desktop)
+            elif args.interactive_software:
+                check_gpu_exits(plain)
             if args.debian_desktop and any(marker in plain for marker in (
                     "[proc.fork.failed]", "fork failed stage=", "FATAL -> Failed to fork")):
                 raise RuntimeError("Debian fork failed; see serial.log")
@@ -563,7 +566,9 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
             engine.start()
 
         if interactive:
-            from interactive_gpu import Desktop, check_gpu_exits
+            from interactive_gpu import Desktop, run_framebuffer
+            keys.update({"$": "shift-4", "?": "shift-slash", ">": "shift-dot", "|": "shift-backslash",
+                         "'": "apostrophe", ":": "shift-semicolon", "*": "shift-8", "_": "shift-minus", "=": "equal"})
             enter("nanami-info display --gpu")
             wait_for(prompt.ready)
             screenshot_at(logs / "renderer-status.png")
@@ -574,15 +579,22 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
             screenshot_at(logs / "monitor-status.png")
             if args.interactive_framebuffer:
                 kind = "virtual" if args.interactive_framebuffer == "virtio" else "framebuffer"
-                wait_for(lambda text: f"display transactions ready kind={kind}" in text
-                         or f"display transactions presented kind={kind}" in text
+                wait_for(lambda text: display_ready(text, kind)
                          or (kind == "framebuffer" and "fb-server] framebuffer mapped" in text))
             position = len(checked_serial())
             desktop = None
             suffix = "" if args.default_bundles else "-gpu"
             if args.debian_desktop:
                 desktop = Desktop(logs)
-                desktop.start(enter, wait_for, send, suffix)
+                snapshot = (lambda: host_stats.snapshot(process.pid)) if args.host_process_stats else None
+                samples = desktop.start(enter, wait_for, send, suffix, snapshot=snapshot)
+                if samples:
+                    intervals = {end: host_stats.interval(samples[start], samples[end])
+                                 for start, end in (("command", "stream"), ("command", "desktop"),
+                                                    ("shortcut", "terminal"))}
+                    report = dict(smp=args.smp, accel=args.accel, poll_ms=args.host_poll_ms,
+                                  samples=samples, intervals=intervals)
+                    (logs / "xfce-startup.json").write_text(json.dumps(report, indent=2) + "\n")
             else:
                 enter(f"negoto run -b /alter/linux/debian{suffix} d")
             # Both OCI bundles run /bin/sh /init. No parent holds card0.
@@ -591,14 +603,7 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
                 r"context prepared pid=\d+ image=(?:sh|dash|bash)\b", text[position:]))
             time.sleep(2)
             if args.interactive_framebuffer:
-                command = "test ! -c /dev/dri/renderD128 && dpkg --print-architecture && "
-                if args.interactive_software:
-                    # vk-check requires a CPU device and the LLVMpipe driver.
-                    # Force Zink for this process only, without overriding the ICD.
-                    keys.update({"_": "shift-minus", "=": "equal"})
-                    command += ("vk-check lvp && LIBGL_ALWAYS_SOFTWARE=1 MESA_LOADER_DRIVER_OVERRIDE=zink "
-                                "GALLIUM_DRIVER=zink gl-check lvp && ")
-                enter(command + ("xfce4-session-logout --logout" if desktop else "exit"), interval=0.19)
+                run_framebuffer(enter, wait_for, desktop, apps=args.interactive_apps, pixels=args.interactive_software)
                 if desktop:
                     wait_for(lambda _: desktop.difference(desktop.sample(), desktop.native) < .1)
                     click_at(160, 95)
@@ -610,6 +615,8 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
                         r"honoka\.venus\]|honoka\] Vulkan (?:tiles=|startup failed|disabled)", text):
                     raise RuntimeError("Honoka attempted Vulkan composition without a render service")
                 screenshot_at(logs / "framebuffer-return.png")
+                if args.interactive_apps:
+                    print(f"PASS Xfce llvmpipe OpenGL and CPU Vulkan (smp={args.smp})")
                 if args.interactive_software:
                     print(f"PASS software Vulkan and Zink on Lavapipe (smp={args.smp})")
                 print(f"PASS Debian on {kind} display without a render node (smp={args.smp})")
@@ -651,7 +658,6 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
             command = "test -c /dev/dri/renderD128 && test -r /sys/class/drm/renderD128/dev && " + command
             if desktop:
                 if args.interactive_apps:
-                    keys.update({"$": "shift-4", "?": "shift-slash"})
                     desktop.apps(enter, wait_for, engine)
                     engine.require_progress("Debian applications", minimum=2)
                     # Count the subsequent triangles independently. Require

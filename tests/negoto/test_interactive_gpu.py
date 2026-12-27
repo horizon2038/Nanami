@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "alter-linux"))
-from interactive_gpu import Animation, Desktop, app_pixels, check_gpu_exits
+from interactive_gpu import Animation, Desktop, app_pixels, check_gpu_exits, run_framebuffer
 from shell_prompt import ShellPrompt
 
 
@@ -55,8 +55,100 @@ class ApplicationTests(unittest.TestCase):
         self.assertFalse(app.observe(self.gears(30), {}))
         self.assertTrue(app.observe(self.empty, {}))
 
+    def test_software_motion_requires_three_different_frames_then_disappearance(self):
+        desktop = Desktop.__new__(Desktop)
+        desktop.logs = Path(".")
+        desktop.frame = Mock()
+        cube = b"\x00\x30\x38"
+        frames = iter([
+            [self.gears(offset) for offset in (0, 20, 40)],
+            [(cube,) * n + self.empty[n:] for n in (40, 52, 64)],
+        ])
+        desktop.sample = Mock(return_value=self.empty)
+        enter = Mock()
+
+        def observe(check):
+            first, second, third = next(frames)
+            saved = desktop.frame.replace.call_count
+            for frame in (self.empty, first, first, second, first, self.empty):
+                desktop.sample.return_value = frame
+                self.assertFalse(check(""))
+                self.assertEqual(desktop.frame.replace.call_count, saved)
+            desktop.sample.return_value = third
+            self.assertFalse(check(""))
+            self.assertFalse(check(""))
+            self.assertEqual(desktop.frame.replace.call_count, saved + 1)
+            desktop.sample.return_value = self.empty
+            self.assertTrue(check(""))
+
+        with patch("builtins.print"):
+            desktop.software_apps(enter, observe)
+        self.assertEqual([args[0][0].name for args in desktop.frame.replace.call_args_list],
+                         ["xfce-glxgears.ppm", "xfce-vkcube.ppm"])
+        self.assertEqual(len(enter.call_args_list), 2)
+        for call in enter.call_args_list:
+            self.assertIn("llvmpipe", call.args[0])
+
 
 class WindowSequenceTests(unittest.TestCase):
+    def test_default_apps_run_before_zink_and_each_exit_gates_the_next_step(self):
+        desktop = Mock(spec=Desktop)
+        enter = Mock()
+        desktop.software_apps.side_effect = lambda *_: enter.assert_not_called()
+        run_framebuffer(enter, None, desktop, apps=True, pixels=True)
+        desktop.software_apps.assert_called_once()
+        self.assertEqual([call.args[1] for call in desktop.software_window.call_args_list],
+                         ["Vulkan", "EGL", "GLX"])
+        vulkan, egl, glx, logout = [call.args[0] for call in enter.call_args_list]
+        for line in (vulkan, egl, glx, logout):
+            self.assertTrue(line.startswith("test $? -eq 0 && "))
+        self.assertIn("test ! -c /dev/dri/renderD128", vulkan)
+        self.assertIn("NANAMI_CHECK_X11=1 vk-check lvp x11", vulkan)
+        self.assertIn("export NANAMI_CHECK_X11=1", egl)
+        self.assertIn("GALLIUM_DRIVER=zink", egl)
+        self.assertTrue(egl.endswith("gl-check lvp x11"))
+        self.assertTrue(glx.endswith("gl-check lvp glx"))
+        self.assertTrue(logout.endswith("xfce4-session-logout --logout"))
+
+    def test_cpu_window_must_appear_and_disappear(self):
+        desktop = Desktop.__new__(Desktop)
+        desktop.logs = Path(".")
+        desktop.frame = Mock()
+
+        def wait_for(predicate):
+            for _ in range(2):
+                if predicate(""):
+                    return
+            raise TimeoutError
+
+        with patch("interactive_gpu.capture"), patch("builtins.print"):
+            for frames in ([False, False], [True, True, True]):
+                with patch("interactive_gpu.has_triangle", side_effect=frames):
+                    with self.assertRaises(TimeoutError):
+                        desktop.software_window(wait_for, "GLX")
+            desktop.frame.reset_mock()
+            with patch("interactive_gpu.has_triangle", side_effect=[False, True, True, False]):
+                desktop.software_window(wait_for, "GLX")
+            desktop.frame.replace.assert_called_once_with(Path("xfce-GLX.ppm"))
+
+    def test_startup_samples_exclude_typing_and_the_desktop_screenshot(self):
+        desktop = Desktop.__new__(Desktop)
+        desktop.logs = Path(".")
+        desktop.native = desktop.last = (0,)
+        events = []
+
+        def sample():
+            return events[-1]
+
+        def phase(name):
+            return lambda *args: events.append(name)
+
+        with patch("interactive_gpu.capture", phase("capture")):
+            samples = desktop.start(phase("typed"), phase("observed"), phase("shortcut"), "", snapshot=sample)
+        self.assertEqual(list(samples), ["command", "stream", "desktop", "shortcut", "terminal"])
+        self.assertEqual(list(samples.values()), ["typed", "observed", "observed", "capture", "observed"])
+        self.assertEqual(events, ["typed", "observed", "observed", "capture", "shortcut", "observed", "capture"])
+
     def observe(self, frames, *, glx):
         # A new render client can appear before the previous window
         # vanishes from scanout. Only a new presentation counts.

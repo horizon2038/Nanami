@@ -84,6 +84,11 @@ impl LinuxSyscallContext { const EMPTY: Self = Self; }
 #[derive(Clone, Copy)]
 enum OsPersonality { Linux }
 mod readiness { #[derive(Clone, Copy)] pub struct ReadinessWait; }
+mod cpu_time {
+    #[derive(Clone, Copy)]
+    pub struct ThreadTime;
+    impl ThreadTime { pub const EMPTY: Self = Self; }
+}
 thread_local! {
     static TRACK: Cell<bool> = const { Cell::new(false) };
     static COUNTS: Cell<(usize, usize, usize, usize)> = const { Cell::new((0,0,0,0)) };
@@ -150,6 +155,7 @@ pub struct ManagedProcess {
     pub argument_count: Word,
     // Linux USER_HZ (100), measured from the timer service's monotonic epoch.
     pub started_at: Word,
+    pub cpu_time: cpu_time::ThreadTime,
     pub job: ProcessJobControl,
     pub owner_pid: Word,
     pub rootfs: context::RootfsContext,
@@ -230,6 +236,7 @@ impl ManagedProcess {
         argument_vector: 0,
         argument_count: 0,
         started_at: 0,
+        cpu_time: cpu_time::ThreadTime::EMPTY,
         job: ProcessJobControl::EMPTY,
         owner_pid: 0,
         rootfs: context::RootfsContext::DEFAULT,

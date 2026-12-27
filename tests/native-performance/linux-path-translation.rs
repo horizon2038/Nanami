@@ -49,7 +49,7 @@ mod procfs {
     pub fn node(_: ()) -> Option<super::VirtualNode> { None }
 }
 mod namespace {
-    pub fn resolve_at(_: &mut super::Runtime, _: usize, _: usize, _: usize, _: bool) -> Result<usize, i32> {
+    pub fn resolve_for_read(_: &mut super::Runtime, _: usize, _: usize, _: usize) -> Result<usize, i32> {
         unreachable!("only translation is exercised")
     }
 }

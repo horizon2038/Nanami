@@ -113,8 +113,9 @@ fn create(
         None
     };
     let priority = super::priority::native(runtime.managed_process(parent_pid).ok_or(ESRCH)?.job.nice);
-    let pid = nanami_runtime::request_process_thread_create(parent_pid, slot, priority)
+    let (pid, placement) = nanami_runtime::supervised::thread_create(parent_pid, slot, priority)
         .map_err(map_request_error)?;
+    runtime.note_guest_cpu(parent_pid, placement.source_cpu);
     // Alpha may have distributed the parent, including a vfork parent
     // that parks until exec or exit. Reconsider a previously refused hint.
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -201,6 +202,7 @@ fn create(
         if flags & CLONE_CHILD_CLEARTID != 0 {
             runtime.tasks.ensure(pid).ok_or(ENOMEM)?.clear_tid = options.child_tid;
         }
+        runtime.note_guest_cpu(pid, placement.cpu);
         runtime.resume_guest(pid, pcb).map_err(|_| EIO)?;
         runtime
             .managed_process_mut(pid)

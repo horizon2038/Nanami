@@ -40,6 +40,9 @@ static void check_self(uint64_t mask) {
         CHECK(get_mask(0) == mask);
         unsigned id = cpu();
         CHECK(id < 64 && (mask & (UINT64_C(1) << id)));
+        unsigned reported[] = {UINT32_MAX, UINT32_MAX, UINT32_MAX};
+        CHECK(!syscall(SYS_getcpu, reported, reported + 1, NULL));
+        CHECK(reported[0] == id && reported[1] == 0 && reported[2] == UINT32_MAX);
     }
 }
 
@@ -73,6 +76,8 @@ int main(int argc, char **argv) {
     CHECK(!sched_getaffinity(0, sizeof cpus, &cpus));
     printf("AFFINITY online=%ld available=%d\n", cores, CPU_COUNT(&cpus));
     CHECK(CPU_COUNT(&cpus) == cores);
+    CHECK(!syscall(SYS_getcpu, NULL, NULL, NULL));
+    CHECK(syscall(SYS_getcpu, (void *)1, NULL, NULL) == -1 && errno == EFAULT);
     check_self(all);
     uint64_t offline = UINT64_C(1) << cores;
     CHECK(syscall(SYS_sched_setaffinity, 0, sizeof offline, &offline) == -1 && errno == EINVAL);

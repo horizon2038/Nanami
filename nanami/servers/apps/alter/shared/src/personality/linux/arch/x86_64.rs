@@ -94,6 +94,7 @@ pub const SYS_SENDTO: Word = 44;
 pub const SYS_RECVFROM: Word = 45;
 pub const SYS_SENDMSG: Word = 46;
 pub const SYS_SENDMMSG: Word = 307;
+pub const SYS_GETCPU: Word = 309;
 pub const SYS_RECVMSG: Word = 47;
 pub const SYS_SHUTDOWN: Word = 48;
 pub const SYS_BIND: Word = 49;

@@ -39,6 +39,7 @@ mod source_stream;
 pub use source_stream::{request_memory_source_append, request_memory_source_begin, request_memory_source_stream_supported};
 pub use page_views::{request_mapping_release_views, request_process_read_views, request_process_write_views};
 pub mod service;
+pub mod supervised;
 mod version;
 
 pub use platform::{request_nanami_info_platform, NanamiPlatformInfo};
@@ -659,45 +660,22 @@ pub fn request_process_spawn_memory_fault_handler_suspended_with_permissions(
 /// leaves it stopped; repeating an already successful seal is a no-op.
 /// Its supervisor retains the PCB and Alpha retains all memory-management caps.
 pub fn request_process_seal_capabilities(pid: Word) -> Result<(), RequestError> {
-    let (status, _, _) = call_os_port(OS_REQUEST_PROCESS_SEAL_CAPABILITIES, pid, 0, 0, 0, 2)?;
-    if status != OS_RESPONSE_OK {
-        return Err(RequestError::Status(status));
-    }
-    Ok(())
+    supervised::seal(pid).map(|_| ())
 }
 
 /// Ask Alpha to consider local placement without disturbing a parked fault.
 pub fn request_process_prefer_supervisor(pid: Word) -> Result<(), RequestError> {
-    let (status, _, _) = call_os_port(OS_REQUEST_PROCESS_PREFER_SUPERVISOR, pid, 0, 0, 0, 5)?;
-    if status != OS_RESPONSE_OK {
-        return Err(RequestError::Status(status));
-    }
-    Ok(())
+    supervised::prefer_supervisor(pid).map(|_| ())
 }
 
 /// Placement hints never resume or suspend the target.
 pub fn request_process_burst_placement(pid: Word, local: bool) -> Result<bool, RequestError> {
-    let (status, active, _) = call_os_port(
-        nanami_uapi::os::OS_REQUEST_PROCESS_BURST_PLACEMENT, pid, Word::from(local), 0, 0, 5,
-    )?;
-    if status != OS_RESPONSE_OK {
-        return Err(RequestError::Status(status));
-    }
-    Ok(active == 1)
+    supervised::burst_placement(pid, local).map(|(active, _)| active)
 }
 
-/// Query a sealed guest's CPU set or change it while stopped. Alpha owns
-/// both the selected CPU and the mask inherited by new threads.
+/// Query a sealed guest's CPU set or change it while stopped.
 pub fn request_process_affinity(pid: Word, mask: Option<Word>) -> Result<Word, RequestError> {
-    if pid == 0 || mask == Some(0) { return Err(RequestError::InvalidArgument); }
-    let (status, effective, _) = call_os_port(
-        nanami_uapi::os::OS_REQUEST_PROCESS_AFFINITY, pid, mask.unwrap_or(0), 0, 0, 5,
-    )?;
-    if status != OS_RESPONSE_OK { return Err(RequestError::Status(status)); }
-    if effective == 0 || mask.is_some_and(|requested| effective & !requested != 0) {
-        return Err(RequestError::Protocol);
-    }
-    Ok(effective)
+    supervised::affinity(pid, mask).map(|(mask, _)| mask)
 }
 
 pub fn request_process_thread_create(
@@ -705,18 +683,7 @@ pub fn request_process_thread_create(
     pcb_destination_slot: Word,
     priority: Word,
 ) -> Result<Word, RequestError> {
-    let (status, pid, _) = call_os_port(
-        OS_REQUEST_PROCESS_THREAD_CREATE,
-        source_pid,
-        pcb_destination_slot,
-        priority,
-        0,
-        5,
-    )?;
-    if status != OS_RESPONSE_OK {
-        return Err(RequestError::Status(status));
-    }
-    Ok(pid)
+    supervised::thread_create(source_pid, pcb_destination_slot, priority).map(|(pid, _)| pid)
 }
 
 /// Snapshot the current VM, without opening or loading its executable again.
@@ -726,7 +693,7 @@ pub fn request_process_fork(
     pcb_destination_slot: Word,
     priority: Word,
 ) -> Result<Word, RequestError> {
-    request_process_fork_options(source_pid, pcb_destination_slot, priority, 0)
+    supervised::fork(source_pid, pcb_destination_slot, priority, false).map(|(pid, _)| pid)
 }
 
 /// Opt-in private COW (legacy function name). The supervisor must quiesce all
@@ -737,32 +704,7 @@ pub fn request_process_fork_shared_readonly(
     pcb_destination_slot: Word,
     priority: Word,
 ) -> Result<Word, RequestError> {
-    request_process_fork_options(
-        source_pid,
-        pcb_destination_slot,
-        priority,
-        OS_FORK_SHARE_READONLY,
-    )
-}
-
-fn request_process_fork_options(
-    source_pid: Word,
-    pcb_destination_slot: Word,
-    priority: Word,
-    options: Word,
-) -> Result<Word, RequestError> {
-    let (status, pid, _) = call_os_port(
-        OS_REQUEST_PROCESS_FORK,
-        source_pid,
-        pcb_destination_slot,
-        priority,
-        options,
-        5,
-    )?;
-    if status != OS_RESPONSE_OK {
-        return Err(RequestError::Status(status));
-    }
-    Ok(pid)
+    supervised::fork(source_pid, pcb_destination_slot, priority, true).map(|(pid, _)| pid)
 }
 
 /// Query is side-effect free. DETACH requires all tasks sharing the target VM

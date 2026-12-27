@@ -1282,6 +1282,7 @@ pub fn dispatch_syscall(
             // An explicit yield here would yield Alter, not the trapped thread.
             Ok(0)
         }
+        SYS_GETCPU => sys_getcpu(runtime, native_pid, context.args[0], context.args[1]),
         SYS_SCHED_SETAFFINITY => sys_sched_setaffinity(
             runtime,
             native_pid,

@@ -156,6 +156,7 @@ pub const SYS_SHMDT: Word = 197;
 pub const SYS_STATFS: Word = 43;
 pub const SYS_FSTATFS: Word = 44;
 pub const SYS_PRCTL: Word = 167;
+pub const SYS_GETCPU: Word = 168;
 pub const SYS_SETRESUID: Word = 147;
 pub const SYS_SETRESGID: Word = 149;
 pub const SYS_GETRESUID: Word = 148;

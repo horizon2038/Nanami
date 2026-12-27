@@ -332,6 +332,15 @@ mod native {
     }
 }
 
+// A burst callback borrows part of the task. Settle the CPU clocks only
+// after that borrow ends, and only when we actually asked for placement.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+fn burst_placement(pid: Word, local: bool, cpu: &mut Option<Word>) -> Option<bool> {
+    let (active, assigned) = nanami_runtime::supervised::burst_placement(pid, local).ok()?;
+    *cpu = assigned;
+    Some(active)
+}
+
 /// The UtD supervisor has completed the memory fault. Only a blocked,
 /// known task may move. A busy sibling keeps its own CPU. Do not revoke
 /// a local receiver or call Alpha for a solitary fault or private VM.
@@ -351,6 +360,7 @@ pub fn place_repaired_write(runtime: &mut Runtime, slot: usize, pid: Word, code:
     } else {
         None
     };
+    let mut cpu = None;
     burst.observe_fault(stamp, |local| {
         // Check for a competing lease only on the admission edge. Use
         // the maintained membership mask, never a second global lock.
@@ -360,9 +370,10 @@ pub fn place_repaired_write(runtime: &mut Runtime, slot: usize, pid: Word, code:
         }) {
             return None;
         }
-        nanami_runtime::request_process_burst_placement(pid, local).ok()
+        burst_placement(pid, local, &mut cpu)
     });
     runtime.managed[slot].burst = burst;
+    if cpu.is_some() { runtime.note_guest_cpu(pid, cpu); }
 }
 
 /// Repeated in-memory I/O and short mapping calls return straight to the
@@ -383,6 +394,7 @@ pub fn place(
     // one deferred large leaf per task for placement only. Even a matching
     // address says nothing about backing or ownership in a shared VM.
     let previous_leaf = core::mem::take(&mut task.deferred_leaf);
+    let mut cpu = None;
     if task.burst.starting() {
         // exec has just released the vfork parent. It cannot have issued
         // wait4 until the next turn through the event loop.
@@ -409,11 +421,12 @@ pub fn place(
                     && (p.tgid == parent || p.parent_pid == parent)));
         runtime.managed[slot].burst.startup_reply(stamp, waiting, |local|
             {
-                let reply = nanami_runtime::request_process_burst_placement(pid, local).ok();
+                let reply = burst_placement(pid, local, &mut cpu);
                 #[cfg(feature = "syscall-scope")]
                 runtime.syscall_scope.placement(number, true, local, reply);
                 reply
             });
+        if cpu.is_some() { runtime.note_guest_cpu(pid, cpu); }
         return;
     }
     let short = match *action {
@@ -482,11 +495,12 @@ pub fn place(
         && (number != SYS_MMAP || args[3] & LINUX_MAP_ANONYMOUS == 0)
         && task.vm_members.confirms_private(slot, table_len);
     task.burst.observe(stamp, private_setup, |local| {
-            let reply = nanami_runtime::request_process_burst_placement(pid, local).ok();
+            let reply = burst_placement(pid, local, &mut cpu);
             #[cfg(feature = "syscall-scope")]
             runtime.syscall_scope.placement(number, false, local, reply);
             reply
         });
+    if cpu.is_some() { runtime.note_guest_cpu(pid, cpu); }
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]

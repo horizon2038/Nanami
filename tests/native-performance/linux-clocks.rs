@@ -151,10 +151,6 @@ struct Runtime {
     graphics: [Graphics; 4],
 }
 pub type CapabilityResult = Result<(), ()>;
-struct SmpInfo { online_cores: Word }
-fn request_nanami_info_smp() -> Result<SmpInfo, ()> {
-    FAKE.with_borrow(|f| Ok(SmpInfo { online_cores: f.cores }))
-}
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/cpu_time.rs"]
 mod cpu_time;
 impl Runtime {
@@ -326,6 +322,13 @@ fn map_request_error(error: i32) -> i32 {
     error
 }
 
+mod supervised {
+    use super::*;
+    pub fn affinity(pid: Word, mask: Option<Word>) -> Result<(Word, Option<Word>), i32> {
+        let effective = request_process_affinity(pid, mask)?;
+        Ok((effective, Some(effective.trailing_zeros() as Word)))
+    }
+}
 fn request_process_affinity(pid: Word, mask: Option<Word>) -> Result<Word, i32> {
     FAKE.with_borrow_mut(|f| {
         f.mask_requests.push((pid, mask));
@@ -364,6 +367,12 @@ fn read_target_memory(_: &mut Runtime, _: Word, _: Word, _: Word) -> Result<(), 
         }
         Ok(())
     })
+}
+fn write_guest_u32(_: &mut Runtime, _: Word, target: Word, value: u32) -> Result<(), i32> {
+    if target < 4096 { return Err(EFAULT); }
+    // Test destinations are local u32s, or the explicit invalid address above.
+    unsafe { (target as *mut u32).write_unaligned(value); }
+    Ok(())
 }
 fn write_target_memory(_: &mut Runtime, pid: Word, target: Word, bytes: Word) -> Result<(), i32> {
     FAKE.with(|f| {
@@ -742,6 +751,9 @@ fn thread_cpu_clock_shares_only_runnable_intervals_and_does_not_double_resume() 
     let mut ts = [0u64; 2];
     let out = ts.as_mut_ptr() as Word;
     FAKE.with_borrow_mut(|f| { f.ticks = 5000; f.cores = 2; });
+    r.note_guest_cpu(1, Some(0));
+    r.note_guest_cpu(2, Some(0));
+    r.note_guest_cpu(3, Some(1));
     r.resume_guest(1, 1).unwrap();
     FAKE.with_borrow_mut(|f| f.ticks += 100);
     r.resume_guest(2, 2).unwrap();
@@ -752,18 +764,61 @@ fn thread_cpu_clock_shares_only_runnable_intervals_and_does_not_double_resume() 
     r.pause_guest(1);
     FAKE.with_borrow_mut(|f| f.ticks += 1100);
     assert_eq!(sys_clock_gettime(&mut r, 2, 3, out), Ok(0));
-    assert_eq!(scratch, [1, 300_000_000]);
+    assert_eq!(scratch, [1, 250_000_000]);
+    assert_eq!(sys_clock_gettime(&mut r, 3, 3, out), Ok(0));
+    assert_eq!(scratch, [1, 400_000_000]);
     assert_eq!(sys_clock_gettime(&mut r, 1, 3, out), Ok(0));
-    assert_eq!(scratch, [0, 300_000_000]);
+    assert_eq!(scratch, [0, 250_000_000]);
     r.resume_guest(1, 1).unwrap();
     FAKE.with_borrow_mut(|f| f.ticks += 30);
     assert_eq!(sys_clock_gettime(&mut r, 1, 3, out), Ok(0));
-    assert_eq!(scratch, [0, 320_000_000]);
+    assert_eq!(scratch, [0, 265_000_000]);
     assert_eq!(sys_clock_getres(&mut r, 2, 3, out), Ok(0));
     assert_eq!(scratch, [0, 1_000_000]);
     assert_eq!(sys_clock_getres(&mut r, 1, 3, 0), Ok(0));
     assert_eq!(sys_clock_gettime(&mut r, 99, 3, out), Err(ESRCH));
     assert_eq!(sys_clock_gettime(&mut r, 1, 3, 0), Err(EFAULT));
+}
+
+#[test]
+fn migration_settles_both_cores_at_one_boundary_and_keeps_parked_tasks_idle() {
+    let mut r = runtime(1_000_000_000);
+    for (pid, cpu) in [(1, 0), (2, 0), (3, 63)] {
+        r.note_guest_cpu(pid, Some(cpu));
+        r.resume_guest(pid, pid).unwrap();
+    }
+    FAKE.with_borrow_mut(|f| f.ticks = 100);
+    let reads = FAKE.with_borrow(|f| f.clock_reads);
+    r.note_guest_cpu(2, Some(63));
+    r.note_guest_cpu(2, Some(63));
+    assert_eq!(FAKE.with_borrow(|f| f.clock_reads), reads + 1);
+    FAKE.with_borrow_mut(|f| f.ticks = 300);
+    r.pause_guest(2);
+    r.note_guest_cpu(2, Some(0));
+    assert_eq!(r.thread_cpu_ns(1, 400, 1_000_000_000), Some(350));
+    assert_eq!(r.thread_cpu_ns(2, 400, 1_000_000_000), Some(150));
+    assert_eq!(r.thread_cpu_ns(3, 400, 1_000_000_000), Some(300));
+    assert_eq!(r.guest_cpu(2), Some(0));
+    assert_eq!(r.guest_cpu(3), Some(63));
+    assert_eq!(r.guest_cpu(4), None);
+}
+
+#[test]
+fn getcpu_reports_real_placement_and_single_node_in_optional_32_bit_outputs() {
+    let mut r = runtime(1_000_000_000);
+    let mut outputs = [u32::MAX; 3];
+    let cpu = outputs.as_mut_ptr() as Word;
+    assert_eq!(sys_getcpu(&mut r, 1, cpu, 0), Err(EOPNOTSUPP));
+    assert_eq!(sys_getcpu(&mut r, 1, 0, 0), Ok(0));
+    r.note_guest_cpu(1, Some(3));
+    assert_eq!(sys_getcpu(&mut r, 1, cpu, cpu + 4), Ok(0));
+    assert_eq!(outputs, [3, 0, u32::MAX]);
+    assert_eq!(sys_getcpu(&mut r, 1, 1, cpu + 8), Err(EFAULT));
+    assert_eq!(outputs, [3, 0, 0]);
+    assert_eq!(sys_getcpu(&mut r, 1, 0, 1), Err(EFAULT));
+    assert_eq!(sys_getcpu(&mut r, 1, 0, cpu), Ok(0));
+    assert_eq!(outputs, [0, 0, 0]);
+    FAKE.with_borrow(|f| assert!(f.mask_requests.is_empty()));
 }
 
 #[test]

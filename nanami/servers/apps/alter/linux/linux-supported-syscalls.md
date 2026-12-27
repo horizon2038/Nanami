@@ -708,7 +708,7 @@ See `tests/alter-linux/README.md` at the repository root for reproducible tests.
 `time` (x86_64), `gettimeofday`, `clock_gettime`, `clock_getres`, `nanosleep`, `clock_nanosleep`,
 `setitimer`, `rt_sigaction`,
 `rt_sigprocmask`, `rt_sigsuspend`, `sigaltstack`, `sched_yield`, `sched_getaffinity`,
-`sched_setaffinity`, and `futex`.
+`sched_setaffinity`, `getcpu`, and `futex`.
 
 Automatically placed Linux tasks can use all online Nanami CPUs (up to
 64). An explicitly fixed initial placement restricts the task to that
@@ -722,6 +722,11 @@ The raw `sched_getaffinity` syscall accepts a whole number of 64-bit
 words. It returns 8 and writes only the first word. The local receiver
 can reuse a confirmed mask for self. Updating a sibling revokes its
 receiver before changing the mask. A blocked sibling stays blocked.
+
+`getcpu` returns the calling task's current Nanami CPU and NUMA node 0.
+Both 32-bit outputs are optional. Alpha reports the selected CPU when
+it seals, creates or moves the task. The query needs no additional IPC
+to Alpha and leaves any legacy cache argument untouched.
 
 `sched_yield` (x86_64 24 / AArch64 124) returns zero through the existing fault
 reply, which resets the caller's quantum and enqueues it at the tail of its
@@ -746,11 +751,12 @@ retain the frequency query. See the [clock tests](../../../../../tests/native-pe
 counts intervals when the calling thread can run, starting at its first
 successful resume. Parked I/O, futex waits, sleeps and signal stops do not
 accrue time. The thread keeps its balance across exec. New threads start
-at zero. When more tasks are runnable than there are online cores, each
-receives the same fraction of the available core time. This clock only
-accounts for tasks managed by the same Alter supervisor. It cannot observe
-native scheduler preemption, actual placement, or time spent running other
-services. Do not use it for resource limits or utilization measurements.
+at zero. Each CPU divides its elapsed time among the runnable tasks
+assigned to it. A migration closes the old interval and opens the new
+one at the same timestamp. The estimate covers tasks managed by the
+same Alter supervisor. It cannot observe native scheduler preemption,
+priority differences or time spent running other services. Do not use
+it for resource limits or utilization measurements.
 `CLOCK_PROCESS_CPUTIME_ID` and exact CPU accounting remain unavailable.
 
 `clock_nanosleep` supports relative and absolute waits against `CLOCK_REALTIME`,

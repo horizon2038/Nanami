@@ -574,6 +574,14 @@ transfers to the supervisor CPU. Alpha selects an eligible CPU for each
 new child before its first resume, spreading consecutive children over
 the set even when the mask has gaps. The mask survives exec.
 
+Alpha uses the second detail word of successful seal, fork, thread,
+affinity and placement replies to return the current CPU. Thread creation
+also returns the source task's final CPU in case it just left temporary
+fork placement. Alter uses the same values for `getcpu` and the per-CPU
+share of runnable time credited to each thread. A legacy zero detail
+keeps the placement unknown. Alter then shares one clock among those
+tasks and declines requests for a specific CPU number.
+
 ### Temporary placement for synchronous Linux requests
 
 On x86_64 SMP, Alter can ask Alpha to move a supervised guest to the

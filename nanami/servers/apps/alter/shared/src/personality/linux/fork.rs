@@ -94,22 +94,18 @@ pub(super) fn sys_fork(
             quiescent = stamp();
             super::guest_views::invalidate(runtime, parent_pid);
             revoked = stamp();
-            nanami_runtime::request_process_fork_shared_readonly(
-                parent_pid,
-                pcb_slot,
-                priority,
-            )
-            .map_err(map_request_error)
+            nanami_runtime::supervised::fork(parent_pid, pcb_slot, priority, true)
+                .map_err(map_request_error)
         })
     } else {
         super::private_memory::with_vm_quiescence(runtime, parent_pid, || {
-            nanami_runtime::request_process_fork(parent_pid, pcb_slot, priority)
+            nanami_runtime::supervised::fork(parent_pid, pcb_slot, priority, false)
                 .map_err(map_request_error)
         })
     };
     let created_at = stamp();
-    let child_pid = match created {
-        Ok(pid) => pid,
+    let (child_pid, placement) = match created {
+        Ok(child) => child,
         Err(errno) => {
             nanami_runtime::println!(
                 "[alter/linux] fork failed stage=spawn image={} pcb_slot={} errno={}",
@@ -259,6 +255,7 @@ pub(super) fn sys_fork(
             }
         }
     }
+    runtime.note_guest_cpu(child_pid, placement.cpu);
     let mapped = stamp();
     if let Err(error) = fork_step(
         "resume child",

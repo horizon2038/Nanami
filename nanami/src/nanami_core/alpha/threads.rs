@@ -3,6 +3,16 @@
 use super::*;
 
 impl Alpha {
+    /// Piggyback the final CPU on the operation that establishes it.
+    /// Only called after the operation has checked the supervisor.
+    pub(super) fn placement_word(&self, pid: Word, source: Option<Word>) -> Word {
+        let cpu = |target| self.processes.find_entry_by_pid(target).map(|p| p.affinity);
+        nanami_uapi::os::TaskPlacement {
+            cpu: cpu(pid),
+            source_cpu: source.and_then(cpu),
+        }.encode()
+    }
+
     pub(super) fn handle_supervised_affinity(
         &mut self, request: OsRequestEvent,
     ) -> Result<Word, CapabilityError> {

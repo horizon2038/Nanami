@@ -789,6 +789,21 @@ fn placement_requires_a_run_and_releases_on_a_gap_or_different_call() {
 }
 
 #[test]
+fn a_mask_request_does_not_lose_an_outstanding_placement_return() {
+    let mut run = fault_route::Burst::new();
+    let mut hints = Vec::new();
+    for n in 0..8 {
+        run.observe(Some(n), false, |local| { hints.push(local); Some(local) });
+    }
+    run.affinity_changed();
+    run.observe(None, false, |local| { hints.push(local); None });
+    run.affinity_changed();
+    run.observe(None, false, |local| { hints.push(local); Some(false) });
+    run.observe(None, false, |_| unreachable!());
+    assert_eq!(hints, [true, false, false]);
+}
+
+#[test]
 fn a_private_placement_requires_an_exact_maintained_vm_mask() {
     let enabled = option_env!("NANAMI_VM_MEMBER_INDEX") != Some("0");
     for slot in [0, 63, 64, 127, 128, 191] {

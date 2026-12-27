@@ -30,8 +30,12 @@ fn task_mask(
     if stop {
         super::fault_peer::suspend(runtime, pid, pcb).map_err(|_| EIO)?;
     }
-    let result =
-        nanami_runtime::request_process_affinity(pid, requested).map_err(map_request_error);
+    let result = nanami_runtime::supervised::affinity(pid, requested)
+        .map_err(map_request_error)
+        .map(|(mask, cpu)| {
+            runtime.note_guest_cpu(pid, cpu);
+            mask
+        });
     // A transport error may conceal a successful move. Re-query on the next
     // read, and keep an unknown mask out of the local receiver.
     let task = &mut runtime.managed[index];
@@ -43,6 +47,24 @@ fn task_mask(
     if stop && a9n_abi::arch::process_control_block::resume(pcb).is_err() {
         let _ = nanami_runtime::request_process_kill(pid, 11);
         return Err(EIO);
+    }
+    result
+}
+
+pub(super) fn sys_getcpu(
+    runtime: &mut Runtime,
+    pid: Word,
+    cpu: Word,
+    node: Word,
+) -> Result<Word, i32> {
+    // Both outputs are optional unsigned ints. The guest has one NUMA node.
+    let mut result = Ok(0);
+    if cpu != 0 {
+        let current = runtime.guest_cpu(pid).ok_or(super::EOPNOTSUPP)?;
+        result = super::write_guest_u32(runtime, pid, cpu, current as u32).map(|()| 0);
+    }
+    if node != 0 {
+        super::write_guest_u32(runtime, pid, node, 0)?;
     }
     result
 }

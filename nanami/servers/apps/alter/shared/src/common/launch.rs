@@ -192,10 +192,13 @@ pub fn handle_spawn_linux(runtime: &mut Runtime, request: ServiceRequest) -> Rep
 
     match nanami_runtime::request_process_spawn_fault_handler_suspended(image_name, pcb_slot) {
         Ok(pid) => {
-            if let Err(status) = seal_guest_capabilities(pid) {
-                discard_spawned_process(pid);
-                return ReplyAction::Reply(status, 0, 0);
-            }
+            let cpu = match seal_guest_capabilities(pid) {
+                Ok(cpu) => cpu,
+                Err(status) => {
+                    discard_spawned_process(pid);
+                    return ReplyAction::Reply(status, 0, 0);
+                }
+            };
             let pcb = nanami_runtime::ipc::process_slot_descriptor(pcb_slot);
             let (stack_pointer, vdso) = match prepare_initial_stack(
                 runtime,
@@ -256,6 +259,7 @@ pub fn handle_spawn_linux(runtime: &mut Runtime, request: ServiceRequest) -> Rep
                 pid, info.graphics, info.framebuffer_size, info.render_only,
             );
             let _ = runtime.set_personality(pid, personality);
+            runtime.note_guest_cpu(pid, cpu);
             if runtime.resume_guest(pid, pcb).is_err() {
                 nanami_runtime::println!(
                     "[alter] spawn failed stage=resume image={} pid={} pcb={:#x}",
@@ -328,10 +332,13 @@ fn spawn_rootfs_linux_image(
         pcb_slot,
     ) {
         Ok((pid, initial_permissions)) => {
-            if let Err(status) = seal_guest_capabilities(pid) {
-                discard_spawned_process(pid);
-                return ReplyAction::Reply(status, 0, 0);
-            }
+            let cpu = match seal_guest_capabilities(pid) {
+                Ok(cpu) => cpu,
+                Err(status) => {
+                    discard_spawned_process(pid);
+                    return ReplyAction::Reply(status, 0, 0);
+                }
+            };
             let pcb = nanami_runtime::ipc::process_slot_descriptor(pcb_slot);
             let diagnostics = (request.arg3 & ALTER_LAUNCH_FLAG_DIAGNOSTICS) != 0;
             if let Some(interpreter) = interpreter.as_ref() {
@@ -412,6 +419,7 @@ fn spawn_rootfs_linux_image(
                 pid, info.graphics, info.framebuffer_size, info.render_only,
             );
             let _ = runtime.set_personality(pid, personality);
+            runtime.note_guest_cpu(pid, cpu);
             if let Some(context) = info.context.as_ref() {
                 let Some(process) = runtime.managed_process_mut(pid) else {
                     discard_spawned_process(pid);
@@ -480,8 +488,8 @@ fn discard_spawned_process(pid: Word) {
 
 // Both personalities execute unprivileged guest code, including
 // anonymous COW mappings that require a sealed, supervised process.
-fn seal_guest_capabilities(pid: Word) -> Result<(), Word> {
-    nanami_runtime::request_process_seal_capabilities(pid)
+fn seal_guest_capabilities(pid: Word) -> Result<Option<Word>, Word> {
+    nanami_runtime::supervised::seal(pid)
         .map_err(map_request_error_to_status)
 }
 

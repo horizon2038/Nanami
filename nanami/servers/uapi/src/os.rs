@@ -296,6 +296,27 @@ pub const OS_REQUEST_PROCESS_BURST_PLACEMENT: Word = 0x1045;
 /// the CPU set of the stopped task. The reply contains the effective mask.
 pub const OS_REQUEST_PROCESS_AFFINITY: Word = 0x1050;
 
+/// detail1 of a successful seal, placement, affinity, fork or thread
+/// creation reply. Creating a thread can also move the parent off the
+/// supervisor CPU. Zero in either byte means no placement was reported.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TaskPlacement {
+    pub cpu: Option<Word>,
+    pub source_cpu: Option<Word>,
+}
+
+impl TaskPlacement {
+    pub fn encode(self) -> Word {
+        let byte = |cpu: Option<Word>| cpu.filter(|&id| id < 64).map_or(0, |id| id + 1);
+        byte(self.cpu) | (byte(self.source_cpu) << 8)
+    }
+
+    pub fn decode(word: Word) -> Self {
+        let cpu = |byte: Word| byte.checked_sub(1).filter(|&id| id < 64);
+        Self { cpu: cpu(word & 255), source_cpu: cpu((word >> 8) & 255) }
+    }
+}
+
 /// Optional supervisor VM endpoint. BIND installs a badged local endpoint.
 /// GRANT reserves a checked empty range. PAGE never forwards or retries.
 /// Only an explicit OK with detail0=0 permits the ordinary Alpha path.
@@ -553,6 +574,19 @@ pub const NANAMI_INFO_OS_VERSION: Word = 7;
 /// Remaining heap backed by unused frame slots for the caller, and free
 /// physical memory, in bytes. Neither value reserves a contiguous run.
 pub const NANAMI_INFO_DMA_CAPACITY: Word = 8;
+
+#[cfg(test)]
+#[test]
+fn task_placement_preserves_cpu_zero_and_missing_legacy_details() {
+    assert_eq!(TaskPlacement::decode(0), TaskPlacement::default());
+    for cpu in [None, Some(0), Some(31), Some(63)] {
+        for source_cpu in [None, Some(0), Some(63)] {
+            let pair = TaskPlacement { cpu, source_cpu };
+            assert_eq!(TaskPlacement::decode(pair.encode()), pair);
+        }
+    }
+    assert_eq!(TaskPlacement::decode(0x41ff), TaskPlacement::default());
+}
 
 #[cfg(test)]
 mod irq_tests {

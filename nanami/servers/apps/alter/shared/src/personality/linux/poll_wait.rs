@@ -493,7 +493,9 @@ fn wake_readiness_targets(runtime: &mut Runtime, sources: Word, targets: UnixWak
                 if task.tgid == pid && runtime.fault_routes[index].get() != crate::state::FaultRoute::Local
                     && task.poll_locality.note(sources & wait.sources, expired, value)
                 {
-                    let _ = nanami_runtime::request_process_prefer_supervisor(pid);
+                    if let Ok(cpu) = nanami_runtime::supervised::prefer_supervisor(pid) {
+                        runtime.note_guest_cpu(pid, cpu);
+                    }
                 }
             }
             let _ = runtime.resume_guest(pid, pcb);

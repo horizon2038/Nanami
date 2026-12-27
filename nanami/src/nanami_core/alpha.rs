@@ -827,22 +827,28 @@ impl Alpha {
                 response_from_detail_result(self.handle_process_spawn_request(request))
             }
             nanami_uapi::os::OS_REQUEST_PROCESS_THREAD_CREATE => {
-                response_from_detail_result(self.handle_thread_create(request))
+                response_from_details_result(self.handle_thread_create(request)
+                    .map(|pid| (pid, self.placement_word(pid, Some(request.arg0)))))
             }
             nanami_uapi::os::OS_REQUEST_PROCESS_BURST_PLACEMENT => {
-                response_from_detail_result(self.handle_burst_placement(request))
+                response_from_details_result(self.handle_burst_placement(request)
+                    .map(|active| (active, self.placement_word(request.arg0, None))))
             }
             nanami_uapi::os::OS_REQUEST_PROCESS_AFFINITY => {
-                response_from_detail_result(self.handle_supervised_affinity(request))
+                response_from_details_result(self.handle_supervised_affinity(request)
+                    .map(|mask| (mask, self.placement_word(request.arg0, None))))
             }
             nanami_uapi::os::OS_REQUEST_PROCESS_PREFER_SUPERVISOR => {
-                response_from_status_result(self.handle_prefer_supervisor(request))
+                response_from_details_result(self.handle_prefer_supervisor(request)
+                    .map(|()| (0, self.placement_word(request.arg0, None))))
             }
             nanami_uapi::os::OS_REQUEST_PROCESS_FORK => {
-                response_from_detail_result(self.handle_raw_task_create(request, false))
+                response_from_details_result(self.handle_raw_task_create(request, false)
+                    .map(|pid| (pid, self.placement_word(pid, None))))
             }
             nanami_uapi::os::OS_REQUEST_PROCESS_SEAL_CAPABILITIES => {
-                response_from_status_result(self.handle_process_seal_capabilities(request))
+                response_from_details_result(self.handle_process_seal_capabilities(request)
+                    .map(|()| (0, self.placement_word(request.arg0, None))))
             }
             nanami_uapi::os::OS_REQUEST_PROCESS_PRIVATE_WRITE => {
                 response_from_detail_result(self.handle_process_private_write(request))

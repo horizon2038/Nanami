@@ -112,7 +112,11 @@ impl Burst {
     }
 
     pub fn affinity_changed(&mut self) {
-        *self = Self::Idle;
+        // A cold mask or a failed request can leave an existing temporary
+        // placement intact. Keep the pending return until Alpha confirms it.
+        if !matches!(self, Self::Local { .. } | Self::Loading { .. } | Self::FaultLocal { .. }) {
+            *self = Self::Idle;
+        }
     }
 
     // A vfork parent is runnable again after exec. It may start other

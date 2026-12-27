@@ -688,7 +688,7 @@ Build `sched-affinity.c` with
 Run it by path on x86-64 QEMU with 1 and 4 vCPUs, one socket, one thread
 per core and dense APIC IDs starting at zero. Run both isolated and UtD.
 Require `SCHED-AFFINITY-PASS` and matching online and available counts.
-The test compares CPUID with the effective mask after self and remote
+The test compares CPUID, raw getcpu and the effective mask after self and remote
 changes, fork, exec and thread creation. It also checks an offline CPU,
 a sparse mask and untouched bytes past the raw syscall's result.
 
@@ -1626,6 +1626,12 @@ its parent waits in pthread_join. The check distinguishes the active
 thread from the parked one. It does not require an exact scheduler
 counter. The native `linux-clocks` tests also exercise oversubscription,
 failed resumes, duplicate transitions and timer failure.
+
+Build `thread-clock-placement.c` with the same compiler flags. Run with
+one and four CPUs and require `THREAD-CLOCK-PLACEMENT-PASS`. Three workers
+spin for 400 ms each. On one CPU their clock deltas should sum to about
+400 ms. With more CPUs the two workers pinned to the first share about
+400 ms and the third worker on the last CPU receives about 400 ms.
 
 ## Chromium window and navigation
 

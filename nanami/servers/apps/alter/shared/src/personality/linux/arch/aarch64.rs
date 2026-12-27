@@ -176,6 +176,7 @@ pub const SYS_SYNC_FILE_RANGE: Word = 84;
 pub const SYS_MLOCK: Word = 228;
 pub const SYS_MUNLOCK: Word = 229;
 pub const SYS_MADVISE: Word = 233;
+pub const SYS_GET_MEMPOLICY: Word = 236;
 pub const SYS_ACCEPT4: Word = 242;
 pub const SYS_WAIT4: Word = 260;
 pub const SYS_PRLIMIT64: Word = 261;

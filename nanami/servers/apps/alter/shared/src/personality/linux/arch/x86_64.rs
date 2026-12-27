@@ -185,6 +185,7 @@ pub const SYS_EPOLL_CREATE1: Word = 291;
 pub const SYS_CLOCK_NANOSLEEP: Word = 230;
 pub const SYS_FADVISE64: Word = 221;
 pub const SYS_UTIMES: Word = 235;
+pub const SYS_GET_MEMPOLICY: Word = 239;
 pub const SYS_OPENAT: Word = 257;
 pub const SYS_MKDIRAT: Word = 258;
 pub const SYS_MKNODAT: Word = 259;

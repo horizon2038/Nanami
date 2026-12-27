@@ -1,6 +1,57 @@
 //! Memory advice never silently substitutes a hint for a content-changing call.
 use super::*;
 
+/// The guest has a single memory node, independent of the number of CPUs.
+/// No task or VMA has an explicit binding, so MPOL_DEFAULT has an empty
+/// mask. Only MPOL_F_MEMS_ALLOWED returns the set of usable nodes.
+pub(super) fn get_mempolicy(
+    runtime: &Runtime,
+    pid: Word,
+    [mode, mask, maxnode, address, flags, _]: [Word; 6],
+) -> Result<Word, i32> {
+    const NODE: Word = 1;
+    const ADDR: Word = 2;
+    const MEMS_ALLOWED: Word = 4;
+    const ADDR_NODE: Word = ADDR | NODE;
+    if mask != 0 && maxnode == 0 {
+        return Err(EINVAL);
+    }
+    match flags {
+        0 if address == 0 => {}
+        MEMS_ALLOWED => {}
+        ADDR | ADDR_NODE => {
+            let mapping = runtime.mapping_at(pid, address).ok_or(EFAULT)?;
+            if flags == ADDR_NODE && mapping.prot & LINUX_PROT_READ == 0 {
+                return Err(EFAULT);
+            }
+        }
+        // NODE alone requires an interleave policy.
+        _ => return Err(EINVAL),
+    }
+    if mode != 0 {
+        // Both MPOL_DEFAULT and the only node number are zero.
+        copyout_owned(runtime, pid, mode, &0i32.to_ne_bytes())?;
+    }
+    if mask != 0 {
+        // Linux rounds maxnode - 1 bits up to native words and limits
+        // copyout to one page. Never size an allocation from guest input.
+        let bytes = (maxnode - 1).div_ceil(Word::BITS as usize) * size_of::<Word>();
+        if bytes > LINUX_PAGE_SIZE {
+            return Err(EINVAL);
+        }
+        if bytes != 0 {
+            static NODES: [u8; LINUX_PAGE_SIZE + 1] = {
+                let mut nodes = [0; LINUX_PAGE_SIZE + 1];
+                nodes[0] = 1;
+                nodes
+            };
+            let offset = usize::from(flags != MEMS_ALLOWED);
+            copyout_owned(runtime, pid, mask, &NODES[offset..offset + bytes])?;
+        }
+    }
+    Ok(0)
+}
+
 pub(super) fn advise(runtime: &Runtime, pid: Word, address: Word, bytes: Word, advice: Word)
     -> Result<Word, i32>
 {

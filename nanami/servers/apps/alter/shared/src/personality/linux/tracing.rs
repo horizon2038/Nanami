@@ -217,6 +217,7 @@ pub(super) fn trace_critical_action(
 pub(super) fn syscall_arg_count(number: Word) -> usize {
     match number {
         super::SYS_GETRUSAGE => return 2,
+        super::SYS_GET_MEMPOLICY => return 5,
         super::SYS_SCHED_GETSCHEDULER | super::SYS_SCHED_GET_PRIORITY_MAX
         | super::SYS_SCHED_GET_PRIORITY_MIN => return 1,
         super::SYS_SCHED_SETPARAM | super::SYS_SCHED_GETPARAM => return 2,
@@ -348,6 +349,7 @@ pub(super) fn syscall_arg_count(number: Word) -> usize {
 pub(super) fn syscall_name(number: Word) -> &'static [u8] {
     match number {
         super::SYS_GETRUSAGE => return b"getrusage",
+        super::SYS_GET_MEMPOLICY => return b"get_mempolicy",
         SYS_TIMER_CREATE => return b"timer_create",
         SYS_TIMER_SETTIME => return b"timer_settime",
         SYS_TIMER_GETTIME => return b"timer_gettime",

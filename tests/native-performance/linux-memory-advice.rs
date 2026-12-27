@@ -111,6 +111,49 @@ fn copyout_owned(_: &Runtime, _: Word, destination: Word, bytes: &[u8]) -> Resul
 mod production;
 
 #[test]
+fn mempolicy_reports_node_zero_only_in_the_allowed_set() {
+    let runtime = Runtime::new(1);
+    let mut mode = -1i32;
+    let mut mask = [Word::MAX; 3];
+    let policy = (&mut mode as *mut i32) as Word;
+    let nodes = mask.as_mut_ptr() as Word;
+    for (flags, addr, expected) in [(0, 0, 0), (2, BASE, 0), (3, BASE + 5, 0), (4, 0, 1)] {
+        mode = -1;
+        mask.fill(Word::MAX);
+        assert_eq!(
+            production::get_mempolicy(&runtime, 7, [policy, nodes, 128, addr, flags, 0]),
+            Ok(0)
+        );
+        assert_eq!(mode, 0);
+        assert_eq!(mask, [expected, 0, Word::MAX]);
+    }
+    mask.fill(Word::MAX);
+    assert_eq!(production::get_mempolicy(&runtime, 7, [0, nodes, 65, 0, 4, 0]), Ok(0));
+    assert_eq!(mask, [1, Word::MAX, Word::MAX]);
+    assert_eq!(production::get_mempolicy(&runtime, 7, [0, 0, 0, 0, 0, 0]), Ok(0));
+}
+
+#[test]
+fn mempolicy_checks_flags_mapping_permissions_and_copyout_bounds() {
+    let mut runtime = Runtime::new(1);
+    runtime.mappings[0].prot = 0;
+    let query = |mode, mask, bits, addr, flags| {
+        production::get_mempolicy(&runtime, 7, [mode, mask, bits, addr, flags, 0])
+    };
+    for flags in [0, 1, 5, 6, 7, 8, Word::MAX] {
+        assert_eq!(query(0, 0, 0, BASE, flags), Err(EINVAL));
+    }
+    assert_eq!(query(0, 0, 0, 0, 1), Err(EINVAL));
+    assert_eq!(query(0, 0, 0, BASE, 2), Ok(0));
+    assert_eq!(query(0, 0, 0, BASE, 3), Err(EFAULT));
+    assert_eq!(query(0, 0, 0, BASE - 1, 2), Err(EFAULT));
+    assert_eq!(query(0, 1, 0, 0, 4), Err(EINVAL));
+    assert_eq!(query(0, 1, Word::MAX, 0, 4), Err(EINVAL));
+    assert_eq!(query(0, 1, 64, 0, 4), Err(EFAULT));
+    assert_eq!(query(1, 0, 0, 0, 0), Err(EFAULT));
+}
+
+#[test]
 fn dontneed_zeroes_only_the_rounded_range_and_keeps_all_permissions() {
     for prot in 0..8 {
         let mut runtime = Runtime::new(8);

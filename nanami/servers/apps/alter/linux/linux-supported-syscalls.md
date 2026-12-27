@@ -479,6 +479,11 @@ reservation alone does not. Inspection does not allocate or populate target
 pages. The bitmap describes backing held by Alpha, not unrelated VFS cache
 pages which have not been attached to the process.
 
+`get_mempolicy` exposes one NUMA node (0) even on SMP guests. The default
+task and address policies have an empty mask. `MPOL_F_MEMS_ALLOWED` returns
+bit 0, and `MPOL_F_ADDR | MPOL_F_NODE` returns node 0 for readable mappings.
+The query does not set a placement policy or migrate pages.
+
 `sync_file_range` validates Linux ranges/flags and forwards regular-file data
 writeback through POSIX/VFS to ext2. Only dirty data blocks in the page-rounded
 range are submitted; holes, metadata and unchanged already-submitted blocks

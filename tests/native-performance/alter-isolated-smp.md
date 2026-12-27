@@ -132,6 +132,41 @@ printed nanoseconds by 2,048 and take the median of the seven samples
 after two unreported warmups. Require `EPOLL-UNIX-NOTIFY-PASS` for
 delivery, one-shot rearming and hangup checks.
 
+## First writes by several threads
+
+Each worker wrote one byte on each selected page of its own 2 MiB slice
+of the same private anonymous mapping. In `dbf5df6d` the last faulting
+thread replaced the previous writer's position. An adjacent store from
+the first thread could then trigger another single-page operation,
+including another stop and resume of active VM peers. In `e07b3f46` a
+fixed table tracks 16 recent writers by task ID and VM group. Collisions
+discard hints. Alpha still checks ownership and backing. The same VM
+barrier applies to single pages and batches.
+
+The table gives elapsed milliseconds for the entire group, including
+two barriers. Run [anonymous-parallel.c](../alter-linux/anonymous-parallel.c)
+with no arguments in a fresh console. For each row take the middle of
+the three per-boot medians. For four vCPUs boot order was old, new, new,
+old, old, new. On one vCPU the order was new, old, old, new, new, old.
+
+| Access pattern | 1 vCPU before → after | 4 vCPUs before → after |
+| --- | ---: | ---: |
+| One writer, sequential | 1.338 → 1.412 | 1.461 → 1.458 |
+| Four writers, sequential | 24.590 → 5.600 | 45.732 → 7.123 |
+| Four writers, two in reverse | 24.460 → 5.488 | 49.724 → 7.083 |
+| Four writers, every 16th page | 1.805 → 1.874 | 5.419 → 6.592 |
+
+For the four forward writers on four vCPUs the individual medians were
+46.218 / 45.716 / 45.732 and 7.145 / 7.043 / 7.123 ms. The 6.42×
+improvement compares two versions on the same four vCPUs. With both
+versions, four threads on one vCPU finished this fault-heavy workload
+sooner than four threads on four vCPUs.
+
+Sparse writes cannot use the adjacent-page batch. Their four-vCPU
+medians were 5.605 / 5.360 / 5.419 and 6.634 / 4.918 / 6.592 ms.
+The second group varied more and the median rose by 22%. The sparse
+test ran last, after all three dense patterns.
+
 ## Reproduction
 
 The host was a four-core Intel N150 without SMT running Linux

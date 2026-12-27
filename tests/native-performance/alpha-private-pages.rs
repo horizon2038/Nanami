@@ -3937,9 +3937,9 @@ fn unaligned_transfer_resolves_each_page_without_repeated_frame_searches() {
 
 #[test]
 fn transfer_cursors_preserve_memmove_for_both_directions_and_page_offsets() {
-    for source_offset in [0, 1, 13, PAGE_SIZE - 1, PAGE_SIZE + 17] {
-        for destination_offset in [0, 1, 53, PAGE_SIZE - 1, PAGE_SIZE + 37] {
-            for bytes in [0, 1, 37, PAGE_SIZE - 3, PAGE_SIZE + 53, 3 * PAGE_SIZE + 101] {
+    for source_offset in [0, 1, 4, 13, PAGE_SIZE - 1, PAGE_SIZE + 17] {
+        for destination_offset in [0, 1, 4, 53, PAGE_SIZE - 1, PAGE_SIZE + 4, PAGE_SIZE + 37] {
+            for bytes in [0, 1, 4, 37, PAGE_SIZE - 3, PAGE_SIZE + 53, 3 * PAGE_SIZE + 101] {
                 let mut a = Alpha::new();
                 let source = a.source(8 * PAGE_SIZE);
                 let mut expected = transfer_bytes(&a, 1, source.address, 8 * PAGE_SIZE);

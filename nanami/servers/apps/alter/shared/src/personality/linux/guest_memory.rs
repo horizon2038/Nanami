@@ -547,7 +547,7 @@ pub(super) fn write_u32_to_target(
     user_ptr: Word,
     value: u32,
 ) -> Result<(), i32> {
-    copyout_owned(runtime, pid, user_ptr, &value.to_ne_bytes())
+    copyout_owned(runtime, pid, user_ptr, &records::WordBuffer(value.to_ne_bytes()).0)
 }
 
 pub(super) fn write_guest_u32(
@@ -559,7 +559,7 @@ pub(super) fn write_guest_u32(
     if user_ptr == 0 {
         return Err(EFAULT);
     }
-    copyout_owned(runtime, pid, user_ptr, &value.to_ne_bytes())
+    write_u32_to_target(runtime, pid, user_ptr, value)
 }
 
 pub(super) fn write_guest_u64(

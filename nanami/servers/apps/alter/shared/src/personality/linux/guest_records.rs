@@ -4,15 +4,20 @@
 use super::{copyin_owned, copyout_owned, Runtime, Word};
 use core::mem::{size_of, MaybeUninit};
 
+// Keep the supervisor end of a scalar transfer aligned so the checked
+// Alpha path can also copy a futex word in one load and one store.
+#[repr(align(4))]
+pub(super) struct WordBuffer<T>(pub(super) T);
+
 pub(crate) fn read_guest_bytes<const N: usize>(
     runtime: &mut Runtime,
     pid: Word,
     address: Word,
 ) -> Result<[u8; N], i32> {
-    let mut bytes = [MaybeUninit::uninit(); N];
-    copyin_owned(runtime, pid, address, &mut bytes)?;
+    let mut bytes = WordBuffer([MaybeUninit::uninit(); N]);
+    copyin_owned(runtime, pid, address, &mut bytes.0)?;
     // The copy contract initializes the complete destination on success.
-    Ok(bytes.map(|b| unsafe { b.assume_init() }))
+    Ok(bytes.0.map(|b| unsafe { b.assume_init() }))
 }
 
 pub(crate) fn read_guest_u32(runtime: &mut Runtime, pid: Word, address: Word) -> Result<u32, i32> {

@@ -356,6 +356,27 @@ fn runtime(buffer: &mut [u8]) -> Runtime {
 }
 
 #[test]
+fn checked_word_buffers_preserve_alignment_at_each_guest_offset() {
+    let mut scratch = [0; 16];
+    let mut r = runtime(&mut scratch);
+    let mut guest = 0u64;
+    let base = (&mut guest as *mut u64) as Word;
+    for offset in [0, 4] {
+        let address = base + offset;
+        write_guest_u32(&mut r, 1, address, 0xff00_00ff).unwrap();
+        assert_eq!(read_guest_u32(&mut r, 1, address), Ok(0xff00_00ff));
+    }
+    TRANSPORT.with_borrow(|transport| {
+        assert_eq!(transport.calls.len(), 4);
+        for (i, &(write, pid, target, local, bytes)) in transport.calls.iter().enumerate() {
+            assert_eq!((write, pid, target, bytes), (i % 2 == 0, 1, base + 4 * (i / 2), 4));
+            assert_eq!(local & 3, 0);
+        }
+    });
+    assert_eq!(guest, 0xff00_00ff_ff00_00ff);
+}
+
+#[test]
 fn anonymous_copy_repairs_retry_only_pure_copies_after_the_write_barrier_returns() {
     let mut scratch = [0; 64];
     let source = [42u8; 16];

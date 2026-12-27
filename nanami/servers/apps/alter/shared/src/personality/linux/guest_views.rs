@@ -154,6 +154,13 @@ impl Effects for NativeEffects<false> {
         let output = destination.as_mut_ptr() as *mut u8;
         let mut copied = 0;
         unsafe {
+            // Futex comparisons sample one aligned word even when the
+            // guest address is four bytes past an eight-byte boundary.
+            if destination.len() == 4 && source & 3 == 0 {
+                let value = (source as *const u32).read_volatile();
+                output.cast::<u32>().write_unaligned(value);
+                return;
+            }
             while copied < destination.len() && (source + copied) & 7 != 0 {
                 output
                     .add(copied)
@@ -198,6 +205,12 @@ impl WriteEffects for NativeEffects<true> {
         let destination = local + offset;
         let mut copied = 0;
         unsafe {
+            // Publish aligned results such as clear_child_tid in one store.
+            if source.len() == 4 && destination & 3 == 0 {
+                let value = source.as_ptr().cast::<u32>().read_unaligned();
+                (destination as *mut u32).write_volatile(value);
+                return;
+            }
             while copied < source.len() && (destination + copied) & 7 != 0 {
                 core::ptr::write_volatile((destination + copied) as *mut u8, source[copied]);
                 copied += 1;

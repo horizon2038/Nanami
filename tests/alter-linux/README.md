@@ -1794,6 +1794,29 @@ two operations with `EACCES` and allows a different wake count. Both
 peers must observe the new policy on the very next call. Require
 `RECEIVER-SYNC-PASS` on one and four CPUs.
 
+### Aligned word access
+
+Build `futex-word.c` with the same flags. Run it on a single NUMA node
+numbered zero with one and four CPUs. On multiple CPUs it puts the
+caller and its peer on different CPUs. On one CPU the peer yields every
+256 iterations. Each subtest checks 8,192 operations at offset 0 or 4
+within a cache line. Require `mismatch=0` on all four lines and
+`FUTEX-WORD-PASS`.
+
+- A writer alternates between `0x000000ff` and `0xff000000`. A private
+  futex wait for zero with a zero timeout must return `EAGAIN` every
+  time. A timeout means the comparison observed an impossible zero.
+- The caller alternates between storing `UINT32_MAX` and requesting
+  NUMA node zero through `getcpu`. The reader counts observations of
+  any other value. A single store can produce multiple observations.
+
+Run a second build with `NANAMI_GUEST_READ_VIEWS=0` and
+`NANAMI_GUEST_WRITE_VIEWS=0` to exercise the checked Alpha copy path.
+On the previous four-vCPU disk (`4f25a81d`), the default test saw 175
+timeouts in 16,384 waits and 9,601 partial values during 16,384 stores.
+On the updated disk both counts were zero. The counts depend on
+interleaving and serve as a regression check.
+
 ## Thread CPU clock
 
 Build `thread-clock.c` with `cc -O2 -Wall -Wextra -Werror -pthread`.

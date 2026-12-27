@@ -72,23 +72,24 @@ impl Alpha {
             };
             let src_temp_va = self.map_process_transfer_frame(source_pid, src_frame, None)?;
 
-            if src_frame == dst_frame {
-                unsafe {
-                    ptr::copy(
-                        (src_temp_va + src_offset) as *const u8,
-                        (src_temp_va + dst_offset) as *mut u8,
-                        chunk,
-                    );
-                }
+            let dst_temp_va = if src_frame == dst_frame {
+                src_temp_va
             } else {
-                let dst_temp_va =
-                    self.map_process_transfer_frame(destination_pid, dst_frame, Some(src_temp_va))?;
-                unsafe {
-                    ptr::copy_nonoverlapping(
-                        (src_temp_va + src_offset) as *const u8,
-                        (dst_temp_va + dst_offset) as *mut u8,
-                        chunk,
-                    );
+                self.map_process_transfer_frame(destination_pid, dst_frame, Some(src_temp_va))?
+            };
+            let from = (src_temp_va + src_offset) as *const u8;
+            let to = (dst_temp_va + dst_offset) as *mut u8;
+            unsafe {
+                // A checked four-byte futex access must remain a single word
+                // even when no guest view is available. Aligned words cannot
+                // cross a page. Read before writing, including aliased pages.
+                if size_bytes == 4 && chunk == 4 && (from as usize | to as usize) & 3 == 0 {
+                    let value = from.cast::<u32>().read_volatile();
+                    to.cast::<u32>().write_volatile(value);
+                } else if src_frame == dst_frame {
+                    ptr::copy(from, to, chunk);
+                } else {
+                    ptr::copy_nonoverlapping(from, to, chunk);
                 }
             }
             copied += chunk;

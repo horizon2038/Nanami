@@ -129,6 +129,12 @@ Surf can load a website directly with `surf https://example.com`. Starting
 needs `dmenu` and `xprop` (`apt install suckless-tools x11-utils`); these are
 optional and are not added to the default image.
 
+Chromium's child processes need working executable links, thread counts,
+route dumps and a thread CPU clock. Use an updated Alter binary for those
+interfaces. The Debian desktop runs as root, which Chromium rejects by
+default. The [isolated local-page test](../../tests/alter-linux/README.md#chromium-window-and-navigation)
+documents the current limits. The image does not disable Chromium's sandbox.
+
 The default bootstrap includes Debian's `trixie-security` source. Run
 `apt-get update` before installing Surf so APT can select matching WebKitGTK
 and JavaScriptCore updates. On the software-only Xorg profile, WebKitGTK

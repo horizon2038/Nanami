@@ -1610,6 +1610,38 @@ thread from the parked one. It does not require an exact scheduler
 counter. The native `linux-clocks` tests also exercise oversubscription,
 failed resumes, duplicate transitions and timer failure.
 
+## Chromium window and navigation
+
+Start `python3 tests/alter-linux/serve-surf-performance.py` on the KVM host.
+Build the X11 observer with `cc -O2 -Wall -Wextra -Werror chromium-interactive.c
+-o chromium-interactive -lX11 -lXtst` and copy it into a disposable Debian
+desktop guest. The observer never starts Chromium or changes its settings.
+It looks for a Chromium window at 100% zoom with the fixture title and
+visible blue SVG, clicks the link and checks the same window for the new
+title and purple SVG. It then asks the window manager client to close.
+The display must be unobstructed and large enough for the whole window.
+Check both `CHROMIUM-INTERACTIVE-PASS` and the browser's exit status.
+
+The current Debian profile runs as root. Stock Chromium refuses a normal
+root launch. For the root-only compatibility test, use a fresh VM with
+network access restricted to the trusted local fixture and no personal
+data. The following test disables Chromium's sandbox for this invocation.
+Do not use it for general browsing or put these flags in a desktop launcher.
+
+```sh
+chromium --user-data-dir=/tmp/chromium-test --no-first-run \
+    --disable-background-networking --disable-component-update --disable-sync \
+    --disable-default-apps --no-default-browser-check --no-sandbox \
+    http://10.0.2.2:18086/latency &
+browser=$!
+./chromium-interactive && wait "$browser"
+```
+
+Debian Chromium 156.0.8078.159 passed this check on four KVM vCPUs at
+1920×1080 with VirtIO Venus. The browser still logged missing udev,
+cache and GL sync facilities. A passing page test does not establish
+sandbox support, profile persistence or GPU acceleration for every layer.
+
 ## time(2), clock_nanosleep and ncurses regression (2026-10-15)
 
 The x86_64 `time` syscall (201) returns Unix seconds and optionally stores the

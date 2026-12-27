@@ -1,7 +1,6 @@
 use super::{
-    bounded_len, current_virtual_node, is_linux_virtual_path, map_create_request_error,
-    map_link_request_error, map_request_error, map_remove_request_error, move_shm_bytes,
-    posix, read_c_string, reject_virtual_fs_mutation, translate_guest_path_at,
+    bounded_len, map_create_request_error, map_link_request_error, map_remove_request_error,
+    move_shm_bytes, posix, read_c_string, reject_virtual_fs_mutation, translate_guest_path_at,
     translate_guest_path_for_vfs, write_target_memory, Runtime, Word, EFAULT, EINVAL,
     ENOSYS, ERANGE, ESRCH, LINUX_AT_REMOVEDIR, LINUX_AT_SYMLINK_FOLLOW,
     LINUX_SECOND_PATH_OFFSET, LINUX_S_IFBLK, LINUX_S_IFCHR, LINUX_S_IFMT,

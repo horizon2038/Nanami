@@ -535,14 +535,26 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
 
         def check_memory_retry(text):
             oom = re.search(r"Observer device OOM after [1-4] allocations of ([1-9]\d*) bytes", text)
-            if not oom:
-                raise RuntimeError("Guest did not report persistent device memory exhaustion")
-            rejected = list(re.finditer(
-                rf"vkAllocateMemory ctx=(\d+) id=(\d+) bytes={oom[1]} type=(\d+) import=0 result=-2\b",
-                text))
-            if (len(rejected) != 2 or rejected[0].groups() != rejected[1].groups()
-                    or rejected[1].end() > oom.start()):
-                raise RuntimeError("Expected one retry of the same rejected private allocation")
+            bound = re.search(r"Observer bound image with 1921024 bytes after device OOM", text)
+            if not oom or not bound or oom.end() > bound.start():
+                raise RuntimeError("Guest did not report device exhaustion followed by a new image bind")
+
+            def pair(size, report):
+                rejected = list(re.finditer(
+                    rf"vkAllocateMemory ctx=(\d+) id=(\d+) bytes={size} type=(\d+) import=0 result=-2\b",
+                    text))
+                if (len(rejected) != 2 or rejected[0].groups() != rejected[1].groups()
+                        or rejected[1].end() > report.start()):
+                    raise RuntimeError(f"Expected one retry of the rejected {size}-byte private allocation")
+                return rejected
+
+            # The console buffers the two guest messages. The renderer
+            # records both failures while the guest command is running.
+            large = pair(oom[1], oom)
+            small = pair(1921024, bound)
+            if (large[1].end() > small[0].start() or large[0][1] != small[0][1]
+                    or large[0][3] != small[0][3]):
+                raise RuntimeError("Expected the image allocation on the same context and memory type")
 
         def check_observer():
             if args.intel_observer:

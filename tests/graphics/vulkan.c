@@ -66,6 +66,54 @@ static VkDeviceMemory allocate(VkMemoryRequirements req, VkMemoryPropertyFlags r
     return allocation;
 }
 
+// Fill the space left by the large requests with the page-rounded size
+// of a 1,920,000-byte Zink allocation. Releasing one large allocation
+// must allow a new image bind on the same device and memory type.
+static void image_under_pressure(uint32_t type, VkDeviceMemory release) {
+    enum { IMAGE_BYTES = (800 * 600 * 4 + 4095) & ~4095, LIMIT = (128 << 20) / IMAGE_BYTES + 1 };
+    VkImage image;
+    VkImageCreateInfo image_info = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_B8G8R8A8_UNORM,
+        .extent = {800, 600, 1}, .mipLevels = 1, .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_LINEAR,
+        .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    VK(vkCreateImage(device, &image_info, NULL, &image));
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(device, image, &req);
+    if (req.size > IMAGE_BYTES || !(req.memoryTypeBits & (1u << type))) {
+        fprintf(stderr, "Linear image requires %" PRIu64 " bytes, memory mask %#x\n",
+                req.size, req.memoryTypeBits);
+        exit(EXIT_FAILURE);
+    }
+    VkMemoryAllocateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = IMAGE_BYTES, .memoryTypeIndex = type,
+    };
+    VkDeviceMemory live[LIMIT];
+    unsigned count = 0;
+    while (count < LIMIT) {
+        VkResult result = vkAllocateMemory(device, &info, NULL, &live[count]);
+        if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY) break;
+        VK(result);
+        ++count;
+    }
+    if (count == LIMIT) {
+        fprintf(stderr, "Expected device OOM for %u bytes\n", (unsigned)IMAGE_BYTES);
+        exit(EXIT_FAILURE);
+    }
+    vkFreeMemory(device, release, NULL);
+    VkDeviceMemory recovered;
+    VK(vkAllocateMemory(device, &info, NULL, &recovered));
+    VK(vkBindImageMemory(device, image, recovered, 0));
+    printf("Observer bound image with %u bytes after device OOM\n", (unsigned)IMAGE_BYTES);
+    vkDestroyImage(device, image, NULL);
+    vkFreeMemory(device, recovered, NULL);
+    while (count) vkFreeMemory(device, live[--count], NULL);
+}
+
 // Exercise the bounded Intel observer heap with individually valid requests.
 // The caller continues through buffer and image binds on this same device.
 static void allocation_pressure(void) {
@@ -92,6 +140,7 @@ static void allocation_pressure(void) {
         exit(EXIT_FAILURE);
     }
     printf("Observer device OOM after %u allocations of %" PRIu64 " bytes\n", count, info.allocationSize);
+    image_under_pressure(type, live[--count]);
     while (count) vkFreeMemory(device, live[--count], NULL);
 }
 

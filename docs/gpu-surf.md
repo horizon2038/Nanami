@@ -149,16 +149,28 @@ distinguishes a recoverable failure from a successful allocation.
 
 The Debian console [negative control](gpu-linux-kvm.md#private-intel-memory-sharing-on-debian)
 caps the resident Intel pool at 128 MiB and runs
-`vk-check venus-intel future --pressure`. The guest checks for a
-successful allocation followed by `VK_ERROR_OUT_OF_DEVICE_MEMORY`,
-frees the objects and submits work on the same device. The host
-checks that the renderer rejected the same context, object, size and
-memory type exactly twice before the guest reported exhaustion.
-The observer must still fail the pixel check because it never executes
-GPU commands. With one and four vCPUs, ANV rejected the fifth 16 MiB
-request and HasVK rejected the fourth 32 MiB request. Both returned
-to zero live pages after the last producer exited. Desktop probes and
-physical boots keep the full calculated budget.
+`vk-check venus-intel future --pressure`. The guest requests a quarter
+of the advertised heap at a time until it gets
+`VK_ERROR_OUT_OF_DEVICE_MEMORY`. It then fills any remaining space
+with 1,921,024-byte allocations on the same memory type until that
+size also fails. Releasing one large allocation must allow another
+1,921,024-byte allocation and a bind to a linear 800×600 BGRA image.
+The guest checks the image size and memory type before attempting the
+bind. The dimensions reproduce the requested byte count. The original
+Zink log did not record the image geometry.
+
+For each size the host requires exactly two rejections with the same
+context, object ID and memory type. The guest then submits work on the
+same device. The observer must still fail the pixel check because it
+never executes GPU commands. Only the observer uses the 128 MiB cap.
+Desktop probes and physical boots keep the full calculated budget.
+
+With both one and four KVM vCPUs, ANV rejected the fifth 16 MiB
+request and HasVK rejected the fourth 32 MiB request. All four runs
+then rejected the page-rounded Zink size twice, accepted the new image
+bind after the release and returned to zero live pages at teardown.
+The peak number of live 4 KiB pages was 16,885 for ANV and 32,142 for
+HasVK, against an observer budget of 32,768 pages.
 
 ## Repeated keys during successful allocations
 

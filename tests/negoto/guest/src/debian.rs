@@ -49,6 +49,7 @@ pub fn negative(console: &Console, timer: Word, broadwell: bool) {
     let text = String::from_utf8_lossy(&output);
     nanami_runtime::println!("[debian.observer] {}", text);
     assert!(text.contains("Observer device OOM after "));
+    assert!(text.contains("Observer bound image with 1921024 bytes after device OOM"));
     assert!(text.contains("fence pending before host signal"));
     rejected_vulkan(&text, broadwell);
     // Zink also uses timeline semaphore feedback. This no-execution

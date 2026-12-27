@@ -180,14 +180,25 @@ class LaunchObservationTests(unittest.TestCase):
     def test_observer_requires_one_matching_retry_before_reporting_device_oom(self):
         check = self.runner_function("check_memory_retry", re=re)
         reject = "vkAllocateMemory ctx=5 id=10 bytes=16777216 type=0 import=0 result=-2\n"
+        small = reject.replace("16777216", "1921024").replace("id=10", "id=12")
         guest = "Observer device OOM after 4 allocations of 16777216 bytes\n"
-        check(reject * 2 + guest)
-        for text in [reject * 2, reject + guest, reject * 3 + guest, reject + guest + reject]:
+        bound = "Observer bound image with 1921024 bytes after device OOM\n"
+        check(reject * 2 + small * 2 + guest + bound)
+        for text in [reject * 2 + small * 2 + guest, reject * 2 + small * 2 + bound,
+                     reject * 2 + guest + bound, reject + small * 2 + guest + bound,
+                     small * 2 + reject * 2 + guest + bound,
+                     reject * 2 + small + guest + bound, reject * 2 + small * 3 + guest + bound,
+                     reject * 3 + small * 2 + guest + bound, reject * 2 + small + guest + bound + small,
+                     reject * 2 + small.replace("ctx=5", "ctx=4") * 2 + guest + bound,
+                     reject * 2 + small.replace("type=0", "type=1") * 2 + guest + bound]:
             with self.subTest(text=text), self.assertRaises(RuntimeError):
                 check(text)
         for field in ["ctx=5", "id=10", "bytes=16777216", "type=0", "import=0", "result=-2"]:
             with self.subTest(field=field), self.assertRaises(RuntimeError):
-                check(reject + reject.replace(field, field + "1") + guest)
+                check(reject + reject.replace(field, field + "1") + small * 2 + guest + bound)
+        for field in ["ctx=5", "id=12", "bytes=1921024", "type=0", "import=0", "result=-2"]:
+            with self.subTest(field=field), self.assertRaises(RuntimeError):
+                check(reject * 2 + small + small.replace(field, field + "1") + guest + bound)
 
     def test_compositor_counters_precede_shell_handoff(self):
         output = ["[honoka.profile] Vulkan tiles=7 pixels=20\n"]

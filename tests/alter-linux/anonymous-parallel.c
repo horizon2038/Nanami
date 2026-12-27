@@ -1,4 +1,4 @@
-/* Time simultaneous first accesses to disjoint slices of one anonymous VMA. */
+/* Time first accesses to disjoint slices of one or several anonymous mappings. */
 #define _GNU_SOURCE
 #include <inttypes.h>
 #include <pthread.h>
@@ -17,8 +17,8 @@ enum { READS = 0 };
 #endif
 enum { PAGE = 4096, PAGES = 512, SLICE = PAGES * PAGE, MAX_WORKERS = 4, SAMPLES = 9 };
 static pthread_barrier_t ready, done;
-static volatile unsigned char *area;
-static int stride, alternate;
+static volatile unsigned char *areas[MAX_WORKERS];
+static int stride, alternate, separate;
 
 static uint64_t now(void) {
     struct timespec t;
@@ -35,7 +35,7 @@ static void *touch(void *arg) {
     int id = (int)(intptr_t)arg;
     for (int pass = 0; pass <= SAMPLES; ++pass) {
         sync_workers(&ready);
-        volatile unsigned char *base = area + id * SLICE;
+        volatile unsigned char *base = areas[id];
         for (int p = 0; p < PAGES; p += stride) {
             int page = alternate && (id & 1) ? PAGES - 1 - p : p;
             if (READS) {
@@ -59,9 +59,15 @@ static int measure(int workers, int step, int reverse) {
     for (int i = 0; i < workers; ++i)
         if (pthread_create(&threads[i], NULL, touch, (void *)(intptr_t)i)) return 2;
     for (int pass = 0; pass <= SAMPLES; ++pass) {
-        size_t size = (size_t)workers * SLICE;
-        area = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
-        if (area == MAP_FAILED) return 3;
+        // Publish every base before timing. Adjacent reservations can coalesce
+        // into one VMA even when the application makes separate mmap calls.
+        int count = separate ? workers : 1;
+        size_t size = (size_t)(separate ? 1 : workers) * SLICE;
+        for (int i = 0; i < count; ++i) {
+            areas[i] = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+            if (areas[i] == MAP_FAILED) return 3;
+        }
+        for (int i = count; i < workers; ++i) areas[i] = areas[0] + i * SLICE;
         uint64_t start = now();
         sync_workers(&ready);
         sync_workers(&done);
@@ -70,7 +76,7 @@ static int measure(int workers, int step, int reverse) {
             for (int p = 0; p < PAGES; ++p) {
                 int index = reverse && (i & 1) ? PAGES - 1 - p : p;
                 int expected = !READS && p % step == 0 ? 1 + pass * MAX_WORKERS + i : 0;
-                volatile unsigned char *at = area + i * SLICE + index * PAGE;
+                volatile unsigned char *at = areas[i] + index * PAGE;
                 if (*at != expected || at[PAGE - 1] != 0) return 4;
                 if (READS && (p == 16 || p == 127)) {
                     // A write after reading a shared zero page must be private.
@@ -79,7 +85,17 @@ static int measure(int workers, int step, int reverse) {
                 }
             }
         }
-        if (munmap((void *)area, size)) return 5;
+        // A later worker's write must not change an earlier worker's page.
+        if (READS) {
+            for (int i = 0; i < workers; ++i) {
+                int first = reverse && (i & 1) ? PAGES - 1 - 16 : 16;
+                int second = reverse && (i & 1) ? PAGES - 1 - 127 : 127;
+                if (areas[i][first * PAGE] != i + 1 || areas[i][second * PAGE] != i + 1)
+                    return 4;
+            }
+        }
+        for (int i = 0; i < count; ++i)
+            if (munmap((void *)areas[i], size)) return 5;
         if (pass) {
             int j = pass - 1;
             while (j && samples[j-1] > elapsed) {
@@ -98,10 +114,12 @@ static int measure(int workers, int step, int reverse) {
 
 int main(int argc, char **argv) {
     if (sysconf(_SC_PAGESIZE) != PAGE) return 8;
-    if (argc > 2 || (argc == 2 && strcmp(argv[1], "--sparse"))) return 9;
+    separate = argc == 2 && !strcmp(argv[1], "--separate");
+    if (argc > 2 || (argc == 2 && !separate && strcmp(argv[1], "--sparse"))) return 9;
+    if (separate) puts("one-mmap-per-worker");
     if (READS) puts("first-access=read");
     int status = 0;
-    if (argc == 1) {
+    if (argc == 1 || separate) {
         status = measure(1, 1, 0);
         if (!status) status = measure(MAX_WORKERS, 1, 0);
         if (!status) status = measure(MAX_WORKERS, 1, 1);

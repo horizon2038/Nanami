@@ -226,6 +226,30 @@ barriers and accesses for nine trials after a warmup. Mapping, checking
 the data and unmapping are outside the timer. For the first row use
 the median of the three sparse-only results within each boot.
 
+### Separate reservations
+
+Build both variants of [anonymous-parallel.c](../alter-linux/anonymous-parallel.c)
+with the flags above. Run this sequence in each new guest.
+
+```sh
+set -e
+./reads --separate
+sleep 1
+./reads
+sleep 1
+./writes --separate
+sleep 1
+./writes
+```
+
+Require four `ANONYMOUS-PARALLEL-PASS` markers. With `--separate` the
+main thread reserves 2 MiB per worker in separate mmap calls before
+starting the timer. The default mode divides one mapping into slices
+of the same size. Alter may coalesce adjacent VMAs in either case.
+The two modes use the same barriers, access order and page checks.
+The read variant checks that pages are initially zero and that the
+first write to a shared zero page stays private.
+
 ## Futex wakes and two-thread handoffs
 
 [futex-wake.c](../alter-linux/futex-wake.c) leaves up to 256 threads

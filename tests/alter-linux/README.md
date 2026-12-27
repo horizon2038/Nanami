@@ -1633,6 +1633,27 @@ guest data. QEMU uses snapshot disks. For the complete host suite, use
 `cargo test --manifest-path tests/native-performance/Cargo.toml -- --test-threads=1`;
 the heap fixtures share mock allocation state between tests.
 
+## Fullscreen edges and Xfce pointer
+
+Compile `xfce-pointer.c` with `cc -O2 -Wall -Wextra -Werror xfce-pointer.c
+-o xfce-pointer -lX11`. Run it in a disposable Xfce terminal on a
+1920×1080 display with the [matching guest resolution](../../docs/honoka-fullscreen.md).
+Expect `X11-SIZE 1920 1080`. Press F11, leave fullscreen and enter it
+again. In both fullscreen captures, the first row should be blue
+(`#1675e0`) and the last row pink (`#ff4091`) across the full 1920 pixels.
+Keep the pointer off both edges for the color check. Move to the lower
+right and check for `X11-POINTER 1919 1079 0x0`.
+
+For the backlog check, set the pointer to (621, 511) in fullscreen.
+In a separate guest shell, stop the guest Xorg process for five seconds
+and resume it automatically. During that pause, use QEMU's monitor to
+send 75 `mouse_move 8 3` commands, 60 `mouse_move -5 2` commands and one
+`mouse_move -2 -1`. After Xorg resumes, the probe should report (919, 855).
+Send `mouse_move 11 13` to reach (930, 868). Hold the left button, move
+by (−24, −14) and release. Check for mask `0x100` during the drag and
+mask `0x0` at (906, 854) after release. The probe reads X11's position
+and button state. It never injects motion or draws a second cursor.
+
 ## Large thread groups
 
 Build `thread-burst.c` with `cc -O2 -Wall -Wextra -Werror -pthread` and run

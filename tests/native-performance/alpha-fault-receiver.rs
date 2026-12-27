@@ -37,6 +37,7 @@ enum Call {
 thread_local! {
     static CALLS: RefCell<Vec<Call>> = const { RefCell::new(Vec::new()) };
     static FAIL: RefCell<Option<Call>> = const { RefCell::new(None) };
+    static DEPTH: std::cell::Cell<Word> = const { std::cell::Cell::new(3) };
 }
 
 type ResultCode = Result<(), CapabilityError>;
@@ -177,7 +178,22 @@ mod arch {
     }
     pub mod address_space {
         use super::*;
+        pub fn get_unset_depth(space: Word, base: Word, bits: Word) -> Result<Word, CapabilityError> {
+            assert_eq!(space, slot(28));
+            assert_eq!(base, nanami_uapi::os::ISOLATED_RECEIVER_ADDRESS);
+            assert_eq!(bits, 12);
+            Ok(DEPTH.with(|depth| depth.get()))
+        }
         pub fn map(space: Word, frame: Word, base: Word, access: Attribute) -> ResultCode {
+            if (slot(30)..=slot(32)).contains(&frame) {
+                assert_eq!(space, slot(28));
+                assert_eq!(access.bits(), Attribute::ALL.bits());
+                DEPTH.with(|depth| {
+                    assert_eq!(frame, slot(29 + depth.get()));
+                    depth.set(depth.get() - 1);
+                });
+                return call(Call::Map(space, frame, base));
+            }
             let rights = if frame == slot(25) { 1 } else if frame == slot(29) { 3 } else { 5 };
             assert_eq!(access.bits(), rights);
             call(Call::Map(space, frame, base))
@@ -191,6 +207,7 @@ mod arch {
 mod production;
 
 fn setup() -> (Alpha, OsRequestEvent) {
+    DEPTH.with(|depth| depth.set(3));
     let mut processes = manager();
     install(&mut processes, 9, 290);
     processes
@@ -484,6 +501,67 @@ fn receiver_output_requires_an_exclusive_writable_translation() {
         assert_eq!(operations.is_empty(), !allowed);
         assert_eq!(operations.contains(&Call::Fpu(slot(23), false)), allowed);
     }
+}
+
+#[test]
+fn isolated_peer_has_no_guest_mapping_and_reuses_only_private_tables() {
+    use nanami_uapi::os::*;
+    let (mut a, mut req) = setup();
+    let base = ISOLATED_RECEIVER_ADDRESS;
+    req.code = OS_REQUEST_PROCESS_FAULT_RECEIVER_ISOLATED;
+    req.arg1 = base | FAULT_RECEIVER_NO_FPU;
+    req.arg3 = PAGE_SIZE;
+    // A live guest page at the identical VA must remain untouched.
+    let vm = a.processes.vm_space_mut(1).unwrap();
+    vm.record_frame(base, 17).unwrap();
+    vm.set_permissions(base, 3);
+    for first in [true, false] {
+        assert_eq!(a.handle_fault_receiver(req), Ok(1));
+        let operations = calls();
+        assert!(!operations.iter().any(|op| matches!(op, Call::PrepareTables(..) | Call::Map(102, ..))));
+        assert_eq!(operations.iter().filter(|op| matches!(op, Call::Map(..))).count(),
+            if first { 4 } else { 1 });
+        assert!(operations.ends_with(&[
+            Call::Map(slot(28), slot(26), base),
+            Call::Fpu(slot(23), false),
+            Call::Affinity(slot(23), 2),
+            Call::Configure(slot(23), slot(28), slot(24), slot(25), 0),
+            Call::Configure(101, 0, 0, 0, slot(27)),
+            Call::Start(slot(23)),
+        ]));
+        let detach = OsRequestEvent { code: OS_REQUEST_PROCESS_FAULT_RECEIVER, ..stop(req) };
+        assert_eq!(a.handle_fault_receiver(detach), Ok(0));
+        assert_eq!(calls(), [
+            Call::Stop(101), Call::Stop(slot(23)),
+            Call::Configure(101, 0, 0, 0, slot(22)),
+            Call::Configure(slot(23), slot(28), 0, 0, 0),
+            Call::Unmap(slot(28), base),
+        ]);
+        assert_eq!(a.processes.vm_space(1).unwrap().hardware_permissions(base), 3);
+    }
+}
+
+#[test]
+fn isolated_peer_requires_the_exact_layout_and_declines_partial_table_setup() {
+    use nanami_uapi::os::*;
+    let (mut a, mut req) = setup();
+    req.code = OS_REQUEST_PROCESS_FAULT_RECEIVER_ISOLATED;
+    req.arg1 = ISOLATED_RECEIVER_ADDRESS | FAULT_RECEIVER_NO_FPU;
+    req.arg3 = PAGE_SIZE;
+    for bad in [
+        OsRequestEvent { arg1: req.arg1 + PAGE_SIZE, ..req },
+        OsRequestEvent { arg1: ISOLATED_RECEIVER_ADDRESS, ..req },
+        OsRequestEvent { arg3: PAGE_SIZE - 1, ..req },
+        stop(req),
+    ] {
+        assert_eq!(a.handle_fault_receiver(bad), Err(CapabilityError::InvalidArgument));
+    }
+    assert!(calls().is_empty());
+    FAIL.with(|f| *f.borrow_mut() = Some(Call::Create(31)));
+    assert_eq!(a.handle_fault_receiver(req), Ok(0));
+    assert!(!calls().iter().any(|op| matches!(op, Call::Configure(..) | Call::Start(..))));
+    assert_eq!(a.handle_fault_receiver(req), Ok(0));
+    assert!(calls().is_empty());
 }
 
 #[test]

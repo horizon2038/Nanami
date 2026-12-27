@@ -1,6 +1,6 @@
-//! A supervised task may temporarily route faults to a second PCB in its
-//! address space. Its IPC frame is read-only in userspace. Neither thread
-//! gets the supervisor's stack, heap or management capabilities.
+//! A sealed task can route faults to a second PCB. Isolated receivers have
+//! their own address space and one RX page. UtD receivers use guest mappings.
+//! Neither gets the supervisor's stack, heap or management capabilities.
 use super::*;
 use crate::nanami_core::process::ProcessEntry;
 use nun::capability_call::process_control_block::ConfigurationInfo;
@@ -12,6 +12,9 @@ const CODE: usize = 26;
 const PORT: usize = 27;
 const IDLE_SPACE: usize = 28;
 const STACK: usize = 29;
+// Three single-use page tables in the task's private management root.
+// The receiver's capability root holds only its two identified endpoints.
+const TABLE_FIRST: usize = 30;
 const LAYOUT: [(usize, Word); 3] = [(CODE, 5), (BUFFER, 1), (STACK, 3)];
 const WINDOW: Word = nanami_uapi::os::FAULT_RECEIVER_WINDOW_BYTES;
 const _: () = assert!(WINDOW == LAYOUT.len() * PAGE_SIZE);
@@ -25,7 +28,7 @@ pub(super) enum Receiver {
     Unavailable,
     Quarantined,
     Idle,
-    Running { base: Word, pages: usize, pager: Word },
+    Running { base: Word, pages: usize, pager: Word, isolated: bool },
 }
 
 fn route(task: &ProcessEntry, port: usize) -> Result<(), CapabilityError> {
@@ -89,6 +92,30 @@ impl Alpha {
         Ok(())
     }
 
+    // IDLE_SPACE is private to the secondary PCB. Its intermediate tables
+    // are reclaimed with the per-task arena, never charged to the guest VM
+    // or retained in the shared page-table allocator. Only the leaf changes
+    // between uses. The base is fixed across re-arms.
+    fn prepare_isolated_receiver(&self, task: &ProcessEntry) -> Result<(), CapabilityError> {
+        let space = slot(task, IDLE_SPACE);
+        let base = nanami_uapi::os::ISOLATED_RECEIVER_ADDRESS;
+        let depth = arch::address_space::get_unset_depth(space, base, 12)?;
+        if depth > 3 {
+            return Err(CapabilityError::InvalidArgument);
+        }
+        if depth != 0 {
+            let arena = self.process_arena_for_root(task.root_node)?;
+            for level in (1..=depth).rev() {
+                let index = TABLE_FIRST + level - 1;
+                arch::generic::convert(arena, CapabilityType::PageTable, level, 1,
+                    task.root_node, index)?;
+                arch::address_space::map(space, slot(task, index), base,
+                    nun::capability_call::address_space::Attribute::ALL)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn handle_fault_receiver(
         &mut self,
         request: OsRequestEvent,
@@ -106,7 +133,8 @@ impl Alpha {
                     && p.pid != p.reaper_pid
             })
             .ok_or(CapabilityError::PermissionDenied)?;
-        let scalar = request.code == nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_SCALAR;
+        let isolated = request.code == nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_ISOLATED;
+        let scalar = isolated || request.code == nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_SCALAR;
         // Keep the IPC buffer private to A9N. A running VM sibling must
         // never be able to modify a receiver's stack or inspect its frame.
         let layout = if scalar { &LAYOUT[..1] } else { &LAYOUT[..] };
@@ -118,7 +146,9 @@ impl Alpha {
         let source = request.arg2;
         let direct = request.code == nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_VM;
         let len = if check_page || direct { PAGE_SIZE } else { request.arg3 };
-        if scalar && len != PAGE_SIZE {
+        if (scalar && len != PAGE_SIZE)
+            || (isolated && (base != nanami_uapi::os::ISOLATED_RECEIVER_ADDRESS || use_fpu))
+        {
             return Err(CapabilityError::InvalidArgument);
         }
         if (request.arg1, source, len) == (0, 0, 0) {
@@ -135,23 +165,23 @@ impl Alpha {
         {
             return Err(CapabilityError::InvalidArgument);
         }
-        if scalar {
-            if !self.processes.vm_users_sealed(pid) {
-                return Ok(0);
-            }
+        if scalar && !self.processes.vm_users_sealed(pid) {
+            return Ok(0);
+        }
+        if scalar && !isolated {
             // Receiver frames are deliberately absent from the guest RAM
             // index. Siblings reference the same VM through different caps.
             for &(other, state) in &self.receivers {
                 if self.processes.memory_owner_pid(other) != task.memory_owner { continue; }
                 match state {
                     Receiver::Quarantined => return Ok(0),
-                    Receiver::Running { base: start, pages, .. }
+                    Receiver::Running { base: start, pages, isolated: false, .. }
                         if start < base + bytes && base < start + pages * PAGE_SIZE =>
                             return Ok(nanami_uapi::os::FAULT_RECEIVER_OCCUPIED),
                     _ => {}
                 }
             }
-        } else if task.memory_owner != pid || self.processes.has_memory_peers(pid) {
+        } else if !scalar && (task.memory_owner != pid || self.processes.has_memory_peers(pid)) {
             return Ok(0);
         }
         // The supervisor checked its VMAs. It cannot see every resident
@@ -181,14 +211,14 @@ impl Alpha {
             }
         }
         let end = base + bytes;
-        if (base..end).step_by(PAGE_SIZE).any(|va|
+        if !isolated && ((base..end).step_by(PAGE_SIZE).any(|va|
             vm.find_frame(va).is_some() || vm.mapping_is_uncertain(va))
             || vm.has_device_pages(base, end)
             || self.processes.lazy_mapping_overlaps(task.memory_owner, base, end)
             || self
                 .processes
                 .shared_memory_overlapping_range(task.memory_owner, base, bytes)
-                .is_some()
+                .is_some())
         {
             // No changes have been attempted. Only this response permits
             // the caller to try a different address.
@@ -251,17 +281,27 @@ impl Alpha {
                 }
             }
         }
-        // PageTables::release is keyed by descriptor, even when two
-        // descriptors refer to the same address space. A peer may be
-        // reaped while the owner still uses this table and its ready hint.
-        let space = self.processes.memory_context(pid)
-            .ok_or(CapabilityError::InvalidArgument)?.address_space;
-        let vm = self.processes.vm_space_mut(pid).ok_or(CapabilityError::InvalidArgument)?;
-        for va in (base..end).step_by(PAGE_SIZE) {
-            if !vm.page_tables_ready(va) {
-                self.memory.ensure_page_tables(space, va, vm)?;
+        let receiver_space = if isolated {
+            if self.prepare_isolated_receiver(&task).is_err() {
+                // No route change has been attempted. Leave any partial
+                // tables in the arena and keep handling faults centrally.
+                self.receivers[index].1 = Receiver::Unavailable;
+                return Ok(0);
             }
-        }
+            slot(&task, IDLE_SPACE)
+        } else {
+            // Table ownership is keyed by descriptor. Always charge the VM
+            // owner even when the task using its alias is reaped first.
+            let space = self.processes.memory_context(pid)
+                .ok_or(CapabilityError::InvalidArgument)?.address_space;
+            let vm = self.processes.vm_space_mut(pid).ok_or(CapabilityError::InvalidArgument)?;
+            for va in (base..end).step_by(PAGE_SIZE) {
+                if !vm.page_tables_ready(va) {
+                    self.memory.ensure_page_tables(space, va, vm)?;
+                }
+            }
+            task.address_space
+        };
         // A transport failure may leave a PTE installed. Never reuse the
         // reservation or run either thread on an incomplete installation.
         #[cfg(feature = "alpha-entry")]
@@ -277,10 +317,10 @@ impl Alpha {
         for (offset, &(cap, rights)) in layout.iter().enumerate() {
             let attr = nun::capability_call::address_space::Attribute::from_bits(rights)
                 .ok_or(CapabilityError::InvalidArgument)?;
-            arch::address_space::map(task.address_space, slot(&task, cap), base + offset * PAGE_SIZE, attr)?;
+            arch::address_space::map(receiver_space, slot(&task, cap), base + offset * PAGE_SIZE, attr)?;
         }
         // From here on failure requires a stop or tear-down, never a retry.
-        self.receivers[index].1 = Receiver::Running { base, pages: layout.len(), pager };
+        self.receivers[index].1 = Receiver::Running { base, pages: layout.len(), pager, isolated };
         // Reapply affinity and FPU permission on every arm. A reused PCB can
         // run a different image. A failed configure must not route or start.
         let config = ConfigurationInfo::new(
@@ -289,7 +329,7 @@ impl Alpha {
         arch::process_control_block::configure(
             slot(&task, PCB),
             config,
-            task.address_space,
+            receiver_space,
             slot(&task, ROOT),
             slot(&task, BUFFER),
             0,
@@ -312,7 +352,7 @@ impl Alpha {
         let Some((_, state)) = self.receivers.iter_mut().find(|(id, _)| *id == task.pid) else {
             return Ok(());
         };
-        let Receiver::Running { base, pages, pager } = *state else {
+        let Receiver::Running { base, pages, pager, isolated } = *state else {
             return Ok(());
         };
         let pcb = slot(task, PCB);
@@ -336,8 +376,9 @@ impl Alpha {
             0,
             false,
         )?;
+        let receiver_space = if isolated { slot(task, IDLE_SPACE) } else { task.address_space };
         for (offset, &(cap, _)) in LAYOUT[..pages].iter().enumerate().rev() {
-            arch::address_space::unmap(task.address_space, slot(task, cap), base + offset * PAGE_SIZE)?;
+            arch::address_space::unmap(receiver_space, slot(task, cap), base + offset * PAGE_SIZE)?;
         }
         if pager != 0 {
             arch::node::remove(slot(task, ROOT), 3)?;

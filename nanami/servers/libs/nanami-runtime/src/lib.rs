@@ -1273,6 +1273,17 @@ pub fn request_process_scalar_receiver(
         pid, base, image.as_ptr() as Word, image.len())
 }
 
+/// Install a register-only receiver with no mappings in the guest VM.
+pub fn request_isolated_receiver(
+    pid: Word, image: &[u8; nanami_uapi::os::FAULT_RECEIVER_IMAGE_BYTES],
+) -> Result<FaultReceiverState, RequestError> {
+    use nanami_uapi::os::{FAULT_RECEIVER_NO_FPU, ISOLATED_RECEIVER_ADDRESS,
+        OS_REQUEST_PROCESS_FAULT_RECEIVER_ISOLATED};
+    if pid == 0 { return Err(RequestError::InvalidArgument); }
+    fault_receiver_request(OS_REQUEST_PROCESS_FAULT_RECEIVER_ISOLATED, pid,
+        ISOLATED_RECEIVER_ADDRESS | FAULT_RECEIVER_NO_FPU, image.as_ptr() as Word, image.len())
+}
+
 /// Validate a resident target page in the same transaction as installation.
 /// The supervisor must keep this VM exclusive until the receiver is detached.
 pub fn request_process_fault_receiver_with_page(
@@ -1296,6 +1307,7 @@ fn fault_receiver_request(code: Word, pid: Word, base: Word, source: Word, arg3:
         // Never retry the installation without the page check.
         (nanami_uapi::os::OS_RESPONSE_INVALID_ARGUMENT, 0)
             if matches!(code, nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_PAGE
+                | nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_ISOLATED
                 | nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_SCALAR) =>
             Ok(FaultReceiverState::Inactive),
         (OS_RESPONSE_OK, 0) => Ok(FaultReceiverState::Inactive),

@@ -22,21 +22,33 @@ guest. A later `start` uses that choice. Fork, thread creation and exec keep
 the launch mode. No guest argument, environment variable or runtime syscall
 changes it. The option is Linux-only.
 
-In UtD, A9N can route a fault to a **second thread in the same guest
-address space**. Both threads use the same top-level page table. After
-eight consecutive eligible calls by a guest thread, its receiver can
-answer further calls with a fault IPC and reply. Tracing, profiling,
-active syscall filters and pending signals suppress activation.
+### Identity calls on x86-64
 
-In a shared VM each thread can have a separate stackless receiver on
-the same CPU as that thread. A single RX page holds code, thread ID,
-thread group ID, parent ID, process group ID and cached POSIX credentials.
-This path handles `getpid`, `gettid`, `getppid`, `getpgrp`, `getuid`, `getgid`,
-`geteuid` and `getegid`. Alter revokes affected receivers before updating
-a parent, group or session. Other calls and uncached values return to Alter.
-Siblings can run concurrently. The IPC frame and stack stay outside the guest mappings.
+After eight consecutive eligible calls, Alter can ask Alpha to start a
+receiver on the guest thread's CPU. Each thread can then issue `getpid`,
+`gettid`, `getppid`, `getpgrp`, `getuid`, `getgid`, `geteuid` and `getegid`
+without queuing at the central controller. The receiver uses a fault IPC
+and a reply for each call. The kernel and its scheduling rules are unchanged.
+Tracing, exit diagnostics, active syscall filters and pending signals suppress
+activation. Profiling uses the controller unless explicitly measuring UtD.
 
-For a sole VM user, the same register-only entry answers the eight identity
+In `isolated` mode each receiver runs in a separate address space. Alpha
+maps one read-only executable page there with the code, thread and group
+IDs, parent ID and cached POSIX credentials. The receiver has no guest
+mappings, stack or user-accessible IPC frame. No address is reserved in
+the guest. Other calls, memory faults and uncached values return to Alter.
+If the optional receiver is unavailable, the controller continues to
+handle every fault. Alter revokes affected receivers before updating a
+parent, group or session.
+
+### Under the Desk
+
+In UtD the receiver shares the guest's page table. When multiple tasks use
+the VM, each receiver uses the same register-only entry as in isolated mode,
+with its own RX page in a checked guest reservation. The IPC frame and stack
+stay outside the guest mappings.
+
+For a sole UtD VM user, the register-only entry answers the eight identity
 queries from an immutable copy of the admitted values. A flag on the RX page
 allows only this private receiver to call Rust for other queries.
 Alter finds three free pages below the vDSO or in the private

@@ -1,5 +1,6 @@
-//! Under the Desk routes faults into the task's own page table. The
-//! receiver may only finish calls whose result is stable until handback.
+//! Isolated guests can use register-only identity replies in a private
+//! address space. Under the Desk routes faults into the guest's page table.
+//! A receiver may only finish calls whose result is stable until handback.
 use crate::state::{FaultRoute as Route, ReplyAction, Runtime};
 use nanami_runtime::{ipc::ServiceRequest, Word};
 
@@ -90,19 +91,43 @@ mod native {
         }
     }
 
+    #[inline]
     pub fn observe(
         runtime: &mut Runtime,
-        pid: Word,
-        route: Route,
+        process: &crate::state::FaultProcess,
         number: Word,
         args: [Word; 6],
         result: isize,
     ) -> Result<(), ()> {
+        // No VM operation or guest pointer may enter the isolated path.
+        // Avoid the full admission path on unrelated calls.
+        if process.mode == nanami_uapi::alter::ExecutionMode::Isolated
+            && (result < 0 || !(matches!(number, SYS_GETPID | SYS_GETTID)
+                || local::IDENTITIES.contains(&number)))
+        {
+            if matches!(process.fault_route, Route::Counting(_)) {
+                runtime.fault_routes[process.slot].set(Route::Central);
+            }
+            return Ok(());
+        }
+        admit(runtime, process, number, args, result)
+    }
+
+    fn admit(
+        runtime: &mut Runtime,
+        process: &crate::state::FaultProcess,
+        number: Word,
+        args: [Word; 6],
+        result: isize,
+    ) -> Result<(), ()> {
+        let (pid, slot, route) = (process.pid, process.slot, process.fault_route);
+        let isolated = process.mode == nanami_uapi::alter::ExecutionMode::Isolated;
         // Macro profiles count supervisor entries while preserving the
         // release receiver. Other profilers still request complete ledgers.
         let profiling = crate::common::syscall_profile::ENABLED || cfg!(feature = "syscall-scope");
         if CODE.is_empty()
-            || (profiling && option_env!("NANAMI_SCOPE_UTD") != Some("1"))
+            || (profiling && (isolated || option_env!("NANAMI_SCOPE_UTD") != Some("1")))
+            || option_env!("NANAMI_LINUX_EXIT_TRACE").is_some()
             || runtime.syscall_filters.active(pid)
             || runtime.signals_pending
             || runtime.trace_ever_enabled
@@ -116,23 +141,22 @@ mod native {
             // The original lookup already supplied the route. Only a broken
             // run of eligible calls needs an update to the task record.
             if matches!(route, Route::Counting(_)) {
-                runtime.fault_routes[runtime.managed_slot(pid).ok_or(())?].set(Route::Central);
+                runtime.fault_routes[slot].set(Route::Central);
             }
             return Ok(());
         };
-        let slot = runtime.managed_slot(pid).ok_or(())?;
         let task = &runtime.managed[slot];
-        if task.trace_enabled
+        if task.pid != pid || task.trace_enabled
             || task.diagnostics_enabled
             || task.exited
         {
             return Ok(());
         }
         let current = current_view(runtime, slot);
-        let shared = task.tgid != pid || task.vm_group != pid
+        let scalar = isolated || task.tgid != pid || task.vm_group != pid
             || runtime.vm_member_indices(pid).count() != 1;
         let mut next = route;
-        let matches = if shared {
+        let matches = if scalar {
             match number {
                 SYS_GETPID => task.tgid == result as Word,
                 SYS_GETTID => pid == result as Word,
@@ -156,7 +180,7 @@ mod native {
         // when admission reaches the installation threshold.
         #[cfg(feature = "syscall-scope")]
         let current = current_view(runtime, slot);
-        if shared {
+        if scalar {
             let state = local::ThreadSnapshot::capture(task.tgid, &current);
             let installed = state.result(number) == Some(result as Word)
                 && install_thread(runtime, slot, state)?;
@@ -222,14 +246,6 @@ mod native {
     #[inline(never)]
     fn install_thread(runtime: &Runtime, slot: usize, state: local::ThreadSnapshot) -> Result<bool, ()> {
         let task = &runtime.managed[slot];
-        // PCB slots remain unique until reap. Use one slot per RX page
-        // above the automatic mmap range. Respect even PROT_NONE holes.
-        let base = PREFERRED + slot * local::PAGE;
-        if base + local::PAGE > END
-            || task.mappings.any_checked_overlap(base, base + local::PAGE, |_| true)
-        {
-            return Ok(false);
-        }
         let mut image = [0u8; FAULT_RECEIVER_IMAGE_BYTES];
         image[..CODE.len()].copy_from_slice(CODE);
         // The suffix contains only fully initialized words, no guest pointers.
@@ -237,8 +253,19 @@ mod native {
             image.as_mut_ptr().add(local::THREAD_OFFSET)
                 .cast::<local::ThreadSnapshot>().write_unaligned(state);
         }
-        let result = nanami_runtime::request_process_scalar_receiver(task.pid, receiver_base(base), &image)
-            .map_err(|_| ())?;
+        let result = if task.mode == nanami_uapi::alter::ExecutionMode::Isolated {
+            nanami_runtime::request_isolated_receiver(task.pid, &image)
+        } else {
+            // Each live UtD thread needs its own RX page in the guest.
+            // Respect even PROT_NONE reservations.
+            let base = PREFERRED + slot * local::PAGE;
+            if base + local::PAGE > END
+                || task.mappings.any_checked_overlap(base, base + local::PAGE, |_| true)
+            {
+                return Ok(false);
+            }
+            nanami_runtime::request_process_scalar_receiver(task.pid, receiver_base(base), &image)
+        }.map_err(|_| ())?;
         Ok(result == nanami_runtime::FaultReceiverState::Active)
     }
 

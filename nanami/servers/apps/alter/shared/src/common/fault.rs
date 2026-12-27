@@ -212,12 +212,11 @@ pub fn handle_fault(runtime: &mut Runtime, fault: FaultEvent) -> FaultAction {
                 );
             }
             #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-            if fast_context && process.mode == nanami_uapi::alter::ExecutionMode::UnderTheDesk
-                && process.personality == crate::state::OsPersonality::Linux
-                && crate::linux::fault_peer::observe(runtime, pid, process.fault_route, context.number, context.args, value).is_err()
+            if fast_context && process.personality == crate::state::OsPersonality::Linux
+                && crate::linux::fault_peer::observe(runtime, &process, context.number, context.args, value).is_err()
             {
                 nanami_runtime::println!(
-                    "[alter.utd] receiver setup failed pid={} syscall={} pc={:#x}",
+                    "[alter/linux] receiver setup failed pid={} syscall={} pc={:#x}",
                     pid, context.number, context.program_counter
                 );
                 return FaultAction::Terminate { pid, status: 1 };

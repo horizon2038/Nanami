@@ -284,6 +284,11 @@ pub const OS_REQUEST_PROCESS_PREFER_SUPERVISOR: Word = 0x1043;
 /// Stackless receiver for a sealed shared VM. Only one RX page is published.
 /// arg0 = thread ID, arg1 = address, arg2 = supervisor image, arg3 = image size.
 pub const OS_REQUEST_PROCESS_FAULT_RECEIVER_SCALAR: Word = 0x1044;
+/// Stackless identity receiver in a separate, Alpha-owned address space.
+/// The image is one RX page at a fixed address. An older Alpha must reject
+/// this request without publishing the page in the guest.
+pub const OS_REQUEST_PROCESS_FAULT_RECEIVER_ISOLATED: Word = 0x104f;
+pub const ISOLATED_RECEIVER_ADDRESS: Word = 0x0040_0000;
 /// Request temporary locality for a parked task (arg0). arg1 = 1 selects
 /// its supervisor, 0 restores the assigned CPU. Returns 1 while temporary.
 pub const OS_REQUEST_PROCESS_BURST_PLACEMENT: Word = 0x1045;

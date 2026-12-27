@@ -437,6 +437,10 @@ pub fn dispatch_syscall(
     }
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     if fault_peer::touches_window(context.number, context.args)
+        // Isolated receivers never reserve an address in the guest VM.
+        // Translation barriers and filter synchronization remain independent.
+        && runtime.managed_process(native_pid).is_some_and(|p|
+            p.mode == nanami_uapi::alter::ExecutionMode::UnderTheDesk)
         && fault_peer::detach_peers(runtime, native_pid).is_err()
     {
         return EmulationAction::Return(-(EIO as isize));

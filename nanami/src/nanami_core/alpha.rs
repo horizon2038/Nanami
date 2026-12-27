@@ -904,6 +904,7 @@ impl Alpha {
             }
             #[cfg(target_arch = "x86_64")]
             nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER
+            | nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_ISOLATED
             | nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_VM
             | nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_PAGE
             | nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_SCALAR => {

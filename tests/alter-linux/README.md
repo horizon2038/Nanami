@@ -1854,6 +1854,14 @@ spin for 400 ms each. On one CPU their clock deltas should sum to about
 process CPU clock after joining the workers must include those samples
 and a small allowance for thread creation, teardown and the main thread.
 
+Build `thread-clock-bursts.c` with the same flags. Four threads pass
+a semaphore around a ring for 64 rounds. Their work per round takes
+at least 200, 400, 800 and 1,600 microseconds respectively. Each thread
+samples its CPU clock just before and just after the loop. Require
+`THREAD-CLOCK-BURSTS-PASS` on both one and four CPUs. The check allows
+for wake latency, rejects clocks that include the other workers' waits
+and checks that the group still includes all four balances after join.
+
 Build `thread-clock-priority.c` with the same flags and run with a
 default nice value of zero. Require `THREAD-CLOCK-PRIORITY-PASS`.
 The main thread and a nice 19 worker share one CPU. The main thread

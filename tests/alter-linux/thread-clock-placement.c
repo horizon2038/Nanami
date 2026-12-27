@@ -52,6 +52,9 @@ int main(void) {
         }
     }
     if (first < 0 || pthread_barrier_init(&gate, NULL, WORKERS)) return 2;
+    struct timespec tick;
+    if (clock_getres(CLOCK_PROCESS_CPUTIME_ID, &tick) || (!tick.tv_sec && !tick.tv_nsec)) return 9;
+    uint64_t before = now(CLOCK_PROCESS_CPUTIME_ID);
     pthread_t threads[WORKERS];
     for (unsigned i = 0; i < WORKERS; ++i) {
         workers[i].cpu = i == 2 ? last : first;
@@ -60,12 +63,17 @@ int main(void) {
     for (unsigned i = 0; i < WORKERS; ++i)
         if (pthread_join(threads[i], NULL)) return 4;
     if (pthread_barrier_destroy(&gate)) return 5;
+    uint64_t process = now(CLOCK_PROCESS_CPUTIME_ID) - before;
     uint64_t total = 0;
     for (unsigned i = 0; i < WORKERS; ++i) {
         printf("cpu=%u thread-ns=%" PRIu64 "\n", workers[i].cpu, workers[i].elapsed);
         total += workers[i].elapsed;
         if (workers[i].elapsed < 50000000 || workers[i].elapsed > 500000000) return 6;
     }
+    printf("joined-ns=%" PRIu64 " process-ns=%" PRIu64 "\n", total, process);
+    // The process keeps every joined worker's time, plus creation and
+    // teardown. Allow a small discrepancy between successive samples.
+    if (process + 10000000 < total || process > total + 100000000) return 14;
     if (first == last) {
         if (total < 300000000 || total > 550000000) return 7;
     } else {

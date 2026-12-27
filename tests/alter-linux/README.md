@@ -1631,7 +1631,9 @@ Build `thread-clock-placement.c` with the same compiler flags. Run with
 one and four CPUs and require `THREAD-CLOCK-PLACEMENT-PASS`. Three workers
 spin for 400 ms each. On one CPU their clock deltas should sum to about
 400 ms. With more CPUs the two workers pinned to the first share about
-400 ms and the third worker on the last CPU receives about 400 ms.
+400 ms and the third worker on the last CPU receives about 400 ms. The
+process CPU clock after joining the workers must include those samples
+and a small allowance for thread creation, teardown and the main thread.
 
 ## Chromium window and navigation
 

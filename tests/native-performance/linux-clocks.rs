@@ -50,6 +50,7 @@ struct Context { leader: Word }
 #[derive(Default, Clone, Copy)]
 struct Process {
     cpu_time: cpu_time::ThreadTime,
+    tgid: Word,
     cpu_mask: Word,
     vm_group: Word,
     rootfs: Context,
@@ -154,6 +155,9 @@ pub type CapabilityResult = Result<(), ()>;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/cpu_time.rs"]
 mod cpu_time;
 impl Runtime {
+    fn vm_member_indices(&self, _: Word) -> core::ops::Range<usize> {
+        0..self.managed.len()
+    }
     fn managed_slot(&self, pid: Word) -> Option<usize> {
         self.managed.iter().position(|p| p.pid == pid)
     }
@@ -414,6 +418,7 @@ fn runtime(hz: Word) -> Runtime {
     runtime.timer_port = abi::SLOT_TIMER_SERVICE;
     for index in 0..4 {
         runtime.managed[index].pid = index + 1;
+        runtime.managed[index].tgid = index + 1;
         runtime.managed[index].pcb = index + 1;
     }
     runtime
@@ -838,9 +843,44 @@ fn cpu_accounting_excludes_failed_resume_and_lost_timer_boundaries() {
 }
 
 #[test]
-fn unavailable_process_and_tai_clocks_fail_without_timer_ipc() {
+fn process_clock_follows_the_group_through_exit_reap_and_slot_reuse() {
+    let mut r = runtime(1_000_000_000);
+    let mut scratch = [0u64; 2];
+    r.posix_shm = scratch.as_mut_ptr() as Word;
+    for pid in 1..=4 {
+        // A CLONE_VM process shares the VM but owns its own CPU time.
+        r.managed[pid - 1].tgid = if pid == 4 { 4 } else { 1 };
+        r.note_guest_cpu(pid, Some(pid - 1));
+        r.resume_guest(pid, pid).unwrap();
+    }
+    FAKE.with_borrow_mut(|f| f.ticks = 100);
+    assert_eq!(sys_clock_gettime(&mut r, 3, 2, 1), Ok(0));
+    assert_eq!(scratch, [0, 300]);
+    assert_eq!(sys_clock_getres(&mut r, 1, 2, 1), Ok(0));
+    assert_eq!(scratch, [0, 1]);
+    assert_eq!(r.process_cpu_ns(4, 100, 1_000_000_000), Some(100));
+    r.pause_guest(2);
+    r.managed[1].exited = true;
+    FAKE.with_borrow_mut(|f| f.ticks = 150);
+    assert_eq!(r.process_cpu_ns(1, 150, 1_000_000_000), Some(400));
+    r.retire_cpu_time(1);
+    r.managed[1] = Process { pid: 22, tgid: 22, ..Process::default() };
+    assert_eq!(r.process_cpu_ns(22, 150, 1_000_000_000), Some(0));
+    assert_eq!(r.process_cpu_ns(3, 150, 1_000_000_000), Some(400));
+    assert_eq!(r.thread_cpu_ns(1, 150, 1_000_000_000), Some(150));
+    // Preserve the group balance even if the original leader leaves first.
+    r.pause_guest(1);
+    r.retire_cpu_time(0);
+    r.managed[0] = Process::default();
+    assert_eq!(r.process_cpu_ns(3, 200, 1_000_000_000), Some(450));
+    assert_eq!(r.thread_cpu_ns(3, 200, 1_000_000_000), Some(200));
+    assert_eq!(r.process_cpu_ns(2, 200, 1_000_000_000), None);
+}
+
+#[test]
+fn unavailable_and_tai_clocks_fail_without_timer_ipc() {
     let mut runtime = runtime(1_000_000_000);
-    for id in [2, 10, 11, Word::MAX] {
+    for id in [10, 11, Word::MAX] {
         assert_eq!(sys_clock_gettime(&mut runtime, 1, id, 1), Err(EINVAL));
     }
     FAKE.with(|fake| assert_eq!(fake.borrow().clock_reads, 0));

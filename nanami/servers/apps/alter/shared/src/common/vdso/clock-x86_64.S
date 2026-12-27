@@ -133,13 +133,9 @@
     ret
 44: // clock_getres(clockid_t, struct timespec *optional)
     endbr64
-    // Same IDs as sys_clock_getres. Reject negative and large values
-    // before BT, which masks its bit index on register operands.
+    // Same IDs as sys_clock_getres. JA also rejects negative IDs.
     cmp edi, 9
     ja 45f
-    mov eax, 0x3fb
-    bt eax, edi
-    jnc 45f
     // This image requires a continuous source in nanosecond units.
     // Querying its advertised resolution needs no counter sample.
     xor eax, eax

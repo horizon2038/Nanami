@@ -743,7 +743,7 @@ uses `clock_gettime` instead.
 `clock_getres` reports the timer backend's resolution for the implemented
 clocks and accepts a NULL result pointer. The x86_64 vDSO exports
 `__vdso_clock_getres@LINUX_2.6` with the verified continuous nanosecond
-timebase. For IDs 0, 1 and 3 through 9 the vDSO and the direct syscall
+timebase. For IDs 0 through 9 the vDSO and the direct syscall
 can report 1 ns without reading the current counter. Other providers
 retain the frequency query. See the [clock tests](../../../../../tests/native-performance/guest-vdso.md).
 
@@ -757,7 +757,11 @@ one at the same timestamp. The estimate covers tasks managed by the
 same Alter supervisor. It cannot observe native scheduler preemption,
 priority differences or time spent running other services. Do not use
 it for resource limits or utilization measurements.
-`CLOCK_PROCESS_CPUTIME_ID` and exact CPU accounting remain unavailable.
+
+`CLOCK_PROCESS_CPUTIME_ID` (2) sums the same estimates across the calling
+thread group at one sample time. It retains the time of exited and reaped
+threads, excludes other processes sharing the VM, and starts at zero for
+a new process. An exec within the same process preserves the balance.
 
 `clock_nanosleep` supports relative and absolute waits against `CLOCK_REALTIME`,
 `CLOCK_MONOTONIC`, and `CLOCK_BOOTTIME`, sharing the existing one-shot alarm and

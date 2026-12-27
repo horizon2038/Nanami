@@ -11,6 +11,8 @@ const UNKNOWN: usize = MAX_CPUS;
 #[derive(Clone, Copy)]
 pub(super) struct ThreadTime {
     charged: Word,
+    // CPU time of reaped siblings. Only the process clock includes it.
+    retired: Word,
     since: Option<Word>,
     cpu: usize,
 }
@@ -24,6 +26,7 @@ impl Default for ThreadTime {
 impl ThreadTime {
     pub(super) const EMPTY: Self = Self {
         charged: 0,
+        retired: 0,
         since: None,
         cpu: UNKNOWN,
     };
@@ -178,5 +181,52 @@ impl Runtime {
         let clock = &mut self.cpu_accounting.cores[task.cpu];
         clock.advance(nanoseconds(ticks, hz));
         Some(task.total(clock.share_ns))
+    }
+
+    /// Called after the last pause and immediately before clearing a slot.
+    /// A reaped thread's work belongs to its process, never to wait's parent.
+    pub(super) fn retire_cpu_time(&mut self, index: usize) {
+        let retiring = &self.managed[index];
+        let total = retiring
+            .cpu_time
+            .charged
+            .saturating_add(retiring.cpu_time.retired);
+        if total == 0 {
+            return;
+        }
+        let group = retiring.tgid;
+        let recipient = self
+            .managed_slot(group)
+            .filter(|&i| i != index && self.managed[i].tgid == group)
+            .or_else(|| {
+                self.vm_member_indices(retiring.pid).find(|&i| {
+                    i != index && self.managed[i].pid != 0 && self.managed[i].tgid == group
+                })
+            });
+        if let Some(other) = recipient {
+            let balance = &mut self.managed[other].cpu_time.retired;
+            *balance = balance.saturating_add(total);
+        }
+    }
+
+    /// Sample the entire thread group at one instant. A CLONE_VM peer
+    /// outside this group owns an independent process clock.
+    pub fn process_cpu_ns(&mut self, pid: Word, ticks: Word, hz: Word) -> Option<Word> {
+        let group = self.managed[self.managed_slot(pid)?].tgid;
+        let now = nanoseconds(ticks, hz);
+        let mut total: Word = 0;
+        for index in self.vm_member_indices(pid) {
+            let member = &self.managed[index];
+            if member.pid == 0 || member.tgid != group {
+                continue;
+            }
+            let task = member.cpu_time;
+            let clock = &mut self.cpu_accounting.cores[task.cpu];
+            clock.advance(now);
+            total = total
+                .saturating_add(task.total(clock.share_ns))
+                .saturating_add(task.retired);
+        }
+        Some(total)
     }
 }

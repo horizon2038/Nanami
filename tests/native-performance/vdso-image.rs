@@ -200,7 +200,7 @@ fn wall_clock_exports_share_the_origin_and_fall_back_on_unavailable_samples() {
             let seconds: extern "C" fn(*mut u64) -> u64 = core::mem::transmute(p.add(entry(2)));
             let timeval: extern "C" fn(&mut [u64; 2], usize) -> i32 = core::mem::transmute(p.add(entry(3)));
             let resolution: extern "C" fn(i32, *mut u64) -> i32 = core::mem::transmute(p.add(entry(4)));
-            for id in [0, 1, 3, 4, 5, 6, 7, 8, 9] {
+            for id in 0..=9 {
                 let mut out = [u64::MAX; 2];
                 assert_eq!(resolution(id, out.as_mut_ptr()), 0);
                 assert_eq!(out, [0, 1]);

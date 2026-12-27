@@ -57,6 +57,7 @@ impl Runtime {
                 {
                     self.managed[i].mappings.release();
                 }
+                self.retire_cpu_time(i);
                 self.forget_vm_member(i);
                 self.fault_routes[i].set(FaultRoute::Central);
                 self.managed[i] = ManagedProcess::EMPTY;

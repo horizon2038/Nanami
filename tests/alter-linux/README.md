@@ -1670,6 +1670,36 @@ In a four-vCPU fullscreen run the native trace and X11 agreed at
 next move. During the stall the native plane reached (919, 855) before
 the X server could report it.
 
+Under sustained load a drag can start and finish between two calls to
+`XQueryPointer`. Start the probe with `--drag` to collect X11 button and
+motion events as well. This adds an 80×80 input-only window at (880, 820)
+for this test. It intercepts pointer input in that area until the probe
+exits. It does not warp the pointer or draw over the test page.
+
+For a live workload, start [the worker page](#surf-launch-and-event-loop-observations)
+in Surf. Keep its window clear of the input target. Leave Xorg running
+and start the motion burst when the server receives `/workers/job.js`.
+Use the same coordinates as in the stall test. Expect the following
+events before the final move to (305, 563).
+
+```text
+X11-BUTTON press 1 930 868 0x0
+X11-DRAG 906 854 0x100
+X11-BUTTON release 1 906 854 0x100
+```
+
+X reports the mask immediately before each button transition, so the
+release still carries `0x100`. A motion report can repeat at the same
+coordinates. Verify exactly one press and one release, then a final
+`X11-POINTER 305 563 0x0`. Check the worker completion and visible
+tiles separately.
+
+With four vCPUs at `5b462ee0`, both the display-only and Venus runs
+recorded one press, two motions to (906, 854) and one release. The
+native cursor and X11 agreed at each stop, including the final move.
+The top and bottom rows each retained all 1,920 test pixels. The worker
+page completed and the browser passed the visible tile checks.
+
 ## Large thread groups
 
 Build `thread-burst.c` with `cc -O2 -Wall -Wextra -Werror -pthread` and run

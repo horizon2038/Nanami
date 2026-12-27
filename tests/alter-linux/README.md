@@ -1700,6 +1700,18 @@ native cursor and X11 agreed at each stop, including the final move.
 The top and bottom rows each retained all 1,920 test pixels. The worker
 page completed and the browser passed the visible tile checks.
 
+To combine the two checks, stop Xorg for five seconds as soon as the
+server receives `/workers/job.js`. Send the 136 motions while Xorg is
+stopped. Check the native coordinates before both the Xorg resume and
+the `/workers/done` request. Once Xorg resumes, check X11 and perform
+the drag. Keep the worker completion and visible tile checks enabled.
+
+On four KVM vCPUs with both Venus and display-only VirtIO, the native
+cursor reached (919, 855) during the pause. The worker request completed
+before Xorg resumed. The X11 position caught up on resume, and the probe
+recorded one press and one release at the expected coordinates in each
+run. All 1,920 pixels on both edge rows matched during the pause.
+
 ### Xfce pointer shapes
 
 Run this in a disposable desktop with `NANAMI_WINDOW_CURSOR=1` in the
@@ -1916,10 +1928,21 @@ Build the X11 observer with `cc -O2 -Wall -Wextra -Werror chromium-interactive.c
 -o chromium-interactive -lX11 -lXtst` and copy it into a disposable Debian
 desktop guest. The observer never starts Chromium or changes its settings.
 It looks for a Chromium window at 100% zoom with the fixture title and
-visible blue SVG, clicks the link and checks the same window for the new
-title and purple SVG. It then asks the window manager client to close.
-The display must be unobstructed and large enough for the whole window.
+visible blue SVG. It positions the X11 pointer over the link, waits for
+the browser to paint its hover background (`#ffd580`), clicks once and
+checks the same window for the new title and purple SVG. It then sends
+`WM_DELETE_WINDOW`. Keep the entire window visible and unobstructed.
 Check both `CHROMIUM-INTERACTIVE-PASS` and the browser's exit status.
+
+For a fullscreen pointer test, run `./chromium-interactive --external-pointer`
+and use the [QEMU cursor trace](#fullscreen-edges-and-xfce-pointer). This
+mode sends no XTest motion or button events. On each `Chromium link target X Y`
+line, move the native pointer to the reported X11 screen position using
+the QEMU monitor. The target can change as browser controls appear. Wait
+for `Chromium painted Nanami-Interactive-Ready`, which requires both the
+X11 coordinates and the hover color. Confirm the same position in the
+native trace and send one `mouse_button 1` followed by `mouse_button 0`.
+Check for a single request to `/latency/second` and the usual pass marker.
 
 The current Debian profile runs as root. To check Chromium's own
 startup policy, run the following in a fresh disposable guest.
@@ -1932,9 +1955,11 @@ echo "$?"
 ```
 
 On Debian 13, Chromium 156.0.8078.159 reported that running as root
-without `--no-sandbox` is unsupported and returned 1. This check stops
-before the window and navigation tests. The desktop launcher and the
-browser's default flags are unchanged.
+without `--no-sandbox` is unsupported and returned 1. The upstream
+[Linux zygote host](https://chromium.googlesource.com/chromium/src/+/HEAD/content/browser/zygote_host/zygote_host_impl_linux.cc)
+checks the user ID before selecting a [sandbox](https://chromium.googlesource.com/chromium/src/+/HEAD/sandbox/linux/README.md).
+The process stops before creating a window. The desktop launcher and
+the browser's default flags are unchanged.
 
 For the root-only compatibility test, use a fresh VM with
 network access restricted to the trusted local fixture and no personal
@@ -1959,6 +1984,14 @@ executable, and another contiguous allocation of that size failed.
 
 On a display-only VirtIO device the default profile passed two launch,
 navigation and close cycles after the root policy check.
+
+At `ead06833`, one display-only run with a click immediately after the
+first paint stalled on the blue page. The HTTP log contained no request
+for the second document. With the hover check, two display-only runs
+and five Venus runs reached the purple page and exited cleanly.
+Separate fullscreen runs with `--external-pointer` also passed on both
+devices. X11 and the native trace agreed at (330, 385) on the link,
+and each click produced one request for the second document.
 
 The immutable image cache prefers to keep the most recently used main
 ELF larger than 64 MiB when a smaller source fits alongside it. For

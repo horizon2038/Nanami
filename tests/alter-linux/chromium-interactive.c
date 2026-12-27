@@ -1,6 +1,6 @@
 /* Inspect Chromium on /latency, or Chromium or Surf on /workers.
  * No browser switches are added here. Use a disposable, single-window profile.
- * XTest exercises X11 input and does not test Honoka pointer delivery. */
+ * Use --external-pointer to feed mouse input through Honoka. */
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/extensions/XTest.h>
@@ -54,7 +54,7 @@ static int square(Display *d, Window window, unsigned long rgb, int *x, int *y) 
     if (!XGetWindowAttributes(d, window, &a) || a.map_state != IsViewable ||
         !XTranslateCoordinates(d, window, a.root, 0, 0, &left, &top, &child) ||
         left < 0 || top < 0 || a.width < 360 || a.height < 260 ||
-        left + 200 > WidthOfScreen(a.screen) || top + a.height > HeightOfScreen(a.screen))
+        left + 320 >= WidthOfScreen(a.screen) || top + a.height > HeightOfScreen(a.screen))
         return 0;
     XImage *image = XGetImage(d, a.root, left, top, 200, a.height, AllPlanes, ZPixmap);
     if (!image) return 0;
@@ -63,14 +63,29 @@ static int square(Display *d, Window window, unsigned long rgb, int *x, int *y) 
         if ((XGetPixel(image, 80, row) & 0xffffff) != rgb) continue;
         if ((XGetPixel(image, 24, row + 8) & 0xffffff) != rgb ||
             (XGetPixel(image, 135, row + 120) & 0xffffff) != rgb) continue;
-        /* Link at (200, 150) in the document. Image top is at y = 16. */
-        *x = left + 254;
-        *y = top + row + 142;
+        /* The center of the link is (320, 166). The image starts at y = 16. */
+        *x = left + 320;
+        *y = top + row + 150;
         found = 1;
         break;
     }
     XDestroyImage(image);
     return found;
+}
+
+/* XSync alone cannot tell us when Chromium has processed the motion.
+ * Check the fixture's hover background below the text before clicking. */
+static int link_hovered(Display *d, Window root, int x, int y) {
+    Window screen, child;
+    int rx, ry, wx, wy;
+    unsigned int buttons;
+    if (!XQueryPointer(d, root, &screen, &child, &rx, &ry, &wx, &wy, &buttons) ||
+        rx != x || ry != y || (buttons & Button1Mask)) return 0;
+    XImage *image = XGetImage(d, root, x, y + 10, 1, 1, AllPlanes, ZPixmap);
+    if (!image) return 0;
+    int hovered = (XGetPixel(image, 0, 0) & 0xffffff) == 0xffd580;
+    XDestroyImage(image);
+    return hovered;
 }
 
 /* After the final scroll in surf-workers.html, tiles 3 and 4 are visible
@@ -128,25 +143,41 @@ static int workers(Display *d, const char *app) {
     return 3;
 }
 
-static int navigation(Display *d) {
+static int navigation(Display *d, int external_pointer) {
     const char *stages[] = {"Nanami-Interactive-Ready", "Nanami-Navigation"};
     const unsigned long colors[] = {0x1256a1, 0x6d46a5};
     Window root = DefaultRootWindow(d), window = None;
     Atom title = XInternAtom(d, "_NET_WM_NAME", False);
     for (int page = 0; page < 2; page++) {
-        int x = 0, y = 0;
+        int x = 0, y = 0, pointer_x = -1, pointer_y = -1;
+        Window pointed = None;
         struct timespec start, now;
         clock_gettime(CLOCK_MONOTONIC, &start);
         for (;;) {
             Window candidate = find_window(d, root, title, "Chromium", stages[page], 5);
             if (candidate != None && (!page || candidate == window) &&
                 square(d, candidate, colors[page], &x, &y)) {
-                window = candidate;
-                break;
+                if (page) break;
+                if (pointed != candidate || pointer_x != x || pointer_y != y) {
+                    if (!external_pointer) {
+                        XSetInputFocus(d, candidate, RevertToParent, CurrentTime);
+                        if (!XTestFakeMotionEvent(d, DefaultScreen(d), x, y, 0)) return 4;
+                        XSync(d, False);
+                    }
+                    pointed = candidate;
+                    pointer_x = x;
+                    pointer_y = y;
+                    printf("Chromium link target %d %d\n", x, y);
+                    fflush(stdout);
+                } else if (link_hovered(d, root, x, y)) {
+                    window = candidate;
+                    break;
+                }
             }
             clock_gettime(CLOCK_MONOTONIC, &now);
             if (now.tv_sec - start.tv_sec >= 45) {
-                fprintf(stderr, "Timed out waiting for %s (window=%lu)\n", stages[page], candidate);
+                fprintf(stderr, "Timed out waiting for %s (window=%lu)\n",
+                        pointed ? "link hover" : stages[page], candidate);
                 return 3;
             }
             usleep(150000);
@@ -154,9 +185,8 @@ static int navigation(Display *d) {
         printf("Chromium painted %s 0x%06lx\n", stages[page], colors[page]);
         fflush(stdout);
         if (page) break;
-        XSetInputFocus(d, window, RevertToParent, CurrentTime);
-        if (!XTestFakeMotionEvent(d, DefaultScreen(d), x, y, 0) ||
-            !XTestFakeButtonEvent(d, 1, True, 0) ||
+        if (external_pointer) continue;
+        if (!XTestFakeButtonEvent(d, 1, True, 0) ||
             !XTestFakeButtonEvent(d, 1, False, 0)) return 4;
         XSync(d, False);
     }
@@ -166,15 +196,16 @@ static int navigation(Display *d) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 1 && (argc != 3 || strcmp(argv[1], "--workers") ||
+    int external_pointer = argc == 2 && !strcmp(argv[1], "--external-pointer");
+    if (argc != 1 && !external_pointer && (argc != 3 || strcmp(argv[1], "--workers") ||
         (strcasecmp(argv[2], "Chromium") && strcasecmp(argv[2], "surf")))) {
-        fprintf(stderr, "usage: %s [--workers Chromium|surf]\n", argv[0]);
+        fprintf(stderr, "usage: %s [--external-pointer | --workers Chromium|surf]\n", argv[0]);
         return 2;
     }
     Display *d = XOpenDisplay(NULL);
     if (!d) return 1;
     XSetErrorHandler(ignore_gone_window);
-    int result = argc == 3 ? workers(d, argv[2]) : navigation(d);
+    int result = argc == 3 ? workers(d, argv[2]) : navigation(d, external_pointer);
     XCloseDisplay(d);
     return result;
 }

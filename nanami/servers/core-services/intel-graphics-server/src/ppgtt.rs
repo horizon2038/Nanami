@@ -14,6 +14,10 @@ const VA_SIZE: Word = 1 << 48;
 // Unmapping a private DMA extent defers physical reclamation in Alpha.
 // Bound the high-water mark and reuse empty tables for repeated binds.
 const MAX_TABLES: usize = 256;
+// Each leaf covers 2 MiB. The render pool can reach 768 MiB on the
+// current server heap. Give it a GiB of leaf coverage for split binds.
+// Upper levels and the independent blitter keep their original quotas.
+const MAX_RENDER_LEAVES: usize = 512;
 const PAT_WB_LLC: u64 = 3 | (1 << 2);
 
 /// The blitter and renderer share the GT-wide private page attribute
@@ -85,8 +89,9 @@ impl Level {
         parents: &mut [Table],
         first: Word,
         last: Word,
+        limit: usize,
     ) -> Result<(), RequestError> {
-        if last - first >= MAX_TABLES {
+        if last - first >= limit {
             return Err(RequestError::Unsupported);
         }
         let start = self.bound.partition_point(|table| table.region < first);
@@ -95,7 +100,7 @@ impl Level {
         if missing > self.spare.len() {
             self.recycle(parents, first, last)?;
         }
-        if missing > MAX_TABLES - self.bound.len() {
+        if missing > limit - self.bound.len() {
             return Err(RequestError::Unsupported);
         }
         self.bound
@@ -333,14 +338,16 @@ impl PageTables {
         first: Word,
         last: Word,
     ) -> Result<(), RequestError> {
+        let leaves = if self.render.is_some() { MAX_RENDER_LEAVES } else { MAX_TABLES };
         self.leaves
-            .prepare(&mut self.directories.bound, first, last)?;
+            .prepare(&mut self.directories.bound, first, last, leaves)?;
         self.directories
-            .prepare(&mut self.pdpts.bound, gpu >> 30, (end - 1) >> 30)?;
+            .prepare(&mut self.pdpts.bound, gpu >> 30, (end - 1) >> 30, MAX_TABLES)?;
         self.pdpts.prepare(
             core::slice::from_mut(&mut self.root),
             gpu >> 39,
             (end - 1) >> 39,
+            MAX_TABLES,
         )?;
         for region in first..=last {
             if self.leaves.lookup(region).is_err() {

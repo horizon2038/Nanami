@@ -542,6 +542,9 @@ pub const NANAMI_INFO_ARCHITECTURE_NAME: Word = 4;
 pub const NANAMI_INFO_PLATFORM_NAME: Word = 5;
 pub const NANAMI_INFO_KERNEL_VERSION: Word = 6;
 pub const NANAMI_INFO_OS_VERSION: Word = 7;
+/// Remaining heap backed by unused frame slots for the caller, and free
+/// physical memory, in bytes. Neither value reserves a contiguous run.
+pub const NANAMI_INFO_DMA_CAPACITY: Word = 8;
 
 #[cfg(test)]
 mod irq_tests {

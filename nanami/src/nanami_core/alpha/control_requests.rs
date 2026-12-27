@@ -65,6 +65,13 @@ impl Alpha {
                     info.free_pages.saturating_mul(PAGE_SIZE),
                 ))
             }
+            nanami_uapi::os::NANAMI_INFO_DMA_CAPACITY => {
+                let pages = self.processes.remaining_heap_pages(
+                    request.identifier, PAGE_SIZE, PROCESS_FRAME_TOTAL_PAGES,
+                )?;
+                let info = self.memory.physical_memory_info()?;
+                Ok((pages * PAGE_SIZE, info.free_pages.saturating_mul(PAGE_SIZE)))
+            }
             NANAMI_INFO_PROCESS => {
                 let info = self.processes.statistics();
                 Ok((info.running, info.exited))

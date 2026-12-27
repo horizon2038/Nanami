@@ -26,7 +26,7 @@ The same image handles all three configurations.
 
 | Device available to Nanami | Result |
 | --- | --- |
-| Supported Intel Gen8 or Gen9 Core GPU | Experimental Intel server with Mesa ANV or HasVK. See [the physical test guide](../../docs/gpu-bare-metal.md). Direct hardware execution is unverified. |
+| Supported Intel Gen8 or Gen9 Core GPU | Experimental Intel server with Mesa ANV or HasVK. See [the physical test guide](../../docs/gpu-bare-metal.md) and [the i3-8100T results](../../docs/gpu-surf.md). |
 | VirtIO-GPU with a Venus capset | Forward rendering through the [host renderer](../../docs/gpu-venus.md#distribution-mesa-with-virtio-venus). |
 | No usable render service | Xfce uses virtual KMS. Mesa provides software OpenGL through llvmpipe and Vulkan through Lavapipe. |
 

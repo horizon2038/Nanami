@@ -201,13 +201,18 @@ impl<E: Engine> Resident<E> {
             return -1;
         }
         let vm = unsafe { &mut *state.cast::<Self>() };
-        status(
-            vm.create(unsafe { *size } as Word)
-                .map(|(id, bytes)| unsafe {
-                    *size = bytes as u64;
-                    *handle = id;
-                }),
-        )
+        let requested = unsafe { *size } as Word;
+        let allocation = vm.create(requested);
+        if let Err(error) = allocation {
+            nanami_runtime::println!(
+                "[intel-graphics] BO allocation failed bytes={} error={} pages={:?}",
+                requested, error, vm.buffer_memory()
+            );
+        }
+        status(allocation.map(|(id, bytes)| unsafe {
+            *size = bytes as u64;
+            *handle = id;
+        }))
     }
 
     unsafe extern "C" fn abi_close(state: *mut c_void, handle: u32) -> i32 {

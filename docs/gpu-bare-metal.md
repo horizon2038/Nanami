@@ -2,7 +2,9 @@
 
 最初の検証対象は [Core i3-8100 の UHD Graphics 630](https://www.intel.com/content/www/us/en/products/sku/126688/intel-core-i38100-processor-6m-cache-3-60-ghz/specifications.html)
 （Coffee Lake、8086:3e91 または 8086:3e92）。Nanami を UEFI で起動し、Alter/Linux
-上で Debian 13 amd64 のプログラムを動かす。実機での直接描画はまだ未検証。
+上で Debian 13 amd64 のプログラムを動かす。[i3-8100T の実機記録](gpu-surf.md)
+では、v0.12.0 で 8086:3e91 の描画・計算と Native Venus の画素照合が成功した。
+続く WebKit と SuperTuxKart の確保失敗は別途検証中。
 [検証記録](gpu-linux-kvm.md) の Intel N150 は、Linux ホストが GPU を管理する
 VirtIO 経由の測定で、ここで試す Nanami の Intel ドライバーとは経路が異なる。
 

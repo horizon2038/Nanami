@@ -30,8 +30,14 @@
    }
 #endif
    struct vkr_device_memory *mem = vkr_device_memory_create_and_add(ctx, args);
-   if (!mem)
+   if (!mem) {
+      vkr_log("vkAllocateMemory ctx=%u id=%" PRIu64 " bytes=%" PRIu64
+              " type=%u import=%u result=%d",
+              ctx->ctx_id, vkr_cs_handle_load_id((const void **)args->pMemory,
+                                                 VK_OBJECT_TYPE_DEVICE_MEMORY),
+              alloc_info->allocationSize, mem_type_index, import ? 1u : 0u, args->ret);
       return;
+   }
    mem->property_flags =
       physical_dev->memory_properties.memoryTypes[mem_type_index].propertyFlags;
    mem->udmabuf_fd = -1;

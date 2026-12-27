@@ -1059,6 +1059,26 @@ fn sparse_ppgtt_crosses_all_directory_boundaries_and_reuses_empty_tables() {
 }
 
 #[test]
+fn render_ppgtt_covers_the_resident_heap_and_bounds_sparse_binds() {
+    use nanami_uapi::intel_graphics::Platform;
+    let hardware = reset();
+    let mut tables = ppgtt::PageTables::for_render(8, Platform::Broadwell).unwrap();
+    let (physical, local) = request_dma(PAGE).unwrap();
+    // Populate the first page of each 2 MiB region without allocating
+    // a GiB of host memory for this page-table test.
+    for slot in 0..512 {
+        tables.map(slot << 21, physical, PAGE).unwrap();
+    }
+    let allocated = hardware.0.borrow().memory.len();
+    assert_eq!(tables.map(1 << 30, physical, PAGE), Err(RequestError::Unsupported));
+    assert_eq!(hardware.0.borrow().memory.len(), allocated);
+    assert_eq!(hardware.0.borrow().ppgtt(tables.root(), 511 << 21), local);
+    tables.unmap(0, PAGE);
+    tables.map(1 << 30, physical, PAGE).unwrap();
+    assert_eq!(hardware.0.borrow().ppgtt(tables.root(), 1 << 30), local);
+}
+
+#[test]
 fn sparse_ppgtt_preflights_overlap_quota_and_invalid_ranges() {
     let hardware = reset();
     let mut tables = ppgtt::PageTables::new(8).unwrap();

@@ -15,6 +15,19 @@ pub mod abi;
 #[path = "mesa/system.rs"]
 pub mod system;
 
+/// Grants stay mapped for reuse until the device exits. Leave at least
+/// half the remaining server heap for Mesa, translation tables and CPU
+/// mappings, and three quarters of free RAM for other services. ANV can
+/// expose half this amount as its Vulkan heap. Keep both page aligned.
+pub fn render_budget(heap_bytes: Word, free_bytes: Word) -> Result<Word, RequestError> {
+    let available = (heap_bytes / 2).min(free_bytes / 4);
+    let bytes = available - available % (2 * PAGE_BYTES);
+    if bytes == 0 {
+        return Err(RequestError::Unsupported);
+    }
+    Ok(bytes)
+}
+
 struct Alias {
     mapping: DriverMapping,
     refs: Word,

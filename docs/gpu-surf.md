@@ -1,0 +1,110 @@
+# Surf on Alter/Linux
+
+## Direct Intel report
+
+The v0.12.0 serial log from a Core i3-8100T (Coffee Lake, PCI
+`8086:3e91`, four cores) records the following sequence.
+
+* Nanami owns the Intel display and render engine. The display is
+  1920×1080. RCS reports MSI enabled. Mesa ANV passes its draw and
+  compute check with 65,536 pixels and 11,759,459 ns elapsed.
+* Native Venus reports 146 local batches, 146 samples, 123,008,417 ns
+  engine time, 64 frames, 4,177,920 checked pixels and four presents.
+  The Alter/Linux session advertises sharing and timelines. Its Honoka
+  image stream measures 1912×1046.
+* WebKitWebProcess twice loses a device memory object (Vulkan object
+  type 8, IDs 646 and 159 in different contexts). The first failing
+  command is `vkBindImageMemory2`. The Venus command stream fails,
+  `vkNotifyRingMESA` returns a command stream error and the submit
+  fails with status 5. WebKit aborts and Surf subsequently faults
+  at address 0x57c. The two capability messages precede only the
+  second failure. The log does not identify the allocation result.
+* A subsequent SuperTuxKart run loses object 265 of the same type on
+  `vkBindBufferMemory2`. This implicates a path shared by images and
+  buffers.
+
+This establishes direct GPU execution on this particular board. It
+does not establish correct browser operation, sustained load, recovery
+or support on other devices. The raw serial trace is kept outside Git.
+
+## Comparison on the development host
+
+The baseline uses the ordinary Debian disk on KVM, AHCI, a temporary
+overlay and the distribution packages for Surf 2.1+git20250419-1 and
+WebKitGTK 2.54.5-1~deb13u1. A loopback HTTP server serves
+[`surf-latency.html`](../tests/alter-linux/surf-latency.html). The
+[`surf-interactive.c`](../tests/alter-linux/surf-interactive.c)
+`--latency` check observes the title and X11 pixels on first paint and
+after a click. The N150 uses Linux ANV via VirtIO Venus. Its driver
+and memory management differ from Nanami's direct Intel service.
+
+The unmodified host renderer passed at 1280×720 with four vCPUs.
+With allocation tracing in virglrenderer 1.3.0 and a 1912×1046 stream,
+one and four vCPUs also passed. The WebKit renderer's peak page-rounded
+Vulkan allocations were 67,715,072 and 61,599,744 bytes respectively.
+Both traces include two simultaneously live 18,939,996-byte requests.
+These figures exclude private driver buffers and other contexts.
+The four-vCPU run requested a smaller advertised heap. Its attempted
+limit did not match the transport context name and did not fire.
+The runs overlapped compilation and are functional checks only.
+
+## Failure control
+
+On that same 1912×1046 desktop, a diagnostic host renderer returned
+`VK_ERROR_OUT_OF_DEVICE_MEMORY` before creating any new allocation
+that would exceed 56 MiB of live, page-rounded memory per Alter client.
+This artificially constrained host is a test of error propagation. It
+cannot measure the free memory on the original machine.
+
+* With the release ICD, the host rejected ID 135 (18,939,996 bytes
+  with 42,655,744 bytes already live). The very next image bind
+  referenced that exact missing ID. WebKit aborted at PC 0x10bcfa51c
+  and Surf faulted at 0x57c, matching the physical report.
+* With `VN_PERF=no_async_mem_alloc` applied only to the release browser
+  for comparison, the host rejected attempts on all three memory
+  types (IDs 145–147). Zink reported a failed transient resource.
+  Both X11 pixel checks passed and the same ring remained usable.
+
+In Mesa 26.0.3, `vn_device_memory_alloc_simple` normally treats a
+queued request as successful. A failed renderer allocation creates
+no Vulkan object. The supervised ICD must wait for the allocation
+reply before publishing the handle. This covers imports and ordinary
+allocations. Other Vulkan operations retain their existing ordering.
+
+The rebuilt Debian ICD (SHA-256
+`da22fa040d0746e507ec254a95deb4919c27b71800dad31a51c4de97b2015bff`)
+passed first paint and navigation without a `VN_PERF` override on
+both one and four vCPUs with the same 56 MiB injection. The renderer
+rejected three allocations on each run and saw subsequent allocations
+on the original context. There was no command stream error. This is
+insufficient to resolve persistent memory pressure. The physical host
+also reported a failed 1,920,000-byte Zink heap 5 allocation with
+synchronous allocation enabled. The old direct driver assigned 128 MiB
+to the entire resident pool. ANV exposed half as a 64 MiB Vulkan heap.
+The new pool uses the smaller of one quarter of free RAM or half the
+caller's remaining heap and frame capacity, rounded down to an even
+number of pages. It allocates on demand and keeps free grants for reuse.
+Render page tables can cover 1 GiB of densely mapped buffers. The old
+512 MiB limit could have stopped a bind inside the new pool. Sparse
+layouts still have a finite quota. The memory snapshot at startup
+cannot guarantee that every later allocation will succeed.
+
+## Regression checks
+
+With the full 1920×1080 stream in fullscreen, four KVM vCPUs passed
+both pixel checks at the ordinary host memory limit. A single vCPU
+passed both checks with the 56 MiB cap and three rejected allocations.
+The latter still produces Zink's allocation diagnostics. The important
+result is that the same client recovers and continues drawing.
+
+The Debian console [negative control](gpu-linux-kvm.md#private-intel-memory-sharing-on-debian)
+caps the resident Intel pool at 128 MiB and runs
+`vk-check venus-intel future --pressure`. The guest checks for a
+successful allocation followed by `VK_ERROR_OUT_OF_DEVICE_MEMORY`,
+frees the objects and submits work on the same device. The host
+matches the rejected allocation size and status in the renderer log.
+The observer must still fail the pixel check because it never executes
+GPU commands. With one and four vCPUs, ANV rejected the fifth 16 MiB
+request and HasVK rejected the fourth 32 MiB request. Both returned
+to zero live pages after the last producer exited. Desktop probes and
+physical boots keep the full calculated budget.

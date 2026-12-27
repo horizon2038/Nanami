@@ -274,7 +274,15 @@ fn check() -> Result<(), RequestError> {
         tables: ppgtt::PageTables::for_render(8, id.platform)?,
         count: &count,
     };
-    let mut vm = mesa::Resident::new(1, 128 << 20, engine);
+    let budget = linked::render_budget()?;
+    // Keep the headless allocation-recovery test bounded independently
+    // of VM RAM. The desktop exercises the production budget unchanged.
+    let budget = if rt::process_arg(2) == Some(b"--debian-probes") {
+        budget.min(128 << 20)
+    } else {
+        budget
+    };
+    let mut vm = mesa::Resident::new(1, budget, engine);
     let physical = vm.physical(Address::new(0, 2, 0), id, &topology)?;
     let driver = linked::initialize(&physical)?;
     if broadwell || rt::process_arg(1) == Some(b"--render") {

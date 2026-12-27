@@ -66,6 +66,35 @@ static VkDeviceMemory allocate(VkMemoryRequirements req, VkMemoryPropertyFlags r
     return allocation;
 }
 
+// Exercise the bounded Intel observer heap with individually valid requests.
+// The caller continues through buffer and image binds on this same device.
+static void allocation_pressure(void) {
+    uint32_t type = memory_type((VkMemoryRequirements){.memoryTypeBits = UINT32_MAX},
+                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+    VkDeviceSize heap = memory.memoryHeaps[memory.memoryTypes[type].heapIndex].size;
+    if (heap < 4 || heap > (128u << 20)) {
+        fprintf(stderr, "Expected a bounded observer heap, got %" PRIu64 " bytes\n", heap);
+        exit(EXIT_FAILURE);
+    }
+    VkMemoryAllocateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = heap / 4, .memoryTypeIndex = type,
+    };
+    VkDeviceMemory live[5];
+    unsigned count = 0;
+    for (; count < 5; ++count) {
+        VkResult result = vkAllocateMemory(device, &info, NULL, &live[count]);
+        if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY) break;
+        VK(result);
+    }
+    if (count == 0 || count == 5) {
+        fprintf(stderr, "Expected allocation success followed by device OOM, got %u successes\n", count);
+        exit(EXIT_FAILURE);
+    }
+    printf("Observer device OOM after %u allocations of %" PRIu64 " bytes\n", count, info.allocationSize);
+    while (count) vkFreeMemory(device, live[--count], NULL);
+}
+
 static VkPipelineShaderStageCreateInfo shader(VkShaderStageFlagBits stage,
                                              const uint32_t *code, size_t size) {
     VkShaderModuleCreateInfo info = {
@@ -231,7 +260,9 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
     int record = argc == 3 && !strcmp(argv[2], "record");
     int transfer = argc == 3 && !strcmp(argv[2], "transfer");
     int timeline = transfer || (argc == 3 && !strcmp(argv[2], "timeline"));
-    int future = argc == 3 && !strcmp(argv[2], "future");
+    int pressure = argc == 4 && !strcmp(argv[1], "venus-intel") &&
+                   !strcmp(argv[2], "future") && !strcmp(argv[3], "--pressure");
+    int future = pressure || (argc == 3 && !strcmp(argv[2], "future"));
     int imported = argc == 3 && !strcmp(argv[2], "dri3-vk");
     int stream = imported || (argc == 3 && !strcmp(argv[2], "dri3-cpu"));
     int dri3 = stream || (argc == 3 && !strcmp(argv[2], "dri3"));
@@ -246,7 +277,7 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
     int atomic = argc == 3 && !strcmp(argv[2], "atomic");
     int kms = argc == 3 && !strcmp(argv[2], "kms");
     if (argc != 2 && !swap && !kms && !gbm && !dri3 && !atomic && !timeline && !record && !timestamp && !future && !compile && !external) {
-        fprintf(stderr, "Usage: %s lvp|venus-lvp|intel|venus-intel [kms|gbm|swap|x11|wayland|dri3|dri3-cpu|dri3-vk|atomic|xfce|multi|recovery|timeline|transfer|record|timestamp|future|external|external-map|external-queue|external-abandon|external-sync|external-fence|compile]\n", argv[0]);
+        fprintf(stderr, "Usage: %s lvp|venus-lvp|intel|venus-intel [kms|gbm|swap|x11|wayland|dri3|dri3-cpu|dri3-vk|atomic|xfce|multi|recovery|timeline|transfer|record|timestamp|future [--pressure]|external|external-map|external-queue|external-abandon|external-sync|external-fence|compile]\n", argv[0]);
         return 2;
     }
     uint64_t start = now_ns();
@@ -302,6 +333,7 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
     }, NULL, &device));
     VkQueue queue;
     vkGetDeviceQueue(device, family, 0, &queue);
+    if (pressure) allocation_pressure();
     if (timeline || external || record) {
         if (external) external_buffer(gpu, queue, family, gate, client, external, argv[1]);
         else if (record) record_commands(queue, family, argv[1]);

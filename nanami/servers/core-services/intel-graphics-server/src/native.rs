@@ -5,9 +5,8 @@ use crate::{
     rcs::{self, Probe},
 };
 use nanami_client::{gpu::{renderer::{StartupFailure, State, Status}, venus}, pci::Address};
-use nanami_runtime::{RequestError, Word};
+use nanami_runtime::RequestError;
 
-const VM_BUDGET: Word = 128 << 20;
 pub fn run(
     mut display: Option<&mut Scanout>,
     prepared: RenderQueue,
@@ -25,7 +24,7 @@ pub fn run(
         queue,
         crate::linked::timer(),
         mode,
-        VM_BUDGET,
+        crate::linked::render_budget()?,
         counters,
         |vm| {
             nanami_runtime::println!(

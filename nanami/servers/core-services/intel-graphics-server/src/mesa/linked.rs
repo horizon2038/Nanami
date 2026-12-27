@@ -15,6 +15,15 @@ use nanami_runtime::{RequestError, Word};
 
 type Consumer = unsafe extern "C" fn(*mut c_void) -> i32;
 
+pub fn render_budget() -> Result<Word, RequestError> {
+    let capacity = nanami_runtime::request_dma_capacity()?;
+    let bytes = crate::mesa::render_budget(capacity.heap_bytes, capacity.free_bytes)?;
+    nanami_runtime::println!(
+        "[intel-graphics] render memory bytes budget={} heap={} free={}",
+        bytes, capacity.heap_bytes, capacity.free_bytes
+    );
+    Ok(bytes)
+}
 
 /// Both ICDs and their encoders use unique symbol prefixes. Keeping
 /// these together prevents an ANV object from entering a HasVK callback.

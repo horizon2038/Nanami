@@ -18,6 +18,17 @@ fn resident<F: FnMut(Word, Word) -> Retirement>(pages: Word, inspect: F) -> Resi
 }
 
 #[test]
+fn render_budget_respects_free_ram_and_server_capacity_without_rounding_up() {
+    use crate::mesa::render_budget;
+    assert_eq!(render_budget(1 << 30, 4 << 30), Ok(512 << 20));
+    assert_eq!(render_budget(1 << 30, 512 << 20), Ok(128 << 20));
+    assert_eq!(render_budget(1 << 30, 256 << 20), Ok(64 << 20));
+    assert_eq!(render_budget(8 * PAGE - 1, usize::MAX), Ok(2 * PAGE));
+    assert_eq!(render_budget(usize::MAX, 8 * PAGE - 1), Err(RequestError::Unsupported));
+    assert_eq!(render_budget(0, 1 << 30), Err(RequestError::Unsupported));
+}
+
+#[test]
 fn overlapping_aliases_pin_the_exact_allocation_until_the_last_unmap() {
     reset();
     let mut vm = resident(4, |_, _| unreachable!());

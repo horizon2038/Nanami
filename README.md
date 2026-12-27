@@ -49,8 +49,9 @@ negoto run -b /alter/linux/debian-desktop --resolution 1280x720 x
 ```
 
 See the [build options](thirdparty/debian/README.md#build-a-disk) and
-[physical Intel test guide](docs/gpu-bare-metal.md). Direct Intel GPU
-execution on the hardware below remains experimental and unverified.
+[physical Intel test guide](docs/gpu-bare-metal.md). The experimental
+Intel driver passed [draw and compute checks on an i3-8100T](docs/gpu-surf.md).
+The browser fixes still need a repeat run on that machine.
 
 ## Tested hardware
 

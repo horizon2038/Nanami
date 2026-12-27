@@ -1747,6 +1747,24 @@ impl ProcessManager {
         Err(CapabilityError::InvalidArgument)
     }
 
+    /// Upper bound for new grants through reserve_process_heap. A thread
+    /// shares both cursors with its memory owner. Recycled private slots
+    /// are unavailable to the append-only DMA path.
+    pub(crate) fn remaining_heap_pages(
+        &self,
+        pid: usize,
+        page_size: usize,
+        max_frame_slots: usize,
+    ) -> Result<usize, CapabilityError> {
+        let owner = self.entry_by_pid(self.memory_owner_pid(pid))
+            .ok_or(CapabilityError::InvalidArgument)?;
+        if page_size == 0 || owner.user_heap_next_va == 0 {
+            return Err(CapabilityError::InvalidArgument);
+        }
+        let bytes = owner.user_heap_limit_va.saturating_sub(owner.user_heap_next_va);
+        Ok((bytes / page_size).min(max_frame_slots.saturating_sub(owner.next_frame_slot)))
+    }
+
     pub fn reserve_process_heap(
         &mut self,
         pid: usize,

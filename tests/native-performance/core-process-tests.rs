@@ -193,6 +193,24 @@ fn replacement_slot_batches_share_the_owner_and_preserve_holes_on_failed_reserva
 }
 
 #[test]
+fn dma_capacity_tracks_the_shared_heap_and_frame_slots_without_reserving_them() {
+    let mut m = manager();
+    install(&mut m, 1, 201);
+    install(&mut m, 2, 202);
+    m.share_address_space(2, 1).unwrap();
+    assert_eq!(m.remaining_heap_pages(3, 4096, 1024), Err(CapabilityError::InvalidArgument));
+    assert_eq!(m.remaining_heap_pages(1, 0, 1024), Err(CapabilityError::InvalidArgument));
+    assert_eq!(m.remaining_heap_pages(2, 4096, 1024), Ok(512));
+    assert_eq!(m.remaining_heap_pages(1, 4096, 32), Ok(32));
+    let (_, _, base, slot) = m.reserve_process_heap(2, 32, 4096, 1024).unwrap();
+    assert_eq!((base, slot), (0x200000, 0));
+    assert_eq!(m.remaining_heap_pages(1, 4096, 32), Ok(0));
+    assert_eq!(m.remaining_heap_pages(2, 4096, 1024), Ok(480));
+    m.reserve_process_heap(1, 480, 4096, 1024).unwrap();
+    assert_eq!(m.remaining_heap_pages(2, 4096, 1024), Ok(0));
+}
+
+#[test]
 fn preferred_heap_alignment_keeps_exact_slots_shared_cursor_and_space_fallback() {
     let mut m = manager();
     install(&mut m, 1, 201);

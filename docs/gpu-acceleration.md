@@ -8,8 +8,9 @@ the compatibility surface. Track test results by execution environment.
 The [Linux KVM follow-up](gpu-linux-kvm.md) covers the Linux host
 comparison, Intel hardware via VirtIO, the resident Intel drivers, Debian
 and FreeBSD clients. See [the i3-8100 trial guide](gpu-bare-metal.md)
-for the boot image and checks on a physical machine. The native Intel
-driver still needs a successful boot and pixel verification on that GPU.
+for the boot image and checks on a physical machine. The
+[i3-8100T serial trace and Surf regression](gpu-surf.md) cover a
+successful native GPU check and a subsequent browser failure.
 
 ## Where to resume
 
@@ -28,7 +29,7 @@ stepping. No A9N change is needed to build the image.
 
 | Path | Evidence | Outstanding checks |
 |---|---|---|
-| Intel Gen8 and Gen9 Core | Private ANV and HasVK builds, [initial state comparison](gpu-linux-kvm.md#initial-3d-state-on-gen8-and-gen9), [Debian memory sharing and no-execution controls](gpu-linux-kvm.md#private-intel-memory-sharing-on-debian) | Hardware context save, MSI, computed pixels, shared GPU writes, engine recovery and measurements on each generation |
+| Intel Gen8 and Gen9 Core | [Direct 3e91 readback and MSI](gpu-surf.md), [initial state comparison](gpu-linux-kvm.md#initial-3d-state-on-gen8-and-gen9), [Debian memory sharing and no-execution controls](gpu-linux-kvm.md#private-intel-memory-sharing-on-debian) | Direct browser retest, shared GPU writes, recovery, other models and generations |
 | Intel display | [Boot handoff](gpu-linux-kvm.md#splitting-render-and-scanout-ownership), [single-pipe refresh selection](gpu-linux-kvm.md#opt-in-refresh-selection-on-a-single-gen9-core-display), [pointer plane](gpu-linux-kvm.md#independent-pointer-plane) and model tests | Physical link, flip, vblank, cursor and restore, broader modesetting |
 | VirtIO to Linux Intel | Independent i915 engine counters, draw and compute readback, [Debian and Xfce](gpu-linux-kvm.md#full-desktop-regression-before-sharing), [FreeBSD](gpu-linux-kvm.md#freebsd-opengl-launch), [WebGPU](gpu-linux-kvm.md#webgpu-through-the-gpu-service), [Honoka](gpu-linux-kvm.md#interactive-debian-with-gpu-composition) | Recheck transport-specific features against the host versions in the [fence results](gpu-linux-kvm.md#context-timeline-qualification) |
 | CPU | Separate Lavapipe, Zink on Lavapipe and framebuffer tests | Exclude these runs from hardware results |

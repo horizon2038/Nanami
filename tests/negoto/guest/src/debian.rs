@@ -44,10 +44,11 @@ pub fn negative(console: &Console, timer: Word, broadwell: bool) {
     assert_eq!(text.matches("SYNC_FD pending fences=4 binary semaphore imports=4").count(), 2);
     // The observer intentionally never writes GPU fence feedback. Query
     // the renderer's fence state so the pixel test can inspect the result.
-    console.send(b"VN_PERF=no_fence_feedback,no_semaphore_feedback vk-check venus-intel future; printf 'DEBIAN-REJECT-%d\\nEND-OBSERVER\\n' \"$?\"\n");
+    console.send(b"VN_PERF=no_fence_feedback,no_semaphore_feedback vk-check venus-intel future --pressure; printf 'DEBIAN-REJECT-%d\\nEND-OBSERVER\\n' \"$?\"\n");
     let output = console.collect_until(b"END-OBSERVER\r\n", timer);
     let text = String::from_utf8_lossy(&output);
     nanami_runtime::println!("[debian.observer] {}", text);
+    assert!(text.contains("Observer device OOM after "));
     assert!(text.contains("fence pending before host signal"));
     rejected_vulkan(&text, broadwell);
     // Zink also uses timeline semaphore feedback. This no-execution

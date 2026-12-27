@@ -152,6 +152,22 @@
     if (!cpu_acquire && !dev->renderer->info.has_implicit_fencing) {
        VkDeviceMemory mem_handle =
           wsi_common_get_memory(pAcquireInfo->swapchain, *pImageIndex);
+--- a/src/virtio/vulkan/vn_device_memory.c
++++ b/src/virtio/vulkan/vn_device_memory.c
+@@ -31,7 +31,12 @@
+ {
+    VkDevice dev_handle = vn_device_to_handle(dev);
+    VkDeviceMemory mem_handle = vn_device_memory_to_handle(mem);
+-   if (VN_PERF(NO_ASYNC_MEM_ALLOC)) {
++   /* A supervised renderer can reject a grant even when the request fits
++    * the advertised heap. Publishing its ID before the reply would turn
++    * a recoverable allocation failure into a fatal bind on the ring.
++    */
++   if (dev->renderer->info.has_supervised_blobs ||
++       VN_PERF(NO_ASYNC_MEM_ALLOC)) {
+       return vn_call_vkAllocateMemory(dev->primary_ring, dev_handle,
+                                       alloc_info, NULL, &mem_handle);
+    }
 --- a/src/virtio/vulkan/vn_ring.c
 +++ b/src/virtio/vulkan/vn_ring.c
 @@ -486,6 +486,13 @@

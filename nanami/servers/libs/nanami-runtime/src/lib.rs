@@ -1637,6 +1637,23 @@ pub fn request_nanami_info_memory() -> Result<NanamiMemoryInfo, RequestError> {
     })
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DmaCapacity {
+    pub heap_bytes: Word,
+    pub free_bytes: Word,
+}
+
+/// Snapshot for sizing a driver's DMA pool. Neither the physical memory
+/// nor the caller's remaining heap is reserved by this request.
+pub fn request_dma_capacity() -> Result<DmaCapacity, RequestError> {
+    let (status, heap_bytes, free_bytes) =
+        call_os_port(OS_REQUEST_NANAMI_INFO, NANAMI_INFO_DMA_CAPACITY, 0, 0, 0, 2)?;
+    if status != OS_RESPONSE_OK {
+        return Err(RequestError::Status(status));
+    }
+    Ok(DmaCapacity { heap_bytes, free_bytes })
+}
+
 pub fn request_nanami_info_process() -> Result<NanamiProcessInfo, RequestError> {
     let (status, running, exited) =
         call_os_port(OS_REQUEST_NANAMI_INFO, NANAMI_INFO_PROCESS, 0, 0, 0, 2)?;

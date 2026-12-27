@@ -543,6 +543,20 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
                 if not memory or not int(memory[1]) <= int(memory[2]) <= int(memory[3]):
                     raise RuntimeError("No valid render memory account after the last producer closed")
                 print(memory[0], flush=True)
+                capacity = re.search(r"render memory bytes budget=(\d+) heap=(\d+) free=(\d+)", text)
+                if not capacity:
+                    raise RuntimeError("Missing render memory limits")
+                budget, heap, free = map(int, capacity.groups())
+                if budget != min(heap // 2, free // 4) // 8192 * 8192:
+                    raise RuntimeError("Unexpected production render memory budget")
+                if args.debian:
+                    budget = min(budget, 128 << 20)
+                    oom = re.search(r"Observer device OOM after [1-4] allocations of (\d+) bytes", text)
+                    if not oom or not re.search(
+                            rf"vkAllocateMemory ctx=\d+ id=\d+ bytes={oom[1]} type=\d+ import=0 result=-2\b", text):
+                        raise RuntimeError("Missing matching renderer and guest allocation failure")
+                if int(memory[3]) * 4096 != budget:
+                    raise RuntimeError("The resident pool did not use the selected budget")
                 if (f"Mesa {driver}" not in text or
                         "PASS cross-process DMA-BUF CPU mappings" not in text or
                         (args.debian and "SYNC_FD queue completion" not in text) or

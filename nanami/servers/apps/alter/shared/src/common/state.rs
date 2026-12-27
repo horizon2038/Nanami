@@ -2,6 +2,7 @@
 mod clients;
 #[path = "state/cpu_time.rs"]
 mod cpu_time;
+pub(crate) use cpu_time::native_priority;
 #[path = "state/descriptors.rs"]
 mod descriptors;
 #[path = "state/pipe.rs"]

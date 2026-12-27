@@ -48,8 +48,11 @@ enum EmulationAction {
 #[derive(Default, Clone, Copy)]
 struct Context { leader: Word }
 #[derive(Default, Clone, Copy)]
+struct Job { nice: i32 }
+#[derive(Default, Clone, Copy)]
 struct Process {
     cpu_time: cpu_time::ThreadTime,
+    job: Job,
     tgid: Word,
     cpu_mask: Word,
     vm_group: Word,
@@ -783,6 +786,69 @@ fn thread_cpu_clock_shares_only_runnable_intervals_and_does_not_double_resume() 
     assert_eq!(sys_clock_getres(&mut r, 1, 3, 0), Ok(0));
     assert_eq!(sys_clock_gettime(&mut r, 99, 3, out), Err(ESRCH));
     assert_eq!(sys_clock_gettime(&mut r, 1, 3, 0), Err(EFAULT));
+}
+
+#[test]
+fn only_the_highest_runnable_native_class_advances_on_each_known_cpu() {
+    const HZ: Word = 1_000_000_000;
+    let mut r = runtime(HZ);
+    for (pid, nice) in [(1, 0), (2, 5), (3, 10), (4, 15)] {
+        r.managed[pid - 1].tgid = 1;
+        r.note_guest_cpu(pid, Some(0));
+        r.note_guest_nice(pid, nice);
+        assert_eq!(cpu_time::native_priority(nice), 5 - pid);
+        r.resume_guest(pid, pid).unwrap();
+    }
+    for pid in 1..=3 {
+        let now = 100 * pid;
+        FAKE.with_borrow_mut(|f| f.ticks = now);
+        assert_eq!(r.thread_cpu_ns(pid, now, HZ), Some(100));
+        assert_eq!(r.thread_cpu_ns(pid + 1, now, HZ), Some(0));
+        r.pause_guest(pid);
+    }
+    assert_eq!(r.thread_cpu_ns(4, 400, HZ), Some(100));
+    assert_eq!(r.process_cpu_ns(1, 400, HZ), Some(400));
+    // A parked change takes effect on the next successful resume.
+    FAKE.with_borrow_mut(|f| f.ticks = 400);
+    r.note_guest_nice(1, 19);
+    r.resume_guest(1, 1).unwrap();
+    FAKE.with_borrow_mut(|f| f.ticks = 500);
+    r.note_guest_cpu(4, Some(63));
+    for pid in [1, 4] {
+        assert_eq!(r.thread_cpu_ns(pid, 600, HZ), Some(250));
+    }
+    assert_eq!(r.process_cpu_ns(1, 600, HZ), Some(700));
+}
+
+#[test]
+fn live_nice_changes_settle_the_previous_class_once_without_charging_other_cpus() {
+    const HZ: Word = 1_000_000_000;
+    let mut r = runtime(HZ);
+    for (pid, cpu) in [(1, 2), (2, 2), (3, 3)] {
+        r.note_guest_cpu(pid, Some(cpu));
+        r.resume_guest(pid, pid).unwrap();
+    }
+    let reads = FAKE.with_borrow(|f| f.clock_reads);
+    FAKE.with_borrow_mut(|f| f.ticks = 100);
+    r.note_guest_nice(1, 4);
+    assert_eq!(FAKE.with_borrow(|f| f.clock_reads), reads);
+    r.note_guest_nice(1, 5);
+    assert_eq!(FAKE.with_borrow(|f| f.clock_reads), reads + 1);
+    FAKE.with_borrow_mut(|f| f.ticks = 300);
+    r.note_guest_nice(2, 9);
+    assert_eq!(r.thread_cpu_ns(1, 400, HZ), Some(100));
+    assert_eq!(r.thread_cpu_ns(2, 400, HZ), Some(300));
+    assert_eq!(r.thread_cpu_ns(3, 400, HZ), Some(400));
+}
+
+#[test]
+fn an_unknown_cpu_does_not_let_an_unrelated_priority_starve_a_clock() {
+    let mut r = runtime(1_000_000_000);
+    r.note_guest_nice(1, 19);
+    r.resume_guest(1, 1).unwrap();
+    r.resume_guest(2, 2).unwrap();
+    assert_eq!(r.thread_cpu_ns(1, 200, 1_000_000_000), Some(100));
+    assert_eq!(r.thread_cpu_ns(2, 200, 1_000_000_000), Some(100));
 }
 
 #[test]

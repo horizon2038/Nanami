@@ -4,6 +4,15 @@
 use super::{Runtime, Word};
 
 const MAX_CPUS: usize = Word::BITS as usize;
+// Match Alpha's initial Linux priority and keep cloned tasks below services.
+const PRIORITIES: usize = 4;
+
+// Use the same classes for PCB configuration and accounting. Higher native
+// priorities run first. Class zero is the first entry in the clock array.
+pub(crate) fn native_priority(nice: i32) -> Word {
+    PRIORITIES - nice.clamp(0, 19) as Word * PRIORITIES / 20
+}
+
 // A legacy Alpha supplies no placement. Keep those tasks in their own
 // shared clock and never report a guessed CPU number through getcpu.
 const UNKNOWN: usize = MAX_CPUS;
@@ -31,37 +40,44 @@ impl ThreadTime {
         cpu: UNKNOWN,
     };
 
-    fn total(self, share: Word) -> Word {
-        self.charged
-            .saturating_add(self.since.map_or(0, |start| share.saturating_sub(start)))
+    fn class(self, nice: i32) -> usize {
+        // An old Alpha may have placed these tasks on different CPUs.
+        if self.cpu == UNKNOWN { 0 } else { PRIORITIES - native_priority(nice) }
     }
 
-    fn join(&mut self, clock: &mut CoreClock) {
-        self.since = Some(clock.share_ns);
-        clock.runnable += 1;
+    fn total(self, clock: &CoreClock, nice: i32) -> Word {
+        self.charged.saturating_add(self.since.map_or(0, |start| {
+            clock.share_ns[self.class(nice)].saturating_sub(start)
+        }))
     }
 
-    fn leave(&mut self, clock: &mut CoreClock) {
-        self.charged = self.total(clock.share_ns);
+    fn join(&mut self, clock: &mut CoreClock, nice: i32) {
+        let class = self.class(nice);
+        self.since = Some(clock.share_ns[class]);
+        clock.runnable[class] += 1;
+    }
+
+    fn leave(&mut self, clock: &mut CoreClock, nice: i32) {
+        self.charged = self.total(clock, nice);
         self.since = None;
-        clock.runnable -= 1;
+        clock.runnable[self.class(nice)] -= 1;
     }
 }
 
-/// Advance only the affected CPU at each transition. Each of its runnable
-/// guests gets an equal share. This requires no periodic timer or task scan.
+/// Advance only the affected CPU. Round robin applies within the highest
+/// runnable priority. No periodic timer or task scan is necessary.
 #[derive(Clone, Copy)]
 struct CoreClock {
-    runnable: Word,
+    runnable: [Word; PRIORITIES],
     last_ns: Option<Word>,
-    share_ns: Word,
+    share_ns: [Word; PRIORITIES],
 }
 
 impl CoreClock {
     const EMPTY: Self = Self {
-        runnable: 0,
+        runnable: [0; PRIORITIES],
         last_ns: None,
-        share_ns: 0,
+        share_ns: [0; PRIORITIES],
     };
 
     fn sample(&mut self, now: Option<Word>) {
@@ -69,12 +85,13 @@ impl CoreClock {
         // Never charge a sleep across that gap.
         let last = core::mem::replace(&mut self.last_ns, now);
         if let (Some(last), Some(now)) = (last, now) {
-            if self.runnable != 0 {
-                let share = now.saturating_sub(last) / self.runnable;
-                self.share_ns = self.share_ns.saturating_add(share);
+            if let Some(class) = self.runnable.iter().position(|&count| count != 0) {
+                let count = self.runnable[class];
+                let share = now.saturating_sub(last) / count;
+                self.share_ns[class] = self.share_ns[class].saturating_add(share);
                 // Frequent reads must not discard sub-nanosecond shares.
                 // Only consume the time already credited to every task.
-                self.last_ns = Some(last + share * self.runnable);
+                self.last_ns = Some(last + share * count);
             }
         }
     }
@@ -149,13 +166,33 @@ impl Runtime {
             return;
         }
         let sample = self.cpu_sample();
+        let nice = self.managed[index].job.nice;
         let task = &mut self.managed[index].cpu_time;
         let cores = &mut self.cpu_accounting.cores;
         cores[task.cpu].advance(sample);
-        task.leave(&mut cores[task.cpu]);
+        task.leave(&mut cores[task.cpu], nice);
         task.cpu = cpu;
         cores[cpu].advance(sample);
-        task.join(&mut cores[cpu]);
+        task.join(&mut cores[cpu], nice);
+    }
+
+    /// Commit the nice value only after the PCB update has succeeded.
+    pub(crate) fn note_guest_nice(&mut self, pid: Word, nice: i32) {
+        let Some(index) = self.managed_slot(pid) else {
+            return;
+        };
+        let process = &self.managed[index];
+        let old = process.job.nice;
+        let task = process.cpu_time;
+        if task.since.is_some() && task.class(old) != task.class(nice) {
+            let sample = self.cpu_sample();
+            let clock = &mut self.cpu_accounting.cores[task.cpu];
+            clock.advance(sample);
+            let task = &mut self.managed[index].cpu_time;
+            task.leave(clock, old);
+            task.join(clock, nice);
+        }
+        self.managed[index].job.nice = nice;
     }
 
     // Transient suspends to inspect a peer or repair a mapping do not
@@ -168,14 +205,15 @@ impl Runtime {
         if process.cpu_time.since.is_some() == runnable || (runnable && process.exited) {
             return;
         }
+        let nice = process.job.nice;
         let sample = self.cpu_sample();
         let task = &mut self.managed[index].cpu_time;
         let clock = &mut self.cpu_accounting.cores[task.cpu];
         clock.advance(sample);
         if runnable {
-            task.join(clock);
+            task.join(clock, nice);
         } else {
-            task.leave(clock);
+            task.leave(clock, nice);
         }
     }
 
@@ -193,10 +231,11 @@ impl Runtime {
 
     /// The caller supplies a fresh validated monotonic sample.
     pub fn thread_cpu_ns(&mut self, pid: Word, ticks: Word, hz: Word) -> Option<Word> {
-        let task = self.managed[self.managed_slot(pid)?].cpu_time;
+        let process = &self.managed[self.managed_slot(pid)?];
+        let task = process.cpu_time;
         let clock = &mut self.cpu_accounting.cores[task.cpu];
         clock.sample(nanoseconds(ticks, hz));
-        Some(task.total(clock.share_ns))
+        Some(task.total(clock, process.job.nice))
     }
 
     /// Called after the last pause and immediately before clearing a slot.
@@ -240,7 +279,7 @@ impl Runtime {
             let clock = &mut self.cpu_accounting.cores[task.cpu];
             clock.sample(now);
             total = total
-                .saturating_add(task.total(clock.share_ns))
+                .saturating_add(task.total(clock, member.job.nice))
                 .saturating_add(task.retired);
         }
         Some(total)

@@ -227,12 +227,12 @@ server in the rootfs as well as Alter to receive that fix.
 
 Performance work uses the existing Kernel ABI only, without native execution
 accounting extensions. `getrusage`
-(x86-64 syscall 98, AArch64 165) explicitly returns EOPNOTSUPP for supported
-Linux selectors and EINVAL for invalid selectors: accurate CPU time is not
-available, and elapsed wall time or zero samples must not masquerade as CPU
-measurements. `linux-resource-usage` checks this boundary. The existing wait4
-and waitid compatibility outputs remain zero-filled, unmaintained rusage
-records; they are not execution measurements.
+(x86-64 syscall 98, AArch64 165) returns EOPNOTSUPP for RUSAGE_SELF (0),
+RUSAGE_CHILDREN (-1) and RUSAGE_THREAD (1). Other selectors, including
+the wait-internal value -2, return EINVAL. The virtual CPU clocks cannot
+separate user and system execution. `linux-resource-usage` checks this
+boundary. The compatibility records from wait4 and waitid still contain
+zeros for untracked resource usage.
 
 ### Orphan process groups and native resource lifetime
 
@@ -1692,6 +1692,22 @@ spin for 400 ms each. On one CPU their clock deltas should sum to about
 400 ms and the third worker on the last CPU receives about 400 ms. The
 process CPU clock after joining the workers must include those samples
 and a small allowance for thread creation, teardown and the main thread.
+
+Build `thread-clock-priority.c` with the same flags and run with a
+default nice value of zero. Require `THREAD-CLOCK-PRIORITY-PASS`.
+The main thread and a nice 19 worker share one CPU. The main thread
+spins for 300 ms, then sleeps for 150 ms. The worker counts completed
+loops independently of either CPU clock. In the first phase the normal
+thread should receive most of the CPU time. In the second the worker
+must make progress and its clock must advance.
+
+On one and four x86-64 KVM vCPUs the worker completed zero loops while
+the main thread was spinning. The earlier equal split credited both
+threads with about 150 ms. With native priority classes the main clock
+advanced by 300.07–300.13 ms and the worker clock stayed still across
+three trials on each VM. During the sleep the worker completed over
+200,000 loops per trial and gained 150.07–150.18 ms of virtual CPU time.
+The loop count depends on the host and is only a check for progress.
 
 ## Chromium window and navigation
 

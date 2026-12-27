@@ -774,12 +774,19 @@ retain the frequency query. See the [clock tests](../../../../../tests/native-pe
 counts intervals when the calling thread can run, starting at its first
 successful resume. Parked I/O, futex waits, sleeps and signal stops do not
 accrue time. The thread keeps its balance across exec. New threads start
-at zero. Each CPU divides its elapsed time among the runnable tasks
-assigned to it. A migration closes the old interval and opens the new
-one at the same timestamp. The estimate covers tasks managed by the
-same Alter supervisor. It cannot observe native scheduler preemption,
-priority differences or time spent running other services. Do not use
-it for resource limits or utilization measurements.
+at zero. Each CPU divides elapsed time among its runnable guests in
+the highest active native priority class. Nice values 0–4, 5–9, 10–14
+and 15–19 use native priorities 4 through 1 respectively. A migration
+or class change closes the old interval and opens the new one at the
+same timestamp. For a legacy Alpha with no CPU assignment, all tasks
+of unknown placement share a single estimate regardless of priority.
+
+The estimate covers tasks managed by the same Alter supervisor.
+It cannot observe individual native scheduler switches, short-lived
+preemption or time spent in other services. Do not use it for resource
+limits or utilization measurements. `getrusage` returns EOPNOTSUPP for
+SELF, CHILDREN and THREAD because it requires separate user and system
+time. Invalid selectors return EINVAL.
 
 `CLOCK_PROCESS_CPUTIME_ID` (2) sums the same estimates across the calling
 thread group at one sample time. It retains the time of exited and reaped

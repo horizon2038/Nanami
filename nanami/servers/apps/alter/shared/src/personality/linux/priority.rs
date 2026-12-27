@@ -2,11 +2,7 @@
 //! approximate nice weights; Linux capabilities never confer A9N authority.
 use super::*;
 
-pub(super) fn native(nice: i32) -> Word {
-    LINUX_TASK_PRIORITY
-        .saturating_sub(nice.clamp(0, 19) as Word * LINUX_TASK_PRIORITY / 20)
-        .max(1)
-}
+pub(super) use crate::state::native_priority as native;
 
 pub(super) fn dispatch(
     runtime: &mut Runtime,
@@ -80,6 +76,6 @@ pub(super) fn set_nice(runtime: &mut Runtime, pid: Word, nice: i32) -> Result<()
         false,
     )
     .map_err(|_| EPERM)?;
-    process.job.nice = nice;
+    runtime.note_guest_nice(pid, nice);
     Ok(())
 }

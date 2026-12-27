@@ -323,19 +323,15 @@ fn load_opened_image(
         return Err(LoadError::InvalidElf);
     }
     let file = load_file_snapshot(runtime, fd, identity, size, buffer)?;
-    let metadata = match file.metadata {
-        Some(metadata) => metadata,
-        None => {
-            let bytes = unsafe { core::slice::from_raw_parts(file.address as *const u8, size) };
-            return parse_elf64_image(bytes)
-                .map(|metadata| LoadedElfImage {
-                    address: file.address,
-                    size,
-                    metadata,
-                })
-                .map_err(map_elf_error);
-        }
+    let metadata = if let Some(metadata) = file.metadata {
+        metadata
+    } else {
+        let bytes = unsafe { core::slice::from_raw_parts(file.address as *const u8, size) };
+        parse_elf64_image(bytes).map_err(map_elf_error)?
     };
+    if matches!(buffer, ImageBuffer::Reusable) {
+        runtime.image_cache.note_executable(identity, size, file.address);
+    }
     Ok(LoadedElfImage {
         address: file.address,
         size,

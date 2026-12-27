@@ -442,7 +442,7 @@ mod index_tests {
         let mut actual = ImageCache::new(); let mut linear = Linear::new();
         assert_eq!(core::mem::size_of::<ImageCache>(), core::mem::size_of::<Linear>()
             + (KEY_BUCKETS + RANGE_BUCKETS) * core::mem::size_of::<Slots>() + core::mem::size_of::<Word>()
-            + core::mem::size_of::<Option<Word>>()
+            + core::mem::size_of::<Option<Word>>() + core::mem::size_of::<Option<usize>>()
             + core::mem::size_of::<Box<[Option<ElfMetadata>]>>());
         let mut rng = 0x87ad_119bu32;
         for step in 0..20_000 {
@@ -527,6 +527,10 @@ pub struct ImageCache {
     // the same for this cache's lifetime. None also preserves query retries.
     pub(super) owner_pid: Option<Word>,
     entries: [Option<CachedImage>; ENTRIES],
+    // A new copy of a large executable needs contiguous RAM even if its
+    // previous owners still have readonly aliases. Prefer other victims
+    // for smaller fills, within the same byte and slot limits.
+    large_executable: Option<usize>,
     clock: u64,
     // Allocation ownership survives invalidation; only insert/remove change
     // this exact capacity sum. Like the release sum, arithmetic is modulo Word.
@@ -547,6 +551,7 @@ impl ImageCache {
         Self {
             owner_pid: None,
             entries: [None; ENTRIES],
+            large_executable: None,
             clock: 0,
             retained_capacity: 0,
             keys: [Slots::EMPTY; KEY_BUCKETS],
@@ -584,6 +589,7 @@ impl ImageCache {
     }
 
     fn detach_indexes(&mut self, index: usize) {
+        if self.large_executable == Some(index) { self.large_executable = None; }
         if let Some(image) = self.entries[index].as_ref() {
             if image.identity >> 32 != 0 {
                 let bucket = Self::key_bucket(image.identity, image.size);
@@ -733,6 +739,17 @@ impl ImageCache {
         self.find_index(identity, size).is_some()
     }
 
+    /// Only the most recent oversized main ELF gets a preference. A missing
+    /// snapshot, a different generation or a reused address is never a hit.
+    pub fn note_executable(&mut self, identity: Word, size: Word, address: Word) {
+        if size <= MAX_MAPPING_BYTES || !IMMUTABLE_STORAGE { return; }
+        if let Some(index) = self.find_index(identity, size) {
+            if self.entries[index].is_some_and(|image| image.address == address) {
+                self.large_executable = Some(index);
+            }
+        }
+    }
+
     fn readonly_replacement(&self, size: Word, identity: Word, limit: Word) -> Option<MappingReplacement> {
         #[cfg(test)]
         QUERY_COUNTS.with(|counts| { let (lookups, selections) = counts.get(); counts.set((lookups, selections + 1)); });
@@ -743,6 +760,10 @@ impl ImageCache {
         let superseded = |image: &CachedImage| identity >> 32 != 0 && image.identity >> 32 != 0
             && image.identity != identity && image.identity as u32 == identity as u32;
         let generation = self.entries.iter().flatten().any(superseded);
+        let preferred = self.large_executable.filter(|&index| {
+            self.entries[index].as_ref().is_some_and(|image| size < image.size
+                && !superseded(image) && image.capacity <= MAX_RETAINED_BYTES - capacity)
+        });
         let mut slot = self.entries.iter().position(Option::is_none);
         let mut victims = Slots::EMPTY;
         loop {
@@ -753,6 +774,7 @@ impl ImageCache {
                 .filter(|(index, _)| !victims.contains(*index))
                 .filter_map(|(index, entry)| entry.as_ref().filter(|image| image.can_retire()).map(|image| (index, image)))
                 .min_by_key(|(index, image)| (
+                    Some(*index) == preferred,
                     if generation && (superseded(image) || image.identity == 0) { 0 } else { 1 },
                     image.used, *index,
                 ))?;
@@ -781,6 +803,11 @@ impl ImageCache {
         for (index, entry) in self.entries.iter().enumerate() {
             let image = entry.as_ref();
             if image.is_some_and(|image| !image.can_retire() || Some(image.address) == protected_address) { continue; }
+            // A small exec with no other single victim can use its ordinary
+            // reusable buffer. An obsolete generation has no preference.
+            if self.large_executable == Some(index) && image.is_some_and(|image| !superseded(image)) {
+                continue;
+            }
             let previous = image.map_or(0, |image| image.capacity);
             if retained - previous + self.allocation_capacity(index, size) > MAX_RETAINED_BYTES { continue; }
             // An eligible empty slot beats every owned allocation. Iteration

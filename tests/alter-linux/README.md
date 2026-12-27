@@ -1678,8 +1678,20 @@ browser=$!
 ./chromium-interactive && wait "$browser"
 ```
 
-Debian Chromium 156.0.8078.159 passed this check twice in one session
-with the same profile on four KVM vCPUs at 1920×1080 with VirtIO Venus.
+Repeat the launch, observation and clean close five times without rebooting
+or removing the profile. Debian Chromium 156.0.8078.159 passed all five
+cycles on four KVM vCPUs at 1920×1080 with VirtIO Venus. Previously the
+third launch could fail with `execve load failed` even with over 1 GiB
+free. A 129,673,080-byte library had evicted the 331,463,512-byte main
+executable, and another contiguous allocation of that size failed.
+
+The immutable image cache now prefers to keep the most recently used
+main ELF larger than 64 MiB when a smaller source fits alongside it.
+The 512 MiB retention budget and the synchronous mapping limit stay
+unchanged. A new version of the file, a competing large executable or
+insufficient room can still force a reload. This does not guarantee that
+a cold launch will succeed under memory pressure.
+
 Check for `Gpu Cache Creation failed` in
 the log as well. The block cache keeps an 8 KiB header mapped while
 extending the file, as exercised by `shared-file-resize.c`. With ext2

@@ -1123,6 +1123,65 @@ fn fill_small_owner_budget(cache: &mut image_cache::ImageCache) {
 }
 
 #[test]
+fn large_main_elf_survives_small_fills_without_increasing_the_snapshot_budget() {
+    use image_cache::{ImageCache, IMMUTABLE_STORAGE, MAX_MAPPING_BYTES, MAX_RETAINED_BYTES};
+    if !IMMUTABLE_STORAGE || MAX_RETAINED_BYTES <= 2 * MAX_MAPPING_BYTES { return; }
+    let mut cache = ImageCache::new();
+    let key = (1 << 32) | 77;
+    let size = MAX_RETAINED_BYTES - MAX_MAPPING_BYTES;
+    let base = 0x1000000;
+    let small = MAX_MAPPING_BYTES / 2;
+    cache.insert(0, key, base, size, size, None);
+    cache.insert(1, key + 1, base + size, small, small, None);
+    cache.insert(2, key + 2, base + size + small, small, small, None);
+    let victims = |cache: &ImageCache, id| {
+        cache.mapping_replacement(MAX_MAPPING_BYTES, true, id).unwrap()
+            .victims.indices().collect::<Vec<_>>()
+    };
+    // A failed lookup or the right bytes at a different address cannot
+    // confer a preference. An ordinary cold library is still the LRU victim.
+    cache.note_executable(key + 1, size, base);
+    cache.note_executable(key, size, base + 4096);
+    assert_eq!(victims(&cache, key + 3), [0]);
+    cache.note_executable(key, size, base);
+    assert_eq!(victims(&cache, key + 3), [1, 2]);
+    assert_eq!(cache.replacement(4096, None, key + 3), Some(1));
+    assert_eq!(cache.retained_bytes(), MAX_RETAINED_BYTES);
+    // A superseding version or another large owner can displace this ELF.
+    assert_eq!(victims(&cache, key + (1 << 32)), [0]);
+    let plan = cache.completed_mapping_replacement(2 * MAX_MAPPING_BYTES, key + 3).unwrap();
+    assert_eq!(plan.victims.indices().collect::<Vec<_>>(), [0]);
+    // Slot reuse must not transfer the hint to an unrelated image.
+    assert!(cache.begin_retirement(0));
+    cache.remove(0);
+    cache.insert(0, key + 4, base, size, size, None);
+    for id in [key + 1, key + 2] { assert!(cache.get(id, small).is_some()); }
+    assert_eq!(victims(&cache, key + 3), [0]);
+}
+
+#[test]
+fn a_completed_large_library_can_coexist_with_a_larger_main_elf() {
+    use image_cache::{ImageCache, IMMUTABLE_STORAGE, MAX_MAPPING_BYTES, MAX_RETAINED_BYTES};
+    let unit = MAX_MAPPING_BYTES;
+    if !IMMUTABLE_STORAGE || MAX_RETAINED_BYTES < 6 * unit { return; }
+    let mut cache = ImageCache::new();
+    let key = (1 << 32) | 77;
+    let size = MAX_RETAINED_BYTES - 3 * unit;
+    let base = 0x1000000;
+    cache.insert(0, key, base, size, size, None);
+    cache.note_executable(key, size, base);
+    for i in 0..3 {
+        cache.insert(i + 1, key + i + 1, base + size + i * unit, unit, unit, None);
+    }
+    // A completed source may exceed the synchronous read limit. The
+    // replacement still needs to free only two of the three smaller owners.
+    let plan = cache.completed_mapping_replacement(2 * unit, key + 4).unwrap();
+    assert_eq!(plan.victims.indices().collect::<Vec<_>>(), [1, 2]);
+    assert_eq!(cache.retained_bytes(), MAX_RETAINED_BYTES);
+    assert!(cache.contains(key, size));
+}
+
+#[test]
 fn mapping_plan_retires_multiple_cold_owners_instead_of_the_hot_large_library() {
     if !image_cache::IMMUTABLE_STORAGE { return; }
     let mut cache = image_cache::ImageCache::new();

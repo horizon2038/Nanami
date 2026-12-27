@@ -792,6 +792,16 @@ or class change closes the old interval and opens the new one at the
 same timestamp. For a legacy Alpha with no CPU assignment, all tasks
 of unknown placement share a single estimate regardless of priority.
 
+Alter refines the equal split for short chains of single private futex
+wakes. Suppose A wakes B, then B wakes C within 4 ms while A remains
+runnable. B has already run even if A is still queued for its return
+from the first wake. When these three threads share a process, CPU and
+priority class, and A and B are the only runnable peers of C in that
+class, Alter credits B with A's unreported share of their overlap.
+This leaves the group total unchanged. Any intervening CPU clock
+observation, other resume, stop of A or B, migration or change of class
+breaks the chain. Native preemption can still affect the estimate.
+
 On x86-64 with a validated continuous HPET, the fixed-affinity supervisor
 records up to 16 nearby stops and resumes between timer reads. A local
 counter supplies the relative position of each transition between two

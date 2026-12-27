@@ -98,7 +98,7 @@ fn abandon_lock(runtime: &mut Runtime, pid: Word, node: Word, offset: isize) {
         if previous == observed {
             if observed & WAITERS != 0 {
                 if let Ok(key) = key(runtime, pid, address, false) {
-                    let _ = wake(runtime, key, 1, u32::MAX);
+                    let _ = wake(runtime, key, 1, u32::MAX, None);
                 }
             }
             return;
@@ -149,7 +149,9 @@ pub(super) fn next_deadline(runtime: &Runtime) -> Option<Word> {
         .min()
 }
 
-fn complete(runtime: &mut Runtime, pid: Word, value: isize, task_index: usize) {
+fn complete(
+    runtime: &mut Runtime, pid: Word, value: isize, task_index: usize, waker: Option<Word>,
+) {
     let Some(process) = runtime.managed_process_mut(pid) else {
         return;
     };
@@ -160,17 +162,17 @@ fn complete(runtime: &mut Runtime, pid: Word, value: isize, task_index: usize) {
     }
     record_syscall_result(runtime, pid, context.number, value);
     if crate::process::write_personality_syscall_return(pcb, context, value, personality).is_ok() {
-        let _ = runtime.resume_guest(pid, pcb);
+        let _ = runtime.resume_guest_by(pid, pcb, waker);
     }
 }
 
 pub(super) fn pump(runtime: &mut Runtime) {
-    pump_from(runtime, 0);
+    pump_from(runtime, 0, None);
 }
 
 /// Report removal or completion of timed waits, including a timeout
 /// unrelated to the address that triggered this pass.
-fn pump_from(runtime: &mut Runtime, mut cursor: usize) -> bool {
+fn pump_from(runtime: &mut Runtime, mut cursor: usize, handoff: Option<(Word, Word)>) -> bool {
     let now = runtime.monotonic_ticks;
     let mut deadlines_changed = false;
     // This walk only updates existing Task.wait fields. No helper inserts or
@@ -210,20 +212,27 @@ fn pump_from(runtime: &mut Runtime, mut cursor: usize) -> bool {
                     wait.result = Some(value);
                 }
             } else {
-                complete(runtime, pid, value, cursor - 1);
+                // This pass also drains unrelated timeouts and previously
+                // stopped tasks. Only the selected waiter has a known waker.
+                let by = handoff.filter(|&(_, target)| target == pid).map(|(by, _)| by);
+                complete(runtime, pid, value, cursor - 1, by);
             }
         }
     }
     deadlines_changed
 }
 
-fn wake(runtime: &mut Runtime, key: FutexKey, count: Word, bitset: u32) -> Result<Word, i32> {
-    wake_matching(runtime, count, |wait| wait.key == key && wait.bitset & bitset != 0)
+fn wake(
+    runtime: &mut Runtime, key: FutexKey, count: Word, bitset: u32, caller: Option<Word>,
+) -> Result<Word, i32> {
+    let waker = caller.filter(|_| count == 1 && key.domain == FutexDomain::Private);
+    wake_matching(runtime, count, waker, |wait| wait.key == key && wait.bitset & bitset != 0)
 }
 
 fn wake_matching(
-    runtime: &mut Runtime, count: Word, matches: impl Fn(&FutexWait) -> bool,
+    runtime: &mut Runtime, count: Word, waker: Option<Word>, matches: impl Fn(&FutexWait) -> bool,
 ) -> Result<Word, i32> {
+    let mut handoff = None;
     let mut cursor = 0;
     let mut woken = 0;
     let mut first = None;
@@ -244,12 +253,13 @@ fn wake_matching(
             .and_then(|task| task.wait.as_mut())
         {
             wait.result = Some(0);
+            handoff = waker.map(|by| (by, pid));
         }
         woken += 1;
     }
     // On a complete miss the cursor is at the end. For a zero-count wake
     // it stays at zero so timeouts and pending results still get delivered.
-    if pump_from(runtime, first.unwrap_or(cursor)) {
+    if pump_from(runtime, first.unwrap_or(cursor), handoff) {
         arm_clock_timer(runtime)?;
     }
     Ok(woken)
@@ -279,7 +289,7 @@ pub(crate) fn park(
 }
 
 pub(crate) fn wake_waiters(runtime: &mut Runtime, key: FutexKey, count: Word) -> Result<(), i32> {
-    wake(runtime, key, count, u32::MAX).map(drop)
+    wake(runtime, key, count, u32::MAX, None).map(drop)
 }
 
 /// One task walk, completion pump and timer rearm for a libthr deferred wake.
@@ -287,7 +297,7 @@ pub(crate) fn wake_private_batch(
     runtime: &mut Runtime, pid: Word, addresses: &[u8],
 ) -> Result<(), i32> {
     let scope = runtime.vm_group(pid);
-    wake_matching(runtime, Word::MAX, |wait| {
+    wake_matching(runtime, Word::MAX, None, |wait| {
         wait.key.queue == WaitQueue::Address && wait.key.domain == FutexDomain::Private
             && wait.key.scope == scope
             && addresses.chunks_exact(size_of::<Word>())
@@ -348,7 +358,7 @@ pub(super) fn dispatch(
             // The original Linux futex ABI compares the signed 32-bit limit
             // after selecting each waiter. A nonpositive limit can select one.
             let count = (value as i32).max(1) as Word;
-            return wake(runtime, key, count, bitset).map(Some);
+            return wake(runtime, key, count, bitset, Some(pid)).map(Some);
         }
         // The server accepts no wake syscall between this read and queue insertion.
         // A concurrent waker blocks in Alter IPC until registration is complete.
@@ -391,7 +401,7 @@ pub(super) fn exit(runtime: &mut Runtime, pid: Word) {
     if address != 0 && write_guest_u32(runtime, pid, address, 0).is_ok() {
         for private in [false, true] {
             if let Ok(key) = key(runtime, pid, address, private) {
-                let _ = wake(runtime, key, 1, u32::MAX);
+                let _ = wake(runtime, key, 1, u32::MAX, None);
             }
         }
     }

@@ -543,10 +543,16 @@ struct Runtime {
     unix_queries: std::cell::Cell<usize>,
     unix_retries: Vec<Word>,
     unix_collections: usize,
+    futex_handoff: Option<(Word, Word)>,
 }
 impl Runtime {
     fn resume_guest(&mut self, _: usize, pcb: usize) -> Result<(), ()> {
         a9n_abi::arch::process_control_block::resume(pcb).map_err(|_| ())
+    }
+    fn resume_guest_by(&mut self, pid: Word, pcb: Word, waker: Option<Word>) -> Result<(), ()> {
+        self.resume_guest(pid, pcb)?;
+        self.futex_handoff = waker.map(|from| (from, pid));
+        Ok(())
     }
     fn file_io_mapping_changed(&mut self, _: Word, _: Word, _: Word, _: Word) {}
 
@@ -1393,6 +1399,7 @@ fn runtime() -> Runtime {
         unix_queries: std::cell::Cell::new(0),
         unix_retries: Vec::new(),
         unix_collections: 0,
+        futex_handoff: None,
         posix_shm: scratch.as_mut_ptr() as Word,
         scratch,
         files: [
@@ -6645,6 +6652,7 @@ fn anonymous_futex_wakes_use_the_matching_domain_and_signed_linux_limit() {
             let wake = LinuxSyscallContext { args: [address, 1 | flag, count, 0, 0, 0], ..wait };
             assert_eq!(futex::dispatch(&mut r, 3, wake), EmulationAction::Return(expected));
             assert_eq!(r.tasks.waiters().count(), 2 - expected as usize);
+            assert_eq!(r.futex_handoff, (flag == 128 && expected == 1).then_some((3, 1)));
             let rest = LinuxSyscallContext { args: [address, 10 | flag, 0, 0, 0, 1], ..wait };
             assert_eq!(futex::dispatch(&mut r, 3, rest), EmulationAction::Return(2 - expected));
             assert!(r.tasks.waiters().next().is_none());
@@ -6941,6 +6949,7 @@ fn timed_futex_wake_cancels_deadlines_including_stopped_and_expired_other_keys()
             r.managed[0].signals_mut().stopped = false;
             futex::pump(&mut r);
         }
+        assert_eq!(r.futex_handoff, (mode == 0).then_some((2, 1)));
         assert!(!r.managed[0].signal_waiting);
     }
 }

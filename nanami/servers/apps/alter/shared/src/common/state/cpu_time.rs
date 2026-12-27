@@ -65,7 +65,8 @@ impl ThreadTime {
 }
 
 /// Advance only the affected CPU. Round robin applies within the highest
-/// runnable priority. No periodic timer or task scan is necessary.
+/// runnable priority. A short observed wake chain can refine the split
+/// between two peers. No periodic timer or task scan is necessary.
 #[derive(Clone, Copy)]
 struct CoreClock {
     runnable: [Word; PRIORITIES],
@@ -120,11 +121,35 @@ const MAX_CHANGES: usize = 16;
 // The limit controls sampling frequency, never conversion to nanoseconds.
 const MAX_LOCAL_TICKS: u64 = 1 << 20;
 
+// Bound any attribution to one nominal 250 Hz tick. This is an estimate
+// of a short handoff, independent of the actual native scheduling quantum.
+const MAX_HANDOFF_NS: Word = 4_000_000;
+
+#[derive(Clone, Copy)]
+enum Transition {
+    Pause,
+    Resume { waker: Option<Word> },
+}
+
+impl Transition {
+    fn runnable(self) -> bool {
+        matches!(self, Self::Resume { .. })
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Change {
     stamp: u64,
     index: usize,
-    runnable: bool,
+    transition: Transition,
+}
+
+// Both ends are stable managed slots. Removal settles pending changes
+// before either index can name another task.
+struct Wake {
+    from: usize,
+    to: usize,
+    ns: Word,
 }
 
 pub(super) struct Accounting {
@@ -132,6 +157,7 @@ pub(super) struct Accounting {
     anchor: Option<(u64, Word)>,
     changes: [Change; MAX_CHANGES],
     len: usize,
+    wake: Option<Wake>,
 }
 
 impl Default for Accounting {
@@ -145,8 +171,9 @@ impl Accounting {
         Self {
             cores: [CoreClock::EMPTY; MAX_CPUS + 1],
             anchor: None,
-            changes: [Change { stamp: 0, index: 0, runnable: false }; MAX_CHANGES],
+            changes: [Change { stamp: 0, index: 0, transition: Transition::Pause }; MAX_CHANGES],
             len: 0,
+            wake: None,
         }
     }
 
@@ -155,7 +182,7 @@ impl Accounting {
             .iter()
             .rev()
             .find(|c| c.index == index)
-            .map(|c| c.runnable)
+            .map(|c| c.transition.runnable())
     }
 
     fn defer(&mut self, change: Change) -> bool {
@@ -220,7 +247,7 @@ impl Runtime {
                 let elapsed = (to - from) as u128 * (change.stamp - start) as u128;
                 from + (elapsed / (stop - start) as u128) as Word
             });
-            self.apply_runnable(change.index, change.runnable, at);
+            self.apply_runnable(change.index, change.transition, at);
         }
     }
 
@@ -265,7 +292,9 @@ impl Runtime {
         if self.managed[index].cpu_time.since.is_some()
             || self.cpu_accounting.pending(index).is_some()
         {
-            return self.cpu_sample();
+            let now = self.cpu_sample();
+            self.cpu_accounting.wake = None;
+            return now;
         }
         None
     }
@@ -293,44 +322,107 @@ impl Runtime {
 
     // Transient suspends to inspect a peer or repair a mapping do not
     // change the accounting set.
-    fn set_runnable(&mut self, pid: Word, runnable: bool) {
+    fn change_runnable(&mut self, pid: Word, transition: Transition) {
         let Some(index) = self.managed_slot(pid) else {
             return;
         };
         let process = &self.managed[index];
         let current = self.cpu_accounting.pending(index).unwrap_or(process.cpu_time.since.is_some());
+        let runnable = transition.runnable();
         if current == runnable || (runnable && process.exited) {
             return;
         }
         if let Some(stamp) = self.cpu_stamp() {
-            if self.cpu_accounting.defer(Change { stamp, index, runnable }) {
+            if self.cpu_accounting.defer(Change { stamp, index, transition }) {
                 return;
             }
         }
         let sample = self.cpu_sample();
-        self.apply_runnable(index, runnable, sample);
+        self.apply_runnable(index, transition, sample);
     }
 
-    fn apply_runnable(&mut self, index: usize, runnable: bool, sample: Option<Word>) {
+    fn apply_runnable(&mut self, index: usize, transition: Transition, sample: Option<Word>) {
         let nice = self.managed[index].job.nice;
         let task = &mut self.managed[index].cpu_time;
         let clock = &mut self.cpu_accounting.cores[task.cpu];
         clock.advance(sample);
-        if runnable {
+        if let Transition::Resume { waker } = transition {
             task.join(clock, nice);
+            self.account_wake(index, waker, sample);
         } else {
             task.leave(clock, nice);
+            let pair = self.cpu_accounting.wake.as_ref();
+            if sample.is_none() || pair.is_some_and(|p| p.from == index || p.to == index) {
+                self.cpu_accounting.wake = None;
+            }
         }
     }
 
+    // A single private wake enqueues B before Alter returns to A. If B
+    // in turn wakes C while A is still ready on the same CPU, count the
+    // shared part of this short interval towards B. No other ready task
+    // loses time. Never revise an interval observed through either clock.
+    fn account_wake(&mut self, to: usize, waker: Option<Word>, now: Option<Word>) {
+        let previous = self.cpu_accounting.wake.take();
+        let Some((from, ns)) = waker.and_then(|pid| self.managed_slot(pid)).zip(now) else {
+            return;
+        };
+        let sender = &self.managed[from];
+        let target = &self.managed[to];
+        let cpu = sender.cpu_time.cpu;
+        let class = sender.cpu_time.class(sender.job.nice);
+        let Some(since) = sender.cpu_time.since else {
+            return;
+        };
+        if from == to
+            || cpu == UNKNOWN
+            || cpu != target.cpu_time.cpu
+            || sender.tgid != target.tgid
+            || class != target.cpu_time.class(target.job.nice)
+        {
+            return;
+        }
+        self.cpu_accounting.wake = Some(Wake { from, to, ns });
+        let Some(pair) = previous else {
+            return;
+        };
+        // C has just joined. A and B must be its only active peers in
+        // this class. Any other resume cancels the previous observation.
+        let clock = &self.cpu_accounting.cores[cpu];
+        if from != pair.to
+            || clock.runnable[class] != 3
+            || ns.checked_sub(pair.ns).is_none_or(|age| age > MAX_HANDOFF_NS)
+        {
+            return;
+        }
+        let Some(start) = &mut self.managed[pair.from].cpu_time.since else {
+            return;
+        };
+        // Debit only A's unreported share since both joined. The same
+        // amount goes to B, keeping the group total unchanged.
+        let overlap = clock.share_ns[class].saturating_sub(since.max(*start));
+        *start += overlap;
+        let charged = &mut self.managed[from].cpu_time.charged;
+        *charged = charged.saturating_add(overlap);
+    }
+
     pub fn pause_guest(&mut self, pid: Word) {
-        self.set_runnable(pid, false);
+        self.change_runnable(pid, Transition::Pause);
     }
 
     pub fn resume_guest(&mut self, pid: Word, pcb: Word) -> a9n_abi::CapabilityResult {
+        self.resume_guest_by(pid, pcb, None)
+    }
+
+    pub(crate) fn resume_guest_by(
+        &mut self,
+        pid: Word,
+        pcb: Word,
+        waker: Option<Word>,
+    ) -> a9n_abi::CapabilityResult {
         let result = a9n_abi::arch::process_control_block::resume(pcb);
         if result.is_ok() {
-            self.set_runnable(pid, true);
+            self.change_runnable(pid, Transition::Resume { waker });
         }
         result
     }
@@ -339,6 +431,7 @@ impl Runtime {
     pub fn thread_cpu_ns(&mut self, pid: Word, ticks: Word, hz: Word) -> Option<Word> {
         let now = nanoseconds(ticks, hz);
         self.settle_cpu_time(now);
+        self.cpu_accounting.wake = None;
         let process = &self.managed[self.managed_slot(pid)?];
         let task = process.cpu_time;
         let clock = &mut self.cpu_accounting.cores[task.cpu];
@@ -352,6 +445,7 @@ impl Runtime {
         if self.cpu_accounting.pending(index).is_some() {
             self.cpu_sample();
         }
+        self.cpu_accounting.wake = None;
         let retiring = &self.managed[index];
         let total = retiring
             .cpu_time
@@ -381,6 +475,7 @@ impl Runtime {
         let group = self.managed[self.managed_slot(pid)?].tgid;
         let now = nanoseconds(ticks, hz);
         self.settle_cpu_time(now);
+        self.cpu_accounting.wake = None;
         let mut total: Word = 0;
         for index in self.vm_member_indices(pid) {
             let member = &self.managed[index];

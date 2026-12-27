@@ -132,7 +132,10 @@ dpkg-query -W surf libwebkit2gtk-4.1-0 libjavascriptcoregtk-4.1-0
 
 ## Build on macOS
 
-Start Docker Desktop, then run from the Nanami repository:
+For the complete console and Xfce disk with automatic graphics, start
+Docker Desktop and use [the common disk command](#build-a-disk).
+The following lower-level example builds a basic image without
+the graphics packages and keeps the archive and overlay.
 
 ```sh
 python3 thirdparty/debian/build.py --bootstrap --image
@@ -140,7 +143,7 @@ python3 thirdparty/debian/build.py --bootstrap --image
 
 On macOS, `--bootstrap` automatically uses a disposable
 `debian:trixie-slim` container with `--platform linux/amd64`, including on Apple
-Silicon. Only mmdebstrap runs in Docker. Its tar output is streamed to
+Silicon. For this basic image Docker only runs the bootstrap. It streams the tar to
 `thirdparty/debian/downloads/trixie-amd64.tar`; profiles,
 `shared-linux/` import and `cargo xtask build` run on macOS. No manual
 archive transfer, Linux VM setup or Linux Rust toolchain is required. Nanami's
@@ -329,9 +332,10 @@ read-only `e2fsck -fn` validation.
 
 The desktop profile explicitly selects `/dev/dri/card0`, Xorg's `modesetting`
 driver with software rendering, the virtual KMS cursor and private evdev devices. It does
-not depend on PCI discovery, logind, udev, glamor or GPU render nodes. The ordinary
-desktop disables GLX. Only the GPU desktop selects the
-Xorg module directory that enables GLX. Both disable Xfwm compositing. Pointer
+not depend on PCI discovery, logind, udev, glamor or GPU render nodes.
+On the complete disk, /init selects the GLX module directory when the
+session has a render node. The framebuffer path and the basic image keep
+GLX disabled. Both configurations disable Xfwm compositing. Pointer
 acceleration is left to Nanami rather than applied twice. `/init` creates a
 missing/empty D-Bus machine ID, then runs `xfce4-session` inside a session bus.
 It does not start systemd or a system bus, or invoke the optional

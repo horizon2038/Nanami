@@ -39,11 +39,10 @@ if [ "${1:-}" = cpu-wsi ] || [ "${1:-}" = cpu-inline ]; then
     unset NANAMI_XORG_DRI3
     client=/usr/lib/nanami/venus/icd.json
     test -r "$client"
-    if [ "${1:-}" = wayland ] || [ "${1:-}" = wayland-vk ]; then
-        # Select Mesa's wl_shm image path for the Pixman compositor
-        # even on renderers that can import a semaphore sync_file.
-        export MESA_VK_WSI_DEBUG=sw
-    fi
+    # This profile uses Xorg without DRI3 and Weston with Pixman. A
+    # renderer can support SYNC_FD even when neither display accepts a
+    # DMA-BUF. Select CPU presentation independently of the render device.
+    export MESA_VK_WSI_DEBUG=sw
     echo "Using Nanami CPU WSI Venus ICD"
 fi
 if [ "${1:-}" = profile ]; then

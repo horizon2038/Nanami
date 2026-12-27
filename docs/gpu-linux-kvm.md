@@ -4441,3 +4441,142 @@ Python discovery passed 365 with two skipped across the six suites
 in tests/macro, tests/native-performance, thirdparty/tinycore,
 thirdparty/debian, tests/negoto and tests/alter-linux. The five desktop
 tests also passed separately and are counted only once.
+
+### Cold and warm builds
+
+The first Linux amd64 Docker build used a separate cache and produced
+a comparison disk with SHA-256
+`52fe6aa4dc4107d537306316ac7af883a41dce22326e9796327e12045214a4a7`.
+It included the service builds and automatic Debian profiles. Its
+Honoka executable still used CPU composition. The same USB disk
+passed the interactive Vulkan device, fdinfo, timestamp, Zink and
+native return test at 1 and 4 vCPUs. Both runs used an Intel host
+and passed five synchronization-validation instances. On two VGA
+boots it also passed the Lavapipe and Zink checks without renderD128.
+All four boots used the ordinary Debian bundle name.
+
+The second build of all three recipes used new containers and fresh
+artifact directories. All eight outputs matched byte for byte. The
+short SHA-256 values below identify the Linux builds and do not
+replace the full checksums used by the cache.
+
+| Component | Output and SHA-256 prefix |
+| --- | --- |
+| Intel server | ANV `4d3c6ec23ec3`, HasVK `b2f983433e69` |
+| Native Venus client | library `9656817a5f4b`, smoke library `c11f4a715611` |
+| Debian | ICD `01f2b600a984`, JSON `a0a7a4ad3b12`, vk-check `0c2132c0bdfc`, gl-check `e579331e0ce3` |
+
+Both builds reused the Debian bootstrap archive and the pinned
+upstream tarballs. Only the generated libraries and programs were
+compared. A complete disk can contain different partition identifiers,
+timestamps and installed guest package versions.
+
+### Interactive disk at 3b779ba5
+
+The default `./thirdparty/debian/build.py disk` command on Linux
+x86_64 produced SHA-256
+`f21bd28af863d1442a2db07b74788e3bd12fd3f81de30bf90e7886f33cea4324`.
+The firmware partition passed fsck.fat and contained BOOTX64.EFI,
+the x86_64 bootstrap and all three display providers. GPT verification
+and read-only e2fsck passed. The root partition contained the compiled
+Alter and Honoka binaries, including the automatic compositor, and
+the expected checksums for vk-check, gl-check and the private ICD.
+The old bundle names had identical OCI settings. There was no observer,
+test autostart or import of shared-linux. A separate `disk --offline
+--with-tests --output <new-directory>` build passed the same inspections
+with the negoto test program present.
+
+For the following 16 USB boots use QEMU 10.0.13, KVM, a snapshot
+of the same image and the ordinary bundle names. For the hardware
+rows use the matching 1.3.0 versions of the host renderer and library
+from [the host test build](gpu-venus.md#distribution-mesa-with-virtio-venus),
+ANV on Linux i915 8086:46d4 and synchronization validation 1.4.363.
+For example, with the host renderer and library paths set, run the
+console check at four vCPUs with the following options.
+
+```sh
+python3 -B tests/negoto/qemu-smoke.py --debian --default-bundles \
+    --image out/debian/nanami-debian.img --smp 4 --accel kvm --storage usb \
+    --virtio-venus /dev/dri/renderD128 --validate-venus --expect-honoka-vulkan \
+    --interactive-gpu --interactive-fdinfo --interactive-timestamp --timeout 270
+```
+
+| Interactive hardware case | Validation instances per boot | Debian clients per boot | Honoka pixels at 1 / 4 vCPUs |
+| --- | ---: | ---: | ---: |
+| Console, local rejection, forwarded fdinfo, timestamps | 6 | 4 | 5,364,208 / 5,433,272 |
+| Xfce, Vulkan, Zink EGL and GLX, timestamps | 8 | 4 | 7,729,472 / 7,236,056 |
+| External mapping and sharing, timeline | 9 | 5 | 5,485,248 / 5,657,552 |
+| Recording, command pool reset and transfers | 7 | 5 | 5,986,496 / 6,158,800 |
+
+All eight boots passed. The 36 foreground clients include the two
+negative controls. Those returned status 79 because the forwarded
+DRM file correctly had no local engine time. Honoka and the native
+client launched after Debian exited contributed 16 further clients.
+All 52 distinct PID and DRM client pairs had positive host i915
+render-engine deltas. All 60 validation instances passed. The Xfce
+check found each of the three triangles on Honoka's final scanout.
+The pixel counts above measure compositor activity during each test.
+They are not a throughput comparison.
+
+For the other eight boots replace the renderer and interactive GPU
+options with `--interactive-framebuffer vga` or
+`--interactive-framebuffer virtio`. Add `--interactive-software` on
+the console. Use `--debian-desktop` for Xfce. The 1-vCPU runs used
+`--cpu Broadwell-v4` and the 4-vCPU runs used `--cpu Skylake-Client-v4`.
+All eight booted without renderD128, a Vulkan compositor or a bound
+Venus service. Both displays passed the Lavapipe and Zink checks from
+the console, and the Xfce terminal, logout and return checks. The
+CPU models do not emulate Intel graphics. The SHA-256 of the input
+disk remained unchanged. All direct GPU and display checks on the
+physical i3-8100 remain outstanding.
+
+### Host builds and automated Debian checks
+
+[The build on main at 3b779ba5](https://github.com/horizon2038/Nanami/actions/runs/52076314536)
+passed the host tests and both standard image builds. The Linux x86_64
+job also ran `./thirdparty/debian/build.py disk --builder docker`
+from an empty graphics cache. That build step took 10 min 13 s.
+An Apple Silicon runner reused only the target library cache and
+trixie amd64 archive from Linux, ran the Debian recipe tests and
+the same command, checked SHA256SUMS and verified the x86-64 ELF
+architecture of Alter and the Intel server. The macOS job took
+7 min 44 s including setup. This tests cross compilation and image
+assembly. A cold Docker Desktop build on macOS and booting that
+runner's output remain untested.
+
+For the automatic negoto checks the local `--with-tests` image had
+SHA-256 `5bdf073552387aedc57fd8d557b02bb709c6de61829b51c200bae6f0e30b2908`.
+Console and desktop passed at one and four vCPUs. The tests exercised
+synchronization, worker startup, inotify, pidfd, APT, Thunar, settings,
+the About window, terminal, input and shutdown. The console accounted
+for four and the desktop for seven host validation instances per boot.
+An interrupted one-vCPU desktop runner exited with status 143. The
+counts include only the complete repeat and the other three boots.
+
+### X11 and Wayland presentation controls
+
+A separate test disk carries the graphics fixtures, including nested
+Weston. The first CPU run passed Linux Venus and Zink, native and Linux
+WebGPU, GBM and DRI3 with one and four vCPUs. Both X11 presentation
+runs failed because the test starts Xorg without DRI3 while the
+renderer supports SYNC_FD. Both Wayland launches failed with an
+X11-only test binary. The test launcher now requests Mesa software
+presentation for the explicit CPU WSI profile. This does not select a
+Vulkan render device. The default Debian launcher is unchanged.
+
+Rebuild the optional [Wayland test components](gpu-venus.md)
+with `NANAMI_VENUS_PLATFORMS=x11,wayland` for the ICD and
+`NANAMI_VK_WAYLAND=1` for vk-check. With this fixture (disk SHA-256
+`3d46ccf2312317d5024ee24afea6f1cca135e8028b60dac5c84215dddb69dcae`)
+all ten software runs passed. These covered X11 and Wayland
+presentation, GBM, DRI3 and Zink on both vCPU counts.
+
+With the same fixture, the private Venus ICD and a forwarded Intel
+renderer, X11, Wayland and a headless swapchain passed on both CPU
+counts. All six boots recorded separate i915 clients and positive
+engine time for Alter/Linux (50.46 to 54.59 ms) and Honoka (22.21 to
+25.29 ms). All 12 host validation instances passed. X11 and Wayland
+showed the triangle in Honoka's scanout, and X11 also passed cursor
+image, position and hotspot checks. The application rendered on ANV
+and used the CPU for window presentation. These measurements include
+initialization and are not per-frame times.

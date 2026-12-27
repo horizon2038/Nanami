@@ -261,9 +261,12 @@ not grant the guest permission to share those buffers via PRIME.
 For nested Weston add the Wayland development headers, wayland-scanner
 and wayland-protocols and set `NANAMI_VENUS_PLATFORMS=x11,wayland` on
 the build-mesa.sh invocation above. X11 remains the default. With
-`--venus-cpu-wsi` the Wayland tests select Mesa software WSI explicitly
-so the client uses wl_shm with Weston's Pixman renderer. The packaged
-ICD tests use the GL renderer and leave the WSI selection to Mesa.
+`--venus-cpu-wsi` the launcher explicitly selects Mesa software WSI.
+This lets X11 present without DRI3 and Wayland use wl_shm with
+Weston's Pixman renderer even if the Vulkan renderer supports SYNC_FD.
+The packaged ICD tests use the GL renderer and leave WSI selection
+to Mesa. Build the Wayland probe itself with `NANAMI_VK_WAYLAND=1`
+when calling [build.sh](../tests/graphics/build.sh).
 
 Rebuild the guest image. The private manifest lives outside the default
 ICD search directory and is used only by the selected client.

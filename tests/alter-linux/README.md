@@ -1752,6 +1752,17 @@ queries and affinity changes outside the measured interval. Require
 91 paired samples, 13 `last-cpu` lines and `FUTEX-WAKE-PASS`. The
 diagnostic counters add work inside the loop. Compare like builds.
 
+For a separate blocking test compile `futex-wake.c` with
+`-DCHECK_BLOCKING`. Each independent caller now attempts 512 waits on a
+word whose value differs from the expected value. All must return
+`EAGAIN`. In the paired case, each thread waits on its own zero word.
+The other thread retries the wake after a yield until it releases a
+waiter. Each of 64 round trips must produce two sleeps and two
+successful wakes. Check all 21 paired samples for `blocked=128` and
+the final `FUTEX-SLEEP-PASS`. The interval includes retries, reported
+as `retried`, and both barriers. Run this variant on one and four CPUs.
+Adding `-DCHECK_PLACEMENT` on four CPUs extends it to 91 paired samples.
+
 Build `futex-wake-mask.c` with the same flags and run it separately on
 one and four CPUs. The test alternates private waits and shared waits
 through two virtual addresses of one memfd. It tries every bit of the
@@ -1766,6 +1777,22 @@ must respect the private flag and the low 32 bits of the count. With
 the original `futex` syscall, a signed limit of zero or less wakes one
 matching thread if present. The host Linux check and the guest should
 both print `FUTEX-WAKE-SCOPE-PASS`.
+
+Run `futex-wake-race.c` with the same flags. After 128 unsuccessful
+private wakes, a peer starts a wait on the same or the adjacent word.
+Half of the 48 trials require a successful sleep and wake. In the other
+half, a store can make the waiter return EAGAIN before it sleeps. The
+wait result must agree with the wake count in every trial. An invalid
+bit mask or unaligned address must still produce EINVAL. Check for
+`FUTEX-WAKE-RACE-PASS` with at least 24 blocked waits and 48 total
+blocked and raced waits.
+
+Build `receiver-sync.c` with the same compiler options to check filter
+synchronization. Two running peers first issue 128 `getpgrp` or private
+wake calls. The main thread installs a TSYNC filter that rejects those
+two operations with `EACCES` and allows a different wake count. Both
+peers must observe the new policy on the very next call. Require
+`RECEIVER-SYNC-PASS` on one and four CPUs.
 
 ## Thread CPU clock
 

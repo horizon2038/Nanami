@@ -1,4 +1,5 @@
-/* Measure private wakes and two-way handoff with unrelated futex sleepers. */
+/* Measure private wakes and two-way handoff with unrelated futex sleepers.
+ * CHECK_BLOCKING tests failed waits and forces both peers to sleep each round. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <inttypes.h>
@@ -17,7 +18,15 @@
 #define CHECK_PLACEMENT 0
 #endif
 
-enum { SLEEPERS = 256, CALLERS = 4, CALLS = 1024, PAIRS = 256, WARMUP = 2, TRIALS = 7 };
+#ifndef CHECK_BLOCKING
+#define CHECK_BLOCKING 0
+#endif
+
+enum {
+    SLEEPERS = 256, CALLERS = 4, WARMUP = 2, TRIALS = 7,
+    CALLS = CHECK_BLOCKING ? 512 : 1024, PAIRS = CHECK_BLOCKING ? 64 : 256,
+    REPORT = CHECK_PLACEMENT || CHECK_BLOCKING,
+};
 static atomic_int gate, ready, turn;
 static pthread_barrier_t start, done;
 
@@ -50,7 +59,12 @@ static void *caller(void *unused) {
     for (int trial = -WARMUP; trial < TRIALS; ++trial) {
         sync_at(&start);
         for (int n = 0; n < CALLS; ++n) {
-            CHECK(syscall(SYS_futex, &independent, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0) == 0);
+            if (CHECK_BLOCKING) {
+                CHECK(syscall(SYS_futex, &independent, FUTEX_WAIT_PRIVATE, 1, NULL, NULL, 0) == -1
+                      && errno == EAGAIN);
+            } else {
+                CHECK(syscall(SYS_futex, &independent, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0) == 0);
+            }
         }
         sync_at(&done);
     }
@@ -83,18 +97,44 @@ static void place(int mine) {
 static void report_pair(int trial) {
     struct sample a = lanes[0].trials[trial], b = lanes[1].trials[trial];
     CHECK(a.blocked == b.woken && b.blocked == a.woken);
-    printf("cpu=%d,%d tid=%d,%d blocked=%u raced=%u ",
+    if (CHECK_BLOCKING) CHECK(a.blocked == PAIRS && b.blocked == PAIRS);
+    printf("cpu=%d,%d tid=%d,%d blocked=%u %s=%u ",
            lanes[0].first_cpu, lanes[1].first_cpu, lanes[0].tid, lanes[1].tid,
-           a.blocked + b.blocked, a.raced + b.raced);
+           a.blocked + b.blocked, CHECK_BLOCKING ? "retried" : "raced", a.raced + b.raced);
+}
+
+/* Each word stays zero. The first lane wakes then sleeps, the second
+ * sleeps then wakes. Retry until the peer actually joined its queue. */
+static void blocking_round(int mine, struct sample *stats) {
+    static int word[2];
+    if (mine) {
+        CHECK(syscall(SYS_futex, &word[mine], FUTEX_WAIT_PRIVATE, 0, NULL, NULL, 0) == 0);
+        ++stats->blocked;
+    }
+    long count;
+    while ((count = syscall(SYS_futex, &word[1 - mine], FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0)) == 0) {
+        ++stats->raced;
+        CHECK(sched_yield() == 0);
+    }
+    CHECK(count == 1);
+    ++stats->woken;
+    if (!mine) {
+        CHECK(syscall(SYS_futex, &word[mine], FUTEX_WAIT_PRIVATE, 0, NULL, NULL, 0) == 0);
+        ++stats->blocked;
+    }
 }
 
 static void *handoff(void *arg) {
     int mine = *(const int *)arg;
-    if (CHECK_PLACEMENT) place(mine);
+    if (REPORT) place(mine);
     for (int trial = -WARMUP; trial < TRIALS; ++trial) {
         struct sample stats = {0};
         sync_at(&start);
         for (int n = 0; n < PAIRS; ++n) {
+            if (CHECK_BLOCKING) {
+                blocking_round(mine, &stats);
+                continue;
+            }
             while (atomic_load(&turn) != mine) {
                 long rc = syscall(SYS_futex, &turn, FUTEX_WAIT_PRIVATE, 1 - mine, NULL, NULL, 0);
                 CHECK(rc == 0 || (rc == -1 && errno == EAGAIN));
@@ -108,7 +148,7 @@ static void *handoff(void *arg) {
             CHECK(count == 0 || count == 1);
             if (CHECK_PLACEMENT) stats.woken += count;
         }
-        if (CHECK_PLACEMENT && trial >= 0) lanes[mine].trials[trial] = stats;
+        if (REPORT && trial >= 0) lanes[mine].trials[trial] = stats;
         sync_at(&done);
     }
     if (CHECK_PLACEMENT) lanes[mine].last_cpu = sched_getcpu();
@@ -131,7 +171,7 @@ static void measure(int sleepers, int callers, int paired) {
         uint64_t elapsed = now() - begin;
         CHECK(atomic_load(&turn) == 0);
         if (trial >= 0) {
-            if (CHECK_PLACEMENT && paired) report_pair(trial);
+            if (REPORT && paired) report_pair(trial);
             printf("sleepers=%d callers=%d %s=%d ns=%" PRIu64 "\n",
                    sleepers, callers, paired ? "pairs" : "calls",
                    paired ? PAIRS : callers * CALLS, elapsed);
@@ -154,6 +194,7 @@ int main(void) {
     pthread_attr_t attributes;
     CHECK(pthread_attr_init(&attributes) == 0);
     CHECK(pthread_attr_setstacksize(&attributes, 128 * 1024) == 0);
+    if (CHECK_BLOCKING) alarm(60);
     int live = 0;
     const int counts[] = {0, 64, SLEEPERS};
     for (size_t i = 0; i < sizeof(counts) / sizeof(counts[0]); ++i) {
@@ -183,6 +224,6 @@ int main(void) {
     CHECK(syscall(SYS_futex, &gate, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0) == live);
     for (int i = 0; i < live; ++i) CHECK(pthread_join(threads[i], NULL) == 0);
     CHECK(pthread_attr_destroy(&attributes) == 0);
-    puts("FUTEX-WAKE-PASS");
+    puts(CHECK_BLOCKING ? "FUTEX-SLEEP-PASS" : "FUTEX-WAKE-PASS");
     return 0;
 }

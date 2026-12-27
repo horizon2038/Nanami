@@ -39,6 +39,7 @@ class RecipeTest(unittest.TestCase):
                 args = build.arguments(self.options)
                 self.assertEqual(args.bootstrap_backend, "docker")
                 self.assertEqual(args.rootfs_tar, self.cache / "trixie-amd64-graphics.tar")
+                self.assertEqual(args.size_mib, 2048)
                 self.assertTrue(args.image and args.bootstrap and args.with_graphics and args.with_graphics_checks)
                 self.assertFalse(args.with_tests)
                 self.assertIsNone(args.shared_linux_dir)
@@ -67,7 +68,7 @@ class RecipeTest(unittest.TestCase):
         self.assertFalse(any(k.endswith(".a") for k in recipe["outputs"]))
 
     def test_reject_conflicts_before_network_or_build(self):
-        for options in (["--offline"], ["--intel-observer"], ["--venus-build", "custom"],
+        for options in (["--offline"], ["--size-mib", "511"], ["--intel-observer"], ["--venus-build", "custom"],
                         ["--rootfs-tar", str(self.root / "missing")], ["--builder", "docker", "--mode", "unshare"]):
             with self.subTest(options=options), mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
                 build.arguments([*self.options, *options])
@@ -170,6 +171,7 @@ class RecipeTest(unittest.TestCase):
         def xtask(command, **kwargs):
             self.assertIn("--offline", command)
             self.assertIn("--graphics", command)
+            self.assertEqual(command[command.index("--size-mib") + 1], "4096")
             self.assertEqual(kwargs["env"]["CARGO_NET_OFFLINE"], "true")
             with tarfile.open(command[command.index("--linux-rootfs-tar") + 1]) as overlay:
                 for name in ("vk-check", "gl-check", "nanami-gpu-check"):
@@ -181,7 +183,7 @@ class RecipeTest(unittest.TestCase):
                 self.assertIn("debian/rootfs/" + build.PRIVATE_ICD, overlay.getnames())
             Path(command[command.index("--output-image") + 1]).write_bytes(b"disk")
 
-        args = [*self.options, "--offline", "--builder", "docker"]
+        args = [*self.options, "--offline", "--builder", "docker", "--size-mib", "4096"]
         with mock.patch.object(build.subprocess, "check_output", return_value=str(artifact)), \
                 mock.patch("sys.stdout", io.StringIO()):
             with mock.patch.object(build.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "cargo")):
@@ -193,4 +195,7 @@ class RecipeTest(unittest.TestCase):
                 build.main(args)
         self.assertEqual(sorted(p.name for p in self.output.iterdir()), ["SHA256SUMS", "manifest.json", "nanami-debian.img"])
         self.assertEqual((self.output / "SHA256SUMS").read_text().split()[0], hashlib.sha256(b"disk").hexdigest())
-        self.assertEqual(json.loads((self.output / "manifest.json").read_text())["graphics"], "auto")
+        manifest = json.loads((self.output / "manifest.json").read_text())
+        self.assertEqual(manifest["graphics"], "auto")
+        self.assertEqual(manifest["rootfs_size_mib"], 4096)
+        self.assertEqual(manifest["disk_size_bytes"], (self.output / "nanami-debian.img").stat().st_size)

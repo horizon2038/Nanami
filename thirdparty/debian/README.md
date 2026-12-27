@@ -43,6 +43,24 @@ The old `debian-gpu` and `debian-desktop-gpu` bundle names select the
 same configurations on a complete disk. The disk omits both the
 no-execution observer and test autostart unless built for testing.
 
+### Choose a disk size
+
+`--size-mib` sets the ext2 root filesystem capacity. The default is
+2048 MiB. Choose a larger root for extra packages and home directories.
+For example, a 4096 MiB root fits on an 8 GB drive.
+
+```sh
+./thirdparty/debian/build.py disk --size-mib 4096 --output out/debian-4g
+```
+
+The whole image includes another 65 MiB and 33 sectors for alignment,
+EFI and GPT. The build reports the exact image size in bytes. Both
+sizes are saved in `manifest.json` as `rootfs_size_mib` and
+`disk_size_bytes`. Writing the image to a larger drive leaves the
+remaining space unallocated. A new build starts with a fresh filesystem.
+[Measured free space](../../docs/gpu-linux-kvm.md#sizing-the-debian-root-filesystem)
+depends on the packages in the archive.
+
 ### Build hosts and caches
 
 The pinned Rust toolchain builds Nanami on the host for x86_64 A9N

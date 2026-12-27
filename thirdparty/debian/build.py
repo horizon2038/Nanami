@@ -512,7 +512,9 @@ def arguments(argv=None):
                         help="use the private ICD from nanami/servers/apps/alter/shared/mesa/build-mesa.sh for the GPU profiles")
     parser.add_argument("--xorg-build", type=Path,
                         help="use the DRI3 module from thirdparty/debian/xorg/build.sh for the GPU desktop")
-    parser.add_argument("--size-mib", type=int, default=2048)
+    parser.add_argument("--size-mib", type=int, default=2048,
+                        help="ext2 root filesystem size in MiB (default %(default)s). "
+                             "The disk also includes the EFI partition, alignment and GPT.")
     parser.add_argument("--offline", action="store_true", help="use existing rootfs, graphics and Cargo caches only")
     parser.add_argument("--shared-linux-dir", type=Path, help="explicitly import this host directory into a recipe")
     parser.add_argument("--no-shared-linux", action="store_true")
@@ -642,11 +644,14 @@ def main(argv=None):
             sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
         (result / "SHA256SUMS").write_text(f"{sha256}  {disk.name}\n")
         manifest = json.loads((work / "manifest.json").read_text())
+        manifest["rootfs_size_mib"] = args.size_mib
+        manifest["disk_size_bytes"] = disk.stat().st_size
         manifest["graphics"] = "auto"
         manifest["guest_graphics_sha256"] = json.loads((graphics_dir / "checksums.json").read_text())
         (result / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         result.rename(args.output)
     print(f"Image ready: {args.output / disk.name}")
+    print(f"Root filesystem {args.size_mib} MiB, whole disk {manifest['disk_size_bytes']} bytes")
     print(f"SHA-256: {sha256}")
 
 

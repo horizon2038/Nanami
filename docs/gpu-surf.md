@@ -187,3 +187,25 @@ the longest was 24 ms. The [X11 observer](../tests/native-performance/surf-inter
 can reproduce the twelve rounds with `--repeat-input`. These are
 guest event timestamps from a local test page. The physical Intel
 allocation failure above still needs a separate check on that board.
+
+### Time spent lending and releasing pages
+
+Two instrumented 1920×1080 Venus boots used the same Surf input fixture
+with each of the four KVM vCPUs pinned to a separate CPU. The second
+build included the RAM ownership change in `8aec8a78`. The probes sampled
+the VirtIO GPU server's local counter on either side of `loan.lend` and
+`unmap`. Each cell gives the median in counter ticks and the sample count
+for the same rendering context.
+
+| Operation | Before | With RAM gap reuse |
+| --- | ---: | ---: |
+| Lend 1,921,024 bytes | 653,756,047 (18) | 6,321,453 (25) |
+| Wait for `UNMAP_BLOB` on release | 82,080,724 (17) | 82,232,044 (23) |
+
+Only creations taking over 3.5 million ticks and releases taking over
+3 million ticks produced records. Release samples cover all blob sizes.
+These counters include preemption. The counts depend on redraws and the
+trace thresholds. The change removes repeated ownership checks during
+grants. The driver still waits for device acknowledgement before reusing
+the mapping. See the [twelve uninstrumented boots](../tests/native-performance/surf-interactive.md#pinned-venus-runs-before-and-after-the-ram-ownership-change)
+for the effect on page latency.

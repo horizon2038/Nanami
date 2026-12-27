@@ -2350,6 +2350,92 @@ fn bootstrap_vm_test(test: impl FnOnce(&mut vm_space::BootstrapVmSpace) + Send +
 }
 
 #[test]
+fn bootstrap_small_leaves_cover_the_alpha_heap_and_stack_without_using_temporary_slots() {
+    bootstrap_vm_test(|vm| {
+        const PAGE: usize = 4096;
+        const HEAP: usize = 0x5800_0000;
+        const STACK: usize = 0x5000_0000;
+        const HEAP_PAGES: usize = 128 * 1024 * 1024 / PAGE;
+        const STACK_PAGES: usize = 4 * 1024 * 1024 / PAGE;
+        // The stack can occupy slots immediately following the heap, or
+        // have its own node. Descriptors advance by a slot, not a page.
+        for (first, stride) in [(0x1c44_c000_0000_0000usize, 1 << 28), (0, 1)] {
+            *vm = BootstrapVmSpace::new();
+            let ranges = [
+                (HEAP, HEAP_PAGES, first, stride),
+                (STACK, STACK_PAGES, first + HEAP_PAGES * stride, stride),
+            ];
+            COUNTS.with(|counts| counts.set(Allocations::default()));
+            TRACK.with(|track| track.set(true));
+            for (base, pages, descriptor, step) in ranges {
+                assert!(!vm.page_tables_ready(base));
+                for i in 0..pages {
+                    let va = base + i * PAGE;
+                    vm.record_bootstrap_frame(va, descriptor + i * step, 12).unwrap();
+                    assert!(vm.page_tables_ready(va));
+                }
+                assert!(!vm.page_tables_ready(base + pages * PAGE));
+            }
+            // Retain all of the existing exact-key capacity for temporary mappings.
+            for i in 0..(1 << 14) {
+                vm.record_frame(0x6800_0000 + i * PAGE, i).unwrap();
+            }
+            for i in 0..(1 << 14) {
+                assert_eq!(vm.forget_frame(0x6800_0000 + i * PAGE), Some(i));
+            }
+            for (base, pages, descriptor, step) in ranges {
+                assert_eq!(vm.find_frame(base - PAGE), None);
+                for i in 0..pages {
+                    let va = base + i * PAGE;
+                    assert_eq!(vm.find_frame(va), Some(descriptor + i * step));
+                    assert_eq!(vm.find_frame(va + 1), None);
+                }
+                assert_eq!(vm.find_frame(base + pages * PAGE), None);
+            }
+            TRACK.with(|track| track.set(false));
+            assert_eq!(COUNTS.with(Cell::get).calls, 0);
+        }
+    });
+}
+
+#[test]
+fn bootstrap_runs_keep_exact_descriptors_and_do_not_cover_gaps() {
+    bootstrap_vm_test(|vm| {
+        // Disjoint virtual regions and capability nodes use different strides.
+        for (base, first, stride) in [(0, 0usize, 4usize), (0x5000_0000, usize::MAX - 1024, 512)] {
+            for i in 0..3 {
+                let va = base + i * 4096;
+                assert_eq!(vm.find_frame(va), None);
+                vm.record_bootstrap_frame(va, first + i * stride, 12).unwrap();
+                assert_eq!(vm.find_frame(va), Some(first + i * stride));
+                assert_eq!(vm.find_frame(va + 1), None);
+                assert_eq!(vm.find_frame(va + 4096), None);
+            }
+        }
+        // No guessed continuation or alias may replace a permanent entry.
+        assert_eq!(vm.record_frame(0, 14), Err(()));
+        assert_eq!(vm.record_bootstrap_frame(4096, 14, 12), Err(()));
+        assert_eq!(vm.record_bootstrap_frame(0, 14, 21), Err(()));
+        assert_eq!(vm.forget_frame(0), None);
+        assert_eq!(vm.find_frame(0), Some(0));
+        assert_eq!(vm.find_frame(4096), Some(4));
+        assert_eq!(vm.find_frame(0x5000_2000), Some(usize::MAX));
+        // Additional, nonconsecutive entries still have an exact scalar path.
+        vm.record_bootstrap_frame(3 * 4096, 13, 12).unwrap();
+        vm.record_bootstrap_frame(0x5000_3000, 0, 12).unwrap();
+        vm.record_frame(1, 37).unwrap();
+        assert_eq!(vm.find_frame(3 * 4096), Some(13));
+        assert_eq!(vm.find_frame(4 * 4096), None);
+        assert_eq!(vm.find_frame(0x5000_3000), Some(0));
+        assert_eq!(vm.forget_frame(1), Some(37));
+        let mut copy = *vm;
+        copy.record_frame(0x9000_0000, 21).unwrap();
+        assert_eq!(copy.find_frame(0x5000_2000), Some(usize::MAX));
+        assert_eq!(vm.find_frame(0x9000_0000), None);
+    });
+}
+
+#[test]
 fn bootstrap_readiness_requires_frame_registration_and_survives_unmapping() {
     bootstrap_vm_test(|vm| {
         let base = 0x6600_0000;

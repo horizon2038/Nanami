@@ -4,7 +4,9 @@ import argparse
 import json
 import pathlib
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -12,6 +14,9 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--arch", choices=["x86_64", "aarch64"], required=True)
 parser.add_argument("--image", type=pathlib.Path, required=True)
 parser.add_argument("--rootfs", type=pathlib.Path)
+parser.add_argument("--u-boot", type=pathlib.Path, help="AArch64 firmware from a release archive")
+parser.add_argument("--accel", choices=["auto", "none", "tcg", "kvm", "hvf"])
+parser.add_argument("--cpu", help="override the QEMU CPU model")
 parser.add_argument("--storage", choices=["ahci", "virtio", "usb"], help="x86_64 storage transport")
 parser.add_argument("--expect-domain", action="store_true", help="Require the optional isolated-child guest fixtures")
 parser.add_argument("--expect-kernel-capabilities", action="store_true", help="Require the optional real-kernel capability observations")
@@ -34,6 +39,8 @@ if args.arch == "aarch64" and args.rootfs is None:
     parser.error("AArch64 requires --rootfs")
 if args.arch == "aarch64" and args.storage is not None:
     parser.error("--storage is only used for x86_64")
+if args.u_boot is not None and (args.arch != "aarch64" or not args.u_boot.is_file()):
+    parser.error("--u-boot requires an AArch64 firmware file")
 repo = pathlib.Path(__file__).resolve().parents[2]
 output = pathlib.Path(tempfile.mkdtemp(prefix="nanami-alpha-boot-"))
 serial = output / "serial.log"
@@ -45,7 +52,21 @@ if args.rootfs:
     command.extend(["--rootfs", str(args.rootfs.resolve())])
 if args.storage:
     command.extend(["--storage", args.storage])
+if args.accel:
+    command.extend(["--accel", args.accel])
+if args.cpu:
+    command.extend(["--cpu", args.cpu])
 raw = json.loads(subprocess.check_output(command, cwd=repo))
+if args.u_boot:
+    raw[raw.index("-bios") + 1] = str(args.u_boot.resolve())
+if args.arch == "x86_64":
+    # --print-command does not create the mutable vars file. Start each
+    # snapshot from the checked-in template even on a fresh CI machine.
+    variables = output / "OVMF_VARS.fd"
+    shutil.copyfile(repo / "spencer/a9nloader-rs/tools/OVMF_VARS.fd", variables)
+    prefix = "if=pflash,format=raw,file="
+    slot, = (i for i, value in enumerate(raw) if value.startswith(prefix))
+    raw[slot] = prefix + str(variables.resolve()).replace(",", ",,")
 qemu = []
 index = 0
 while index < len(raw):
@@ -58,6 +79,7 @@ while index < len(raw):
         qemu.append(option)
     index += 1
 qemu.extend(["-serial", f"file:{serial}", "-monitor", "stdio", "-no-reboot", "-no-shutdown"])
+(output / "command.json").write_text(json.dumps(qemu, indent=2) + "\n")
 with (output / "qemu.log").open("w") as errors, (output / "monitor.log").open("w") as monitor:
     process = subprocess.Popen(qemu, cwd=repo, stdin=subprocess.PIPE, stdout=monitor, stderr=errors)
     text = ""
@@ -161,6 +183,11 @@ with (output / "qemu.log").open("w") as errors, (output / "monitor.log").open("w
         else:
             raise RuntimeError("Boot timed out; see serial.log")
     except BaseException:
+        # A CI runner discards its temporary directory after the job.
+        for log in (output / "qemu.log", serial):
+            if log.is_file():
+                for line in log.read_text(errors="replace").splitlines()[-24:]:
+                    print(f"{log.name} | {line[:512]}", file=sys.stderr)
         # Read-only diagnostics of the stopped snapshot guest. Keep the queue,
         # header and the 64-KiB block-ABI payload/status boundary for inspection.
         dma = re.search(r"dma_paddr=(0x[0-9a-fA-F]+)", text)

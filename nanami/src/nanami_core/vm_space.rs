@@ -8,7 +8,7 @@ pub use device_pages::DevicePage;
 use device_pages::DevicePages;
 #[path = "vm_space/bootstrap_frames.rs"]
 mod bootstrap_frames;
-use bootstrap_frames::BootstrapFrames;
+use bootstrap_frames::{BootstrapFrames, PermanentRun};
 
 pub const FRAME_WORD_PAGES: usize = 64;
 pub const FRAME_WORD_BYTES: usize = FRAME_WORD_PAGES * 4096;
@@ -339,6 +339,9 @@ pub trait VmTracker {
 
 #[derive(Clone, Copy)]
 pub struct BootstrapVmSpace {
+    // The initial heap and runtime stack are permanent. Keep their linear
+    // runs out of the mutable table used by the copy and staging windows.
+    permanent: [PermanentRun; 2],
     frame_by_va: BootstrapFrames<BOOTSTRAP_VM_FRAME_MAPS>,
     page_table_by_va: StaticAvlTree<BOOTSTRAP_VM_PT_MAPS>,
     page_table_regions: [usize; BOOTSTRAP_PT_REGIONS],
@@ -348,10 +351,25 @@ pub struct BootstrapVmSpace {
 impl BootstrapVmSpace {
     pub const fn new() -> Self {
         Self {
+            permanent: [PermanentRun::EMPTY; 2],
             frame_by_va: BootstrapFrames::new(),
             page_table_by_va: StaticAvlTree::new(),
             page_table_regions: [NO_PAGE_TABLE_REGION; BOOTSTRAP_PT_REGIONS],
             next_page_table_region: 0,
+        }
+    }
+
+    fn permanent_frame(&self, address: usize) -> Option<CapabilityDescriptor> {
+        // Runs fill in order. Workers and large-leaf boots have none.
+        if self.permanent[0].is_empty() { return None; }
+        self.permanent.iter().find_map(|run| run.find(address))
+    }
+
+    fn remember_table(&mut self, address: usize) {
+        let region = address >> PAGE_TABLE_REGION_SHIFT;
+        if !self.page_table_regions.contains(&region) {
+            self.page_table_regions[self.next_page_table_region] = region;
+            self.next_page_table_region = (self.next_page_table_region + 1) % BOOTSTRAP_PT_REGIONS;
         }
     }
 }
@@ -360,8 +378,17 @@ impl VmTracker for BootstrapVmSpace {
     fn record_bootstrap_frame(&mut self, address: usize, frame: CapabilityDescriptor, leaf_bits: usize)
         -> Result<(), ()>
     {
+        if self.permanent_frame(address).is_some() { return Err(()); }
         match leaf_bits {
-            12 => self.record_frame(address, frame),
+            12 => {
+                if self.frame_by_va.find(address).is_some() { return Err(()); }
+                if !self.permanent.iter_mut().any(|run| run.append(address, frame)) {
+                    // Nonconsecutive slots retain their full individual keys.
+                    self.frame_by_va.insert(address, frame)?;
+                }
+                self.remember_table(address);
+                Ok(())
+            }
             21 if address & ((1 << 21) - 1) == 0 => {
                 // A PD leaf is not proof that a 4K leaf table exists.
                 self.frame_by_va.insert(address, frame)
@@ -374,12 +401,9 @@ impl VmTracker for BootstrapVmSpace {
         virtual_address: usize,
         frame_descriptor: CapabilityDescriptor,
     ) -> Result<(), ()> {
+        if self.permanent_frame(virtual_address).is_some() { return Err(()); }
         self.frame_by_va.insert(virtual_address, frame_descriptor)?;
-        let region = virtual_address >> PAGE_TABLE_REGION_SHIFT;
-        if !self.page_table_regions.contains(&region) {
-            self.page_table_regions[self.next_page_table_region] = region;
-            self.next_page_table_region = (self.next_page_table_region + 1) % BOOTSTRAP_PT_REGIONS;
-        }
+        self.remember_table(virtual_address);
         Ok(())
     }
 
@@ -393,7 +417,7 @@ impl VmTracker for BootstrapVmSpace {
     }
 
     fn find_frame(&self, virtual_address: usize) -> Option<CapabilityDescriptor> {
-        self.frame_by_va.find(virtual_address)
+        self.frame_by_va.find(virtual_address).or_else(|| self.permanent_frame(virtual_address))
     }
 
     fn find_page_table_slot(&self, virtual_address: usize) -> Option<usize> {

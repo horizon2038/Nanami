@@ -4997,3 +4997,38 @@ Intel test including fdinfo, timestamp, six synchronization validation
 instances and return to native Vulkan. One vCPU with standard VGA
 passed the framebuffer check and the software Vulkan and Zink tests
 without a render node. The same disk was used for both boots.
+
+## Release boot and Debian cross-checks
+
+The [v0.12.0 release](https://github.com/horizon2038/Nanami/releases/tag/v0.12.0)
+points to `3cd8b6a9`. We downloaded both archives and verified the public
+digests, inner checksum files and submodule revisions. Neither standard
+image contains Debian. On x86_64 the published image reached shell input
+on KVM with one and four vCPUs for USB and VirtIO VGA, AHCI and standard
+VGA, and VirtIO Block and VirtIO VGA. It reached Honoka under TCG with
+both CPU counts. The published AArch64 image stopped during Alpha
+bootstrap, as did v0.11.2. The [diagnosis and boot tests](../tests/native-performance/bootstrap-frame-hash.md#permanent-4-kib-mappings-at-boot)
+cover the userland fix and the affected 4 KiB page path. The original
+release assets remain unchanged.
+
+An offline build with that fix produced a 2048 MiB Debian root with
+the same SHA-256 as before the Alpha change
+(`d07e312ff1c07c01390eefa5bfff7a9cae5da287ec49f7396b23018348263fec`).
+The Alpha change is in the EFI partition. The same disk booted over
+USB with 1 and 4 vCPUs and the default Debian bundle on each path.
+
+* Standard VGA had no render node. The Vulkan and Zink tests explicitly
+  required Lavapipe and returned to Nanami.
+* QEMU 10.0.13 with Debian virglrenderer and virgl-server 1.1.0-2 used
+  Intel N150 through VirtIO Venus. The console tests checked the expected
+  local counter rejection, forwarded fdinfo and device timestamps. Four
+  distinct i915 clients per boot accumulated 27.77 to 35.40 ms of engine
+  time each. Honoka and a subsequent native Vulkan run had independent
+  positive deltas. Host validation layers were off in this regression run.
+
+After [adding disk sizes to the manifest](../thirdparty/debian/README.md#choose-a-disk-size),
+a separate 4096 MiB rebuild reported 4,363,141,632 bytes. The root size
+matched the GPT sector count and the disk size matched the file length.
+Both builds passed GPT, FAT, ext2, EFI and graphics payload checks.
+These virtual-machine boots do not qualify the direct Intel driver on
+a Core i3-8100.

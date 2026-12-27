@@ -11,10 +11,32 @@ python3 tests/alpha/boot-smoke.py --arch x86_64 --image out/boot-test.img --acce
 python3 tests/alpha/boot-smoke.py --arch x86_64 --image out/boot-test.img --accel kvm --smp 4
 ```
 
+For a standard AArch64 build the QEMU virt machine has a headless boot
+configuration. Verify the handoff, mounted root filesystem, terminal and
+Alter/Linux services and completion of the empty session list. To check
+files extracted from an AArch64 release archive, use the matching checkout
+and build the host launcher with `cargo build --locked -p nanami-xtask`.
+
+```sh
+for cpus in 1 4; do
+    python3 -B tests/alpha/boot-smoke.py --arch aarch64 --accel tcg --smp "$cpus" \
+        --image out/arm/nanami.img --rootfs out/arm/rootfs.img --u-boot out/arm/u-boot.bin
+done
+```
+
+Omit `--u-boot` for the firmware in the normal Spencer build directory.
+For x86_64, each test starts from a separate copy of the OVMF variables
+template. Existing firmware settings are left alone.
+The release workflow boots both architectures with one and four vCPUs
+before collecting each archive. This covers the
+[4 KiB bootstrap regression](../native-performance/bootstrap-frame-hash.md#permanent-4-kib-mappings-at-boot)
+seen in the AArch64 images from v0.11.2 and v0.12.0.
+
 KVM requires a host with accessible `/dev/kvm`; its default CPU model is `host`.
 Use `--cpu` to override it. The runner defaults to the launcher's `auto`
 accelerator selection when `--accel` is omitted. Logs include the exact QEMU
-command, serial output and, on failure, the stopped CPUs' registers.
+command and serial output. A failed boot with a VirtIO block queue also
+captures the queue state.
 
 Run the KVM cases on an AMD host to cover SYSRET's stack-selector behavior.
 A9N must set RPL=3 in STAR[49:48]: AMD SYSRET copies those bits into SS, so

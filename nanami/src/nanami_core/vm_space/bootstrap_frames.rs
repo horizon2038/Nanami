@@ -1,5 +1,51 @@
 //! Allocation-free exact Frame metadata; bootstrap never needs ordered keys.
 //! Occupancy is separate from keys/values so every usize, including zero, is valid.
+
+/// Alpha's permanent 4 KiB leaves arrive in consecutive capability slots.
+/// Accept a page only after checking the descriptor supplied by the mapper.
+/// A run never implies ownership of the next, as yet unrecorded, slot.
+#[derive(Clone, Copy)]
+pub(super) struct PermanentRun {
+    start: usize,
+    pages: usize,
+    first: usize,
+    stride: usize,
+}
+
+impl PermanentRun {
+    pub(super) const EMPTY: Self = Self { start: 0, pages: 0, first: 0, stride: 0 };
+
+    pub(super) fn is_empty(&self) -> bool { self.pages == 0 }
+
+    pub(super) fn find(&self, address: usize) -> Option<usize> {
+        let offset = address.checked_sub(self.start)?;
+        let index = offset >> 12;
+        if index >= self.pages || offset & 4095 != 0 { return None; }
+        // Each accepted descriptor was checked on insertion.
+        Some(self.first + index * self.stride)
+    }
+
+    pub(super) fn append(&mut self, address: usize, frame: usize) -> bool {
+        if address & 4095 != 0 { return false; }
+        if self.is_empty() {
+            *self = Self { start: address, pages: 1, first: frame, stride: 0 };
+            return true;
+        }
+        if (address >> 12).checked_sub(self.start >> 12) != Some(self.pages) {
+            return false;
+        }
+        let Some(delta) = frame.checked_sub(self.first) else { return false; };
+        if self.pages == 1 {
+            if !delta.is_power_of_two() { return false; }
+            self.stride = delta;
+        } else if self.pages.checked_mul(self.stride) != Some(delta) {
+            return false;
+        }
+        self.pages += 1;
+        true
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Entry {
     key: usize,
@@ -55,6 +101,7 @@ impl<const N: usize> BootstrapFrames<N> {
         entry.occupied.then_some(entry.value)
     }
 
+    #[inline]
     pub(super) fn remove(&mut self, key: usize) -> Option<usize> {
         let mut hole = self.position(key)?;
         if !self.entries[hole].occupied { return None; }

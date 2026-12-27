@@ -107,3 +107,74 @@ No user image or USB device is opened. No build/test/profile or second VM
 overlaps the normal elapsed cohort. Older owned generated binaries and duplicate
 firmware are retired only after their producers/readers have been collected;
 raw logs, source evidence and the current/previous accepted pairs are retained.
+
+## Permanent 4 KiB mappings at boot
+
+The AArch64 images from v0.11.2 and v0.12.0 both stopped with
+`Alpha bootstrap: InvalidArgument` in QEMU 10.0.13. Reproduction used
+TCG, the virt machine, GICv2, Cortex-A72, the published U-Boot and rootfs,
+4 GiB of RAM and one or four vCPUs. A diagnostic Alpha on the same A9N
+kernel stopped at virtual address `0x5c000000`, slot 16,384 of 32,768.
+The fixed-size table filled halfway through the 128 MiB heap, before the
+4 MiB stack. On x86_64, 2 MiB leaves normally need just 64 and 2 records.
+
+Alpha now keeps two runs for the permanent heap and runtime stack. Each
+4 KiB leaf must be registered explicitly. Each run checks the exact
+virtual page and capability descriptor before extending. Lookups stop at
+the last registered page and require page alignment. Irregular entries
+keep individual keys in the existing table. This preserves all 16,384
+mutable entries for a normal small-page boot. The table still handles
+large leaves without marking a 4 KiB page table ready. There are no
+allocations, locks, IPCs or kernel changes in this fix.
+
+The new [vm-index tests](vm-index.rs) cover every heap and stack page,
+all temporary slots under allocation denial, holes, conflicting keys,
+independent copies and descriptors up to `usize::MAX`. The full-size
+test failed on the old tracker. Replacing just Alpha and its Booter in
+the AArch64 archive and repeating the [boot tests](../alpha/README.md)
+reached VFS, the terminal, POSIX, Alter/Linux and the empty session list
+with both CPU counts. At one vCPU the old failure and new success also
+reproduced at 1, 2, 3, 6 and 8 GiB. A9N SHA-256 was
+`2674d1cb4b9fefcde96e087849bb1de2a44968b05743b44b8ad49cc48ab880c8`
+throughout the v0.12.0 comparison. These are headless AArch64 boot checks.
+
+A separate x86_64 probe disabled large-leaf eligibility in a temporary
+Alpha build **before** choosing a RAM extent. The v0.12.0 tracker failed
+on one vCPU. The updated tracker logged 32,768 heap and 1,024 stack
+leaves of 4 KiB each and reached Honoka on TCG and shell input on KVM
+at both one and four vCPUs. Both variants used the x86_64 release kernel
+with SHA-256 `9f3e67e4bac10cf309abeb153ffa12d2c890c5dba56e7275a0fe55d06d7afefb`.
+An earlier probe switched page size after alignment. That left a 1 MiB
+gap before the allocation and failed a separate address check in both
+versions. It is excluded from the comparison. Normal x86_64 builds keep
+the original leaf selection and used 2 MiB leaves in these virtual machines.
+
+### Cost of temporary frame tracking
+
+`BootstrapVmSpace` grows by 64 bytes, from 407,664 to 407,728 bytes on
+x86_64. An initial unconditional search of both runs slowed the 1,024-key
+case from 0.832 to 0.909 ms in a single-process comparison. Skipping empty
+runs and allowing inlining of backward-shift deletion gave the results
+below. The workloads exercise the mutable table with empty permanent runs.
+
+| Processes | Live keys | v0.12.0 ms | Updated ms |
+| ---: | ---: | ---: | ---: |
+| 1 | 1,024 | 0.868 | 0.727 |
+| 1 | 4,096 | 1.239 | 1.030 |
+| 1 | 9,216 | 2.168 | 1.859 |
+| 1 | 14,000 | 12.009 | 11.668 |
+| 4 | 1,024 | 1.046 | 0.893 |
+| 4 | 4,096 | 1.468 | 1.243 |
+| 4 | 9,216 | 2.577 | 2.229 |
+| 4 | 14,000 | 14.378 | 14.004 |
+
+Use the same optimized `vm-index` test with each version of the tracker.
+Run `bootstrap_exact_frame_churn_benchmark --ignored --nocapture` and
+take `current-ns` for 100,000 insert, lookup and remove cycles per live
+set. On Linux with an Intel N150, pin one process to CPU 2 or four
+concurrent processes to CPUs 0 through 3, one per CPU. Alternate the
+order of versions across 14 pairs, discard two warmups and take the
+median of each group's process medians over the remaining 12 pairs.
+Each process owns an independent tracker. The measurements describe
+host metadata operations only. See the [GPU results](../../docs/gpu-linux-kvm.md)
+for rendering and presentation measurements.

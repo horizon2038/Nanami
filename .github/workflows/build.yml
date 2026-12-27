@@ -60,9 +60,11 @@ jobs:
           - id: x86_64-pc99
             arch: x86_64
             platform: pc99
+            emulator: qemu-system-x86
           - id: aarch64-qemu
             arch: aarch64
             platform: qemu
+            emulator: qemu-system-arm
     env:
       TARGET_ID: ${{ matrix.target.id }}
       TARGET_ARCH: ${{ matrix.target.arch }}
@@ -81,7 +83,8 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install --yes clang-19 clang-tools-19 lld-19 llvm-19-dev nasm ninja-build python3-venv
+          sudo apt-get install --yes clang-19 clang-tools-19 lld-19 llvm-19-dev nasm ninja-build python3-venv \
+            "${{ matrix.target.emulator }}"
           echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
           python3 -m venv "$RUNNER_TEMP/cmake"
           "$RUNNER_TEMP/cmake/bin/pip" install --disable-pip-version-check cmake==3.31.6
@@ -99,6 +102,16 @@ jobs:
           cargo xtask build \
             --arch "$TARGET_ARCH" --platform "$TARGET_PLATFORM" --profile release \
             --no-linux-bins --no-freebsd-bins --rootfs out/ci/rootfs.img --output-image out/ci/nanami.img
+      - name: Boot the release image on one and four CPUs
+        run: |
+          set -euo pipefail
+          options=(--arch "$TARGET_ARCH" --image out/ci/nanami.img --accel tcg)
+          if [[ "$TARGET_ARCH" == aarch64 ]]; then
+            options+=(--rootfs out/ci/rootfs.img --u-boot "spencer/out/${TARGET_ID}-release/u-boot/u-boot.bin")
+          fi
+          for cpus in 1 4; do
+            python3 -B tests/alpha/boot-smoke.py "${options[@]}" --smp "$cpus"
+          done
       - name: Collect release artifacts
         run: |
           set -euo pipefail
@@ -135,11 +148,13 @@ jobs:
           path: out/artifacts/${{ matrix.target.id }}-release-artifacts/
           if-no-files-found: error
           retention-days: 14
-      - name: Build the unified Debian disk on Linux x86_64
+      - name: Build and boot the unified Debian disk on Linux x86_64
         if: matrix.target.arch == 'x86_64' && needs.test.outputs.debian == 'true'
         run: |
           ./thirdparty/debian/build.py disk --builder docker
           (cd out/debian && sha256sum -c SHA256SUMS)
+          python3 -B tests/alpha/boot-smoke.py --arch x86_64 --accel tcg --smp 4 \
+            --image out/debian/nanami-debian.img
       - name: Transfer target libraries and Debian userspace to the Apple Silicon build
         if: matrix.target.arch == 'x86_64' && needs.test.outputs.debian == 'true'
         uses: actions/upload-artifact@v7

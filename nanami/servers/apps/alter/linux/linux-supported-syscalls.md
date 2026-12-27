@@ -25,10 +25,11 @@ chmod, rename and inode-based dirfd semantics remain live.
 `futimesat`, `utimensat`, `symlink`, `symlinkat`, `fchdir`, `chmod`, `fchmod`,
 `fchmodat`, and `fchmodat2`.
 
-`getxattr`, `lgetxattr` and `fgetxattr` validate the name and the path or FD.
-Path resolution follows the final symlink only for `getxattr`. Current file
-providers expose no extended attributes through VFS, so a valid lookup returns
-`EOPNOTSUPP`. The value buffer stays untouched, including for size probes.
+`getxattr`, `setxattr`, `listxattr`, `removexattr` and their `l` and `f`
+variants check the path or FD and applicable input arguments. The `l` variants
+operate on the final symlink itself. Current file providers expose no extended
+attributes through VFS. A valid request returns `EOPNOTSUPP`. Get and list
+leave the output buffer untouched, including for size probes.
 
 `statfs` and `fstatfs` report the filesystem behind the pathname/open description,
 including procfs, sysfs, devpts, RAM files, pipes, sockets and anonymous-inode
@@ -148,8 +149,8 @@ memfd pages, with mode zero or `FALLOC_FL_KEEP_SIZE`. Existing bytes and the ope
 file cursor are preserved; repeated reservations reuse allocated storage.
 Ordinary reservations grow EOF as necessary; KEEP_SIZE leaves it unchanged.
 Storage exhaustion returns `ENOSPC`, unsupported range transformations return
-`EOPNOTSUPP`, and oversized ext2 ranges return `EFBIG`. Growth with outstanding
-read-page leases returns `EBUSY`, consistently with file truncation.
+`EOPNOTSUPP`, and oversized ext2 ranges return `EFBIG`. Growth into a leased
+partial EOF page returns `EBUSY`, as for `ftruncate`.
 
 ### File-cache advice
 
@@ -387,13 +388,15 @@ opened with `O_RDWR`, both named and unlinked. The range must be inside the
 file and non-fixed. On x86-64, mappings above 64 pages pin the first
 page and acquire the rest through CPU faults or checked
 copies. Other mappings acquire pages up front. The first lease checks the
-live inode size and pins it before publication. Page and lease records grow
+live inode size and prevents shrink before publication. Page and lease records grow
 on demand. The 64-page threshold only selects the population strategy.
 
 Positional and ordinary reads see shared stores through other descriptions.
 `msync`, `fsync` and final lease release stage valid bytes through ext2.
 Device synchronization also requires a successful barrier. Freeze reports busy
-while writable pages remain. Size changes on a pinned inode return `EBUSY`.
+while writable pages remain. A leased inode may grow through `ftruncate`,
+`fallocate` or writes. Growth into a leased partial EOF page and shrinking a
+leased inode return `EBUSY`. Deferred faults stay within the original mapping.
 The optional asynchronous ext2 block reader still rejects writable leases.
 File-backed `MAP_PRIVATE|PROT_NONE` remains
 unsupported. Ordinary-file truncate/SIGBUS invalidation is not claimed.
@@ -598,8 +601,12 @@ signal even if the leader previously exited. Explicit `exit_group(139)` remains
 a normal exit with status 139, not death by signal 11.
 
 `getpriority`/`setpriority` retain nice values across fork/exec and apply them
-to existing native task priorities. Raising priority requires unavailable
-CAP_SYS_NICE and is rejected rather than silently succeeding.
+to native task priorities. `sched_getattr` and `sched_setattr` use the same
+per-thread values and support the 48 and 56 byte Linux layouts for SCHED_OTHER.
+`sched_getscheduler` also reports SCHED_RESET_ON_FORK. New tasks start with
+this flag clear. The guest lacks CAP_SYS_NICE, so it cannot increase priority,
+enter a real-time policy or clear the flag on an existing task. Utilization
+clamps, batch, idle and deadline scheduling are unsupported.
 
 ### Exit and local IPC diagnostics
 
@@ -853,15 +860,17 @@ session keeps relative motion.
 command acknowledgements and wheel negotiation. `poll`/`select` report queued
 input and command-reply readiness. These are not host hardware devices.
 Forked X11 clients share the context leader's graphics session. Linux VT
-switching and writable ordinary-file shared mmap are not implemented.
+switching is unsupported.
 
 ## Explicitly Unsupported
 
 `rseq` currently returns `ENOSYS`. Unknown syscall numbers also return
-`ENOSYS` and are logged when syscall tracing is enabled.
+`ENOSYS`. By default Linux logs the first occurrence of each number below 512
+and every higher number. Build with `NANAMI_LINUX_UNSUPPORTED_TRACE=0` for
+no such messages or `1` to log every occurrence.
 
-Full Linux file-permission/credential semantics, shared ordinary-file page
-caching, PI futexes and all clone/exec combinations are not implemented.
+Linux file-permission and credential semantics, file mapping invalidation
+and clone/exec combinations have limitations. PI futexes are unsupported.
 Packaging a distro rootfs does not imply arbitrary-distribution compatibility.
 
 The dispatch implementation in

@@ -93,15 +93,24 @@ pub(super) struct SinglePageFaults {
     edits: u8,
 }
 
-// Keep independent cursors when VM peers first touch separate 2 MiB
-// leaves of one reservation. A cursor is a hint, never proof of absence.
+// Keep independent cursors for disjoint leaves or reservations. A cursor
+// is a placement hint, never proof that any part of a VMA is unbacked.
 const FIRST_TOUCH_SLOTS: usize = 4;
 
 #[derive(Clone, Copy)]
 struct FirstTouch {
+    // Each split inherits the original bounds. Replacing any part of the
+    // reservation retires its remaining proposals, including skipped leaves.
+    reservation: [Word; 2],
     next: Word,
     end: Word,
     after_read: bool,
+}
+
+impl FirstTouch {
+    fn disjoint(self, base: Word, end: Word) -> bool {
+        self.reservation[1] <= base || self.reservation[0] >= end
+    }
 }
 
 struct Storage {
@@ -116,7 +125,8 @@ struct Storage {
     // Placement hint shared by CLONE_VM peers. Retain reservation history
     // after unmap: Alpha may still have a 4K table at an otherwise empty VA.
     reservation_cursor: Cell<Word>,
-    // Disjoint parts of the most recent eligible reservation.
+    // Ranges still eligible for first-touch proposals.
+    first_touch_layout: Cell<Word>,
     first_touch: [Cell<Option<FirstTouch>>; FIRST_TOUCH_SLOTS],
     // Exact entry positions lacking each Linux R/W/X permission. Shared with
     // CLONE_VM aliases and maintained with the active prefix, never guest state.
@@ -144,10 +154,11 @@ impl Storage {
         if self.single_page_faults.get().pending.is_some() {
             self.single_page_faults.set(SinglePageFaults::default());
         }
+        // This also expires all first-touch positions. Only a known
+        // disjoint edit can carry them forward to the new generation.
         let generation = next_generation();
         self.layout_generation = generation;
         self.generation.set(generation);
-        for slot in &self.first_touch { slot.set(None); }
     }
 }
 
@@ -411,12 +422,26 @@ impl MappingTable {
         Some(sample)
     }
 
-    pub(super) fn restore_sample(&self, pending: Option<SinglePageFaults>) {
-        if let Some(sample) = pending {
-            if let Some(cell) = self.single_page_history() {
-                cell.set(sample);
+    /// Advance only the cursors that were live before this completed edit.
+    /// No need to copy the cursor array on every insert or removal.
+    pub(super) fn restore_hints(
+        &self, pending: Option<SinglePageFaults>, old_layout: Word, base: Word, end: Word,
+    ) {
+        if self.address == 0 { return; }
+        let storage = unsafe { &*(self.address as *const Storage) };
+        if let Some(sample) = pending { storage.single_page_faults.set(sample); }
+        if old_layout == 0 || storage.first_touch_layout.get() != old_layout { return; }
+        let mut retained = false;
+        for slot in &storage.first_touch {
+            if let Some(hint) = slot.get() {
+                if hint.disjoint(base, end) {
+                    retained = true;
+                } else {
+                    slot.set(None);
+                }
             }
         }
+        storage.first_touch_layout.set(if retained { storage.layout_generation } else { 0 });
     }
 
     /// Only a successful fault repair counts. CLONE_VM peers share this
@@ -438,9 +463,19 @@ impl MappingTable {
 
     pub fn remember_first_touch(&self, base: Word, end: Word) {
         if self.address != 0 && base < end {
-            let slots = unsafe { &(*(self.address as *const Storage)).first_touch };
-            slots[0].set(Some(FirstTouch { next: base, end, after_read: false }));
-            for slot in &slots[1..] { slot.set(None); }
+            let storage = unsafe { &*(self.address as *const Storage) };
+            let layout = storage.layout_generation;
+            if layout == 0 { return; }
+            let valid = storage.first_touch_layout.replace(layout) == layout;
+            // Prefer the new reservation under pressure. Discard any old
+            // overlapping hint even if an earlier slot was already empty.
+            let mut carry = Some(FirstTouch { reservation: [base, end], next: base, end, after_read: false });
+            for slot in &storage.first_touch {
+                if !valid || slot.get().is_some_and(|hint| !hint.disjoint(base, end)) {
+                    slot.set(None);
+                }
+                if carry.is_some() { carry = slot.replace(carry); }
+            }
         }
     }
 
@@ -459,7 +494,11 @@ impl MappingTable {
             || page & 4095 != 0 { return None; }
         let leaf = page & !(leaf_size - 1);
         if !read && page != leaf { return None; }
-        let slots = unsafe { &(*(self.address as *const Storage)).first_touch };
+        let storage = unsafe { &*(self.address as *const Storage) };
+        if storage.layout_generation == 0 || storage.first_touch_layout.get() != storage.layout_generation {
+            return None;
+        }
+        let slots = &storage.first_touch;
         let (slot, hint) = slots.iter().find_map(|slot| {
             let hint = slot.get()?;
             (hint.next <= page && page < hint.end).then_some((slot, hint))
@@ -473,7 +512,7 @@ impl MappingTable {
         // Never revisit a skipped page in this leaf. Earlier leaves can
         // still be used by another thread if a spare cursor is available.
         let next = page + len;
-        slot.set((next < hint.end).then_some(FirstTouch { next, end: hint.end, after_read: read }));
+        slot.set((next < hint.end).then_some(FirstTouch { next, after_read: read, ..hint }));
         if hint.next < leaf {
             if let Some(free) = slots.iter().find(|slot| slot.get().is_none()) {
                 free.set(Some(FirstTouch { end: leaf, ..hint }));
@@ -664,6 +703,7 @@ impl MappingTable {
                     generation: Cell::new(generation),
                     layout_generation: generation,
                     reservation_cursor: Cell::new(0),
+                    first_touch_layout: Cell::new(0),
                     first_touch: [const { Cell::new(None) }; FIRST_TOUCH_SLOTS],
                     denied: Vec::new(),
                     denied_counts: [0; 3],

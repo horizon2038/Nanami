@@ -2144,6 +2144,76 @@ fn interleaved_readers_consume_disjoint_tails_once() {
 }
 
 #[test]
+fn adjacent_large_reservations_keep_distinct_read_positions_across_peer_edits() {
+    let mut r = Runtime::new();
+    let n = large_fault::LARGE_PAGE;
+    assert!(r.add_anonymous_mapping(1, n, n, 3));
+    let table = r.process.mappings;
+    r.child.mappings = table;
+    r.child.vm_group = 1;
+    table.remember_first_touch(n, 2 * n);
+    assert_eq!(table.take_read_extent(n, n), Some(4096));
+    for i in [3, 4, 2] {
+        assert!(r.add_anonymous_mapping(2, i * n, n, 3));
+        r.child.mappings.remember_first_touch(i * n, (i + 1) * n);
+        assert_eq!(table.take_read_extent(i * n, n), Some(4096));
+    }
+    assert_eq!(table.len(), 1);
+    let mut fork = MappingTable::EMPTY;
+    assert!(fork.initialize_from(table));
+    assert_eq!(fork.take_read_extent(n + 4096, n), None);
+    fork.release();
+
+    // Replacing the already consumed page must also discard the proposal
+    // for the rest of that reservation. Its neighbors keep their progress.
+    assert!(r.remove_mapping(2, 3 * n, 4096));
+    assert!(r.add_anonymous_mapping(2, 3 * n, 4096, 3));
+    assert_eq!(table.take_read_extent(3 * n + 4096, n), None);
+    for i in [2, 1, 4] {
+        assert_eq!(r.child.mappings.take_read_extent(i * n + 4096, n), Some(n - 4096));
+        assert_eq!(table.take_read_extent(i * n + 4096, n), None);
+    }
+}
+
+#[test]
+fn protection_changes_retire_old_read_positions_before_a_new_reservation() {
+    let mut r = Runtime::new();
+    let n = large_fault::LARGE_PAGE;
+    assert!(r.add_anonymous_mapping(1, n, 3 * n, 3));
+    let table = r.process.mappings;
+    table.remember_first_touch(n, 4 * n);
+    assert_eq!(table.take_read_extent(3 * n, n), Some(4096));
+    assert!(r.protect_mapping(1, n, n, 1));
+    assert!(r.protect_mapping(1, n, n, 3));
+    assert!(!table.take_first_touch(n, n));
+    assert!(r.add_anonymous_mapping(1, 5 * n, n, 3));
+    table.remember_first_touch(5 * n, 6 * n);
+    assert_eq!(table.take_read_extent(3 * n + 4096, n), None);
+    assert!(!table.take_first_touch(2 * n, n));
+    assert!(table.take_first_touch(5 * n, n));
+}
+
+#[test]
+fn a_fifth_large_reservation_evicts_one_hint_and_reuses_empty_slots() {
+    let mut r = Runtime::new();
+    let n = large_fault::LARGE_PAGE;
+    for i in 1..=5 {
+        assert!(r.add_anonymous_mapping(1, i * n, n, 3));
+        r.process.mappings.remember_first_touch(i * n, (i + 1) * n);
+    }
+    let table = r.process.mappings;
+    assert!(!table.take_first_touch(n, n));
+    assert!(table.take_first_touch(4 * n, n));
+    assert!(r.remove_mapping(1, 4 * n, n));
+    assert!(r.add_anonymous_mapping(1, 9 * n, n, 3));
+    table.remember_first_touch(9 * n, 10 * n);
+    for i in [9, 5, 2, 3] {
+        assert!(table.take_first_touch(i * n, n));
+        assert!(!table.take_first_touch(i * n, n));
+    }
+}
+
+#[test]
 fn first_touch_slot_pressure_discards_prefixes_without_replaying_them() {
     let mut r = Runtime::new();
     let n = large_fault::LARGE_PAGE;

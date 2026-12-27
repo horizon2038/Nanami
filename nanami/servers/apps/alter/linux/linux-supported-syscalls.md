@@ -368,9 +368,12 @@ own policies.
 For an ordinary private anonymous RW reservation of at least 2 MiB,
 the x86-64 fault handler can propose shared zero pages after a pair of
 adjacent reads. The proposal stops at the next 2 MiB boundary. Up to
-four disjoint parts of the latest reservation keep their positions
-independently, so a reader in a later part need not discard an earlier
-reader's progress. A layout change clears all four positions.
+four positions can track different parts of one reservation or several
+independent reservations. An insertion or unmap outside the original
+reservation preserves its positions even if adjacent VMAs coalesce.
+An edit that overlaps the reservation retires all its positions.
+Other layout changes, including protection edits, clear the whole table.
+CLONE_VM peers share the positions. A fork starts with none.
 Sequential write faults use a separate table of 16 recent writers
 and can request a batch within a 64-page window. Neither hint changes
 access checks, the shared VM barrier or Alpha's backing checks. See

@@ -809,7 +809,7 @@ fn a_mask_request_does_not_lose_an_outstanding_placement_return() {
 #[test]
 fn a_private_placement_requires_an_exact_maintained_vm_mask() {
     let enabled = option_env!("NANAMI_VM_MEMBER_INDEX") != Some("0");
-    for slot in [0, 63, 64, 127, 128, 191] {
+    for slot in [0, 63, 64, 127, 128, 191, 192, 255, 256, VmMembers::CAPACITY - 1] {
         let mask = VmMembers::singleton(slot);
         let len = VmMembers::CAPACITY;
         assert_eq!(mask.confirms_private(slot, len), enabled);
@@ -820,7 +820,7 @@ fn a_private_placement_requires_an_exact_maintained_vm_mask() {
         assert!(!mask.with((slot + 64) % len).confirms_private(slot, len));
         assert!(!VmMembers::EMPTY.confirms_private(slot, len));
     }
-    assert!(!VmMembers::EMPTY.confirms_private(192, 193));
+    assert!(!VmMembers::EMPTY.confirms_private(VmMembers::CAPACITY, VmMembers::CAPACITY + 1));
 }
 
 #[test]

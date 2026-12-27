@@ -1,10 +1,12 @@
 //! Slot membership, not PID bits. No lookup allocation and stable slot order.
+const WORDS: usize = 7;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct VmMembers([u64; 3]);
+pub struct VmMembers([u64; WORDS]);
 
 impl VmMembers {
-    pub const CAPACITY: usize = 192;
-    pub const EMPTY: Self = Self([0; 3]);
+    pub const CAPACITY: usize = 64 * WORDS;
+    pub const EMPTY: Self = Self([0; WORDS]);
 
     pub const fn singleton(index: usize) -> Self {
         Self::EMPTY.with(index)
@@ -47,12 +49,12 @@ impl VmMembers {
     }
 
     pub fn indices(self) -> MemberIndices {
-        MemberIndices::Indexed(self)
+        MemberIndices::Indexed(self, 0)
     }
 }
 
 pub enum MemberIndices {
-    Indexed(VmMembers),
+    Indexed(VmMembers, usize),
     // Larger tables keep the original semantics, never a new slot limit.
     Linear(core::ops::Range<usize>),
 }
@@ -62,13 +64,14 @@ impl Iterator for MemberIndices {
     fn next(&mut self) -> Option<usize> {
         match self {
             Self::Linear(range) => range.next(),
-            Self::Indexed(bits) => {
-                for (word, value) in bits.0.iter_mut().enumerate() {
+            Self::Indexed(bits, word) => {
+                while let Some(value) = bits.0.get_mut(*word) {
                     if *value != 0 {
                         let bit = value.trailing_zeros() as usize;
                         *value &= *value - 1;
-                        return Some(word * 64 + bit);
+                        return Some(*word * 64 + bit);
                     }
+                    *word += 1;
                 }
                 None
             }

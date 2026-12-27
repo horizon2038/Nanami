@@ -80,7 +80,7 @@ fn check(runtime: &Runtime) {
             })
             .collect();
         assert_eq!(actual, expected, "pid={}", process.pid);
-        if let vm_member_set::MemberIndices::Indexed(mask) = runtime.vm_member_indices(process.pid)
+        if let vm_member_set::MemberIndices::Indexed(mask, 0) = runtime.vm_member_indices(process.pid)
         {
             assert_eq!(mask.indices().collect::<Vec<_>>(), expected);
         }
@@ -123,7 +123,7 @@ fn set_boundaries_sorted_order_and_unknown_leader_fallback_never_alias_pid_bits(
 #[test]
 fn every_live_group_matches_linear_oracle_through_install_join_exec_remove_and_slot_reuse() {
     let mut seed = 0x7a50b17u64;
-    for size in [1, 8, 64, 65, 128, 129, 192, 193, 257] {
+    for size in [1, 8, 64, 65, 128, 129, 192, 193, 256, 257, 448, 449] {
         let mut runtime = Runtime::new(size);
         let mut pid = 65537;
         for step in 0..1500 {
@@ -209,7 +209,10 @@ fn hot_group_enumeration_visits_only_members_without_allocating_or_scanning_othe
 }
 
 #[test]
-fn desktop_worker_bursts_extend_in_place_and_reuse_slots_across_three_words() {
+fn desktop_worker_bursts_extend_in_place_and_reuse_root_and_directory_slots() {
+    const LIMIT: usize = abi::ALTER_MANAGED_PROCESS_MAX;
+    assert_eq!(abi::ALTER_FLAT_PCB_COUNT, 192);
+    assert_eq!(LIMIT, 448);
     let mut runtime = Runtime::new(0);
     runtime.managed = task_slots::new();
     assert!(runtime.managed.is_empty());
@@ -217,7 +220,7 @@ fn desktop_worker_bursts_extend_in_place_and_reuse_slots_across_three_words() {
     let next = |r: &mut Runtime| {
         task_slots::available(&mut r.managed, Process::EMPTY, |row| row.pid == 0)
     };
-    for slot in 0..192 {
+    for slot in 0..LIMIT {
         assert_eq!(next(&mut runtime), Some(slot));
         assert_eq!(next(&mut runtime), Some(slot)); // failed create before installation
         assert_eq!(runtime.managed.len(), slot + 1);
@@ -228,12 +231,40 @@ fn desktop_worker_bursts_extend_in_place_and_reuse_slots_across_three_words() {
     assert_eq!(runtime.managed.as_ptr(), first);
     check(&runtime);
     runtime.remove(127);
-    runtime.remove(191);
+    runtime.remove(LIMIT - 1);
     assert_eq!(next(&mut runtime), Some(127));
-    runtime.install(127, 400);
-    assert_eq!(next(&mut runtime), Some(191));
-    runtime.install(191, 401);
-    runtime.share_vm_members(127, 191);
+    runtime.install(127, LIMIT + 1);
+    assert_eq!(next(&mut runtime), Some(LIMIT - 1));
+    runtime.install(LIMIT - 1, LIMIT + 2);
+    runtime.share_vm_members(127, LIMIT - 1);
     runtime.detach_vm_member(128);
     check(&runtime);
+}
+
+#[test]
+fn pcb_slots_do_not_wrap_into_service_or_sibling_capabilities() {
+    use nanami_uapi::os::{TaskPcbSlot, OS_FORK_SHARE_READONLY, OS_TASK_PCB_DIRECTORY};
+    let mut descriptors = std::collections::HashSet::new();
+    for index in 0..abi::ALTER_MANAGED_PROCESS_MAX {
+        let slot = task_slots::pcb_slot(index).unwrap();
+        let (leaf, options) = slot.request();
+        assert_eq!(TaskPcbSlot::decode(leaf, options, true), Some(slot));
+        assert_eq!(TaskPcbSlot::decode(leaf, options | OS_FORK_SHARE_READONLY, false), Some(slot));
+        let expected = if index < 192 {
+            0x0800_0000_0000_0000 | ((40 + index) << 48)
+        } else {
+            0x10e8_0000_0000_0000 | ((index - 192) << 40)
+        };
+        assert_eq!(slot.descriptor(), Some(expected));
+        assert!(descriptors.insert(expected));
+    }
+    for index in [448, usize::MAX] { assert_eq!(task_slots::pcb_slot(index), None); }
+    for index in [0, 1, 7, 20, 21, 22, 256, usize::MAX] {
+        assert_eq!(TaskPcbSlot::Root(index).descriptor(), None);
+    }
+    for index in [256, 257, usize::MAX] {
+        assert_eq!(TaskPcbSlot::Directory(index).descriptor(), None);
+    }
+    assert_eq!(TaskPcbSlot::decode(40, OS_TASK_PCB_DIRECTORY | OS_FORK_SHARE_READONLY, true), None);
+    assert_eq!(TaskPcbSlot::decode(40, 4, false), None);
 }

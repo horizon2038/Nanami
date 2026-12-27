@@ -74,7 +74,8 @@ pub(super) fn sys_fork(
         current_fs_base
     };
 
-    let pcb_slot = runtime.next_pcb_slot().ok_or(ENOMEM)?;
+    let pcb_slot = runtime.next_child_pcb_slot().ok_or(ENOMEM)?;
+    let child_pcb = pcb_slot.descriptor().ok_or(EIO)?;
     let priority = super::priority::native(runtime.managed_process(parent_pid).ok_or(ESRCH)?.job.nice);
     // Mark conservatively before construction: a failed unpublished child can
     // leave a source marker until its references are rolled back by Alpha.
@@ -108,7 +109,7 @@ pub(super) fn sys_fork(
         Ok(child) => child,
         Err(errno) => {
             nanami_runtime::println!(
-                "[alter/linux] fork failed stage=spawn image={} pcb_slot={} errno={}",
+                "[alter/linux] fork failed stage=spawn image={} pcb_slot={:?} errno={}",
                 image_name,
                 pcb_slot,
                 errno
@@ -116,7 +117,6 @@ pub(super) fn sys_fork(
             return Err(errno);
         }
     };
-    let child_pcb = nanami_runtime::ipc::process_slot_descriptor(pcb_slot);
 
     if let Err(error) = fork_step(
         "clone registers",

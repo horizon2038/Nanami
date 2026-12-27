@@ -221,8 +221,16 @@ impl Runtime {
     }
 
     pub fn next_pcb_slot(&mut self) -> Option<Word> {
+        // Independent launches use the legacy flat destination protocol.
+        match self.next_child_pcb_slot()? {
+            nanami_uapi::os::TaskPcbSlot::Root(slot) => Some(slot),
+            nanami_uapi::os::TaskPcbSlot::Directory(_) => None,
+        }
+    }
+
+    pub fn next_child_pcb_slot(&mut self) -> Option<nanami_uapi::os::TaskPcbSlot> {
         task_slots::available(&mut self.managed, ManagedProcess::EMPTY, |p| p.pid == 0)
-            .map(|index| crate::abi::ALTER_MANAGED_PCB_SLOT_BASE + index)
+            .and_then(task_slots::pcb_slot)
     }
 
     pub(crate) fn managed_slot(&self, pid: Word) -> Option<usize> {

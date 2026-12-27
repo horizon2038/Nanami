@@ -106,7 +106,8 @@ fn create(
          parent.trace_enabled, parent.diagnostics_enabled, parent.personality,
          parent.graphics_enabled, parent.render_only, parent.graphics_session, parent.framebuffer_size)
     };
-    let slot = runtime.next_pcb_slot().ok_or(ENOMEM)?;
+    let slot = runtime.next_child_pcb_slot().ok_or(ENOMEM)?;
+    let pcb = slot.descriptor().ok_or(EIO)?;
     let parent_registers = if entry.is_none() {
         Some(crate::process::read_hardware_context(parent_pcb).map_err(|_| EIO)?)
     } else {
@@ -122,7 +123,6 @@ fn create(
     if let Some(parent) = runtime.managed_process_mut(parent_pid) {
         parent.burst.peer_created();
     }
-    let pcb = nanami_runtime::ipc::process_slot_descriptor(slot);
     let result = (|| {
         let fs_base = if let Some(start) = entry {
             crate::process::write_exec_registers(

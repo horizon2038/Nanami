@@ -572,8 +572,15 @@ the thread group ID; `gettid` returns the native task ID. `exit` drops one task;
 `exit_group` stops the other group members. Threads are not individual wait4
 children. VM/frame arenas outlive the original task until their last user is reaped.
 
-An instance can manage up to 192 tasks, including threads. Slots first enter
-the active table on demand. Vacancies are reused before the table grows. `CLONE_VM | CLONE_VFORK`
+An instance can track up to 448 tasks, including threads, subject to native
+task, VM and memory limits. Independent launches use the original 192 root
+slots (40–231). When these are full, fork and clone can use another 256
+slots in a supervisor-owned capability node. Alpha creates this node on
+demand in empty slot 232. An occupied slot or a server without the new
+option fails the request. The child receives no access to that node.
+Vacancies are reused before the active table grows.
+
+`CLONE_VM | CLONE_VFORK`
 supports libc `posix_spawn` from either the leader or a worker, including while sibling
 threads are alive. The `vfork` syscall uses this same shared-VM path, including
 for multithreaded parents, rather than copying the parent's private mappings.

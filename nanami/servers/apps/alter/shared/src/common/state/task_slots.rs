@@ -3,6 +3,18 @@
 use crate::abi::ALTER_MANAGED_PROCESS_MAX;
 use alloc::vec::Vec;
 
+pub(super) fn pcb_slot(index: usize) -> Option<nanami_uapi::os::TaskPcbSlot> {
+    use crate::abi::{ALTER_FLAT_PCB_COUNT, ALTER_MANAGED_PCB_SLOT_BASE};
+    use nanami_uapi::os::TaskPcbSlot;
+    if index < ALTER_FLAT_PCB_COUNT {
+        Some(TaskPcbSlot::Root(ALTER_MANAGED_PCB_SLOT_BASE + index))
+    } else if index < ALTER_MANAGED_PROCESS_MAX {
+        Some(TaskPcbSlot::Directory(index - ALTER_FLAT_PCB_COUNT))
+    } else {
+        None
+    }
+}
+
 pub(super) fn new<T>() -> Vec<T> {
     // Callers reserve a slot before installing any guest. An unused row
     // must not participate in signal, wait or descriptor scans.

@@ -51,12 +51,13 @@ pub fn affinity(pid: Word, mask: Option<Word>) -> Result<(Word, Option<Word>), R
 
 pub fn thread_create(
     source: Word,
-    slot: Word,
+    slot: impl Into<TaskPcbSlot>,
     priority: Word,
 ) -> Result<(Word, TaskPlacement), RequestError> {
+    let (slot, options) = slot.into().request();
     request(
         OS_REQUEST_PROCESS_THREAD_CREATE,
-        [source, slot, priority, 0],
+        [source, slot, priority, options],
         5,
     )
 }
@@ -65,15 +66,12 @@ pub fn thread_create(
 /// repair rules apply as for request_process_fork_shared_readonly.
 pub fn fork(
     source: Word,
-    slot: Word,
+    slot: impl Into<TaskPcbSlot>,
     priority: Word,
     private_cow: bool,
 ) -> Result<(Word, TaskPlacement), RequestError> {
-    let options = if private_cow {
-        OS_FORK_SHARE_READONLY
-    } else {
-        0
-    };
+    let (slot, destination) = slot.into().request();
+    let options = destination | if private_cow { OS_FORK_SHARE_READONLY } else { 0 };
     request(
         OS_REQUEST_PROCESS_FORK,
         [source, slot, priority, options],

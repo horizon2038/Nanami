@@ -124,6 +124,7 @@ impl Alpha {
         let polarity = if flags & nanami_uapi::os::IRQ_LOW != 0 { a9n_abi::IrqPolarity::Low } else { a9n_abi::IrqPolarity::High };
         let ordinal = entry.irq_count;
         let alias_slot = select_irq_notification_alias_slot(ordinal, notification_slot, interrupt_slot);
+        self.validate_legacy_destination(pid, alias_slot)?;
         let descriptor = |slot| make_child_slot_descriptor(entry.root_node, PROCESS_ROOT_RADIX, slot);
         let mut made_port = false;
         let mut made_alias = false;

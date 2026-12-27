@@ -35,6 +35,12 @@ impl Alpha {
         slot: Word,
     ) -> Result<(), CapabilityError> {
         validate_process_device_slot(slot)?;
+        if slot == nanami_uapi::os::TASK_PCB_DIRECTORY_SLOT
+            && self.processes.find_entry_by_pid(pid)
+                .is_some_and(|p| p.root_types.has_pcb_directory())
+        {
+            return Err(CapabilityError::PermissionDenied);
+        }
         if self.communication.bindings.owns_process_slot(pid, slot)
             || self.managed_events.owns_process_slot(pid, slot)
             || self

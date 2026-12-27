@@ -118,11 +118,12 @@ pub const OS_REQUEST_PROCESS_MAPPING_PROTECT: Word = 0x102a;
 /// Atomic u32 compare/exchange on supervised RAM: (PID, VA, expected, desired) -> previous.
 pub const OS_REQUEST_PROCESS_MEMORY_COMPARE_EXCHANGE: Word = 0x102b;
 /// Create a suspended raw task sharing a supervised task's address space.
-/// args: source PID, PCB destination slot, priority, reserved (zero).
+/// args: source PID, PCB destination slot, priority, options (zero or
+/// OS_TASK_PCB_DIRECTORY).
 pub const OS_REQUEST_PROCESS_THREAD_CREATE: Word = 0x102c;
 /// Create a suspended raw task with a private snapshot of a supervised VM.
-/// args: source PID, PCB destination slot, priority, options (zero or
-/// OS_FORK_SHARE_READONLY). Zero retains the eager private-copy behavior.
+/// args: source PID, PCB destination slot, priority, options
+/// (OS_FORK_SHARE_READONLY and/or OS_TASK_PCB_DIRECTORY).
 pub const OS_REQUEST_PROCESS_FORK: Word = 0x102d;
 /// Ordered, permission-checked copies using caller-owned transfer descriptors.
 /// args: target PID, descriptor VA, count (1..=16), reserved (zero).
@@ -509,6 +510,64 @@ pub const OS_PRIVATE_WRITE_POPULATE_WINDOW: Word = 64 * 4096;
 /// before this fork, handle COW write faults, and DETACH before privileged
 /// writes or granting hardware write access. Zero retains eager fork.
 pub const OS_FORK_SHARE_READONLY: Word = 1;
+
+/// THREAD_CREATE and FORK can copy the suspended PCB into an Alpha-created
+/// node in the supervisor's own root. Without the flag the destination is
+/// always a root slot. Older servers reject the nonzero option.
+pub const OS_TASK_PCB_DIRECTORY: Word = 2;
+pub const TASK_PCB_DIRECTORY_SLOT: Word = 232;
+pub const TASK_PCB_DIRECTORY_RADIX: usize = 8;
+pub const TASK_PCB_DIRECTORY_SIZE: Word = 1 << TASK_PCB_DIRECTORY_RADIX;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskPcbSlot {
+    Root(Word),
+    Directory(Word),
+}
+
+impl From<Word> for TaskPcbSlot {
+    fn from(slot: Word) -> Self {
+        Self::Root(slot)
+    }
+}
+
+impl TaskPcbSlot {
+    pub fn request(self) -> (Word, Word) {
+        match self {
+            Self::Root(index) => (index, 0),
+            Self::Directory(index) => (index, OS_TASK_PCB_DIRECTORY),
+        }
+    }
+
+    /// Only decode destinations in the calling supervisor. The directory
+    /// selector never accepts an arbitrary node capability from a client.
+    pub fn decode(index: Word, options: Word, shared_vm: bool) -> Option<Self> {
+        let allowed = OS_TASK_PCB_DIRECTORY | if shared_vm { 0 } else { OS_FORK_SHARE_READONLY };
+        if options & !allowed != 0 {
+            return None;
+        }
+        if options & OS_TASK_PCB_DIRECTORY != 0 {
+            (index < TASK_PCB_DIRECTORY_SIZE).then_some(Self::Directory(index))
+        } else {
+            ((8..256).contains(&index) && !(20..=22).contains(&index)).then_some(Self::Root(index))
+        }
+    }
+
+    /// Supervisor-relative descriptor. Never truncate an out-of-range
+    /// directory index into another capability.
+    pub fn descriptor(self) -> Option<Word> {
+        let (index, options) = self.request();
+        Self::decode(index, options, true)?;
+        Some(match self {
+            Self::Root(_) => (8 << 56) | (index << 48),
+            Self::Directory(_) => {
+                let depth = 8 + TASK_PCB_DIRECTORY_RADIX;
+                (depth << 56) | (TASK_PCB_DIRECTORY_SLOT << 48) | (index << (56 - depth))
+            }
+        })
+    }
+}
+
 pub const OS_MEMORY_COPY_VECTOR_MAX: usize = 16;
 
 /// Native-Word wire record; addresses refer to target and caller respectively.

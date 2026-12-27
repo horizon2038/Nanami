@@ -1,6 +1,7 @@
 //! Suspended raw tasks: shared VM for threads, private snapshot for fork.
 //! Roots and PCBs are independent; shared frame arenas outlive their last task.
 use super::*;
+use nanami_uapi::os::{TaskPcbSlot, TASK_PCB_DIRECTORY_RADIX, TASK_PCB_DIRECTORY_SLOT};
 
 impl Alpha {
     /// Piggyback the final CPU on the operation that establishes it.
@@ -78,22 +79,44 @@ impl Alpha {
             .find_entry_by_pid(request.identifier)
             .filter(|entry| !entry.exited && entry.pid != 0)
             .ok_or(CapabilityError::PermissionDenied)?;
-        let slot = request.arg1;
-        let share_readonly = !shared_vm && request.arg3 == nanami_uapi::os::OS_FORK_SHARE_READONLY;
-        if (request.arg3 != 0 && !share_readonly)
-            || (share_readonly && !source.capabilities_sealed)
-            || request.arg2 > 31
-            || slot == 0
-            || slot >= (1 << PROCESS_ROOT_RADIX)
-            || (20..=22).contains(&slot)
-        {
+        let slot = TaskPcbSlot::decode(request.arg1, request.arg3, shared_vm)
+            .ok_or(CapabilityError::InvalidArgument)?;
+        let share_readonly = request.arg3 & nanami_uapi::os::OS_FORK_SHARE_READONLY != 0;
+        if (share_readonly && !source.capabilities_sealed) || request.arg2 > 31 {
             return Err(CapabilityError::InvalidArgument);
         }
         #[cfg(target_arch = "x86_64")]
         if shared_vm {
             self.require_receiver_detached(source.pid)?;
         }
-        self.validate_legacy_destination(caller.pid, slot)?;
+        match slot {
+            TaskPcbSlot::Root(index) => self.validate_legacy_destination(caller.pid, index)?,
+            TaskPcbSlot::Directory(_) => {
+                if !source.capabilities_sealed
+                    || caller.capabilities_sealed
+                    || caller.resource_quarantined
+                {
+                    return Err(CapabilityError::PermissionDenied);
+                }
+                if !caller.root_types.has_pcb_directory() {
+                    self.validate_legacy_destination(caller.pid, TASK_PCB_DIRECTORY_SLOT)?;
+                    if caller.root_types.occupied(TASK_PCB_DIRECTORY_SLOT) {
+                        return Err(CapabilityError::PermissionDenied);
+                    }
+                    // The node belongs to the supervisor's arena. Task
+                    // retirement revokes child PCB copies independently.
+                    arch::generic::convert(
+                        self.memory.process_arena_descriptor(caller.root_slot)?,
+                        CapabilityType::Node,
+                        TASK_PCB_DIRECTORY_RADIX,
+                        1,
+                        caller.root_node,
+                        TASK_PCB_DIRECTORY_SLOT,
+                    )?;
+                    self.processes.root_types_mut(caller.pid)?.record_pcb_directory();
+                }
+            }
+        }
         let (pid, root_slot) = self.processes.alloc_process_slot()?;
         let mut stage = "process-arena";
         let result = self.create_raw_task(
@@ -122,7 +145,7 @@ impl Alpha {
         root_slot: usize,
         source: crate::nanami_core::process::ProcessEntry,
         caller: crate::nanami_core::process::ProcessEntry,
-        destination: usize,
+        destination: TaskPcbSlot,
         priority: Word,
         shared_vm: bool,
         share_readonly: bool,
@@ -284,14 +307,24 @@ impl Alpha {
         }
         types.ipc(PROCESS_SLOT_FAULT_RESOLVER);
         *stage = "publish-pcb";
-        self.processes
-            .root_types_mut(caller.pid)?
-            .clear(destination);
-        let _ = arch::node::remove(caller.root_node, destination);
-        arch::node::copy(caller.root_node, destination, pcb)?;
-        self.processes
-            .root_types_mut(caller.pid)?
-            .other(destination);
+        match destination {
+            TaskPcbSlot::Root(slot) => {
+                self.processes.root_types_mut(caller.pid)?.clear(slot);
+                let _ = arch::node::remove(caller.root_node, slot);
+                arch::node::copy(caller.root_node, slot, pcb)?;
+                self.processes.root_types_mut(caller.pid)?.other(slot);
+            }
+            TaskPcbSlot::Directory(slot) => {
+                let node = make_child_slot_descriptor(
+                    caller.root_node,
+                    PROCESS_ROOT_RADIX,
+                    TASK_PCB_DIRECTORY_SLOT,
+                );
+                // Reaping a child revokes its PCB aliases. Reject a busy
+                // leaf instead of deleting another live task's handle.
+                arch::node::copy(node, slot, pcb)?;
+            }
+        }
         if let Some(home) = fork_home {
             self.processes.remember_fork_home(pid, home);
         }

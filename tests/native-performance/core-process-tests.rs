@@ -908,6 +908,32 @@ fn native_root_provenance_never_treats_kernel_or_other_slots_as_notifications() 
 }
 
 #[test]
+fn supervisor_pcb_directory_provenance_is_local_and_cleared_on_replacement() {
+    use nanami_uapi::os::TASK_PCB_DIRECTORY_SLOT as SLOT;
+    let mut manager = manager();
+    install(&mut manager, 1, 201);
+    install(&mut manager, 2, 202);
+    let types = manager.root_types_mut(1).unwrap();
+    types.notification(0);
+    assert!(!types.occupied(0));
+    assert!(!types.has_pcb_directory());
+    types.record_pcb_directory();
+    types.clear(0);
+    assert!(!types.occupied(0));
+    types.ipc(SLOT - 1);
+    types.notification(SLOT + 1);
+    assert!(types.has_pcb_directory() && types.occupied(SLOT));
+    assert!(!types.is_ipc(SLOT) && !types.is_notification(SLOT));
+    types.clear(SLOT);
+    assert!(!types.has_pcb_directory() && !types.occupied(SLOT));
+    types.record_pcb_directory();
+    types.other(SLOT);
+    assert!(!types.has_pcb_directory() && types.occupied(SLOT));
+    assert!(types.is_ipc(SLOT - 1) && types.is_notification(SLOT + 1));
+    assert!(!manager.root_types_mut(2).unwrap().has_pcb_directory());
+}
+
+#[test]
 fn root_slot_overwrite_clears_notification_type_without_touching_adjacent_slots() {
     let mut manager = manager();
     install(&mut manager, 1, 201);

@@ -168,6 +168,25 @@
        return vn_call_vkAllocateMemory(dev->primary_ring, dev_handle,
                                        alloc_info, NULL, &mem_handle);
     }
+@@ -314,5 +319,17 @@
+       return vn_device_memory_alloc_export(dev, mem, alloc_info);
+    } else {
+-      return vn_device_memory_alloc_simple(dev, mem, alloc_info);
++      VkResult result = vn_device_memory_alloc_simple(dev, mem, alloc_info);
++      /* Another client can be retiring grants on the shared renderer.
++       * A synchronous device OOM confirms no object was created.
++       * Retry once after yielding the CPU, outside the ring lock. Never
++       * replay imports, exports, lost replies or device failures.
++       */
++      if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY &&
++          dev->renderer->info.has_supervised_blobs &&
++          !mem_vk->import_handle_type) {
++         os_time_sleep(1000);
++         result = vn_device_memory_alloc_simple(dev, mem, alloc_info);
++      }
++      return result;
+    }
+ }
 --- a/src/virtio/vulkan/vn_ring.c
 +++ b/src/virtio/vulkan/vn_ring.c
 @@ -486,6 +486,13 @@

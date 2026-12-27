@@ -533,6 +533,17 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
                         raise RuntimeError("No Vulkan tiles composited during the interactive test")
                     print(f"PASS Debian Honoka tiles={tiles - before[0]} pixels={pixels - before[1]}", flush=True)
 
+        def check_memory_retry(text):
+            oom = re.search(r"Observer device OOM after [1-4] allocations of ([1-9]\d*) bytes", text)
+            if not oom:
+                raise RuntimeError("Guest did not report persistent device memory exhaustion")
+            rejected = list(re.finditer(
+                rf"vkAllocateMemory ctx=(\d+) id=(\d+) bytes={oom[1]} type=(\d+) import=0 result=-2\b",
+                text))
+            if (len(rejected) != 2 or rejected[0].groups() != rejected[1].groups()
+                    or rejected[1].end() > oom.start()):
+                raise RuntimeError("Expected one retry of the same rejected private allocation")
+
         def check_observer():
             if args.intel_observer:
                 text = checked_serial()
@@ -551,10 +562,7 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
                     raise RuntimeError("Unexpected production render memory budget")
                 if args.debian:
                     budget = min(budget, 128 << 20)
-                    oom = re.search(r"Observer device OOM after [1-4] allocations of (\d+) bytes", text)
-                    if not oom or not re.search(
-                            rf"vkAllocateMemory ctx=\d+ id=\d+ bytes={oom[1]} type=\d+ import=0 result=-2\b", text):
-                        raise RuntimeError("Missing matching renderer and guest allocation failure")
+                    check_memory_retry(text)
                 if int(memory[3]) * 4096 != budget:
                     raise RuntimeError("The resident pool did not use the selected budget")
                 if (f"Mesa {driver}" not in text or

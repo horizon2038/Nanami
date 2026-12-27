@@ -177,6 +177,18 @@ class LaunchObservationTests(unittest.TestCase):
         exec(compile(module, "runner-observation", "exec"), environment)
         return environment[name]
 
+    def test_observer_requires_one_matching_retry_before_reporting_device_oom(self):
+        check = self.runner_function("check_memory_retry", re=re)
+        reject = "vkAllocateMemory ctx=5 id=10 bytes=16777216 type=0 import=0 result=-2\n"
+        guest = "Observer device OOM after 4 allocations of 16777216 bytes\n"
+        check(reject * 2 + guest)
+        for text in [reject * 2, reject + guest, reject * 3 + guest, reject + guest + reject]:
+            with self.subTest(text=text), self.assertRaises(RuntimeError):
+                check(text)
+        for field in ["ctx=5", "id=10", "bytes=16777216", "type=0", "import=0", "result=-2"]:
+            with self.subTest(field=field), self.assertRaises(RuntimeError):
+                check(reject + reject.replace(field, field + "1") + guest)
+
     def test_compositor_counters_precede_shell_handoff(self):
         output = ["[honoka.profile] Vulkan tiles=7 pixels=20\n"]
         events = []

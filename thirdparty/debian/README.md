@@ -574,6 +574,10 @@ Alter publishes the DRM render node when a Venus provider is available
 and owns the transport for the lifetime of the graphics session. No
 guest-side registration or DRM master is required. The console uses
 io.nanami.graphics.render-only, with no virtual monitor or modesetting.
+The supervised Mesa client waits for the device memory allocation reply
+before publishing the handle. A private allocation can retry once after
+an explicit device memory shortage. See the
+[Surf rendering tests](../../docs/gpu-surf.md#bounded-retry-for-a-private-allocation).
 The modeset option compiles in the restricted Gen9 refresh control.
 Leave NANAMI_HONOKA_REFRESH_MILLIHZ unset for firmware timing at boot.
 See [testing on a physical PC](../../docs/gpu-bare-metal.md).

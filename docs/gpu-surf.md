@@ -89,7 +89,7 @@ Render page tables can cover 1 GiB of densely mapped buffers. The old
 layouts still have a finite quota. The memory snapshot at startup
 cannot guarantee that every later allocation will succeed.
 
-## Regression checks
+## Regression checks with synchronous allocations
 
 With the full 1920×1080 stream in fullscreen, four KVM vCPUs passed
 both pixel checks at the ordinary host memory limit. A single vCPU
@@ -111,12 +111,40 @@ on the same context. Both X11 pixel checks passed and Surf exited with
 status 0. This exercises recovery after a transient failure. It does
 not establish that the physical failure was transient.
 
+## Bounded retry for a private allocation
+
+Using the synchronous ICD above, reject up to three consecutive requests
+of 1,921,024 bytes. With one vCPU the host rejected IDs 121, 197 and 220.
+With four vCPUs it rejected IDs 168 and 208 and received no third
+request of that size. Both browsers obtained the expected title and
+missed the 90-second first-paint deadline. The X11 sample was
+`#f6f5f4` instead of the blue `#1256a1`. The ring stayed connected.
+
+The supervised Mesa client now waits 1 ms outside the ring lock and
+tries a private allocation once more after an explicit
+`VK_ERROR_OUT_OF_DEVICE_MEMORY` reply. A different client may release
+memory in that interval. Imports, exports and guest VRAM use their
+original paths. The client never replays a lost reply or device loss.
+A second failure reaches the caller. The change is independent of
+the request size, application and memory type.
+
+The Debian ICD with this change (SHA-256
+`4f507316f73ae1866ca828311faaa3d4af2780f20055a0a503f14fe9c1d7995b`)
+passed both pixel checks on one and four vCPUs with the same injection.
+On one vCPU the host rejected ID 121 twice and ID 197 once, then
+accepted ID 197. On four vCPUs it rejected ID 168 twice and ID 208
+once, then accepted ID 208. In both runs Zink reported one allocation
+failure and the observer returned 0.
+
+## Persistent memory pressure
+
 The Debian console [negative control](gpu-linux-kvm.md#private-intel-memory-sharing-on-debian)
 caps the resident Intel pool at 128 MiB and runs
 `vk-check venus-intel future --pressure`. The guest checks for a
 successful allocation followed by `VK_ERROR_OUT_OF_DEVICE_MEMORY`,
 frees the objects and submits work on the same device. The host
-matches the rejected allocation size and status in the renderer log.
+checks that the renderer rejected the same context, object, size and
+memory type exactly twice before the guest reported exhaustion.
 The observer must still fail the pixel check because it never executes
 GPU commands. With one and four vCPUs, ANV rejected the fifth 16 MiB
 request and HasVK rejected the fourth 32 MiB request. Both returned

@@ -386,6 +386,9 @@ pub(super) const LINUX_EV_SYN: u16 = 0;
 pub(super) const LINUX_EV_KEY: u16 = 1;
 
 pub(super) const LINUX_EV_REL: u16 = 2;
+pub(super) const LINUX_EV_ABS: u16 = 3;
+pub(super) const LINUX_ABS_X: u16 = 0;
+pub(super) const LINUX_ABS_Y: u16 = 1;
 
 pub(super) const LINUX_SYN_REPORT: u16 = 0;
 

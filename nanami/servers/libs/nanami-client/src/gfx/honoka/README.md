@@ -13,6 +13,14 @@ of the existing 16-KiB mapping), so a full mouse/key ring cannot lose it. The
 normal input ring layout is unchanged. Rebuild the compositor and clients
 together; old clients do not consume resize proposals.
 
+On framebuffer windows, word 1030 carries the most recent absolute
+pointer position. Honoka notifies on the first pending position. A new
+position can replace it until the client claims it or Honoka queues it
+ahead of the next button, wheel, key or close. A generation distinguishes
+visits to the same pixel across a click. Clients drain the FIFO before
+claiming this position and continue to consume resize proposals first.
+Ordinary native windows and relative input retain the original event stream.
+
 Native clients own a `WindowSurface`. Upon resize, stop using its drawing
 pointer, call `surface.resize(port, window, width, height)`, and recreate drawing
 targets from the resulting `pixels()`, `width`, and `height`. Redraw and submit

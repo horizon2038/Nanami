@@ -1124,6 +1124,72 @@ fn guest_remap_keeps_mode_after_viewport_resize() {
 }
 
 #[test]
+fn stalled_guest_receives_latest_absolute_positions_on_both_sides_of_a_click() {
+    let mut memory = vec![0usize; input::INPUT_EVENT_QUEUE_BYTES / core::mem::size_of::<usize>()];
+    let base = memory.as_mut_ptr() as usize;
+    let ring = input::InputEventQueue::new(base);
+    ring.init();
+    let mut writer = honoka_api::WindowEventQueue::new(base);
+    let mut reader = honoka_api::WindowEventQueue::new(base);
+    let point = |x, y| input::pack_input_event(
+        input::INPUT_EVENT_KIND_MOUSE_MOVE, 0, x, y, honoka_api::HONOKA_INPUT_FLAG_ABSOLUTE,
+    );
+    let button = |down| input::pack_input_event(input::INPUT_EVENT_KIND_MOUSE_BUTTON, 1, down, 0, 0);
+    let wheel = input::pack_input_event(input::INPUT_EVENT_KIND_MOUSE_WHEEL, 0, -1, 0, 0);
+    let mut wakes = 0;
+    for x in 0..4096 {
+        wakes += usize::from(writer.publish(point(x, 1), true));
+    }
+    assert_eq!(wakes, 1);
+    assert!(!reader.is_empty());
+    assert!(writer.publish(button(1), true));
+    for x in 0..4096 {
+        writer.publish(point(4095 - x, 2), true);
+    }
+    assert!(writer.publish(button(0), true));
+    assert!(writer.publish(point(41, 70), true));
+    assert!(writer.publish(wheel, true));
+    assert!(writer.publish(point(4095, 1), true));
+    assert_eq!(ring.debug_counters().3, 0);
+    for event in [point(4095, 1), button(1), point(0, 2), button(0), point(41, 70), wheel, point(4095, 1)] {
+        assert_eq!(reader.pop(), Some(event));
+    }
+    assert!(reader.is_empty());
+    assert_eq!(reader.pop(), None);
+    assert!(writer.publish(point(4, 5), true));
+    assert_eq!(reader.pop(), Some(point(4, 5)));
+    // Native graphics clients still see every sample, as do relative mice.
+    for framebuffer in [true, false] {
+        let flags = if framebuffer { 0 } else { honoka_api::HONOKA_INPUT_FLAG_ABSOLUTE };
+        let motion = input::pack_input_event(input::INPUT_EVENT_KIND_MOUSE_MOVE, 0, -17, 4, flags);
+        assert!(writer.publish(motion, framebuffer));
+        assert!(writer.publish(motion, framebuffer));
+        assert_eq!(reader.pop(), Some(motion));
+        assert_eq!(reader.pop(), Some(motion));
+        assert!(reader.is_empty());
+    }
+}
+
+#[test]
+fn framebuffer_fullscreen_repositions_a_stationary_pointer_without_an_extra_move() {
+    let (mut c, _pixels) = setup();
+    c.set_framebuffer_mode(18, 1, 800, 600).unwrap();
+    let (base, _) = c.attach_input_queue(18, 1).unwrap();
+    let mut queue = honoka_api::WindowEventQueue::new(base);
+    c.process_input(move_by(-300, 0));
+    while queue.pop().is_some() {}
+    for (x, y) in [(300, 300), (216, 190)] {
+        c.process_input(InputEvent::Key { code: 0x57, pressed: true });
+        c.process_input(InputEvent::Key { code: 0x57, pressed: false });
+        let resize = input::unpack_input_event(queue.pop().unwrap());
+        assert_eq!(resize.0, input::INPUT_EVENT_KIND_WINDOW_RESIZE);
+        let point = input::unpack_input_event(queue.pop().unwrap());
+        assert_eq!(point, (input::INPUT_EVENT_KIND_MOUSE_MOVE, 0, x, y, honoka_api::HONOKA_INPUT_FLAG_ABSOLUTE));
+        assert!(queue.is_empty());
+    }
+}
+
+#[test]
 fn resized_guest_pointer_uses_the_cropped_backing_extent_and_returns_without_drift() {
     let (mut compositor, _) = setup();
     compositor

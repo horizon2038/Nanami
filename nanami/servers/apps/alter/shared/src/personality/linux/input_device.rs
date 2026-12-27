@@ -1,7 +1,7 @@
 use super::{
     honoka, input, write_target_memory, write_u16, write_u32, write_u64, LinuxFile, LinuxFileKind,
     LinuxSyscallContext, Runtime, Word, EAGAIN, EBADF, EFAULT, EINVAL, ENODEV, ENOENT, ENOTTY,
-    LINUX_EVIOCGID, LINUX_EVIOCGVERSION, LINUX_EV_KEY, LINUX_EV_REL, LINUX_EV_SYN,
+    LINUX_ABS_X, LINUX_ABS_Y, LINUX_EV_ABS, LINUX_EVIOCGID, LINUX_EVIOCGVERSION, LINUX_EV_KEY, LINUX_EV_REL, LINUX_EV_SYN,
     LINUX_INPUT_EVENT_BYTES, LINUX_REL_WHEEL, LINUX_REL_X, LINUX_REL_Y, LINUX_SYN_REPORT,
 };
 
@@ -64,34 +64,7 @@ pub(super) fn drain_input_queue(runtime: &mut Runtime, source: Word, session_id:
                 );
             }
             input::INPUT_EVENT_KIND_MOUSE_MOVE => {
-                let (dx, dy) = normalize_mouse_movement(
-                    runtime,
-                    session_id,
-                    value0 as i32,
-                    value1 as i32,
-                    flags,
-                );
-                if dx != 0 {
-                    push_mouse_event(
-                        runtime,
-                        session_id,
-                        pack_linux_input_event(LINUX_EV_REL, LINUX_REL_X, dx),
-                    );
-                }
-                if dy != 0 {
-                    push_mouse_event(
-                        runtime,
-                        session_id,
-                        pack_linux_input_event(LINUX_EV_REL, LINUX_REL_Y, dy),
-                    );
-                }
-                if dx != 0 || dy != 0 {
-                    push_mouse_event(
-                        runtime,
-                        session_id,
-                        pack_linux_input_event(LINUX_EV_SYN, LINUX_SYN_REPORT, 0),
-                    );
-                }
+                move_mouse(runtime, session_id, value0 as i32, value1 as i32, flags);
             }
             input::INPUT_EVENT_KIND_MOUSE_BUTTON => {
                 push_mouse_event(
@@ -122,6 +95,65 @@ pub(super) fn drain_input_queue(runtime: &mut Runtime, source: Word, session_id:
     }
 }
 
+pub(super) fn move_mouse(runtime: &mut Runtime, session_id: Word, x: i32, y: i32, flags: Word) {
+    let sync = pack_linux_input_event(LINUX_EV_SYN, LINUX_SYN_REPORT, 0);
+    if session_id == 0 {
+        // The native input service delivers relative raw motion.
+        for (code, delta) in [(LINUX_REL_X, x), (LINUX_REL_Y, y)] {
+            if delta != 0 {
+                push_mouse_event(runtime, 0, pack_linux_input_event(LINUX_EV_REL, code, delta));
+            }
+        }
+        if x != 0 || y != 0 {
+            push_mouse_event(runtime, 0, sync);
+        }
+        return;
+    }
+    let index = session_id - 1;
+    let Some(session) = runtime.graphics.get(index) else { return };
+    let (x, y) = if flags & honoka::HONOKA_INPUT_FLAG_ABSOLUTE != 0 {
+        (x, y)
+    } else {
+        let (cx, cy) = if session.mouse_position_valid {
+            (session.mouse_x, session.mouse_y)
+        } else {
+            ((session.width / 2) as i32, (session.height / 2) as i32)
+        };
+        (cx.saturating_add(x), cy.saturating_add(y))
+    };
+    let (dx, dy) = normalize_mouse_movement(runtime, session_id, x, y, honoka::HONOKA_INPUT_FLAG_ABSOLUTE);
+    let session = &mut runtime.graphics[index];
+    if session.console.mouse.is_announced() && (dx != 0 || dy != 0) {
+        session.console.mouse.event(LINUX_EV_REL, LINUX_REL_X, dx);
+        session.console.mouse.event(LINUX_EV_REL, LINUX_REL_Y, dy);
+        session.console.mouse.event(LINUX_EV_SYN, LINUX_SYN_REPORT, 0);
+    }
+    // An evdev reader may stall while X renders a frame. Preserve Honoka's
+    // absolute position so a missed packet cannot permanently shift the cursor.
+    let px = pack_linux_input_event(LINUX_EV_ABS, LINUX_ABS_X, session.mouse_x);
+    let py = pack_linux_input_event(LINUX_EV_ABS, LINUX_ABS_Y, session.mouse_y);
+    let events = &mut session.mouse_events;
+    let capacity = events.len();
+    let end = session.mouse_tail + capacity;
+    // Replace only an entirely unread, adjacent motion report. Neither a
+    // partial read nor a button or wheel transition may be crossed.
+    if (end - session.mouse_head) % capacity >= 3 {
+        let ix = (end - 3) % capacity;
+        let iy = (end - 2) % capacity;
+        if matches!(unpack_linux_input_event(events[ix]), (LINUX_EV_ABS, LINUX_ABS_X, _))
+            && matches!(unpack_linux_input_event(events[iy]), (LINUX_EV_ABS, LINUX_ABS_Y, _))
+            && events[(end - 1) % capacity] == sync
+        {
+            events[ix] = px;
+            events[iy] = py;
+            return;
+        }
+    }
+    for event in [px, py, sync] {
+        push_event_ring(events, &mut session.mouse_head, &mut session.mouse_tail, event);
+    }
+}
+
 pub(super) fn normalize_mouse_movement(
     runtime: &mut Runtime,
     session_id: Word,
@@ -147,7 +179,7 @@ pub(super) fn normalize_mouse_movement(
     } else if session.console.display_mode == 1 {
         // A nested legacy X server starts its relative PS/2 pointer at the
         // screen center. Align its first sample with Honoka's absolute point.
-        // Evdev-only clients retain the existing zero-delta initialization.
+        // Evdev receives the position itself, including the first sample.
         (
             x - (session.width / 2) as i32,
             y - (session.height / 2) as i32,
@@ -215,9 +247,7 @@ pub(super) fn push_mouse_event(runtime: &mut Runtime, session_id: Word, event: W
         return;
     };
     if session.console.mouse.is_announced() {
-        // Accumulate before the finite evdev ring can overwrite REL records.
-        // PS/2 has its own byte queue plus residual motion; slow readers must
-        // not permanently lose the absolute-to-relative displacement.
+        // Button and wheel reports are shared by PS/2 and evdev.
         let (kind, code, value) = unpack_linux_input_event(event);
         session.console.mouse.event(kind, code, value);
     }
@@ -423,8 +453,29 @@ pub(super) fn sys_evdev_ioctl(
     let ioctl_type = (request >> 8) & 0xff;
     let number = request & 0xff;
     let requested_len = ((request >> 16) & 0x3fff).min(runtime.posix_shm_size);
+    let session_id = file.resource >> 32;
+    let absolute = file.kind == LinuxFileKind::EvdevMouse && session_id != 0;
     if direction == 2 && ioctl_type == 0x45 {
         match number {
+            0x40 | 0x41 if absolute => {
+                pump_input_events(runtime);
+                let session = runtime.graphics.get(session_id - 1)
+                    .filter(|session| session.active).ok_or(ENODEV)?;
+                let (point, extent) = if number == 0x40 {
+                    (session.mouse_x, session.width)
+                } else {
+                    (session.mouse_y, session.height)
+                };
+                let value = if session.mouse_position_valid { point } else { (extent / 2) as i32 };
+                // struct input_absinfo, including resolution on current Linux.
+                let info = [value, 0, extent.saturating_sub(1) as i32, 0, 0, 0];
+                let bytes = requested_len.min(core::mem::size_of_val(&info));
+                unsafe {
+                    core::ptr::copy_nonoverlapping(info.as_ptr().cast::<u8>(), runtime.posix_shm as *mut u8, bytes);
+                }
+                write_target_memory(runtime, pid, argument, bytes)?;
+                return Ok(0);
+            }
             0x07 | 0x08 => return Err(ENOENT), // virtual devices have no physical path or serial
             0x09 | 0x18 | 0x19 | 0x1b => {
                 pump_input_events(runtime);
@@ -480,6 +531,9 @@ pub(super) fn sys_evdev_ioctl(
             set_bitmap_bit(runtime.posix_shm, bytes, LINUX_EV_KEY as Word);
             if file.kind == LinuxFileKind::EvdevMouse {
                 set_bitmap_bit(runtime.posix_shm, bytes, LINUX_EV_REL as Word);
+                if absolute {
+                    set_bitmap_bit(runtime.posix_shm, bytes, LINUX_EV_ABS as Word);
+                }
             }
         } else if event_type == LINUX_EV_KEY as Word {
             if file.kind == LinuxFileKind::EvdevKeyboard {
@@ -494,9 +548,14 @@ pub(super) fn sys_evdev_ioctl(
                 set_bitmap_bit(runtime.posix_shm, bytes, 0x112);
             }
         } else if event_type == LINUX_EV_REL as Word && file.kind == LinuxFileKind::EvdevMouse {
-            set_bitmap_bit(runtime.posix_shm, bytes, LINUX_REL_X as Word);
-            set_bitmap_bit(runtime.posix_shm, bytes, LINUX_REL_Y as Word);
+            if !absolute {
+                set_bitmap_bit(runtime.posix_shm, bytes, LINUX_REL_X as Word);
+                set_bitmap_bit(runtime.posix_shm, bytes, LINUX_REL_Y as Word);
+            }
             set_bitmap_bit(runtime.posix_shm, bytes, LINUX_REL_WHEEL as Word);
+        } else if event_type == LINUX_EV_ABS as Word && absolute {
+            set_bitmap_bit(runtime.posix_shm, bytes, LINUX_ABS_X as Word);
+            set_bitmap_bit(runtime.posix_shm, bytes, LINUX_ABS_Y as Word);
         }
         write_target_memory(runtime, pid, argument, bytes)?;
         return Ok(bytes);

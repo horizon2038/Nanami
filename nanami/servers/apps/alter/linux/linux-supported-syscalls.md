@@ -822,6 +822,11 @@ provide one window-local Linux VT (`VT_*`, `KDGETMODE`/`KDSETMODE`,
 keyboard reads without suppressing evdev; raw scancode mode is not emulated.
 Mediumraw keycodes use a US console map. Evdev queries return device properties
 and per-session held-key/button state, retained independently of queue reads.
+For a graphics session, `/dev/input/event1` reports absolute X/Y in the
+fixed framebuffer bounds, with `EVIOCGABS` for the current axes and
+relative wheel events. Adjacent unread positions coalesce. Button, wheel
+and partial-read boundaries are preserved. Raw input outside a graphics
+session keeps relative motion.
 `/dev/input/mice`/`psaux`/`mouse` provide PS/2 byte packets,
 command acknowledgements and wheel negotiation. `poll`/`select` report queued
 input and command-reply readiness. These are not host hardware devices.

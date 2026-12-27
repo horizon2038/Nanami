@@ -95,6 +95,9 @@ const LINUX_EVIOCGID: usize = 0x8008_4502;
 const LINUX_EVIOCGVERSION: usize = 0x8004_4501;
 const LINUX_EV_KEY: u16 = 1;
 const LINUX_EV_REL: u16 = 2;
+const LINUX_EV_ABS: u16 = 3;
+const LINUX_ABS_X: u16 = 0;
+const LINUX_ABS_Y: u16 = 1;
 const LINUX_EV_SYN: u16 = 0;
 const LINUX_INPUT_EVENT_BYTES: usize = 24;
 const LINUX_REL_WHEEL: u16 = 8;
@@ -240,15 +243,95 @@ impl Runtime {
     }
 }
 fn absolute(runtime: &mut Runtime, id: Word, x: i32, y: i32) {
-    let (dx, dy) = input_device::normalize_mouse_movement(runtime, id, x, y, 1);
-    for (kind, code, value) in [(2, 0, dx), (2, 1, dy), (0, 0, 0)] {
-        input_device::push_mouse_event(
-            runtime,
-            id,
-            input_device::pack_linux_input_event(kind, code, value),
-        );
-    }
+    input_device::move_mouse(runtime, id, x, y, honoka::HONOKA_INPUT_FLAG_ABSOLUTE);
 }
+
+fn report(runtime: &mut Runtime) -> Vec<(u16, u16, i32)> {
+    let mut records = Vec::new();
+    while let Some(word) = input_device::pop_mouse_event(runtime, 1) {
+        let event = input_device::unpack_linux_input_event(word);
+        if event.0 == 0 {
+            return records;
+        }
+        records.push(event);
+    }
+    panic!("missing SYN_REPORT");
+}
+
+#[test]
+fn stalled_xorg_gets_the_latest_position_in_one_report_even_across_wrap() {
+    let mut r = Runtime::new();
+    r.graphics[0].mouse_head = 127;
+    r.graphics[0].mouse_tail = 127;
+    for x in 0..4096 {
+        absolute(&mut r, 1, x % 800, x % 600);
+    }
+    absolute(&mut r, 1, 999, -1);
+    assert_eq!(report(&mut r), [(3, 0, 799), (3, 1, 0)]);
+    assert!(!input_device::mouse_event_ready(&r, 1));
+    assert!(!input_device::mouse_event_ready(&r, 2));
+    input_device::move_mouse(&mut r, 1, -9, 12, 0);
+    assert_eq!(report(&mut r), [(3, 0, 790), (3, 1, 12)]);
+}
+
+#[test]
+fn motion_never_overwrites_a_partial_packet_or_crosses_a_button_or_wheel() {
+    let mut r = Runtime::new();
+    absolute(&mut r, 1, 5, 6);
+    let x = input_device::pop_mouse_event(&mut r, 1).unwrap();
+    assert_eq!(input_device::unpack_linux_input_event(x), (3, 0, 5));
+    for (kind, code, value, x) in [(1, 0x110, 1, 10), (2, 8, -1, 20), (1, 0x110, 0, 30)] {
+        for i in 0..1024 {
+            absolute(&mut r, 1, i % 400, 80);
+        }
+        absolute(&mut r, 1, x, 20);
+        let event = input_device::pack_linux_input_event(kind, code, value);
+        input_device::push_mouse_event(&mut r, 1, event);
+        input_device::push_mouse_event(&mut r, 1, 0);
+    }
+    assert_eq!(report(&mut r), [(3, 1, 6)]);
+    for (kind, code, value, x) in [(1, 0x110, 1, 10), (2, 8, -1, 20), (1, 0x110, 0, 30)] {
+        assert_eq!(report(&mut r), [(3, 0, x), (3, 1, 20)]);
+        assert_eq!(report(&mut r), [(kind, code, value)]);
+    }
+    assert!(!input_device::mouse_event_ready(&r, 1));
+}
+
+#[test]
+fn evdev_reports_per_window_absinfo_and_keeps_the_raw_mouse_relative() {
+    use input_device::sys_evdev_ioctl as ioctl;
+    let mut r = Runtime::new();
+    let mut scratch = [0u8; 96];
+    r.posix_shm = scratch.as_mut_ptr() as usize;
+    r.posix_shm_size = scratch.len();
+    let mouse = LinuxFile { kind: LinuxFileKind::EvdevMouse, resource: (1 << 32) | 8 };
+    let raw = LinuxFile { resource: 8, ..mouse };
+    let mut info = [0i32; 6];
+    let addr = info.as_mut_ptr() as Word;
+    assert_eq!(ioctl(&mut r, 1, mouse, 0x80084520, addr), Ok(8));
+    assert_eq!(info[0], 0xf);
+    assert_eq!(ioctl(&mut r, 1, mouse, 0x80084522, addr), Ok(8));
+    assert_eq!(info[0], 1 << 8);
+    assert_eq!(ioctl(&mut r, 1, mouse, 0x80084523, addr), Ok(8));
+    assert_eq!(info[0], 3);
+    assert_eq!(ioctl(&mut r, 1, raw, 0x80084520, addr), Ok(8));
+    assert_eq!(info[0], 7);
+    assert_eq!(ioctl(&mut r, 1, raw, 0x80084522, addr), Ok(8));
+    assert_eq!(info[0], (1 << 8) | 3);
+    assert_eq!(ioctl(&mut r, 1, raw, 0x80184540, addr), Err(ENOTTY));
+    assert_eq!(ioctl(&mut r, 1, mouse, 0x80184540, addr), Ok(0));
+    assert_eq!(info, [400, 0, 799, 0, 0, 0]);
+    absolute(&mut r, 2, 34, 9);
+    absolute(&mut r, 1, 222, 111);
+    assert_eq!(ioctl(&mut r, 1, mouse, 0x80184541, addr), Ok(0));
+    assert_eq!(info, [111, 0, 599, 0, 0, 0]);
+    info[5] = 77;
+    assert_eq!(ioctl(&mut r, 1, mouse, 0x80144540, addr), Ok(0));
+    assert_eq!(info, [222, 0, 799, 0, 0, 77]);
+    r.graphics[0].active = false;
+    assert_eq!(ioctl(&mut r, 1, mouse, 0x80184540, addr), Err(ENODEV));
+}
+
 #[test]
 fn libevdev_queries_preserve_window_local_pressed_keys_after_queue_reads() {
     let mut runtime = Runtime::new();

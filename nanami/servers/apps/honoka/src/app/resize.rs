@@ -182,5 +182,12 @@ impl Compositor {
         self.mark_dirty(self.screen_rect());
         let content = self.windows[index].content_rect();
         self.propose_content_size(index, content.width as Word, content.height as Word);
+        // F11 changes the content origin even if the physical pointer has
+        // not moved. Rebase the guest immediately under a stationary cursor.
+        if self.windows[index].framebuffer_mode.is_some()
+            && self.find_window_content_at(self.cursor_x, self.cursor_y) == Some(index)
+        {
+            self.deliver_client_mouse_position(index);
+        }
     }
 }

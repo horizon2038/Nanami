@@ -538,7 +538,7 @@ class DebianBuild(unittest.TestCase):
             # setup and Xorg startup to the guest.
             desktop = init.split('if [ "${1:-}" = "--desktop" ]', 1)[1]
             settings, launch = desktop.split('exec /usr/bin/xinit ', 1)
-            self.assertIn('/usr/bin/Xorg :0 -nolisten tcp -noreset -keeptty -dumbSched', launch)
+            self.assertIn('/usr/bin/Xorg :0 -nolisten tcp -noreset -keeptty -dumbSched -nocursor', launch)
             variable = 'MESA_DISK_CACHE_DATABASE_NUM_PARTS'
             setting, = [line for line in settings.splitlines()
                         if line.strip().startswith('export ' + variable + '=')]

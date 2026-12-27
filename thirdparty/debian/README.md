@@ -359,14 +359,18 @@ packaged on Apple Silicon macOS. The generated 4 KiB ext2 filesystem also passes
 read-only `e2fsck -fn` validation.
 
 The desktop profile explicitly selects `/dev/dri/card0`, Xorg's `modesetting`
-driver with software rendering, the virtual KMS cursor and private evdev devices. It does
+driver with software rendering and private evdev devices. It does
 not depend on PCI discovery, logind, udev, glamor or GPU render nodes.
 The complete disk loads GLX even on a display-only device. Without a
 render node, `/init` clears Venus, Zink and Kopper overrides and uses
 Debian's packaged modesetting driver. Only a session with a render node
 can select the optional DRI3 module. The basic image keeps GLX disabled.
-Both configurations disable Xfwm compositing. Pointer
-acceleration is left to Nanami rather than applied twice. `/init` creates a
+Both configurations disable Xfwm compositing. Honoka supplies absolute
+pointer positions in framebuffer pixels. Xorg runs with `-nocursor` so
+that only the responsive native pointer is visible if Xfce stalls. This
+also hides X11-specific pointer shapes such as resize arrows. To use
+Xorg's own cursor as well, remove that option from the guest's `/init`.
+Pointer acceleration is left to Nanami. `/init` creates a
 missing/empty D-Bus machine ID, then runs `xfce4-session` inside a session bus.
 It does not start systemd or a system bus, or invoke the optional
 `startxfce4`/GCC preprocessing wrapper.

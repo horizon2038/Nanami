@@ -860,6 +860,14 @@ impl Compositor {
             nanami_client::gfx::honoka::HONOKA_NOTIFICATION_INPUT | (window_id & 0xffff_ffff),
         )?;
         self.windows[index].input_notify = nanami_runtime::ipc::process_slot_descriptor(slot);
+        // Attachment can follow the initial absolute sample. Arm its first
+        // wake before further motion can be folded into the same position.
+        let window = &self.windows[index];
+        if window.framebuffer_mode.is_some()
+            && !nanami_client::gfx::honoka::WindowEventQueue::new(window.input_queue).is_empty()
+        {
+            let _ = nanami_runtime::ipc::notification_notify(window.input_notify);
+        }
         Ok(())
     }
 
@@ -1666,7 +1674,10 @@ impl Compositor {
         if window.input_queue == 0 {
             return;
         }
-        push_raw_input_event(window.input_queue, packed);
+        let mut queue = nanami_client::gfx::honoka::WindowEventQueue::new(window.input_queue);
+        if !queue.publish(packed, window.framebuffer_mode.is_some()) {
+            return;
+        }
         let before = if packed & 255 == nanami_client::input::INPUT_EVENT_KIND_KEY {
             nanami_runtime::diagnostics::stamp()
         } else {
@@ -1864,29 +1875,6 @@ fn pop_damage_rect(base: Word) -> Option<Rect> {
     );
     write_word(base, 2, ((head + 1) % capacity) as Word);
     Some(rect)
-}
-
-fn push_raw_input_event(base: Word, packed: Word) {
-    if read_word(base, 0) != nanami_client::input::INPUT_EVENT_QUEUE_MAGIC {
-        return;
-    }
-    let capacity = read_word(base, 1) as usize;
-    if capacity == 0 || capacity > nanami_client::input::INPUT_EVENT_QUEUE_CAPACITY {
-        return;
-    }
-    let head = (read_word(base, 2) as usize) % capacity;
-    let tail = (read_word(base, 3) as usize) % capacity;
-    let next_tail = (tail + 1) % capacity;
-    if next_tail == head {
-        write_word(base, 4, read_word(base, 4).wrapping_add(1));
-        return;
-    }
-    write_word(
-        base,
-        nanami_client::input::INPUT_EVENT_QUEUE_HEADER_WORDS + tail,
-        packed,
-    );
-    write_word(base, 3, next_tail as Word);
 }
 
 fn contains_rect(rect: Rect, x: i32, y: i32) -> bool {

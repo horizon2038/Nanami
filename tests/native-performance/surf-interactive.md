@@ -157,6 +157,44 @@ epoch to the serial `alter.scope-caller` rows. Filter by image and PID for
 application counts. The scope also includes the observer, Xorg and other
 clients. Keep the whole diagnostic boot out of elapsed-time comparisons.
 
+### Pinned Venus runs before and after the RAM ownership change
+
+The full-screen Xfce desktop ran at 1920×1080 on VirtIO Venus with
+Intel ANV. The two Debian disks used identical package manifests.
+A (`0897b1ae`) predates Alpha's [RAM ownership change](../../docs/gpu-surf.md).
+B (`8aec8a78`) includes it. The intervening commits changed tests and
+documentation. Stock Surf 2.1+git20250419-1 and WebKitGTK 2.54.5
+ran the local `--latency` test above. Each trial started from a fresh
+snapshot and used the same observer binary. No diagnostic builds or
+other test VMs ran alongside these measurements.
+
+The host was an Intel N150 with four physical cores. Use KVM, `-cpu host`,
+4 GiB guest RAM and virglrenderer 1.3.0. Pin vCPU i to host CPU i and
+check the masks before the test and after the second paint. Leave the
+renderer and other QEMU threads at their default affinities. Run B A A B B A
+on four vCPUs, then A B B A A B on one. Each cell shows the median of
+three boots in seconds with the minimum and maximum in parentheses.
+
+| Observer interval | 4 vCPUs A | 4 vCPUs B | 1 vCPU A | 1 vCPU B |
+| --- | ---: | ---: | ---: | ---: |
+| Mapped | 3.624 (3.599–3.714) | 1.428 (1.414–1.687) | 3.573 (3.572–3.633) | 1.304 (1.292–1.387) |
+| Responsive | 4.313 (4.271–4.431) | 2.128 (2.081–2.397) | 3.938 (3.911–3.984) | 1.814 (1.765–1.854) |
+| Ping round trip | 0.685 (0.671–0.715) | 0.698 (0.666–0.710) | 0.318 (0.311–0.331) | 0.471 (0.465–0.508) |
+| First paint | 11.511 (11.451–11.732) | 4.114 (3.934–4.453) | 12.203 (12.197–12.331) | 4.312 (4.236–4.360) |
+| Navigation | 3.715 (3.627–3.852) | 1.338 (1.306–1.349) | 4.822 (4.760–4.892) | 1.646 (1.568–1.744) |
+
+The median first paint time fell by 64% on four vCPUs and 65% on one.
+The ping round trip grew by 153 ms on one vCPU. The observer sends
+that ping as soon as it discovers the window, which happened more
+than two seconds earlier in B. The browser may still be starting up.
+
+All twelve boots passed both HTTP requests, title and pixel checks.
+After navigation each independent full-screen capture contained
+16,384 purple marker pixels. The intervals include X11 observation
+overhead and exclude desktop boot and package installation. Results
+describe this local page and GPU setup. They do not measure public
+network performance or physical display latency.
+
 ### Local HTTPS check
 
 Use a disposable VM and a test certificate for a local fixture hostname.

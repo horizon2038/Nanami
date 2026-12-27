@@ -344,6 +344,8 @@ pub struct ManagedProcess {
     // group. It may stay true after the children leave, never false while
     // children exist. Ordinary leaf exits need no process-table adoption scan.
     pub children_may_exist: bool,
+    // Linux per-task flag. Every clone starts with it clear, including CLONE_THREAD.
+    pub reset_on_fork: bool,
     // Guest argv table survives fork; exec replaces it. No copied command-line buffer.
     pub argument_vector: Word,
     pub argument_count: Word,
@@ -448,6 +450,7 @@ impl ManagedProcess {
         child_subreaper: false,
         orphaned: false,
         children_may_exist: false,
+        reset_on_fork: false,
         argument_vector: 0,
         argument_count: 0,
         started_at: 0,

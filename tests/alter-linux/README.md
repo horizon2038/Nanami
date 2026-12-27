@@ -692,6 +692,16 @@ The test compares CPUID, raw getcpu and the effective mask after self and remote
 changes, fork, exec and thread creation. It also checks an offline CPU,
 a sparse mask and untouched bytes past the raw syscall's result.
 
+Build `sched-attributes.c` with
+`cc -O2 -Wall -Wextra -Werror -o sched-attributes sched-attributes.c`.
+Run with the default nice level and require `sched-attributes PASS`.
+The probe checks the 48 and 56 byte Linux ABIs, extension handling,
+unchanged output guards and agreement with getpriority. It lowers the
+priority of the test task and expects EPERM when attempting to restore it.
+It also sets RESET_ON_FORK, checks that an unprivileged task cannot clear
+it and verifies that the child inherits the nice level with the flag clear.
+Alter supports SCHED_OTHER without utilization clamps or real-time privileges.
+
 For x86-64, build the fault routing check with
 `cc -O2 -Wall -Wextra -Werror -o utd-fault-peer utd-fault-peer.c` and run
 the same binary by absolute path in both `--mode isolated` and `--mode utd`.

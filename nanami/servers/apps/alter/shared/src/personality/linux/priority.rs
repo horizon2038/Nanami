@@ -33,40 +33,53 @@ pub(super) fn dispatch(
             _ => false,
         };
         if selected {
-            targets.push((process.pid, process.pcb, process.job.nice));
+            targets.push((process.pid, process.job.nice));
         }
     }
     if targets.is_empty() {
         return Err(ESRCH);
     }
     if context.number == SYS_GETPRIORITY {
-        return Ok((20 - targets.iter().map(|target| target.2).min().ok_or(ESRCH)?) as Word);
+        return Ok((20 - targets.iter().map(|target| target.1).min().ok_or(ESRCH)?) as Word);
     }
     let nice = (context.args[2] as i32).clamp(-20, 19);
-    if targets.iter().any(|target| nice < target.2) {
+    if targets.iter().any(|target| nice < target.1) {
         return Err(EACCES);
     } // No CAP_SYS_NICE.
-    for (pid, pcb, _) in targets {
-        let configuration = a9n_abi::capability_call::process_control_block::ConfigurationInfo::new(
-            false, false, false, false, false, false, false, false, true, false, false,
-        );
-        a9n_abi::arch::process_control_block::configure(
-            pcb,
-            configuration,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            native(nice),
-            0,
-            false,
-        )
-        .map_err(|_| EPERM)?;
-        runtime.managed_process_mut(pid).ok_or(ESRCH)?.job.nice = nice;
+    for (pid, _) in targets {
+        set_nice(runtime, pid, nice)?;
     }
     Ok(0)
+}
+
+/// The caller has checked the target domain. No guest may raise its priority.
+pub(super) fn set_nice(runtime: &mut Runtime, pid: Word, nice: i32) -> Result<(), i32> {
+    let process = runtime.managed_process_mut(pid).ok_or(ESRCH)?;
+    if nice < process.job.nice {
+        return Err(EPERM);
+    }
+    if nice == process.job.nice {
+        return Ok(());
+    }
+    let configuration = a9n_abi::capability_call::process_control_block::ConfigurationInfo::new(
+        false, false, false, false, false, false, false, false, true, false, false,
+    );
+    a9n_abi::arch::process_control_block::configure(
+        process.pcb,
+        configuration,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        native(nice),
+        0,
+        false,
+    )
+    .map_err(|_| EPERM)?;
+    process.job.nice = nice;
+    Ok(())
 }

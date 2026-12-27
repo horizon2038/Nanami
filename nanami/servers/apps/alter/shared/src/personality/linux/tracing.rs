@@ -221,7 +221,8 @@ pub(super) fn syscall_arg_count(number: Word) -> usize {
         super::SYS_SCHED_GETSCHEDULER | super::SYS_SCHED_GET_PRIORITY_MAX
         | super::SYS_SCHED_GET_PRIORITY_MIN => return 1,
         super::SYS_SCHED_SETPARAM | super::SYS_SCHED_GETPARAM => return 2,
-        super::SYS_SCHED_SETSCHEDULER => return 3,
+        super::SYS_SCHED_SETSCHEDULER | super::SYS_SCHED_SETATTR => return 3,
+        super::SYS_SCHED_GETATTR => return 4,
         SYS_TIMER_CREATE => return 3,
         SYS_TIMER_SETTIME => return 4,
         SYS_TIMER_GETTIME => return 2,
@@ -369,6 +370,8 @@ pub(super) fn syscall_name(number: Word) -> &'static [u8] {
         super::SYS_SETFSUID => return b"setfsuid",
         super::SYS_SETFSGID => return b"setfsgid",
         super::SYS_GETPRIORITY => return b"getpriority",
+        super::SYS_SCHED_SETATTR => return b"sched_setattr",
+        super::SYS_SCHED_GETATTR => return b"sched_getattr",
         super::SYS_SCHED_SETPARAM => return b"sched_setparam",
         super::SYS_SCHED_GETPARAM => return b"sched_getparam",
         super::SYS_SCHED_SETSCHEDULER => return b"sched_setscheduler",

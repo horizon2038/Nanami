@@ -106,6 +106,7 @@ impl Runtime {
                     child_subreaper: false,
                     orphaned: false,
                     children_may_exist: false,
+                    reset_on_fork: false,
                     argument_vector,
                     argument_count,
                     started_at,

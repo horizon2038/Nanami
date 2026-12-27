@@ -253,7 +253,7 @@ fn live_and_embedded_views_agree_on_scalar_results_and_handback() {
         (SYS_GETPGID, [0; 3], None),
         (SYS_BRK, [0; 3], Some(0x40000)),
         (SYS_BRK, [0x40001, 0, 0], None),
-        (SYS_SCHED_GETSCHEDULER, [0; 3], Some(0)),
+        (SYS_SCHED_GETSCHEDULER, [0; 3], None),
         (SYS_SCHED_GETSCHEDULER, [2, 0, 0], None),
         (SYS_SCHED_GET_PRIORITY_MIN, [1, 0, 0], Some(1)),
         (SYS_SCHED_GET_PRIORITY_MAX, [2, 0, 0], Some(99)),

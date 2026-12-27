@@ -112,7 +112,7 @@ impl Call {
             | SYS_GETPPID | SYS_GETPGRP => Some(Self::Identity(number)),
             SYS_BRK if a == 0 => Some(Self::ProgramBreak),
             SYS_GETGROUPS if (a as i32) >= 0 => Some(Self::Constant(0)),
-            SYS_SCHED_GETSCHEDULER if a == 0 => Some(Self::Constant(0)),
+            // sched_getscheduler also reports the mutable per-task reset flag.
             SYS_SCHED_GET_PRIORITY_MAX | SYS_SCHED_GET_PRIORITY_MIN => {
                 priority_bound(a as i32, number == SYS_SCHED_GET_PRIORITY_MAX).map(Self::Constant)
             }

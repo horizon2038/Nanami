@@ -286,7 +286,7 @@ pub(super) fn sys_getsockname(
         if peer {
             return Err(ENOTCONN);
         }
-        return write_sockaddr_nl(runtime, pid, address, address_len);
+        return write_sockaddr_nl(runtime, pid, address, address_len, pid as u32);
     }
     let (ip, port) = if peer {
         if file.peer_ip == 0 || file.peer_port == 0 {

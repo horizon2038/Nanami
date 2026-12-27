@@ -79,13 +79,14 @@ pub(super) fn write_sockaddr_nl(
     pid: Word,
     address: Word,
     address_len: Word,
+    port_id: u32,
 ) -> Result<Word, i32> {
     if address == 0 || address_len == 0 {
         return Err(EFAULT);
     }
     read_target_memory(runtime, pid, address_len, 4)?;
     let available = read_shm_u32(runtime, 0) as Word;
-    write_sockaddr_nl_value(runtime.posix_shm, pid as u32);
+    write_sockaddr_nl_value(runtime.posix_shm, port_id);
     write_target_memory(runtime, pid, address, available.min(LINUX_SOCKADDR_NL_LEN))?;
     write_u32_to_target(runtime, pid, address_len, LINUX_SOCKADDR_NL_LEN as u32)?;
     Ok(0)
@@ -105,12 +106,10 @@ pub(super) fn build_netlink_dump(
     request_type: u16,
     sequence: u32,
 ) -> Result<Word, i32> {
-    let (ip, _, _) =
-        net::net_service_ipv4_config(runtime.network_port).map_err(map_network_error)?;
-    let mac = net::net_service_mac_address(runtime.network_port).map_err(map_network_error)?;
     let mut offset = 0usize;
     match request_type {
         LINUX_RTM_GETLINK => {
+            let mac = net::net_service_mac_address(runtime.network_port).map_err(map_network_error)?;
             offset = append_netlink_link(
                 runtime.posix_shm,
                 runtime.posix_shm_size as usize,
@@ -137,6 +136,8 @@ pub(super) fn build_netlink_dump(
             )?;
         }
         LINUX_RTM_GETADDR => {
+            let (ip, _, _) =
+                net::net_service_ipv4_config(runtime.network_port).map_err(map_network_error)?;
             offset = append_netlink_address(
                 runtime.posix_shm,
                 runtime.posix_shm_size as usize,

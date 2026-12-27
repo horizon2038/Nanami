@@ -29,6 +29,7 @@ mod x86_cpu_info;
 mod posix {
     pub const POSIX_FILE_TYPE_DIRECTORY: usize = 2;
     pub const POSIX_FILE_TYPE_REGULAR: usize = 1;
+    pub const POSIX_FILE_TYPE_SYMLINK: usize = 3;
     pub const POSIX_SEEK_CUR: usize = 1;
 }
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/fdinfo.rs"]
@@ -131,6 +132,9 @@ mod state {
 #[derive(Default)]
 struct Root {
     leader: usize,
+    root_len: usize,
+    executable: Vec<u8>,
+    executable_len: usize,
 }
 #[derive(Default)]
 struct Job {
@@ -178,7 +182,7 @@ impl Process {
         let mut process = Self {
             pid,
             tgid: group,
-            rootfs: Root { leader },
+            rootfs: Root { leader, ..Root::default() },
             ..Self::default()
         };
         process.image_name[..8].copy_from_slice(b"foo) bar");
@@ -402,6 +406,25 @@ fn maps_retains_shared_object_boundaries_and_offsets_within_coalesced_vmas() {
         "0000000000002000-0000000000003000 rw-s 00005000 00:00 0\n",
         "0000000000003000-0000000000004000 rw-p 00000000 00:00 0\n",
     ));
+}
+
+#[test]
+fn executable_links_use_the_visible_process_and_keep_the_bundle_path() {
+    let mut runtime = Runtime::new();
+    let path = b"/usr/lib/chromium/chromium";
+    let root = &mut runtime.managed[1].rootfs;
+    root.root_len = 15;
+    root.executable = path.to_vec();
+    root.executable_len = path.len();
+    for link in [b"/proc/self/exe".as_slice(), b"/proc/3/exe"] {
+        assert_eq!(procfs::executable_link(&runtime, 8, link), Some((&b""[..], path.as_slice())));
+        let resource = entry(&runtime, 8, link);
+        assert_eq!(procfs::stat(&runtime, 8, resource).unwrap().2, posix::POSIX_FILE_TYPE_SYMLINK);
+    }
+    assert_eq!(procfs::executable_link(&runtime, 9, b"/proc/self/exe"),
+               Some((&b"/bin/"[..], &b"foo) bar"[..])));
+    assert_eq!(procfs::executable_link(&runtime, 9, b"/proc/7/exe"), None);
+    assert_eq!(procfs::executable_link(&runtime, 9, b"/proc/3/exe/extra"), None);
 }
 
 #[test]
@@ -635,6 +658,19 @@ fn stat_numeric_field_bytes_match_decimal_reference_and_keep_guards() {
         }
     }
     println!("proc stat numeric field decimal reference cases: {cases}");
+}
+
+#[test]
+fn task_directory_link_count_tracks_the_live_threads_in_the_group() {
+    let mut runtime = Runtime::new();
+    let tasks = entry(&runtime, 9, b"/proc/3/task");
+    let stat = procfs::stat(&runtime, 9, tasks).unwrap();
+    assert_eq!(stat.2, posix::POSIX_FILE_TYPE_DIRECTORY);
+    assert_eq!((stat.0 >> 32) & 0xffff, 0o40555);
+    assert_eq!(stat.0 >> 48, 4);
+    runtime.managed[2].exited = true;
+    assert_eq!(procfs::stat(&runtime, 9, tasks).unwrap().0 >> 48, 3);
+    assert_eq!(procfs::stat(&runtime, 7, tasks), Err(ENOENT));
 }
 
 #[test]

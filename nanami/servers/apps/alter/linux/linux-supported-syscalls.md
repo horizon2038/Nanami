@@ -67,6 +67,14 @@ Restricted requests for mutations or handle-name reconstruction fail with
 `EACCES`. This does not enable guest UID transitions. The current Linux session
 still runs as root, and supplemental groups and ACLs are not represented here.
 
+`/proc/self/exe` and visible `/proc/<pid>/exe` entries are symbolic links.
+Read-only open, access, stat and exec follow the recorded executable pathname
+through the caller's rooted VFS. Readlink and lstat inspect the link itself.
+This is a pathname lookup. Replacing or removing a running executable can
+change the result because Alter does not pin the old inode for procfs.
+`/proc/<pid>/task` reports a directory link count of two plus the live
+thread count, including on directory-relative stat calls.
+
 The guest root merges its real VFS directory with virtual mountpoints, suppressing
 duplicate mount names. Directory reads preserve entries that do not fit the
 caller's buffer; root directory cookies and positions are shared across
@@ -250,7 +258,10 @@ instead of parking the guest event loop.
 
 Supported socket paths include TCP/UDP through `net-server`, raw ICMP used by
 `ping`, and read-only route netlink queries used by tools such as BusyBox
-`ip a`.
+`ip a`. `RTM_GETLINK` and `RTM_GETADDR` dumps can be received via `read`,
+`recvfrom` or `recvmsg`. They support `MSG_PEEK`, `MSG_TRUNC` and
+`MSG_DONTWAIT`. Poll readiness clears when the reply is consumed. There is
+one pending dump per socket and no asynchronous route-change feed.
 
 ### UNIX domain sockets
 

@@ -49,7 +49,7 @@ fn message(runtime: &mut Runtime, pid: Word, address: Word) -> Result<Message, i
     Ok(message)
 }
 
-fn ipv4_socket(runtime: &Runtime, pid: Word, fd: Word) -> Result<(), i32> {
+fn ipv4_socket(runtime: &Runtime, pid: Word, fd: Word) -> Result<LinuxFile, i32> {
     let file = runtime.linux_file(pid, fd).ok_or(EBADF)?;
     if !matches!(
         file.kind,
@@ -57,7 +57,7 @@ fn ipv4_socket(runtime: &Runtime, pid: Word, fd: Word) -> Result<(), i32> {
     ) {
         return Err(EOPNOTSUPP);
     }
-    Ok(())
+    Ok(file)
 }
 
 pub(super) fn send(
@@ -114,7 +114,7 @@ pub(super) fn recv(
     address: Word,
     flags: Word,
 ) -> Result<Word, i32> {
-    ipv4_socket(runtime, pid, fd)?;
+    let file = ipv4_socket(runtime, pid, fd)?;
     if flags & !(MSG_DONTWAIT | super::unix::MSG_CMSG_CLOEXEC) != 0 {
         return Err(EOPNOTSUPP);
     }
@@ -128,6 +128,7 @@ pub(super) fn recv(
         runtime,
         pid,
         fd,
+        file,
         message.bytes,
         message.name,
         name_len_address,

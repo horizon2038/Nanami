@@ -601,6 +601,14 @@ mod filesystem {
 mod readlink;
 mod procfs {
     use super::*;
+    pub fn executable_link<'a>(_: &'a Runtime, _: Word, path: &[u8]) -> Option<(&'static [u8], &'a [u8])> {
+        match path {
+            b"/proc/self/exe" => Some((b"", b"/lib/value")),
+            b"/proc/3/exe" => Some((b"/bin/", b"app")),
+            b"/proc/5/exe" => Some((b"", b"/proc/self/exe")),
+            _ => None,
+        }
+    }
     pub fn validate(_: &Runtime, _: Word, _: Word) -> Result<(), i32> {
         Ok(())
     }
@@ -1338,6 +1346,34 @@ fn stat_metadata_keeps_every_defined_vfs_kind_and_its_linux_mode() {
         assert_eq!(((stat.0 >> 32) & 0o170000) >> 12, dtype);
     }
 }
+#[test]
+fn read_exec_and_stat_follow_proc_exe_inside_the_root_but_mutations_do_not() {
+    let mut r = Runtime::new();
+    let link = c"/proc/self/exe";
+    for flags in [0, LINUX_O_NONBLOCK] {
+        assert!(opening::sys_open(&mut r, 1, link.as_ptr() as Word, flags, 0).is_ok());
+    }
+    let n = r.path(b"/proc/3/exe");
+    namespace::resolve_for_read(&mut r, 1, 3, n).unwrap();
+    let n = r.path(link.to_bytes());
+    namespace::stat_at(&mut r, 1, 3, n, true).unwrap();
+    let n = r.path(link.to_bytes());
+    assert_eq!(namespace::stat_at(&mut r, 1, 3, n, false).unwrap().0, 999);
+    let n = r.path(link.to_bytes());
+    assert_eq!(namespace::resolve_at(&mut r, 1, 3, n, true), Ok(n));
+    assert_eq!(&r.buffer[..n], link.to_bytes());
+    let n = r.path(b"/proc/5/exe");
+    assert_eq!(namespace::resolve_for_read(&mut r, 1, 3, n), Err(ELOOP));
+    PROVIDER.with(|p| {
+        let p = p.borrow();
+        assert_eq!(p.inputs, [b"/lib/value".as_slice(), b"/lib/value", b"/bin/app", b"/lib/value"]);
+        for request in &p.requests {
+            assert_eq!(request.directory, VFS_PATH_DIRECTORY_ROOT);
+            assert_ne!(request.flags & VFS_PATH_FOLLOW_FINAL, 0);
+        }
+    });
+}
+
 #[test]
 fn virtual_mounts_never_issue_a_disk_lookup() {
     let mut runtime = Runtime::new();

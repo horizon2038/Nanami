@@ -73,6 +73,30 @@ pub(super) fn self_fd(path: &[u8]) -> Option<Word> {
     descriptor(digits)
 }
 
+/// Return guest pathname components only after checking the procfs scope.
+/// Managed images have a guest /bin name. OCI bundles retain the entire
+/// executable pathname, independently of the mutable thread name.
+pub(super) fn executable_link<'a>(
+    runtime: &'a Runtime,
+    caller: Word,
+    path: &[u8],
+) -> Option<(&'static [u8], &'a [u8])> {
+    if !path.ends_with(b"/exe") {
+        return None;
+    }
+    let resource = lookup(runtime, caller, path)?;
+    if node(resource) != Some(VirtualNode::ProcSelfExe) {
+        return None;
+    }
+    let process = runtime.managed_process(resource >> 32)?;
+    let root = &process.rootfs;
+    if root.root_len == 0 {
+        Some((b"/bin/", &process.image_name[..process.image_name_len]))
+    } else {
+        Some((b"", &root.executable[..root.executable_len]))
+    }
+}
+
 fn descriptor(digits: &[u8]) -> Option<Word> {
     if digits == b"0" { Some(0) } else { decimal(digits) }
 }
@@ -289,6 +313,13 @@ pub(super) fn directory_entry<'a>(
 }
 
 // proc stat uses zero st_size, unlike an ordinary file's current text length.
+fn thread_count(runtime: &Runtime, process: &ManagedProcess) -> Word {
+    runtime.managed.iter().filter(|other| {
+        other.pid != 0 && !other.exited && other.tgid == process.tgid
+            && other.rootfs.leader == process.rootfs.leader
+    }).count().max(1)
+}
+
 pub(super) fn stat(
     runtime: &Runtime,
     caller: Word,
@@ -298,11 +329,20 @@ pub(super) fn stat(
     let node = node(value).ok_or(ENOENT)?;
     let kind = if node.is_directory() {
         posix::POSIX_FILE_TYPE_DIRECTORY
+    } else if node == VirtualNode::ProcSelfExe {
+        posix::POSIX_FILE_TYPE_SYMLINK
     } else {
         posix::POSIX_FILE_TYPE_REGULAR
     };
     // High inode bits carry POSIX mode in metadata.rs; never pack a PID there.
     let inode = ((value >> 32) * 64 + node.id()) & NODE_MASK;
+    if node == VirtualNode::ProcTask {
+        // Linux exposes "." and ".." plus one subdirectory per thread.
+        // Programs check this via both fstatat(/proc, "self/task") and fstat.
+        let process = runtime.managed_process(value >> 32).ok_or(ENOENT)?;
+        let links = (thread_count(runtime, process) + 2).min(u16::MAX as Word);
+        return Ok((inode | (0o40555 << 32) | (links << 48), 0, kind, 0, 0));
+    }
     Ok((inode, 0, kind, 0, 0))
 }
 
@@ -441,12 +481,7 @@ pub(super) fn read(
         let name = comm_name(process);
         let state = state(runtime, process);
         let parent = visible(runtime, caller, process.parent_pid).map_or(0, |parent| parent.tgid);
-        let threads = runtime
-            .managed
-            .iter()
-            .filter(|other| other.pid != 0 && other.tgid == process.tgid && !other.exited)
-            .count()
-            .max(1);
+        let threads = thread_count(runtime, process);
         let virtual_bytes = virtual_size(process);
         match node {
             VirtualNode::ProcStat => {

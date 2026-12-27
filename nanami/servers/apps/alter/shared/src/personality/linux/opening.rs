@@ -85,8 +85,8 @@ pub(super) fn sys_openat(
     // Fusion preserves the Linux flags on the local descriptor. It may omit
     // only flags that the legacy backend translation already omits. Status or
     // mutating backend flags still require the ordinary open request.
-    let eligible = option_env!("NANAMI_ROOTED_READONLY_OPEN") != Some("0")
-        && linux_flags & LINUX_O_ACCMODE == 0
+    let readonly = linux_flags & (LINUX_O_ACCMODE | LINUX_O_CREAT | LINUX_O_TRUNC) == 0;
+    let eligible = readonly && option_env!("NANAMI_ROOTED_READONLY_OPEN") != Some("0")
         && translate_open_flags(linux_flags) & !posix::POSIX_O_DIRECTORY == 0;
     let follow = linux_flags & super::LINUX_O_NOFOLLOW == 0;
     let len = if eligible {
@@ -122,6 +122,8 @@ pub(super) fn sys_openat(
             return allocate_posix_file(runtime, pid, fd, linux_flags, resolved.read_grant, resolved.read_cursor);
         }
         resolved.bytes
+    } else if readonly && follow {
+        io_stage!(runtime, OpenResolve, super::namespace::resolve_for_read(runtime, pid, dirfd, raw_len))?
     } else {
         io_stage!(runtime, OpenResolve, super::resolve_at(
         runtime,

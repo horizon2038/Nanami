@@ -286,52 +286,19 @@ pub(super) fn readlink_from_current_path(
         write_target_memory(runtime, pid, user_buffer, size)?;
         return Ok(size);
     }
-    let proc_entry = super::procfs::lookup(runtime, pid, path);
-    if let Some(resource) = proc_entry
-        .filter(|value| super::procfs::node(*value) == Some(super::VirtualNode::ProcSelfExe))
-    {
+    if let Some((prefix, name)) = super::procfs::executable_link(runtime, pid, path) {
         if len == 0 {
             return Err(EINVAL);
         }
-        let Some(process) = runtime.managed_process(resource >> 32) else {
-            return Err(ESRCH);
-        };
-        if process.rootfs.root_len != 0 {
-            let bytes = process.rootfs.executable_len.min(len);
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    process.rootfs.executable.as_ptr(),
-                    runtime.posix_shm as *mut u8,
-                    bytes,
-                );
-            }
-            write_target_memory(runtime, pid, user_buffer, bytes)?;
-            return Ok(bytes);
-        }
-        // Managed rootfs executables are exposed to Linux under /bin.  A
-        // basename-only target makes BusyBox --install call link(2) with a
-        // nonexistent path relative to the current directory.
-        const GUEST_BIN_PREFIX: &[u8] = b"/bin/";
-        let name_len = process.image_name_len;
-        let total = GUEST_BIN_PREFIX.len().saturating_add(name_len);
-        let bytes = ::core::cmp::min(total, len as usize);
-        let prefix_bytes = ::core::cmp::min(GUEST_BIN_PREFIX.len(), bytes);
+        let bytes = len.min(prefix.len() + name.len());
+        let first = prefix.len().min(bytes);
         unsafe {
-            ::core::ptr::copy_nonoverlapping(
-                GUEST_BIN_PREFIX.as_ptr(),
-                runtime.posix_shm as *mut u8,
-                prefix_bytes,
-            );
-            if bytes > prefix_bytes {
-                ::core::ptr::copy_nonoverlapping(
-                    process.image_name.as_ptr(),
-                    (runtime.posix_shm + prefix_bytes as Word) as *mut u8,
-                    bytes - prefix_bytes,
-                );
-            }
+            let output = runtime.posix_shm as *mut u8;
+            core::ptr::copy_nonoverlapping(prefix.as_ptr(), output, first);
+            core::ptr::copy_nonoverlapping(name.as_ptr(), output.add(first), bytes - first);
         }
-        write_target_memory(runtime, pid, user_buffer, bytes as Word)?;
-        return Ok(bytes as Word);
+        write_target_memory(runtime, pid, user_buffer, bytes)?;
+        return Ok(bytes);
     }
     if len == 0 {
         return Err(EINVAL);

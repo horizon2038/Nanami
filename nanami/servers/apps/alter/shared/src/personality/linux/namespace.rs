@@ -255,7 +255,14 @@ pub(super) fn resolve_for_open(
     runtime: &mut Runtime, pid: Word, dirfd: Word, input_bytes: Word,
     follow: bool, open_flags: Word,
 ) -> Result<ResolvedPath, i32> {
-    resolve_inner(runtime, pid, dirfd, input_bytes, FinalComponent::lookup(follow), false, Some(open_flags))
+    let last = if follow { FinalComponent::Read } else { FinalComponent::NoFollow };
+    resolve_inner(runtime, pid, dirfd, input_bytes, last, false, Some(open_flags))
+}
+
+pub(super) fn resolve_for_read(
+    runtime: &mut Runtime, pid: Word, dirfd: Word, input_bytes: Word,
+) -> Result<Word, i32> {
+    Ok(resolve_inner(runtime, pid, dirfd, input_bytes, FinalComponent::Read, false, None)?.bytes)
 }
 
 pub(super) fn resolve_for_mkdir(
@@ -321,12 +328,20 @@ fn resolve_at_with_metadata(
     follow: bool,
     with_metadata: bool,
 ) -> Result<ResolvedPath, i32> {
-    resolve_inner(runtime, pid, dirfd, input_bytes, FinalComponent::lookup(follow), with_metadata, None)
+    let last = if follow && with_metadata {
+        FinalComponent::Read
+    } else {
+        FinalComponent::lookup(follow)
+    };
+    resolve_inner(runtime, pid, dirfd, input_bytes, last, with_metadata, None)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FinalComponent {
     Follow,
+    // Only read, metadata and exec lookups can follow a procfs executable
+    // link. A mutation must still encounter the read-only virtual mount.
+    Read,
     NoFollow,
     Mkdir,
 }
@@ -408,6 +423,31 @@ fn resolve_inner(
         }
         let bytes = resolve_lexical_shm_path(runtime, pid, total)?;
         if is_linux_virtual_path(runtime.posix_shm, bytes) {
+            if last == FinalComponent::Read {
+                let current = unsafe {
+                    core::slice::from_raw_parts(runtime.posix_shm as *const u8, bytes)
+                };
+                if let Some((prefix, name)) = super::procfs::executable_link(runtime, pid, current) {
+                    let size = prefix.len() + name.len();
+                    if size >= LINUX_CWD_MAX {
+                        return Err(ENAMETOOLONG);
+                    }
+                    path[..prefix.len()].copy_from_slice(prefix);
+                    path[prefix.len()..size].copy_from_slice(name);
+                    // Resolve the recorded absolute name inside the caller's
+                    // root. Never send a virtual target or a relative name
+                    // to the provider, or recursively follow another link.
+                    if path[0] != b'/' || is_linux_virtual_path(path.as_ptr() as Word, size) {
+                        return Err(ELOOP);
+                    }
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(path.as_ptr(), runtime.posix_shm as *mut u8, size);
+                    }
+                    return resolve_inner(
+                        runtime, pid, LINUX_AT_FDCWD, size, FinalComponent::Follow, with_metadata, open_flags,
+                    );
+                }
+            }
             return Ok(ResolvedPath {
                 bytes,
                 metadata: None,
@@ -429,7 +469,7 @@ fn resolve_inner(
         );
     }
     let mut flags = VFS_PATH_ALLOW_MISSING;
-    if last == FinalComponent::Follow {
+    if matches!(last, FinalComponent::Follow | FinalComponent::Read) {
         flags |= VFS_PATH_FOLLOW_FINAL;
     }
     let mut open = open_flags;

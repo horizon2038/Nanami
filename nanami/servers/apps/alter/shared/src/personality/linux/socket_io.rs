@@ -1,12 +1,12 @@
 use super::{
-    build_netlink_dump, ensure_udp_bound, map_network_error, map_request_error, net, network_ipv4,
+    build_netlink_dump, ensure_udp_bound, map_network_error, net, network_ipv4,
     process_netlink_request, read_linux_iovecs, read_linux_msghdr, read_network_u16_be,
     read_network_u32_be, read_sockaddr_in, read_target_memory_to_network, sys_netlink_send,
-    write_linux_ipv4_header, write_sockaddr_nl_value, write_sockaddr_result, write_target_memory,
-    write_u32_to_target, LinuxFileKind, RequestError, Runtime, Word, EAGAIN, EBADF, EDESTADDRREQ,
+    write_linux_ipv4_header, write_sockaddr_nl, write_sockaddr_result,
+    write_u32_to_target, LinuxFile, LinuxFileKind, RequestError, Runtime, Word, EAGAIN, EBADF, EDESTADDRREQ,
     EFAULT, EIO, EMSGSIZE, ENOTCONN, ENOTSOCK, EOPNOTSUPP, ICMP_SOCKET_PAYLOAD_MAX,
     LINUX_ICMP_HEADER_LEN, LINUX_IOV_MAX, LINUX_IPPROTO_ICMP, LINUX_IPV4_HEADER_LEN,
-    LINUX_SOCKADDR_NL_LEN, NETWORK_PAYLOAD_OFFSET, NETWORK_SEND_RETRIES, TCP_FLAG_ACK,
+    NETWORK_PAYLOAD_OFFSET, NETWORK_SEND_RETRIES, TCP_FLAG_ACK,
     TCP_FLAG_PSH, UDP_SOCKET_PAYLOAD_MAX,
 };
 
@@ -170,34 +170,30 @@ pub(super) fn sys_recvfrom(
     fd: Word,
     buffer: Word,
     len: Word,
-    address: Word,
-    address_len: Word,
-) -> Result<Word, i32> {
-    sys_socket_recv(runtime, pid, fd, buffer, len, address, address_len)
-}
-
-pub(super) fn sys_socket_recv(
-    runtime: &mut Runtime,
-    pid: Word,
-    fd: Word,
-    buffer: Word,
-    len: Word,
+    flags: Word,
     address: Word,
     address_len: Word,
 ) -> Result<Word, i32> {
     if buffer == 0 && len != 0 {
         return Err(EFAULT);
     }
+    let file = runtime.linux_file(pid, fd).ok_or(EBADF)?;
+    if file.kind == LinuxFileKind::SocketNetlink {
+        return receive_netlink(runtime, pid, fd, file, flags, NetlinkOutput {
+            bases: &[buffer], lengths: &[len], address, address_len, message: None,
+        });
+    }
     let store = |runtime: &Runtime, bytes: &[u8]| {
         super::copyout_owned(runtime, pid, buffer, bytes)
     };
-    socket_recv_payload(runtime, pid, fd, len, address, address_len, store)
+    socket_recv_payload(runtime, pid, fd, file, len, address, address_len, store)
 }
 
 pub(super) fn socket_recv_payload(
     runtime: &mut Runtime,
     pid: Word,
     fd: Word,
+    mut file: LinuxFile,
     len: Word,
     address: Word,
     address_len: Word,
@@ -206,7 +202,6 @@ pub(super) fn socket_recv_payload(
     if len == 0 {
         return Ok(0);
     }
-    let mut file = runtime.linux_file(pid, fd).ok_or(EBADF)?;
     let (received, source_offset, peer_ip, peer_port) = match file.kind {
         LinuxFileKind::SocketUdp => {
             file = ensure_udp_bound(runtime, pid, fd, file)?;
@@ -346,41 +341,66 @@ pub(super) fn sys_recvmsg(
     if file.kind != LinuxFileKind::SocketNetlink {
         return super::message_io::recv(runtime, pid, fd, message, flags);
     }
-    if file.peer_port == 0 {
-        return Err(EAGAIN);
-    }
-
-    let (name, name_len, iov, iov_count) = read_linux_msghdr(runtime, pid, message)?;
+    let (name, _, iov, iov_count) = read_linux_msghdr(runtime, pid, message)?;
     let mut bases = [0 as Word; LINUX_IOV_MAX as usize];
     let mut lens = [0 as Word; LINUX_IOV_MAX as usize];
     read_linux_iovecs(runtime, pid, iov, iov_count, &mut bases, &mut lens)?;
-    let response_len = build_netlink_dump(runtime, pid, file.posix_fd as u16, file.peer_ip)?;
+    receive_netlink(runtime, pid, fd, file, flags, NetlinkOutput {
+        bases: &bases[..iov_count], lengths: &lens[..iov_count],
+        address: name, address_len: message + 8, message: Some(message),
+    })
+}
 
+struct NetlinkOutput<'a> {
+    bases: &'a [Word],
+    lengths: &'a [Word],
+    address: Word,
+    address_len: Word,
+    message: Option<Word>,
+}
+
+// recvfrom, read and recvmsg all consume the same route dump. Keeping
+// the pending bit set on a successful short receive would spin epoll.
+fn receive_netlink(
+    runtime: &mut Runtime,
+    pid: Word,
+    fd: Word,
+    mut file: LinuxFile,
+    flags: Word,
+    out: NetlinkOutput<'_>,
+) -> Result<Word, i32> {
+    use super::unix::{MSG_PEEK, MSG_TRUNC};
+    if file.peer_port == 0 {
+        return Err(EAGAIN);
+    }
+    let response_len = build_netlink_dump(runtime, pid, file.posix_fd as u16, file.peer_ip)?;
     let mut copied = 0;
-    let mut index = 0usize;
-    while index < iov_count as usize && copied < response_len {
-        let chunk = lens[index].min(response_len - copied);
+    for (&base, &len) in out.bases.iter().zip(out.lengths) {
+        let chunk = len.min(response_len - copied);
         if chunk != 0 {
-            super::copyout_from(runtime, pid, bases[index], runtime.posix_shm + copied, chunk)?;
+            super::copyout_from(runtime, pid, base, runtime.posix_shm + copied, chunk)?;
             copied += chunk;
         }
-        index += 1;
+        if copied == response_len {
+            break;
+        }
     }
-    if copied < response_len {
-        return Err(EMSGSIZE);
+    if out.address != 0 {
+        write_sockaddr_nl(runtime, pid, out.address, out.address_len, 0)?;
     }
-
-    if name != 0 && name_len >= LINUX_SOCKADDR_NL_LEN {
-        write_sockaddr_nl_value(runtime.posix_shm, 0);
-        write_target_memory(runtime, pid, name, LINUX_SOCKADDR_NL_LEN)?;
+    if let Some(message) = out.message {
+        if out.address == 0 {
+            write_u32_to_target(runtime, pid, out.address_len, 0)?;
+        }
+        super::copyout_owned(runtime, pid, message + 40, &0u64.to_le_bytes())?;
+        let status = if copied == response_len { 0 } else { MSG_TRUNC };
+        write_u32_to_target(runtime, pid, message + 48, status as u32)?;
     }
-    write_u32_to_target(runtime, pid, message + 8, LINUX_SOCKADDR_NL_LEN as u32)?;
-    write_u32_to_target(runtime, pid, message + 48, 0)?;
-
-    let mut updated = file;
-    updated.peer_port = 0;
-    if !runtime.set_linux_file(pid, fd, updated) {
-        return Err(EBADF);
+    if flags & MSG_PEEK == 0 {
+        file.peer_port = 0;
+        if !runtime.set_linux_file(pid, fd, file) {
+            return Err(EBADF);
+        }
     }
-    Ok(response_len)
+    Ok(if flags & MSG_TRUNC != 0 { response_len } else { copied })
 }

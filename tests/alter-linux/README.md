@@ -1380,6 +1380,16 @@ edit/save/quit followed by independent BusyBox readback. The native suite passes
 x86_64 and AArch64 checks for Alter, POSIX, ext2 and Alpha pass. A9N sources and
 the kernel IPC fastpath are unchanged. The raw guest fixtures are x86_64-only.
 
+## Executable links and route dumps
+
+Build `proc-exe.c` and `route-netlink.c` with `cc -O2 -Wall -Wextra -Werror`
+and run the binaries in a Debian bundle with a user-mode NIC. The former
+checks that the executable link opens the ELF, distinguishes stat and
+lstat, reads the thread count through a proc directory FD and re-executes
+the same binary in a child. The latter exercises route dump readiness,
+peek, truncation and nonblocking reads across recvfrom, read and recvmsg.
+Expect `PROC-EXE-PASS` and `ROUTE-NETLINK-PASS`, both with exit code zero.
+
 ## UNIX domain socket regression
 
 Build the freestanding fixture, then install it in a fresh image:

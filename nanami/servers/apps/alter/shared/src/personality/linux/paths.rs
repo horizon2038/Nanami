@@ -180,7 +180,7 @@ pub(super) fn resolve_current_shm_path(
     pid: Word,
     input_len: Word,
 ) -> Result<Word, i32> {
-    super::namespace::resolve_at(runtime, pid, LINUX_AT_FDCWD, input_len, true)
+    super::namespace::resolve_for_read(runtime, pid, LINUX_AT_FDCWD, input_len)
 }
 
 pub(super) fn resolve_lexical_shm_path(

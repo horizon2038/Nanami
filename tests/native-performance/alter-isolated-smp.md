@@ -277,6 +277,57 @@ On four vCPUs, four forward readers using separate reservations took
 The 25.40× ratio measures the speedup for these first reads of untouched
 pages. Readers of the same mapping could already batch adjacent faults. Reverse readers still faulted on most pages.
 
+### Descending first reads
+
+The first read at the high end of a 2 MiB interval remains a one-page
+operation. If the next read is one page lower, Alter can request zero
+pages from the start of that interval through the faulting page. It
+invalidates only that prefix while the VM's other users are stopped.
+Alpha checks for prior backing and records copy-on-write for the new
+pages. It populates at most 64 entries in the initial page table walk.
+
+A is `32e4cc0a` and B is `6c6e475d`. The read-first sequence and the
+order of twelve fresh boots match the previous series. Values are
+elapsed milliseconds for four workers, including barriers.
+
+| First access | 1 vCPU before → after | 4 vCPUs before → after |
+| --- | ---: | ---: |
+| Separate, four readers forward | 1.628 → 1.419 | 2.138 → 2.046 |
+| Separate, two readers in reverse | 14.519 → 1.429 | 29.693 → 2.054 |
+| Separate, four readers every 16th page | 1.433 → 1.431 | 4.670 → 4.592 |
+| One mapping, four readers forward | 1.303 → 1.295 | 1.860 → 1.886 |
+| One mapping, two readers in reverse | 14.192 → 1.339 | 29.723 → 2.034 |
+| Separate, four writers forward | 3.846 → 3.977 | 5.474 → 5.686 |
+| Separate, two writers in reverse | 3.973 → 3.982 | 5.408 → 5.415 |
+| Separate, four writers every 16th page | 1.931 → 2.026 | 4.795 → 4.755 |
+| One mapping, four readers every 16th page | 1.381 → 1.368 | 4.553 → 4.414 |
+| One mapping, four writers forward | 3.763 → 3.830 | 5.368 → 6.040 |
+| One mapping, two writers in reverse | 4.281 → 3.940 | 5.465 → 5.529 |
+| One mapping, four writers every 16th page | 2.114 → 1.990 | 4.827 → 4.756 |
+
+For separate reservations with two descending readers, the four-vCPU
+boot medians were 29.693 / 29.440 / 29.925 and 2.132 / 2.015 / 2.054 ms.
+The speedup was 14.45× on four vCPUs and 10.16× on one. On both versions a
+single vCPU performed this fault-heavy test faster than four vCPUs.
+
+Four forward writers in one mapping took 5.359 / 5.440 / 5.368 ms
+before and 6.448 / 5.465 / 6.040 ms after. The 12.5% increase prompted a
+second four-vCPU series with writes first. In each guest run
+`./writes --separate`, `./writes`, `./reads --separate`, then `./reads`
+with a one-second pause between programs. The boot order was B A A B A B.
+
+With writes first, the three boot medians for four forward writers
+in one mapping were 5.419 / 5.365 / 5.660 and 5.422 / 5.448 / 5.433 ms.
+The 12.5% increase did not recur. The table below shows the second
+series separately because the order of operations changed.
+
+| Four workers, writes first | Before (ms) | After (ms) |
+| --- | ---: | ---: |
+| One mapping, forward writes | 5.419 | 5.433 |
+| Separate, forward writes | 7.035 | 6.913 |
+| One mapping, two readers in reverse | 29.128 | 1.917 |
+| Separate, two readers in reverse | 29.220 | 1.936 |
+
 ## Futex wakes and two-thread handoffs
 
 [futex-wake.c](../alter-linux/futex-wake.c) leaves up to 256 threads

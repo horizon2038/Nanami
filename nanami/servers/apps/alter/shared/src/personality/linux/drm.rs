@@ -3,10 +3,25 @@
 include!("io_scope_macros.rs");
 use super::*;
 use crate::state::poll_objects::{
-    drm::{Buffer, Device, BUFFER_LIMIT, EVENT_BYTES, EVENT_LIMIT},
-    MemoryFile, Object,
+    drm::{Buffer, Device, Framebuffer, BUFFER_LIMIT, EVENT_BYTES, EVENT_LIMIT},
+    DmaBuf, MemoryFile, Object,
 };
 use alloc::vec::Vec;
+
+#[path = "drm/atomic.rs"]
+mod atomic;
+pub(super) use atomic::{drain_commits, resume_commit, submit_commit};
+const MODE_ATOMIC: Word = 0xc038_64bc;
+#[path = "drm/cursor.rs"]
+mod cursor;
+#[path = "drm/display.rs"]
+mod display;
+pub(super) use display::{is_display_request, resume_display, submit_display};
+#[path = "drm/prime.rs"]
+mod prime;
+#[path = "drm/sequence.rs"]
+mod sequence;
+pub(super) use sequence::wait_vblank;
 
 const CRTC: u32 = 1;
 const ENCODER: u32 = 2;
@@ -16,6 +31,7 @@ const CONTROL_BYTES: usize = 104;
 const PITCH_ALIGNMENT: u32 = 64;
 const MAX_BUFFER_BYTES: Word = 64 * 1024 * 1024;
 const XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
+const CLIP_LIMIT: usize = 256;
 const PAGE_FLIP_EVENT: u32 = 1;
 
 fn device(runtime: &Runtime, id: Word) -> Result<&Device, i32> {
@@ -94,7 +110,7 @@ fn mode(runtime: &Runtime, id: Word) -> Result<[u8; MODE_BYTES], i32> {
     let vertical = height.checked_add(45).ok_or(EINVAL)?;
     let mut data = [0; MODE_BYTES];
     let clock =
-        u32::try_from(horizontal as u64 * vertical as u64 * 60 / 1000).map_err(|_| EINVAL)?;
+        u32::try_from(horizontal as u64 * vertical as u64 * ALTER_FB_PRESENT_HZ as u64 / 1000).map_err(|_| EINVAL)?;
     put32(&mut data, 0, clock);
     for (offset, value) in [
         (4, width),
@@ -108,7 +124,7 @@ fn mode(runtime: &Runtime, id: Word) -> Result<[u8; MODE_BYTES], i32> {
     ] {
         data[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
     }
-    put32(&mut data, 24, 60);
+    put32(&mut data, 24, ALTER_FB_PRESENT_HZ as u32);
     put32(&mut data, 32, (1 << 3) | (1 << 6)); // preferred, driver-supplied
     let name = alloc::format!("{}x{}", width, height);
     data[36..36 + name.len()].copy_from_slice(name.as_bytes());
@@ -128,10 +144,18 @@ fn layout(request: Word) -> Result<(Word, Word, Word), i32> {
         0x0c => (16, 3),
         0x0d => (16, 1),
         0x1e | 0x1f => (0, 0),
+        0x2d | 0x2e => (12, 3),
+        0x3b | 0x3c => (24, 3),
         0xa0 => (64, 3),
         0xa1 | 0xa2 => (104, 3),
+        0xa3 => (28, 3),
+        0xbb => (36, 3),
         0xa6 => (20, 3),
         0xa7 => (80, 3),
+        0xaa => (64, 3),
+        0xac | 0xbd => (16, 3),
+        0xbe => (4, 3),
+        0xb6 => (32, 3),
         0xad | 0xae => (28, 3),
         0xaf => (4, 3),
         0xb0 | 0xb1 => (24, 3),
@@ -156,26 +180,46 @@ pub(super) fn ioctl(
     file: LinuxFile,
     request: Word,
     argument: Word,
+    cloexec: Word,
 ) -> Result<Word, i32> {
     let (number, bytes, direction) = layout(request)?;
     let id = file.resource;
-    device(runtime, id)?;
+    let drm = device(runtime, id)?;
+    // The renderer is independent of KMS. Headless sessions still
+    // need DRM_VERSION and GET_CAP to discover their render node.
+    let render = drm.render.is_some();
+    if graphics_session(runtime, drm.session)?.width == 0 && !render {
+        return Err(ENODEV);
+    }
+    if render && !matches!(number, 0x00 | 0x01 | 0x09 | 0x0c | 0x2d) {
+        return Err(EACCES);
+    }
     let mut data = [0; CONTROL_BYTES];
     if direction & 1 != 0 {
         super::copyin_bytes(runtime, pid, argument, &mut data[..bytes])?;
     }
+    // A queued update pins the current and incoming framebuffer and
+    // exclusive modeset state until the worker publishes or fails it.
+    if number == 0x1f && device(runtime, id)?.commit.is_some() {
+        return Err(EBUSY);
+    }
     match number {
         0x00 => {
+            let (name, description) = if render {
+                (b"virtio_gpu".as_slice(), b"Nanami Venus transport".as_slice())
+            } else {
+                (b"nanami".as_slice(), b"Alter software KMS".as_slice())
+            };
             for (length, pointer, text) in [
-                (16, 24, b"nanami".as_slice()),
+                (16, 24, name),
                 (32, 40, b"".as_slice()),
-                (48, 56, b"Alter software KMS".as_slice()),
+                (48, 56, description),
             ] {
                 let count = get64(&data, length).min(text.len());
                 output(runtime, pid, get64(&data, pointer), &text[..count])?;
                 put64(&mut data, length, text.len());
             }
-            put32(&mut data, 0, 1);
+            put32(&mut data, 0, u32::from(!render));
             put32(&mut data, 4, 0);
             put32(&mut data, 8, 0);
         }
@@ -206,19 +250,25 @@ pub(super) fn ioctl(
         }
         0x0c => {
             let value = match get64(&data, 0) {
+                1 | 3 | 4 if render => 0,
+                5 if render => {
+                    let importer = device(runtime, id)?.render.as_ref()
+                        .and_then(|render| render.broker.upgrade())
+                        .is_some_and(|broker| broker.imports());
+                    2 | Word::from(importer)
+                }
                 1 | 4 | 6 => 1,        // dumb buffers, shadow preference, monotonic timestamps
                 3 => 24,               // preferred dumb-buffer depth
-                2 | 5 | 7..=0x15 => 0, // no PRIME, cursor plane, async flip, syncobj or modifiers
+                5 => 3,                // PRIME import and export of coherent RAM
+                0x13 | 0x14 => 1,      // binary and timeline syncobj
+                8 | 9 if !render => cursor::SIDE,
+                0x12 => 1, // CRTC id in vblank events
+                2 | 7 | 0xa..=0x11 | 0x15 => 0, // no async flip or modifiers
                 _ => return Err(EINVAL),
             };
             put64(&mut data, 8, value);
         }
-        0x0d => {
-            // Legacy KMS only. Do not advertise atomic/universal-plane support.
-            if get64(&data, 8) != 0 || !(1..=6).contains(&get64(&data, 0)) {
-                return Err(EOPNOTSUPP);
-            }
-        }
+        0x0d => atomic::set_cap(device_mut(runtime, id)?, get64(&data, 0), get64(&data, 8))?,
         0x1e => {
             let session = device(runtime, id)?.session;
             if has_other_master(runtime, id, session) {
@@ -230,8 +280,15 @@ pub(super) fn ioctl(
             if !device(runtime, id)?.master {
                 return Err(EACCES);
             }
-            device_mut(runtime, id)?.master = false;
+            cursor::disable(runtime, id)?;
+            let device = device_mut(runtime, id)?;
+            device.master = false;
+            device.scanout_epoch = device.scanout_epoch.wrapping_add(1);
+            device.full_update = true;
         }
+        0x3b | 0x3c => return sequence::ioctl(runtime, pid, id, number, argument, &mut data[..bytes]),
+        0x2d => return prime::export(runtime, pid, id, argument, &mut data[..bytes], cloexec),
+        0x2e => return prime::import(runtime, pid, id, argument, &mut data[..bytes]),
         0xa0 => {
             let framebuffers: Vec<_> = device(runtime, id)?.framebuffers.keys().copied().collect();
             array(
@@ -273,25 +330,6 @@ pub(super) fn ioctl(
             put32(&mut data, 32, u32::from(current != 0));
             data[36..104].copy_from_slice(&mode(runtime, id)?);
         }
-        0xa2 => {
-            require_master(runtime, id)?;
-            if get32(&data, 12) != CRTC || get32(&data, 20) != 0 || get32(&data, 24) != 0 {
-                return Err(EINVAL);
-            }
-            if get32(&data, 32) == 0 {
-                device_mut(runtime, id)?.current = 0;
-            } else {
-                if get32(&data, 8) != 1 || data[36..60] != mode(runtime, id)?[..24] {
-                    return Err(EINVAL);
-                }
-                let mut connector = [0; 4];
-                super::copyin_bytes(runtime, pid, get64(&data, 0), &mut connector)?;
-                if u32::from_le_bytes(connector) != CONNECTOR {
-                    return Err(EINVAL);
-                }
-                present(runtime, pid, id, get32(&data, 16))?;
-            }
-        }
         0xa6 => {
             if get32(&data, 0) != ENCODER {
                 return Err(ENOENT);
@@ -310,7 +348,6 @@ pub(super) fn ioctl(
             }
             for (offset, value) in [
                 (32, 1),
-                (36, 0),
                 (40, 1),
                 (44, ENCODER),
                 (52, 15),
@@ -322,22 +359,17 @@ pub(super) fn ioctl(
             ] {
                 put32(&mut data, offset, value);
             }
+            atomic::connector(runtime, pid, id, &mut data)?;
         }
-        0xb9 => {
-            // Legacy virtual objects have no optional KMS properties. An empty
-            // list is distinct from an unsupported object or ioctl.
-            match (get32(&data, 20), get32(&data, 24)) {
-                (CRTC, 0xcccccccc) | (ENCODER, 0xe0e0e0e0) | (CONNECTOR, 0xc0c0c0c0) => {}
-                _ => return Err(ENOENT),
-            }
-            put32(&mut data, 16, 0);
+        0xaa | 0xac | 0xb5 | 0xb6 | 0xb9 | 0xbd | 0xbe => {
+            return atomic::ioctl(runtime, pid, id, number, argument, &mut data[..bytes]);
         }
         0xad => {
-            let handle = *device(runtime, id)?
+            let fb = *device(runtime, id)?
                 .framebuffers
                 .get(&get32(&data, 0))
                 .ok_or(ENOENT)?;
-            let buffer = *device(runtime, id)?.buffers.get(&handle).ok_or(ENOENT)?;
+            let buffer = *device(runtime, id)?.buffers.get(&fb.handle).ok_or(ENOENT)?;
             // GETFB creates a fresh GEM handle, even when the framebuffer's
             // original handle has already been closed.
             let device = device_mut(runtime, id)?;
@@ -354,9 +386,9 @@ pub(super) fn ioctl(
                 },
             );
             for (offset, value) in [
-                (4, buffer.width),
-                (8, buffer.height),
-                (12, buffer.pitch),
+                (4, fb.width),
+                (8, fb.height),
+                (12, fb.pitch),
                 (16, 32),
                 (20, 24),
                 (24, handle),
@@ -368,97 +400,21 @@ pub(super) fn ioctl(
         0xaf => {
             let framebuffer = get32(&data, 0);
             let device = device_mut(runtime, id)?;
-            let handle = device.framebuffers.remove(&framebuffer).ok_or(ENOENT)?;
-            if device.current == framebuffer {
-                device.current = 0;
-            }
-            collect_buffer(runtime, id, handle);
-        }
-        0xb0 => {
-            require_master(runtime, id)?;
-            let flags = get32(&data, 8);
-            if get32(&data, 0) != CRTC || flags & !PAGE_FLIP_EVENT != 0 || get32(&data, 12) != 0 {
-                return Err(EINVAL);
-            }
-            if device(runtime, id)?.current == 0 {
-                return Err(EINVAL);
-            }
-            if flags & PAGE_FLIP_EVENT != 0 && device(runtime, id)?.events.len() == EVENT_LIMIT {
+            if device.commit.as_ref().is_some_and(|pending| {
+                device.current == framebuffer || pending.plan.fb == framebuffer
+            }) {
                 return Err(EBUSY);
             }
-            present(runtime, pid, id, get32(&data, 4))?;
-            if flags & PAGE_FLIP_EVENT != 0 {
-                refresh_clock(runtime)?;
-                let now = (runtime.monotonic_ticks as u128 * 1_000_000
-                    / runtime.monotonic_tick_hz.max(1) as u128) as u64;
-                let device = device_mut(runtime, id)?;
-                device.sequence = device.sequence.wrapping_add(1);
-                let mut event = [0; EVENT_BYTES];
-                put32(&mut event, 0, 2); // DRM_EVENT_FLIP_COMPLETE
-                put32(&mut event, 4, EVENT_BYTES as u32);
-                put64(&mut event, 8, get64(&data, 16));
-                put32(&mut event, 16, (now / 1_000_000) as u32);
-                put32(&mut event, 20, (now % 1_000_000) as u32);
-                put32(&mut event, 24, device.sequence);
-                put32(&mut event, 28, CRTC);
-                device.events.push_back(event);
-                runtime.readiness_changes |= crate::state::readiness::READY_OBJECT;
+            if device.current == framebuffer && framebuffer != 0 {
+                cursor::disable(runtime, id)?;
             }
-        }
-        0xb1 => {
-            require_master(runtime, id)?;
-            let framebuffer = get32(&data, 0);
-            if get32(&data, 4) != 0 {
-                return Err(EINVAL);
+            let device = device_mut(runtime, id)?;
+            let handle = device.framebuffers.remove(&framebuffer).ok_or(ENOENT)?.handle;
+            if device.current == framebuffer {
+                device.current = 0;
+                atomic::reset_mode(device);
             }
-            let session = graphics_session(runtime, device(runtime, id)?.session)?;
-            let count = get32(&data, 12) as usize;
-            const CLIP_LIMIT: usize = 256;
-            if count > CLIP_LIMIT {
-                return Err(EINVAL);
-            }
-            // Validate the complete snapshot before presenting any damage.
-            // The common small batch needs no heap allocation.
-            let mut inline = [0u8; 8 * 8];
-            let mut large;
-            let bytes = count * 8;
-            let clips = if bytes <= inline.len() {
-                &mut inline[..bytes]
-            } else {
-                large = alloc::vec![0u8; bytes];
-                large.as_mut_slice()
-            };
-            let rectangle = |clip: &[u8]| -> [Word; 4] {
-                core::array::from_fn(|index| u16::from_le_bytes([clip[index * 2], clip[index * 2 + 1]]) as Word)
-            };
-            if count != 0 {
-                io_stage!(runtime, @body crate::common::scope_io::IoPhase::DrmClips, {
-                    super::copyin_bytes(runtime, pid, get64(&data, 16), clips)?;
-                    for clip in clips.chunks_exact(8) {
-                        let [x1, y1, x2, y2] = rectangle(clip);
-                        if x1 > x2 || y1 > y2 || x2 > session.width || y2 > session.height {
-                            return Err(EINVAL);
-                        }
-                    }
-                    Ok::<(), i32>(())
-                })?;
-            }
-            if device(runtime, id)?.current == framebuffer {
-                if count == 0 {
-                    present_region(runtime, id, framebuffer, [0, 0, session.width, session.height])?;
-                } else {
-                    // Distant cursor/widget damage must not copy the entire
-                    // bounding rectangle between them. Validate all clips first.
-                    for clip in clips.chunks_exact(8) {
-                        let area = rectangle(clip);
-                        if area[0] < area[2] && area[1] < area[3] {
-                            present_region(runtime, id, framebuffer, area)?;
-                        }
-                    }
-                }
-            } else if !device(runtime, id)?.framebuffers.contains_key(&framebuffer) {
-                return Err(ENOENT);
-            }
+            collect_buffer(runtime, id, handle);
         }
         0xb2 => create_buffer(runtime, id, &mut data)?,
         0xb3 => {
@@ -473,7 +429,6 @@ pub(super) fn ioctl(
             }
             put64(&mut data, 8, handle as Word * LINUX_PAGE_SIZE);
         }
-        0xb5 => put32(&mut data, 8, 0), // no universal planes
         _ => return Err(ENOTTY),
     }
     if direction & 2 != 0 {
@@ -496,8 +451,12 @@ pub(super) fn ioctl(
 }
 
 fn require_master(runtime: &Runtime, id: Word) -> Result<(), i32> {
-    if !device(runtime, id)?.master {
+    let card = device(runtime, id)?;
+    if !card.master {
         return Err(EACCES);
+    }
+    if graphics_session(runtime, card.session)?.width == 0 {
+        return Err(ENODEV);
     }
     Ok(())
 }
@@ -546,11 +505,7 @@ fn create_buffer(runtime: &mut Runtime, id: Word, data: &mut [u8]) -> Result<(),
     device.buffers.insert(
         handle,
         Buffer {
-            memory,
-            width,
-            height,
-            pitch,
-            bytes,
+            view: DmaBuf { memory, offset: 0, bytes, writable: true },
             open: true,
         },
     );
@@ -566,20 +521,21 @@ fn add_framebuffer(
     data: &mut [u8],
     modern: bool,
 ) -> Result<(), i32> {
-    let (handle, pitch) = if modern {
+    let (handle, pitch, offset) = if modern {
         if get32(data, 12) != XRGB8888
             || get32(data, 16) != 0
             || data[24..36].iter().any(|byte| *byte != 0)
-            || data[40..104].iter().any(|byte| *byte != 0)
+            || data[40..52].iter().any(|byte| *byte != 0)
+            || data[56..104].iter().any(|byte| *byte != 0)
         {
             return Err(EINVAL);
         }
-        (get32(data, 20), get32(data, 36))
+        (get32(data, 20), get32(data, 36), get32(data, 52) as Word)
     } else {
         if get32(data, 16) != 32 || get32(data, 20) != 24 {
             return Err(EINVAL);
         }
-        (get32(data, 24), get32(data, 12))
+        (get32(data, 24), get32(data, 12), 0)
     };
     let device = device_mut(runtime, id)?;
     let buffer = device
@@ -587,74 +543,143 @@ fn add_framebuffer(
         .get(&handle)
         .filter(|buffer| buffer.open)
         .ok_or(ENOENT)?;
-    if get32(data, 4) != buffer.width
-        || get32(data, 8) != buffer.height
-        || pitch != buffer.pitch
+    let width = get32(data, 4);
+    let height = get32(data, 8);
+    // PRIME buffers carry no pixel layout. Bound the last visible pixel
+    // against the exported range before installing this framebuffer view.
+    let row = width.checked_mul(4).ok_or(EINVAL)?;
+    if width == 0
+        || height == 0
+        || pitch < row
+        || pitch % 4 != 0
+        || offset % 4 != 0
+        || (pitch as Word).checked_mul(height as Word - 1)
+            .and_then(|start| start.checked_add(offset))
+            .and_then(|start| start.checked_add(row as Word))
+            .is_none_or(|end| end > buffer.view.bytes)
         || device.framebuffers.len() == BUFFER_LIMIT
     {
         return Err(EINVAL);
     }
     let framebuffer = device
         .next_framebuffer
-        .checked_add(CONNECTOR)
+        .checked_add(atomic::PLANE)
+        .filter(|&id| id < atomic::PROPERTY_BASE)
         .ok_or(ENOMEM)?;
     device.next_framebuffer = device.next_framebuffer.checked_add(1).ok_or(ENOMEM)?;
-    device.framebuffers.insert(framebuffer, handle);
+    device.framebuffers.insert(framebuffer, Framebuffer { handle, width, height, pitch, offset });
     put32(data, 0, framebuffer);
     Ok(())
 }
 
-fn present(runtime: &mut Runtime, _pid: Word, id: Word, framebuffer: u32) -> Result<(), i32> {
-    let session = graphics_session(runtime, device(runtime, id)?.session)?;
-    present_region(runtime, id, framebuffer, [0, 0, session.width, session.height])
+// Legacy and atomic flips share the same synchronous publication and
+// software completion queue. Reserve the event before making a visible change.
+fn flip(
+    runtime: &mut Runtime,
+    id: Word,
+    framebuffer: u32,
+    cookie: Option<Word>,
+    clips: Option<&[u8]>,
+) -> Result<(), i32> {
+    if cookie.is_some() {
+        sequence::reserve(device_mut(runtime, id)?)?;
+        refresh_clock(runtime)?;
+    }
+    if let Some(bytes) = clips {
+        present_regions(runtime, id, framebuffer, atomic::rectangles(bytes))?;
+    } else {
+        present(runtime, id, framebuffer)?;
+    }
+    if let Some(cookie) = cookie {
+        let now = (runtime.monotonic_ticks as u128 * 1_000_000
+            / runtime.monotonic_tick_hz.max(1) as u128) as u64;
+        let sequence = drm_refresh::current(runtime) as u32;
+        let device = device_mut(runtime, id)?;
+        let mut event = [0; EVENT_BYTES];
+        put32(&mut event, 0, 2); // DRM_EVENT_FLIP_COMPLETE
+        put32(&mut event, 4, EVENT_BYTES as u32);
+        put64(&mut event, 8, cookie);
+        put32(&mut event, 16, (now / 1_000_000) as u32);
+        put32(&mut event, 20, (now % 1_000_000) as u32);
+        put32(&mut event, 24, sequence);
+        put32(&mut event, 28, CRTC);
+        device.events.push_back(event);
+        runtime.readiness_changes |= crate::state::readiness::READY_OBJECT;
+    }
+    Ok(())
 }
 
-fn present_region(runtime: &mut Runtime, id: Word, framebuffer: u32, area: [Word; 4]) -> Result<(), i32> {
+fn present(runtime: &mut Runtime, id: Word, framebuffer: u32) -> Result<(), i32> {
+    let session = graphics_session(runtime, device(runtime, id)?.session)?;
+    let frame = [0, 0, session.width, session.height];
+    present_regions(runtime, id, framebuffer, core::iter::once(frame))?;
+    device_mut(runtime, id)?.full_update = false;
+    Ok(())
+}
+
+// The iterator is over an immutable, fully validated snapshot. Publish
+// only after all source pages have been copied successfully.
+fn present_regions(
+    runtime: &mut Runtime,
+    id: Word,
+    framebuffer: u32,
+    areas: impl Iterator<Item = [Word; 4]> + Clone,
+) -> Result<(), i32> {
     let device = device(runtime, id)?;
-    let handle = *device.framebuffers.get(&framebuffer).ok_or(ENOENT)?;
-    let buffer = *device.buffers.get(&handle).ok_or(ENOENT)?;
+    let fb = *device.framebuffers.get(&framebuffer).ok_or(ENOENT)?;
+    let view = device.buffers.get(&fb.handle).ok_or(ENOENT)?.view;
     let session_id = device.session;
     let session = graphics_session(runtime, session_id)?;
-    if buffer.width as Word != session.width || buffer.height as Word != session.height {
+    if fb.width as Word != session.width || fb.height as Word != session.height {
         return Err(EINVAL);
     }
-    #[cfg(feature = "syscall-scope")]
-    runtime.syscall_scope.graphics_region(area[2] - area[0], area[3] - area[1],
-        area == [0, 0, session.width, session.height]);
-    let destination = io_stage!(runtime, DrmSurface, super::drm_surface::ensure(runtime, session_id))?;
+    let full_update = device.full_update;
+    let device = device_mut(runtime, id)?;
+    device.full_update = true;
+    device.scanout_epoch = device.scanout_epoch.wrapping_add(1);
+    let destination = io_stage!(runtime, DrmSurface, super::drm_surface::ensure(runtime, session_id, areas.clone()))?;
     let stride = session.width * 4;
-    let [left, top, right, bottom] = area;
     let mut cached_page = None;
     #[cfg(feature = "syscall-scope")]
     let (mut copied_bytes, mut page_queries) = (0u64, 0u64);
     let copied: Result<(), i32> = io_stage!(runtime, @body crate::common::scope_io::IoPhase::DrmCopy, {
-        for row in top..bottom {
-            let mut copied = left * 4;
-            while copied < right * 4 {
-                let offset = row * buffer.pitch as Word + copied;
-                let index = offset / LINUX_PAGE_SIZE;
-                let page = match cached_page {
-                    Some((previous, address)) if previous == index => address,
-                    _ => {
-                        #[cfg(feature = "syscall-scope")]
-                        { page_queries += 1; }
-                        let address = super::memfd::page(runtime, buffer.memory, index)?;
-                        cached_page = Some((index, address));
-                        address
+        for [left, top, right, bottom] in areas.clone() {
+            #[cfg(feature = "syscall-scope")]
+            runtime.syscall_scope.graphics_region(right - left, bottom - top,
+                [left, top, right, bottom] == [0, 0, session.width, session.height]);
+            for row in top..bottom {
+                let mut copied = left * 4;
+                while copied < right * 4 {
+                    let offset = view.offset + fb.offset + row * fb.pitch as Word + copied;
+                    let index = offset / LINUX_PAGE_SIZE;
+                    let page = match cached_page {
+                        Some((previous, address)) if previous == index => address,
+                        _ => {
+                            #[cfg(feature = "syscall-scope")]
+                            { page_queries += 1; }
+                            let address = super::memfd::page(runtime, view.memory, index)?;
+                            cached_page = Some((index, address));
+                            address
+                        }
+                    };
+                    let within = offset % LINUX_PAGE_SIZE;
+                    let bytes = (right * 4 - copied).min(LINUX_PAGE_SIZE - within);
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            (page + within) as *const u8,
+                            (destination + row * stride + copied) as *mut u8,
+                            bytes,
+                        );
                     }
-                };
-                let within = offset % LINUX_PAGE_SIZE;
-                let bytes = (right * 4 - copied).min(LINUX_PAGE_SIZE - within);
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        (page + within) as *const u8,
-                        (destination + row * stride + copied) as *mut u8,
-                        bytes,
-                    );
+                    #[cfg(feature = "syscall-scope")]
+                    { copied_bytes += bytes as u64; }
+                    copied += bytes;
                 }
-                #[cfg(feature = "syscall-scope")]
-                { copied_bytes += bytes as u64; }
-                copied += bytes;
+            }
+            // Refresh just the new primary pixels, including overlapping
+            // damage. The cursor never reads an uncommitted GEM region.
+            if let Some(sprite) = device_mut(runtime, id)?.cursor.as_mut() {
+                cursor::paint(sprite, destination, session.width, [left, top, right, bottom]);
             }
         }
         Ok(())
@@ -663,11 +688,13 @@ fn present_region(runtime: &mut Runtime, id: Word, framebuffer: u32, area: [Word
     runtime.syscall_scope.graphics_copy(copied_bytes, page_queries);
     copied?;
     let published = io_stage!(runtime, DrmPublish,
-        super::drm_surface::damage(runtime, session_id, left, top, right - left, bottom - top));
+        super::drm_surface::damage(runtime, session_id, areas));
     #[cfg(feature = "syscall-scope")]
     runtime.syscall_scope.graphics_publish(published.is_ok());
     published?;
-    device_mut(runtime, id)?.current = framebuffer;
+    let device = device_mut(runtime, id)?;
+    device.current = framebuffer;
+    device.full_update = full_update;
     Ok(())
 }
 
@@ -691,16 +718,7 @@ pub(super) fn map(
         .get(&handle)
         .filter(|buffer| buffer.open)
         .ok_or(EINVAL)?;
-    if bytes > buffer.bytes {
-        return Err(EINVAL);
-    }
-    let memory = LinuxFile {
-        kind: LinuxFileKind::MemoryFile,
-        resource: buffer.memory,
-        posix_fd: buffer.memory,
-        ..LinuxFile::EMPTY
-    };
-    super::memfd::map(runtime, pid, address, bytes, prot, flags, memory, 0)
+    super::dma_buf::map_view(runtime, pid, address, bytes, prot, flags, buffer.view, 0)
 }
 
 pub(super) fn read(
@@ -742,7 +760,8 @@ pub(super) fn read(
 }
 
 pub(super) fn ready(runtime: &Runtime, id: Word) -> bool {
-    device(runtime, id).is_ok_and(|device| !device.events.is_empty())
+    device(runtime, id).is_ok_and(|device| !device.events.is_empty()
+        || device.broker.as_ref().is_some_and(|b| b.queue.borrow().ready_index().is_some()))
 }
 
 fn collect_buffer(runtime: &mut Runtime, id: Word, handle: u32) {
@@ -753,10 +772,14 @@ fn collect_buffer(runtime: &mut Runtime, id: Word, handle: u32) {
         .buffers
         .get(&handle)
         .is_some_and(|buffer| !buffer.open)
-        && !device.framebuffers.values().any(|other| *other == handle)
+        && !device.framebuffers.values().any(|fb| fb.handle == handle)
     {
         if let Some(buffer) = device.buffers.remove(&handle) {
-            super::memfd::collect(runtime, buffer.memory);
+            if let Some(render) = &mut device.render {
+                render.release(handle);
+                runtime.readiness_changes |= crate::state::readiness::READY_OBJECT;
+            }
+            super::memfd::collect(runtime, buffer.view.memory);
         }
     }
 }
@@ -766,12 +789,31 @@ pub(super) fn release(runtime: &mut Runtime, file: LinuxFile) {
         Ok(device) => device
             .buffers
             .values()
-            .map(|buffer| buffer.memory)
+            .map(|buffer| buffer.view.memory)
             .collect(),
         Err(_) => return,
     };
+    let worker = device(runtime, file.resource).is_ok_and(|d| d.broker.is_some());
+    let pending = device(runtime, file.resource).ok()
+        .and_then(|d| d.commit.as_ref().map(|c| c.fence.clone()));
+    let cursor = device_mut(runtime, file.resource).ok().and_then(|d| {
+        d.cursor.take().map(|sprite| (d.session, d.current, sprite))
+    });
     super::eventfd::release(runtime, file);
+    if let Some((session, current, sprite)) = cursor {
+        if let Ok(d) = device_mut(runtime, file.resource) {
+            d.cursor = Some(sprite);
+        } else if current != 0 {
+            let _ = cursor::erase(runtime, session, &sprite);
+        }
+    }
     if runtime.poll_objects.get(file.resource).is_none() {
+        if let Some(fence) = pending {
+            atomic::signal_output(runtime, fence, EIO);
+        }
+        if worker {
+            runtime.readiness_changes |= crate::state::readiness::READY_DRM_SYNC;
+        }
         for memory in buffers {
             super::memfd::collect(runtime, memory);
         }

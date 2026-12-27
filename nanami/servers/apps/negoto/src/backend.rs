@@ -68,6 +68,9 @@ impl Backend {
         if config.graphics() {
             flags |= ALTER_CONTEXT_GRAPHICS;
         }
+        if config.render_only() {
+            flags |= ALTER_CONTEXT_RENDER_ONLY;
+        }
         if resolution.is_some() {
             flags |= ALTER_CONTEXT_FB_SIZE;
         }

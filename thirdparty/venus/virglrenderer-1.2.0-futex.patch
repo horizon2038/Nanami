@@ -1,0 +1,101 @@
+--- a/src/venus/vkr_ring.h
++++ b/src/venus/vkr_ring.h
+@@ -98,6 +98,7 @@
+    thrd_t thread;
+    bool prio_valid;
+    int prio;
++   bool shared_wait;
+    atomic_bool started;
+    atomic_bool pending_notify;
+    atomic_bool monitor;
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -6,6 +6,10 @@
+ #include "vkr_ring.h"
+
+ #include <stdio.h>
++#include <errno.h>
++#include <linux/futex.h>
++#include <sys/syscall.h>
++#include <unistd.h>
+ #include <sys/resource.h>
+ #include <time.h>
+
+@@ -79,6 +83,41 @@
+ vkr_ring_unset_status_bits(struct vkr_ring *ring, uint32_t mask)
+ {
+    atomic_fetch_and_explicit(ring->control.status, ~mask, memory_order_seq_cst);
++}
++
++/* Called with the ring mutex. Clearing IDLE before wake covers a
++ * concurrent stop or protocol notify between unlock and FUTEX_WAIT.
++ * The normal client wake is ordered after publishing the new tail.
++ */
++static void
++vkr_ring_wake_idle(struct vkr_ring *ring)
++{
++   if (ring->shared_wait) {
++      vkr_ring_unset_status_bits(ring, VK_RING_STATUS_IDLE_BIT_MESA);
++      syscall(SYS_futex, ring->control.status, FUTEX_WAKE, 1, NULL, NULL, 0);
++   }
++   /* Stop can also race a wait for a virtqueue sequence number. */
++   cnd_signal(&ring->cond);
++}
++
++static void
++vkr_ring_wait_idle(struct vkr_ring *ring)
++{
++   if (!ring->shared_wait) {
++      cnd_wait(&ring->cond, &ring->mutex);
++      return;
++   }
++   uint32_t status = atomic_load_explicit(ring->control.status, memory_order_seq_cst);
++   if (!(status & VK_RING_STATUS_IDLE_BIT_MESA))
++      return;
++   mtx_unlock(&ring->mutex);
++   long result = syscall(SYS_futex, ring->control.status, FUTEX_WAIT, status, NULL, NULL, 0);
++   int error = errno;
++   mtx_lock(&ring->mutex);
++   /* Return to the ordinary monitor after a permanent ABI error.
++    * The outer loop always rechecks started and the producer tail. */
++   if (result < 0 && error != EAGAIN && error != EINTR)
++      ring->shared_wait = false;
+ }
+
+ static void
+@@ -138,6 +177,8 @@
+    vkr_ring_init_dispatch(ring, ctx);
+
+    ring->idle_timeout = idle_timeout;
++   const char *shared = getenv("NANAMI_VENUS_FUTEX");
++   ring->shared_wait = shared && !strcmp(shared, "1");
+
+    if (mtx_init(&ring->mutex, mtx_plain) != thrd_success)
+       goto err_mtx_init;
+@@ -275,7 +316,7 @@
+
+          mtx_lock(&ring->mutex);
+          if (ring->started && !ring->pending_notify)
+-            cnd_wait(&ring->cond, &ring->mutex);
++            vkr_ring_wait_idle(ring);
+          vkr_ring_unset_status_bits(ring, VK_RING_STATUS_IDLE_BIT_MESA);
+          mtx_unlock(&ring->mutex);
+
+@@ -356,7 +397,7 @@
+    }
+    assert(ring->started);
+    ring->started = false;
+-   cnd_signal(&ring->cond);
++   vkr_ring_wake_idle(ring);
+    mtx_unlock(&ring->mutex);
+
+    thrd_join(ring->thread, NULL);
+@@ -369,7 +410,7 @@
+ {
+    mtx_lock(&ring->mutex);
+    ring->pending_notify = true;
+-   cnd_signal(&ring->cond);
++   vkr_ring_wake_idle(ring);
+    mtx_unlock(&ring->mutex);
+
+    {

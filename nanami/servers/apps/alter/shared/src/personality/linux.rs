@@ -42,6 +42,7 @@ mod statfs;
 mod sysv_shm;
 #[path = "linux/threads.rs"]
 mod threads;
+pub(crate) use threads::{start_thread, ThreadEntry};
 #[path = "linux/group_exit.rs"]
 mod group_exit;
 pub(crate) use group_exit::GroupExit;
@@ -69,6 +70,14 @@ use framebuffer::*;
 
 #[path = "linux/drm.rs"]
 mod drm;
+#[path = "linux/drm/refresh.rs"]
+mod drm_refresh;
+#[path = "linux/drm_sync.rs"]
+mod drm_sync;
+#[path = "linux/virtgpu.rs"]
+pub(crate) mod virtgpu;
+#[path = "linux/dma_buf.rs"]
+mod dma_buf;
 
 #[path = "linux/network_wait.rs"]
 mod network_wait;
@@ -104,6 +113,18 @@ mod guest_memory;
 mod guest_views;
 use guest_memory::*;
 
+pub(crate) fn read_guest_slice(
+    runtime: &Runtime, pid: Word, address: Word, bytes: &mut [u8],
+) -> Result<(), i32> {
+    copyin_bytes(runtime, pid, address, bytes)
+}
+
+pub(crate) fn write_guest_bytes(
+    runtime: &Runtime, pid: Word, address: Word, bytes: &[u8],
+) -> Result<(), i32> {
+    copyout_owned(runtime, pid, address, bytes)
+}
+
 #[path = "linux/network_packet.rs"]
 mod network_packet;
 use network_packet::*;
@@ -128,7 +149,7 @@ mod flock;
 #[path = "linux/record_lock.rs"]
 mod record_lock;
 #[path = "linux/futex.rs"]
-mod futex;
+pub(crate) mod futex;
 #[path = "linux/io_uring.rs"]
 mod io_uring;
 #[path = "linux/memfd.rs"]
@@ -162,7 +183,7 @@ use directory::sys_getdents64;
 mod console;
 
 #[path = "linux/virtual_files.rs"]
-mod virtual_files;
+pub(crate) mod virtual_files;
 use virtual_files::*;
 #[path = "linux/proc_meminfo.rs"]
 mod proc_meminfo;
@@ -176,6 +197,8 @@ mod proc_net;
 
 #[path = "linux/procfs.rs"]
 mod procfs;
+#[path = "linux/fdinfo.rs"]
+mod fdinfo;
 
 #[path = "linux/resolver.rs"]
 mod resolver;
@@ -202,6 +225,7 @@ mod truncate;
 
 #[path = "linux/graphics_session.rs"]
 mod graphics_session;
+pub(crate) use graphics_session::render_enabled;
 use graphics_session::*;
 
 #[path = "linux/framebuffer_info.rs"]
@@ -225,7 +249,7 @@ mod exec_error;
 use exec_error::ExecError;
 
 #[path = "linux/metadata.rs"]
-mod metadata;
+pub(crate) mod metadata;
 #[path = "linux/stat.rs"]
 mod stat;
 use metadata::*;
@@ -376,7 +400,7 @@ mod pidfd;
 #[path = "linux/priority.rs"]
 mod priority;
 #[path = "linux/drm_surface.rs"]
-mod drm_surface;
+pub(crate) mod drm_surface;
 #[path = "linux/deferred_mmap.rs"]
 pub mod deferred_mmap;
 #[path = "linux/fault_peer.rs"]
@@ -845,6 +869,45 @@ pub fn dispatch_syscall(
             context.args[4],
         ),
         SYS_BRK => sys_brk(runtime, native_pid, context.args[0]),
+        SYS_IOCTL if drm::is_display_request(context.args[1]) => {
+            let fd = context.args[0];
+            let address = context.args[2];
+            let result = runtime.linux_file(native_pid, fd).ok_or(EBADF)
+                .and_then(|file| drm::submit_display(runtime, native_pid, file, context.args[1], address));
+            match result {
+                Ok(None) => Ok(0),
+                Ok(Some(plan)) => match drm_sync::wait_commit(runtime, native_pid, context, plan) {
+                    Ok(None) => return EmulationAction::Park,
+                    Ok(Some(value)) => Ok(value),
+                    Err(errno) => Err(errno),
+                },
+                Err(errno) => Err(errno),
+            }
+        }
+        SYS_IOCTL if context.args[1] as u32 == drm_refresh::WAIT_VBLANK => {
+            match drm::wait_vblank(runtime, native_pid, context.args[0], context.args[2]) {
+                Ok(None) => Ok(0),
+                Ok(Some(deadline)) => match poll_wait::park_vblank(runtime, native_pid, context, deadline) {
+                    Ok(()) => return EmulationAction::Park,
+                    Err(errno) => Err(errno),
+                },
+                Err(errno) => Err(errno),
+            }
+        }
+        SYS_IOCTL if virtgpu::is_request(runtime, native_pid, &context) => {
+            match virtgpu::ioctl(runtime, native_pid, context) {
+                Ok(None) => return EmulationAction::Park,
+                Ok(Some(value)) => Ok(value),
+                Err(errno) => Err(errno),
+            }
+        }
+        SYS_IOCTL if drm_sync::is_request(context.args[1]) => {
+            match drm_sync::ioctl(runtime, native_pid, context) {
+                Ok(None) => return EmulationAction::Park,
+                Ok(Some(value)) => Ok(value),
+                Err(errno) => Err(errno),
+            }
+        }
         SYS_IOCTL => sys_ioctl(
             runtime,
             native_pid,
@@ -1190,13 +1253,17 @@ pub fn dispatch_syscall(
             .process_session(native_pid, context.args[0])
             .map_err(job_control::errno),
         SYS_KILL => {
-            let result = sys_kill(runtime, native_pid, context.args[0], context.args[1]);
-            if context.args[1] != 0
+            // Linux pid_t and int are 32 bits. libc can leave the upper
+            // register half clear even for a negative process group.
+            let target = context.args[0] as i32 as Word;
+            let signal = context.args[1] as u32 as Word;
+            let result = sys_kill(runtime, native_pid, target, signal);
+            if signal != 0
                 && runtime
                     .managed_process(native_pid)
                     .is_none_or(|process| process.exited)
             {
-                return EmulationAction::Exit(128 + context.args[1]);
+                return EmulationAction::Exit(128 + signal);
             }
             result
         }
@@ -1207,6 +1274,13 @@ pub fn dispatch_syscall(
             // An explicit yield here would yield Alter, not the trapped thread.
             Ok(0)
         }
+        SYS_SCHED_SETAFFINITY => sys_sched_setaffinity(
+            runtime,
+            native_pid,
+            context.args[0],
+            context.args[1],
+            context.args[2],
+        ),
         SYS_SCHED_GETAFFINITY => sys_sched_getaffinity(
             runtime,
             native_pid,

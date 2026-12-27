@@ -167,7 +167,7 @@ pub(super) fn sys_execve(
     close_cloexec_files(runtime, pid);
     runtime.tasks.remove(pid);
     super::sysv_shm::leaving_vm(runtime, pid);
-    super::memfd::forget_process(runtime, pid);
+    super::memfd::forget_replaced_vm(runtime, pid);
     if !runtime.detach_exec_mappings(pid) {
         return Err(ExecError::ImageReplaced);
     }

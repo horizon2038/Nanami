@@ -48,6 +48,7 @@ pub(super) fn arm_clock_timer(runtime: &mut Runtime) -> Result<(), i32> {
         .chain(runtime.deferred_mmap.deadline)
         .chain(file_io_deadline)
         .chain(runtime.poll_objects.timer_deadline())
+        .chain(runtime.poll_objects.render_timelines.iter().map(|t| t.deadline))
         .chain(super::futex::next_deadline(runtime))
         .min();
     if runtime.clock_deadline != deadline {
@@ -100,7 +101,8 @@ pub fn handle_timer_notification(runtime: &mut Runtime, identifier: Word) {
     #[cfg(target_os = "none")]
     super::queued_io::watchdog(runtime);
     super::posix_timers::expire(runtime);
-    runtime.poll_objects.expire_timers(runtime.monotonic_ticks);
+    super::virtgpu::driver::poll_timelines(runtime);
+    let drm_ready = runtime.poll_objects.expire_timers(runtime.monotonic_ticks);
     super::futex::pump(runtime);
     super::signals_runtime::pump(runtime, 0);
     for index in 0..runtime.managed.len() {
@@ -129,7 +131,11 @@ pub fn handle_timer_notification(runtime: &mut Runtime, identifier: Word) {
             let _ = a9n_abi::arch::process_control_block::resume(pcb);
         }
     }
-    super::wake_readiness_waiters(runtime, crate::state::readiness::READY_TIMER);
+    let mut sources = crate::state::readiness::READY_TIMER;
+    if drm_ready {
+        sources |= crate::state::readiness::READY_OBJECT;
+    }
+    super::wake_readiness_waiters(runtime, sources);
     if let Err(errno) = arm_clock_timer(runtime) {
         nanami_runtime::println!("[alter/linux] timer alarm failed errno={}", errno);
     }

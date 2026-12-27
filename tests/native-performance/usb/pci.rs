@@ -363,3 +363,20 @@ fn truncated_msi_never_programs_a_message_or_masks_intx() {
     assert_eq!(msi.enable_single(0xfee0_3000, 0x46), Err(RequestError::InvalidArgument));
     PCI.with_borrow(|state| assert!(state.writes.is_empty()));
 }
+
+#[test]
+fn read_only_msi_probe_refuses_existing_delivery_and_ambiguous_routes() {
+    for (cap, next) in [(0x0001_0005, 0), (0x11, 0), (0x5805, 5), (0x5805, 0x11), (0x4805, 0)] {
+        PCI.with_borrow_mut(|state| {
+            *state = FakePci::default();
+            state.config[0x34 / 4] = 0x48;
+            state.config[0x48 / 4] = cap;
+            state.config[0x58 / 4] = next;
+        });
+        assert!(pci_client::inactive_msi(16, pci::Address::new(0, 6, 0)).is_err());
+        PCI.with_borrow(|state| assert!(state.writes.is_empty()));
+    }
+    PCI.with_borrow_mut(|state| state.config[0x48 / 4] = 0x0080_0005);
+    assert!(pci_client::inactive_msi(16, pci::Address::new(0, 6, 0)).unwrap().is_some());
+    PCI.with_borrow(|state| assert!(state.writes.is_empty()));
+}

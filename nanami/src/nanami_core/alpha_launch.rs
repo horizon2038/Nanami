@@ -29,7 +29,6 @@ pub const LARGE_TEMP: usize = TEMP + LARGE_PAGE;
 const ARCHIVE: usize = 0x2000_0000;
 const CONFIGURATION: usize = 0x2400_0000;
 const MAX_IMAGE: usize = 64 * 1024 * 1024;
-const MAX_INPUT: usize = 16 * 1024 * 1024;
 
 pub struct Inputs<'a> {
     pub image: &'a [u8],
@@ -399,7 +398,7 @@ pub fn prepare(
         }
     }
     if source.capabilities.root_radix != ROOT_RADIX
-        || input.archive.len() > MAX_INPUT
+        || input.archive.len() > CONFIGURATION - ARCHIVE
         || input.configuration.len() > 65536
     {
         return invalid();
@@ -450,6 +449,17 @@ pub fn prepare(
         || stack < begin + 32
         || (begin..end).contains(&TEMP)
     {
+        return invalid();
+    }
+
+    // A large Frame still advances the logical slot cursor by 512 pages.
+    // Account for all three mappings before consuming any Generic. The
+    // archive has its own VA window, but shares the frame node with the
+    // ELF and boot configuration. Rounding is per input, including tails.
+    let frames = (end - begin) / PAGE
+        + input.archive.len().div_ceil(PAGE)
+        + input.configuration.len().div_ceil(PAGE);
+    if frames > 1 << FRAME_RADIX {
         return invalid();
     }
 

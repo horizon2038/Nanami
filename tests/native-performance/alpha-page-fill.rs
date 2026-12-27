@@ -666,7 +666,7 @@ fn large_immutable_elf_metadata_work() {
 }
 
 #[test]
-fn immutable_metadata_refills_once_per_prefix_page_across_table_switches() {
+fn immutable_metadata_refills_once_per_cached_page_across_table_switches() {
     use elf_loader::{ElfReader, staging::Window};
     let mut scratch = [0xa5; 97];
     let mut storage = [0; 32];
@@ -678,14 +678,17 @@ fn immutable_metadata_refills_once_per_prefix_page_across_table_switches() {
             out.copy_from_slice(&expected[offset..offset + out.len()]);
             Ok(())
         }).unwrap();
+        // The first page and the final two (including the partial page)
+        // are cached. Reads across either edge use the sliding window.
         for &(offset, length) in &[(0, 5), (70, 7), (2, 4), (31, 8), (66, 5), (96, 1),
-                                    (96, 2), (99, 1), (120, 13), (0, 4), (133, 0)] {
+                                    (96, 2), (99, 1), (120, 13), (0, 4), (133, 0),
+                                    (128, 5), (95, 5), (0, 8), (123, 10)] {
             assert_eq!(window.read(offset, length).unwrap(), &expected[offset..offset + length]);
         }
         assert!(window.read(120, 14).is_err());
         assert!(window.read(0, 33).is_err());
         assert!(window.read(usize::MAX, 1).is_err());
-        assert_eq!(copied, [(0,32),(64,32),(32,32),(96,1),(96,32),(120,13)]);
+        assert_eq!(copied, [(0,32),(70,32),(31,32),(66,32),(96,32),(128,5),(95,32)]);
     }
 }
 
@@ -728,6 +731,33 @@ fn windowed_parser_matches_direct_reader_across_prefix_boundaries() {
                 }
                 (Err(a), Err(b)) => assert_eq!(a as usize, b as usize),
                 _ => panic!("metadata mismatch at length {length} with {capacity} cached bytes"),
+            }
+        }
+    }
+}
+
+#[test]
+fn windowed_metadata_never_aliases_the_head_and_tail() {
+    use elf_loader::{ElfReader, staging::Window};
+    let expected: Vec<_> = (0..277usize).map(|i| i.wrapping_mul(47) as u8).collect();
+    for page in [1, 7, 32, 33] {
+        let mut sliding = vec![0; page];
+        for capacity in [0, 1, page, 2 * page - 1, 2 * page, 3 * page + 1, 256, 512] {
+            let mut scratch = vec![0x42; capacity];
+            for size in [0, page, page * 3 + 1, 176, 277] {
+                let mut source = Window::new(&mut sliding, size, &mut scratch, |pos, out| {
+                    assert!(pos + out.len() <= size);
+                    out.copy_from_slice(&expected[pos..pos + out.len()]);
+                    Ok(())
+                }).unwrap();
+                for i in 0..=size {
+                    for length in [0, 1, page / 2, page] {
+                        let offset = if i % 2 == 0 { i / 2 } else { size - i / 2 };
+                        let got = source.read(offset, length);
+                        if offset + length > size { assert!(got.is_err()); }
+                        else { assert_eq!(got.unwrap(), &expected[offset..offset + length]); }
+                    }
+                }
             }
         }
     }

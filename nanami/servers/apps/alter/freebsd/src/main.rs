@@ -166,6 +166,16 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
                     },
                     FaultAction::Park => ReplyAction::DropReply,
                     FaultAction::Terminate { pid, status } => {
+                        if let Some(task) = runtime.managed_process(pid) {
+                            if status != 0 || task.trace_enabled || task.diagnostics_enabled {
+                                let name = core::str::from_utf8(&task.image_name[..task.image_name_len])
+                                    .unwrap_or("<invalid>");
+                                nanami_runtime::println!(
+                                    "[alter/freebsd] exit pid={} syscall={} status={} tgid={} image={:?}",
+                                    pid, fault_address, status, task.tgid, name
+                                );
+                            }
+                        }
                         linux::close_process_files(&mut runtime, pid);
                         runtime.mark_process_exited(pid, status);
                         notify_terminal_process_exit(&mut runtime, pid, status);

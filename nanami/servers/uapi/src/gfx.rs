@@ -28,3 +28,6 @@ pub const DISPLAY_PROFILE_STOP: Word = 1;
 pub const DISPLAY_PROFILE_TRANSFER: Word = 2;
 pub const DISPLAY_PROFILE_LATCH: Word = 3;
 pub const DISPLAY_PROFILE_SLEEP: Word = 4;
+
+/// The selected display supports versioned, fixed-mode image transactions.
+pub const DISPLAY_CAP_TRANSACTIONS: Word = 1 << 7;

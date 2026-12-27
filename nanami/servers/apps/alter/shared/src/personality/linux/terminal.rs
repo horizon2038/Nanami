@@ -269,7 +269,26 @@ pub(super) fn sys_ioctl(
             }
             return sys_evdev_ioctl(runtime, pid, file, request, argument);
         }
-        LinuxFileKind::Drm => return super::drm::ioctl(runtime, pid, file, request, argument),
+        LinuxFileKind::VirtualFile if file.resource == super::VirtualNode::DevUdmaBuf.id() => {
+            if request != 0x4018_7542 { return Err(ENOTTY); } // UDMABUF_CREATE
+            let mut data = [0; 24];
+            super::copyin_bytes(runtime, pid, argument, &mut data)?;
+            return super::dma_buf::create(runtime, pid, &data);
+        }
+        LinuxFileKind::DmaBuf => {
+            if request != 0x4008_6200 { return Err(ENOTTY); } // DMA_BUF_IOCTL_SYNC
+            let mut data = [0; 8];
+            super::copyin_bytes(runtime, pid, argument, &mut data)?;
+            return super::dma_buf::sync(runtime, file, u64::from_le_bytes(data));
+        }
+        LinuxFileKind::Drm => {
+            // DRM_CLOEXEC expands to the calling libc's O_CLOEXEC.
+            let cloexec = match runtime.managed_process(pid).ok_or(EBADF)?.personality {
+                crate::state::OsPersonality::Linux => super::LINUX_O_CLOEXEC,
+                crate::state::OsPersonality::FreeBsd => crate::personality::freebsd::FREEBSD_O_CLOEXEC,
+            };
+            return super::drm::ioctl(runtime, pid, file, request, argument, cloexec);
+        }
         LinuxFileKind::Framebuffer => {
             return sys_framebuffer_ioctl(runtime, pid, file, request, argument);
         }

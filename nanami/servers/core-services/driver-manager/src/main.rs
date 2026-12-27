@@ -68,13 +68,16 @@ fn start_optional(image: &str) {
 fn handle_request(request: ServiceRequest, state: &mut DriverState) -> (Word, Word, Word) {
     match request.code {
         nanami_client::device::DEVICE_MANAGER_REQUEST_DISPLAY_PROBE => {
-            let status = match state.display.report(request.identifier, request.arg0) {
+            let status = match state.display.report(request.identifier, request.arg0, request.arg1) {
                 Ok(()) => nanami_runtime::OS_RESPONSE_OK,
                 Err(RequestError::InvalidArgument) => nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT,
                 Err(RequestError::Status(status)) => status,
                 Err(_) => nanami_runtime::OS_RESPONSE_FATAL,
             };
             (status, 0, 0)
+        }
+        nanami_client::device::DEVICE_MANAGER_REQUEST_DISPLAY_FAILURE => {
+            (nanami_runtime::OS_RESPONSE_OK, state.display.failure(), 0)
         }
         nanami_client::device::DEVICE_MANAGER_REQUEST_USB_PCI_ROUTE
         | nanami_client::device::DEVICE_MANAGER_REQUEST_USB_IRQ_REPORT => {

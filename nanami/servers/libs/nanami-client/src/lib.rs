@@ -7,6 +7,8 @@ pub mod exec;
 pub mod firmware;
 pub mod gfx;
 pub mod gpu;
+#[path = "gpu/wait.rs"]
+mod gpu_wait;
 pub mod input;
 pub mod net;
 pub mod pci;

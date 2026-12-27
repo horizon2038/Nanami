@@ -1,6 +1,8 @@
 //! Real DRM ioctl/ownership/event handlers; native memory/graphics IPC mocked.
 #![allow(dead_code, private_interfaces)]
 extern crate alloc;
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/drm/refresh.rs"]
+mod drm_refresh;
 extern crate self as nanami_runtime;
 type Word = usize;
 const LINUX_FD_MAX: usize = 64;
@@ -43,6 +45,8 @@ enum LinuxFileKind {
     Terminal,
     MemoryFile,
     Drm,
+    DmaBuf,
+    DrmFence,
 }
 #[derive(Clone, Copy)]
 struct LinuxFile {
@@ -66,6 +70,7 @@ mod state {
     pub const LINUX_FD_MAX: usize = super::LINUX_FD_MAX;
     pub mod readiness {
         pub const READY_OBJECT: usize = 1;
+        pub const READY_DRM_SYNC: usize = 32768;
     }
 }
 #[derive(Clone, Copy)]
@@ -81,6 +86,8 @@ struct Runtime {
     scope_tick: u64,
     page_fail_at: Option<usize>,
     damage_error: bool,
+    alarm_error: bool,
+    reject_output: bool,
     page_calls: usize,
     damage: std::cell::RefCell<Vec<[usize; 4]>>,
     poll_objects: poll_objects::Objects,
@@ -99,6 +106,8 @@ fn runtime() -> Runtime {
         scope_tick: 0,
         page_fail_at: None,
         damage_error: false,
+        alarm_error: false,
+        reject_output: false,
         page_calls: 0,
         damage: Default::default(),
         poll_objects: poll_objects::Objects::new(),
@@ -113,14 +122,14 @@ fn runtime() -> Runtime {
 fn ensure_graphics_session(_: &mut Runtime, _: Word) -> Result<Word, i32> {
     Ok(1)
 }
-fn graphics_session(_: &Runtime, id: Word) -> Result<Session, i32> {
+fn graphics_session(runtime: &Runtime, id: Word) -> Result<Session, i32> {
     if id != 1 {
         return Err(ENODEV);
     }
     Ok(Session {
-        width: 64,
-        height: 48,
-        framebuffer_bytes: 64 * 48 * 4,
+        width: if runtime.framebuffer.is_empty() { 0 } else { 64 },
+        height: if runtime.framebuffer.is_empty() { 0 } else { 48 },
+        framebuffer_bytes: runtime.framebuffer.len(),
     })
 }
 fn ensure_framebuffer_mapping(
@@ -136,13 +145,16 @@ fn notify_graphics_session(_: Session) -> Result<(), i32> {
 }
 mod drm_surface {
     use super::*;
-    pub(super) fn ensure(runtime: &mut Runtime, id: Word) -> Result<Word, i32> {
+    pub(super) fn ensure(runtime: &mut Runtime, id: Word, _: impl Iterator<Item=[Word; 4]>) -> Result<Word, i32> {
         ensure_framebuffer_mapping(runtime, 1, id, 3)
     }
-    pub(super) fn damage(runtime: &Runtime, _: Word, x: Word, y: Word, width: Word, height: Word) -> Result<(), i32> {
-        runtime.damage.borrow_mut().push([x, y, width, height]);
+    pub(super) fn damage(runtime: &Runtime, _: Word, areas: impl Iterator<Item = [Word; 4]>) -> Result<(), i32> {
+        runtime.damage.borrow_mut().extend(areas.map(|[x, y, r, b]| [x, y, r - x, b - y]));
         if runtime.damage_error { Err(EIO) } else { Ok(()) }
     }
+}
+fn arm_clock_timer(runtime: &mut Runtime) -> Result<(), i32> {
+    if runtime.alarm_error { Err(EIO) } else { Ok(()) }
 }
 fn refresh_clock(_: &mut Runtime) -> Result<(), i32> {
     Ok(())
@@ -165,6 +177,7 @@ fn copyin_bytes(runtime: &Runtime, pid: Word, from: Word, output: &mut [u8]) -> 
     copyin_into(runtime, pid, from, output.as_mut_ptr() as Word, output.len())
 }
 fn copyout_owned(runtime: &Runtime, pid: Word, to: Word, input: &[u8]) -> Result<(), i32> {
+    if runtime.reject_output { return Err(EFAULT); }
     copyin_into(runtime, pid, input.as_ptr() as Word, to, input.len())
 }
 fn request_process_memory_copy_within(
@@ -188,8 +201,16 @@ fn request_process_memory_write_checked(
 ) -> Result<Word, ()> {
     request_process_memory_copy_within(0, from, to, bytes)
 }
+mod drm_sync {
+    pub(super) fn signal_time(r: &mut super::Runtime) -> u64 {
+        (r.monotonic_ticks * 1_000_000_000 / r.monotonic_tick_hz) as u64
+    }
+}
 mod eventfd {
     use super::*;
+    pub(super) fn refresh_sync_events(_: &mut Runtime) {
+        panic!("use the linux-readiness suite for syncobj registrations");
+    }
     pub(super) fn allocate(
         runtime: &mut Runtime,
         _: Word,
@@ -217,8 +238,28 @@ mod eventfd {
         }
     }
 }
+impl Runtime {
+    fn linux_file(&self, _: Word, fd: Word) -> Option<LinuxFile> {
+        self.files.get(fd).copied().filter(|file| file.kind != LinuxFileKind::Empty)
+    }
+}
+mod descriptors {
+    use super::*;
+    pub(super) fn close_linux_fd(r: &mut Runtime, pid: Word, fd: Word) -> Result<(), i32> {
+        let file = r.linux_file(pid, fd).ok_or(EBADF)?;
+        r.files[fd] = LinuxFile::EMPTY;
+        dma_buf::release(r, file);
+        Ok(())
+    }
+}
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/dma_buf.rs"]
+mod dma_buf;
+
 mod memfd {
     use super::*;
+    pub(super) fn export_size(_: &Runtime, _: LinuxFile) -> Result<Word, i32> {
+        unreachable!()
+    }
     pub(super) fn map(
         runtime: &mut Runtime,
         pid: Word,
@@ -270,7 +311,8 @@ mod memfd {
     }
     pub(super) fn collect(runtime: &mut Runtime, id: Word) {
         if runtime.poll_objects.iter().any(|(_, object)| {
-            matches!(object, poll_objects::Object::Drm(device) if device.buffers.values().any(|buffer| buffer.memory == id))
+            matches!(object, poll_objects::Object::Drm(device) if device.buffers.values().any(|buffer| buffer.view.memory == id))
+                || matches!(object, poll_objects::Object::DmaBuf(view) if view.memory == id)
         }) { return; }
         if matches!(runtime.poll_objects.get(id), Some(poll_objects::Object::Memory(memory)) if !memory.maps.is_empty())
         {
@@ -294,12 +336,18 @@ fn ioctl(
         0x1e | 0x1f => 0,
         _ => 3,
     };
+    let request = (direction << 30) | (data.len() << 16) | (0x64 << 8) | number;
+    if drm::is_display_request(request) {
+        return drm::submit_display(runtime, 1, file, request, data.as_ptr() as Word)
+            .and_then(|pending| if pending.is_none() { Ok(0) } else { Err(EBUSY) });
+    }
     drm::ioctl(
         runtime,
         1,
         file,
-        (direction << 30) | (data.len() << 16) | (0x64 << 8) | number,
+        request,
         data.as_mut_ptr() as Word,
+        LINUX_O_CLOEXEC,
     )
 }
 fn put(data: &mut [u8], offset: usize, value: u32) {
@@ -314,6 +362,34 @@ fn put64(data: &mut [u8], offset: usize, value: usize) {
 fn open(runtime: &mut Runtime) -> LinuxFile {
     let fd = drm::open(runtime, 1, 0).unwrap();
     runtime.files[fd]
+}
+#[test]
+fn headless_render_discovery_does_not_grant_display_access() {
+    let mut r = runtime();
+    r.framebuffer = Box::default();
+    let card = open(&mut r);
+    assert_eq!(ioctl(&mut r, card, 0xa0, &mut [0; 64]), Err(ENODEV));
+    assert_eq!(ioctl(&mut r, card, 0xa2, &mut [0; 104]), Err(ENODEV));
+    let render = open(&mut r);
+    let Some(poll_objects::Object::Drm(node)) = r.poll_objects.get_mut(render.resource) else {
+        unreachable!()
+    };
+    node.render = Some(Box::new(poll_objects::virtgpu::Render {
+        broker: Default::default(),
+        driver: None,
+        context: 0,
+        rings: 0,
+        resources: Default::default(),
+        lost: Default::default(),
+    }));
+    let mut version = [0; 64];
+    let mut name = [0u8; 10];
+    put64(&mut version, 16, name.len());
+    put64(&mut version, 24, name.as_mut_ptr() as usize);
+    assert_eq!(ioctl(&mut r, render, 0x00, &mut version), Ok(0));
+    assert_eq!(&name, b"virtio_gpu");
+    assert_eq!(ioctl(&mut r, render, 0xa0, &mut [0; 64]), Err(EACCES));
+    assert_eq!(ioctl(&mut r, render, 0xa2, &mut [0; 104]), Err(EACCES));
 }
 fn buffer(runtime: &mut Runtime, file: LinuxFile) -> (u32, u32, usize) {
     let mut data = [0; 32];
@@ -514,7 +590,7 @@ fn drm_profile_keeps_separate_small_clips_and_rejects_bad_damage_before_counting
     assert_eq!(ioctl(&mut runtime, file, 0xb1, &mut dirty), Ok(0));
     let expected = *runtime.syscall_scope.graphics_totals();
     assert_eq!((expected.regions, expected.full_regions, expected.pixels), (2, 0, 2));
-    assert_eq!((expected.copied_bytes, expected.page_queries, expected.publishes), (8, 2, 2));
+    assert_eq!((expected.copied_bytes, expected.page_queries, expected.publishes), (8, 2, 1));
     clips[1][2] = 65;
     assert_eq!(ioctl(&mut runtime, file, 0xb1, &mut dirty), Err(EINVAL));
     assert_eq!(*runtime.syscall_scope.graphics_totals(), expected);
@@ -638,24 +714,30 @@ fn getfb_creates_fresh_handles_after_the_original_is_closed() {
         poll_objects::Object::Drm(device) => device,
         _ => panic!("not a DRM description"),
     };
-    assert_eq!(data.buffers[&first].memory, data.buffers[&second].memory);
+    assert_eq!(data.buffers[&first].view, data.buffers[&second].view);
     assert!(drm::map(&mut runtime, 1, 0, 4096, 3, 1, file, first as usize * 4096).is_ok());
 }
 #[test]
 fn unsupported_capabilities_invalid_encodings_and_limits_are_explicit() {
     let mut runtime = runtime();
     let file = open(&mut runtime);
-    for (cap, expected) in [(1, 1), (3, 24), (4, 1), (5, 0), (0x10, 0)] {
+    for (cap, expected) in [(1, 1), (3, 24), (4, 1), (5, 3), (0x10, 0)] {
         let mut data = [0; 16];
         put64(&mut data, 0, cap);
         assert_eq!(ioctl(&mut runtime, file, 0x0c, &mut data), Ok(0));
         assert_eq!(get(&data, 8), expected);
     }
+    for cursor in [8, 9] {
+        let mut data = [0; 16];
+        put64(&mut data, 0, cursor);
+        assert_eq!(ioctl(&mut runtime, file, 0x0c, &mut data), Ok(0));
+        assert_eq!(get(&data, 8), 64);
+    }
     let mut cap = [0; 16];
-    put64(&mut cap, 0, 3);
+    put64(&mut cap, 0, 4);
     put64(&mut cap, 8, 1);
     assert_eq!(ioctl(&mut runtime, file, 0x0d, &mut cap), Err(EOPNOTSUPP));
-    assert_eq!(drm::ioctl(&mut runtime, 1, file, 0x64b2, 0), Err(ENOTTY));
+    assert_eq!(drm::ioctl(&mut runtime, 1, file, 0x64b2, 0, LINUX_O_CLOEXEC), Err(ENOTTY));
     let mut data = [0; 32];
     put(&mut data, 0, u32::MAX);
     put(&mut data, 4, u32::MAX);
@@ -669,3 +751,96 @@ fn unsupported_capabilities_invalid_encodings_and_limits_are_explicit() {
     put(&mut data, 4, 64);
     assert_eq!(ioctl(&mut runtime, file, 0xb2, &mut data), Err(ENOMEM));
 }
+
+#[test]
+fn prime_reimport_keeps_a_range_alive_and_returns_a_local_handle() {
+    let mut r = runtime();
+    let receiver = open(&mut r);
+    let donor = open(&mut r);
+    let (handle, pitch, bytes) = buffer(&mut r, donor);
+    let (occupied, _, _) = buffer(&mut r, receiver);
+    let mut request = [0; 12];
+    put(&mut request, 0, handle);
+    put(&mut request, 4, (LINUX_O_RDWR | LINUX_O_CLOEXEC) as u32);
+    ioctl(&mut r, donor, 0x2d, &mut request).unwrap();
+    let fd = get(&request, 8) as Word;
+    let view = dma_buf::view(&r, r.files[fd]).unwrap();
+    assert_eq!((view.offset, view.bytes, view.writable), (0, bytes, true));
+    r.files[1] = LinuxFile::EMPTY;
+    drm::release(&mut r, donor);
+    assert!(r.poll_objects.get(view.memory).is_some());
+    put(&mut request, 4, 0);
+    ioctl(&mut r, receiver, 0x2e, &mut request).unwrap();
+    let imported = get(&request, 0);
+    assert_ne!(imported, occupied);
+    put(&mut request, 0, 0);
+    ioctl(&mut r, receiver, 0x2e, &mut request).unwrap();
+    assert_eq!(get(&request, 0), imported);
+    descriptors::close_linux_fd(&mut r, 1, fd).unwrap();
+    let framebuffer = fb(&mut r, receiver, imported, pitch);
+    ioctl(&mut r, receiver, 0xb4, &mut imported.to_le_bytes()).unwrap();
+    assert!(r.poll_objects.get(view.memory).is_some());
+    ioctl(&mut r, receiver, 0xaf, &mut framebuffer.to_le_bytes()).unwrap();
+    assert!(r.poll_objects.get(view.memory).is_none());
+}
+
+#[test]
+fn prime_readonly_reimport_cannot_recover_write_access() {
+    let mut r = runtime();
+    let file = open(&mut r);
+    let (handle, _, bytes) = buffer(&mut r, file);
+    let mut request = [0; 12];
+    put(&mut request, 0, handle);
+    put(&mut request, 4, 1);
+    assert_eq!(ioctl(&mut r, file, 0x2d, &mut request), Err(EINVAL));
+    put(&mut request, 4, 0);
+    ioctl(&mut r, file, 0x2d, &mut request).unwrap();
+    ioctl(&mut r, file, 0x2e, &mut request).unwrap();
+    let alias = get(&request, 0);
+    assert_ne!(alias, handle);
+    let token = alias as usize * LINUX_PAGE_SIZE;
+    assert_eq!(drm::map(&mut r, 1, 0, bytes, 3, 1, file, token), Err(EACCES));
+    assert!(drm::map(&mut r, 1, 0, bytes, 1, 1, file, token).is_ok());
+    put(&mut request, 4, LINUX_O_RDWR as u32);
+    assert_eq!(ioctl(&mut r, file, 0x2d, &mut request), Err(EACCES));
+    assert_eq!(ioctl(&mut r, file, 0x2e, &mut request), Err(EINVAL));
+    put(&mut request, 4, 0);
+    put(&mut request, 8, 0);
+    assert_eq!(ioctl(&mut r, file, 0x2e, &mut request), Err(EBADF));
+}
+
+#[test]
+fn addfb2_rejects_out_of_view_pixels_and_wrapped_geometry() {
+    let mut r = runtime();
+    let file = open(&mut r);
+    let (handle, pitch, _) = buffer(&mut r, file);
+    let mut data = [0; 104];
+    for (offset, value) in [(4, 64), (8, 48), (12, u32::from_le_bytes(*b"XR24")),
+                            (20, handle), (36, pitch)] {
+        put(&mut data, offset, value);
+    }
+    for (offset, value) in [(4, 0), (8, 0), (4, u32::MAX), (8, u32::MAX),
+                            (36, 252), (36, 257), (52, 4), (52, u32::MAX), (56, 1)] {
+        let mut invalid = data;
+        put(&mut invalid, offset, value);
+        assert_eq!(ioctl(&mut r, file, 0xb8, &mut invalid), Err(EINVAL));
+    }
+    put(&mut data, 8, 47);
+    put(&mut data, 52, pitch);
+    assert_eq!(ioctl(&mut r, file, 0xb8, &mut data), Ok(0));
+}
+
+#[path = "linux-drm-cursor.rs"]
+mod cursor;
+#[path = "linux-drm-legacy.rs"]
+mod legacy;
+#[path = "linux-drm-atomic.rs"]
+mod atomic;
+
+#[path = "linux-drm-sequence.rs"]
+mod sequence;
+
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/freebsd/drm.rs"]
+mod freebsd_drm;
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/freebsd/pci.rs"]
+mod freebsd_pci;

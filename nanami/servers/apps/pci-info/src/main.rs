@@ -57,6 +57,10 @@ fn list(out: &mut output::Output, options: &listing::Options) -> Result<(), Requ
             let command_status = pci::read(port, device.address, 4, 4)?;
             listing::write_details(out, device, interface, command_status)
                 .map_err(|_| RequestError::Transport)?;
+            if device.class >> 16 == 3 {
+                listing::write_remapping(out, pci::remapping(port, device.address).ok())
+                    .map_err(|_| RequestError::Transport)?;
+            }
         }
         out.flush()?;
         index += 1;

@@ -7,7 +7,9 @@ mod stack;
 use stack::prepare_initial_stack;
 
 use super::context::RootfsContext;
-use super::framebuffer_size::{FramebufferSize, ALTER_LAUNCH_FLAG_FB_SIZE};
+use super::framebuffer_size::{
+    FramebufferSize, ALTER_LAUNCH_FLAG_FB_SIZE, ALTER_LAUNCH_FLAG_RENDER_ONLY,
+};
 use crate::abi::*;
 use crate::arch::PLATFORM_NUL;
 use crate::elf::ElfMetadata;
@@ -18,7 +20,6 @@ use crate::state::{OsPersonality, ReplyAction, Runtime};
 
 struct PreparedContext {
     rootfs: RootfsContext,
-    graphics: bool,
     cwd: [u8; crate::state::LINUX_CWD_MAX],
     cwd_len: usize,
     executable_offset: usize,
@@ -30,6 +31,8 @@ pub struct LaunchInfo {
     pub image_name_len: usize,
     context: Option<PreparedContext>,
     mode: ExecutionMode,
+    graphics: bool,
+    render_only: bool,
     framebuffer_size: FramebufferSize,
     argc: usize,
     envc: usize,
@@ -45,6 +48,8 @@ impl LaunchInfo {
         image_name_len: 0,
         context: None,
         mode: ExecutionMode::Isolated,
+        graphics: false,
+        render_only: false,
         framebuffer_size: FramebufferSize::DEFAULT,
         argc: 0,
         envc: 0,
@@ -84,11 +89,16 @@ pub fn handle_prepare_context(runtime: &mut Runtime, request: ServiceRequest) ->
             + input.root.len()
             + input.cwd.len()
             + input.executable.len();
-        let launch_flags = ExecutionMode::from_flags(input.flags).flags() | if input.flags & ALTER_CONTEXT_FB_SIZE != 0 {
-            ALTER_LAUNCH_FLAG_GRAPHICS | ALTER_LAUNCH_FLAG_FB_SIZE
-        } else {
-            0
-        };
+        let mut launch_flags = ExecutionMode::from_flags(input.flags).flags();
+        if input.flags & ALTER_CONTEXT_GRAPHICS != 0 {
+            launch_flags |= ALTER_LAUNCH_FLAG_GRAPHICS;
+        }
+        if input.flags & ALTER_CONTEXT_FB_SIZE != 0 {
+            launch_flags |= ALTER_LAUNCH_FLAG_FB_SIZE;
+        }
+        if input.flags & ALTER_CONTEXT_RENDER_ONLY != 0 {
+            launch_flags |= ALTER_LAUNCH_FLAG_RENDER_ONLY;
+        }
         let mut info =
             parse_launch_arguments(runtime, launch_offset, input.launch.len(), launch_flags)?;
         // Process labels are bounded metadata, not the guest's argv[0].
@@ -118,7 +128,6 @@ pub fn handle_prepare_context(runtime: &mut Runtime, request: ServiceRequest) ->
         }
         info.context = Some(PreparedContext {
             rootfs,
-            graphics: input.flags & ALTER_CONTEXT_GRAPHICS != 0,
             cwd,
             cwd_len: input.cwd.len(),
             executable_offset: end,
@@ -169,7 +178,6 @@ pub fn handle_spawn_linux(runtime: &mut Runtime, request: ServiceRequest) -> Rep
     };
     let personality = personality_from_flags(request.arg3);
     let diagnostics = (request.arg3 & ALTER_LAUNCH_FLAG_DIAGNOSTICS) != 0;
-    let graphics = (request.arg3 & ALTER_LAUNCH_FLAG_GRAPHICS) != 0;
 
     if is_path_launch(runtime, &info) {
         return spawn_rootfs_linux_image(
@@ -184,7 +192,7 @@ pub fn handle_spawn_linux(runtime: &mut Runtime, request: ServiceRequest) -> Rep
 
     match nanami_runtime::request_process_spawn_fault_handler_suspended(image_name, pcb_slot) {
         Ok(pid) => {
-            if let Err(status) = seal_linux_capabilities(pid, personality) {
+            if let Err(status) = seal_guest_capabilities(pid) {
                 discard_spawned_process(pid);
                 return ReplyAction::Reply(status, 0, 0);
             }
@@ -244,7 +252,9 @@ pub fn handle_spawn_linux(runtime: &mut Runtime, request: ServiceRequest) -> Rep
             let trace_enabled = (request.arg3 & ALTER_LAUNCH_FLAG_STRACE) != 0;
             let _ = runtime.set_trace_enabled(pid, trace_enabled);
             let _ = runtime.set_diagnostics_enabled(pid, diagnostics);
-            let _ = runtime.configure_graphics(pid, graphics, info.framebuffer_size);
+            let _ = runtime.configure_graphics(
+                pid, info.graphics, info.framebuffer_size, info.render_only,
+            );
             let _ = runtime.set_personality(pid, personality);
             if a9n_abi::arch::process_control_block::resume(pcb).is_err() {
                 nanami_runtime::println!(
@@ -318,16 +328,12 @@ fn spawn_rootfs_linux_image(
         pcb_slot,
     ) {
         Ok((pid, initial_permissions)) => {
-            if let Err(status) = seal_linux_capabilities(pid, personality) {
+            if let Err(status) = seal_guest_capabilities(pid) {
                 discard_spawned_process(pid);
                 return ReplyAction::Reply(status, 0, 0);
             }
             let pcb = nanami_runtime::ipc::process_slot_descriptor(pcb_slot);
             let diagnostics = (request.arg3 & ALTER_LAUNCH_FLAG_DIAGNOSTICS) != 0;
-            let graphics = info.context.as_ref().map_or(
-                (request.arg3 & ALTER_LAUNCH_FLAG_GRAPHICS) != 0,
-                |context| context.graphics,
-            );
             if let Some(interpreter) = interpreter.as_ref() {
                 if let Err(error) = crate::common::dynamic::install(pid, interpreter) {
                     discard_spawned_process(pid);
@@ -402,7 +408,9 @@ fn spawn_rootfs_linux_image(
             let trace_enabled = (request.arg3 & ALTER_LAUNCH_FLAG_STRACE) != 0;
             let _ = runtime.set_trace_enabled(pid, trace_enabled);
             let _ = runtime.set_diagnostics_enabled(pid, diagnostics);
-            let _ = runtime.configure_graphics(pid, graphics, info.framebuffer_size);
+            let _ = runtime.configure_graphics(
+                pid, info.graphics, info.framebuffer_size, info.render_only,
+            );
             let _ = runtime.set_personality(pid, personality);
             if let Some(context) = info.context.as_ref() {
                 let Some(process) = runtime.managed_process_mut(pid) else {
@@ -470,12 +478,11 @@ fn discard_spawned_process(pid: Word) {
     let _ = nanami_runtime::request_process_reap(pid);
 }
 
-fn seal_linux_capabilities(pid: Word, personality: OsPersonality) -> Result<(), Word> {
-    if personality == OsPersonality::Linux {
-        nanami_runtime::request_process_seal_capabilities(pid)
-            .map_err(map_request_error_to_status)?;
-    }
-    Ok(())
+// Both personalities execute unprivileged guest code, including
+// anonymous COW mappings that require a sealed, supervised process.
+fn seal_guest_capabilities(pid: Word) -> Result<(), Word> {
+    nanami_runtime::request_process_seal_capabilities(pid)
+        .map_err(map_request_error_to_status)
 }
 
 fn ensure_terminal_client(runtime: &mut Runtime, terminal_id: Word) -> Result<(), Word> {
@@ -535,6 +542,12 @@ fn parse_launch_arguments(
         return None;
     }
     let has_size = flags & ALTER_LAUNCH_FLAG_FB_SIZE != 0;
+    if flags & ALTER_LAUNCH_FLAG_RENDER_ONLY != 0 && (has_size
+        || flags & ALTER_LAUNCH_FLAG_GRAPHICS == 0
+        || personality_from_flags(flags) != OsPersonality::Linux)
+    {
+        return None;
+    }
     let header_bytes = if has_size { 24 } else { 16 };
     if len < header_bytes
         || offset.checked_add(len)? > runtime.client_shm_size as usize
@@ -550,6 +563,8 @@ fn parse_launch_arguments(
 
     let mut info = LaunchInfo::EMPTY;
     info.mode = ExecutionMode::from_flags(flags);
+    info.graphics = flags & ALTER_LAUNCH_FLAG_GRAPHICS != 0;
+    info.render_only = flags & ALTER_LAUNCH_FLAG_RENDER_ONLY != 0;
     if has_size {
         info.framebuffer_size =
             FramebufferSize::from_packed(read_client_word(runtime, offset + 16)?)?;

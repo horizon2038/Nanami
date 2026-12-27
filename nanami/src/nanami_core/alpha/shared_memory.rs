@@ -1,5 +1,5 @@
 use super::*;
-use crate::nanami_core::process::{ProcessEntry, SharedMemoryReservation};
+use crate::nanami_core::process::{ProcessEntry, ProcessPhysicalAllocation, SharedMemoryReservation};
 use crate::nanami_core::vm_space::{FRAME_WORD_BYTES, FRAME_WORD_PAGES};
 #[path = "memory_source_stream.rs"]
 mod source_stream;
@@ -279,6 +279,14 @@ impl Alpha {
         &mut self,
         request: OsRequestEvent,
     ) -> Result<(usize, usize), CapabilityError> {
+        self.share_ram_extent(request, None, false)
+    }
+
+    /// A private DMA run is validated by the owner request handler. A
+    /// caller supplying a VA alone never selects a backing or a relay.
+    pub(super) fn share_ram_extent(&mut self, request: OsRequestEvent,
+        dma: Option<ProcessPhysicalAllocation>, supervised: bool)
+        -> Result<(Word, Word), CapabilityError> {
         let pid = request.identifier;
         let peer_pid = request.arg0;
         let source_va = request.arg1;
@@ -299,13 +307,31 @@ impl Alpha {
             .checked_add(PAGE_SIZE - 1)
             .ok_or(CapabilityError::InvalidArgument)?
             / PAGE_SIZE;
-        let allocation = self
-            .processes
-            .find_active_physical_allocation_reference(pid, source_va, pages)
-            .ok_or(CapabilityError::PermissionDenied)?;
         let end = source_va
             .checked_add(pages * PAGE_SIZE)
             .ok_or(CapabilityError::InvalidArgument)?;
+        let allocation = match dma.or_else(|| self.processes
+            .find_active_physical_allocation_reference(pid, source_va, pages)) {
+            Some(physical) => physical,
+            None if pages == 1 && request.arg3 != 0 && request.arg2 == PAGE_SIZE
+                && self.processes.vm_space(pid).is_some_and(|vm| vm.device_page(source_va).is_some()) =>
+                return self.share_render_device_page(request),
+            None => return Err(CapabilityError::PermissionDenied),
+        };
+        let relay = self.processes.dma_loan_overlaps(pid, source_va, end);
+        if relay && (dma.is_some() || request.arg2 != PAGE_SIZE || request.arg3 == 0
+            || !self.processes.shared_memory_containing_range(pid, source_va, PAGE_SIZE)
+                .is_some_and(|r| r.allows_supervised_views())
+            || !self.processes.find_entry_by_pid(peer_pid).is_some_and(|p|
+                p.capabilities_sealed && p.reaper_pid == pid && !p.resource_quarantined)
+            || !self.processes.find_entry_by_pid(pid).is_some_and(|p|
+                !p.capabilities_sealed && !p.resource_quarantined)
+            || !self.processes.vm_space(pid).is_some_and(|vm|
+                vm.permissions(source_va) & 3 == 3 && !vm.mapping_is_uncertain(source_va))) {
+            return Err(CapabilityError::PermissionDenied);
+        }
+        let loan = dma.is_some() || relay;
+        let by_page = supervised || allocation.page_count != pages;
         if self.processes.immutable_source_overlapping_range(pid, source_va, end - source_va) {
             return Err(CapabilityError::PermissionDenied);
         }
@@ -350,6 +376,8 @@ impl Alpha {
                 return Err(CapabilityError::IllegalOperation);
             }
         }
+        let attributes = nun::capability_call::address_space::Attribute::from_bits(if loan { 3 } else { 7 })
+            .ok_or(CapabilityError::InvalidArgument)?;
         let mut peer = if request.arg3 == 0 {
             self.reserve_shared_mapping(peer_pid, pages, false)?
         } else {
@@ -391,13 +419,24 @@ impl Alpha {
                 mapped: 0,
             }
         };
-        if let Err(error) = self.processes.register_pool_allocation(
-            peer_pid,
-            peer.reservation.base_va,
-            peer.reservation.start_slot,
-            allocation.base_page,
-            pages,
-        ) {
+        if loan {
+            match self.processes.mark_dma_loan(peer_pid, peer.reservation, by_page, supervised) {
+                Ok(tagged) => peer.reservation = tagged,
+                Err(error) => {
+                    self.processes.recycle_shared_memory(peer_pid, peer.reservation);
+                    return Err(error);
+                }
+            }
+        }
+        let r = peer.reservation;
+        let registered = if by_page {
+            self.processes.register_pool_page_run(peer_pid, r.base_va, r.start_slot,
+                allocation.base_page, pages)
+        } else {
+            self.processes.register_pool_allocation(peer_pid, r.base_va, r.start_slot,
+                allocation.base_page, pages)
+        };
+        if let Err(error) = registered {
             self.processes
                 .recycle_shared_memory(peer_pid, peer.reservation);
             return Err(error);
@@ -415,7 +454,7 @@ impl Alpha {
                 let page = peer.mapped;
                 let va = peer.reservation.base_va + page * PAGE_SIZE;
                 if Self::try_shared_run(&mut self.memory, vm, &mut peer, allocation.base_page,
-                    pages, nun::capability_call::address_space::Attribute::ALL)?
+                    pages, attributes)?
                 { continue; }
                 if vm.find_frame(va).is_some() {
                     return Err(CapabilityError::IllegalOperation);
@@ -424,17 +463,18 @@ impl Alpha {
                 // Bulk sharing has the same known span as fresh shared RAM.
                 // Prepare optional index storage without publishing a Frame.
                 if page == 0 || (va >> 12) & 63 == 0 { vm.prepare_frame_word(va, pages - page); }
-                if let Err(error) = self.memory.map_frame_strict(
+                if let Err(error) = self.memory.map_frame_strict_with_attribute(
                     peer.entry.address_space,
                     self.memory
                         .physical_frame_descriptor_from_index(allocation.base_page + page)
                         .ok_or(CapabilityError::InvalidArgument)?,
-                    va,
+                    va, attributes,
                     vm,
                 ) {
                     vm.mark_mapping_uncertain(va);
                     return Err(error);
                 }
+                if loan { vm.set_permissions(va, 3); }
             }
             Ok(())
         })();

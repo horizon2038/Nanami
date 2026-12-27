@@ -1,0 +1,170 @@
+--- a/src/virtio/vulkan/vn_renderer.h
++++ b/src/virtio/vulkan/vn_renderer.h
+@@ -59,6 +59,10 @@
+       uint8_t luid[VK_LUID_SIZE];
+    } id;
+
++   /* Alter binds a renderer grant to a GEM mapping, without an fd
++    * import or export on the renderer side.
++    */
++   bool has_supervised_blobs;
+    bool has_dma_buf_import;
+    bool has_external_sync;
+    bool has_implicit_fencing;
+--- a/src/virtio/vulkan/vn_renderer_virtgpu.c
++++ b/src/virtio/vulkan/vn_renderer_virtgpu.c
+@@ -1473,9 +1473,17 @@
+       };
+    }
+
+-   info->has_dma_buf_import = true;
+-   /* TODO switch from emulation to drm_syncobj */
+-   info->has_external_sync = true;
++   /* NNBL keeps mapped storage under the supervisor. NNSB additionally
++    * permits importing a PRIME fd backed by an existing shareable grant.
++    * A private renderer without attachment support exposes neither
++    * dma-buf handles nor external synchronization.
++    */
++   info->has_supervised_blobs = virtgpu_ioctl_getparam(gpu, 0x4e4e424c) == 1;
++   const uint64_t service = info->has_supervised_blobs
++                               ? virtgpu_ioctl_getparam(gpu, 0x4e4e5342)
++                               : 0;
++   info->has_dma_buf_import = !info->has_supervised_blobs || (service & 1);
++   info->has_external_sync = !info->has_supervised_blobs || (service & 2);
+
+    info->has_implicit_fencing = false;
+
+--- a/src/virtio/vulkan/vn_physical_device.h
++++ b/src/virtio/vulkan/vn_physical_device.h
+@@ -72,7 +72,7 @@
+     * version we can use internally.
+     */
+    uint32_t renderer_version;
+-   bool renderer_cpu;
++   bool cpu_wsi;
+
+    /* For maintenance7 layered api properties. */
+    struct vn_layered_api_properties layered_properties;
+--- a/src/virtio/vulkan/vn_physical_device.c
++++ b/src/virtio/vulkan/vn_physical_device.c
+@@ -1037,7 +1037,9 @@
+     * For vtest, the protocol does not support external memory import. So we
+     * only mask out the importable bit so that wsi over vtest can be supported.
+     */
+-   if (physical_dev->renderer_extensions.EXT_external_memory_dma_buf) {
++   if ((!physical_dev->instance->renderer->info.has_supervised_blobs ||
++        physical_dev->instance->renderer->info.has_dma_buf_import) &&
++       physical_dev->renderer_extensions.EXT_external_memory_dma_buf) {
+       physical_dev->external_memory.renderer_handle_type =
+          VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+
+@@ -1072,7 +1074,9 @@
+     * either of them depending on the occasions, and support external fences
+     * and idle waiting.
+     */
+-   if (physical_dev->renderer_extensions.KHR_external_fence_fd) {
++   if ((!physical_dev->instance->renderer->info.has_supervised_blobs ||
++        physical_dev->instance->renderer->info.has_external_sync) &&
++       physical_dev->renderer_extensions.KHR_external_fence_fd) {
+       struct vn_ring *ring = physical_dev->instance->ring.ring;
+       const VkPhysicalDeviceExternalFenceInfo info = {
+          .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_FENCE_INFO,
+@@ -1121,7 +1125,9 @@
+     * host-side VkSemaphore.  That would allow the consumers to wait on the
+     * host side rather than the guest side.
+     */
+-   if (physical_dev->renderer_extensions.KHR_external_semaphore_fd) {
++   if ((!physical_dev->instance->renderer->info.has_supervised_blobs ||
++        physical_dev->instance->renderer->info.has_external_sync) &&
++       physical_dev->renderer_extensions.KHR_external_semaphore_fd) {
+       struct vn_ring *ring = physical_dev->instance->ring.ring;
+       const VkPhysicalDeviceExternalSemaphoreInfo info = {
+          .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO,
+@@ -1222,7 +1228,7 @@
+       exts->KHR_swapchain_mutable_format = true;
+       exts->EXT_hdr_metadata = true;
+       exts->EXT_swapchain_maintenance1 = true;
+-   } else if (physical_dev->renderer_cpu) {
++   } else if (physical_dev->cpu_wsi) {
+       /* Software WSI waits on the present fence before publishing the
+        * image. Acquisition needs no external semaphore support.
+        */
+@@ -1563,8 +1569,11 @@
+
+    vk_free(alloc, exts);
+
+-   /* VK_KHR_external_memory_fd is required for venus memory mapping */
+-   if (!physical_dev->renderer_extensions.KHR_external_memory_fd) {
++   /* A supervised blob maps the allocation directly. Do not synthesize
++    * external-memory extensions for a renderer without fd support.
++    */
++   if (!physical_dev->instance->renderer->info.has_supervised_blobs &&
++       !physical_dev->renderer_extensions.KHR_external_memory_fd) {
+       vk_free(alloc, physical_dev->extension_spec_versions);
+       return VK_ERROR_INCOMPATIBLE_DRIVER;
+    }
+@@ -1595,7 +1604,9 @@
+       return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+-   physical_dev->renderer_cpu = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
++   physical_dev->cpu_wsi =
++      props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ||
++      instance->renderer->info.has_supervised_blobs;
+
+    /* device version for internal use is capped */
+    physical_dev->renderer_version =
+--- a/src/virtio/vulkan/vn_queue.c
++++ b/src/virtio/vulkan/vn_queue.c
+@@ -411,7 +411,7 @@
+           * renderer semaphore before the submission that waits on it.
+           * This keeps wait indices, device masks and pNext chains intact.
+           */
+-         if (!dev->physical_device->renderer_cpu)
++         if (!dev->physical_device->cpu_wsi)
+             return VK_ERROR_DEVICE_LOST;
+          const VkSubmitInfo signal = {
+             .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+--- a/src/virtio/vulkan/vn_wsi.c
++++ b/src/virtio/vulkan/vn_wsi.c
+@@ -132,7 +132,12 @@
+ vn_wsi_init(struct vn_physical_device *physical_dev)
+ {
+    const bool use_sw_device =
+-      (physical_dev->renderer_cpu &&
++      /* NNBL maps supervised grants. Sharing these grants and waiting
++       * on SYNC_FD do not imply that an external window system can
++       * consume the images. Keep presentation on the mapped copy path.
++       */
++      physical_dev->instance->renderer->info.has_supervised_blobs ||
++      (physical_dev->cpu_wsi &&
+        !physical_dev->renderer_sync_fd.semaphore_importable) ||
+       !physical_dev->base.vk.supported_extensions
+           .EXT_external_memory_dma_buf ||
+@@ -893,8 +898,8 @@
+
+    int sync_fd = -1;
+    const bool cpu_acquire =
+-      dev->physical_device->renderer_cpu &&
+-      !dev->physical_device->renderer_sync_fd.semaphore_importable;
++      dev->physical_device->cpu_wsi &&
++      dev->physical_device->wsi_device.sw;
+    if (!cpu_acquire && !dev->renderer->info.has_implicit_fencing) {
+       VkDeviceMemory mem_handle =
+          wsi_common_get_memory(pAcquireInfo->swapchain, *pImageIndex);
+--- a/src/virtio/vulkan/vn_ring.c
++++ b/src/virtio/vulkan/vn_ring.c
+@@ -486,6 +486,13 @@
+     * calls (non-trivial since submitted via virtio-gpu kernel).
+     */
+    if (status & VK_RING_STATUS_IDLE_BIT_MESA) {
++      /* A supervised renderer may process a single tail snapshot per
++       * notification and return to IPC receive immediately. An idle
++       * ring then has no polling thread for the remaining timeout.
++       * Do not combine notifications across that boundary.
++       */
++      if (ring->instance->renderer->info.has_supervised_blobs)
++         return true;
+       const int64_t now = os_time_get_nano();
+       if (os_time_timeout(ring->last_notify, ring->next_notify, now)) {
+          ring->last_notify = now;

@@ -575,3 +575,36 @@ mod irq_tests {
         assert_eq!(encode_irq_receiver(0, Word::MAX), None);
     }
 }
+
+/// Lend one original device page to a native peer (RW, NX, no inheritance).
+/// Arguments are peer PID, source page, zero for a new mapping or the
+/// returned peer address to revoke it, and protocol version.
+pub const OS_REQUEST_DEVICE_PAGE_LEASE: Word = 0x104b;
+pub const OS_DEVICE_PAGE_LEASE_VERSION: Word = 1;
+/// With a zero destination, confirm absence of the canonical page in
+/// this peer after an interrupted grant. Never create or revoke a view.
+pub const OS_DEVICE_PAGE_LEASE_ABSENT: Word = OS_DEVICE_PAGE_LEASE_VERSION | (1 << 16);
+
+/// Exclusive whole-allocation DMA loans. The owner supplies a native peer,
+/// its own VA, page-aligned byte count and zero or the peer VA to revoke.
+/// Peer zero and VA zero only check that no other RAM reference remains.
+pub const OS_REQUEST_DMA_LEASE: Word = 0x104c;
+/// A render supervisor may install non-executable, separately counted
+/// pages in its *own sealed* children. Uses the DMA lease word layout.
+/// With peer and revoke both zero, validate exclusive ownership and
+/// prepare individual page references without granting a mapping.
+pub const OS_REQUEST_RENDER_LEASE: Word = 0x104d;
+pub const OS_DEVICE_PAGE_LEASE_SUPERVISED: Word = OS_DEVICE_PAGE_LEASE_VERSION | (2 << 16);
+
+/// A bounded run of ordinary device-page leases. The peer, first source,
+/// and first peer address (zero to grant) follow DEVICE_PAGE_LEASE.
+/// arg3 is the page count with an optional SUPERVISED bit. All-zero
+/// arguments query (MAGIC, VERSION). Otherwise details are the first peer
+/// VA and the completed page count, including on a partial failure.
+/// Grants progress forwards and can stop at an allocator discontinuity.
+/// Revokes progress backwards so a caller can drop an acknowledged suffix.
+pub const OS_REQUEST_DEVICE_PAGE_LEASES: Word = 0x104e;
+pub const OS_DEVICE_PAGE_LEASES_MAGIC: Word = 0x444c_5342;
+pub const OS_DEVICE_PAGE_LEASES_VERSION: Word = 1;
+pub const OS_DEVICE_PAGE_LEASES_MAX: usize = OS_MAPPING_SHARE_PAGES_MAX;
+pub const OS_DEVICE_PAGE_LEASES_SUPERVISED: Word = 1 << 16;

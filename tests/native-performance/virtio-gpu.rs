@@ -5,6 +5,7 @@ extern crate self as nanami_client;
 extern crate self as nanami_gpu;
 extern crate self as nanami_runtime;
 pub use nanami_uapi::RequestError;
+pub use nanami_uapi::os::PROCESS_SLOT_NOTIFICATION;
 pub use std::println;
 pub type Word = usize;
 pub const OS_RESPONSE_PERMISSION_DENIED: Word = 2;
@@ -19,6 +20,12 @@ mod queue;
 mod transport_pci;
 #[path = "../../nanami/servers/core-services/virtio-gpu-server/src/wire.rs"]
 mod wire;
+#[path = "virtio-gpu/cursor.rs"]
+mod cursor;
+#[path = "../../nanami/servers/core-services/virtio-gpu-server/src/venus/aperture.rs"]
+mod aperture;
+#[path = "virtio-gpu/aperture.rs"]
+mod aperture_tests;
 use queue::Transport;
 use std::{
     alloc::{alloc, dealloc, Layout as MemoryLayout},
@@ -46,6 +53,7 @@ impl Drop for Memory {
 struct Resource {
     width: usize,
     height: usize,
+    format: u32,
     backing: Option<(usize, usize)>,
     pixels: Vec<u8>,
 }
@@ -54,7 +62,12 @@ enum Fault {
     #[default]
     None,
     Stuck,
+    Notify,
+    Reject,
     Fence,
+    GlobalOnly,
+    WrongContext,
+    WrongRing,
     Length,
     Descriptor,
     Reset,
@@ -70,9 +83,15 @@ struct Model {
     scanout_height: usize,
     screen: Vec<u8>,
     used: u16,
+    consumed: u16,
+    hold: bool,
+    held: Vec<(u16, u32)>,
     pending: bool,
     fault: Fault,
     high_features: u32,
+    low_features: u32,
+    aperture: bool,
+    accepted: [u32; 2],
     reject_features: bool,
     delay: usize,
     commands: Vec<u32>,
@@ -80,6 +99,13 @@ struct Model {
     released: Vec<usize>,
     fail_share: bool,
     pci_command: u32,
+    msix: bool,
+    acks: usize,
+    watches: Vec<(Word, Word, Word)>,
+    notices: Vec<Word>,
+    alarm: usize,
+    clock: usize,
+    complete_on_alarm: bool,
 }
 impl Default for Model {
     fn default() -> Self {
@@ -108,9 +134,15 @@ impl Default for Model {
             scanout_height: 0,
             screen: Vec::new(),
             used: 0,
+            consumed: 0,
+            hold: false,
+            held: vec![],
             pending: false,
             fault: Fault::None,
             high_features: 1,
+            low_features: 0,
+            aperture: false,
+            accepted: [0; 2],
             reject_features: false,
             delay: 0,
             commands: Vec::new(),
@@ -118,6 +150,13 @@ impl Default for Model {
             released: Vec::new(),
             fail_share: false,
             pci_command: 0,
+            msix: false,
+            acks: 0,
+            watches: Vec::new(),
+            notices: Vec::new(),
+            alarm: 0,
+            clock: 0,
+            complete_on_alarm: false,
         }
     }
 }
@@ -157,19 +196,18 @@ impl Model {
     fn execute(&mut self) {
         let available = self.local(self.address(40), 32);
         let size = self.regs[24] as usize;
-        assert_eq!(unsafe { load16(available + 2) }, self.used.wrapping_add(1));
-        assert_eq!(
-            unsafe { load16(available + 4 + self.used as usize % size * 2) },
-            0
-        );
-        let descriptors = self.local(self.address(32), 32);
+        assert_eq!(unsafe { load16(available + 2) }, self.consumed.wrapping_add(1));
+        let id = unsafe { load16(available + 4 + self.consumed as usize % size * 2) };
+        self.consumed = self.consumed.wrapping_add(1);
+        assert!(id % 2 == 0 && (id as usize) < size);
+        let descriptors = self.local(self.address(32) + id as usize * 16, 32);
         let descriptor = unsafe { std::slice::from_raw_parts(descriptors as *const u8, 32) };
         assert_eq!(
             (
                 wire::read32(descriptor, 12) & 0xffff,
                 wire::read32(descriptor, 12) >> 16
             ),
-            (1, 1)
+            (1, id as u32 + 1)
         );
         assert_eq!(wire::read32(descriptor, 28), 2);
         let request_bytes = wire::read32(descriptor, 8) as usize;
@@ -178,13 +216,21 @@ impl Model {
         let request =
             unsafe { std::slice::from_raw_parts(request_local as *const u8, request_bytes) }
                 .to_vec();
-        assert_eq!(wire::read32(&request, 4), wire::FENCE);
-        assert_eq!(wire::read32(&request, 16), 0);
         let kind = wire::read32(&request, 0);
+        let flags = if kind == 0x207 {
+            match (wire::read64(&request, 8), wire::read32(&request, 20)) {
+                (0, 0) => 0,
+                (_, 0) => wire::FENCE,
+                (_, 1..=63) => wire::FENCE | 2,
+                _ => panic!("out-of-range ring"),
+            }
+        } else { wire::FENCE };
+        assert_eq!(wire::read32(&request, 4), flags);
+        assert_eq!(wire::read32(&request, 16), if kind == 0x207 { 7 } else { 0 });
         self.commands.push(kind);
         let mut response = vec![0; response_bytes];
         wire::put32(&mut response, 0, wire::OK);
-        wire::put32(&mut response, 4, wire::FENCE);
+        wire::put32(&mut response, 4, flags);
         wire::put64(&mut response, 8, wire::read64(&request, 8));
         let rect = || Rect {
             x: wire::read32(&request, 24) as usize,
@@ -193,6 +239,23 @@ impl Model {
             height: wire::read32(&request, 36) as usize,
         };
         match kind {
+            0x207 => {
+                assert_eq!(request_bytes, 32 + wire::read32(&request, 24) as usize);
+                if flags != 0 {
+                    assert_ne!(wire::read64(&request, 8), 0);
+                    wire::put32(&mut response, 16, if self.fault == Fault::WrongContext { 8 } else { 7 });
+                    if self.fault == Fault::GlobalOnly {
+                        wire::put32(&mut response, 4, wire::FENCE);
+                    } else if self.fault == Fault::WrongRing {
+                        wire::put32(&mut response, 20, wire::read32(&request, 20) ^ 1);
+                    } else {
+                        wire::put32(&mut response, 20, wire::read32(&request, 20));
+                    }
+                }
+                if self.fault == Fault::Reject {
+                    wire::put32(&mut response, 0, 0x1205);
+                }
+            }
             wire::GET_DISPLAY_INFO => {
                 assert_eq!(request_bytes, 24);
                 assert_eq!(response_bytes, wire::DISPLAY_INFO_BYTES);
@@ -207,7 +270,8 @@ impl Model {
                 let id = wire::read32(&request, 24);
                 let width = wire::read32(&request, 32) as usize;
                 let height = wire::read32(&request, 36) as usize;
-                assert_eq!(wire::read32(&request, 28), 2);
+                let format = wire::read32(&request, 28);
+                assert!(format == 2 || (format == 1 && width == 64 && height == 64));
                 assert!(self
                     .resources
                     .insert(
@@ -215,6 +279,7 @@ impl Model {
                         Resource {
                             width,
                             height,
+                            format,
                             backing: None,
                             pixels: vec![0xcc; width * height * 4]
                         }
@@ -311,7 +376,16 @@ impl Model {
                 response_bytes,
             );
         }
-        let used = self.local(self.address(48), 128);
+        self.pending = false;
+        if self.hold && id != 0 {
+            self.held.push((id, response_bytes as u32));
+            return;
+        }
+        self.finish(id, response_bytes as u32);
+    }
+    fn finish(&mut self, id: u16, response_bytes: u32) {
+        let size = self.regs[24] as usize;
+        let used = self.local(self.address(48), 4 + size * 8);
         let element = used + 4 + self.used as usize % size * 8;
         unsafe {
             store32(
@@ -319,7 +393,7 @@ impl Model {
                 if self.fault == Fault::Descriptor {
                     1
                 } else {
-                    0
+                    id as u32
                 },
             );
             store32(
@@ -333,14 +407,26 @@ impl Model {
             self.used = self.used.wrapping_add(1);
             store16(used + 2, self.used);
         }
-        self.pending = false;
     }
 }
 struct Hardware;
 impl Transport for Hardware {
+    fn has_host_memory(&self) -> bool { model(|m| m.aperture) }
+    fn enable_interrupt(
+        &mut self,
+        irq: &mut Option<interrupt::Receiver>,
+    ) -> Result<bool, RequestError> {
+        if model(|m| m.msix) {
+            *irq = Some(interrupt::Receiver::new()?);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     fn read(&self, offset: Word, width: Word) -> u32 {
         assert!(matches!(width, 1 | 2 | 4) && offset % width == 0);
         model(|m| match offset {
+            4 if m.regs[0] == 0 => m.low_features,
             4 => m.high_features,
             18 => 2,
             24 => {
@@ -367,9 +453,14 @@ impl Transport for Hardware {
                 m.resources.clear();
                 m.active = 0;
                 m.used = 0;
+                m.consumed = 0;
+                m.held.clear();
             } else if offset == 20 && value == 11 && m.reject_features {
                 m.regs[20] = 3;
             } else {
+                if offset == 12 {
+                    m.accepted[m.regs[8] as usize] = value;
+                }
                 m.regs[offset] = value;
             }
         });
@@ -378,16 +469,20 @@ impl Transport for Hardware {
         assert_eq!(queue_offset, 3);
         Ok(24)
     }
-    fn notify(&mut self, offset: Word) -> Result<(), RequestError> {
+    fn notify(&mut self, offset: Word, queue: u16) -> Result<(), RequestError> {
+        assert_eq!(queue, 0);
         assert_eq!(offset, 24);
         model(|m| {
             assert!(!m.pending);
             m.pending = true;
+            if m.fault == Fault::Notify {
+                return Err(RequestError::Unsupported);
+            }
             if m.delay == 0 && m.fault != Fault::Stuck {
                 m.execute();
             }
-        });
-        Ok(())
+            Ok(())
+        })
     }
 }
 pub fn request_dma(bytes: Word) -> Result<(Word, Word), RequestError> {
@@ -455,6 +550,7 @@ pub fn request_mmio(physical: Word, bytes: Word) -> Result<(Word, Word), Request
     model(|m| Ok((physical, m.local(physical, bytes))))
 }
 pub mod timer {
+    pub use super::irq::{timer_service_set_alarm_ticks, MonotonicReader};
     pub fn timer_service_sleep_milliseconds(
         _: usize,
         ms: usize,
@@ -492,8 +588,12 @@ pub mod pci {
         width: Word,
         value: u32,
     ) -> Result<(), RequestError> {
-        assert_eq!((offset, width), (4, 2));
-        model(|m| m.pci_command = value);
+        assert_eq!(width, 2);
+        model(|m| match offset {
+            4 => m.pci_command = value,
+            0x76 => m.cfg[offset..offset + 2].copy_from_slice(&(value as u16).to_le_bytes()),
+            _ => panic!("unexpected configuration write"),
+        });
         Ok(())
     }
     pub fn probe_bar(_: Word, _: Address, index: Word) -> Result<Bar, RequestError> {
@@ -888,4 +988,440 @@ fn pci_capability_validation_and_notification_bounds_use_advertised_offsets() {
         m.cfg[0x65] = 0x40;
     });
     assert!(transport_pci::capabilities(1, address).is_err());
+}
+
+#[test]
+fn transaction_test_never_touches_the_queue_and_commit_releases_after_flush() {
+    use nanami_uapi::gfx::display::transaction as tx;
+    let mut display = display();
+    let layout = display.layout;
+    let mut service = Service::default();
+    let geometry = layout.width | (layout.height << 32);
+    let (buffer, local) = service
+        .request(
+            42,
+            CREATE,
+            [geometry, layout.stride, FORMAT_XRGB8888, 0],
+            &mut display,
+        )
+        .unwrap();
+    let (image, _) = service
+        .request(
+            42,
+            tx::IMPORT_IMAGE,
+            [buffer, tx::XRGB8888 as Word, 0, 0],
+            &mut display,
+        )
+        .unwrap();
+    let damage = Rect {
+        x: 0,
+        y: 0,
+        width: 1,
+        height: 1,
+    };
+    let args = [image, damage.packed(layout).unwrap(), 0, 0];
+    let before = model(|m| m.commands.len());
+    assert_eq!(
+        service.request(42, tx::TEST_COMMIT, args, &mut display),
+        Ok((0, 0))
+    );
+    assert_eq!(model(|m| m.commands.len()), before);
+    assert_eq!(model(|m| m.active), 0);
+    for sequence in 1..=2 {
+        let color = 0xaabb00 + sequence as u32;
+        // The allocation's shared CPU mapping is live until explicit release.
+        unsafe {
+            (local as *mut u32).write(color);
+        }
+        assert_eq!(
+            service.request(42, tx::COMMIT, args, &mut display),
+            Ok((sequence, sequence))
+        );
+        model(|m| {
+            assert_eq!(wire::read32(&m.screen, 0), color);
+            assert_eq!(
+                *m.transfers.last().unwrap(),
+                if sequence == 1 { full(layout) } else { damage }
+            );
+        });
+    }
+    service
+        .request(42, DESTROY, [buffer, 0, 0, 0], &mut display)
+        .unwrap();
+    // Drop the peer mapping first. request_mapping_release in this model
+    // represents the server unpin, which must always follow DETACH.
+    model(|m| {
+        let memory = m
+            .memory
+            .iter_mut()
+            .find(|item| item.local == local)
+            .unwrap();
+        assert_eq!(memory.refs, 2);
+        memory.refs -= 1;
+    });
+    assert_eq!(
+        service.request(42, tx::COMMIT, args, &mut display),
+        Ok((3, 3))
+    );
+    assert_ne!(model(|m| m.active), 0);
+    service
+        .request(42, tx::RELEASE_IMAGE, [image, 0, 0, 0], &mut display)
+        .unwrap();
+    assert_eq!(model(|m| m.active), 0);
+    display.queue.reset().unwrap();
+    assert_eq!(model(|m| m.memory.len()), 0);
+}
+
+#[path = "gpu/runtime.rs"]
+mod resource_runtime;
+pub use resource_runtime::request_memory_create;
+pub fn request_notification_port_copy(
+    peer: Word, slot: Word, target: Word, badge: Word,
+) -> Result<(), RequestError> {
+    assert_eq!(slot, nanami_uapi::os::PROCESS_SLOT_NOTIFICATION);
+    assert!(badge.is_power_of_two() && badge & !venus::render::EVENT_MASK == 0);
+    model(|m| m.watches.push((peer, target, badge)));
+    Ok(())
+}
+#[path = "virtio-gpu/irq.rs"]
+mod irq;
+pub use irq::{device, ipc, request_irq_receiver, request_notification_port_create, IRQ_MESSAGE};
+#[path = "../../nanami/servers/libs/nanami-client/src/device/message.rs"]
+mod message;
+mod interrupt {
+    pub type Receiver = super::message::Receiver<26, 27>;
+}
+
+#[test]
+fn msix_uses_pci_table_and_masks_unused_entries() {
+    reset();
+    let (_, mmio) = request_dma(65536).unwrap();
+    model(|m| {
+        m.memory.last_mut().unwrap().physical = 0xd0000000;
+        m.cfg[0x65] = 0x74;
+        m.cfg[0x74..0x78].copy_from_slice(&[0x11, 0, 2, 0]);
+        wire::put32(&mut m.cfg, 0x78, 0x4004);
+        wire::put32(&mut m.cfg, 0x7c, 0x5004);
+    });
+    unsafe {
+        store32(mmio + 0x2008, 1);
+    }
+    let device = pci::Device {
+        address: pci::Address::new(0, 2, 0),
+        vendor_id: 0x1af4,
+        device_id: 0x1050,
+        class: 0x030000,
+        header: 0,
+    };
+    let mut transport = transport_pci::Pci::new(1, device).unwrap();
+    let mut receiver = None;
+    assert!(transport.enable_interrupt(&mut receiver).unwrap());
+    assert_eq!(pci::read(1, device.address, 0x76, 2).unwrap(), 0x8002);
+    for (i, value) in [(0, 0xfee07000), (1, 0), (2, 0x52), (3, 0), (7, 1), (11, 1)] {
+        assert_eq!(unsafe { load32(mmio + 0x4000 + 4 * i) }, value);
+    }
+    transport.disable_interrupt().unwrap();
+    assert_eq!(pci::read(1, device.address, 0x76, 2).unwrap(), 0x4002);
+    for bad in [0x3004, 0x0084, 0x5004, 0xfffc, 0x4007] {
+        model(|m| wire::put32(&mut m.cfg, 0x78, bad));
+        assert!(transport_pci::Pci::new(1, device).is_err());
+    }
+}
+
+#[test]
+fn delayed_queue_rechecks_after_arm_and_ignores_early_interrupts() {
+    for complete_on_alarm in [false, true] {
+        reset();
+        model(|m| {
+            m.msix = true;
+            m.delay = 2;
+            m.complete_on_alarm = complete_on_alarm;
+        });
+        let mut queue = queue();
+        let reply = queue
+            .execute(
+                &wire::Command::display_info(),
+                wire::OK_DISPLAY_INFO,
+                wire::DISPLAY_INFO_BYTES,
+            )
+            .unwrap();
+        assert!(wire::display_info(reply).is_ok());
+        model(|m| {
+            assert_eq!(m.acks, if complete_on_alarm { 1 } else { 3 });
+            assert_eq!(m.alarm, 250);
+            assert_eq!(m.regs[26], 0);
+            let flags = m.local(m.address(40), 2);
+            assert_eq!(unsafe { load16(flags) }, 1);
+        });
+        queue.reset().unwrap();
+    }
+}
+
+#[test]
+fn interrupt_timeout_pins_backing_until_acknowledged_reset() {
+    reset();
+    model(|m| {
+        m.msix = true;
+        m.fault = Fault::Stuck;
+    });
+    let mut queue = queue();
+    assert!(queue
+        .execute(
+            &wire::Command::display_info(),
+            wire::OK_DISPLAY_INFO,
+            wire::DISPLAY_INFO_BYTES
+        )
+        .is_err());
+    assert!(queue.failed);
+    assert_eq!(model(|m| m.clock), 250);
+    assert!(model(|m| m.released.is_empty()));
+    queue.reset().unwrap();
+    assert_eq!(model(|m| m.memory.len()), 0);
+}
+
+#[test]
+fn message_receiver_requires_the_granted_badge_and_bounds_a_missing_message() {
+    reset();
+    let mut queue = queue();
+    let mut receiver = interrupt::Receiver::new().unwrap();
+    model(|m| {
+        let available = m.local(m.address(40), 32);
+        unsafe { store16(available, 0) };
+        // Deliver an IRQ without any used entry. This tests delivery only.
+        m.delay = 2;
+    });
+    receiver.wait_message(24).unwrap();
+    model(|m| {
+        assert_eq!(m.acks, 2);
+        m.fault = Fault::Stuck;
+    });
+    assert_eq!(receiver.wait_message(24), Err(RequestError::Transport));
+    model(|m| {
+        assert_eq!(m.acks, 2);
+        assert_eq!(m.clock, 250);
+    });
+    queue.reset().unwrap();
+}
+
+#[test]
+fn venus_feature_dependencies_preserve_2d_when_incomplete() {
+    const REQUIRED: u32 = 1 | (1 << 3) | (1 << 4);
+    for (features, aperture, supported) in [
+        (!0, false, false),
+        (REQUIRED & !1, true, false),
+        (REQUIRED & !(1 << 3), true, false),
+        (REQUIRED & !(1 << 4), true, false),
+        (!0, true, true),
+    ] {
+        reset();
+        model(|m| { m.aperture = aperture; m.low_features = features; });
+        let mut q = queue();
+        assert_eq!(q.venus, supported);
+        assert_eq!(model(|m| m.accepted), [if supported { REQUIRED } else { 0 }, 1]);
+        q.execute(&wire::Command::display_info(), wire::OK_DISPLAY_INFO, wire::DISPLAY_INFO_BYTES).unwrap();
+    }
+}
+
+#[test]
+fn qualified_context_timelines_allow_absent_but_never_conflicting_response_tags() {
+    for fault in [Fault::GlobalOnly, Fault::WrongContext, Fault::WrongRing, Fault::Fence] {
+        reset();
+        model(|m| { m.aperture = true; m.low_features = !0; });
+        let mut q = queue();
+        q.context_fences = true;
+        let mut cmd = [0; 32];
+        wire::put32(&mut cmd, 0, 0x207);
+        wire::put32(&mut cmd, 16, 7);
+        model(|m| m.fault = fault);
+        let bit = q.defer(&cmd, 1).unwrap();
+        let result = q.poll(7);
+        if fault == Fault::GlobalOnly {
+            assert_eq!(result, Ok((bit, 0)));
+            assert!(!q.failed);
+        } else {
+            assert_eq!(result, Err(RequestError::Protocol));
+            assert!(q.failed);
+        }
+    }
+}
+
+#[test]
+fn cpu_fence_is_distinct_from_a_queue_fence_and_global_only_does_not_disable_display() {
+    reset();
+    model(|m| { m.aperture = true; m.low_features = !0; });
+    let mut q = queue();
+    let mut cmd = vec![0; 32 + venus::render::MAX_COMMAND];
+    wire::put32(&mut cmd, 0, 0x207);
+    wire::put32(&mut cmd, 16, 7);
+    model(|m| m.fault = Fault::GlobalOnly);
+    q.execute_render(&cmd[..32], Some(0)).unwrap();
+    assert_eq!(q.execute_render(&cmd[..32], Some(1)), Err(RequestError::Unsupported));
+    assert!(!q.failed);
+    q.execute(&wire::Command::display_info(), wire::OK_DISPLAY_INFO, wire::DISPLAY_INFO_BYTES).unwrap();
+    model(|m| m.fault = Fault::None);
+    wire::put32(&mut cmd, 24, venus::render::MAX_COMMAND as u32);
+    assert_eq!(q.defer(&cmd, 63), Err(RequestError::Unsupported));
+    q.context_fences = true;
+    let bit = q.defer(&cmd, 63).unwrap();
+    assert_eq!(q.poll(7), Ok((bit, 0)));
+    assert_eq!(q.defer(&cmd, 64), Err(RequestError::InvalidArgument));
+    assert_eq!(q.execute_render(&cmd, Some(64)), Err(RequestError::InvalidArgument));
+    model(|m| m.fault = Fault::Fence);
+    q.defer(&cmd, 63).unwrap();
+    assert_eq!(q.poll(7), Err(RequestError::Protocol));
+    assert!(q.failed);
+}
+
+#[test]
+fn only_device_rejections_recover_without_a_reset() {
+    reset();
+    let mut q = queue();
+    let mut req = [0; 36];
+    wire::put32(&mut req, 0, 0x207);
+    wire::put32(&mut req, 16, 7);
+    wire::put32(&mut req, 24, 4);
+    model(|m| m.fault = Fault::Reject);
+    assert_eq!(q.execute_packet(&req, wire::OK, 24, false), Err(RequestError::Unsupported));
+    assert!(!q.failed);
+    model(|m| m.fault = Fault::None);
+    q.execute_packet(&req, wire::OK, 24, false).unwrap();
+    q.execute(&wire::Command::display_info(), wire::OK_DISPLAY_INFO, wire::DISPLAY_INFO_BYTES).unwrap();
+    model(|m| m.fault = Fault::Notify);
+    assert_eq!(q.execute_packet(&req, wire::OK, 24, false), Err(RequestError::Unsupported));
+    assert!(q.failed);
+    assert_eq!(q.execute_packet(&req, wire::OK, 24, false), Err(RequestError::Transport));
+    assert!(model(|m| m.released.is_empty() && m.pending));
+    q.reset().unwrap();
+    assert_eq!(model(|m| m.released.len()), 1);
+}
+
+#[test]
+fn pci_host_memory_capability_uses_64_bit_fields_and_an_unambiguous_id() {
+    reset();
+    let device = pci::Address::new(0, 2, 0);
+    model(|m| {
+        m.cfg[0x65] = 0x80;
+        m.cfg[0x80..0x86].copy_from_slice(&[9, 0, 24, 8, 2, 1]);
+        for (at, word) in [(8, 4096), (12, 8192), (16, 1), (20, 2)] {
+            wire::put32(&mut m.cfg, 0x80 + at, word);
+        }
+    });
+    let host = transport_pci::capabilities(1, device).unwrap().host_visible.unwrap();
+    assert_eq!((host.bar, host.offset, host.bytes), (2, (1 << 32) + 4096, (2 << 32) + 8192));
+    model(|m| m.cfg[0x85] = 0);
+    assert!(transport_pci::capabilities(1, device).unwrap().host_visible.is_none());
+    model(|m| {
+        m.cfg[0x85] = 1;
+        m.cfg.copy_within(0x80..0x98, 0xa0);
+        m.cfg[0x81] = 0xa0;
+    });
+    assert!(transport_pci::capabilities(1, device).is_err());
+    model(|m| { m.cfg[0x81] = 0; m.cfg[0x82] = 23; });
+    assert!(transport_pci::capabilities(1, device).is_err());
+}
+
+
+#[test]
+fn fence_events_cover_inline_interrupt_and_display_races_without_false_retirement() {
+    use nanami_uapi::gpu::venus::render::FIRST_EVENT;
+    reset();
+    model(|m| { m.aperture = true; m.low_features = !0; m.msix = true; });
+    let mut q = queue();
+    q.context_fences = true;
+    assert_eq!(q.bind_fence_events(|_| Err(RequestError::Protocol)), Err(RequestError::Protocol));
+    assert!(!q.fence_events());
+    q.bind_fence_events(|port| { assert_eq!(port, 26); Ok(()) }).unwrap();
+    assert_eq!(q.watch(7, 101), Ok(FIRST_EVENT));
+    assert_eq!(q.watch(7, 101), Ok(FIRST_EVENT));
+    assert_eq!(q.watch(8, 102), Ok(FIRST_EVENT << 1));
+    assert_eq!(model(|m| m.watches.clone()), [(101, 80, FIRST_EVENT), (102, 81, FIRST_EVENT << 1)]);
+    let flags = || model(|m| unsafe { load16(m.local(m.address(40), 32)) });
+    let mut cmd = [0; 32];
+    wire::put32(&mut cmd, 0, 0x207);
+    wire::put32(&mut cmd, 16, 7);
+    // Already retired before the interrupt arm. A pair of completions
+    // in one context should cause only one wake.
+    let mask = q.defer(&cmd, 1).unwrap() | q.defer(&cmd, 2).unwrap();
+    q.service_events(0).unwrap();
+    q.service_events(1).unwrap(); // stale alarm
+    assert_eq!(model(|m| m.notices.clone()), [80]);
+    assert_eq!(flags(), 1);
+    assert_eq!(q.poll(7), Ok((mask, 0)));
+    model(|m| m.hold = true);
+    let finish = || model(|m| {
+        let (id, bytes) = m.held.pop().unwrap();
+        m.finish(id, bytes);
+    });
+    let a = q.defer(&cmd, 3).unwrap();
+    let b = q.defer(&cmd, 4).unwrap();
+    q.service_events(0).unwrap();
+    assert_eq!(flags(), 0);
+    let before = model(|m| m.acks);
+    q.service_events(1 << 32).unwrap();
+    assert_eq!(model(|m| m.acks), before + 1);
+    assert_eq!(q.poll(7), Ok((0, 0)));
+    finish();
+    q.execute(&wire::Command::display_info(), wire::OK_DISPLAY_INFO, wire::DISPLAY_INFO_BYTES).unwrap();
+    q.service_events(0).unwrap();
+    assert_eq!(flags(), 0);
+    assert_eq!(q.poll(7), Ok((b, 0)));
+    finish();
+    q.service_events(1 << 32).unwrap();
+    assert_eq!(q.poll(7), Ok((a, 0)));
+    assert_eq!(flags(), 1);
+    assert_eq!(model(|m| m.notices.clone()), [80, 80, 80]);
+    q.unwatch(7);
+    assert_eq!(q.watch(9, 103), Ok(FIRST_EVENT));
+    assert_eq!(model(|m| *m.watches.last().unwrap()), (103, 80, FIRST_EVENT));
+    q.reset().unwrap();
+}
+
+#[test]
+fn pending_queue_fences_allow_scanout_and_reversed_completion_then_reuse() {
+    reset();
+    model(|m| { m.aperture = true; m.low_features = !0; m.hold = true; });
+    let mut q = queue();
+    q.context_fences = true;
+    let mut cmd = [0; 32];
+    wire::put32(&mut cmd, 0, 0x207);
+    wire::put32(&mut cmd, 16, 7);
+    let a = q.defer(&cmd, 1).unwrap();
+    let b = q.defer(&cmd, 2).unwrap();
+    assert_ne!(a, b);
+    assert_eq!(q.poll(7), Ok((0, 0)));
+    model(|m| { let (id, bytes) = m.held.pop().unwrap(); m.finish(id, bytes); });
+    q.execute(&wire::Command::display_info(), wire::OK_DISPLAY_INFO, wire::DISPLAY_INFO_BYTES).unwrap();
+    assert_eq!(q.poll(8), Ok((0, 0)));
+    assert_eq!(q.poll(7), Ok((b, 0)));
+    assert_eq!(q.poll(7), Ok((0, 0)));
+    model(|m| { m.hold = false; m.fault = Fault::Reject; });
+    let c = q.defer(&cmd, 3).unwrap();
+    assert_eq!(b, c);
+    assert_eq!(q.poll(7), Ok((0, c)));
+    model(|m| { m.fault = Fault::None; let (id, bytes) = m.held.pop().unwrap(); m.finish(id, bytes); });
+    assert_eq!(q.poll(7), Ok((a, 0)));
+    q.reset().unwrap();
+    assert_eq!(model(|m| m.released.len()), 3);
+}
+
+#[test]
+fn full_timeline_pool_never_consumes_the_display_pair() {
+    reset();
+    model(|m| { m.aperture = true; m.low_features = !0; m.hold = true; });
+    let mut q = queue();
+    q.context_fences = true;
+    let mut cmd = [0; 32];
+    wire::put32(&mut cmd, 0, 0x207);
+    wire::put32(&mut cmd, 16, 7);
+    for _ in 0..4 {
+        let mut mask = 0;
+        for i in 1..=31 {
+            mask |= q.defer(&cmd, i).unwrap();
+        }
+        assert_eq!(mask.count_ones(), 31);
+        assert_eq!(q.defer(&cmd, 32), Err(RequestError::Unsupported));
+        q.execute(&wire::Command::display_info(), wire::OK_DISPLAY_INFO, wire::DISPLAY_INFO_BYTES).unwrap();
+        model(|m| { while let Some((id, bytes)) = m.held.pop() { m.finish(id, bytes); } });
+        assert_eq!(q.poll(7), Ok((mask, 0)));
+    }
 }

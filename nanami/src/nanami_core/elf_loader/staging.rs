@@ -55,6 +55,17 @@ where F: FnMut(usize, &mut [u8]) -> Result<(), CapabilityError> {
     fn len(&self) -> usize { self.buffer.len() }
 
     fn read(&mut self, offset: usize, length: usize) -> Result<&[u8], CapabilityError> {
+        self.read_cached(offset, length, 0)
+    }
+}
+
+impl<F> StagedImage<'_, F>
+where F: FnMut(usize, &mut [u8]) -> Result<(), CapabilityError> {
+    // Each cached page must have one fixed source offset for the entire
+    // image. Window's low and high ranges never share a page.
+    fn read_cached(&mut self, offset: usize, length: usize, bias: usize)
+        -> Result<&[u8], CapabilityError>
+    {
         let end = offset.checked_add(length).ok_or(CapabilityError::InvalidArgument)?;
         if end > self.buffer.len() { return Err(CapabilityError::InvalidArgument); }
         if length != 0 {
@@ -71,7 +82,8 @@ where F: FnMut(usize, &mut [u8]) -> Result<(), CapabilityError> {
                 if loaded & mask != 0 { continue; }
                 let start = page * self.page_size;
                 let limit = (start + self.page_size).min(self.buffer.len());
-                (self.copy)(start, &mut self.buffer[start..limit])?;
+                let source = start.checked_add(bias).ok_or(CapabilityError::InvalidArgument)?;
+                (self.copy)(source, &mut self.buffer[start..limit])?;
                 // Publish only a successful complete page. A failed request
                 // cannot leak stale bytes from this or the preceding image.
                 if word < self.loaded.len() {
@@ -87,15 +99,17 @@ where F: FnMut(usize, &mut [u8]) -> Result<(), CapabilityError> {
 
 /// A parser view of a validated, immutable source. Only ELF metadata passes
 /// through this window. LOAD contents remain owned by the supervisor.
-/// Symbol lookup alternates between the symbol and string tables. Reuse
-/// the existing image scratch as a sparse prefix, retaining the bounded
-/// sliding window for distant tables and reads that cross the prefix.
+/// ELF usually places dynamic tables near the start and the full symbol
+/// and string tables near the end. Cache both ends lazily in the existing
+/// scratch. Reads between or across the ranges use a sliding window.
 pub struct Window<'a, F> {
     storage: &'a mut [u8],
     bytes: usize,
     start: usize,
     valid: usize,
-    prefix: StagedImage<'a, F>,
+    cached: StagedImage<'a, F>,
+    low_end: usize,
+    gap: usize,
 }
 
 impl<'a, F> Window<'a, F>
@@ -103,9 +117,21 @@ where F: FnMut(usize, &mut [u8]) -> Result<(), CapabilityError> {
     pub fn new(storage: &'a mut [u8], bytes: usize, scratch: &'a mut [u8], copy: F)
         -> Result<Self, CapabilityError>
     {
+        let page = storage.len();
+        if page == 0 { return Err(CapabilityError::InvalidArgument); }
         let limit = scratch.len().min(bytes);
-        let prefix = StagedImage::new(&mut scratch[..limit], storage.len(), copy)?;
-        Ok(Self { storage, bytes, start: 0, valid: 0, prefix })
+        let (low_end, gap, capacity) = if limit < bytes && limit / page >= 2 {
+            // Align both ends of the uncached gap to source page boundaries.
+            // The page containing the last file byte can be partial.
+            let gap = (bytes - limit).checked_next_multiple_of(page)
+                .ok_or(CapabilityError::InvalidArgument)?;
+            let low_end = (limit / page / 2) * page;
+            (low_end, gap, bytes - gap)
+        } else {
+            (limit, 0, limit)
+        };
+        let cached = StagedImage::new(&mut scratch[..capacity], page, copy)?;
+        Ok(Self { storage, bytes, start: 0, valid: 0, cached, low_end, gap })
     }
 }
 
@@ -117,13 +143,17 @@ where F: FnMut(usize, &mut [u8]) -> Result<(), CapabilityError> {
         let end = offset.checked_add(length).filter(|&end| end <= self.bytes)
             .ok_or(CapabilityError::InvalidArgument)?;
         if length > self.storage.len() { return Err(CapabilityError::InvalidArgument); }
-        if end <= self.prefix.len() {
-            return self.prefix.read(offset, length);
+        if length == 0 { return Ok(&[]); }
+        if end <= self.low_end {
+            return self.cached.read(offset, length);
+        }
+        if self.gap != 0 && offset >= self.low_end + self.gap {
+            return self.cached.read_cached(offset - self.gap, length, self.gap);
         }
         if offset < self.start || end > self.start + self.valid {
             self.valid = 0;
             let count = (self.bytes - offset).min(self.storage.len());
-            (self.prefix.copy)(offset, &mut self.storage[..count])?;
+            (self.cached.copy)(offset, &mut self.storage[..count])?;
             self.start = offset;
             self.valid = count;
         }

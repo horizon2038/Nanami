@@ -7,6 +7,12 @@ use nanami_runtime::Word;
 
 #[path = "cursor.rs"]
 mod cursor;
+pub(crate) use cursor::CursorPlane;
+#[path = "scanout.rs"]
+mod scanout;
+#[path = "damage.rs"]
+mod damage;
+pub(crate) use damage::{compact_present_damage, intersect_rect, union_rect};
 
 #[derive(Clone, Copy)]
 pub struct ScreenInfo {
@@ -58,7 +64,7 @@ impl Rgb888Blend {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Rect {
     pub x: i32,
     pub y: i32,
@@ -105,10 +111,18 @@ pub struct Framebuffer {
     merged_present: bool,
     batch_present: bool,
     gpu: Option<gpu::Surface>,
+    image: Option<gpu::display::Image>,
+    direct: Option<scanout::Front>,
     gpu_failed: Cell<bool>,
+    #[cfg(honoka_vulkan)]
+    pub(crate) vulkan: Option<crate::vulkan::Worker>,
 }
 
 impl Framebuffer {
+    pub(crate) fn display_port(&self) -> Word {
+        self.display_port
+    }
+
     pub fn new(
         display_port: Word,
         vaddr: Word,
@@ -131,7 +145,11 @@ impl Framebuffer {
             merged_present: false,
             batch_present: false,
             gpu: None,
+            image: None,
+            direct: None,
             gpu_failed: Cell::new(false),
+            #[cfg(honoka_vulkan)]
+            vulkan: None,
         })
     }
 
@@ -165,8 +183,51 @@ impl Framebuffer {
             merged_present: false,
             batch_present: false,
             gpu: Some(surface),
+            image: None,
+            direct: None,
             gpu_failed: Cell::new(false),
+            #[cfg(honoka_vulkan)]
+            vulkan: None,
         }))
+    }
+
+    pub fn transaction_kind(&self) -> Option<&'static str> {
+        self.image.as_ref().map(|image| match image.kind {
+            gpu::display::FRAMEBUFFER => "framebuffer",
+            gpu::display::VIRTUAL => "virtual",
+            gpu::display::NATIVE => "native",
+            _ => "unknown",
+        })
+    }
+
+    /// Only import the screen canvas. Scratch canvases never own scanout.
+    pub fn enable_transactions(&mut self) -> Result<(), nanami_runtime::RequestError> {
+        use nanami_runtime::RequestError;
+        if self.image.is_some() {
+            return Err(RequestError::InvalidArgument);
+        }
+        let surface = self.gpu.as_ref().ok_or(RequestError::Unsupported)?;
+        let image = gpu::display::Image::import(surface)?;
+        let full = gpu::Rect {
+            x: 0,
+            y: 0,
+            width: surface.layout.width,
+            height: surface.layout.height,
+        };
+        if let Err(error) = image.test_commit(&[full]) {
+            image.release()?;
+            return Err(error);
+        }
+        let direct = image.features & gpu::display::DIRECT_SCANOUT != 0;
+        self.image = Some(image);
+        if direct {
+            // This is the only fallback boundary. Both direct buffers
+            // must be ready before the first submitted frame.
+            if let Err(error) = self.enable_scanout() {
+                nanami_runtime::println!("[honoka] direct scanout unavailable: {:?}", error);
+            }
+        }
+        Ok(())
     }
 
     pub fn new_gpu_canvas(&self) -> Option<Self> {
@@ -189,6 +250,9 @@ impl Framebuffer {
     pub fn compose_on_cpu(mut self) -> Self {
         if let Some(surface) = &mut self.gpu {
             surface.accelerated &= !(gpu::CAP_FILL | gpu::CAP_COPY);
+            if let Some(front) = &mut self.direct {
+                front.surface.accelerated = surface.accelerated;
+            }
         }
         self
     }
@@ -257,11 +321,13 @@ impl Framebuffer {
     }
 
     pub fn merged_present(&self) -> bool {
-        self.merged_present
+        self.direct.is_some() || self.merged_present
     }
 
     pub fn present_batch_size(&self) -> usize {
-        if self.batch_present {
+        if let Some(image) = &self.image {
+            image.max_damage()
+        } else if self.batch_present {
             gpu::MAX_PRESENT_BATCH
         } else {
             1
@@ -312,7 +378,7 @@ impl Framebuffer {
         if self.gpu_failed.get() {
             return Err(RequestError::Transport);
         }
-        if rects.len() > self.present_batch_size() {
+        if self.direct.is_some() || rects.len() > self.present_batch_size() {
             return Err(RequestError::InvalidArgument);
         }
         let mut clipped = rects.iter().filter_map(|&rect| self.clip_present_rect(rect));
@@ -320,6 +386,15 @@ impl Framebuffer {
             return Ok(());
         };
         fence(Ordering::Release);
+        if let Some(image) = &self.image {
+            let mut damage = [first; gpu::display::MAX_DAMAGE];
+            let mut count = 1;
+            for rect in clipped {
+                damage[count] = rect;
+                count += 1;
+            }
+            return self.gpu_result(image.commit(&damage[..count]).map(|_| ()));
+        }
         if let Some(surface) = &self.gpu {
             let Some(second) = clipped.next() else {
                 return self.gpu_result(gpu::present(surface, first));
@@ -476,6 +551,19 @@ impl Framebuffer {
             }
             py += 1;
         }
+    }
+
+    #[cfg(honoka_vulkan)]
+    pub fn composition_plane(&self, area: Rect) -> Option<crate::vulkan::Plane> {
+        if self.gpu_failed.get() || !self.screen.packed_rgb888() || area.is_empty()
+            || area.x < 0 || area.y < 0
+            || area.x as usize + area.width as usize > self.screen.width
+            || area.y as usize + area.height as usize > self.screen.height
+        {
+            return None;
+        }
+        crate::vulkan::Plane::clipped(self.vaddr, self.bytes, self.screen.stride_bytes,
+            area.x as usize, area.y as usize, area.width as usize, area.height as usize)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -803,6 +891,12 @@ pub fn parse_screen_info(detail0: Word, detail1: Word) -> ScreenInfo {
 impl Drop for Framebuffer {
     fn drop(&mut self) {
         if !self.gpu_failed.get() {
+            if let Some(front) = self.direct.take() {
+                front.release();
+            }
+            if let Some(image) = self.image.take() {
+                let _ = image.release();
+            }
             if let Some(surface) = &self.gpu {
                 let _ = gpu::destroy(surface);
             }

@@ -1,6 +1,7 @@
 """Debian import validation; no downloads, chroot, mmdebstrap or VM required."""
 import io
 import json
+import os
 from pathlib import Path
 import tarfile
 import tempfile
@@ -31,6 +32,124 @@ def archive(path, extra=()):
 
 
 class DebianBuild(unittest.TestCase):
+    def test_check_command_propagates_failure_through_the_report_pipe(self):
+        # Exercise only the shell command's error handling and options.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("vk-check", "gl-check"):
+                path = root / name
+                path.write_text('#!/bin/sh\necho "${0##*/} $*"\n'
+                                'case "$2" in x11|glx) test "$NANAMI_CHECK_X11" = 1 || exit 8 ;; esac\n'
+                                'case "$2" in\n'
+                                '  external-map|external-queue) test -z "$NANAMI_CHECK_ENGINE" || exit 5 ;;\n'
+                                '  *) test "$NANAMI_CHECK_ENGINE" = "$EXPECT" || exit 6 ;;\n'
+                                'esac\n'
+                                'if [ "$NANAMI_VENUS_PROFILE" != 1 ]; then exit 7; fi\n'
+                                'if [ "${0##*/} $*" = "$FAIL" ]; then exit 9; fi\n')
+                path.chmod(0o755)
+            expected = ["vk-check venus-intel x11", "gl-check venus-intel x11",
+                        "gl-check venus-intel glx", "vk-check venus-intel record", "vk-check venus-intel timeline",
+                        "vk-check venus-intel transfer", "vk-check venus-intel timestamp",
+                        "vk-check venus-intel future",
+                        "vk-check venus-intel external-map", "vk-check venus-intel external",
+                        "vk-check venus-intel external-queue", "vk-check venus-intel external-sync",
+                        "vk-check venus-intel external-fence"]
+            for index, fail in enumerate(expected + [""]):
+                env = dict(os.environ, TMPDIR=tmp, PATH=tmp + os.pathsep + os.environ["PATH"], FAIL=fail)
+                env.pop("NANAMI_CHECK_ENGINE", None)
+                env["EXPECT"] = ("", "local", "forwarded")[index % 3]
+                mode = ["--" + env["EXPECT"]] if env["EXPECT"] else []
+                result = subprocess.run(["bash", build.HERE / "nanami-gpu-check", "--glx", "--timeline",
+                                         "--record", "--transfer", "--timestamp", "--sharing", "--sync", "--profile", *mode],
+                                        env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 9 if fail else 0)
+                report = Path(result.stdout.splitlines()[0].removeprefix("GPU report "))
+                self.assertEqual(report.parent, root)
+                text = report.read_text()
+                self.assertEqual([line for line in text.splitlines() if "-check " in line],
+                                 expected[:index + 1])
+                self.assertEqual("checks passed" in text, not fail)
+
+    def test_gpu_accounting_modes_are_exclusive(self):
+        command = ["bash", build.HERE / "nanami-gpu-check", "--forwarded", "--local"]
+        result = subprocess.run(command, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("only one GPU accounting source", result.stderr)
+
+    def test_gpu_bootstrap_is_optional_and_reused_archives_are_checked(self):
+        for docker in [False, True]:
+            def command(graphics):
+                if docker:
+                    return build.docker_bootstrap_command(build.DEFAULT_MIRROR, graphics=graphics)
+                return build.bootstrap_command("-", build.DEFAULT_MIRROR, graphics=graphics)
+            for package in build.GRAPHICS_PACKAGES:
+                self.assertIn(package, next(arg for arg in command(True) if arg.startswith("--include=")).split(","))
+                self.assertNotIn(package, " ".join(command(False)))
+        with tempfile.TemporaryDirectory() as tmp:
+            path, output = Path(tmp) / "debian.tar", Path(tmp) / "image"
+            archive(path)
+            with self.assertRaisesRegex(ValueError, "requires --with-graphics"):
+                build.assemble(path, output, venus_build=Path(tmp))
+            with self.assertRaisesRegex(ValueError, "virtio_icd"):
+                build.assemble(path, output, graphics=True)
+            self.assertFalse(output.exists())
+
+    def test_only_graphics_bundles_select_the_private_venus_icd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path, output = root / "debian.tar", root / "image"
+            archive(path, [(name, b"test", None) for name in [
+                build.VENUS_ICD, "usr/lib/x86_64-linux-gnu/libvulkan_virtio.so",
+                "usr/lib/x86_64-linux-gnu/dri/zink_dri.so", "usr/bin/vulkaninfo"]])
+            directory = root / "build/src/virtio/vulkan"
+            directory.mkdir(parents=True)
+            header = b"\x7fELF\x02\x01" + bytes(12) + b"\x3e\0"
+            (directory / "libvulkan_virtio.so").write_bytes(header)
+            (directory / "virtio_icd.x86_64.json").write_text('{"ICD":{"library_path":"/build/path"}}')
+            def compile_launcher(command, check):
+                self.assertTrue(check)
+                if command[0] == "sh":
+                    name = {"build.sh": "vk-check", "build-zink.sh": "gl-check"}[Path(command[1]).name]
+                    (Path(command[-1]) / name).write_bytes(header)
+                else:
+                    Path(command[-1]).write_bytes(header)
+            with mock.patch.object(build.subprocess, "run", side_effect=compile_launcher):
+                build.assemble(path, output, graphics=True, venus_build=root, graphics_checks=True)
+            with tarfile.open(output / "overlay.tar") as overlay:
+                def config(name):
+                    return json.load(overlay.extractfile(name + "/config.json"))
+                for name, desktop in [("debian", False), ("debian-desktop", True)]:
+                    self.assertEqual(config(name), build.configuration(desktop))
+                    gpu = config(name + "-gpu")
+                    self.assertEqual(gpu["annotations"]["io.nanami.graphics"], "true")
+                    self.assertEqual(gpu["annotations"].get("io.nanami.graphics.render-only"),
+                                     None if desktop else "true")
+                    self.assertEqual(gpu["process"]["args"], [
+                        "/" + build.GPU_LAUNCHER, "--icd", "/" + build.PRIVATE_ICD,
+                        *config(name)["process"]["args"]])
+                    self.assertIn("GALLIUM_DRIVER=zink", gpu["process"]["env"])
+                    self.assertEqual("LIBGL_KOPPER_DRI2=true" in gpu["process"]["env"], desktop)
+                    self.assertNotIn("LIBGL_KOPPER_DRI2=true", config(name)["process"]["env"])
+                    self.assertEqual("NANAMI_XORG_GLX=1" in gpu["process"]["env"], desktop)
+                    self.assertNotIn("NANAMI_XORG_GLX=1", config(name)["process"]["env"])
+                manifest = json.load(overlay.extractfile("debian/rootfs/" + build.PRIVATE_ICD))
+                self.assertEqual(manifest["ICD"]["library_path"], "/" + build.PRIVATE_LIBRARY)
+                self.assertEqual(overlay.extractfile("debian/rootfs/" + build.VENUS_ICD).read(), b"test")
+                self.assertEqual(overlay.getmember("debian/rootfs/" + build.GPU_LAUNCHER).mode, 0o755)
+                for name in ("vk-check", "gl-check", "nanami-gpu-check"):
+                    self.assertEqual(overlay.getmember("debian/rootfs/usr/local/bin/" + name).mode, 0o755)
+                self.assertFalse(any("nanami-desktop-test" in name for name in overlay.getnames()))
+
+    def test_observer_is_opt_in_and_reserved_for_test_images(self):
+        for args in (["--intel-observer"], ["--with-graphics-checks"],
+                     ["--with-graphics", "--image", "--venus-build", "icd", "--intel-observer"]):
+            with self.subTest(args=args), mock.patch("sys.argv", ["build.py", *args]), \
+                    mock.patch("sys.stderr", io.StringIO()) as stderr, self.assertRaises(SystemExit):
+                try:
+                    build.main()
+                finally:
+                    self.assertIn("require", stderr.getvalue())
+
     def test_backend_auto_selects_docker_on_mac_and_native_on_linux(self):
         for system, expected in [("Darwin", "docker"), ("Linux", "native")]:
             with self.subTest(system=system), mock.patch.object(build.platform, "system", return_value=system):
@@ -309,7 +428,12 @@ class DebianBuild(unittest.TestCase):
             self.assertIn("--desktop", config["process"]["args"])
             xorg = (guest / "etc/X11/xorg-nanami.conf").read_text()
             self.assertIn('/dev/dri/card0', xorg)
-            self.assertIn('Disable "glx"', xorg)
+            modules = guest / "etc/X11"
+            kms = (modules / "nanami-kms.d/10-modules.conf").read_text()
+            graphics = (modules / "nanami-graphics.d/10-modules.conf").read_text()
+            self.assertIn('Disable "glx"', kms)
+            self.assertIn('Load "glx"', graphics)
+            self.assertNotIn('"glx"', xorg)
             self.assertIn('Option "AccelMethod" "none"', xorg)
             self.assertIn('Option "Device" "/dev/input/event0"', xorg)
             self.assertIn('Option "Device" "/dev/input/event1"', xorg)
@@ -318,6 +442,12 @@ class DebianBuild(unittest.TestCase):
             self.assertIn('/usr/bin/dbus-uuidgen > /etc/machine-id', init)
             self.assertIn('/usr/bin/dbus-run-session /usr/bin/xfce4-session', init)
             self.assertIn('export GSETTINGS_BACKEND=keyfile', init)
+            self.assertIn('-configdir "$modules"', init)
+            select = init[init.index("    modules="):init.index("    exec /usr/bin/xinit")]
+            for env, expected in [({}, "nanami-kms.d"), ({"NANAMI_XORG_GLX": "1"}, "nanami-graphics.d")]:
+                path = subprocess.check_output(
+                    ["/bin/sh", "-eu", "-c", select + 'printf %s "$modules"'], env=env, text=True)
+                self.assertEqual(path, "/etc/X11/" + expected)
             # Evaluate only the packaged export. Leave /init's filesystem
             # setup and Xorg startup to the guest.
             desktop = init.split('if [ "${1:-}" = "--desktop" ]', 1)[1]

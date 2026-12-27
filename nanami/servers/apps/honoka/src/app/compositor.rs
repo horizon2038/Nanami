@@ -7,7 +7,8 @@ use crate::constants::{
     TITLE_BAR_HEIGHT,
 };
 use crate::font::TextRenderer;
-use crate::framebuffer::{clamp_i32, Framebuffer, Rect, ScreenInfo};
+use crate::framebuffer::CursorPlane;
+use crate::framebuffer::{clamp_i32, compact_present_damage, intersect_rect, union_rect, Framebuffer, Rect, ScreenInfo};
 use crate::info_panel::InfoPanel;
 use crate::input::InputEvent;
 use crate::motion_damage::MotionDamage;
@@ -15,6 +16,11 @@ use crate::profile::Profile;
 
 #[path = "fbdev_damage.rs"]
 mod fbdev_damage;
+#[path = "surface.rs"]
+mod surface;
+use surface::{Surface, ImageView};
+#[path = "images.rs"]
+mod images;
 #[path = "present_windows.rs"]
 mod present_windows;
 #[path = "resize.rs"]
@@ -74,14 +80,7 @@ struct Window {
     height: i32,
     visible: bool,
     opacity: u8,
-    damage_queue: Word,
-    local_fb: Word,
-    /// Stable captured fbdev pixels; native damage-queue clients need no copy.
-    fbdev_capture: Word,
-    polled_fbdev: bool,
-    fb_size: Word,
-    fb_width: usize,
-    fb_height: usize,
+    surface: Surface,
     retired_fb: Option<(Word, Word)>,
     input_queue: Word,
     input_notify: Word,
@@ -94,8 +93,33 @@ struct Window {
 }
 
 impl Window {
+    fn has_image(&self) -> bool {
+        self.surface.image().is_some()
+    }
+
+    fn image_area(self, dirty: Rect) -> Option<Rect> {
+        let image = self.surface.image()?;
+        let content = self.content_rect();
+        intersect_rect(Rect::new(
+            content.x, content.y,
+            content.width.min(image.width as i32),
+            content.height.min(image.height as i32),
+        ), dirty)
+    }
+
+    #[cfg(honoka_vulkan)]
+    fn layer(self, area: Rect) -> Option<crate::vulkan::Layer> {
+        use crate::vulkan::{Layer, Plane};
+        let image = self.surface.image()?;
+        let content = self.content_rect();
+        let source = Plane::clipped(image.address, image.bytes, image.stride,
+            (area.x - content.x) as usize, (area.y - content.y) as usize,
+            area.width as usize, area.height as usize)?;
+        Some(Layer { source, opacity: self.opacity })
+    }
+
     fn visible_polled_fbdev(&self) -> bool {
-        self.used && self.visible && self.polled_fbdev && self.local_fb != 0 && self.damage_queue == 0
+        self.used && self.visible && self.surface.polled()
     }
 
     const EMPTY: Self = Self {
@@ -108,13 +132,7 @@ impl Window {
         height: 0,
         visible: false,
         opacity: nanami_client::gfx::honoka::HONOKA_WINDOW_OPACITY_OPAQUE,
-        damage_queue: 0,
-        local_fb: 0,
-        fbdev_capture: 0,
-        polled_fbdev: false,
-        fb_size: 0,
-        fb_width: 0,
-        fb_height: 0,
+        surface: Surface::EMPTY,
         retired_fb: None,
         input_queue: 0,
         input_notify: 0,
@@ -146,8 +164,15 @@ impl Window {
     }
 }
 
+#[cfg(honoka_vulkan)]
+#[path = "composition.rs"]
+mod composition;
+
 pub struct Compositor {
+    #[cfg(honoka_vulkan)]
+    frame: composition::Frame,
     framebuffer: Framebuffer,
+    images: images::Surfaces,
     profile: Profile,
     background: Option<BackgroundCache>,
     info_panel: InfoPanel,
@@ -155,6 +180,7 @@ pub struct Compositor {
     next_window_generation: Word,
     cursor_x: i32,
     cursor_y: i32,
+    cursor_plane: CursorPlane,
     dragging_window: Option<usize>,
     fbdev_poll_available: bool,
     drag_origin_x: i32,
@@ -204,8 +230,23 @@ impl Compositor {
             draw_menu_bar(canvas, screen, theme, full);
             info_panel.draw(canvas, &text, full);
         });
+        #[cfg(honoka_vulkan)]
+        let framebuffer = {
+            let mut target = framebuffer;
+            match crate::vulkan::Worker::start(
+                exec_port, exec_shm, exec_shm_size, timer_port, env!("NANAMI_HONOKA_RENDERER"),
+            ) {
+                Ok(worker) => target.vulkan = Some(worker),
+                Err(error) => nanami_runtime::println!("[honoka] Vulkan startup failed {}", error),
+            }
+            target
+        };
         let mut this = Self {
+            cursor_plane: CursorPlane::new(&framebuffer),
             framebuffer,
+            #[cfg(honoka_vulkan)]
+            frame: composition::Frame::new(),
+            images: images::Surfaces::default(),
             profile: Profile::new(timer_port),
             background,
             info_panel,
@@ -248,7 +289,41 @@ impl Compositor {
         Some(this)
     }
 
+    #[cfg(honoka_vulkan)]
+    pub fn attach_compositor(
+        &mut self,
+        owner: Word,
+        version: Word,
+        op: Word,
+        count: Word,
+        handle: Word,
+    ) -> Result<(Word, Word), nanami_runtime::RequestError> {
+        let worker = self.framebuffer.vulkan.as_mut()
+            .ok_or(nanami_runtime::RequestError::Unsupported)?;
+        if op == 0 && count == 0 {
+            return worker.attach(owner, version);
+        }
+        if op != nanami_client::gfx::honoka::composition::REGISTER {
+            return Err(nanami_runtime::RequestError::InvalidArgument);
+        }
+        let result = worker.register(owner, version, count, handle)?;
+        let screen = self.framebuffer.screen();
+        self.mark_dirty(Rect::new(0, 0, screen.width as i32, screen.height as i32));
+        Ok(result)
+    }
+
     pub fn render_if_needed(&mut self) -> bool {
+        // A display cursor does not need the primary's in-flight tiles.
+        if matches!(self.cursor_plane, CursorPlane::Active(_)) {
+            self.flush_cursor_motion();
+        }
+        #[cfg(honoka_vulkan)]
+        if let Some(worker) = &mut self.framebuffer.vulkan {
+            worker.drain();
+            if self.frame.active() {
+                return self.resume_frame();
+            }
+        }
         self.flush_motion_damage();
         if self.dirty_count == 0 {
             return false;
@@ -269,13 +344,26 @@ impl Compositor {
         }
 
         let before = self.profile.now();
+        self.framebuffer.prepare_scanout(&self.dirty_rects[..count]);
+        #[cfg(honoka_vulkan)]
+        if self.framebuffer.vulkan.as_ref().is_some_and(crate::vulkan::Worker::ready) {
+            self.frame.begin(&self.dirty_rects[..count], before);
+            return self.resume_frame();
+        }
         let mut i = 0usize;
         while i < count {
             self.render_rect(self.dirty_rects[i]);
             i += 1;
         }
 
+        let presented = self.present_frame(count, before);
+        self.finish_cursor_setup(presented);
+        self.has_pending_render()
+    }
+
+    fn present_frame(&mut self, count: usize, before: Option<u64>) -> bool {
         let composited = self.profile.now();
+        let mut presented = true;
         let mut present_count = count;
         if self.framebuffer.merged_present() && count > self.framebuffer.present_batch_size() {
             present_count = compact_present_damage(
@@ -284,13 +372,40 @@ impl Compositor {
             );
         }
         for rects in self.dirty_rects[..present_count].chunks(self.framebuffer.present_batch_size()) {
-            if let Err(error) = self.framebuffer.present(rects) {
+            if let Err(error) = self.framebuffer.present_composited(rects) {
+                presented = false;
                 nanami_runtime::println!("[honoka] display present failed: {}", error);
+            } else if option_env!("NANAMI_FB_PROFILE") == Some("1") {
+                self.profile.transaction_kind = self.framebuffer.transaction_kind();
             }
         }
         self.profile.record(before, composited, count);
+        presented
+    }
 
-        false
+    // The first successful primary commit establishes our display lease.
+    // Queue any software repaint on the live damage list, never on a
+    // completed Vulkan frame that will be discarded after presentation.
+    fn finish_cursor_setup(&mut self, presented: bool) {
+        if matches!(self.cursor_plane, CursorPlane::Pending) {
+            if !presented {
+                self.cursor_plane = CursorPlane::Composited;
+                // The first primary frame and its pointer may both be
+                // missing. Retry the full scene once with a CPU cursor.
+                self.mark_dirty(self.screen_rect());
+                return;
+            }
+            self.cursor_plane.show(
+                &self.framebuffer,
+                self.cursor_x,
+                self.cursor_y,
+                self.theme.cursor,
+                self.theme.cursor_shadow,
+            );
+            if matches!(self.cursor_plane, CursorPlane::Composited) {
+                self.mark_dirty(self.cursor_rect());
+            }
+        }
     }
 
     pub fn process_input(&mut self, event: InputEvent) -> bool {
@@ -316,6 +431,12 @@ impl Compositor {
         &mut self,
         operation: Word,
     ) -> Result<(Word, Word), nanami_runtime::RequestError> {
+        #[cfg(honoka_vulkan)]
+        if operation == nanami_client::gfx::honoka::HONOKA_PROFILE_VULKAN {
+            return self.framebuffer.vulkan.as_ref()
+                .and_then(crate::vulkan::Worker::counters)
+                .ok_or(nanami_runtime::RequestError::Unsupported);
+        }
         self.profile.request(operation)
     }
 
@@ -357,16 +478,14 @@ impl Compositor {
     }
 
     pub fn invalidate_presented_framebuffers(&mut self, identifier: Word, already_polled: bool) {
-        if self.dragging_window.is_some() {
-            return;
-        }
         // Treat notifications as a set of hints, never as an exact window ID.
         // This also works with existing clients that mint only the low 32 bits.
         let hints = identifier & present_windows::HINT_MASK;
         for index in 0..MAX_WINDOWS {
             let window = self.windows[index];
             if window.used && (hints == 0 || window.id & hints != 0)
-                && !(already_polled && window.polled_fbdev)
+                && (self.dragging_window.is_none() || matches!(window.surface, Surface::Registered(_)))
+                && !(already_polled && window.surface.polled())
             {
                 self.drain_window_damage(index);
             }
@@ -403,7 +522,7 @@ impl Compositor {
         let mut i = 0usize;
         while i < MAX_WINDOWS {
             let window = self.windows[i];
-            if window.used && window.visible && window.local_fb != 0 && window.damage_queue != 0 {
+            if window.used && window.visible && matches!(window.surface, Surface::Queue { .. }) {
                 self.drain_window_damage(i);
             }
             i += 1;
@@ -459,13 +578,7 @@ impl Compositor {
             height,
             visible: true,
             opacity: nanami_client::gfx::honoka::HONOKA_WINDOW_OPACITY_OPAQUE,
-            damage_queue: 0,
-            local_fb: 0,
-            fbdev_capture: 0,
-            polled_fbdev: false,
-            fb_size: 0,
-            fb_width: 0,
-            fb_height: 0,
+            surface: Surface::EMPTY,
             retired_fb: None,
             input_queue: 0,
             input_notify: 0,
@@ -549,7 +662,7 @@ impl Compositor {
         window_id: Word,
     ) -> Result<(Word, Word), nanami_runtime::RequestError> {
         let index = self.find_owned_window(owner_pid, window_id)?;
-        if self.windows[index].local_fb != 0 {
+        if !matches!(self.windows[index].surface, Surface::Detached { .. }) {
             return Err(nanami_runtime::RequestError::InvalidArgument);
         }
         let pixel_bytes = self.window_pixel_bytes(index)?;
@@ -557,14 +670,13 @@ impl Compositor {
             nanami_client::gfx::honoka::HONOKA_DAMAGE_QUEUE_BYTES.saturating_add(pixel_bytes);
         let (local_vaddr, peer_vaddr) = nanami_runtime::request_shared_memory(owner_pid, size)?;
         self.init_damage_queue(local_vaddr);
-        self.windows[index].damage_queue = local_vaddr;
-        self.windows[index].local_fb =
-            local_vaddr.saturating_add(nanami_client::gfx::honoka::HONOKA_DAMAGE_QUEUE_BYTES);
-        self.windows[index].fb_size = pixel_bytes;
         let content = self.windows[index].content_rect();
-        self.windows[index].fb_width = content.width as usize;
-        self.windows[index].fb_height = content.height as usize;
-        self.clear_logical_framebuffer(self.windows[index].local_fb, pixel_bytes);
+        self.windows[index].surface =
+            Surface::queue(local_vaddr, content.width as usize, content.height as usize);
+        self.clear_logical_framebuffer(
+            local_vaddr + nanami_client::gfx::honoka::HONOKA_DAMAGE_QUEUE_BYTES,
+            pixel_bytes,
+        );
         self.mark_dirty(self.windows[index].rect());
         Ok((peer_vaddr, size))
     }
@@ -586,17 +698,18 @@ impl Compositor {
         polled: bool,
     ) -> Result<(Word, Word), nanami_runtime::RequestError> {
         let index = self.find_owned_window(owner_pid, window_id)?;
-        if target_pid == 0 || self.windows[index].local_fb != 0 || (polled && !self.fbdev_poll_available) {
+        if target_pid == 0 || !matches!(self.windows[index].surface, Surface::Detached { .. })
+            || (polled && !self.fbdev_poll_available)
+        {
             return Err(nanami_runtime::RequestError::InvalidArgument);
         }
         // Reattaching a Linux fbdev mapping preserves the display mode even
         // when its viewport was resized while that mapping was detached.
         let content = self.windows[index].content_rect();
         let window = self.windows[index];
-        let (width, height) = if window.fb_width != 0 && window.fb_height != 0 {
-            (window.fb_width, window.fb_height)
-        } else {
-            (content.width as usize, content.height as usize)
+        let (width, height) = match window.surface {
+            Surface::Detached { mode: Some(mode) } => mode,
+            _ => (content.width as usize, content.height as usize),
         };
         let pixel_bytes = width
             .checked_mul(height)
@@ -605,20 +718,18 @@ impl Compositor {
             .ok_or(nanami_runtime::RequestError::InvalidArgument)?;
         let (local_vaddr, peer_vaddr) =
             nanami_runtime::request_shared_memory(target_pid, pixel_bytes)?;
-        self.windows[index].damage_queue = 0;
-        self.windows[index].local_fb = local_vaddr;
-        self.windows[index].fb_size = pixel_bytes;
-        self.windows[index].fb_width = width;
-        self.windows[index].fb_height = height;
-        self.clear_logical_framebuffer(self.windows[index].local_fb, pixel_bytes);
+        self.clear_logical_framebuffer(local_vaddr, pixel_bytes);
         // Keep this outside the small compositor heap, and reclaim it with
         // the fbdev attachment. If RAM is unavailable, retain full redraws.
         let captured = nanami_runtime::request_memory_create(pixel_bytes).unwrap_or(0);
         if captured != 0 {
             self.clear_logical_framebuffer(captured, pixel_bytes);
         }
-        self.windows[index].fbdev_capture = captured;
-        self.windows[index].polled_fbdev = polled;
+        self.windows[index].surface = Surface::Fbdev {
+            live: ImageView::packed(local_vaddr, width, height),
+            capture: (captured != 0).then_some(captured),
+            polled,
+        };
         self.mark_dirty(self.windows[index].rect());
         Ok((peer_vaddr, pixel_bytes))
     }
@@ -630,21 +741,12 @@ impl Compositor {
     ) -> Result<(), nanami_runtime::RequestError> {
         let index = self.find_owned_window(owner_pid, window_id)?;
         let window = self.windows[index];
-        if window.damage_queue != 0 || window.local_fb == 0 || window.fb_size == 0 {
+        if !matches!(window.surface, Surface::Fbdev { .. }) {
             return Err(nanami_runtime::RequestError::InvalidArgument);
         }
-        // A transport failure while releasing an alias cannot prove that
-        // it is still mapped. Do not poll an attachment being retired.
-        self.windows[index].polled_fbdev = false;
-        if window.fbdev_capture != 0 {
-            nanami_runtime::request_mapping_release(window.fbdev_capture, window.fb_size)?;
-            self.windows[index].fbdev_capture = 0;
-        }
-        nanami_runtime::request_mapping_release(window.local_fb, window.fb_size)?;
-        self.windows[index].local_fb = 0;
-        self.windows[index].fb_size = 0;
+        let result = self.windows[index].surface.detach_fbdev();
         self.mark_dirty(window.rect());
-        Ok(())
+        result
     }
 
     fn window_pixel_bytes(&self, index: usize) -> Result<Word, nanami_runtime::RequestError> {
@@ -844,8 +946,19 @@ impl Compositor {
             self.mark_dirty_outline(before, DRAG_OUTLINE_THICKNESS + 1);
             self.mark_dirty_outline(after, DRAG_OUTLINE_THICKNESS + 1);
         }
-        if let Some((before, after)) = self.cursor_damage.take() {
+        self.flush_cursor_motion();
+    }
+
+    fn flush_cursor_motion(&mut self) {
+        let Some((before, after)) = self.cursor_damage.take() else {
+            return;
+        };
+        if matches!(self.cursor_plane, CursorPlane::Composited) {
             self.mark_dirty(before);
+        } else if before.x != after.x || before.y != after.y {
+            self.cursor_plane.move_to(self.cursor_x, self.cursor_y);
+        }
+        if matches!(self.cursor_plane, CursorPlane::Composited) {
             self.mark_dirty(after);
         }
     }
@@ -1119,6 +1232,17 @@ impl Compositor {
         if dirty.is_empty() {
             return;
         }
+        let first = self.render_underlay(dirty);
+        for &window in &self.windows[first..] {
+            if window.used && window.visible && intersects(window.rect(), dirty) {
+                self.render_decoration(window, dirty);
+                self.render_content(window, dirty);
+            }
+        }
+        self.draw_overlays(dirty);
+    }
+
+    fn render_underlay(&self, dirty: Rect) -> usize {
         let theme = self.theme;
         let first_window = self.first_visible_window_for_dirty(dirty);
         if first_window == 0 {
@@ -1142,22 +1266,22 @@ impl Compositor {
             );
         }
 
-        let mut i = first_window;
-        while i < MAX_WINDOWS {
-            let window = self.windows[i];
-            if window.used && window.visible && intersects(window.rect(), dirty) {
-                draw_window(
-                    &self.framebuffer,
-                    &self.text,
-                    window,
-                    theme,
-                    window.id == self.focused_window_id,
-                    dirty,
-                );
-            }
-            i += 1;
-        }
+        first_window
+    }
 
+    fn render_decoration(&self, window: Window, dirty: Rect) {
+        draw_window_decoration(
+            &self.framebuffer, &self.text, window, self.theme,
+            window.id == self.focused_window_id, dirty,
+        );
+    }
+
+    fn render_content(&self, window: Window, dirty: Rect) {
+        draw_window_content(&self.framebuffer, window, dirty);
+    }
+
+    fn draw_overlays(&self, dirty: Rect) {
+        let theme = self.theme;
         if self.drag_outline_visible {
             if let Some(index) = self.dragging_window {
                 draw_drag_outline(
@@ -1169,7 +1293,7 @@ impl Compositor {
             }
         }
 
-        if intersects(self.cursor_rect(), dirty) {
+        if matches!(self.cursor_plane, CursorPlane::Composited) && intersects(self.cursor_rect(), dirty) {
             self.framebuffer.draw_cursor(
                 self.cursor_x,
                 self.cursor_y,
@@ -1462,9 +1586,9 @@ impl Compositor {
         // when only the viewport is resized. Input must use that same extent.
         let mut width = content.width;
         let mut height = content.height;
-        if window.local_fb != 0 {
-            width = width.min(window.fb_width as i32);
-            height = height.min(window.fb_height as i32);
+        if let Some(image) = window.surface.image() {
+            width = width.min(image.width as i32);
+            height = height.min(image.height as i32);
         }
         let local_x = clamp_i32(self.cursor_x - content.x, 0, width.saturating_sub(1));
         let local_y = clamp_i32(self.cursor_y - content.y, 0, height.saturating_sub(1));
@@ -1576,19 +1700,13 @@ impl Compositor {
         }
 
         self.windows[index] = Window::EMPTY;
-        if window.fbdev_capture != 0 {
-            let _ = nanami_runtime::request_mapping_release(window.fbdev_capture, window.fb_size);
-        }
         if let Some((base, bytes)) = window.retired_fb {
             let _ = nanami_runtime::request_mapping_release(base, bytes);
         }
-        if window.damage_queue != 0 {
-            let size = nanami_client::gfx::honoka::HONOKA_DAMAGE_QUEUE_BYTES
-                .saturating_add(window.fb_size);
-            let _ = nanami_runtime::request_mapping_release(window.damage_queue, size);
-        } else if window.local_fb != 0 && window.fb_size != 0 {
-            let _ = nanami_runtime::request_mapping_release(window.local_fb, window.fb_size);
+        if matches!(window.surface, Surface::Registered(_)) {
+            self.images.remove(window.id);
         }
+        window.surface.close();
         if window.input_queue != 0 {
             let _ = nanami_runtime::request_mapping_release(
                 window.input_queue,
@@ -1617,15 +1735,19 @@ impl Compositor {
 
     fn drain_window_damage(&mut self, index: usize) {
         let window = self.windows[index];
-        if !window.visible || window.local_fb == 0 {
+        if matches!(window.surface, Surface::Registered(_)) {
+            self.acquire_stream(index);
+            return;
+        }
+        if !window.visible {
             return;
         }
         let content = window.content_rect();
-        if window.damage_queue == 0 {
-            if window.fbdev_capture == 0 {
+        if let Surface::Fbdev { live, capture, .. } = window.surface {
+            let Some(capture) = capture else {
                 self.mark_dirty(content);
                 return;
-            }
+            };
             // Only changed tiles are composed/presented. Reading the stable
             // capture during rendering also closes the compare/draw race.
             #[cfg(feature = "honoka-frame-events")]
@@ -1633,11 +1755,11 @@ impl Compositor {
             let before = self.profile.now();
             unsafe {
                 fbdev_damage::capture(
-                    window.local_fb,
-                    window.fbdev_capture,
-                    window.fb_width,
-                    window.fb_width.min(content.width.max(0) as usize),
-                    window.fb_height.min(content.height.max(0) as usize),
+                    live.address,
+                    capture,
+                    live.stride / 4,
+                    live.width.min(content.width.max(0) as usize),
+                    live.height.min(content.height.max(0) as usize),
                     |rect| {
                         #[cfg(feature = "honoka-frame-events")]
                         self.profile.damage_rectangle();
@@ -1653,15 +1775,18 @@ impl Compositor {
             self.profile.record_capture(before);
             return;
         }
-        if read_word(window.damage_queue, 4) != 0 {
+        let Surface::Queue { base: queue, .. } = window.surface else {
+            return;
+        };
+        if read_word(queue, 4) != 0 {
             let entry = nanami_client::gfx::honoka::HONOKA_DAMAGE_QUEUE_HEADER_WORDS;
             let rect = Rect::new(
-                read_word(window.damage_queue, entry) as i32,
-                read_word(window.damage_queue, entry + 1) as i32,
-                read_word(window.damage_queue, entry + 2) as i32,
-                read_word(window.damage_queue, entry + 3) as i32,
+                read_word(queue, entry) as i32,
+                read_word(queue, entry + 1) as i32,
+                read_word(queue, entry + 2) as i32,
+                read_word(queue, entry + 3) as i32,
             );
-            write_word(window.damage_queue, 4, 0);
+            write_word(queue, 4, 0);
             if let Some(clipped) = intersect_rect(
                 Rect::new(
                     content.x + rect.x,
@@ -1678,7 +1803,7 @@ impl Compositor {
         }
         let mut drained = 0usize;
         while drained < nanami_client::gfx::honoka::HONOKA_DAMAGE_QUEUE_CAPACITY {
-            let Some(rect) = pop_damage_rect(window.damage_queue) else {
+            let Some(rect) = pop_damage_rect(queue) else {
                 break;
             };
             if let Some(clipped) = intersect_rect(
@@ -2088,7 +2213,7 @@ fn write_two_digits(dst: &mut [u8], value: u8) {
     dst[1] = b'0' + (v % 10);
 }
 
-fn draw_window(
+fn draw_window_decoration(
     framebuffer: &Framebuffer,
     text: &TextRenderer,
     window: Window,
@@ -2103,9 +2228,6 @@ fn draw_window(
         if !damage_misses_window_surface(window, area) {
             fill_clipped_alpha(framebuffer, area, area.x, area.y, area.width, area.height,
                 framebuffer.color(0, 0, 0), window.opacity);
-        }
-        if window.local_fb != 0 {
-            draw_window_content(framebuffer, window, area);
         }
         return;
     }
@@ -2132,9 +2254,7 @@ fn draw_window(
     draw_maximize_button(framebuffer, dirty, window, theme.title_text);
 
     let content = window.content_rect();
-    if window.local_fb != 0 {
-        draw_window_content(framebuffer, window, dirty);
-    } else {
+    if !window.has_image() {
         fill_clipped_alpha(
             framebuffer,
             dirty,
@@ -2246,13 +2366,11 @@ fn draw_window_surface(
 }
 
 fn damage_misses_window_surface(window: Window, dirty: Rect) -> bool {
-    if window.local_fb == 0 {
-        return false;
-    }
+    let Some(image) = window.surface.image() else { return false };
     let content = window.content_rect();
     let populated = Rect::new(content.x, content.y,
-        content.width.min(window.fb_width as i32),
-        content.height.min(window.fb_height as i32));
+        content.width.min(image.width as i32),
+        content.height.min(image.height as i32));
     if !contains_rect_fully(populated, dirty) {
         return false;
     }
@@ -2339,10 +2457,10 @@ fn draw_window_surface_unpruned(
                 theme.window_body,
                 window.opacity,
             );
-            let empty_start = if window.local_fb == 0 || y >= content.y + window.fb_height as i32 {
-                content.x
-            } else {
-                (content.x + window.fb_width as i32).min(content.x + content.width)
+            let empty_start = match window.surface.image() {
+                Some(image) if y < content.y + image.height as i32 =>
+                    (content.x + image.width as i32).min(content.x + content.width),
+                _ => content.x,
             };
             if empty_start < content.x + content.width {
                 fill_window_span(
@@ -2385,28 +2503,17 @@ fn draw_window_surface_unpruned(
 }
 
 fn draw_window_content(framebuffer: &Framebuffer, window: Window, dirty: Rect) {
+    let Some(image) = window.surface.image() else { return };
     let content = window.content_rect();
-    let surface = Rect::new(
-        content.x,
-        content.y,
-        content.width.min(window.fb_width as i32),
-        content.height.min(window.fb_height as i32),
-    );
-    let Some(area) = intersect_rect(surface, dirty) else {
-        return;
-    };
+    let Some(area) = window.image_area(dirty) else { return };
     framebuffer.blit_bgra32_from_alpha(
         area.x,
         area.y,
         area.width,
         area.height,
-        if window.fbdev_capture != 0 {
-            window.fbdev_capture
-        } else {
-            window.local_fb
-        },
-        window.fb_size,
-        window.fb_width,
+        image.address,
+        image.bytes,
+        image.stride / 4,
         (area.x - content.x) as usize,
         (area.y - content.y) as usize,
         window.opacity,
@@ -2638,47 +2745,6 @@ fn intersects(a: Rect, b: Rect) -> bool {
     !intersect_rect(a, b).unwrap_or(Rect::EMPTY).is_empty()
 }
 
-fn intersect_rect(a: Rect, b: Rect) -> Option<Rect> {
-    let x0 = a.x.max(b.x);
-    let y0 = a.y.max(b.y);
-    let x1 = a.x.saturating_add(a.width).min(b.x.saturating_add(b.width));
-    let y1 =
-        a.y.saturating_add(a.height)
-            .min(b.y.saturating_add(b.height));
-    let r = Rect::new(x0, y0, x1 - x0, y1 - y0);
-    if r.is_empty() {
-        None
-    } else {
-        Some(r)
-    }
-}
-
-/// Fit one native presentation without collapsing distant damage into a
-/// screen-sized box. At most four candidates are considered at each step.
-fn compact_present_damage(rects: &mut [Rect], limit: usize) -> usize {
-    let area = |rect: Rect| i64::from(rect.width) * i64::from(rect.height);
-    for next in limit..rects.len() {
-        rects[limit] = rects[next];
-        let mut best = (0, 1);
-        let mut least_extra = i64::MAX;
-        for left in 0..limit {
-            for right in left + 1..=limit {
-                let a = rects[left];
-                let b = rects[right];
-                let overlap = intersect_rect(a, b).map_or(0, area);
-                let extra = area(union_rect(a, b)) - area(a) - area(b) + overlap;
-                if extra < least_extra {
-                    best = (left, right);
-                    least_extra = extra;
-                }
-            }
-        }
-        rects[best.0] = union_rect(rects[best.0], rects[best.1]);
-        rects[best.1] = rects[limit];
-    }
-    rects.len().min(limit)
-}
-
 #[cfg(test)]
 mod present_damage_tests {
     use super::*;
@@ -2715,22 +2781,6 @@ mod present_damage_tests {
             }
         }
     }
-}
-
-fn union_rect(a: Rect, b: Rect) -> Rect {
-    if a.is_empty() {
-        return b;
-    }
-    if b.is_empty() {
-        return a;
-    }
-    let x0 = a.x.min(b.x);
-    let y0 = a.y.min(b.y);
-    let x1 = a.x.saturating_add(a.width).max(b.x.saturating_add(b.width));
-    let y1 =
-        a.y.saturating_add(a.height)
-            .max(b.y.saturating_add(b.height));
-    Rect::new(x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
 }
 
 fn darken(color: u32) -> u32 {

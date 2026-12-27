@@ -152,6 +152,35 @@ pub(super) fn sys_faccessat(
     Ok(0)
 }
 
+/// Personality-independent metadata for callers with another stat layout.
+pub(crate) struct FileMetadata {
+    pub inode: Word,
+    pub size: Word,
+    pub mode: Word,
+    pub links: Word,
+    pub major: Word,
+    pub minor: Word,
+    pub attributes: Option<StatAttributes>,
+}
+
+pub(crate) fn describe(
+    runtime: &mut Runtime, pid: Word, fd: Word, path: Option<Word>,
+    allow_empty: bool, follow: bool,
+) -> Result<FileMetadata, i32> {
+    let len = match path {
+        Some(address) => read_c_string(runtime, pid, address)?,
+        None => 0,
+    };
+    if len == 0 && (!allow_empty || (path.is_none() && is_at_fdcwd(fd))) {
+        return Err(if path.is_none() { EBADF } else { ENOENT });
+    }
+    let flags = if len == 0 { LINUX_AT_EMPTY_PATH } else if follow { 0 } else { 0x100 };
+    let ((number, size, kind, major, minor), attributes) =
+        lookup_metadata(runtime, pid, fd, len, flags)?;
+    let (inode, mode, links) = super::stat::unpack_inode_metadata(number, linux_mode_for_kind(kind));
+    Ok(FileMetadata { inode, size, mode, links, major, minor, attributes })
+}
+
 fn lookup_metadata(
     runtime: &mut Runtime, pid: Word, dirfd: Word, raw_len: Word, flags: Word,
 ) -> Result<((Word, Word, Word, Word, Word), Option<StatAttributes>), i32> {
@@ -174,6 +203,9 @@ fn lookup_metadata(
                 (0, 0, POSIX_FILE_TYPE_PIPE, 0, 0)
             }
             LinuxFileKind::Posix => return posix_fd_stat(runtime, file),
+            LinuxFileKind::DmaBuf => (
+                file.resource, super::dma_buf::view(runtime, file)?.bytes, posix::POSIX_FILE_TYPE_REGULAR, 0, 0,
+            ),
             LinuxFileKind::MemoryFile => (
                 file.resource,
                 super::memfd::size(runtime, file)?,
@@ -195,6 +227,8 @@ fn lookup_metadata(
             | LinuxFileKind::Framebuffer => virtual_node_stat(runtime, pid, file)?,
             LinuxFileKind::Empty => return Err(EBADF),
             LinuxFileKind::EventFd
+            | LinuxFileKind::DrmSync
+            | LinuxFileKind::DrmFence
             | LinuxFileKind::Inotify
             | LinuxFileKind::PidFd
             | LinuxFileKind::TimerFd
@@ -243,7 +277,8 @@ pub(super) fn stat_current_path(
     if let Some(resource) = super::procfs::lookup(runtime, pid, path) {
         return super::procfs::stat(runtime, pid, resource);
     }
-    if let Some(node) = virtual_fs::lookup(path, graphics_enabled(runtime, pid)) {
+    if let Some(node) = virtual_fs::lookup(path, graphics_enabled(runtime, pid))
+        .or_else(|| super::graphics_session::render_node(runtime, pid, path)) {
         if node != VirtualNode::Root {
             return virtual_node_stat_from_node(runtime, pid, node);
         }
@@ -288,10 +323,15 @@ pub(super) fn sys_fstat(
         write_linux_stat(runtime, pid, stat_ptr, stat, None)?;
         return Ok(0);
     }
-    if file.kind == LinuxFileKind::MemoryFile {
+    if matches!(file.kind, LinuxFileKind::MemoryFile | LinuxFileKind::DmaBuf) {
+        let size = if file.kind == LinuxFileKind::DmaBuf {
+            super::dma_buf::view(runtime, file)?.bytes
+        } else {
+            super::memfd::size(runtime, file)?
+        };
         let stat = (
             file.resource,
-            super::memfd::size(runtime, file)?,
+            size,
             posix::POSIX_FILE_TYPE_REGULAR,
             0,
             0,
@@ -376,7 +416,10 @@ pub(super) fn virtual_node_stat(
         return super::procfs::stat(runtime, pid, file.resource);
     }
     let node = if file.kind == LinuxFileKind::Drm {
-        VirtualNode::DevDrm
+        match runtime.poll_objects.get(file.resource) {
+            Some(crate::state::poll_objects::Object::Drm(d)) if d.render.is_some() => VirtualNode::DevRender,
+            _ => VirtualNode::DevDrm,
+        }
     } else if file.kind == LinuxFileKind::Framebuffer {
         VirtualNode::DevFramebuffer
     } else {
@@ -393,6 +436,9 @@ pub(super) fn virtual_node_stat_from_node(
     let (size, major, minor) = match node {
         VirtualNode::DevFramebuffer => {
             let session = ensure_graphics_session(runtime, pid)?;
+            if runtime.graphics[session - 1].window_id == 0 {
+                return Err(super::ENODEV);
+            }
             (graphics_session(runtime, session)?.framebuffer_bytes, 29, 0)
         }
         VirtualNode::ProcSelfExe => runtime
@@ -436,6 +482,8 @@ fn fixed_device(node: VirtualNode) -> Option<(Word, Word, Word)> {
         VirtualNode::DevKeyboard => (0, 13, 64),
         VirtualNode::DevMouse => (0, 13, 65),
         VirtualNode::DevDrm => (0, 226, 0),
+        VirtualNode::DevRender => (0, 226, 128),
+        VirtualNode::DevPci => (0, 0, 1),
         _ => return None,
     })
 }

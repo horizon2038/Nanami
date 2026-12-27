@@ -30,6 +30,8 @@ pub const ALTER_CONTEXT_READONLY: Word = 1;
 pub const ALTER_CONTEXT_GRAPHICS: Word = 1 << 1;
 /// An additional packed FramebufferSize follows argc/envc in the launch block.
 pub const ALTER_CONTEXT_FB_SIZE: Word = 1 << 2;
+/// Access the supervised render device while keeping the caller's terminal.
+pub const ALTER_CONTEXT_RENDER_ONLY: Word = 1 << 5;
 /// Per-launch Linux execution policy. Zero is the legacy, isolated path.
 /// Both wire formats reserve bit 4. There is no guest argv or env override.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -73,8 +75,11 @@ impl ExecutionMode {
     }
 }
 
-const ALTER_CONTEXT_FLAGS: Word =
-    ALTER_CONTEXT_READONLY | ALTER_CONTEXT_GRAPHICS | ALTER_CONTEXT_FB_SIZE | ExecutionMode::UTD;
+const ALTER_CONTEXT_FLAGS: Word = ALTER_CONTEXT_READONLY
+    | ALTER_CONTEXT_GRAPHICS
+    | ALTER_CONTEXT_FB_SIZE
+    | ALTER_CONTEXT_RENDER_ONLY
+    | ExecutionMode::UTD;
 pub const ALTER_CONTEXT_ABI: Word = 1;
 pub const ALTER_CONTEXT_HEADER_BYTES: usize = 48;
 
@@ -157,6 +162,8 @@ impl<'a> ExecutionRequest<'a> {
 fn valid_flags(flags: Word) -> bool {
     flags & !ALTER_CONTEXT_FLAGS == 0
         && (flags & ALTER_CONTEXT_FB_SIZE == 0 || flags & ALTER_CONTEXT_GRAPHICS != 0)
+        && (flags & ALTER_CONTEXT_RENDER_ONLY == 0
+            || flags & (ALTER_CONTEXT_GRAPHICS | ALTER_CONTEXT_FB_SIZE) == ALTER_CONTEXT_GRAPHICS)
 }
 
 #[cfg(test)]
@@ -226,5 +233,55 @@ mod tests {
         assert!(ExecutionRequest::decode(&bytes[..len]).is_none());
         bytes[8] = (ALTER_CONTEXT_GRAPHICS | (1 << 3)) as u8;
         assert!(ExecutionRequest::decode(&bytes[..len]).is_none());
+        for flags in [ALTER_CONTEXT_RENDER_ONLY,
+            ALTER_CONTEXT_GRAPHICS | ALTER_CONTEXT_RENDER_ONLY | ALTER_CONTEXT_FB_SIZE] {
+            request.flags = flags;
+            assert!(request.encode(&mut bytes).is_none());
+            bytes[8] = flags as u8;
+            assert!(ExecutionRequest::decode(&bytes[..len]).is_none());
+        }
+        request.flags = ALTER_CONTEXT_GRAPHICS | ALTER_CONTEXT_RENDER_ONLY;
+        let len = request.encode(&mut bytes).unwrap();
+        assert_eq!(ExecutionRequest::decode(&bytes[..len]).unwrap().flags, request.flags);
     }
 }
+
+/// Private Venus context owned by the native launcher of one graphics
+/// process. The control mailbox is distinct from the mapped Venus ring.
+pub mod venus {
+    use super::Word;
+
+    pub const REQUEST: Word = 0xb10c;
+    pub const VERSION: Word = 1;
+    pub const ATTACH: Word = (VERSION << 32) | 1;
+    pub const SUBMIT: Word = (VERSION << 32) | 2;
+    pub const CLOSE: Word = (VERSION << 32) | 3;
+    /// Exchange a VkDeviceMemory ID for a page vector after the fence.
+    pub const EXPORT: Word = (VERSION << 32) | 4;
+    pub const MAX_EXPORT_PAGES: Word = 256;
+    pub const NOTIFICATION_SLOT: Word = 31;
+    pub const EVENT: Word = 1;
+    pub const CONTROL_OFFSET: Word = 8;
+    pub const MAX_CONTROL: Word = 1024;
+    /// ATTACH with this byte count asks for the Venus capset extension
+    /// mask at CONTROL_OFFSET. A zero request keeps the legacy handshake.
+    pub const EXTENSION_WORDS: Word = 32;
+    pub const EXTENSION_BYTES: Word = EXTENSION_WORDS * 4;
+    pub const PAGE: Word = 4096;
+    pub const RING_BYTES: Word = 2048;
+
+    /// A synchronous indirect stream can borrow the tail of the reply
+    /// page until its ring record retires. Keep input and reply disjoint.
+    pub fn indirect_offset(reply: Word, commands: Word) -> Option<Word> {
+        if commands == 0 || (commands | reply) & 3 != 0 || reply > PAGE {
+            return None;
+        }
+        let offset = reply.next_multiple_of(8);
+        (commands <= PAGE - offset).then_some(offset)
+    }
+
+    pub const RESOURCE: u32 = 1;
+    pub const CONTEXT: u32 = 1;
+}
+
+pub mod webgpu;

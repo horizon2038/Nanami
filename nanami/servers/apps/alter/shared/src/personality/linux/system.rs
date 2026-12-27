@@ -185,6 +185,12 @@ pub(super) fn sys_kill(
         if count == 0 {
             return Err(ESRCH);
         }
+        if signal != 0 && super::diagnostics::verbose(current) {
+            nanami_runtime::println!(
+                "[alter/linux] group signal={} sender={} image={:?} target={} selected={}",
+                signal, current_pid, super::diagnostics::image(current), target_pid as isize, count
+            );
+        }
         for &target in &targets[..count] {
             sys_kill(runtime, current_pid, target, signal)?;
         }

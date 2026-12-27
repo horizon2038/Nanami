@@ -13,6 +13,8 @@ const PLANE_OFFSET: Word = 0x701a4;
 const PLANE_LIVE: Word = 0x701ac;
 const PIPE_SOURCE: Word = 0x6001c;
 const PIPE_FRAME: Word = 0x70040;
+const PIPE_TIMESTAMP: Word = 0x70048;
+const TIMESTAMP_CTR: Word = 0x44070;
 const PLANE_ENABLE: u32 = 1 << 31;
 const FORMAT_MASK: u32 = 15 << 24;
 const FORMAT_XRGB8888: u32 = 4 << 24;
@@ -33,6 +35,10 @@ pub trait Registers {
     fn allocatable(&self, _index: Word) -> bool {
         true
     }
+    fn search_window(&self) -> (core::ops::Range<Word>, Word) {
+        (1..Word::MAX, 1)
+    }
+    fn record_span(&mut self, _range: core::ops::Range<Word>, _bound: bool) {}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +49,7 @@ pub struct Mode {
     pub stride: Word,
     pub bytes: Word,
     pub original_surface: u32,
+    pub refresh_millihz: u32,
 }
 
 pub fn discover(registers: &impl Registers, aperture_bytes: Word) -> Result<Mode, RequestError> {
@@ -111,6 +118,7 @@ pub fn discover_mode(
             stride,
             bytes,
             original_surface,
+            refresh_millihz: 0,
         });
     }
     result.ok_or("no active primary plane")
@@ -118,6 +126,56 @@ pub fn discover_mode(
 
 pub fn frame(registers: &impl Registers, mode: Mode) -> u32 {
     registers.read(PIPE_FRAME + mode.pipe * PIPE_STEP)
+}
+
+/// Gen9 latches the display's microsecond counter at every start of
+/// vertical blank. Sample both within the same frame. A repeated race
+/// invalidates the optional timing, never the stopped-pipe check.
+pub struct Vblank {
+    pub count: u32,
+    timestamp: Option<(u32, u32)>,
+}
+
+impl Vblank {
+    pub fn read(regs: &impl Registers, mode: Mode) -> Self {
+        let mut count = frame(regs, mode);
+        // A sample taken just after a latch can straddle the edge. Use
+        // the ending count for a single retry, never spin for a frame.
+        for _ in 0..2 {
+            let stamp = regs.read(PIPE_TIMESTAMP + mode.pipe * PIPE_STEP);
+            let now = regs.read(TIMESTAMP_CTR);
+            let after = frame(regs, mode);
+            if count == after {
+                return Self { count, timestamp: Some((stamp, now.wrapping_sub(stamp))) };
+            }
+            count = after;
+        }
+        Self { count, timestamp: None }
+    }
+
+    pub fn refresh_since(&self, start: &Self) -> Option<u32> {
+        let (first, first_age) = start.timestamp?;
+        let (last, last_age) = self.timestamp?;
+        let frames = u64::from(self.count.wrapping_sub(start.count));
+        let micros = u64::from(last.wrapping_sub(first));
+        // Neither timestamp may be more than one whole period old.
+        // Allow one microsecond of quantization at each sample.
+        if frames == 0 || micros < frames
+            || u64::from(first_age.max(last_age)) * frames > micros + frames
+        {
+            return None;
+        }
+        u32::try_from((frames * 1_000_000_000 + micros / 2) / micros).ok()
+    }
+
+    /// Microseconds left in this frame. A scheduling hint only, even
+    /// when both counters are stable.
+    pub fn until_next_us(regs: &impl Registers, mode: Mode) -> Option<Word> {
+        let rate = mode.refresh_millihz;
+        let period = (1_000_000_000 + rate / 2).checked_div(rate)?;
+        let (_, age) = Self::read(regs, mode).timestamp?;
+        Some(period.checked_sub(age)? as Word)
+    }
 }
 
 pub fn flip(registers: &mut impl Registers, mode: Mode, surface: Word) -> Result<(), RequestError> {
@@ -135,6 +193,44 @@ pub fn latched(registers: &impl Registers, mode: Mode, surface: Word) -> bool {
     registers.read(PLANE_LIVE + mode.pipe * PIPE_STEP) & !0xfff == surface as u32
 }
 
+/// Plan both boot allocations before changing any PTEs. A first-fit
+/// scanout can split the only hole large enough for the saved contexts.
+/// At each free page either this run fits both allocations, or the
+/// largest *completed* run must fit the other one. No bitmap is needed.
+pub fn boot_spans(
+    registers: &impl Registers, entries: Word, scanout: Word, render: Word,
+) -> Option<(Word, Word)> {
+    let (owned, _) = registers.search_window();
+    let start = owned.start.max(1);
+    let end = owned.end.min(entries);
+    let total = scanout.checked_add(render)?;
+    if scanout == 0 || render == 0 || total > end.saturating_sub(start) {
+        return None;
+    }
+    let mut largest = 0..0;
+    let mut run = start;
+    for index in start..end {
+        if !registers.allocatable(index) || registers.pte(index) & 1 != 0 {
+            if index - run > largest.len() {
+                largest = run..index;
+            }
+            run = index + 1;
+            continue;
+        }
+        let pages = index + 1 - run;
+        if pages >= total {
+            return Some((run, run + scanout));
+        }
+        if pages >= render && largest.len() >= scanout {
+            return Some((largest.start, run));
+        }
+        if pages >= scanout && largest.len() >= render {
+            return Some((run, largest.start));
+        }
+    }
+    None
+}
+
 /// Reserve invalid PTEs only within the driver's allocation domain. Bit zero
 /// is Present; unused address/cache bits do not make an invalid PTE live.
 pub fn free_span(
@@ -142,18 +238,28 @@ pub fn free_span(
     entries: Word,
     pages: Word,
 ) -> Result<Word, RequestError> {
-    if pages == 0 || pages > entries {
+    let (owned, hint) = registers.search_window();
+    let start = owned.start.max(1);
+    let end = owned.end.min(entries);
+    if pages == 0 || pages > end.saturating_sub(start) {
         return Err(RequestError::Unsupported);
     }
-    let mut count = 0;
-    for index in 1..entries {
-        if registers.allocatable(index) && registers.pte(index) & 1 == 0 {
-            count += 1;
-        } else {
-            count = 0;
-        }
-        if count == pages {
-            return Ok(index + 1 - pages);
+    // Start just past the previous allocation. On wrap include a span
+    // that might straddle the hint. The hint never implies PTE ownership.
+    let cursor = hint.clamp(start, end);
+    let wrap_end = cursor.saturating_add(pages - 1).min(end);
+    for range in [cursor..end, start..wrap_end] {
+        if range.len() < pages { continue; }
+        let mut count = 0;
+        for index in range {
+            if registers.allocatable(index) && registers.pte(index) & 1 == 0 {
+                count += 1;
+            } else {
+                count = 0;
+            }
+            if count == pages {
+                return Ok(index + 1 - pages);
+            }
         }
     }
     Err(RequestError::Unsupported)
@@ -165,7 +271,7 @@ pub fn bind(
     physical: Word,
     pages: Word,
 ) -> Result<(), RequestError> {
-    if pages == 0
+    if pages == 0 || start == 0 || start.checked_add(pages).is_none()
         || physical & (PAGE_BYTES - 1) != 0
         || pages
             .checked_mul(PAGE_BYTES)
@@ -189,6 +295,7 @@ pub fn bind(
     }
     registers.write(GGTT_FLUSH_CONTROL, 1);
     let _ = registers.read(GGTT_FLUSH_CONTROL);
+    registers.record_span(start..start + pages, true);
     Ok(())
 }
 
@@ -198,6 +305,7 @@ pub fn unbind(registers: &mut impl Registers, start: Word, pages: Word) {
     }
     registers.write(GGTT_FLUSH_CONTROL, 1);
     let _ = registers.read(GGTT_FLUSH_CONTROL);
+    registers.record_span(start..start + pages, false);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,4 +330,31 @@ impl Rect {
             height: height.min(mode.height - y),
         })
     }
+}
+
+/// Read-modify-write a plain GT register under its forcewake domains.
+/// Never use this helper for write-one-to-clear or masked registers.
+pub(crate) fn update(
+    regs: &mut impl Registers,
+    offset: Word,
+    clear: u32,
+    set: u32,
+) -> Result<u32, RequestError> {
+    let previous = regs.read(offset);
+    if previous == u32::MAX {
+        return Err(RequestError::Protocol);
+    }
+    let next = previous & !clear | set;
+    regs.write(offset, next);
+    let readback = regs.read(offset);
+    if readback == u32::MAX || (readback ^ next) & (clear | set) != 0 {
+        nanami_runtime::println!(
+            "[intel-graphics] GT init reg={:#x} expected={:#x} actual={:#x}",
+            offset,
+            next,
+            readback
+        );
+        return Err(RequestError::Protocol);
+    }
+    Ok(previous)
 }

@@ -92,6 +92,15 @@ impl Timing {
             && self.vsync_start < self.vsync_end
             && self.vsync_end <= self.vtotal
     }
+    /// Nominal refresh from EDID totals. The live display rate comes
+    /// from the provider's measurement of vblank progress.
+    pub fn nominal_millihz(self) -> Option<u32> {
+        let pixels = u64::from(self.htotal) * u64::from(self.vtotal);
+        let scaled = u64::from(self.clock_khz) * 1_000_000;
+        let rate = (scaled + pixels / 2).checked_div(pixels)?;
+        u32::try_from(rate).ok().filter(|&hz| hz != 0)
+    }
+
     pub fn words(self) -> [Word; 3] {
         [
             self.clock_khz as Word | ((self.flags as Word) << 32),
@@ -122,3 +131,5 @@ impl Timing {
         result.valid().then_some(result)
     }
 }
+
+pub mod transaction;

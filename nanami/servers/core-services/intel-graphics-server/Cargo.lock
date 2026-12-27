@@ -44,6 +44,7 @@ dependencies = [
  "nanami-gpu",
  "nanami-runtime",
  "nanami-uapi",
+ "nanami-venus",
 ]
 
 [[package]]
@@ -82,6 +83,14 @@ dependencies = [
 [[package]]
 name = "nanami-uapi"
 version = "0.1.0"
+
+[[package]]
+name = "nanami-venus"
+version = "0.1.0"
+dependencies = [
+ "nanami-client",
+ "nanami-runtime",
+]
 
 [[package]]
 name = "rlsf"

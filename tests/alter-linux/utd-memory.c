@@ -96,6 +96,12 @@ static int fixed_outputs(unsigned char *p) {
     CHECK(!getresgid(&group[0], &group[1], &group[2]));
     long size = syscall(SYS_sched_getaffinity, 0, sizeof mask, mask);
     CHECK(size > 0 && size <= (long)sizeof mask);
+    CHECK(!syscall(SYS_sched_setaffinity, 0, sizeof mask, mask));
+    unsigned char empty[sizeof mask] = {0};
+    CHECK(syscall(SYS_sched_setaffinity, 0, sizeof empty, empty) == -1 && errno == EINVAL);
+    CHECK(syscall(SYS_sched_setaffinity, 0, sizeof mask, NULL) == -1 && errno == EFAULT);
+    CHECK(syscall(SYS_sched_setaffinity, 0, 0, mask) == -1 && errno == EINVAL);
+    CHECK(syscall(SYS_sched_setaffinity, 0x7fffffff, sizeof mask, mask) == -1 && errno == ESRCH);
     memset(p, 0xa5, 1024);
     int64_t samples[5];
     for (int s = 0; s < 5; ++s) {

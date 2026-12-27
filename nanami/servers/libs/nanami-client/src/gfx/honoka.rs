@@ -8,6 +8,10 @@ use crate::{call_port, RequestError, Word, OS_RESPONSE_OK};
 mod client;
 pub use client::*;
 
+#[path = "honoka/images.rs"]
+mod images;
+pub use images::*;
+
 pub fn honoka_profile(port: Word, operation: Word) -> Result<(Word, Word), RequestError> {
     let (status, first, second) = call_port(
         port, HONOKA_REQUEST_PROFILE, operation, 0, 0, 0, 2,

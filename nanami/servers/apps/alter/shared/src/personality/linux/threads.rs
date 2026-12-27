@@ -10,12 +10,40 @@ const CLONE_CHILD_CLEARTID: Word = 0x200000;
 const CLONE_DETACHED: Word = 0x400000;
 use super::clone3::{CLONE_CLEAR_SIGHAND, CLONE_VFORK};
 
+/// A new user entry point shares the VM and file table with its parent.
+/// Unlike clone(), the caller supplies an initial argument and full-width
+/// thread ID pointers rather than resuming after the syscall instruction.
+#[derive(Clone, Copy)]
+pub(crate) struct ThreadEntry {
+    pub function: Word,
+    pub argument: Word,
+    pub stack: Word,
+    pub tls: Word,
+    pub tid: [Word; 2],
+}
+
+pub(crate) fn start_thread(
+    runtime: &mut Runtime, parent: Word, entry: ThreadEntry,
+) -> Result<Word, i32> {
+    let flags = LINUX_CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+    create(runtime, parent, LinuxSyscallContext::EMPTY, flags, Some(entry))
+}
+
 pub(super) fn clone_vm(
     runtime: &mut Runtime,
     parent_pid: Word,
     context: LinuxSyscallContext,
 ) -> Result<Word, i32> {
-    let flags = context.args[0];
+    create(runtime, parent_pid, context, context.args[0], None)
+}
+
+fn create(
+    runtime: &mut Runtime,
+    parent_pid: Word,
+    context: LinuxSyscallContext,
+    flags: Word,
+    entry: Option<ThreadEntry>,
+) -> Result<Word, i32> {
     let allowed = 0xff
         | LINUX_CLONE_VM
         | CLONE_FS
@@ -44,7 +72,7 @@ pub(super) fn clone_vm(
         return Err(ENOSYS);
     }
     if (thread && (flags & CLONE_SIGHAND == 0 || flags & 0xff != 0))
-        || (context.args[1] == 0 && !vfork)
+        || (entry.is_none() && context.args[1] == 0 && !vfork)
     {
         return Err(EINVAL);
     }
@@ -71,15 +99,19 @@ pub(super) fn clone_vm(
     let parent_tgid = runtime.thread_group(parent_pid);
     let (parent_pcb, owner_pid, terminal_id, image_name, image_name_len,
         cwd, cwd_len, trace_enabled, diagnostics_enabled, personality,
-        graphics_enabled, graphics_session, framebuffer_size) = {
+        graphics_enabled, render_only, graphics_session, framebuffer_size) = {
         let parent = runtime.managed_process(parent_pid).ok_or(ESRCH)?;
         (parent.pcb, parent.owner_pid, parent.terminal_id,
          parent.image_name, parent.image_name_len, parent.cwd, parent.cwd_len,
          parent.trace_enabled, parent.diagnostics_enabled, parent.personality,
-         parent.graphics_enabled, parent.graphics_session, parent.framebuffer_size)
+         parent.graphics_enabled, parent.render_only, parent.graphics_session, parent.framebuffer_size)
     };
     let slot = runtime.next_pcb_slot().ok_or(ENOMEM)?;
-    let parent_registers = crate::process::read_hardware_context(parent_pcb).map_err(|_| EIO)?;
+    let parent_registers = if entry.is_none() {
+        Some(crate::process::read_hardware_context(parent_pcb).map_err(|_| EIO)?)
+    } else {
+        None
+    };
     let priority = super::priority::native(runtime.managed_process(parent_pid).ok_or(ESRCH)?.job.nice);
     let pid = nanami_runtime::request_process_thread_create(parent_pid, slot, priority)
         .map_err(map_request_error)?;
@@ -91,13 +123,18 @@ pub(super) fn clone_vm(
     }
     let pcb = nanami_runtime::ipc::process_slot_descriptor(slot);
     let result = (|| {
-        let fs_base = if options.set_tls {
-            options.tls
+        let fs_base = if let Some(start) = entry {
+            crate::process::write_exec_registers(
+                pcb, start.function, start.stack, start.tls, 0, start.argument, 0, 0,
+            ).map_err(|_| EIO)?;
+            start.tls
         } else {
-            parent_registers[REG_FS_BASE as usize]
+            let regs = parent_registers.as_ref().ok_or(EIO)?;
+            let tls = if options.set_tls { options.tls } else { regs[REG_FS_BASE as usize] };
+            crate::process::clone_registers_from_context(regs, pcb, context, options.child_stack, tls)
+                .map_err(|_| EIO)?;
+            tls
         };
-        crate::process::clone_registers_from_context(&parent_registers, pcb, context, options.child_stack, fs_base)
-            .map_err(|_| EIO)?;
         if !runtime.install_managed_child_task(
             pid,
             parent_pid,
@@ -140,17 +177,27 @@ pub(super) fn clone_vm(
         child.diagnostics_enabled = diagnostics_enabled;
         child.personality = personality;
         child.graphics_enabled = graphics_enabled;
+        child.render_only = render_only;
         child.graphics_session = graphics_session;
         child.framebuffer_size = framebuffer_size;
-        write_clone_tid_pointers(
-            runtime,
-            parent_pid,
-            pid,
-            options.parent_tid,
-            options.child_tid,
-            options.write_parent_tid,
-            options.write_child_tid,
-        )?;
+        if let Some(start) = entry {
+            // The child must not run until both TID locations are visible.
+            for (i, pointer) in start.tid.into_iter().enumerate() {
+                if pointer != 0 && (i == 0 || pointer != start.tid[0]) {
+                    write_guest_u64(runtime, parent_pid, pointer, pid)?;
+                }
+            }
+        } else {
+            write_clone_tid_pointers(
+                runtime,
+                parent_pid,
+                pid,
+                options.parent_tid,
+                options.child_tid,
+                options.write_parent_tid,
+                options.write_child_tid,
+            )?;
+        }
         if flags & CLONE_CHILD_CLEARTID != 0 {
             runtime.tasks.ensure(pid).ok_or(ENOMEM)?.clear_tid = options.child_tid;
         }

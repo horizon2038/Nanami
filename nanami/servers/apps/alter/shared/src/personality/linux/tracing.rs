@@ -312,7 +312,7 @@ pub(super) fn syscall_arg_count(number: Word) -> usize {
         | SYS_FCHOWN
         | SYS_LCHOWN
         | SYS_SETITIMER
-        | SYS_SCHED_GETAFFINITY => 3,
+        | SYS_SCHED_GETAFFINITY | super::SYS_SCHED_SETAFFINITY => 3,
         super::SYS_MLOCK | super::SYS_MUNLOCK => 2,
         super::SYS_GETXATTR | super::SYS_LGETXATTR | super::SYS_FGETXATTR => 4,
         SYS_MMAP
@@ -502,6 +502,7 @@ pub(super) fn syscall_name(number: Word) -> &'static [u8] {
         SYS_ARCH_PRCTL => b"arch_prctl",
         SYS_GETTID => b"gettid",
         SYS_SCHED_GETAFFINITY => b"sched_getaffinity",
+        super::SYS_SCHED_SETAFFINITY => b"sched_setaffinity",
         SYS_FUTEX => b"futex",
         SYS_GETDENTS64 => b"getdents64",
         SYS_SET_TID_ADDRESS => b"set_tid_address",

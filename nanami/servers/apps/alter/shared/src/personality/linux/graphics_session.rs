@@ -21,7 +21,10 @@ pub(super) fn input_resource(runtime: &Runtime, pid: Word, node: Word) -> Result
 
 pub(super) fn ensure_input(runtime: &mut Runtime, pid: Word) -> Result<(), i32> {
     if graphics_enabled(runtime, pid) {
-        ensure_graphics_session(runtime, pid)?;
+        let session = ensure_graphics_session(runtime, pid)?;
+        if runtime.graphics[session - 1].window_id == 0 {
+            return Err(ENODEV);
+        }
         return Ok(());
     }
     if runtime.input_port != 0 && runtime.input_queue != 0 {
@@ -65,6 +68,19 @@ pub(super) fn ensure_graphics_session(runtime: &mut Runtime, pid: Word) -> Resul
     let Some(index) = runtime.graphics.iter().position(|entry| !entry.active) else {
         return Err(ENOMEM);
     };
+    if runtime.managed_process(pid).ok_or(ESRCH)?.render_only {
+        // Private Venus and WebGPU launchers own their WSI. Allocating an
+        // additional fb0 here steals input focus from the real application.
+        runtime.graphics[index] = crate::state::GraphicsSession {
+            active: true, root_pid, ..crate::state::GraphicsSession::EMPTY
+        };
+        let id = index + 1;
+        runtime.set_graphics_session(pid, id);
+        if root_pid != pid {
+            runtime.set_graphics_session(root_pid, id);
+        }
+        return Ok(id);
+    }
     if runtime.honoka_port == 0 {
         runtime.honoka_pid =
             nanami_client::registry::connect_honoka_service_with_pid(SLOT_HONOKA_SERVICE)
@@ -118,6 +134,7 @@ pub(super) fn ensure_graphics_session(runtime: &mut Runtime, pid: Word) -> Resul
         return Err(map_request_error(error));
     }
     runtime.graphics[index] = crate::state::GraphicsSession {
+        native_waiter: false,
         console: crate::common::console::Console::EMPTY,
         active: true,
         root_pid,
@@ -189,6 +206,11 @@ pub(super) fn cleanup_graphics_for_process(runtime: &mut Runtime, pid: Word) {
     if runtime.graphics[index].root_pid != pid {
         return;
     }
+    // The launcher's waiter belongs to this root, never its successor.
+    if runtime.graphics[index].native_waiter {
+        runtime.graphics[index].native_waiter = false;
+        let _ = super::virtgpu::native::wake(session_id);
+    }
     if let Some(successor) = runtime.managed.iter().find(|candidate| {
         candidate.pid != 0
             && candidate.pid != pid
@@ -199,7 +221,10 @@ pub(super) fn cleanup_graphics_for_process(runtime: &mut Runtime, pid: Word) {
         return;
     }
     let session = runtime.graphics[index];
-    let _ = honoka::honoka_destroy_window(session.honoka_port, session.window_id);
+    if session.window_id != 0 {
+        let _ = honoka::honoka_destroy_window(session.honoka_port, session.window_id);
+    }
+    runtime.drm_images.remove(session_id);
     if session.damage_queue != 0 {
         let _ = nanami_runtime::request_mapping_release(
             session.damage_queue,
@@ -213,4 +238,22 @@ pub(super) fn cleanup_graphics_for_process(runtime: &mut Runtime, pid: Word) {
         );
     }
     runtime.graphics[index] = crate::state::GraphicsSession::EMPTY;
+}
+
+pub(crate) fn render_enabled(r: &Runtime, pid: Word) -> bool {
+    if !graphics_enabled(r, pid) { return false; }
+    let Ok(root) = process_tree_root(r, pid) else { return false; };
+    r.graphics.iter().enumerate().any(|(i, s)| s.active && s.root_pid == root
+        && super::virtgpu::registered(r, i + 1).is_some())
+}
+
+pub(super) fn render_node(r: &Runtime, pid: Word, path: &[u8]) -> Option<super::VirtualNode> {
+    // FreeBSD libdrm uses PCIOCGETCONF to identify the virtual transport.
+    // Export only the guest device in sessions with a registered renderer.
+    if path == b"/dev/pci" && r.managed_process(pid)
+        .is_some_and(|p| p.personality == crate::state::OsPersonality::FreeBsd) {
+        return render_enabled(r, pid).then_some(super::VirtualNode::DevPci);
+    }
+    let node = super::virtual_fs::render_node(path)?;
+    render_enabled(r, pid).then_some(node)
 }

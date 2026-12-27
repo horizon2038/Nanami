@@ -1,0 +1,30 @@
+--- a/hw/xfree86/drivers/modesetting/driver.c
++++ b/hw/xfree86/drivers/modesetting/driver.c
+@@ -64,6 +64,7 @@
+ #endif
+ #include "driver.h"
+
++extern Bool nanami_dri3_init(ScreenPtr, int);
+ static void AdjustFrame(ScrnInfoPtr pScrn, int x, int y);
+ static Bool CloseScreen(ScreenPtr pScreen);
+ static Bool EnterVT(ScrnInfoPtr pScrn);
+@@ -2018,6 +2019,9 @@
+         }
+     }
+ #endif
++    if (!ms->drmmode.glamor && !nanami_dri3_init(pScreen, ms->fd))
++        return FALSE;
++
+     if (!(ms->drmmode.present_enable = ms_present_screen_init(pScreen))) {
+         xf86DrvMsg(pScrn->scrnIndex, X_ERROR,
+                    "Failed to initialize the Present extension.\n");
+--- a/hw/xfree86/drivers/modesetting/meson.build
++++ b/hw/xfree86/drivers/modesetting/meson.build
+@@ -3,6 +3,7 @@
+     'driver.c',
+     'drmmode_display.c',
+     'dumb_bo.c',
++    'nanami-dri3.c',
+     'pageflip.c',
+     'present.c',
+     'vblank.c',

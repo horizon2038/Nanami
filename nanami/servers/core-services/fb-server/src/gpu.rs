@@ -3,6 +3,22 @@ use super::*;
 use nanami_gpu::{Backend, Buffer, Rect};
 pub struct Adapter<'a>(pub &'a mut DisplayState);
 impl Backend for Adapter<'_> {
+    fn display(&self) -> Result<nanami_gpu::Display, RequestError> {
+        use nanami_gpu::transaction::*;
+        let screen = self.0.screen;
+        let layout = nanami_gpu::Layout::new(screen.width, screen.height, screen.stride)
+            .filter(|layout| layout.stride == screen.stride)
+            .ok_or(RequestError::Unsupported)?;
+        Ok(nanami_gpu::Display {
+            info: DisplayInfo {
+                kind: FRAMEBUFFER,
+                max_damage: MAX_DAMAGE as u8,
+                features: DAMAGE_TRACKING,
+            },
+            layout,
+            owner: self.0.shared.owner_pid,
+        })
+    }
     fn owner_alive(&mut self, owner: Word) -> Result<bool, RequestError> {
         nanami_runtime::request_process_alive(owner)
     }

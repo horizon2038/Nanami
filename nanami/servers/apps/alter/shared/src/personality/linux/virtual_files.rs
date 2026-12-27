@@ -14,12 +14,23 @@ pub(super) fn sys_virtual_getdents(
     user_buffer: Word,
     count: Word,
 ) -> Result<Word, i32> {
+    virtual_entries(runtime, pid, fd, user_buffer, count,
+        LINUX_DIRENT64_NAME_OFFSET, super::directory::write_entry)
+}
+
+/// Common virtual node enumeration. Each caller supplies its own record
+/// layout, so an entry is never consumed before it fits the destination.
+pub(crate) fn virtual_entries(
+    runtime: &mut Runtime, pid: Word, fd: Word, user_buffer: Word, count: Word,
+    name_offset: usize, write_entry: impl Fn(Word, Word, Word, Word, &[u8]),
+) -> Result<Word, i32> {
     let mut file = runtime.linux_file(pid, fd).ok_or(EBADF)?;
     let directory = super::procfs::node(file.resource).ok_or(ENOTDIR)?;
     if !directory.is_directory() {
         return Err(ENOTDIR);
     }
     if directory == VirtualNode::DevPts {
+        if name_offset != LINUX_DIRENT64_NAME_OFFSET { return Err(super::EOPNOTSUPP); }
         return super::pty::getdents(runtime, pid, fd, user_buffer, count);
     }
     let graphics = graphics_enabled(runtime, pid);
@@ -29,11 +40,14 @@ pub(super) fn sys_virtual_getdents(
         let mut name = [0u8; 20];
         let entry = if matches!(
             directory,
-            VirtualNode::Proc | VirtualNode::ProcProcess | VirtualNode::ProcTask | VirtualNode::ProcFd
+            VirtualNode::Proc | VirtualNode::ProcProcess | VirtualNode::ProcTask
+                | VirtualNode::ProcFd | VirtualNode::ProcFdInfo
         ) {
             super::procfs::directory_entry(runtime, pid, file.resource, index, &mut name)?
         } else {
-            virtual_fs::directory_entry(directory, index, graphics).map(|entry| {
+            virtual_fs::directory_entry(directory, index, graphics)
+                .or_else(|| virtual_fs::render_entry(directory, index).filter(|_| super::graphics_session::render_enabled(runtime, pid)))
+                .map(|entry| {
                 super::procfs::Entry {
                     name: entry.name,
                     resource: entry.node.id(),
@@ -46,7 +60,7 @@ pub(super) fn sys_virtual_getdents(
         };
         let node = super::procfs::node(entry.resource).ok_or(EINVAL)?;
         let reclen = align_up_word(
-            (LINUX_DIRENT64_NAME_OFFSET + entry.name.len() + 1) as Word,
+            (name_offset + entry.name.len() + 1) as Word,
             8,
         ) as usize;
         if out + reclen > count as usize || out + reclen > runtime.posix_shm_size as usize {
@@ -55,7 +69,7 @@ pub(super) fn sys_virtual_getdents(
             }
             break;
         }
-        let dtype = if node == VirtualNode::ProcFdEntry {
+        let dtype = if matches!(node, VirtualNode::ProcFdEntry | VirtualNode::SysDrmSubsystem) {
             super::LINUX_DT_LNK
         } else if node.is_directory() {
             LINUX_DT_DIR
@@ -66,7 +80,7 @@ pub(super) fn sys_virtual_getdents(
         };
         // The common writer initializes NUL/padding only; its header/name
         // writes cover every other byte of the already capacity-checked record.
-        super::directory::write_entry(
+        write_entry(
             runtime.posix_shm + out as Word, entry.resource, entry.next, dtype, entry.name,
         );
         out += reclen;
@@ -292,7 +306,8 @@ pub(super) fn open_virtual_path(
     if let Some(resource) = super::procfs::lookup(runtime, pid, path) {
         return open_virtual_resource(runtime, pid, resource, linux_flags).map(Some);
     }
-    let Some(node) = virtual_fs::lookup(path, graphics_enabled) else {
+    let Some(node) = virtual_fs::lookup(path, graphics_enabled)
+        .or_else(|| super::graphics_session::render_node(runtime, pid, path)) else {
         return if is_linux_virtual_path(runtime.posix_shm, len) {
             Err(ENOENT)
         } else {
@@ -414,9 +429,14 @@ fn open_virtual_resource(
                 fd_flags,
             )
         }
+        VirtualNode::DevRender => return super::virtgpu::open(runtime, pid, linux_flags),
+        VirtualNode::DevPci if linux_flags & 3 != 0 => return Err(super::EACCES),
         VirtualNode::DevDrm => return super::drm::open(runtime, pid, linux_flags),
         VirtualNode::DevFramebuffer => {
             let session = ensure_graphics_session(runtime, pid)?;
+            if runtime.graphics[session - 1].window_id == 0 {
+                return Err(super::ENODEV);
+            }
             let mut file = LinuxFile::virtual_node(LinuxFileKind::Framebuffer, node.id(), fd_flags);
             file.resource = session;
             file

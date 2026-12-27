@@ -55,6 +55,18 @@ pub fn name<'a>(
     }
 }
 
+pub fn remapping(port: Word, address: Address) -> Result<Remapping, RequestError> {
+    let (status, value, reserved) =
+        call_port(port, PCI_REQUEST_REMAPPING, address.packed(), 0, 0, 0, 2)?;
+    if status != OS_RESPONSE_OK {
+        return Err(RequestError::Status(status));
+    }
+    if reserved != 0 {
+        return Err(RequestError::Protocol);
+    }
+    Remapping::decode(value).ok_or(RequestError::Protocol)
+}
+
 pub fn read(port: Word, address: Address, offset: Word, width: Word) -> Result<u32, RequestError> {
     if !valid_register(address, offset, width) {
         return Err(RequestError::InvalidArgument);
@@ -176,6 +188,18 @@ impl DisabledMsi {
 pub fn prepare_message_interrupts(
     port: Word, address: Address,
 ) -> Result<Option<DisabledMsi>, RequestError> {
+    scan_message_interrupts(port, address, true)
+}
+
+/// Probe an inactive, MSI-only function without changing configuration.
+/// Refuse an enabled route or an MSI-X capability owned by someone else.
+pub fn inactive_msi(port: Word, address: Address) -> Result<Option<DisabledMsi>, RequestError> {
+    scan_message_interrupts(port, address, false)
+}
+
+fn scan_message_interrupts(
+    port: Word, address: Address, quiesce: bool,
+) -> Result<Option<DisabledMsi>, RequestError> {
     if read(port, address, 6, 2)? & (1 << 4) == 0 {
         return Ok(None);
     }
@@ -192,6 +216,11 @@ pub fn prepare_message_interrupts(
         seen[cap / 4] = true;
         let value = read(port, address, cap, 4)?;
         let control = (value >> 16) as u16;
+        if !quiesce && (value as u8 == 0x11
+            || (value as u8 == 5 && (control & 1 != 0 || msi.is_some())))
+        {
+            return Err(RequestError::Unsupported);
+        }
         let next = match value as u8 {
             5 => control & !1,
             0x11 => (control & !(1 << 15)) | (1 << 14),

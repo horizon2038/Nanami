@@ -217,6 +217,7 @@ mod arch {
         }
     }
 }
+#[derive(Clone, Copy)]
 struct OsRequestEvent {
     identifier: usize,
     code: usize,

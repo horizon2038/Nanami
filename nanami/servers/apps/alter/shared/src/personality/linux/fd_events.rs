@@ -8,6 +8,12 @@ const RECORD_BYTES: Word = 128;
 const TIMER_ABSTIME: Word = 1;
 const TIMER_CANCEL_ON_SET: Word = 2;
 
+fn expire_timers(runtime: &mut Runtime) {
+    if runtime.poll_objects.expire_timers(runtime.monotonic_ticks) {
+        runtime.readiness_changes |= READY_OBJECT;
+    }
+}
+
 pub(super) fn timer_create(
     runtime: &mut Runtime,
     pid: Word,
@@ -77,7 +83,7 @@ pub(super) fn timer_get(
 ) -> Result<Word, i32> {
     let (id, _) = timer(runtime, pid, fd)?;
     refresh_clock(runtime)?;
-    runtime.poll_objects.expire_timers(runtime.monotonic_ticks);
+    expire_timers(runtime);
     let Some(Object::Timer(timer)) = runtime.poll_objects.get(id) else {
         return Err(EBADF);
     };
@@ -119,7 +125,7 @@ pub(super) fn timer_set(
     };
     // Clock changes are not exposed by Alter; CANCEL_ON_SET is therefore inert.
     proposed.expirations = 0;
-    runtime.poll_objects.expire_timers(runtime.monotonic_ticks);
+    expire_timers(runtime);
     let (_, previous) = timer(runtime, pid, fd)?;
     if output != 0 {
         report_timer(runtime, pid, previous, output)?;
@@ -180,7 +186,7 @@ pub(super) fn read(
             return Err(EINVAL);
         }
         refresh_clock(runtime)?;
-        runtime.poll_objects.expire_timers(runtime.monotonic_ticks);
+        expire_timers(runtime);
         let Some(Object::Timer(timer)) = runtime.poll_objects.get(file.resource) else {
             return Err(EBADF);
         };
@@ -272,7 +278,7 @@ pub(super) fn signal_record(info: signals::Info) -> [u8; 128] {
 pub(super) fn readiness(runtime: &mut Runtime, pid: Word, file: LinuxFile) -> Result<i16, i32> {
     if file.kind == LinuxFileKind::TimerFd {
         refresh_clock(runtime)?;
-        runtime.poll_objects.expire_timers(runtime.monotonic_ticks);
+        expire_timers(runtime);
     }
     let ready = match runtime.poll_objects.get(file.resource) {
         Some(Object::Timer(timer)) => timer.expirations != 0,

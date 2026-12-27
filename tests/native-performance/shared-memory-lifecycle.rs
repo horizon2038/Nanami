@@ -356,6 +356,9 @@ impl Alpha {
         _: crate::nanami_core::process::SharedMemoryReservation) -> Result<(), CapabilityError> {
         unreachable!("RAM sharing fixture cannot supply a device reservation")
     }
+    fn share_render_device_page(&mut self, _: OsRequestEvent) -> Result<(Word, Word), CapabilityError> {
+        unreachable!("RAM sharing fixture cannot supply a device reservation")
+    }
     fn map_device_copy_frame(&mut self, _: usize, _: usize, _: usize) -> Result<(), CapabilityError> {
         unreachable!("RAM sharing fixture cannot supply device provenance")
     }
@@ -2957,5 +2960,167 @@ fn deferred_protection_failure_restores_logical_rights_and_original_absence() {
         let vm=a.processes.vm_space(2).unwrap();
         for i in 0..3 {let at=va+i*PAGE_SIZE;assert_eq!(vm.permissions(at),1);assert!(vm.mapping_deferred(at));assert!(!vm.frame_may_be_present(at));}
         a.handle_mapping_protect_request(OsRequestEvent{identifier:1,arg0:2,arg1:va,arg2:3*PAGE_SIZE,arg3:5}).unwrap();
+    }
+}
+
+#[path = "../../nanami/src/nanami_core/alpha/dma_lease.rs"]
+mod dma_lease;
+
+fn staging_extent(alpha: &mut Alpha, pages: usize) -> OsRequestEvent {
+    let base = 0x200000;
+    let (root, _, slot) = alpha.processes.reserve_process_heap_at(
+        1, base, pages, PAGE_SIZE, PROCESS_FRAME_TOTAL_PAGES,
+    ).unwrap();
+    let physical = alpha.memory.allocate_physical_any(pages * PAGE_SIZE).unwrap();
+    alpha.memory.ensure_alpha_frames_for_allocation(physical, pages).unwrap();
+    alpha.processes.register_physical_allocation(1, base, slot, physical, pages).unwrap();
+    for i in 0..pages {
+        let va = base + i * PAGE_SIZE;
+        machine(|m| { m.zeroed.insert(physical + i); });
+        let vm = alpha.processes.vm_space_mut(1).unwrap();
+        vm.record_frame(va, process_frame_descriptor(root, slot + i)).unwrap();
+        vm.set_permissions(va, 7);
+    }
+    OsRequestEvent { identifier: 1, arg0: 2, arg1: base, arg2: pages * PAGE_SIZE, arg3: 0 }
+}
+
+#[test]
+fn dma_loan_is_one_non_executable_non_transitive_extent_until_exact_revoke() {
+    for pages in [1, 64, 129] {
+        let mut alpha = alpha();
+        let grant = staging_extent(&mut alpha, pages);
+        let exclusive = OsRequestEvent { arg0: 0, ..grant };
+        assert_eq!(alpha.handle_dma_lease(exclusive), Ok((0, grant.arg2)));
+        let (remote, bytes) = alpha.handle_dma_lease(grant).unwrap();
+        assert_eq!(bytes, pages * PAGE_SIZE);
+        assert!(alpha.handle_dma_lease(exclusive).is_err());
+        for i in 0..pages {
+            let vm = alpha.processes.vm_space(2).unwrap();
+            assert_eq!(vm.permissions(remote + i * PAGE_SIZE), 3);
+        }
+        assert!(share(&mut alpha, 2, 1, remote, bytes).is_err());
+        assert!(alpha.handle_mapping_protect_request(OsRequestEvent {
+            identifier: 2, arg0: 2, arg1: remote, arg2: bytes, arg3: 7,
+        }).is_err());
+        let revoke = OsRequestEvent { arg3: remote, ..grant };
+        machine(|m| m.fail_unmap = true);
+        assert!(alpha.handle_dma_lease(revoke).is_err());
+        assert!(alpha.handle_dma_lease(exclusive).is_err());
+        machine(|m| m.fail_unmap = false);
+        assert_eq!(alpha.handle_dma_lease(revoke), Ok((remote, bytes)));
+        assert_eq!(alpha.handle_dma_lease(exclusive), Ok((0, bytes)));
+        assert_eq!(alpha.handle_dma_lease(revoke), Ok((remote, bytes)));
+        let (_, replacement) = share(&mut alpha, 1, 2, grant.arg1, bytes).unwrap();
+        assert_eq!(remote, replacement);
+        assert!(alpha.handle_dma_lease(revoke).is_err());
+        assert!(alpha.handle_dma_lease(exclusive).is_err());
+        release(&mut alpha, 2, remote, pages).unwrap();
+        assert_eq!(alpha.handle_dma_lease(exclusive), Ok((0, bytes)));
+    }
+}
+
+#[test]
+fn dma_loan_rejects_partial_immutable_unknown_and_sealed_mappings() {
+    let mut alpha = alpha();
+    let grant = staging_extent(&mut alpha, 2);
+    for req in [
+        OsRequestEvent { arg0: 1, ..grant },
+        OsRequestEvent { arg1: grant.arg1 + PAGE_SIZE, arg2: PAGE_SIZE, ..grant },
+        OsRequestEvent { arg2: PAGE_SIZE, ..grant },
+        OsRequestEvent { arg2: 1, ..grant },
+        OsRequestEvent { arg0: 0, arg3: PAGE_SIZE, ..grant },
+    ] {
+        assert!(alpha.handle_dma_lease(req).is_err());
+    }
+    let (shared, _) = create(&mut alpha, 2).unwrap();
+    assert!(alpha.handle_dma_lease(OsRequestEvent { arg1: shared, ..grant }).is_err());
+    alpha.processes.vm_space_mut(1).unwrap().set_permissions(grant.arg1, 1);
+    assert!(alpha.handle_dma_lease(grant).is_err());
+    alpha.processes.vm_space_mut(1).unwrap().set_permissions(grant.arg1, 7);
+    alpha.processes.seal_capabilities(2).unwrap();
+    assert!(alpha.handle_dma_lease(grant).is_err());
+}
+
+#[test]
+fn render_dma_partition_requires_unique_ownership_and_keeps_neighbours_independent() {
+    let mut a = alpha();
+    let grant = staging_extent(&mut a, 8);
+    let prepare = OsRequestEvent { arg0: 0, ..grant };
+    let middle = OsRequestEvent { arg1: grant.arg1 + 2 * PAGE_SIZE, arg2: 3 * PAGE_SIZE, ..grant };
+    let tail = OsRequestEvent { arg1: grant.arg1 + 5 * PAGE_SIZE, arg2: 3 * PAGE_SIZE, ..grant };
+    let exclusive = |req| OsRequestEvent { arg0: 0, ..req };
+    // An arbitrary address inside a grant is not itself a grant.
+    assert!(a.handle_render_lease(exclusive(middle)).is_err());
+    let (remote, _) = a.handle_dma_lease(grant).unwrap();
+    assert!(a.handle_render_lease(prepare).is_err());
+    a.handle_dma_lease(OsRequestEvent { arg3: remote, ..grant }).unwrap();
+    a.processes.vm_space_mut(1).unwrap().set_permissions(tail.arg1, 1);
+    assert!(a.handle_render_lease(prepare).is_err());
+    assert!(a.handle_dma_lease(middle).is_err());
+    a.processes.vm_space_mut(1).unwrap().set_permissions(tail.arg1, 7);
+    for _ in 0..2 {
+        assert_eq!(a.handle_render_lease(prepare), Ok((0, grant.arg2)));
+    }
+    let (left, _) = a.handle_render_lease(middle).unwrap();
+    assert!(a.handle_dma_lease(exclusive(middle)).is_err());
+    assert_eq!(a.handle_dma_lease(exclusive(tail)), Ok((0, tail.arg2)));
+    let (right, _) = a.handle_dma_lease(tail).unwrap();
+    assert!(a.handle_render_lease(prepare).is_err());
+    assert!(a.handle_dma_lease(OsRequestEvent { arg3: right, ..middle }).is_err());
+    a.handle_render_lease(OsRequestEvent { arg3: left, ..middle }).unwrap();
+    assert_eq!(a.handle_dma_lease(exclusive(middle)), Ok((0, middle.arg2)));
+    assert!(a.handle_dma_lease(exclusive(tail)).is_err());
+    a.handle_dma_lease(OsRequestEvent { arg3: right, ..tail }).unwrap();
+    assert_eq!(a.handle_dma_lease(prepare), Ok((0, grant.arg2)));
+}
+
+#[test]
+fn render_loan_counts_the_last_guest_page_across_supervisor_teardown() {
+    for pages in [1, 64, 129] {
+        let mut alpha = alpha();
+        for (pid, reaper, sealed) in [(3,2,true), (4,1,true), (5,2,false)] {
+            alpha.processes.install_process(pid, reaper, 200+pid, 100+pid, 11+pid,
+                21+pid, 0, pid, 0, 0, 0x100000, 0x1000000).unwrap();
+            alpha.processes.ensure_vm_space_for_pid(pid).unwrap();
+            if sealed { alpha.processes.seal_capabilities(pid).unwrap(); }
+        }
+        let grant = staging_extent(&mut alpha, pages);
+        let exclusive = OsRequestEvent { arg0: 0, ..grant };
+        let (local, len) = alpha.handle_render_lease(grant).unwrap();
+        let source = local + len - PAGE_SIZE;
+        let guest = 0x800000;
+        let view = OsRequestEvent { identifier: 2, arg0: 3, arg1: source,
+            arg2: PAGE_SIZE, arg3: guest };
+        for invalid in [
+            OsRequestEvent { arg0: 4, ..view },
+            OsRequestEvent { arg0: 5, ..view },
+            OsRequestEvent { arg3: 0, ..view },
+            OsRequestEvent { arg2: 1, ..view },
+        ] {
+            assert!(alpha.handle_mapping_share_request(invalid).is_err());
+        }
+        alpha.handle_mapping_share_request(view).unwrap();
+        let a = alpha.processes.vm_space(2).unwrap();
+        let b = alpha.processes.vm_space(3).unwrap();
+        assert_eq!(a.find_frame(source), b.find_frame(guest));
+        assert_eq!(b.permissions(guest), 3);
+        assert!(alpha.handle_mapping_protect_request(OsRequestEvent {
+            identifier: 2, arg0: 3, arg1: guest, arg2: PAGE_SIZE, arg3: 7
+        }).is_err());
+        assert!(share(&mut alpha, 3, 1, guest, PAGE_SIZE).is_err());
+        let revoke = OsRequestEvent { arg3: local, ..grant };
+        assert!(alpha.handle_dma_lease(revoke).is_err());
+        alpha.handle_render_lease(revoke).unwrap();
+        assert!(alpha.handle_dma_lease(exclusive).is_err());
+        release(&mut alpha, 3, guest, 1).unwrap();
+        assert!(alpha.handle_dma_lease(exclusive).is_ok());
+        // Reuse of the same pinned BO by a native client never confers
+        // supervisor rights, even after a previous Linux client.
+        let (next, _) = alpha.handle_dma_lease(grant).unwrap();
+        assert!(alpha.handle_mapping_share_request(OsRequestEvent {
+            arg1: next + len - PAGE_SIZE, ..view
+        }).is_err());
+        alpha.handle_dma_lease(OsRequestEvent { arg3: next, ..grant }).unwrap();
+        assert!(alpha.handle_render_lease(exclusive).is_ok());
     }
 }

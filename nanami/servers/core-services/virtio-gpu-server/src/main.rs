@@ -1,11 +1,17 @@
 #![no_std]
 #![no_main]
+extern crate alloc;
 #[cfg(not(target_arch = "x86_64"))]
 compile_error!("virtio-gpu currently uses the pc99 modern PCI transport");
 mod gpu;
+mod interrupt {
+    pub type Receiver = nanami_client::device::message::Receiver<26, 27>;
+}
 mod pci;
 mod queue;
 mod wire;
+mod venus;
+use nanami_client::device::{DisplayFailure, DisplayStage};
 use nanami_client::{device, gfx};
 use nanami_runtime::{
     ipc::{ServiceEvent, ServiceRequest},
@@ -30,7 +36,7 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     retain_resources()
 }
 
-fn transport(port: Word) -> Result<pci::Pci, RequestError> {
+fn transport(port: Word, startup: &mut DisplayFailure) -> Result<pci::Pci, RequestError> {
     let platform = nanami_runtime::request_nanami_info_platform()?;
     if platform.architecture_name() != "x86_64" || platform.platform_name() != "pc99" {
         return Err(RequestError::Unsupported);
@@ -43,6 +49,11 @@ fn transport(port: Word) -> Result<pci::Pci, RequestError> {
                 device.address.packed(),
                 device.device_id
             );
+            *startup = DisplayFailure {
+                stage: DisplayStage::PciLayout,
+                vendor: device.vendor_id,
+                device: device.device_id,
+            };
             return pci::Pci::new(port, device);
         }
         ordinal += 1;
@@ -69,7 +80,8 @@ fn legacy(
         )),
         // Native virtio scanout is not a hardware vblank subscription or 3D GPU.
         gfx::DISPLAY_SERVICE_REQUEST_GET_CAPABILITIES => Ok((
-            gfx::DISPLAY_CAP_NATIVE_SCANOUT | gfx::DISPLAY_CAP_GPU_INTERFACE,
+            gfx::DISPLAY_CAP_NATIVE_SCANOUT | gfx::DISPLAY_CAP_GPU_INTERFACE
+                | gfx::DISPLAY_CAP_TRANSACTIONS,
             0,
         )),
         gfx::DISPLAY_SERVICE_REQUEST_PREPARE_SHARED_FRAMEBUFFER => {
@@ -84,6 +96,12 @@ fn legacy(
 fn serve(display: &mut gpu::Display<pci::Pci>) -> Result<(), RequestError> {
     let port = nanami_runtime::ipc::process_slot_descriptor(SERVICE_SLOT);
     let mut service = nanami_gpu::Service::default();
+    let mut renderer = venus::Renderer::new(&mut display.queue);
+    if display.queue.context_fences
+        && display.queue.bind_fence_events(nanami_runtime::ipc::bind_current_thread_notification).is_ok()
+    {
+        nanami_runtime::println!("[virtio-gpu] context completion interrupts enabled");
+    }
     let mut reply = None;
     loop {
         let event = if let Some((status, a, b)) = reply.take() {
@@ -91,8 +109,11 @@ fn serve(display: &mut gpu::Display<pci::Pci>) -> Result<(), RequestError> {
         } else {
             nanami_runtime::ipc::service_receive_event(port)?
         };
+        let mut badges = 0;
         if let ServiceEvent::Request(message) = event {
-            let result = if nanami_gpu::Service::handles(message.code) {
+            let result = if message.code == nanami_client::gpu::venus::REQUEST {
+                renderer.request(display, message.identifier, [message.arg0, message.arg1, message.arg2, message.arg3])
+            } else if nanami_gpu::Service::handles(message.code) {
                 service.request(
                     message.identifier,
                     message.code,
@@ -106,16 +127,24 @@ fn serve(display: &mut gpu::Display<pci::Pci>) -> Result<(), RequestError> {
                 Ok((a, b)) => (nanami_runtime::OS_RESPONSE_OK, a, b),
                 Err(error) => (status(error), 0, 0),
             });
+        } else if let ServiceEvent::Notification { identifier, .. } = event {
+            badges = identifier;
+        }
+        // A display request can consume a used entry for a render fence
+        // while waiting for its own response. Publish those events too.
+        if let Err(error) = display.queue.service_events(badges) {
+            nanami_runtime::println!("[virtio-gpu] fence event failure {}", error);
         }
     }
 }
 fn nanami_main() -> nanami_runtime::NanamiResult {
     nanami_runtime::connect_service_by_name(device::DEVICE_MANAGER_SERVICE, MANAGER_SLOT)?;
     let manager = nanami_runtime::ipc::process_slot_descriptor(MANAGER_SLOT);
+    let mut startup = DisplayFailure { stage: DisplayStage::Discovery, vendor: 0, device: 0 };
     let setup = (|| {
         nanami_client::registry::connect_boot_service("timer-service", TIMER_SLOT)?;
         let port = nanami_client::pci::connect(PCI_SLOT)?;
-        transport(port)
+        transport(port, &mut startup)
     })();
     let transport = match setup {
         Ok(transport) => transport,
@@ -124,13 +153,15 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
                 "[virtio-gpu] unavailable: {}; requesting framebuffer fallback",
                 error
             );
-            device::report_display_probe(manager, false)?;
+            device::decline_display_probe(manager, startup)?;
             return Ok(());
         }
     };
     let timer = nanami_runtime::ipc::process_slot_descriptor(TIMER_SLOT);
     let mut queue = Queue::new(transport, timer);
+    startup.stage = DisplayStage::Transport;
     let setup = queue.initialize().and_then(|_| {
+        startup.stage = DisplayStage::Scanout;
         let reply = queue.execute(
             &wire::Command::display_info(),
             wire::OK_DISPLAY_INFO,
@@ -146,7 +177,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
                 error
             );
             let stopped = queue.reset().is_ok();
-            let report = device::report_display_probe(manager, false);
+            let report = device::decline_display_probe(manager, startup);
             if !stopped {
                 retain_resources();
             }
@@ -157,7 +188,8 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
     let mut display = gpu::Display::new(queue, scanout, layout);
     if let Err(error) = nanami_client::registry::register_display_service() {
         let stopped = display.queue.reset().is_ok();
-        let report = device::report_display_probe(manager, false);
+        startup.stage = DisplayStage::Registration;
+        let report = device::decline_display_probe(manager, startup);
         if !stopped {
             retain_resources();
         }

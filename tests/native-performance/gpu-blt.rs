@@ -15,8 +15,22 @@ use std::{
 macro_rules! println { ($($arg:tt)*) => {{ let _ = format_args!($($arg)*); }}; }
 #[path = "../../nanami/servers/core-services/intel-graphics-server/src/blt.rs"]
 mod blt;
+#[path = "../../nanami/servers/core-services/intel-graphics-server/src/exec.rs"]
+mod exec;
+#[path = "../../nanami/servers/core-services/intel-graphics-server/src/execlist.rs"]
+mod execlist;
 #[path = "../../nanami/servers/core-services/intel-graphics-server/src/gen9.rs"]
 mod gen9;
+#[path = "../../nanami/servers/core-services/intel-graphics-server/src/ppgtt.rs"]
+mod ppgtt;
+#[path = "../../nanami/servers/core-services/intel-graphics-server/src/mesa.rs"]
+mod mesa;
+#[path = "../../nanami/servers/core-services/intel-graphics-server/src/rcs.rs"]
+mod rcs;
+#[path = "../../nanami/servers/core-services/intel-graphics-server/src/softpin.rs"]
+mod softpin;
+#[path = "../../nanami/servers/core-services/intel-graphics-server/src/topology.rs"]
+mod topology;
 use gen9::Registers;
 use nanami_uapi::gpu::{Layout, Rect};
 const PAGE: usize = 4096;
@@ -24,19 +38,20 @@ struct Memory {
     physical: Word,
     local: Word,
     bytes: Word,
+    release: unsafe fn(Word, Word),
 }
 impl Drop for Memory {
     fn drop(&mut self) {
-        unsafe {
-            dealloc(
-                self.local as *mut u8,
-                MemoryLayout::from_size_align(self.bytes, PAGE).unwrap(),
-            );
-        }
+        unsafe { (self.release)(self.local, self.bytes) }
     }
 }
 struct Model {
     memory: Vec<Memory>,
+    // The optional host ICD test lends the next allocation a file-backed
+    // CPU alias. All physical translations remain private to this model.
+    next_grant: Option<Memory>,
+    partitions: Vec<(Word, Word)>,
+    refuse_partition: bool,
     next_physical: Word,
     regs: BTreeMap<Word, u32>,
     ggtt: Vec<u64>,
@@ -55,9 +70,12 @@ struct Model {
     reset_ack: bool,
     expected_pat_bits: u64,
     pat_writable: bool,
+    dropped_setup_write: Option<Word>,
     invalid_idle_event: bool,
     flushes: Vec<(Word, Word)>,
+    table_barriers: usize,
     local_clock: bool,
+    fail_next_sleep: bool,
     clock_ns: Word,
 }
 impl Default for Model {
@@ -66,6 +84,9 @@ impl Default for Model {
         ggtt[0] = 0xdead0001;
         Self {
             memory: Vec::new(),
+            next_grant: None,
+            partitions: Vec::new(),
+            refuse_partition: false,
             next_physical: 0x1000000,
             regs: [
                 (0x2209c, 0),
@@ -91,9 +112,12 @@ impl Default for Model {
             reset_ack: true,
             expected_pat_bits: 8,
             pat_writable: true,
+            dropped_setup_write: None,
             invalid_idle_event: false,
             flushes: Vec::new(),
+            table_barriers: 0,
             local_clock: false,
+            fail_next_sleep: false,
             clock_ns: 0,
         }
     }
@@ -113,11 +137,17 @@ impl Model {
         self.local((pte as Word & !4095) + gpu % PAGE)
     }
     fn ppgtt(&self, root: Word, gpu: Word) -> Word {
+        self.walk(root, gpu).expect("GPU access outside private PPGTT")
+    }
+    fn walk(&self, root: Word, gpu: Word) -> Option<Word> {
         let mut table = root;
         for shift in [39, 30, 21, 12] {
             let pte =
                 unsafe { ((self.local(table) as *const u64).add((gpu >> shift) & 511)).read() };
-            assert_eq!(pte & 3, 3, "GPU access outside private PPGTT");
+            if pte == 0 {
+                return None;
+            }
+            assert_eq!(pte & 3, 3, "malformed private PPGTT entry");
             if shift == 12 {
                 assert_eq!(
                     pte & 0x98,
@@ -127,7 +157,7 @@ impl Model {
             }
             table = pte as Word & !4095;
         }
-        self.local(table + gpu % PAGE)
+        Some(self.local(table + gpu % PAGE))
     }
     fn execute(&mut self, descriptor: u64) {
         assert_eq!(descriptor & 0x119, 0x119); // valid, privileged, 48-bit PPGTT.
@@ -290,7 +320,9 @@ impl Registers for Hardware {
     fn write(&mut self, offset: Word, value: u32) {
         let mut model = self.0.borrow_mut();
         model.writes.push((offset, value));
-        if matches!(offset, 0x40e0 | 0x40e4) && !model.pat_writable {
+        if model.dropped_setup_write == Some(offset)
+            || matches!(offset, 0x40e0 | 0x40e4) && !model.pat_writable
+        {
             return;
         }
         if matches!(
@@ -343,24 +375,69 @@ impl Registers for Hardware {
         self.0.borrow_mut().ggtt[index] = value;
     }
 }
+pub fn prepare_render_dma_pages(local: Word, bytes: Word) -> Result<(), RequestError> {
+    MODEL.with(|model| {
+        let mut model = model.borrow_mut();
+        assert!(model.memory.iter().any(|m| m.local == local && m.bytes == bytes));
+        assert!(!model.partitions.contains(&(local, bytes)));
+        model.partitions.push((local, bytes));
+        if model.refuse_partition {
+            return Err(RequestError::Transport);
+        }
+        Ok(())
+    })
+}
 pub fn request_dma(bytes: Word) -> Result<(Word, Word), RequestError> {
     MODEL.with(|model| {
         let mut model = model.borrow_mut();
         let physical = model.next_physical;
         model.next_physical += bytes;
-        let local =
-            unsafe { alloc_zeroed(MemoryLayout::from_size_align(bytes, PAGE).unwrap()) } as Word;
-        assert_ne!(local, 0);
-        model.memory.push(Memory {
+        let mut memory = model.next_grant.take().unwrap_or_else(|| Memory {
             physical,
-            local,
+            local: unsafe { alloc_zeroed(MemoryLayout::from_size_align(bytes, PAGE).unwrap()) }
+                as Word,
             bytes,
+            release: |ptr, len| unsafe {
+                dealloc(
+                    ptr as *mut u8,
+                    MemoryLayout::from_size_align(len, PAGE).unwrap(),
+                );
+            },
         });
+        memory.physical = physical;
+        assert_eq!(memory.bytes, bytes);
+        let local = memory.local;
+        assert_ne!(local, 0);
+        model.memory.push(memory);
         Ok((physical, local))
     })
 }
+#[cfg(target_arch = "x86_64")]
+#[path = "../../nanami/servers/core-services/intel-graphics-server/src/x86_64/cache.rs"]
+mod host_cache;
+
 pub mod cache {
+    pub fn finish_flush() {
+        #[cfg(target_arch = "x86_64")]
+        if HOST_FLUSH.get() {
+            return crate::host_cache::finish_flush();
+        }
+        crate::MODEL.with(|model| model.borrow_mut().table_barriers += 1);
+    }
+    pub fn flush_lines(address: usize, bytes: usize) {
+        #[cfg(target_arch = "x86_64")]
+        if HOST_FLUSH.get() {
+            return crate::host_cache::flush_lines(address, bytes);
+        }
+        flush(address, bytes);
+    }
+    #[cfg(target_arch = "x86_64")]
+    std::thread_local! { pub static HOST_FLUSH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
     pub fn flush(address: usize, bytes: usize) {
+        #[cfg(target_arch = "x86_64")]
+        if HOST_FLUSH.get() {
+            return crate::host_cache::flush(address, bytes);
+        }
         crate::MODEL.with(|model| model.borrow_mut().flushes.push((address, bytes)));
     }
     pub fn flush_rect(_: usize, _: usize, _: nanami_uapi::gpu::Rect) {}
@@ -378,6 +455,10 @@ pub mod timer {
                 Ok((model.clock_ns, 1_000_000_000))
             })
         }
+        pub fn local_nanoseconds(&mut self) -> Option<usize> {
+            if !self.uses_local_counter() { return None; }
+            Some(self.sample(0).ok()?.0)
+        }
         pub fn uses_local_counter(&self) -> bool {
             crate::MODEL.with(|model| model.borrow().local_clock)
         }
@@ -387,6 +468,9 @@ pub mod timer {
         milliseconds: usize,
     ) -> Result<(), crate::RequestError> {
         assert_eq!(milliseconds, 1);
+        if crate::MODEL.with(|m| core::mem::take(&mut m.borrow_mut().fail_next_sleep)) {
+            return Err(crate::RequestError::Transport);
+        }
         crate::MODEL.with(|model| {
             let mut model = model.borrow_mut();
             model.sleeps += 1;
@@ -584,6 +668,7 @@ fn neither_a_breadcrumb_nor_context_completion_alone_retires_dma() {
         hardware.0.borrow_mut().fence = fence;
         hardware.0.borrow_mut().completion = !fence;
         let before = hardware.0.borrow().ggtt.clone();
+        let start = hardware.0.borrow().writes.len();
         assert!(engine
             .fill(
                 &mut hardware,
@@ -602,6 +687,12 @@ fn neither_a_breadcrumb_nor_context_completion_alone_retires_dma() {
         assert!(engine.failed);
         assert!(engine.unmap(gpu, layout.bytes).is_err());
         assert_eq!(hardware.0.borrow().ggtt, before);
+        let model = hardware.0.borrow();
+        let writes = &model.writes[start..];
+        let stop = writes.iter().position(|v| *v == (0x2209c, 0x0100_0100)).unwrap();
+        let request = writes.iter().position(|v| *v == (0x220d0, 0x1_0001)).unwrap();
+        assert!(stop < request);
+        assert_eq!(writes.iter().filter(|&&v| v == (0x941c, 8)).count(), 2);
     }
 }
 
@@ -736,6 +827,29 @@ fn reset_failures_do_not_allocate_dma_and_release_only_our_forcewake_bits() {
 }
 
 #[test]
+fn ignored_bcs_setup_write_keeps_firmware_and_releases_wake_before_first_post() {
+    for register in [0x22080, 0x2229c, 0x223a0] {
+        let mut hardware = reset();
+        let before = hardware.0.borrow().ggtt.clone();
+        {
+            let mut model = hardware.0.borrow_mut();
+            model.dropped_setup_write = Some(register);
+            model.regs.insert(0x223a0, 3);
+        }
+        assert!(matches!(
+            blt::Engine::new(&mut hardware, 8192, 24),
+            Err(RequestError::Protocol)
+        ));
+        let model = hardware.0.borrow();
+        assert!(model.writes.iter().any(|&(reg, _)| reg == register));
+        assert!(!model.writes.iter().any(|&(reg, _)| reg == 0x22230));
+        assert_eq!(model.ggtt, before);
+        assert_eq!(model.regs[&0xa188], 0);
+        assert_eq!(model.regs[&0xa278], 0);
+    }
+}
+
+#[test]
 fn missing_wake_or_llc_policy_never_submits_a_context() {
     for missing_wake in [false, true] {
         let mut hardware = reset();
@@ -767,7 +881,11 @@ fn a_posted_self_test_timeout_keeps_all_dma_mappings_and_forcewake_pinned() {
     assert!(model.ggtt.iter().filter(|pte| **pte & 1 != 0).count() >= 7);
     assert_eq!(model.regs[&0xa188] & 2, 2);
     assert_eq!(model.regs[&0xa278] & 2, 2);
-    assert!(model.sleeps <= 201);
+    // 1 ms for initial BCS reset, 200 ms for the descriptor and up to
+    // 50 ms for the independent STOP_RING handshake. No reset while busy.
+    assert!(model.sleeps <= 251);
+    assert_eq!(model.regs[&0x2209c] & 0x300, 0x100);
+    assert_eq!(model.writes.iter().filter(|&&v| v == (0x941c, 8)).count(), 2);
 }
 
 #[test]
@@ -873,4 +991,292 @@ fn private_ppgtt_rejects_double_mapping_and_can_unmap_then_rebind() {
     engine.map(gpu, physical, PAGE).unwrap();
     assert!(engine.map(1usize << 32, physical, PAGE).is_err());
     assert!(engine.map(gpu + 1, physical, PAGE).is_err());
+}
+
+#[path = "gpu/exec.rs"]
+mod exec_tests;
+#[path = "gpu/rcs.rs"]
+mod render_tests;
+#[path = "gpu/softpin.rs"]
+mod softpin_tests;
+#[path = "gpu/leaf.rs"]
+mod leaf_tests;
+
+/// Measure CPU table maintenance only. The allocator supplies host pages,
+/// while cache writeback uses the driver's actual CLFLUSH and MFENCE path.
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "run optimized on an otherwise idle x86-64 host"]
+fn ppgtt_bind_benchmark() {
+    use std::time::Instant;
+    reset();
+    cache::HOST_FLUSH.set(true);
+    let mut table = ppgtt::PageTables::new(0).unwrap();
+    let base = 0x2000_0000;
+    for mib in [1, 8, 64] {
+        let bytes = mib * (1 << 20);
+        let mut samples = Vec::new();
+        for n in 0..12 {
+            let start = Instant::now();
+            table.map(base, 0x4000_0000, bytes).unwrap();
+            table.unmap(base, bytes);
+            if n != 0 {
+                samples.push(start.elapsed().as_nanos());
+            }
+        }
+        samples.sort_unstable();
+        std::println!(
+            "ppgtt {mib} MiB bind+unbind median={} us",
+            samples[5] as f64 / 1000.0
+        );
+    }
+    cache::HOST_FLUSH.set(false);
+}
+
+#[test]
+fn sparse_ppgtt_crosses_all_directory_boundaries_and_reuses_empty_tables() {
+    let hardware = reset();
+    let mut tables = ppgtt::PageTables::new(8).unwrap();
+    let (physical, local) = request_dma(3 * PAGE).unwrap();
+    for shift in [39, 21, 30, 32, 47] {
+        let start = (1usize << shift) - PAGE;
+        tables.map(start, physical, 3 * PAGE).unwrap();
+        for offset in [0, PAGE, 3 * PAGE - 1] {
+            assert_eq!(
+                hardware.0.borrow().ppgtt(tables.root(), start + offset),
+                local + offset
+            );
+        }
+        let allocated = hardware.0.borrow().memory.len();
+        hardware.0.borrow_mut().flushes.clear();
+        tables.unmap(start, 3 * PAGE);
+        tables.map(start, physical, 3 * PAGE).unwrap();
+        assert_eq!(hardware.0.borrow().memory.len(), allocated);
+        let model = hardware.0.borrow();
+        let lengths: Vec<_> = model.flushes.iter().map(|(_, len)| *len).collect();
+        assert_eq!(lengths, [8, 16, 8, 16]);
+    }
+}
+
+#[test]
+fn sparse_ppgtt_preflights_overlap_quota_and_invalid_ranges() {
+    let hardware = reset();
+    let mut tables = ppgtt::PageTables::new(8).unwrap();
+    let (physical, local) = request_dma(2 * PAGE).unwrap();
+    let address = 1usize << 39;
+    tables.map(address, physical, PAGE).unwrap();
+    let allocated = hardware.0.borrow().memory.len();
+    assert_eq!(
+        tables.map(address - PAGE, physical, 2 * PAGE),
+        Err(RequestError::Protocol)
+    );
+    assert_eq!(
+        tables.map(0, physical, 257 << 21),
+        Err(RequestError::Unsupported)
+    );
+    let limit = 1usize << 48;
+    for (start, size) in [
+        (limit - PAGE, 2 * PAGE),
+        (usize::MAX - PAGE + 1, 2 * PAGE),
+        (address, PAGE + 1),
+        (address + 1, PAGE),
+        (address, 0),
+    ] {
+        assert_eq!(
+            tables.map(start, physical, size),
+            Err(RequestError::InvalidArgument)
+        );
+        tables.unmap(start, size);
+    }
+    assert_eq!(hardware.0.borrow().memory.len(), allocated);
+    assert_eq!(hardware.0.borrow().ppgtt(tables.root(), address), local);
+    tables.map(address - PAGE, physical + PAGE, PAGE).unwrap();
+    tables.map(limit - PAGE, physical, PAGE).unwrap();
+    assert_eq!(
+        hardware.0.borrow().ppgtt(tables.root(), limit - 1),
+        local + PAGE - 1
+    );
+    tables.unmap(0, limit);
+    tables.map(address, physical, PAGE).unwrap();
+}
+
+#[test]
+fn changing_sparse_addresses_do_not_exhaust_an_idle_vm() {
+    let hardware = reset();
+    let mut table = ppgtt::PageTables::new(8).unwrap();
+    let (physical, local) = request_dma(2 * PAGE).unwrap();
+    // Keep a live sibling at every level while cycling the other roots.
+    let anchors = [PAGE, (1 << 21) + PAGE, (1 << 30) + PAGE];
+    for address in anchors {
+        table.map(address, physical, PAGE).unwrap();
+    }
+    for pass in 0..3 {
+        for slot in 1..512 {
+            let address = (slot << 39) + (pass << 30) + (pass << 21) + PAGE;
+            table.map(address, physical + PAGE, PAGE).unwrap();
+            assert_eq!(
+                hardware.0.borrow().ppgtt(table.root(), address),
+                local + PAGE
+            );
+            table.unmap(address, PAGE);
+        }
+        let model = hardware.0.borrow();
+        for address in anchors {
+            assert_eq!(model.ppgtt(table.root(), address), local);
+        }
+        assert_eq!(model.memory.len(), 2 + 4 + 3 + 2);
+    }
+}
+
+#[test]
+fn sparse_pressure_cannot_evict_live_or_half_bound_pages() {
+    let hardware = reset();
+    let mut table = ppgtt::PageTables::new(8).unwrap();
+    let (physical, local) = request_dma(PAGE * 2).unwrap();
+    for slot in 0..256 {
+        table.map(slot << 39, physical, PAGE).unwrap();
+    }
+    let allocated = hardware.0.borrow().memory.len();
+    assert_eq!(
+        table.map(256 << 39, physical, PAGE),
+        Err(RequestError::Unsupported)
+    );
+    table.unmap(0, PAGE);
+    assert_eq!(
+        table.map((257 << 39) - PAGE, physical, 2 * PAGE),
+        Err(RequestError::Unsupported)
+    );
+    assert_eq!(hardware.0.borrow().memory.len(), allocated);
+    table.map(256 << 39, physical + PAGE, PAGE).unwrap();
+    assert_eq!(hardware.0.borrow().memory.len(), allocated);
+    let model = hardware.0.borrow();
+    for slot in 1..256 {
+        assert_eq!(model.ppgtt(table.root(), slot << 39), local);
+    }
+    assert_eq!(model.ppgtt(table.root(), 256 << 39), local + PAGE);
+    // A detached branch must be absent from its old parent.
+    let root = model.local(table.root()) as *const u64;
+    assert_eq!(unsafe { root.read() }, 0);
+}
+
+/// Cycle a single DMA page through distinct root entries. Live neighbors
+/// occupy the final PTE at every level below the root.
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "run optimized on an otherwise idle x86-64 host"]
+fn sparse_rebind_benchmark() {
+    for live in [0, 32, 255] {
+        for workers in [1, 4] {
+            let (median, p95, rate) = softpin_tests::measure_edits(workers, |timer| {
+                let mut tables = ppgtt::PageTables::new(8).unwrap();
+                let (physical, _) = request_dma(PAGE).unwrap();
+                for slot in 1..=live {
+                    tables.map((slot << 39) - PAGE, physical, PAGE).unwrap();
+                }
+                let mut slot = live;
+                timer.run(|| {
+                    let va = slot << 39;
+                    tables.map(va, physical, PAGE).unwrap();
+                    tables.unmap(va, PAGE);
+                    slot = if slot == 511 { live } else { slot + 1 };
+                })
+            });
+            std::println!("PPGTT sparse live={live} workers={workers} ns p50={median} p95={p95} pairs/s={rate}");
+        }
+    }
+}
+
+#[test]
+fn sparse_recycling_preserves_partial_leaves_and_holes_across_mask_words() {
+    let hardware = reset();
+    let mut tables = ppgtt::PageTables::new(8).unwrap();
+    let (physical, local) = request_dma(1024 * PAGE).unwrap();
+    let base = (1usize << 39) - (1 << 21);
+    let mut pages = [false; 1024];
+    // Use a deterministic workload including full leaves, 64-bit mask
+    // boundaries, holes, repeated releases and cross-directory collisions.
+    let mut state = 0x12345678u32;
+    for i in 0..1536 {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        let first = (state as usize >> 8) % 1024;
+        let last = (first + 1 + ((state >> 20) as usize % 160)).min(1024);
+        let span = &mut pages[first..last];
+        let va = base + first * PAGE;
+        let size = span.len() * PAGE;
+        if i % 3 == 0 {
+            tables.unmap(va, size);
+            tables.unmap(va, size);
+            span.fill(false);
+        } else {
+            let result = tables.map(va, physical + first * PAGE, size);
+            if span.contains(&true) {
+                assert_eq!(result, Err(RequestError::Protocol));
+            } else {
+                result.unwrap();
+                span.fill(true);
+            }
+        }
+        if i % 16 == 0 {
+            let other = (2 + i % 510) << 39;
+            tables.map(other, physical, PAGE).unwrap();
+            tables.unmap(other, PAGE);
+            let model = hardware.0.borrow();
+            for (index, &mapped) in pages.iter().enumerate() {
+                let address = base + index * PAGE;
+                let mut table = tables.root();
+                let mut present = true;
+                for shift in [39, 30, 21, 12] {
+                    let ptr = model.local(table) as *const u64;
+                    let entry = unsafe { ptr.add((address >> shift) & 511).read() } as usize;
+                    if entry == 0 {
+                        present = false;
+                        break;
+                    }
+                    table = entry & !4095;
+                }
+                assert_eq!(present, mapped);
+                if mapped {
+                    assert_eq!(model.local(table), local + index * PAGE);
+                }
+            }
+        }
+    }
+}
+
+/// Time CPU cache maintenance on independent WB mappings. No device
+/// accesses, GPU work or vblank waits are included in these samples.
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "optimized host scanout cache measurement"]
+fn scanout_cache_benchmark() {
+    for (width, height) in [(800, 600), (1920, 1080)] {
+        let stride = width * 4;
+        let bytes = stride * height;
+        let clip = nanami_uapi::gpu::Rect { x: 32, y: 64, width: 64, height: 64 };
+        for workers in [1, 4] {
+            for full in [true, false] {
+                let (median, p95, rate) = softpin_tests::measure_edits(workers, |timer| {
+                    let mut storage = vec![0u8; bytes + 4095];
+                    let base = (storage.as_mut_ptr() as usize + 4095) & !4095;
+                    unsafe { core::ptr::write_bytes(base as *mut u8, 0x75, bytes) };
+                    let mut color = 0u8;
+                    timer.run_count(if full { 32 } else { 512 }, || {
+                        color = color.wrapping_add(1);
+                        for y in clip.y..clip.y + clip.height {
+                            unsafe {
+                                core::ptr::write_bytes((base + y*stride + clip.x*4) as *mut u8,
+                                    color, clip.width*4);
+                            }
+                        }
+                        if full {
+                            host_cache::flush(base, bytes);
+                        } else {
+                            host_cache::flush_rect(base, stride, clip);
+                        }
+                    })
+                });
+                std::println!("scanout {width}x{height} workers={workers} full={full} p50={median} p95={p95} rate={rate}");
+            }
+        }
+    }
 }

@@ -211,6 +211,22 @@ fn integral_and_fractional_counter_scaling_match_wide_oracle_at_overflow_boundar
 }
 
 #[test]
+fn polling_only_reads_never_discover_or_fall_back_to_a_clock_rpc() {
+    let mut page = fixture();
+    let mut reader = MonotonicReader::new();
+    assert_eq!(reader.local_nanoseconds(), None);
+    FAKE.with_borrow(|f| assert_eq!((f.reads, f.queries, f.maps), (0, 0, 0)));
+    assert_eq!(reader.sample(7), Ok((11000, 1_000_000_000)));
+    page.0[0xf0 / 8] = 1200;
+    assert_eq!(reader.local_nanoseconds(), Some(12000));
+    page.0[0xf0 / 8] = 900;
+    assert_eq!(reader.local_nanoseconds(), None);
+    assert!(!reader.uses_local_counter());
+    assert_eq!(reader.local_nanoseconds(), None);
+    FAKE.with_borrow(|f| assert_eq!((f.reads, f.queries, f.maps), (2, 1, 1)));
+}
+
+#[test]
 fn fresh_local_reads_advance_without_rpc_and_never_program_the_device() {
     let mut page = fixture();
     let mut reader = MonotonicReader::new();

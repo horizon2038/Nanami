@@ -40,7 +40,6 @@ const COLS: usize = terminal::MAX_COLUMNS;
 const ROWS: usize = CONTENT_HEIGHT / FONT_H;
 const FONT_W: usize = 8;
 const FONT_H: usize = 12;
-const MAX_LINE: usize = 96;
 const MAX_ROWS: usize = 128;
 const HISTORY_MAX: usize = 16;
 const MODIFIER_LEFT_SHIFT: u8 = 1 << 0;
@@ -72,7 +71,7 @@ fn alloc_error(layout: core::alloc::Layout) -> ! {
 }
 
 fn nanami_main() -> nanami_runtime::NanamiResult {
-    nanami_runtime::print!("[shell] start\n");
+    nanami_runtime::print!("[shell] start input-init\n");
     nanami_runtime::ipc::init_ipc_tls().map_err(|e| log_error("[shell] ipc tls failed: ", e))?;
     let _ = nanami_runtime::heap::init_heap(9 * 1024 * 1024)
         .map_err(|e| log_error("[shell] heap init failed: ", e))?;
@@ -113,6 +112,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
 
     let mut input_queue = nanami_client::gfx::honoka::WindowEventQueue::new(input_base);
     nanami_runtime::diagnostics::clock_info("shell");
+    nanami_runtime::print!("[shell] input-ready\n");
     loop {
         drain_input(&mut input_queue, &mut shell);
         if shell.drain_foreground_output() {
@@ -151,7 +151,7 @@ struct Shell {
     text: TextRenderer,
     scrollback: scrollback::Scrollback,
     scroll_offset: usize,
-    editor: editor::LineEditor<MAX_LINE, HISTORY_MAX>,
+    editor: editor::CommandEditor<HISTORY_MAX>,
     cursor_visible: bool,
     cursor_ticks: usize,
     modifier_state: u8,

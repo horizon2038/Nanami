@@ -1,0 +1,226 @@
+--- a/src/virtio/vulkan/vn_cs.h
++++ b/src/virtio/vulkan/vn_cs.h
+@@ -47,6 +47,10 @@
+    VN_CS_ENCODER_STORAGE_SHMEM_ARRAY,
+    /* same as above, but shmems are suballocated from a pool */
+    VN_CS_ENCODER_STORAGE_SHMEM_POOL,
++   /* a private command buffer up to the primary ring's direct limit,
++    * transitioning to SHMEM_POOL at the first larger reservation
++    */
++   VN_CS_ENCODER_STORAGE_DIRECT,
+ };
+
+ struct vn_cs_encoder_buffer {
+--- a/src/virtio/vulkan/vn_ring.h
++++ b/src/virtio/vulkan/vn_ring.h
+@@ -55,6 +55,9 @@
+
+ uint64_t
+ vn_ring_get_id(struct vn_ring *ring);
++
++size_t
++vn_ring_get_direct_size(const struct vn_ring *ring);
+
+ uint32_t
+ vn_ring_load_status(const struct vn_ring *ring);
+--- a/src/virtio/vulkan/vn_ring.c
++++ b/src/virtio/vulkan/vn_ring.c
+@@ -426,6 +426,12 @@
+ vn_ring_get_id(struct vn_ring *ring)
+ {
+    return ring->id;
++}
++
++size_t
++vn_ring_get_direct_size(const struct vn_ring *ring)
++{
++   return ring->direct_size;
+ }
+
+ static struct vn_ring_submit *
+@@ -626,8 +632,7 @@
+ vn_ring_cs_upload_locked(struct vn_ring *ring, const struct vn_cs_encoder *cs)
+ {
+    VN_TRACE_FUNC();
+-   assert(cs->storage_type == VN_CS_ENCODER_STORAGE_POINTER &&
+-          cs->buffer_count == 1);
++   assert(cs->buffer_count == 1 && !cs->buffers[0].shmem);
+    const void *cs_data = cs->buffers[0].base;
+    const size_t cs_size = cs->total_committed_size;
+    assert(cs_size == vn_cs_encoder_get_len(cs));
+@@ -654,7 +659,8 @@
+                       uint32_t *ring_seqno)
+ {
+    const bool direct = vn_ring_submission_can_direct(ring, cs);
+-   if (!direct && cs->storage_type == VN_CS_ENCODER_STORAGE_POINTER) {
++   if (!direct && (cs->storage_type == VN_CS_ENCODER_STORAGE_POINTER ||
++                   cs->storage_type == VN_CS_ENCODER_STORAGE_DIRECT)) {
+       cs = vn_ring_cs_upload_locked(ring, cs);
+       if (!cs)
+          return VK_ERROR_OUT_OF_HOST_MEMORY;
+--- a/src/virtio/vulkan/vn_cs.c
++++ b/src/virtio/vulkan/vn_cs.c
+@@ -7,6 +7,7 @@
+
+ #include "vn_instance.h"
+ #include "vn_renderer.h"
++#include "vn_ring.h"
+
+ struct vn_cs_renderer_protocol_info _vn_cs_renderer_protocol_info = {
+    .mutex = SIMPLE_MTX_INITIALIZER,
+@@ -110,6 +111,16 @@
+ static void
+ vn_cs_encoder_gc_buffers(struct vn_cs_encoder *enc)
+ {
++   if (enc->storage_type == VN_CS_ENCODER_STORAGE_DIRECT) {
++      /* Direct submission has already copied the bytes into the ring. */
++      assert(enc->buffer_count == 1 && !enc->buffers[0].shmem);
++      enc->cur = enc->buffers[0].base;
++      enc->end = enc->cur + enc->current_buffer_size;
++      enc->buffers[0].committed_size = 0;
++      enc->total_committed_size = 0;
++      return;
++   }
++
+    /* when the shmem pool is used, no need to cache the shmem in cs */
+    if (enc->storage_type == VN_CS_ENCODER_STORAGE_SHMEM_POOL) {
+       for (uint32_t i = 0; i < enc->buffer_count; i++) {
+@@ -157,6 +168,14 @@
+    enc->instance = instance;
+    enc->storage_type = storage_type;
+    enc->min_buffer_size = min_size;
++
++   /* Pooled command buffers submit to the primary ring. Avoid a shared
++    * allocation and renderer roundtrip for a direct submission when the
++    * transport has to provision and map each blob via the supervisor.
++    */
++   if (storage_type == VN_CS_ENCODER_STORAGE_SHMEM_POOL &&
++       instance->renderer->info.has_supervised_blobs)
++      enc->storage_type = VN_CS_ENCODER_STORAGE_DIRECT;
+ }
+
+ void
+@@ -165,8 +184,13 @@
+    if (unlikely(enc->storage_type == VN_CS_ENCODER_STORAGE_POINTER))
+       return;
+
+-   for (uint32_t i = 0; i < enc->buffer_count; i++)
+-      vn_renderer_shmem_unref(enc->instance->renderer, enc->buffers[i].shmem);
++   if (enc->storage_type == VN_CS_ENCODER_STORAGE_DIRECT) {
++      if (enc->buffer_count)
++         free(enc->buffers[0].base);
++   } else {
++      for (uint32_t i = 0; i < enc->buffer_count; i++)
++         vn_renderer_shmem_unref(enc->instance->renderer, enc->buffers[i].shmem);
++   }
+    free(enc->buffers);
+ }
+
+@@ -217,6 +241,54 @@
+    return true;
+ }
+
++static bool
++vn_cs_encoder_reserve_direct(struct vn_cs_encoder *enc, size_t size)
++{
++   assert(enc->buffer_count <= 1);
++   if (!enc->buffer_count) {
++      const size_t limit = vn_ring_get_direct_size(enc->instance->ring.ring);
++      if (size <= limit) {
++         void *data = malloc(limit);
++         if (data) {
++            vn_cs_encoder_add_buffer(enc, NULL, 0, data, limit);
++            enc->current_buffer_size = limit;
++            return true;
++         }
++      }
++   }
++
++   /* A local prefix cannot appear in an indirect stream descriptor.
++    * Move it once, keeping the original intact on allocation failure.
++    * Reuse the pooled strategy for subsequent large recordings.
++    */
++   const size_t prefix = vn_cs_encoder_get_len(enc);
++   if (size > SIZE_MAX - prefix)
++      return false;
++   const size_t capacity =
++      next_buffer_size(0, enc->min_buffer_size, prefix + size);
++   if (!capacity)
++      return false;
++   size_t offset;
++   struct vn_renderer_shmem *shmem =
++      vn_instance_cs_shmem_alloc(enc->instance, capacity, &offset);
++   if (!shmem)
++      return false;
++
++   void *base = shmem->mmap_ptr + offset;
++   if (enc->buffer_count) {
++      memcpy(base, enc->buffers[0].base, prefix);
++      free(enc->buffers[0].base);
++   }
++   enc->storage_type = VN_CS_ENCODER_STORAGE_SHMEM_POOL;
++   enc->buffer_count = 0;
++   enc->total_committed_size = 0;
++   vn_cs_encoder_add_buffer(enc, shmem, offset, base, capacity);
++   enc->current_buffer_size = capacity;
++   enc->cur += prefix;
++   vn_cs_encoder_sanity_check(enc);
++   return true;
++}
++
+ /**
+  * Add a new vn_cs_encoder_buffer to a cs.
+  */
+@@ -232,6 +304,9 @@
+          return false;
+       assert(enc->buffer_count < enc->buffer_max);
+    }
++
++   if (enc->storage_type == VN_CS_ENCODER_STORAGE_DIRECT)
++      return vn_cs_encoder_reserve_direct(enc, size);
+
+    size_t buf_size = 0;
+    if (likely(enc->buffer_count)) {
+--- a/src/virtio/vulkan/vn_instance.c
++++ b/src/virtio/vulkan/vn_instance.c
+@@ -139,20 +139,23 @@
+    vn_ring_destroy(instance->ring.ring);
+ }
+
++/* A supervised command pool maps each page into the application. Start
++ * with one ring of storage. Larger reservations still round up to the next
++ * power of two and retired allocations can enter the renderer's cache.
++ */
++static const size_t primary_ring_size = 128 * 1024;
++
+ static VkResult
+ vn_instance_init_ring(struct vn_instance *instance)
+ {
+    /* 32-bit seqno for renderer roundtrips */
+    static const size_t extra_size = sizeof(uint32_t);
+
+-   /* default instance ring size */
+-   static const size_t buf_size = 128 * 1024;
+-
+    /* order of 4 for performant async cmd enqueue */
+    static const uint8_t direct_order = 4;
+
+    struct vn_ring_layout layout;
+-   vn_ring_get_layout(buf_size, extra_size, &layout);
++   vn_ring_get_layout(primary_ring_size, extra_size, &layout);
+
+    instance->ring.ring = vn_ring_create(instance, &layout, direct_order,
+                                         false /* is_tls_ring */);
+@@ -325,8 +328,11 @@
+
+    vn_cs_renderer_protocol_info_init(instance);
+
++   const size_t pool_size = instance->renderer->info.has_supervised_blobs
++                               ? primary_ring_size
++                               : 8u << 20;
+    vn_renderer_shmem_pool_init(instance->renderer, &instance->cs_shmem_pool,
+-                               8u << 20);
++                               pool_size);
+
+    vn_renderer_shmem_pool_init(instance->renderer,
+                                &instance->reply_shmem_pool, 1u << 20);

@@ -1,11 +1,17 @@
 //! Open-file-description state shared by dup and fork, allocated only on use.
 use super::{LinuxFile, Word};
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
+#[path = "dma_resv.rs"]
+pub mod dma_resv;
 #[path = "drm.rs"]
 pub mod drm;
+#[path = "syncobj.rs"]
+pub mod syncobj;
+#[path = "virtgpu.rs"]
+pub mod virtgpu;
 
 pub const OBJECT_LIMIT: usize = 2048;
 pub const WATCH_LIMIT: usize = super::LINUX_FD_MAX;
@@ -181,7 +187,17 @@ pub struct PidFd {
     pub nonblocking: bool,
 }
 
+/// A fixed page-aligned range of coherent RAM with an access ceiling.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DmaBuf {
+    pub writable: bool,
+    pub memory: Word,
+    pub offset: Word,
+    pub bytes: Word,
+}
+
 pub enum Object {
+    DmaBuf(DmaBuf),
     Counter(EventCounter),
     Timer(Timer),
     Signals(SignalFd),
@@ -191,11 +207,28 @@ pub enum Object {
     Epoll(Epoll),
     Ring(IoUring),
     Drm(drm::Device),
+    DrmSync(drm::SyncObject),
+    DrmFence(syncobj::SyncFile),
+}
+
+impl Object {
+    fn timed(&self) -> bool {
+        matches!(self, Self::Timer(_))
+            || matches!(self, Self::Drm(device) if device.deadline().is_some())
+    }
 }
 
 pub struct Objects {
     entries: Vec<(Word, Object)>,
     next_id: Word,
+    pub sync_events: Vec<syncobj::Event>,
+    pub drm_commits: VecDeque<Word>,
+    pub dma_reservations: dma_resv::Reservations,
+    pub render_port: Word,
+    pub render_leases: BTreeMap<Word, alloc::rc::Rc<dyn virtgpu::Lease>>,
+    pub render_waiters: Vec<alloc::rc::Weak<virtgpu::Broker>>,
+    pub render_timelines: Vec<virtgpu::Timeline>,
+    pub fence_profile: virtgpu::FenceProfile,
     // Slot hints never establish identity. IDs are monotonic and collisions
     // fall back to the authoritative entries without changing their order.
     slots: [u16; OBJECT_LIMIT],
@@ -214,6 +247,14 @@ impl Objects {
         Self {
             entries: Vec::new(),
             next_id: 1,
+            sync_events: Vec::new(),
+            drm_commits: VecDeque::new(),
+            dma_reservations: dma_resv::Reservations::new(),
+            render_port: 0,
+            render_leases: BTreeMap::new(),
+            render_waiters: Vec::new(),
+            render_timelines: Vec::new(),
+            fence_profile: virtgpu::FenceProfile { queries: 0, wakes: 0, ns: Vec::new() },
             slots: [u16::MAX; OBJECT_LIMIT],
             timer_slots: core::cell::Cell::new(Some([0; TIMER_WORDS])),
             epoll_slots: core::cell::Cell::new(Some([0; TIMER_WORDS])),
@@ -234,7 +275,7 @@ impl Objects {
         for (index, (_, object)) in self.entries.iter().enumerate() {
             #[cfg(test)]
             TIMER_INSPECTIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            if matches!(object, Object::Timer(_)) {
+            if object.timed() {
                 slots[index / 64] |= 1u64 << (index % 64);
             }
         }
@@ -308,24 +349,80 @@ impl Objects {
         Self::timer_indices(self.timer_slots())
             .filter_map(|index| match &self.entries[index].1 {
                 Object::Timer(timer) => timer.deadline,
+                Object::Drm(device) => device.deadline(),
                 _ => None,
             }).min()
     }
 
-    pub fn expire_timers(&mut self, now: Word) {
+    /// True when a clock deadline also made a DRM description readable.
+    pub fn expire_timers(&mut self, now: Word) -> bool {
         if self.expiry_bound.is_some_and(|bound| bound.is_none_or(|deadline| now < deadline)) {
-            return;
+            return false;
         }
         let mut next: Option<Word> = None;
-        for index in Self::timer_indices(self.timer_slots()) {
-            if let Object::Timer(timer) = &mut self.entries[index].1 {
-                timer.expire(now);
-                if let Some(deadline) = timer.deadline {
-                    next = Some(next.map_or(deadline, |previous| previous.min(deadline)));
+        let mut readable = false;
+        let mut slots = self.timer_slots();
+        for index in Self::timer_indices(slots) {
+            let deadline = match &mut self.entries[index].1 {
+                Object::Timer(timer) => {
+                    timer.expire(now);
+                    timer.deadline
                 }
+                Object::Drm(device) => {
+                    readable |= device.expire(now);
+                    let deadline = device.deadline();
+                    if deadline.is_none() {
+                        slots[index / 64] &= !(1u64 << (index % 64));
+                    }
+                    deadline
+                }
+                _ => None,
+            };
+            if let Some(deadline) = deadline {
+                next = Some(next.map_or(deadline, |previous| previous.min(deadline)));
             }
         }
+        if readable {
+            self.timer_slots.set(Some(slots));
+        }
         self.expiry_bound = Some(next);
+        readable
+    }
+
+    fn set_drm_timer(&mut self, index: usize, armed: bool) {
+        if let Some(mut slots) = self.timer_slots.get() {
+            let bit = 1u64 << (index % 64);
+            if armed {
+                slots[index / 64] |= bit;
+            } else {
+                slots[index / 64] &= !bit;
+            }
+            self.timer_slots.set(Some(slots));
+        }
+        self.expiry_bound = None;
+    }
+
+    // Equal deadlines retire in submission order. The caller reserves
+    // space in the readable FIFO before publishing a future event.
+    pub fn schedule_drm_event(
+        &mut self, id: Word, deadline: Word, event: [u8; drm::EVENT_BYTES],
+    ) -> Option<usize> {
+        let index = self.index(id)?;
+        let Object::Drm(device) = &mut self.entries[index].1 else { return None };
+        device.pending.try_reserve(1).ok()?;
+        let pos = device.pending.partition_point(|&(tick, _)| tick > deadline);
+        device.pending.insert(pos, (deadline, event));
+        self.set_drm_timer(index, true);
+        Some(pos)
+    }
+
+    // Only for immediate rollback within the same syscall.
+    pub fn cancel_drm_event(&mut self, id: Word, pos: usize) {
+        let Some(index) = self.index(id) else { return };
+        let Object::Drm(device) = &mut self.entries[index].1 else { return };
+        device.pending.remove(pos);
+        let armed = !device.pending.is_empty();
+        self.set_drm_timer(index, armed);
     }
 
     pub fn insert(&mut self, object: Object) -> Option<Word> {
@@ -340,7 +437,7 @@ impl Objects {
         self.slots[id % OBJECT_LIMIT] = index as u16;
         #[cfg(test)]
         TIMER_INSPECTIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        let is_timer = matches!(&self.entries[index].1, Object::Timer(_));
+        let is_timer = self.entries[index].1.timed();
         if let Some(mut slots) = self.ring_slots.get() {
             let bit = 1u64 << (index % 64);
             slots[index / 64] &= !bit;
@@ -412,6 +509,16 @@ impl Objects {
     pub fn remove(&mut self, id: Word) {
         if let Some(index) = self.index(id) {
             let last = self.entries.len() - 1;
+            if !self.sync_events.is_empty() && matches!(self.entries[index].1, Object::Counter(_)) {
+                self.sync_events.retain(|event| event.counter != id);
+            }
+            if matches!(self.entries[index].1, Object::Memory(_)) {
+                self.dma_reservations.forget(id);
+                self.render_leases.remove(&id);
+            }
+            if !self.drm_commits.is_empty() && matches!(self.entries[index].1, Object::Drm(_)) {
+                self.drm_commits.retain(|device| *device != id);
+            }
             self.entries.swap_remove(index);
             if let Some(mut slots) = self.ring_slots.get() {
                 slots[index / 64] &= !(1u64 << (index % 64));
@@ -435,7 +542,7 @@ impl Objects {
                 if let Some((_, object)) = self.entries.get(index) {
                     #[cfg(test)]
                     TIMER_INSPECTIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                    if matches!(object, Object::Timer(_)) {
+                    if object.timed() {
                         slots[index / 64] |= 1u64 << (index % 64);
                     }
                 }

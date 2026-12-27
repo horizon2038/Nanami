@@ -106,6 +106,10 @@ fn scan_wait(
     runtime: &mut Runtime, pid: Word, wait: &mut ReadinessWait,
     selected: Option<Word>, wide: &mut [PollFd],
 ) -> Result<(Word, Option<Word>), i32> {
+    if wait.sources == READY_DRM_SYNC {
+        let result = super::drm_sync::retry(runtime, pid, wait.deadline)?;
+        return Ok((Word::from(result.is_some()), result));
+    }
     if wait.sources == READY_RECORD_LOCK {
         // A close in a CLONE_FILES peer invalidates the saved request even
         // if the same descriptor number has already been allocated again.
@@ -153,7 +157,7 @@ fn scan_wait(
 // A strictly earlier alarm already covers this wait. Its handler will
 // reconsider every deadline, even if the later waiter is still parked.
 // Do not rely on an expired alarm, or one whose installation failed.
-fn can_change_alarm(runtime: &Runtime, deadline: Option<Word>) -> bool {
+pub(super) fn can_change_alarm(runtime: &Runtime, deadline: Option<Word>) -> bool {
     deadline.is_some_and(|end| {
         !runtime.clock_deadline.is_some_and(|armed| {
             runtime.monotonic_ticks < armed && armed < end
@@ -211,7 +215,34 @@ fn start_wait(
     Ok(None)
 }
 
+pub(super) fn park_vblank(
+    runtime: &mut Runtime, pid: Word, context: LinuxSyscallContext, deadline: Word,
+) -> Result<(), i32> {
+    // A deadline-only wait owns no fd interest. Unrelated object changes
+    // cannot resume it, and normal signal/cancellation bookkeeping applies.
+    let wait = ReadinessWait {
+        context, unix_io_resource: 0, entries: [PollFd::EMPTY; PollFd::INLINE],
+        count: 0, sources: 0, files_generation: 0, unix_interests: Default::default(),
+        deadline: Some(deadline), select: false,
+    };
+    if !runtime.park_readiness_wait(pid, wait) {
+        return Err(super::ENOMEM);
+    }
+    if can_change_alarm(runtime, Some(deadline)) {
+        if let Err(error) = arm_clock_timer(runtime) {
+            runtime.clear_readiness_wait(pid);
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
 fn complete_wait(runtime: &mut Runtime, pid: Word, wait: &ReadinessWait, wide: &[PollFd]) -> Result<Word, i32> {
+    if wait.context.number == super::SYS_IOCTL
+        && wait.context.args[1] as u32 == super::drm_refresh::WAIT_VBLANK
+    {
+        return super::drm_refresh::reply(runtime, pid, wait.context.args[2]);
+    }
     if let Some(result) = super::unix::retry(runtime, pid, wait.context) {
         return result;
     }
@@ -360,7 +391,7 @@ fn wake_readiness_targets(runtime: &mut Runtime, sources: Word, targets: UnixWak
         let result = scan_wait(runtime, pid, &mut wait, selected, &mut wide).and_then(|(ready, completion)| {
             #[cfg(feature = "wait-shape")]
             { scanned = Some(ready); }
-            if wait.unix_io_resource != 0 || wait.sources == READY_RECORD_LOCK {
+            if wait.unix_io_resource != 0 || matches!(wait.sources, READY_RECORD_LOCK | READY_DRM_SYNC) {
                 // The current FD may now belong to a completely different
                 // provider. Only the held description can complete this call.
                 return Ok(completion);
@@ -438,12 +469,18 @@ fn wake_readiness_targets(runtime: &mut Runtime, sources: Word, targets: UnixWak
             Ok(Some(value)) => value as isize,
             Err(errno) => -(errno as isize),
         };
+        // A successful native receive only removes its idle timeout.
+        // Keeping an early wake is safe: the clock handler rechecks all
+        // deadlines, and the next receive can use the outstanding alarm.
+        let retain_alarm = value == 0 && wait.sources == READY_DRM_SYNC
+            && super::drm_sync::native_receiver(runtime, index);
         runtime.clear_readiness_wait_at(index);
         restore_signal_mask(runtime, pid);
         // Ordinary indefinite poll/epoll completion removes no deadline.
         // I/O retries retain their conservative path because completion can
         // change provider state beyond the wait snapshot itself.
-        deadline_changed |= !ordinary_wait(wait.context) || can_change_alarm(runtime, wait.deadline);
+        deadline_changed |= !retain_alarm
+            && (!ordinary_wait(wait.context) || can_change_alarm(runtime, wait.deadline));
         record_syscall_result(runtime, pid, wait.context.number, value);
         if crate::process::write_personality_syscall_return(pcb, wait.context, value, personality)
             .is_ok()
@@ -475,10 +512,21 @@ pub fn handle_readiness_changes(runtime: &mut Runtime) {
     // Each successful I/O removes one waiter; bound passes by the task count
     // as a safeguard against a provider reporting changes without progress.
     for _ in 0..=runtime.managed.len() {
+        while let Some(memory) = runtime.readiness_waiters.retired_imports.pop() {
+            super::memfd::collect(runtime, memory);
+        }
         let mut sources = ::core::mem::take(&mut runtime.readiness_changes);
+        if sources & (READY_DRM_SYNC | READY_OBJECT) != 0 && !runtime.poll_objects.render_waiters.is_empty() {
+            super::virtgpu::driver::resume(runtime);
+            sources |= ::core::mem::take(&mut runtime.readiness_changes);
+        }
         if sources & READY_UNIX_COLLECT != 0 {
             sources &= !READY_UNIX_COLLECT;
             super::unix::collect(runtime);
+            sources |= ::core::mem::take(&mut runtime.readiness_changes);
+        }
+        if sources & READY_DRM_SYNC != 0 && !runtime.poll_objects.drm_commits.is_empty() {
+            super::drm::drain_commits(runtime);
             sources |= ::core::mem::take(&mut runtime.readiness_changes);
         }
         if sources == 0 {
@@ -490,6 +538,9 @@ pub fn handle_readiness_changes(runtime: &mut Runtime) {
 }
 
 pub fn handle_readiness_notification(runtime: &mut Runtime, identifier: Word) {
+    if identifier & nanami_uapi::gpu::venus::render::EVENT_MASK != 0 {
+        super::virtgpu::driver::notify_timelines(runtime, identifier);
+    }
     if identifier & nanami_client::vfs::watch::NOTIFICATION != 0 {
         super::inotify::drain(runtime);
     }

@@ -91,29 +91,39 @@ fn gmbus_block(
 pub fn gmbus(
     regs: &mut impl Registers,
     delay: &mut impl Delay,
-    pin: u8,
+    pin: crate::connector::DdcPin,
 ) -> Result<Edid, RequestError> {
-    if !(1..=6).contains(&pin) {
-        return Err(RequestError::Unsupported);
-    }
-    // Do not reset/reprogram a transfer left active by another owner.
-    if regs.read(GMBUS2) & (ACTIVE | IN_USE) != 0 {
+    // GMBUS2.INUSE is a test-and-set semaphore. A read of zero
+    // acquires it, even if a transfer is already running. Never release
+    // another owner's bit or disturb its pin and command registers.
+    let status = regs.read(GMBUS2);
+    if status & IN_USE != 0 {
         return Err(RequestError::Transport);
     }
-    let saved = [
-        regs.read(GMBUS0),
-        regs.read(GMBUS4),
-        regs.read(GMBUS5),
-        regs.read(CLOCK_GATE),
-    ];
+    if status & ACTIVE != 0 {
+        regs.write(GMBUS2, IN_USE);
+        return Err(RequestError::Transport);
+    }
+    let saved = [regs.read(GMBUS0), regs.read(GMBUS4), regs.read(GMBUS5)];
+    let gate = pin.needs_clock_gate_wa().then(|| regs.read(CLOCK_GATE));
+    if saved.contains(&u32::MAX) || gate == Some(u32::MAX) {
+        regs.write(GMBUS2, IN_USE);
+        return Err(RequestError::Transport);
+    }
     // Display WA #0868 applies to Sunrise/Kaby/Cannon Point PCH GMBUS.
-    regs.write(CLOCK_GATE, saved[3] | GMBUS_GATE_DISABLE);
-    let _ = regs.read(CLOCK_GATE);
+    if let Some(gate) = gate {
+        regs.write(CLOCK_GATE, gate | GMBUS_GATE_DISABLE);
+        if regs.read(CLOCK_GATE) != gate | GMBUS_GATE_DISABLE {
+            regs.write(CLOCK_GATE, gate);
+            regs.write(GMBUS2, IN_USE);
+            return Err(RequestError::Transport);
+        }
+    }
     regs.write(GMBUS4, 0); // Polling: never enable an unhandled interrupt.
     regs.write(GMBUS5, 0);
     regs.write(GMBUS1, SW_CLEAR);
     regs.write(GMBUS1, 0);
-    regs.write(GMBUS0, pin as u32); // 100 kHz, no byte-count override.
+    regs.write(GMBUS0, u32::from(pin.number())); // 100 kHz, no byte-count override.
     let result = read_blocks(|offset, output| gmbus_block(regs, delay, offset, output));
     // NAK must become idle before SW_CLEAR. If the owned engine is still busy,
     // leave its pin/clock/data alone; a failed EDID must not abort other work.
@@ -124,7 +134,12 @@ pub fn gmbus(
         regs.write(GMBUS5, saved[2]);
         regs.write(GMBUS0, saved[0]);
         regs.write(GMBUS4, saved[1]);
-        regs.write(CLOCK_GATE, saved[3]);
+        if let Some(gate) = gate {
+            regs.write(CLOCK_GATE, gate);
+        }
+        // W1C last, including after a NAK. Reading GMBUS2 back would
+        // acquire it again. Retain ownership on an unconfirmed stop.
+        regs.write(GMBUS2, IN_USE);
     }
     idle?;
     result

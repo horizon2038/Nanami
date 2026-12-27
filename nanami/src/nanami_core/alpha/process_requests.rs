@@ -745,6 +745,56 @@ impl Alpha {
         Ok(pid)
     }
 
+    /// Parse the layout without assuming that the executable fits in
+    /// Alpha's copy scratch. Callers must admit the source first and keep
+    /// it pinned throughout this serialized request. No borrow escapes.
+    fn windowed_layout(
+        &mut self, caller: usize, address: usize, bytes: usize, mut refill: impl FnMut(usize),
+    ) -> Result<crate::nanami_core::elf_loader::ElfImage, CapabilityError> {
+        use crate::nanami_core::elf_loader::{parse_elf64_reader, staging::Window};
+        let mut scratch = [0u8; PAGE_SIZE];
+        // The reader starts with a fresh validity bitmap for every image.
+        let prefix = unsafe { &mut *core::ptr::addr_of_mut!(PROCESS_MEMORY_IMAGE_BUFFER) };
+        let mut image = Window::new(&mut scratch, bytes, prefix, |offset, dest: &mut [u8]| {
+            let source = address.checked_add(offset).ok_or(CapabilityError::InvalidArgument)?;
+            refill(dest.len());
+            self.copy_process_memory_into(caller, source, dest)
+        })?;
+        parse_elf64_reader(&mut image)
+    }
+
+    /// The fixed scratch limits whole-image copies. For larger native
+    /// executables, parse headers through a bounded window and initialize
+    /// every destination page directly from the blocked caller. The parsed
+    /// layout is owned, no reference to the caller survives the request,
+    /// and the normal native IPC buffer keeps its child Frame capability.
+    fn stage_native_image(&mut self, caller: usize, address: usize, bytes: usize)
+        -> Result<(&'static [u8], Option<(PageSource, crate::nanami_core::elf_loader::ElfImage)>), CapabilityError>
+    {
+        if bytes <= PROCESS_SPAWN_MEMORY_MAX_BYTES {
+            return self.read_process_memory_into_static_buffer(caller, address, bytes)
+                .map(|image| (image, None));
+        }
+        let end = address.checked_add(bytes).ok_or(CapabilityError::InvalidArgument)?;
+        let entry = self.processes.find_entry_by_pid(caller)
+            .filter(|p| !p.exited && !p.resource_quarantined && !p.capabilities_sealed
+                && p.memory_owner == caller && end <= p.user_heap_limit_va)
+            .ok_or(CapabilityError::PermissionDenied)?;
+        if self.processes.has_memory_peers(entry.pid) {
+            return Err(CapabilityError::IllegalOperation);
+        }
+        let vm = self.processes.vm_space(caller).ok_or(CapabilityError::InvalidArgument)?;
+        if vm.has_device_pages(align_down(address, PAGE_SIZE), end)
+            || vm.has_uncertain_mappings(align_down(address, PAGE_SIZE), end) {
+            return Err(CapabilityError::PermissionDenied);
+        }
+        let elf = self.windowed_layout(caller, address, bytes, |_| {})?;
+        if elf.ipc_buffer_start.is_none() {
+            return Err(CapabilityError::InvalidArgument);
+        }
+        Ok((&[], Some((PageSource { pid: caller, address, bytes }, elf))))
+    }
+
     pub(super) fn handle_process_spawn_memory_request(
         &mut self,
         request: OsRequestEvent,
@@ -757,7 +807,6 @@ impl Alpha {
         let priority = request.arg2;
         if image_vaddr == 0
             || size_bytes == 0
-            || size_bytes > PROCESS_SPAWN_MEMORY_MAX_BYTES
             || self
                 .processes
                 .find_entry_by_pid(request.identifier)
@@ -766,7 +815,7 @@ impl Alpha {
             return Err(CapabilityError::InvalidArgument);
         }
 
-        let image_bytes = self.read_process_memory_into_static_buffer(
+        let (image_bytes, source) = self.stage_native_image(
             request.identifier,
             image_vaddr,
             size_bytes,
@@ -780,7 +829,7 @@ impl Alpha {
             Some(priority),
             ProcessPolicy::default(),
             false,
-            None,
+            source,
         )?;
         info!(
             "[proc] spawned from memory caller={:>3} pid={:>3} bytes={:#x} priority={:>2}",
@@ -813,14 +862,13 @@ impl Alpha {
         }
         if image_vaddr == 0
             || size_bytes == 0
-            || size_bytes > PROCESS_SPAWN_MEMORY_MAX_BYTES
             || destination_slot == 0
             || destination_slot >= (1 << PROCESS_ROOT_RADIX)
         {
             return Err(CapabilityError::InvalidArgument);
         }
 
-        let image_bytes = self.read_process_memory_into_static_buffer(
+        let (image_bytes, source) = self.stage_native_image(
             request.identifier,
             image_vaddr,
             size_bytes,
@@ -834,7 +882,7 @@ impl Alpha {
             Some(priority),
             ProcessPolicy::default(),
             false,
-            None,
+            source,
         )?;
         let child = self
             .processes
@@ -863,13 +911,22 @@ impl Alpha {
         &mut self, caller: usize, address: usize, bytes: usize,
     ) -> Result<(&'static [u8], Option<(PageSource, crate::nanami_core::elf_loader::ElfImage)>), CapabilityError> {
         use crate::nanami_core::elf_loader::{parse_elf64_reader, ElfReader, staging::StagedImage};
-        if bytes > PROCESS_SPAWN_MEMORY_MAX_BYTES {
-            return Err(CapabilityError::InvalidArgument);
-        }
         let stream = cfg!(target_arch = "x86_64") && address & (PAGE_SIZE - 1) == 0
             && bytes.checked_add(PAGE_SIZE - 1).is_some_and(|size| {
                 self.check_private_snapshot_source(caller, address, size & !(PAGE_SIZE - 1)).is_ok()
             });
+        if bytes > PROCESS_SPAWN_MEMORY_MAX_BYTES {
+            // A fault-managed guest may only stream a validated immutable
+            // snapshot. A native IPC buffer belongs to the native path.
+            if !stream {
+                return Err(CapabilityError::InvalidArgument);
+            }
+            let elf = self.windowed_layout(caller, address, bytes, |_| {})?;
+            if elf.ipc_buffer_start.is_some() {
+                return Err(CapabilityError::InvalidArgument);
+            }
+            return Ok((&[], Some((PageSource { pid: caller, address, bytes }, elf))));
+        }
         if !stream {
             return self.read_process_memory_into_static_buffer(caller, address, bytes)
                 .map(|image| (image, None));
@@ -919,7 +976,6 @@ impl Alpha {
         }
         if image_vaddr == 0
             || size_bytes == 0
-            || size_bytes > PROCESS_SPAWN_MEMORY_MAX_BYTES
             || destination_slot == 0
             || destination_slot >= (1 << PROCESS_ROOT_RADIX)
         {
@@ -1022,20 +1078,9 @@ impl Alpha {
             });
         let mut detail = exec_profile::Image::admitted(entry);
         if size_bytes > PROCESS_SPAWN_MEMORY_MAX_BYTES && snapshot_source.is_some() {
-            use crate::nanami_core::elf_loader::{parse_elf64_reader, staging::Window};
-            // The caller is a different, live owner with a validated read-only
-            // reservation. It stays pinned throughout this serialized request.
-            let mut scratch = [0u8; PAGE_SIZE];
-            // Alpha serializes image staging. Only this reader borrows the
-            // shared scratch until parsing completes. A fresh validity bitmap
-            // prevents any access to bytes from a previous request.
-            let prefix = unsafe { &mut *core::ptr::addr_of_mut!(PROCESS_MEMORY_IMAGE_BUFFER) };
-            let mut image = Window::new(&mut scratch, size_bytes, prefix, |offset, bytes: &mut [u8]| {
-                let source = image_vaddr.checked_add(offset).ok_or(CapabilityError::InvalidArgument)?;
-                detail.refill(bytes.len());
-                self.copy_process_memory_into(caller_pid, source, bytes)
-            })?;
-            let elf = parse_elf64_reader(&mut image)?;
+            let elf = self.windowed_layout(
+                caller_pid, image_vaddr, size_bytes, |bytes| detail.refill(bytes),
+            )?;
             if elf.ipc_buffer_start.is_none() {
                 detail.parsed();
                 let source = PageSource { pid: caller_pid, address: image_vaddr, bytes: size_bytes };

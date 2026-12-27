@@ -242,9 +242,10 @@ packaged on Apple Silicon macOS. The generated 4 KiB ext2 filesystem also passes
 read-only `e2fsck -fn` validation.
 
 The desktop profile explicitly selects `/dev/dri/card0`, Xorg's `modesetting`
-driver with software rendering/cursor, and the private evdev devices. It does
-not depend on PCI discovery, logind, udev, glamor or GPU render nodes. GLX and
-Xfwm compositing are disabled for this software-only KMS device. Pointer
+driver with software rendering, the virtual KMS cursor and private evdev devices. It does
+not depend on PCI discovery, logind, udev, glamor or GPU render nodes. The ordinary
+desktop disables GLX. Only the GPU desktop selects the
+Xorg module directory that enables GLX. Both disable Xfwm compositing. Pointer
 acceleration is left to Nanami rather than applied twice. `/init` creates a
 missing/empty D-Bus machine ID, then runs `xfce4-session` inside a session bus.
 It does not start systemd or a system bus, or invoke the optional
@@ -406,11 +407,199 @@ X11 keyboard input, but the named features are not provided. The profile does
 not suppress those errors or claim that their services succeeded.
 
 See [Alter DRM/KMS](../../tests/alter-linux/drm.md) for the implemented ABI and
-its limits. This is a userspace desktop, not full Debian/systemd compatibility;
-3D acceleration, logind and system services are not provided.
+its limits. The default profiles use the software graphics path. For a
+GPU session use the Intel profiles below. The desktop runs in userspace
+without logind or systemd services.
 Filesystem change monitoring and replacement rename are provided by the native
 VFS. Inotify ACCESS remains unsupported because cached reads bypass the provider;
 unsupported flags and services still return explicit errors. This does not
 claim compatibility with every Debian application or a complete Linux kernel ABI.
 
 Reference: [mmdebstrap's trixie manual](https://manpages.debian.org/trixie/mmdebstrap/mmdebstrap.1.en.html).
+
+## Intel GPU profiles
+
+Build on Linux amd64. Start with the [private Intel and native Venus
+build](../mesa-intel/README.md#build). Keep the three Nanami variables,
+`dir` and `src` from those instructions in this shell. Install the
+[graphics build dependencies](../../tests/graphics/README.md) for
+Vulkan, XCB, libdrm, EGL and GL. The checks run under the Debian
+userspace, so link against libraries and a libc compatible with trixie.
+
+```sh
+bash thirdparty/venus/build-mesa.sh "$src/mesa_26.0.3.orig.tar.xz" "$dir/guest"
+unset NANAMI_INTEL_TEST_OBSERVER NANAMI_HONOKA_VULKAN_DRIVER NANAMI_HONOKA_VULKAN_ICD
+export NANAMI_INTEL_MODESET=1
+python3 -B thirdparty/debian/build.py --bootstrap --with-graphics \
+    --rootfs-tar "$dir/trixie.tar" --no-shared-linux --output "$dir/debian"
+python3 -B thirdparty/debian/build.py --image --with-graphics \
+    --with-graphics-checks --venus-build "$dir/guest" --no-shared-linux \
+    --rootfs-tar "$dir/trixie.tar" --output "$dir/debian"
+sha256sum "$dir/debian/nanami-debian.img"
+```
+
+If an appropriate graphics archive is available, skip bootstrap. A
+minimal trixie archive lacks the required Mesa packages. Use a fresh
+directory for the guest build. The desktop and console profiles share
+the same rootfs. The default profiles stay available. Only debian-gpu
+and debian-desktop-gpu launch the graphics session leader with the
+private guest ICD under /usr/lib/nanami/venus. The leader registers
+the GPU service before starting the application. The console uses
+io.nanami.graphics.render-only, with no virtual monitor or modesetting.
+The modeset option compiles in the restricted Gen9 refresh control.
+Leave NANAMI_HONOKA_REFRESH_MILLIHZ unset for firmware timing at boot.
+See [testing on a physical PC](../../docs/gpu-bare-metal.md).
+
+Inside the Debian GPU profile, `nanami-gpu-check` runs Vulkan and
+Zink pixel checks and prints the location of a private report under
+`$TMPDIR` or `/tmp`. Use `--x11` in the desktop terminal for windowed
+checks. Add `--glx` to run the same Vulkan and Zink/EGL checks followed
+by Zink with a GLX core context. This flag implies `--x11`. Leave each
+window visible. The X11 option reads each drawable
+back from the X server after presentation and checks pixels on both
+sides of the triangle diagonal. The GPU desktop sets
+[`LIBGL_KOPPER_DRI2=true`](https://docs.mesa3d.org/envvars.html#envvar-LIBGL_KOPPER_DRI2)
+for the shipped Xorg modesetting configuration without explicit modifiers.
+Both ordinary profiles and the GPU console keep their previous environment.
+Use `--record` for checked command recording and 512 repeated 8 KiB
+updates. The boot harness accepts `--interactive-record` with
+`--interactive-gpu`. Use `--timestamp` (`--interactive-timestamp` in the
+boot harness) for 64 additional offscreen frames with timestamp queries
+before the triangle and after compute. The time spans execution on the
+selected Vulkan device and may include scheduler delays. It excludes
+the CPU-side wait and query readback. Use `--transfer` or the boot
+harness option `--interactive-transfer` for byte-checked 16 MiB copies
+at two queue depths and two submit group sizes. See
+[the fixture](../../tests/graphics/README.md#timeline-semaphore-and-transfer-measurements)
+for the timing boundaries. Add `--timeline` for 65 wait-before-signal
+points, `--sharing`
+for two-process CPU mapping and Vulkan GPU writes over PRIME, and
+`--sync` for explicit SYNC_FD transfers. The latter requires context
+fences. The command returns an error on the first failed
+check. The device name is reported by Mesa. Use the Nanami service
+status to distinguish a direct Intel device from a virtual adapter.
+
+For a physical Intel trial run `nanami-gpu-check --local`. Both the
+Vulkan draw and Zink readback require positive GPU engine time from
+the same DRM client before and after the measured frames. The times
+are reported in nanoseconds. `--forwarded` checks for an identifiable
+DRM client without a local engine field, as expected under QEMU.
+Only separate host evidence can certify hardware rendering in this case.
+These switches are mutually exclusive. They apply to the two main draw
+tests, including `--x11`, and the `--timestamp`, `--record`, `--timeline`
+and `--transfer` checks. Multi-process tests have separate reports.
+
+With `--interactive-gpu`, add `--interactive-fdinfo` to check the
+forwarded case. In the console this first requires a Vulkan render
+that fails local qualification with status 79. Missing file information,
+invalid output and failed pixels cannot satisfy this negative control.
+
+With `--sharing` or `--sync`, the GPU-writing tests in the revised
+fixture also apply `--local` or `--forwarded` in each peer. Look for
+both `peer=exporter` and `peer=importer`. CPU-only mappings and queue
+markers do not qualify for this check.
+
+For CPU timing of each step, add `--profile` to `nanami-gpu-check --sharing`
+or `nanami-gpu-check --sync`. In the interactive QEMU test combine
+`--interactive-profile` with the corresponding check. See
+[the sharing measurements](../../tests/graphics/README.md) for interpretation.
+
+For CI, build a separate image replacing --with-graphics-checks with
+--with-tests. That option installs an Xfce autostart probe and package
+tests. Keep the manual image free of this option and --intel-observer.
+The observer deliberately withholds GPU execution. It must fail pixel
+validation.
+
+For the separate negative control use `--with-tests --intel-observer`
+with the graphics archive and private guest ICD. Keep the same Intel
+archive build in the environment and use a separate output directory.
+
+```sh
+python3 -B thirdparty/debian/build.py --image --with-graphics --with-tests \
+    --intel-observer --venus-build "$dir/guest" --no-shared-linux \
+    --rootfs-tar "$dir/trixie.tar" --output "$dir/observer"
+for driver in anv hasvk; do
+    for cpu in 1 4; do
+        python3 -B tests/negoto/qemu-smoke.py --debian --intel-observer "$driver" \
+            --image "$dir/observer/nanami-debian.img" --accel kvm --smp "$cpu" --timeout 85
+        python3 -B tests/negoto/qemu-smoke.py --debian-desktop --net user \
+            --intel-observer "$driver" --image "$dir/observer/nanami-debian.img" \
+            --accel kvm --smp "$cpu" --timeout 250
+    done
+done
+```
+
+This checks cross-process CPU mappings and resource release through
+both private Intel drivers. In the console one peer also exits with
+an unsubmitted dependency. The receiver must observe a failed fence
+and remain usable. Vulkan and Zink must select the expected
+driver and reject the first checked pixel. For windowed Zink the
+vertical flip puts pixel zero on the edge, so pixel one must fail.
+The desktop requires independent Zink failures for EGL and GLX. It also
+checks that all four producers (PRIME, Vulkan, EGL, GLX) released their
+resources. The desktop needs network access for Debian package checks.
+A crash, early exit or
+spurious success fails the control. See the
+[observations](../../docs/gpu-linux-kvm.md#private-intel-memory-sharing-on-debian).
+
+On Linux KVM with a working Venus-capable QEMU and an Intel render
+node, test the manual image with the following command. Repeat with
+--smp 1 and --storage ahci. For the CI image use --debian without
+--interactive-gpu or use --debian-desktop --net user. Omitting
+--virtio-venus from the CI run checks the standard Debian profiles.
+The interactive run starts with two DRM clients. Add
+--interactive-sharing for two more clients writing the shared buffer,
+--interactive-timeline for another drawing client, or
+--interactive-sync for two more pairs using explicit synchronization.
+Check the [VirtIO requirements](../../tests/graphics/README.md#virtio-gpu-service-with-intel-host-rendering)
+before testing the last option.
+
+```sh
+python3 -B tests/negoto/qemu-smoke.py --debian --interactive-gpu \
+    --image "$dir/debian/nanami-debian.img" --storage usb --accel kvm \
+    --virtio-venus /dev/dri/renderD128 --smp 4 --timeout 155
+python3 -B tests/negoto/qemu-smoke.py --debian-desktop --interactive-gpu --interactive-glx \
+    --image "$dir/debian/nanami-debian.img" --storage usb --accel kvm \
+    --virtio-venus /dev/dri/renderD128 --smp 4 --timeout 155
+```
+
+The second command opens the Xfce terminal with Ctrl+Alt+T, starts
+`nanami-gpu-check --glx` and logs out only after it succeeds. The
+runner checks all three triangles on the virtual display and requires
+each to disappear before counting the next. Omit `--interactive-glx`
+to check only Vulkan and EGL. Use the
+default Xfce wallpaper, shortcuts and initial window placement for this
+input test. No Debian network is needed for either manual profile.
+
+To exercise the same interactive image with the firmware framebuffer,
+use standard VGA. For example, boot the console and desktop separately.
+
+```sh
+for profile in --debian --debian-desktop; do
+    python3 -B tests/negoto/qemu-smoke.py "$profile" --interactive-framebuffer \
+        --image "$dir/debian/nanami-debian.img" --storage usb --accel kvm \
+        --smp 4 --timeout 155
+done
+```
+
+This control first requests the GPU profile and requires the session
+leader to exit with status 1. It then types the normal profile command,
+runs `dpkg --print-architecture` and checks the successful return to the
+Nanami shell. No Venus session may bind. The desktop also requires a
+visible Xfce session and a terminal opened from the USB keyboard.
+
+Add `--interactive-apps` to the desktop command to try stock Debian
+`glxgears` and `vkcube` before the triangle checks. This test samples
+the unscaled desktop in the host, looking for the rotating gears and
+textured faces in trixie's demos. It checks motion across three samples
+while the same new i915 client accumulates additional render time.
+It then requires the image and client to disappear. It checks the
+timeout status for the continuously running gears, requires vkcube
+to exit successfully after 180 frames and starts a fresh measurement
+for the triangle checks. Leave these applications at the default size.
+
+The console test requires at least two distinct DRM clients with
+increasing Intel render engine time. The desktop test with GLX requires
+at least three. Both tests require a successful return to Nanami. Both exercise
+VirtIO forwarding. Direct Intel GT ownership still needs a physical trial. For the individual results and limitations
+see the [Linux KVM log](../../docs/gpu-linux-kvm.md).

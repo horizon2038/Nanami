@@ -29,6 +29,33 @@ mod x86_cpu_info;
 mod posix {
     pub const POSIX_FILE_TYPE_DIRECTORY: usize = 2;
     pub const POSIX_FILE_TYPE_REGULAR: usize = 1;
+    pub const POSIX_SEEK_CUR: usize = 1;
+}
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/fdinfo.rs"]
+mod fdinfo;
+
+const LINUX_F_GETFL: Word = 3;
+const LINUX_FD_CLOEXEC: Word = 1;
+const LINUX_O_CLOEXEC: Word = 0o2000000;
+const ESPIPE: i32 = 29;
+#[derive(PartialEq)]
+enum LinuxFileKind { Drm, MemoryFile, Terminal }
+struct LinuxFile { kind: LinuxFileKind, resource: Word, flags: Word, offset: Word }
+impl LinuxFile {
+    fn has_posix_backend(&self) -> bool { false }
+}
+fn sys_fcntl(_: &mut Runtime, _: Word, _: Word, op: Word, _: Word) -> Result<Word, i32> {
+    assert_eq!(op, LINUX_F_GETFL);
+    Ok(2)
+}
+fn sys_lseek(_: &mut Runtime, _: Word, _: Word, offset: Word, whence: Word) -> Result<Word, i32> {
+    assert_eq!((offset, whence), (0, posix::POSIX_SEEK_CUR));
+    Ok(112)
+}
+mod virtgpu {
+    pub fn write_fdinfo(_: &super::Runtime, id: usize, out: &mut impl core::fmt::Write) -> Result<(), i32> {
+        writeln!(out, "drm-client-id:\t{id}").map_err(|_| super::EIO)
+    }
 }
 #[path = "../../nanami/servers/apps/alter/shared/src/common/virtual_fs.rs"]
 mod virtual_fs;
@@ -216,8 +243,17 @@ impl Runtime {
         }
     }
     fn fd_table_len(&self, _: Word) -> Word { LINUX_FD_MAX }
-    fn linux_file(&self, pid: Word, fd: Word) -> Option<()> {
-        self.managed_process(pid)?.open_fds.contains(&fd).then_some(())
+    fn linux_file(&self, pid: Word, fd: Word) -> Option<LinuxFile> {
+        self.managed_process(pid)?.open_fds.contains(&fd).then_some(LinuxFile {
+            kind: match fd {
+                0 => LinuxFileKind::Terminal,
+                14 => LinuxFileKind::Drm,
+                _ => LinuxFileKind::MemoryFile,
+            },
+            offset: 0,
+            flags: if fd == 14 { LINUX_FD_CLOEXEC } else { 0 },
+            resource: pid * 100 + fd,
+        })
     }
     fn managed_process(&self, pid: usize) -> Option<&Process> {
         PROCESS_QUERIES.with(|count| count.set(count.get() + 1));
@@ -838,6 +874,42 @@ fn own_descriptor_link_parser_rejects_other_tasks_and_traversal() {
         b"/proc/self/fd/01", b"/proc/self/fd/", b"/proc/self/fd/4294967296"] {
         assert_eq!(procfs::self_fd(path), None);
     }
+}
+
+#[test]
+fn fdinfo_scopes_directory_entries_and_revalidates_each_read() {
+    let mut r = Runtime::new();
+    r.managed[0].open_fds = vec![0, 2, 14];
+    r.managed[1].open_fds = vec![8];
+    let directory = entry(&r, 9, b"/proc/self/fdinfo");
+    assert_eq!(entry(&r, 9, b"/proc/thread-self/fdinfo"), directory);
+    let mut name = [0; 32];
+    let len = procfs::directory_path(directory, &mut name).unwrap();
+    assert_eq!(&name[..len], b"/proc/self/fdinfo");
+    let value = entry(&r, 9, b"/proc/self/fdinfo/14");
+    let last = procfs::directory_entry(&r, 9, directory, 3, &mut name).unwrap().unwrap();
+    assert_eq!((last.name, last.resource, last.next), (b"14".as_slice(), value, 15));
+    assert_eq!(entry(&r, 9, b"/proc/thread-self/fdinfo/14"), value);
+    assert_eq!(entry(&r, 9, b"/proc/9/fdinfo/14"), value);
+    for path in [b"/proc/3/fdinfo/8".as_slice(), b"/proc/self/fdinfo/014",
+                 b"/proc/self/fdinfo/3", b"/proc/self/fdinfo/14/..", b"/proc/self/fdinfo/-1"] {
+        assert!(procfs::lookup(&r, 9, path).is_none());
+    }
+    let zero = entry(&r, 9, b"/proc/self/fdinfo/0");
+    let memory = entry(&r, 9, b"/proc/self/fdinfo/2");
+    assert_eq!(read(&mut r, zero), "pos:\t0\nflags:\t02\n");
+    assert_eq!(read(&mut r, memory), "pos:\t112\nflags:\t02\n");
+    let expected = "pos:\t0\nflags:\t02000002\ndrm-client-id:\t914\n";
+    assert_eq!(read(&mut r, value), expected);
+    let mut bytes = [0; 7];
+    for (index, chunk) in expected.as_bytes().chunks(7).enumerate() {
+        let n = procfs::read(&mut r, 9, value, index * 7, &mut bytes).unwrap();
+        assert_eq!(&bytes[..n], chunk);
+    }
+    assert_eq!(procfs::read(&mut r, 3, value, 0, &mut bytes), Err(ENOENT));
+    r.managed[0].open_fds.pop();
+    assert_eq!(procfs::read(&mut r, 9, value, 0, &mut bytes), Err(ENOENT));
+    assert_eq!(procfs::stat(&r, 9, value), Err(ENOENT));
 }
 
 #[test]

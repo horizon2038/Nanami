@@ -5,7 +5,8 @@ pub(super) fn sys_wait4(
     pid: Word,
     context: LinuxSyscallContext,
 ) -> EmulationAction {
-    let target = context.args[0];
+    // Sign-extend pid_t for both immediate and resumed group waits.
+    let target = context.args[0] as i32 as Word;
     let options = context.args[2];
     if options & !(LINUX_WNOHANG | LINUX_WUNTRACED | LINUX_WCONTINUED) != 0 {
         return EmulationAction::Return(-(EINVAL as isize));

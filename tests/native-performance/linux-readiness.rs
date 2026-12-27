@@ -1,5 +1,7 @@
 #![allow(dead_code, private_interfaces)]
 extern crate alloc;
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/drm/refresh.rs"]
+mod drm_refresh;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/record_locks.rs"]
 mod record_locks;
 #[path = "linux-record-locks.rs"]
@@ -7,6 +9,15 @@ mod record_lock_tests;
 extern crate self as a9n_abi;
 extern crate self as nanami_client;
 extern crate self as nanami_runtime;
+
+thread_local! {
+    static GPU_LAUNCHER: std::cell::Cell<usize> = const { std::cell::Cell::new(42) };
+}
+
+fn request_process_alive(pid: usize) -> Result<bool, RequestError> {
+    Ok(pid == GPU_LAUNCHER.get())
+}
+
 pub const OS_PAGE_VIEW_VECTOR_MAX: usize = 17;
 pub const OS_MAPPING_SHARE_PAGES_MAX: usize = nanami_uapi::os::OS_MAPPING_SHARE_PAGES_MAX;
 pub const OS_MAPPING_RELEASE_PAGES_MAX: usize = nanami_uapi::os::OS_MAPPING_RELEASE_PAGES_MAX;
@@ -293,6 +304,8 @@ const LINUX_POLLNVAL: i16 = 32;
 const LINUX_POLLRDNORM: i16 = 64;
 const LINUX_POLLWRNORM: i16 = 256;
 const LINUX_POLLRDHUP: i16 = 8192;
+const SYS_IOCTL: usize = 16;
+const ALTER_FB_PRESENT_HZ: usize = 60;
 const SYS_POLL: usize = 7;
 const SYS_SELECT: usize = 23;
 const SYS_PPOLL: usize = 271;
@@ -318,6 +331,7 @@ const LINUX_PAGE_SIZE: Word = 4096;
 const LINUX_PROT_NONE: Word = 0;
 const LINUX_PROT_READ: Word = 1;
 const LINUX_PROT_WRITE: Word = 2;
+const LINUX_PROT_EXEC: Word = 4;
 const LINUX_MAP_FIXED: Word = 16;
 const LINUX_MAP_ANONYMOUS: Word = 32;
 const LINUX_MREMAP_MAYMOVE: Word = 1;
@@ -392,6 +406,9 @@ enum LinuxFileKind {
     EvdevMouse,
     Framebuffer,
     Drm,
+    DmaBuf,
+    DrmSync,
+    DrmFence,
     Empty,
     EventFd,
     Inotify,
@@ -427,6 +444,7 @@ struct Pipe {
 }
 #[derive(Default)]
 struct Process {
+    owner_pid: Word,
     vm_group: Word,
     signal_waiting: bool,
     signal_context: LinuxSyscallContext,
@@ -477,6 +495,7 @@ impl Process {
     }
 }
 struct Runtime {
+    graphics: [TestSession; 1],
     install_wait_on_pump: Option<(Word, ReadinessWait)>,
     mapping_share_pages_supported: std::cell::Cell<Option<bool>>,
     mapping_release_pages_supported: std::cell::Cell<Option<bool>>,
@@ -755,6 +774,12 @@ pub mod arch {
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/readiness.rs"]
 mod readiness;
 mod drm {
+    pub(super) fn drain_commits(_: &mut super::Runtime) {
+        panic!("use the linux-drm suite for the actual display transfer");
+    }
+    pub(super) fn resume_display(_: &mut super::Runtime, _: usize, _: super::poll_objects::drm::DisplayCommit) -> Result<(), i32> {
+        panic!("use the linux-drm suite for the actual display transfer");
+    }
     pub(super) fn ready(runtime: &super::Runtime, id: usize) -> bool {
         matches!(runtime.poll_objects.get(id), Some(super::poll_objects::Object::Drm(device)) if !device.events.is_empty())
     }
@@ -844,6 +869,23 @@ mod futex;
 mod descriptors;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/memfd.rs"]
 mod memfd;
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/dma_buf.rs"]
+mod dma_buf;
+const ENOTTY: i32 = 25;
+fn close_linux_fd(r: &mut Runtime, pid: Word, fd: Word) -> Result<(), i32> {
+    let file = r.linux_file(pid, fd).ok_or(EBADF)?;
+    r.files[fd] = LinuxFile::EMPTY;
+    r.managed[0].files[fd] = LinuxFile::EMPTY;
+    eventfd::release(r, file);
+    Ok(())
+}
+fn copyin_bytes(r: &Runtime, _: Word, ptr: Word, dst: &mut [u8]) -> Result<(), i32> {
+    if r.copy_error || ptr == 0 { return Err(EFAULT); }
+    unsafe { std::ptr::copy_nonoverlapping(ptr as *const u8, dst.as_mut_ptr(), dst.len()); }
+    Ok(())
+}
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/drm_sync.rs"]
+mod drm_sync;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/memory_sync.rs"]
 mod memory_sync;
 #[path = "linux-file-page-ranges.rs"]
@@ -1327,6 +1369,7 @@ fn runtime() -> Runtime {
     RETURNS.with(|v| v.borrow_mut().clear());
     let mut scratch = vec![0; 4096].into_boxed_slice();
     Runtime {
+        graphics: [TestSession { root_pid: 1, native_waiter: false }],
         mapping_share_pages_supported: std::cell::Cell::new(None),
         mapping_release_pages_supported: std::cell::Cell::new(None),
         tcp_receive: tcp_receive::TcpReceive::new(),
@@ -5905,6 +5948,38 @@ fn memfd_forget_process_only_queries_vm_group_for_memory_cleanup() {
 }
 
 #[test]
+fn render_exit_releases_final_vm_views_but_never_a_survivor_or_new_exec_image() {
+    struct RenderLease;
+    impl poll_objects::virtgpu::Lease for RenderLease {
+        fn resource(&self) -> u32 { 9 }
+    }
+    for (exec, peer) in [(false, false), (true, false), (false, true)] {
+        let mut r = runtime();
+        r.managed.truncate(1);
+        r.managed[0].vm_group = 7;
+        if peer { r.managed.push(Process { pid: 2, vm_group: 7, ..Process::default() }); }
+        let fd = memfd::create(&mut r, 1, c"render".as_ptr() as Word, 0).unwrap();
+        let id = r.linux_file(1, fd).unwrap().resource;
+        let maps = &mut r.poll_objects.memory_mut(id).unwrap().maps;
+        maps.extend([lookup_mapping(1, 0x10000), lookup_mapping(3, 0x20000),
+            lookup_mapping(1, 0x30000)]);
+        r.poll_objects.render_leases.insert(id, std::rc::Rc::new(RenderLease));
+        SPARSE_RELEASE_TRACE.with_borrow_mut(|trace| *trace = Some((vec![], None)));
+        if exec { memfd::forget_replaced_vm(&mut r, 1); }
+        else { memfd::forget_process(&mut r, 1); }
+        let released = SPARSE_RELEASE_TRACE.with_borrow_mut(|trace| trace.take().unwrap().0);
+        let maps = &r.poll_objects.memory_mut(id).unwrap().maps;
+        if peer {
+            assert_eq!(maps.iter().map(|m| m.pid).collect::<Vec<_>>(), [2, 3, 2]);
+        } else {
+            assert_eq!(maps.iter().map(|m| m.pid).collect::<Vec<_>>(), [3]);
+        }
+        if exec || peer { assert!(released.is_empty()); }
+        else { assert_eq!(released, [(1, 0x10000, LINUX_PAGE_SIZE), (1, 0x30000, LINUX_PAGE_SIZE)]); }
+    }
+}
+
+#[test]
 fn memfd_forget_process_keeps_first_live_replacement_and_mapping_order() {
     for replacement in [None, Some(2), Some(9)] {
         let mut r = runtime();
@@ -5966,7 +6041,7 @@ fn typed_drm_inotify_and_pidfd_updates_keep_all_membership_and_timer_bounds_warm
     poll_objects::take_epoll_inspections();
     poll_objects::take_ring_inspections();
     for step in 0..100 {
-        objects.drm_mut(drm).unwrap().sequence = step;
+        objects.drm_mut(drm).unwrap().next_framebuffer = step;
         objects.inotify_by_id_mut(notify).unwrap().next_watch = step + 1;
         objects.pidfd_mut(pid).unwrap().exited = step & 1 != 0;
         assert!(objects.drm_mut(notify).is_none());
@@ -6036,7 +6111,7 @@ fn drm_buffers_pin_real_memfd_backing_until_the_description_is_released() {
     let (mut runtime, memory, _) = collectible_memfd(0);
     let mut device = poll_objects::drm::Device::new(1, true);
     device.buffers.insert(1, poll_objects::drm::Buffer {
-        memory, width: 64, height: 48, pitch: 256, bytes: 12288, open: true,
+        view: poll_objects::DmaBuf { memory, offset: 0, bytes: 12288, writable: true }, open: true,
     });
     let description = runtime.poll_objects.insert(poll_objects::Object::Drm(device)).unwrap();
     memfd::collect(&mut runtime, memory);
@@ -6557,7 +6632,8 @@ fn futex_deadline_ignores_untimed_completed_stale_and_nonfutex_waits() {
     }).collect();
     for pid in 1..=64 {
         r.tasks.ensure(pid).unwrap().wait = Some(task_sync::FutexWait {
-            key: task_sync::FutexKey { scope: 1, address: pid * 4096, shared: false },
+            timeout_errno: ETIMEDOUT,
+            key: task_sync::FutexKey { queue: task_sync::WaitQueue::Address, scope: 1, address: pid * 4096, shared: false },
             bitset: u32::MAX, deadline: None, result: None,
         });
     }
@@ -6572,7 +6648,8 @@ fn futex_deadline_ignores_untimed_completed_stale_and_nonfutex_waits() {
     r.managed[4].signal_waiting = false;
     r.tasks.ensure(6).unwrap().wait.as_mut().unwrap().result = Some(0);
     r.tasks.ensure(99).unwrap().wait = Some(task_sync::FutexWait {
-        key: task_sync::FutexKey { scope: 1, address: 0, shared: false },
+        timeout_errno: ETIMEDOUT,
+        key: task_sync::FutexKey { queue: task_sync::WaitQueue::Address, scope: 1, address: 0, shared: false },
         bitset: 1, deadline: Some(50), result: None,
     });
     // Only pid 2 is both timed and currently blocked in this syscall.
@@ -6595,7 +6672,8 @@ fn futex_pump_reuses_walk_slots_when_clearing_stale_waiters() {
             task.clear_tid = pid * 8;
             task.robust_list = pid * 16;
             task.wait = Some(task_sync::FutexWait {
-                key: task_sync::FutexKey { scope: pid, address: pid * 4096, shared: false },
+                timeout_errno: ETIMEDOUT,
+                key: task_sync::FutexKey { queue: task_sync::WaitQueue::Address, scope: pid, address: pid * 4096, shared: false },
                 bitset: u32::MAX, deadline: None, result: None,
             });
         }
@@ -6634,7 +6712,8 @@ fn futex_pump_and_wake_keep_wait_state_without_temporary_allocations() {
     let stale = r.tasks.ensure(99).unwrap();
     stale.clear_tid = 1234;
     stale.wait = Some(task_sync::FutexWait {
-        key: task_sync::FutexKey { scope: 1, address: &value as *const _ as Word, shared: false },
+        timeout_errno: ETIMEDOUT,
+        key: task_sync::FutexKey { queue: task_sync::WaitQueue::Address, scope: 1, address: &value as *const _ as Word, shared: false },
         bitset: u32::MAX, deadline: None, result: None,
     });
     assert_eq!(futex::dispatch(&mut r, 1, context), EmulationAction::Park);
@@ -6871,4 +6950,100 @@ fn unix_poll_placement_hint_excludes_timeouts_and_fires_once_per_task() {
         assert!(!task.note(READY_UNIX_READ, false, 1));
     }
     assert!(!PollLocality::new().note(READY_UNIX_READ, false, 1));
+}
+
+#[path = "linux-dma-buf.rs"]
+mod dma_buf_tests;
+
+#[path = "linux-drm-sync.rs"]
+mod drm_sync_tests;
+
+const ENODEV: i32 = 19;
+#[derive(Clone, Copy)]
+struct TestSession {
+    root_pid: Word,
+    native_waiter: bool,
+}
+impl Runtime {
+    fn client_memory(&self, pid: Word) -> Option<(Word, Word)> {
+        (pid == 42).then_some((self.scratch.as_ptr() as usize, self.scratch.len()))
+    }
+}
+thread_local! {
+    static REJECT_GPU_PAGE: std::cell::Cell<Word> = const { std::cell::Cell::new(0) };
+    static REVOKED_GPU_PAGE: std::cell::Cell<Word> = const { std::cell::Cell::new(0) };
+}
+fn request_process_mapping_release(pid: Word, address: Word, bytes: Word) -> Result<(), RequestError> {
+    REVOKED_GPU_PAGE.set(address);
+    assert_eq!((pid, bytes), (42, 4096));
+    assert_ne!(address, 0);
+    Ok(())
+}
+fn request_mapping_share(pid: Word, address: Word, bytes: Word) -> Result<Word, RequestError> {
+    assert_eq!((pid, bytes), (42, 4096));
+    if REJECT_GPU_PAGE.get() == address {
+        return Err(RequestError::Transport);
+    }
+    Ok(address)
+}
+fn request_notification_port_copy(
+    pid: Word,
+    from: Word,
+    to: Word,
+    badge: Word,
+) -> Result<(), RequestError> {
+    assert_eq!((pid, from, to, badge), (42, 31, 16, 1));
+    Ok(())
+}
+mod ipc {
+    pub fn process_slot_descriptor(slot: usize) -> usize {
+        slot
+    }
+    pub fn notification_notify(slot: usize) -> Result<(), super::RequestError> {
+        assert_eq!(slot, 16);
+        Ok(())
+    }
+}
+fn ensure_graphics_session(_: &mut Runtime, _: Word) -> Result<Word, i32> {
+    Ok(1)
+}
+fn graphics_session(r: &Runtime, _: Word) -> Result<TestSession, i32> {
+    Ok(r.graphics[0])
+}
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/virtgpu.rs"]
+mod virtgpu;
+#[path = "linux-virtgpu.rs"]
+mod virtgpu_tests;
+
+#[test]
+fn blocking_vblank_only_resumes_on_its_deadline_and_reports_clock_at_wake() {
+    let mut r = runtime();
+    let mut reply = [0u8; 24];
+    let context = LinuxSyscallContext {
+        number: SYS_IOCTL,
+        args: [4, drm_refresh::WAIT_VBLANK as Word, reply.as_mut_ptr() as Word, 0, 0, 0],
+    };
+    poll_wait::park_vblank(&mut r, 1, context, 117).unwrap();
+    assert_eq!(r.clock_deadline, Some(117));
+    r.monotonic_ticks = 116;
+    wake_readiness_waiters(&mut r, READY_TIMER | READY_OBJECT);
+    assert!(r.managed[0].readiness_wait.is_some());
+    assert_eq!(reply, [0; 24]);
+    r.monotonic_ticks = 135;
+    wake_readiness_waiters(&mut r, READY_TIMER);
+    assert!(r.managed[0].readiness_wait.is_none());
+    RETURNS.with(|v| assert_eq!(&*v.borrow(), &[(101, 0)]));
+    assert_eq!(u32::from_le_bytes(reply[4..8].try_into().unwrap()), 8);
+    assert_eq!(u64::from_le_bytes(reply[16..24].try_into().unwrap()), 133333);
+    r.alarm_error = true;
+    r.clock_deadline = None;
+    assert_eq!(poll_wait::park_vblank(&mut r, 1, context, 150), Err(EIO));
+    assert!(r.managed[0].readiness_wait.is_none());
+}
+
+#[path = "linux-render.rs"]
+mod gpu;
+fn connect_service_by_name(name: &str, slot: Word) -> Result<(), RequestError> {
+    assert_eq!((name, slot), (gpu::GPU_SERVICE, 39));
+    Ok(())
 }

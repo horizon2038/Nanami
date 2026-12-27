@@ -685,8 +685,14 @@ See `tests/alter-linux/README.md` at the repository root for reproducible tests.
 
 `time` (x86_64), `gettimeofday`, `clock_gettime`, `clock_getres`, `nanosleep`, `clock_nanosleep`,
 `setitimer`, `rt_sigaction`,
-`rt_sigprocmask`, `rt_sigsuspend`, `sigaltstack`, `sched_yield`, `sched_getaffinity`, and
-`futex`.
+`rt_sigprocmask`, `rt_sigsuspend`, `sigaltstack`, `sched_yield`, `sched_getaffinity`,
+`sched_setaffinity`, and `futex`.
+
+The Linux scheduler exposes one virtual CPU. The effective affinity is
+the intersection of the requested set with that CPU. A request that
+excludes it returns EINVAL. Alter validates the guest pointer and target
+task. The local receiver reports the same mask as the supervisor. This
+interface does not pin a physical CPU or change Alpha's placement.
 
 `sched_yield` (x86_64 24 / AArch64 124) returns zero through the existing fault
 reply, which resets the caller's quantum and enqueues it at the tail of its

@@ -127,6 +127,9 @@ impl Alpha {
             !vm.device_permissions_allowed(base, end, permissions)) {
             return Err(CapabilityError::PermissionDenied);
         }
+        if permissions & !3 != 0 && self.processes.dma_loan_overlaps(pid, base, end) {
+            return Err(CapabilityError::PermissionDenied);
+        }
         if source_backing && permissions & !1 != 0 {
             return Err(CapabilityError::PermissionDenied);
         }

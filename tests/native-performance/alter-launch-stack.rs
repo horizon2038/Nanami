@@ -19,7 +19,10 @@ fn align_down_usize(n:usize,a:usize)->usize {n&!(a-1)}
 thread_local! { static VDSO: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 #[derive(Clone,Copy,PartialEq)]
 enum OsPersonality {Linux,FreeBsd}
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/freebsd/auxv.rs"]
+pub(crate) mod bsd_auxv;
 mod personality {
+    pub mod freebsd { pub(crate) use crate::bsd_auxv as auxv; }
     pub fn name(p:super::OsPersonality)-> &'static str {
         if p==super::OsPersonality::Linux {"linux"} else {"freebsd"}
     }
@@ -94,11 +97,18 @@ fn reference(args:&[Vec<u8>],env:&[Vec<u8>],freebsd:bool,interp:bool)->Result<(W
     let argv:Vec<_>=args.iter().map(|s|push(s,true)).collect::<Result<_,_>>()?;
     let execfn=argv.first().copied().unwrap_or(0);
     let random=push(&[0x91,0x2a,0x5d,0x7c,0x10,0x42,0xb3,0xc4,0x09,0x88,0x31,0x65,0xaa,0xfe,0x28,0x53],false)?;
-    let platform=push(PLATFORM_NUL,false)?;
+    let pagesize=4096u64.to_le_bytes();
+    let platform=push(if freebsd { &pagesize } else { PLATFORM_NUL },false)?;
     let mut aux=vec![(AT_PHDR,0x400040),(AT_PHENT,56),(AT_PHNUM,9),(AT_PAGESZ,4096),
         (AT_BASE,if interp {0x700000} else {0}),(AT_FLAGS,0),(AT_ENTRY,0x401000),(AT_HWCAP,0),
         (AT_CLKTCK,100),(AT_UID,0),(AT_EUID,0),(AT_GID,0),(AT_EGID,0),(AT_SECURE,0),
         (AT_RANDOM,random),(AT_EXECFN,execfn),(AT_PLATFORM,platform)];
+    if freebsd {
+        aux.truncate(7);
+        aux.extend([(11,0),(12,0),(13,0),(14,0),(15,execfn),(16,random),(17,16),
+            (18,1400000),(19,1),(20,platform),(21,8),(23,3),
+            (28,args.len()),(29,0),(30,env.len()),(31,0),(35,LINUX_STACK_TOP),(36,8<<20)]);
+    }
     let vdso=VDSO.with(|v|v.get());
     if !freebsd && vdso != 0 { aux.push((33,vdso)); }
     aux.push((AT_NULL,0));
@@ -107,6 +117,17 @@ fn reference(args:&[Vec<u8>],env:&[Vec<u8>],freebsd:bool,interp:bool)->Result<(W
     let table=words.len()*8;let aligned=cursor/16*16;
     if aligned<table+16 {return Err(OS_RESPONSE_INVALID_ARGUMENT);}
     let sp=(aligned-table)/16*16-usize::from(freebsd)*8;
+    if freebsd {
+        let vector_start=3+args.len()+env.len();
+        let argv=base+sp+8;
+        for pair in words[vector_start..].chunks_exact_mut(2) {
+            match pair[0] {
+                29 => pair[1]=argv,
+                31 => pair[1]=argv+8*(args.len()+1),
+                _ => {}
+            }
+        }
+    }
     for (n,w) in words.iter().enumerate() {bytes[sp+n*8..sp+n*8+8].copy_from_slice(&w.to_ne_bytes());}
     Ok((base+sp,bytes[sp..].to_vec()))
 }

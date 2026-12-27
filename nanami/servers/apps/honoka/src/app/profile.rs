@@ -20,6 +20,7 @@ pub struct Profile {
     max_request_batch: Word,
     start: Option<u64>,
     renders: u64,
+    pub transaction_kind: Option<&'static str>,
     rects: usize,
     compose: u64,
     present: u64,
@@ -232,6 +233,9 @@ impl Profile {
         self.max_compose = self.max_compose.max(compose);
         self.max_present = self.max_present.max(present);
         if !self.enabled && interval >= 2_000_000_000 {
+            if let Some(kind) = self.transaction_kind {
+                nanami_runtime::println!("[honoka.perf] display transactions presented kind={}", kind);
+            }
             nanami_runtime::println!(
                 "[honoka.perf] interval-ms={} renders={} rects={} compose-us={} present-us={} max-compose-us={} max-present-us={}",
                 interval / 1_000_000, self.renders, self.rects,

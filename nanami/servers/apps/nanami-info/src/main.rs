@@ -4,13 +4,20 @@
 use core::fmt::{self, Write};
 use nanami_runtime::Word;
 
+mod channel_bench;
 mod display_bench;
+mod layers;
+mod monitor_info;
+mod renderer_info;
+mod resource_bench;
 mod storage_info;
 
 const SLOT_TERMINAL_SERVICE: Word = 22;
 const SLOT_DISPLAY_SERVICE: Word = 23;
 const SLOT_TIMER_SERVICE: Word = 24;
 const SLOT_HONOKA_SERVICE: Word = 25;
+const SLOT_GPU_SERVICE: Word = 26;
+const SLOT_DEVICE_MANAGER: Word = 28;
 const OUTPUT_SHM_BYTES: Word = 0x1000;
 const OUTPUT_BYTES: usize = 2048;
 
@@ -26,6 +33,13 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
 
     let mut text = FixedText::new();
     match nanami_runtime::process_arg(1) {
+        Some(b"--gpu-peer") => {
+            if let Err(e) = channel_bench::peer() {
+                nanami_runtime::println!("[gpu.channel] peer failed {}", e);
+                return Err(e.into());
+            }
+            return Ok(());
+        }
         Some(b"memory") => write_memory_info(&mut text),
         Some(b"process") => write_process_info(&mut text),
         Some(b"smp") => write_smp_info(&mut text),
@@ -38,8 +52,9 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         }
         _ => {
             let _ = text.write_str("usage: nanami-info memory|process|smp|platform|display|storage\n");
-            let _ = text.write_str("       nanami-info display --bench\n");
-            let _ = text.write_str("       nanami-info display --profile start|stop\n");
+            let _ = text.write_str("       nanami-info display --gpu|--bench|--resources [peers]|--layers|--vblank\n");
+            let _ = text.write_str("       nanami-info display --monitor [connector [first]]\n");
+            let _ = text.write_str("       nanami-info display --profile start|stop|vulkan\n");
         }
     }
     write_output(text.as_bytes());
@@ -108,6 +123,28 @@ fn write_platform_info(text: &mut FixedText) {
     }
 }
 
+fn write_renderer_info(text: &mut FixedText) {
+    use nanami_client::gpu;
+    // The render service need not be the scanout provider.
+    let status = nanami_runtime::connect_service_by_name(gpu::GPU_SERVICE, SLOT_GPU_SERVICE)
+        .and_then(|_| gpu::renderer_status(nanami_runtime::ipc::process_slot_descriptor(SLOT_GPU_SERVICE)));
+    let Ok(status) = status else {
+        let _ = writeln!(text, "  Vulkan renderer status unavailable");
+        // A declined probe can exit before publishing the GPU service.
+        // Query only on this path, never during normal rendering.
+        use nanami_client::device;
+        if let Ok(Some(failure)) =
+            nanami_runtime::connect_service_by_name(device::DEVICE_MANAGER_SERVICE, SLOT_DEVICE_MANAGER)
+                .and_then(|_| device::display_failure(nanami_runtime::ipc::process_slot_descriptor(SLOT_DEVICE_MANAGER)))
+        {
+            renderer_info::write_display_failure(text, failure);
+        }
+        return;
+    };
+    let port = nanami_runtime::ipc::process_slot_descriptor(SLOT_GPU_SERVICE);
+    renderer_info::write(text, port, status);
+}
+
 fn write_display_info(text: &mut FixedText) {
     use nanami_client::{gfx, gpu, registry};
     let result = (|| -> Result<(), nanami_runtime::RequestError> {
@@ -115,6 +152,7 @@ fn write_display_info(text: &mut FixedText) {
         let port = nanami_runtime::ipc::process_slot_descriptor(SLOT_DISPLAY_SERVICE);
         let (geometry, format) = gfx::display_service_get_screen_info(port)?;
         let capabilities = gfx::display_service_get_capabilities(port)?;
+        let monitor = nanami_runtime::process_arg(2) == Some(b"--monitor");
         let _ = writeln!(text, "Display");
         let _ = writeln!(
             text,
@@ -148,13 +186,74 @@ fn write_display_info(text: &mut FixedText) {
                 info.accelerated & gpu::CAP_COPY != 0,
                 info.accelerated & gpu::CAP_PRESENT != 0
             );
-            if nanami_runtime::process_arg(2) == Some(b"--bench") {
+            if capabilities & gfx::DISPLAY_CAP_TRANSACTIONS != 0 {
+                if let Ok(display) = gpu::display::info(port) {
+                    let _ = writeln!(text, "  direct scanout supported={}",
+                        display.features & gpu::display::DIRECT_SCANOUT != 0);
+                    if monitor {
+                        monitor_info::scanout(text, display.features, |i| gpu::display::mode(port, i))?;
+                    }
+                    if display.features & gpu::display::VBLANK != 0 {
+                        if let Ok(Some(mode)) = gpu::display::mode(port, 0) {
+                            if mode.refresh_millihz != 0 {
+                                let _ = writeln!(text, "  measured refresh {}.{:03} Hz",
+                                    mode.refresh_millihz / 1000, mode.refresh_millihz % 1000);
+                            }
+                        }
+                    }
+                }
+            }
+            if nanami_runtime::process_arg(2) == Some(b"--vblank") {
+                if capabilities & gfx::DISPLAY_CAP_TRANSACTIONS == 0
+                    || gpu::display::info(port)?.features & gpu::display::VBLANK == 0
+                {
+                    nanami_runtime::println!("[display.vblank] unsupported");
+                    return Err(nanami_runtime::RequestError::Unsupported);
+                }
+                registry::connect_timer_service(SLOT_TIMER_SERVICE)?;
+                let timer = nanami_runtime::ipc::process_slot_descriptor(SLOT_TIMER_SERVICE);
+                display_bench::vblank(port, timer, text)?;
+            } else if nanami_runtime::process_arg(2) == Some(b"--layers") {
+                if let Err(e) = layers::run(port) {
+                    nanami_runtime::println!("[honoka.layers] failed {}",e);
+                    return Err(e);
+                }
+            } else if nanami_runtime::process_arg(2) == Some(b"--resources") {
+                registry::connect_timer_service(SLOT_TIMER_SERVICE)?;
+                let timer = nanami_runtime::ipc::process_slot_descriptor(SLOT_TIMER_SERVICE);
+                resource_bench::run(port, timer, text)?;
+                if let Err(e) = channel_bench::run(port, timer, text) {
+                    nanami_runtime::println!("[gpu.channel] failed {}", e);
+                    return Err(e);
+                }
+            } else if nanami_runtime::process_arg(2) == Some(b"--bench") {
                 registry::connect_timer_service(SLOT_TIMER_SERVICE)?;
                 let timer = nanami_runtime::ipc::process_slot_descriptor(SLOT_TIMER_SERVICE);
                 display_bench::run(port, timer, text)?;
             }
         } else {
             let _ = writeln!(text, "  GPU interface: unavailable");
+        }
+        if monitor {
+            if capabilities & gfx::DISPLAY_CAP_CONNECTOR_INFO == 0 {
+                let _ = writeln!(text, "  Connector information unavailable");
+                return Ok(());
+            }
+            let ordinal = monitor_info::index(nanami_runtime::process_arg(3))?;
+            let start = monitor_info::index(nanami_runtime::process_arg(4))?;
+            let Some(info) = gfx::display::connector_info(port, ordinal)? else {
+                let _ = writeln!(text, "  No connector at index {}", ordinal);
+                return Ok(());
+            };
+            monitor_info::monitor(text, ordinal, info, start, |i| {
+                if capabilities & gfx::DISPLAY_CAP_MONITOR_MODES == 0 {
+                    return Err(nanami_runtime::RequestError::Unsupported);
+                }
+                gfx::display::monitor_mode(port, ordinal, i)
+            })?;
+        }
+        if nanami_runtime::process_arg(2) == Some(b"--gpu") {
+            write_renderer_info(text);
         }
         if nanami_runtime::process_arg(2) == Some(b"--profile") {
             write_frame_profile(text)?;
@@ -172,9 +271,15 @@ fn write_frame_profile(text: &mut FixedText) -> Result<(), nanami_runtime::Reque
     registry::connect_honoka_service_with_pid(SLOT_HONOKA_SERVICE)?;
     let port = nanami_runtime::ipc::process_slot_descriptor(SLOT_HONOKA_SERVICE);
     match nanami_runtime::process_arg(3) {
+        Some(b"vulkan") => {
+            let (tiles, pixels) = honoka_profile(port, HONOKA_PROFILE_VULKAN)?;
+            nanami_runtime::println!("[honoka.profile] Vulkan tiles={} pixels={}", tiles, pixels);
+            let _ = writeln!(text, "Vulkan composition completed {} tiles, {} pixels", tiles, pixels);
+        }
         Some(b"start") => {
             let (local, _) = honoka_profile(port, HONOKA_PROFILE_START)?;
             write_driver_profile(text, nanami_client::gfx::DISPLAY_PROFILE_START);
+            nanami_runtime::println!("[honoka.profile] start local-clock={}", local);
             let _ = writeln!(
                 text,
                 "Frame profiling started (wall time, not CPU utilization)."
@@ -206,6 +311,10 @@ fn write_frame_profile(text: &mut FixedText) -> Result<(), nanami_runtime::Reque
                 ("fbdev capture", HONOKA_PROFILE_CAPTURE, scans),
             ] {
                 let (total, max) = honoka_profile(port, operation)?;
+                nanami_runtime::println!(
+                    "[honoka.profile] stage={} samples={} total-ns={} max-ns={}",
+                    name, samples, total, max
+                );
                 if samples != 0 {
                     let _ = writeln!(
                         text,
@@ -244,7 +353,7 @@ fn write_driver_profile(text: &mut FixedText, operation: Word) {
             for (name, stage) in [
                 ("copy + cache flush", DISPLAY_PROFILE_TRANSFER),
                 ("flip latch wait", DISPLAY_PROFILE_LATCH),
-                ("1ms timer wait", DISPLAY_PROFILE_SLEEP),
+                ("flip timer wait", DISPLAY_PROFILE_SLEEP),
             ] {
                 let (mean, max) = display_service_profile(port, stage)?;
                 let _ = writeln!(

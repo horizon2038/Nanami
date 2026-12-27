@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise Negoto's real management service and unmodified BusyBox inside QEMU."""
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -9,6 +10,7 @@ import re
 import select
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import host_stats
@@ -19,7 +21,39 @@ import files_paint
 import net_loss
 
 parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--validate-venus", action="store_true",
+                    help="require host Vulkan synchronization validation for each renderer instance")
 parser.add_argument("--image", type=pathlib.Path, required=True)
+parser.add_argument("--virtio-venus", type=pathlib.Path, metavar="INTEL_RENDER_NODE",
+                    help="exercise the Debian GPU profile and check host Intel render-engine activity")
+parser.add_argument("--intel-observer", nargs="?", choices=("anv", "hasvk"), const="anv",
+                    help="require a pixel mismatch on the separate, no-execution Intel test endpoint")
+parser.add_argument("--interactive-gpu", action="store_true",
+                    help="type the user commands on an interactive Debian image without test autostart")
+parser.add_argument("--interactive-framebuffer", action="store_true",
+                    help="require GPU profile refusal and a working ordinary Debian profile on VGA")
+parser.add_argument("--interactive-glx", action="store_true",
+                    help="also check a direct GLX context, readback and visible Zink window under Xfce")
+parser.add_argument("--interactive-apps", action="store_true",
+                    help="run the stock glxgears and vkcube applications before Xfce pixel checks")
+parser.add_argument("--interactive-fdinfo", action="store_true",
+                    help="also check that the guest attributes no local GPU time to remote rendering")
+parser.add_argument("--interactive-timestamp", action="store_true",
+                    help="measure device time around the Vulkan draw, transfer and compute workload")
+parser.add_argument("--interactive-transfer", action="store_true",
+                    help="measure bidirectional Vulkan transfers by queue depth and submission grouping")
+parser.add_argument("--interactive-record", action="store_true",
+                    help="measure command recording and verify Vulkan buffer and pool reset")
+parser.add_argument("--interactive-sharing", action="store_true",
+                    help="also run the two-process PRIME checks in the interactive Debian profile")
+parser.add_argument("--interactive-timeline", action="store_true",
+                    help="also wait on future 64-bit points in the interactive Debian profile")
+parser.add_argument("--interactive-sync", action="store_true",
+                    help="also check interprocess SYNC_FD transfers on a context-fence capable renderer")
+parser.add_argument("--interactive-profile", action="store_true",
+                    help="include CPU intervals in the interactive sharing or sync checks")
+parser.add_argument("--expect-honoka-vulkan", action="store_true",
+                    help="also require independent Intel GPU progress in the resident compositor")
 parser.add_argument("--smp", type=int, choices=[1, 4], default=4)
 parser.add_argument("--accel", choices=["tcg", "kvm", "hvf"], default="tcg")
 parser.add_argument("--cpu", help="override CPU model (max for TCG, host for KVM/HVF)")
@@ -36,6 +70,8 @@ parser.add_argument("--scope-disk-readout", action="store_true",
                     help="retain private qcow2 overlay and extract fixture packets after QEMU exits (diagnostic only)")
 parser.add_argument("--app-syscall-scope", choices=["baseline", "off", "count", "time"],
                     help="diagnostic aw-scope owner from before observer READY to first ping, with post-VM packet extraction")
+parser.add_argument("--storage", choices=("ahci", "usb"), default="ahci",
+                    help="boot the same unmodified raw image from SATA or xHCI mass storage")
 parser.add_argument("--normal-devices", action="store_true",
                     help="match xtask's default PS/2 and virtio-net user network")
 parser.add_argument("--net", choices=["none", "user"],
@@ -73,13 +109,49 @@ profile.add_argument("--ram-sharing-reuse", action="store_true", help="check pri
 profile.add_argument("--ram-alias-retirement", action="store_true", help="check RAM reclamation when its final owner holds two aliases")
 profile.add_argument("--private-readonly-fork", action="store_true", help="verify real RO-fork RAM savings and privileged-write isolation")
 args = parser.parse_args()
+if args.validate_venus and not args.virtio_venus:
+    parser.error("--validate-venus requires --virtio-venus")
 if args.debian_process_churn and not args.debian_desktop:
     parser.error("--debian-process-churn requires --debian-desktop")
+if args.virtio_venus and not (args.debian or args.debian_desktop):
+    parser.error("--virtio-venus requires --debian or --debian-desktop")
+if args.intel_observer and (not (args.debian or args.debian_desktop) or args.virtio_venus):
+    parser.error("--intel-observer requires --debian or --debian-desktop and a private test image without --virtio-venus")
+if args.interactive_gpu and not args.virtio_venus:
+    parser.error("--interactive-gpu requires a Debian profile and --virtio-venus")
+if args.interactive_framebuffer and (args.virtio_venus or args.intel_observer
+                                     or not (args.debian or args.debian_desktop)):
+    parser.error("--interactive-framebuffer requires an ordinary Debian profile without a GPU provider")
+interactive = args.interactive_gpu or args.interactive_framebuffer
+if interactive and (args.debian_process_churn or args.drop_tls_packet):
+    parser.error("Debian tool checks need the test image with desktop autostart")
+if args.interactive_glx and not (args.interactive_gpu and args.debian_desktop):
+    parser.error("--interactive-glx requires --interactive-gpu and --debian-desktop")
+if args.interactive_apps and not (args.interactive_gpu and args.debian_desktop):
+    parser.error("--interactive-apps requires --interactive-gpu and --debian-desktop")
+if args.interactive_fdinfo and not args.interactive_gpu:
+    parser.error("--interactive-fdinfo requires --interactive-gpu")
+if args.interactive_timestamp and not args.interactive_gpu:
+    parser.error("--interactive-timestamp requires --interactive-gpu")
+if args.interactive_transfer and not args.interactive_gpu:
+    parser.error("--interactive-transfer requires --interactive-gpu")
+if args.interactive_record and not args.interactive_gpu:
+    parser.error("--interactive-record requires --interactive-gpu")
+if args.interactive_sharing and not args.interactive_gpu:
+    parser.error("--interactive-sharing requires --interactive-gpu")
+if args.interactive_timeline and not args.interactive_gpu:
+    parser.error("--interactive-timeline requires --interactive-gpu")
+if args.interactive_sync and not args.interactive_gpu:
+    parser.error("--interactive-sync requires --interactive-gpu")
+if args.interactive_profile and not (args.interactive_sync or args.interactive_sharing):
+    parser.error("--interactive-profile requires --interactive-sharing or --interactive-sync")
+if args.expect_honoka_vulkan and not args.virtio_venus:
+    parser.error("--expect-honoka-vulkan requires --virtio-venus")
 if args.drop_tls_packet and (args.net != "user" or not args.debian_desktop):
     parser.error("--drop-tls-packet requires --net user --debian-desktop")
 if args.kms_network and args.net != "user" and not args.normal_devices:
     parser.error("--kms-network requires --net user (or --normal-devices)")
-if args.debian_desktop and args.net != "user" and not args.normal_devices:
+if args.debian_desktop and not interactive and args.net != "user" and not args.normal_devices:
     parser.error("--debian-desktop requires --net user (or --normal-devices) for Debian tool checks")
 if args.host_vcpu_cpus is not None or args.host_io_cpu is not None:
     if (args.accel != "kvm" or not hasattr(os, "sched_setaffinity") or not args.tinycore_app_launch_perf
@@ -145,11 +217,26 @@ command = ["qemu-system-x86_64", "-machine", "hpet=on,i8042=off", "-cpu", cpu, "
            "-device", "usb-kbd,bus=xhci.0,port=1", "-device", "usb-mouse,bus=xhci.0,port=2",
            "-drive", f"if=pflash,format=raw,readonly=on,file={firmware / 'OVMF_CODE.fd'}",
            "-drive", f"if=pflash,format=raw,file={logs / 'OVMF_VARS.fd'}",
-           "-device", "ich9-ahci,id=ahci,addr=3",
-           "-drive", f"if=none,id=disk,{disk}",
-           "-device", "ide-hd,drive=disk,bus=ahci.0,bootindex=1", "-no-reboot", "-no-shutdown"]
+           "-drive", f"if=none,id=disk,{disk}", "-no-reboot", "-no-shutdown"]
+if args.storage == "usb":
+    command += ["-device", "usb-storage,drive=disk,bus=xhci.0,port=3,bootindex=1"]
+else:
+    command += ["-device", "ich9-ahci,id=ahci,addr=3",
+                "-device", "ide-hd,drive=disk,bus=ahci.0,bootindex=1"]
 if args.normal_devices:
     command[command.index("hpet=on,i8042=off")] = "hpet=on"
+if args.virtio_venus or args.interactive_framebuffer:
+    sys.path.insert(0, str(repo / "tests/alter-linux"))
+    from venus_capture import capture
+    command += ["-vnc", f"unix:{os.path.relpath(logs / 'vnc.sock')}"]
+if args.virtio_venus:
+    from venus_engine import IntelEngine, venus_identity
+    from venus_validation import capture_validation
+    command[command.index("-display") + 1] = f"egl-headless,rendernode={args.virtio_venus}"
+    command += ["-vga", "none",
+                "-device", "virtio-vga-gl,addr=2,blob=on,venus=on,hostmem=256M,xres=1920,yres=1080"]
+elif args.interactive_framebuffer:
+    command += ["-vga", "std"]
 if args.net == "user" or (args.net is None and args.normal_devices):
     at = command.index("-nic")
     command[at:at + 2] = ["-netdev", "user,id=net0", "-device",
@@ -174,17 +261,31 @@ if args.host_vcpu_cpus is not None:
     host_affinity_sha256=hashlib.sha256(pathlib.Path(host_affinity.__file__).read_bytes()).hexdigest(),
     kernel_release=os.uname().release if hasattr(os, "uname") else None,
     machine=os.uname().machine if hasattr(os, "uname") else None), indent=2) + "\n")
-with (logs / "qemu.log").open("w") as diagnostics:
+engine = None
+validation = capture_validation(logs) if args.validate_venus else contextlib.nullcontext({})
+with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
     # Keep disposable snapshot writes off the persistent log filesystem.
     process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                stderr=diagnostics,
-                               env=dict(os.environ, TMPDIR=os.environ.get("QEMU_TMPDIR", "/tmp")))
+                               env=dict(os.environ, TMPDIR=os.environ.get("QEMU_TMPDIR", "/tmp"), **overrides))
     try:
         def checked_serial():
             if process.poll() is not None:
                 raise RuntimeError("QEMU exited; see qemu.log")
             text = serial.read_text(errors="replace") if serial.exists() else ""
             plain = re.sub(r"\x1b\[[0-9;]*m", "", text)
+            if args.expect_honoka_vulkan and re.search(
+                    r"honoka\] Vulkan (?:disabled|startup failed)", plain):
+                raise RuntimeError("Honoka lost its Vulkan compositor, see serial.log")
+            if args.intel_observer and re.search(
+                    r"\[fault\] pid=\s*\d+ suspended|vkDeviceWaitIdle\([^)]*\) failed|"
+                    r"intel\.check\] (?:Linux )?failed\b", plain):
+                raise RuntimeError("Intel negative control failed during execution or cleanup, see serial.log")
+            if args.virtio_venus:
+                from interactive_gpu import check_gpu_exits
+                if re.search(r"alter\.gpu\] (?:.*error=|context failed)|virtio-gpu\] controlq failed|display present failed", plain):
+                    raise RuntimeError("Debian GPU service failed, see serial.log")
+                check_gpu_exits(plain, args.interactive_fdinfo and not args.debian_desktop)
             if args.debian_desktop and any(marker in plain for marker in (
                     "[proc.fork.failed]", "fork failed stage=", "FATAL -> Failed to fork")):
                 raise RuntimeError("Debian fork failed; see serial.log")
@@ -255,6 +356,9 @@ with (logs / "qemu.log").open("w") as diagnostics:
         def screenshot_at(path):
             # HMP can acknowledge before PNG encoding/writing finishes.
             begin = time.monotonic_ns()
+            if args.virtio_venus or args.interactive_framebuffer:
+                capture(path)
+                return begin, time.monotonic_ns()
             send(f"screendump {path} -f png")
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
@@ -347,9 +451,11 @@ with (logs / "qemu.log").open("w") as diagnostics:
             wait_for(lambda text: "[              honoka] initial render done" in text)
             time.sleep(10)
         elif args.debian or args.debian_desktop:
-            # SMP can interleave the one-off font log. This is only the input
-            # delivery gate; the native probe must still execute the bundle.
-            wait_for(lambda text: "[              honoka] initial render done" in text
+            # SMP can interleave both Honoka lines with one network log.
+            # The shell itself announces when it accepts input. All guest
+            # workload and renderer checks below are still mandatory.
+            wait_for(lambda text: "shell] input-ready" in text
+                     or "[              honoka] initial render done" in text
                      or "[              honoka] online" in text)
         else:
             wait_for(lambda text: re.search(r"\[\s*shell\] font init end", text)
@@ -366,12 +472,211 @@ with (logs / "qemu.log").open("w") as diagnostics:
             # Darwin QEMU can report getpid() for every CPU's thread_id.
             # Preserve raw data, but do not infer host concurrency from it.
             print(f"APP-ACCEL-REQUEST accel={args.accel} cpu={cpu} tcg-threads={args.tcg_threads or 'default'}", flush=True)
-        keys = {"/": "slash", "-": "minus", ".": "dot", "\n": "ret"}
+        keys = {"/": "slash", "-": "minus", ".": "dot", "\n": "ret", " ": "spc",
+                "&": "shift-7", "!": "shift-1"}
+
+        def enter(line, interval=0.13):
+            for key in line + "\n":
+                send(f"sendkey {keys.get(key, key)} 40")
+                time.sleep(interval)
+
+        def compositor_counts():
+            position = len(checked_serial())
+            enter("nanami-info display --profile vulkan")
+            counts = re.compile(r"honoka\.profile\] Vulkan tiles=(\d+) pixels=(\d+)\n")
+            wait_for(lambda text: counts.search(text, position))
+            return tuple(map(int, counts.search(checked_serial(), position).groups()))
+
+        if args.expect_honoka_vulkan:
+            wait_for(lambda text: re.search(
+                r"honoka\] Vulkan tiles=[1-9]\d* pixels=[1-9]\d* alpha=224 layers=[1-9]\d*\n", text))
+            before = compositor_counts()
+            identity = venus_identity(checked_serial(), "honoka", "intel")
+            if not identity:
+                raise RuntimeError("Missing Honoka Intel adapter identity")
+            print(identity[0].strip(), flush=True)
+
+        def check_compositor():
+            if args.expect_honoka_vulkan:
+                checked_serial()
+                engine.require("Debian Honoka", identity, resident=True)
+                if args.interactive_gpu:
+                    tiles, pixels = compositor_counts()
+                    if tiles <= before[0] or pixels <= before[1]:
+                        raise RuntimeError("No Vulkan tiles composited during the interactive test")
+                    print(f"PASS Debian Honoka tiles={tiles - before[0]} pixels={pixels - before[1]}", flush=True)
+
+        def check_observer():
+            if args.intel_observer:
+                text = checked_serial()
+                driver = "HasVK Gen8" if args.intel_observer == "hasvk" else "ANV Gen9"
+                producers = 4 if args.debian_desktop else 3
+                memory = re.search(r"intel\.check\] render memory pages live=0 peak=([1-9]\d*) "
+                                   r"reserved=(\d+) budget=(\d+)\b", text)
+                if not memory or not int(memory[1]) <= int(memory[2]) <= int(memory[3]):
+                    raise RuntimeError("No valid render memory account after the last producer closed")
+                print(memory[0], flush=True)
+                if (f"Mesa {driver}" not in text or
+                        "PASS cross-process DMA-BUF CPU mappings" not in text or
+                        (args.debian and "SYNC_FD queue completion" not in text) or
+                        (args.debian and "PASS abandoned pending fence reported EIO" not in text) or
+                        (args.debian and "fence pending before host signal" not in text) or
+                        f"Frame 0 unexpected pixel {int(args.debian_desktop)} = " not in text or
+                        "DEBIAN-OBSERVER-REJECTED no-execution" not in text or
+                        not re.search(r"intel\.check\] Linux VM drained batches=[1-9]\d* no-execution "
+                                      rf"imports=[1-9]\d* releases={producers}\b", text)):
+                    raise RuntimeError("Debian did not reject the no-execution renderer cleanly")
+                print(f"PASS Debian negative control, no GPU execution (smp={args.smp})", flush=True)
+
         guest = "/alter/linux/bin/negoto-smoke"
-        if args.debian:
-            guest += " --debian"
-        if args.debian_desktop:
-            guest += " --debian-desktop"
+        if args.debian or args.debian_desktop:
+            guest += " --debian-desktop" if args.debian_desktop else " --debian"
+        if args.intel_observer:
+            guest += "-observer-bdw" if args.intel_observer == "hasvk" else "-observer"
+        if args.virtio_venus:
+            guest += "-gpu"
+            engine = IntelEngine(args.virtio_venus, process.pid)
+            engine.start()
+
+        if interactive:
+            from interactive_gpu import Desktop, check_gpu_exits
+            from shell_prompt import ShellPrompt
+            prompt = ShellPrompt(logs, capture)
+            enter("nanami-info display --gpu")
+            wait_for(prompt.ready)
+            screenshot_at(logs / "renderer-status.png")
+            # Capture the display path separately. VirtIO can forward 3D
+            # without exposing the connector behind the host display.
+            enter("nanami-info display --monitor")
+            prompt.previous = None
+            wait_for(prompt.ready)
+            screenshot_at(logs / "monitor-status.png")
+            if args.interactive_framebuffer:
+                # The same USB image should remain useful when no Intel
+                # device exists. First require the explicit GPU launch to
+                # fail, then exercise the stock bundle in a fresh session.
+                # Other cores may split the early fb-server log. Honoka
+                # independently reports the display it actually selected.
+                wait_for(lambda text: "display transactions ready kind=framebuffer" in text
+                         or "fb-server] framebuffer mapped" in text)
+                position = len(checked_serial())
+                enter("negoto run -b /alter/linux/debian-gpu g")
+                wait_for(lambda text: re.search(
+                    r'alter/linux\] exit pid=\d+ syscall=\d+ status=1 [^\n]*image="nanami-gpu"',
+                    text[position:]))
+                # A failed command has a different status line. Keep the
+                # original status-zero prompt for the final success check.
+                wait_for(ShellPrompt(logs, capture).ready)
+                screenshot_at(logs / "gpu-refused.png")
+                position = len(checked_serial())
+                if args.debian_desktop:
+                    desktop = Desktop(logs)
+                    desktop.start(enter, wait_for, send, gpu=False)
+                    enter("dpkg --print-architecture && xfce4-session-logout --logout", interval=0.19)
+                    wait_for(lambda _: desktop.difference(desktop.sample(), desktop.native) < .1)
+                    click_at(160, 95)
+                else:
+                    enter("negoto run -b /alter/linux/debian d")
+                    wait_for(lambda text: re.search(r'context prepared pid=\d+ image=(?:sh|dash|bash)\b', text[position:]))
+                    time.sleep(2)
+                    enter("dpkg --print-architecture && exit")
+                prompt.previous = None
+                wait_for(prompt.ready)
+                if "Venus service bound" in checked_serial():
+                    raise RuntimeError("A renderer was selected during the framebuffer control")
+                screenshot_at(logs / "framebuffer-return.png")
+                print(f"PASS GPU profile refused, Debian on framebuffer and shell return (smp={args.smp})")
+                raise SystemExit(0)
+            desktop = None
+            if args.debian_desktop:
+                desktop = Desktop(logs)
+                desktop.start(enter, wait_for, send)
+            else:
+                enter("negoto run -b /alter/linux/debian-gpu d")
+            wait_for(lambda text: re.search(r"alter\.gpu\] Venus service bound session=\d+ capset=[1-9]\d*", text))
+            time.sleep(2)
+            # Only all selected checks succeeding can return to the native
+            # shell. The following native command doesn't exist in Debian.
+            minimum = 4 if args.interactive_sharing else 2
+            command = "nanami-gpu-check --sharing" if args.interactive_sharing else "nanami-gpu-check"
+            if args.interactive_fdinfo:
+                command += " --forwarded"
+                if not desktop:
+                    # This Vulkan client must reach the host and render,
+                    # yet fail the local time check inside the guest.
+                    command = "! nanami-gpu-check --local && " + command
+                    minimum += 1
+            if args.interactive_record:
+                minimum += 1
+                command += " --record"
+            if args.interactive_transfer:
+                minimum += 2
+                command += " --transfer"
+            if args.interactive_timestamp:
+                minimum += 1
+                command += " --timestamp"
+            if args.interactive_timeline:
+                minimum += 1
+                command += " --timeline"
+            if args.interactive_sync:
+                # Only count the two pairs which write pixels. Queue markers
+                # and CPU mappings alone need no render-engine activity.
+                minimum += 4
+                command += " --sync"
+            if args.interactive_profile:
+                command += " --profile"
+            if desktop:
+                if args.interactive_apps:
+                    keys.update({"$": "shift-4", "?": "shift-slash"})
+                    desktop.apps(enter, wait_for, engine)
+                    engine.require_progress("Debian applications", minimum=2)
+                    # Count the subsequent triangles independently. Require
+                    # a successful vkcube exit in the same Xfce shell.
+                    engine = IntelEngine(args.virtio_venus, process.pid)
+                    engine.start()
+                    command = "test $? -eq 0 && " + command
+                if args.interactive_glx:
+                    minimum += 1
+                windows = " --glx" if args.interactive_glx else " --x11"
+                enter(command + windows + " && xfce4-session-logout --logout", interval=0.19)
+                desktop.check(wait_for, engine, click_at, glx=args.interactive_glx)
+            else:
+                enter(command + " && exit")
+            wait_for(lambda _: engine.active_clients() >= minimum)
+            # A queue marker can use the GPU too. Wait for the successful
+            # foreground exit before sending any input to the next program.
+            wait_for(prompt.ready)
+            check_gpu_exits(re.sub(r"\x1b\[[0-9;]*m", "", checked_serial()),
+                            args.interactive_fdinfo and not desktop, final=True)
+            engine.require_progress("Debian interactive", minimum=minimum)
+            screenshot_at(logs / "debian-checks.png")
+            check_compositor()
+            engine = IntelEngine(args.virtio_venus, process.pid)
+            engine.start()
+            position = len(checked_serial())
+            enter("alter --gpu-vulkan")
+            wait_for(lambda text: "native.venus] PASS renderer=" in text[position:])
+            native = venus_identity(checked_serial()[position:], "native", "intel")
+            if not native:
+                raise RuntimeError("Missing native Intel adapter identity")
+            engine.require("native after Debian", native)
+            time.sleep(1)
+            screenshot_at(logs / "native-check.png")
+            print(f"PASS interactive Debian GPU checks and return to the native shell (smp={args.smp})")
+            raise SystemExit(0)
+
+        def check_rendering():
+            if engine:
+                text = checked_serial()
+                for pattern in (r"alter\.gpu\] Venus service bound session=\d+ capset=[1-9]\d*",
+                                r"PASS triangle\+compute backend=venus-intel frames=[1-9]\d*",
+                                r"PASS Zink backend=venus-intel frames=[1-9]\d*"):
+                    if not re.search(pattern, text):
+                        raise RuntimeError(f"Missing Debian renderer evidence {pattern}")
+                if args.debian and "PASS wait before signal points=65 final=8589934657" not in text:
+                    raise RuntimeError("Missing the Debian Vulkan wait-before-signal result")
+                engine.require_progress("Debian", minimum=3)
+                check_compositor()
         if args.kms_network:
             guest += " --kms-network"
         if args.shared_payloads:
@@ -396,10 +701,7 @@ with (logs / "qemu.log").open("w") as diagnostics:
             guest += " --tinycore-process-perf"
         if args.tinycore_startup_perf:
             guest += " --tinycore-startup-perf"
-        keys[" "] = "spc"
-        for character in guest + "\n":
-            send(f"sendkey {keys.get(character, character)} 40")
-            time.sleep(0.25)
+        enter(guest, interval=0.25)
         if args.debian_desktop:
             wait_for(lambda text: re.search(r"DEBIAN-DESKTOP-READY x=\d+ y=\d+", text))
             ready = re.search(r"DEBIAN-DESKTOP-READY x=(\d+) y=(\d+) width=(\d+) height=(\d+)", checked_serial())
@@ -425,24 +727,24 @@ with (logs / "qemu.log").open("w") as diagnostics:
                     time.sleep(0.1)
             assert "DEBIAN-X11-INPUT-PASS" in checked_serial(), "X11 keyboard/pointer challenge failed"
             wait_for(lambda text: "DEBIAN-DESKTOP-APPS-READY panel=true desktop=true terminal=true" in text)
-            click_at(82 + width // 2, 110 + height // 2)
-            keys[">"] = "shift-dot"
-            command = "sh /usr/local/bin/nanami-debian-tools --interactive-install && echo terminal-input-ok > /tmp/debian-desktop-terminal-input-ok\n"
-            if args.debian_process_churn:
-                command = "sh /usr/local/bin/nanami-debian-tools --process-churn && " + command
-            keys["&"] = "shift-7"
-            for character in command:
-                send(f"sendkey {keys.get(character, character)} 40")
-                time.sleep(0.15)
-            wait_for(lambda text: "DEBIAN-TERMINAL-INPUT-PASS" in text)
+            # The guest checked Xfwm's active window. A click at the
+            # desktop centre could select another, overlapping client.
+            profile = "observer" if args.intel_observer else "gpu" if engine else "desktop"
+            mode = "churn" if args.debian_process_churn else "normal"
+            enter(f"sh /usr/local/bin/nanami-debian-tools --terminal {profile} {mode}", interval=0.25)
+            wait_for(lambda text: f"DEBIAN-TERMINAL-INPUT-PASS {profile} {mode}" in text)
             screenshot_at(logs / "debian-desktop-apps.png")
             wait_for(lambda text: "DEBIAN-DESKTOP-PASS xorg=true xfwm=true keyboard=true pointer=true cleanup=true" in text)
+            check_observer()
+            check_rendering()
             if loss_relay is not None:
                 loss_relay.assert_recovered()
             print(f"PASS Debian Xorg/Xfwm, worker spawn, inotify/pidfd, apt, Thunar/settings/About/terminal, keyboard/pointer and cleanup (smp={args.smp})", flush=True)
             raise SystemExit(0)
         if args.debian:
             wait_for(lambda text: "DEBIAN-PASS negoto=true alter-linux=true console=true" in text)
+            check_observer()
+            check_rendering()
             print(f"PASS Debian console through negoto + Alter/Linux (smp={args.smp})", flush=True)
             raise SystemExit(0)
         if args.kms_network:
@@ -798,6 +1100,8 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 (logs / "screenshot-failure.log").write_text(str(screenshot_error) + "\n")
         raise
     finally:
+        if engine:
+            engine.stop()
         process.terminate()
         try:
             process.wait(timeout=5)

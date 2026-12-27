@@ -124,6 +124,9 @@ pub enum LinuxFileKind {
     EvdevMouse,
     Framebuffer,
     Drm,
+    DmaBuf,
+    DrmSync,
+    DrmFence,
     EventFd,
     TimerFd,
     SignalFd,
@@ -357,6 +360,7 @@ pub struct ManagedProcess {
     pub trace_enabled: bool,
     pub diagnostics_enabled: bool,
     pub graphics_enabled: bool,
+    pub render_only: bool,
     pub framebuffer_size: FramebufferSize,
     pub graphics_session: Word,
     pub exited: bool,
@@ -453,6 +457,7 @@ impl ManagedProcess {
         trace_enabled: false,
         diagnostics_enabled: false,
         graphics_enabled: false,
+        render_only: false,
         framebuffer_size: FramebufferSize::DEFAULT,
         graphics_session: 0,
         exited: false,
@@ -508,6 +513,7 @@ impl ManagedProcess {
 
 #[derive(Clone, Copy)]
 pub struct GraphicsSession {
+    pub native_waiter: bool,
     pub console: super::console::Console,
     pub active: bool,
     pub root_pid: Word,
@@ -538,6 +544,7 @@ pub struct GraphicsSession {
 
 impl GraphicsSession {
     pub const EMPTY: Self = Self {
+        native_waiter: false,
         console: super::console::Console::EMPTY,
         active: false,
         root_pid: 0,
@@ -636,6 +643,7 @@ pub struct Runtime {
     pub mouse_head: usize,
     pub mouse_tail: usize,
     pub graphics: [GraphicsSession; ALTER_GRAPHICS_SESSION_MAX],
+    pub(crate) drm_images: crate::personality::linux::drm_surface::Surfaces,
     pub client_shm: Word,
     pub client_shm_size: Word,
     pub loaded_entry: Word,
@@ -771,6 +779,7 @@ impl Runtime {
             mouse_head: 0,
             mouse_tail: 0,
             graphics: [GraphicsSession::EMPTY; ALTER_GRAPHICS_SESSION_MAX],
+            drm_images: Default::default(),
             client_shm: 0,
             client_shm_size: 0,
             loaded_entry: 0,

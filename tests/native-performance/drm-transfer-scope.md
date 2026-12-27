@@ -1,9 +1,10 @@
 # Scoped DRM transfers
 
-The optional `syscall-scope` Alter build records nonoverlapping I/O leaves:
-`drm-clips` imports and validates damage, `drm-surface` attaches the logical
-surface, `drm-copy` resolves source pages and copies pixels, and `drm-publish`
-publishes damage. These nested elapsed intervals include descheduling and
+The optional `syscall-scope` Alter build records nonoverlapping I/O leaves.
+`drm-clips` imports and validates damage. `drm-surface` attaches the
+surface and repairs stale areas in a released image. `drm-copy` resolves
+source pages and copies pixels. `drm-publish` publishes damage and wakes
+the consumer when needed. These nested elapsed intervals include descheduling and
 RPC waits. Never add them to their enclosing syscall or event intervals.
 They do not measure WebKit/Xorg drawing, Honoka composition, or GPU scanout.
 
@@ -31,3 +32,9 @@ The binary syscall packet layout is unchanged; quantities are separate rows.
 All hooks and counters are absent without `syscall-scope`. Keep generated
 reports, screenshots and binaries outside Git. Match packet ownership, epoch,
 clock and validity with the serial rows before interpreting any measurement.
+
+For a per-session count, build Alter/Linux with `NANAMI_KMS_PROFILE=1`
+and collect the `alter.kms` line on session teardown. Commits include
+virtual cursor updates. Wakes count successful notifications. Repair
+bytes cover only image-to-image copies from the latest publication
+into the next writable slot. Source page copies are counted separately.

@@ -1,0 +1,75 @@
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
+@@ -52,6 +52,9 @@
+ #include <processthreadsapi.h>
+ #else
+ #include <sys/syscall.h>
++#if DETECT_OS_FREEBSD
++#include <pthread_np.h>
++#endif
+
+ #include "drm-uapi/drm_fourcc.h"
+ #include "util/libsync.h"
+@@ -626,7 +629,8 @@
+ #if DETECT_OS_ANDROID
+    return gettid();
+ #elif DETECT_OS_FREEBSD
+-   return syscall(SYS_thr_self);
++   /* FreeBSD thr_self takes an output pointer and returns status. */
++   return pthread_getthreadid_np();
+ #elif DETECT_OS_WINDOWS
+    return GetCurrentThreadId();
+ #else
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -3365,6 +3365,13 @@
+
+    u_trace_state_init();
+
++#ifdef NANAMI_STATIC_VENUS
++   /* The FreeBSD static executable links one ICD and has no rtld. */
++   extern PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance, const char *);
++   extern PFN_vkVoidFunction VKAPI_CALL vn_GetDeviceProcAddr(VkDevice, const char *);
++   screen->vk_GetInstanceProcAddr = vk_icdGetInstanceProcAddr;
++   screen->vk_GetDeviceProcAddr = vn_GetDeviceProcAddr;
++#else
+    screen->loader_lib = util_dl_open(VK_LIBNAME);
+    if (!screen->loader_lib) {
+       if (!screen->driver_name_is_inferred)
+@@ -3374,6 +3381,7 @@
+
+    screen->vk_GetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)util_dl_get_proc_address(screen->loader_lib, "vkGetInstanceProcAddr");
+    screen->vk_GetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)util_dl_get_proc_address(screen->loader_lib, "vkGetDeviceProcAddr");
++#endif
+    if (!screen->vk_GetInstanceProcAddr ||
+        !screen->vk_GetDeviceProcAddr) {
+       if (!screen->driver_name_is_inferred)
+--- a/src/egl/drivers/dri2/egl_dri2.c
++++ b/src/egl/drivers/dri2/egl_dri2.c
+@@ -792,6 +792,12 @@
+    }
+
+    int screen_fd = dri2_dpy->swrast_not_kms ? -1 : dri2_dpy->fd_render_gpu;
++#ifdef NANAMI_STATIC_VENUS
++   /* The supervised Venus ICD does not export memory fds. Surfaceless
++    * Kopper can use the Vulkan pipe loader without sharing DRM images. */
++   if (disp->Platform == _EGL_PLATFORM_SURFACELESS && type == DRI_SCREEN_KOPPER)
++      screen_fd = -1;
++#endif
+    dri2_dpy->dri_screen_render_gpu = driCreateNewScreen3(
+       0, screen_fd, dri2_dpy->loader_extensions, type,
+       &dri2_dpy->driver_configs, false, dri2_dpy->multibuffers_available, disp);
+--- a/src/gallium/frontends/dri/kopper.c
++++ b/src/gallium/frontends/dri/kopper.c
+@@ -64,7 +64,11 @@
+       return NULL;
+    }
+
++#ifdef NANAMI_STATIC_VENUS
++   screen->can_share_buffer = screen->fd != -1;
++#else
+    screen->can_share_buffer = true;
++#endif
+
+    bool success;
+ #ifdef HAVE_LIBDRM

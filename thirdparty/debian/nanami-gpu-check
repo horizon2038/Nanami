@@ -1,0 +1,98 @@
+#!/bin/bash
+# Manual checks for the Debian GPU profiles. Leave the selected ICD and
+# Mesa environment intact so the programs verify the application's path.
+set -eu -o pipefail
+window=()
+glx=false
+record=false
+transfer=false
+timestamp=false
+engine=
+sharing=false
+timeline=false
+sync=false
+for arg in "$@"; do
+    case "$arg" in
+        --x11) window=(x11); export NANAMI_CHECK_X11=1 ;;
+        --glx) glx=true; window=(x11); export NANAMI_CHECK_X11=1 ;;
+        --record) record=true ;;
+        --transfer) transfer=true ;;
+        --timestamp) timestamp=true ;;
+        --local|--forwarded)
+            if [[ -n $engine && $engine != "${arg#--}" ]]; then
+                echo 'Select only one GPU accounting source' >&2
+                exit 2
+            fi
+            engine=${arg#--} ;;
+        --sharing) sharing=true ;;
+        --timeline) timeline=true ;;
+        --sync) sync=true ;;
+        --profile) export NANAMI_VENUS_PROFILE=1 ;;
+        *) echo "Usage: nanami-gpu-check [--local|--forwarded] [--x11|--glx] [--record] [--transfer] [--timestamp] [--timeline] [--sharing] [--sync] [--profile]" >&2; exit 2 ;;
+    esac
+done
+
+check_client() {
+    if [[ -n $engine ]]; then
+        NANAMI_CHECK_ENGINE=$engine "$@"
+    else
+        "$@"
+    fi
+}
+
+report=$(mktemp "${TMPDIR:-/tmp}/nanami-gpu.XXXXXXXX")
+printf 'GPU report %s\n' "$report"
+{
+    echo 'Checking Vulkan draw, compute and readback'
+    check_client vk-check venus-intel "${window[@]}"
+    echo 'Checking OpenGL through Zink'
+    check_client gl-check venus-intel "${window[@]}"
+    if "$glx"; then
+        echo 'Checking OpenGL through GLX and Zink'
+        check_client gl-check venus-intel glx
+    fi
+    if "$record"; then
+        echo 'Checking Vulkan command recording, pool reset and readback'
+        check_client vk-check venus-intel record
+    fi
+    if "$transfer"; then
+        echo 'Checking transfers with different numbers of copies in flight'
+        check_client vk-check venus-intel timeline
+        echo 'Checking individual and grouped submissions at the same depth'
+        check_client vk-check venus-intel transfer
+    fi
+    if "$timestamp"; then
+        echo 'Checking Vulkan device timestamps and pixel readback'
+        check_client vk-check venus-intel timestamp
+    fi
+    if "$timeline"; then
+        echo 'Checking Vulkan wait before signal and pixel readback'
+        check_client vk-check venus-intel future
+    fi
+    if "$sharing"; then
+        echo 'Checking CPU mappings shared by two Vulkan clients'
+        vk-check venus-intel external-map
+        echo 'Checking GPU writes to the shared buffer in both directions'
+        check_client vk-check venus-intel external
+    fi
+    if "$sync"; then
+        echo 'Checking pending SYNC_FD fences and semaphore imports between clients'
+        vk-check venus-intel external-queue
+        echo 'Checking shared GPU writes with SYNC_FD semaphores'
+        check_client vk-check venus-intel external-sync
+        echo 'Checking shared GPU writes with pending SYNC_FD fences'
+        check_client vk-check venus-intel external-fence
+    fi
+    echo 'All selected Intel Venus checks passed'
+} 2>&1 | tee "$report"
+if [[ ${NANAMI_VENUS_PROFILE:-0} == 1 ]] && { "$sync" || "$sharing"; }; then
+    # Keep both peers visible together even on a small firmware console.
+    echo 'Sharing times in ns per round'
+    while IFS= read -r line; do
+        case "$line" in
+            'Checking shared GPU writes'*|'Checking GPU writes'*|*roundtrip-mean-ns=*|*'mean ns: '*|'SYNC_FD imports='*)
+                printf '%s\n' "$line" ;;
+        esac
+    done < "$report"
+fi
+printf 'GPU report %s\n' "$report"

@@ -1,5 +1,6 @@
 //! Explicit device provenance, separate from ordinary RAM and COW references.
 use super::*;
+use alloc::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DevicePage {
@@ -14,13 +15,18 @@ pub struct DevicePage {
 pub(super) struct DevicePages {
     by_va: BTreeMap<usize, DevicePage>,
     by_frame: BTreeMap<CapabilityDescriptor, usize>,
+    // Only supervised render windows need descendant tracking. Alpha is
+    // the sole writer. Each mapped or quarantined page keeps a reference
+    // through unmap and cap removal, including on supervisor death.
+    render: BTreeMap<usize, Rc<usize>>,
     low: usize,
     high: usize,
 }
 
 impl DevicePages {
     pub(super) const fn new() -> Self {
-        Self { by_va: BTreeMap::new(), by_frame: BTreeMap::new(), low: usize::MAX, high: 0 }
+        Self { by_va: BTreeMap::new(), by_frame: BTreeMap::new(), render: BTreeMap::new(),
+            low: usize::MAX, high: 0 }
     }
     pub(super) fn get(&self, va: usize) -> Option<DevicePage> {
         if va < self.low || va >= self.high { return None; }
@@ -42,6 +48,7 @@ impl DevicePages {
         if va < self.low || va >= self.high { return; }
         if let Some(page) = self.by_va.remove(&va) {
             self.by_frame.remove(&page.frame);
+            self.render.remove(&va);
             self.low = self.by_va.first_key_value().map_or(usize::MAX, |(&first, _)| first);
             self.high = self.by_va.last_key_value().map_or(0, |(&last, _)| last + 4096);
         }
@@ -58,6 +65,20 @@ impl VmSpace {
         self.device_pages.insert(va, page)
     }
     pub fn device_page(&self, va: usize) -> Option<DevicePage> { self.device_pages.get(va) }
+    pub fn render_loan(&self, va: usize) -> Option<&Rc<usize>> { self.device_pages.render.get(&va) }
+    pub fn record_render_loan(&mut self, va: usize, token: Rc<usize>) -> Result<(), ()> {
+        let page = self.device_page(va).ok_or(())?;
+        if self.render_loan(va).is_some_and(|t| page.view || Rc::strong_count(t) != 1) {
+            return Err(());
+        }
+        self.device_pages.render.insert(va, token);
+        Ok(())
+    }
+    /// Recovery path for a lost device-loan reply. Include incomplete
+    /// copies and uncertain PTEs until their reservations are gone.
+    pub fn has_device_capability(&self, canonical: CapabilityDescriptor) -> bool {
+        self.device_pages.by_va.values().any(|page| page.canonical == canonical)
+    }
     pub fn has_device_pages(&self, start: usize, end: usize) -> bool {
         start < end && start < self.device_pages.high && end > self.device_pages.low
             && self.device_pages.by_va.range(start..end).next().is_some()

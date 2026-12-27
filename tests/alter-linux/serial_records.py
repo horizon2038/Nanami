@@ -1,0 +1,59 @@
+"""Match bounded diagnostic records in the interleaved serial log."""
+import re
+
+# A serial read can end between two digits. A word boundary at the
+# current EOF is not evidence that the last value has arrived.
+DISPLAY_BENCH = re.compile(
+    r"\[ *display\.bench\] samples=[1-9]\d* local-clock=(?:true|false) "
+    r"info-ns=\d+ sleep-ns=[1-9]\d* private-ns=[1-9]\d*(?=\r?\n)")
+
+
+def serial_record(text, record):
+    return serial_record_end(text, record) is not None
+
+
+def serial_record_end(text, record):
+    # Other vCPUs can insert bytes even inside a tag. Match the complete
+    # record in order within a short serial burst, allowing tag padding.
+    # nanami-runtime/debug.rs right-aligns the tag in a 20-byte field.
+    # A compositor child can print its spawn and Linux image records in
+    # the middle of the shell tag, even when preempting a single vCPU.
+    # Keep a bounded search including both intervening records.
+    tag, message = record[1:].split("]", 1)
+    padded = f"[{tag:>20}]{message}"
+    for exact in (record, padded):
+        offset = text.find(exact)
+        if offset >= 0:
+            return offset + len(exact)
+    for start in (m.start() for m in re.finditer(r"\[", text)):
+        end = start + 8 * len(padded)
+        cursor = start
+        for byte in padded:
+            pos = text.find(byte, cursor, end)
+            if pos == -1:
+                break
+            cursor = pos + 1
+        else:
+            return cursor
+    return None
+
+
+def shell_ready(text):
+    if "shell] input-ready" in text:
+        return True
+    # An unordered choice of lines can spell input-ready from "input-init"
+    # followed by e.g. "memory" and "ready". For the interleaved case,
+    # start at the compositor's handoff, after early boot logging.
+    marker = re.search(r"honoka\] (?:initial render done|online)", text)
+    return marker is not None and serial_record(text[marker.end():], "[shell] input-ready")
+
+
+def honoka_ready(text):
+    if "[              honoka] online" in text or "[              honoka] initial render done" in text:
+        return True
+    # The first Venus query can overlap both compositor messages. Require
+    # the whole completion after render start and a separate input handoff.
+    if not shell_ready(text):
+        return False
+    start = serial_record_end(text, "[honoka] initial render start")
+    return start is not None and serial_record(text[start:], "[honoka] initial render done")

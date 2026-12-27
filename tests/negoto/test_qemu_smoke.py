@@ -65,7 +65,7 @@ class LaunchObservationTests(unittest.TestCase):
                 logs = Path(temporary)
                 process = SimpleNamespace(terminate=lambda: events.append("terminate"),
                                           kill=lambda: events.append("kill"), wait=wait)
-                exec(code, dict(process=process, subprocess=subprocess, loss_relay=None,
+                exec(code, dict(process=process, subprocess=subprocess, loss_relay=None, engine=None,
                                 args=SimpleNamespace(app_launch_timeline=True), logs=logs,
                                 files_paint=SimpleNamespace(audit_timeline=audit), json=json))
                 self.assertFalse(json.loads((logs / "app-launch-paint-reference.json").read_text())
@@ -246,7 +246,8 @@ class LaunchObservationTests(unittest.TestCase):
                 return b"PNG IEND\xaeB`\x82"
 
         path = PendingImage()
-        capture = self.runner_function("screenshot_at", time=clock, send=lambda _: None)
+        capture = self.runner_function("screenshot_at", time=clock, send=lambda _: None,
+                                       args=SimpleNamespace(virtio_venus=None, interactive_framebuffer=False))
         begin, end = capture(path)
         self.assertEqual(path.reads, 2)
         self.assertEqual(begin, 0)
@@ -257,9 +258,19 @@ class LaunchObservationTests(unittest.TestCase):
             def exists(self):
                 return False
 
-        capture = self.runner_function("screenshot_at", time=FakeClock(), send=lambda _: None)
+        capture = self.runner_function("screenshot_at", time=FakeClock(), send=lambda _: None,
+                                       args=SimpleNamespace(virtio_venus=None, interactive_framebuffer=False))
         with self.assertRaisesRegex(RuntimeError, "did not finish"):
             capture(MissingImage())
+
+    def test_live_display_screenshot_uses_the_private_vnc_socket(self):
+        for node, framebuffer in (("/dev/dri/renderD128", False), (None, True)):
+            screens = []
+            options = SimpleNamespace(virtio_venus=node, interactive_framebuffer=framebuffer)
+            capture = self.runner_function("screenshot_at", time=FakeClock(), capture=screens.append,
+                                           args=options)
+            capture("xfce.png")
+            self.assertEqual(screens, ["xfce.png"])
 
     def test_timeline_records_actual_capture_and_only_challenges_real_input(self):
         clock, commands, reports, captures = FakeClock(), [], [], []

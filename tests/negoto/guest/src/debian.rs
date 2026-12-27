@@ -1,6 +1,86 @@
 use super::*;
 
+pub fn observer(native: &NativeExec, timer: Word, broadwell: bool, desktop: bool) -> Word {
+    let mode = if broadwell { "--render-bdw" } else { "--render" };
+    let probes = if desktop { "--debian-desktop-probes" } else { "--debian-probes" };
+    let pid = native.spawn("/alter/linux/bin/intel-icd-check", &[mode, probes], None);
+    for _ in 0..1000 {
+        if let Ok(provider) = registry::connect_service_with_pid("intel-icd-test", 29) {
+            assert_eq!(provider, pid);
+            return pid;
+        }
+        timer::timer_service_sleep_milliseconds(timer, 10).unwrap();
+    }
+    panic!("Intel observer did not start");
+}
+
+fn rejected_vulkan(text: &str, broadwell: bool) {
+    assert!(text.lines().any(|line| line == "DEBIAN-REJECT-1"));
+    let identity = if broadwell { "vendor=0x8086 pci=0x1616" } else { "vendor=0x8086 pci=0x3e91" };
+    assert!(text.contains(identity));
+    assert!(text.contains("Pixel 0 expected 0xff00ff00 after compute, got "));
+    assert!(!text.contains("PASS triangle"));
+}
+
+fn rejected_zink(text: &str, windowed: bool) {
+    assert!(text.lines().any(|line| line == "DEBIAN-GL-REJECT-1"));
+    assert!(text.contains("renderer=zink") && text.contains("Venus") && text.contains("Intel"));
+    // Windowed readback is vertically flipped. Pixel 0 then falls on
+    // the triangle boundary and is excluded by verify_readback.
+    let first = usize::from(windowed);
+    assert!(text.contains(&format!("Frame 0 unexpected pixel {first} = ")));
+    assert!(!text.contains("PASS Zink"));
+    nanami_runtime::println!("DEBIAN-OBSERVER-REJECTED no-execution");
+}
+
+pub fn negative(console: &Console, timer: Word, broadwell: bool) {
+    console.send(b"VN_PERF=no_fence_feedback,no_semaphore_feedback vk-check venus-intel external-abandon; printf 'DEBIAN-MAP-%d\\nEND-MAP\\n' \"$?\"\n");
+    let output = console.collect_until(b"END-MAP\r\n", timer);
+    let text = String::from_utf8_lossy(&output);
+    nanami_runtime::println!("[debian.map] {}", text);
+    assert!(text.contains("DEBIAN-MAP-0\r\n"));
+    assert!(text.contains("PASS cross-process DMA-BUF CPU mappings and SYNC_FD queue completion"));
+    assert!(text.contains("PASS abandoned pending fence reported EIO and peer queue remained usable"));
+    assert_eq!(text.matches("SYNC_FD pending fences=4 binary semaphore imports=4").count(), 2);
+    // The observer intentionally never writes GPU fence feedback. Query
+    // the renderer's fence state so the pixel test can inspect the result.
+    console.send(b"VN_PERF=no_fence_feedback,no_semaphore_feedback vk-check venus-intel future; printf 'DEBIAN-REJECT-%d\\nEND-OBSERVER\\n' \"$?\"\n");
+    let output = console.collect_until(b"END-OBSERVER\r\n", timer);
+    let text = String::from_utf8_lossy(&output);
+    nanami_runtime::println!("[debian.observer] {}", text);
+    assert!(text.contains("fence pending before host signal"));
+    rejected_vulkan(&text, broadwell);
+    // Zink also uses timeline semaphore feedback. This no-execution
+    // endpoint cannot run the command that writes the timeline value.
+    console.send(b"VN_PERF=no_fence_feedback,no_semaphore_feedback gl-check venus-intel; printf 'DEBIAN-GL-REJECT-%d\\nEND-ZINK\\n' \"$?\"\n");
+    let output = console.collect_until(b"END-ZINK\r\n", timer);
+    let text = String::from_utf8_lossy(&output);
+    nanami_runtime::println!("[debian.observer] {}", text);
+    rejected_zink(&text, false);
+}
+
+pub fn render(console: &Console, timer: Word) {
+    // Require real draw, compute, pixel verification and a normal client
+    // exit. The host checks the new Intel engine clients separately.
+    for (command, done, marker) in [
+        ("vk-check venus-intel && printf 'DEBIAN-VK-OK\\n'\n", "DEBIAN-VK-OK\r\n",
+         "PASS triangle+compute backend=venus-intel"),
+        ("gl-check venus-intel && printf 'DEBIAN-GL-OK\\n'\n", "DEBIAN-GL-OK\r\n",
+         "PASS Zink backend=venus-intel"),
+        ("vk-check venus-intel future && printf 'DEBIAN-FUTURE-OK\\n'\n", "DEBIAN-FUTURE-OK\r\n",
+         "PASS wait before signal points=65 final=8589934657"),
+    ] {
+        console.send(command.as_bytes());
+        let output = console.collect_until(done.as_bytes(), timer);
+        nanami_runtime::println!("[debian.gpu] {}", String::from_utf8_lossy(&output));
+        assert!(output.windows(marker.len()).any(|part| part == marker.as_bytes()), "missing Intel backend");
+    }
+}
+
 fn diagnostics(console: &Console, files: &files::Files) {
+    if let Ok(bytes) = files.read("/alter/linux/debian/rootfs/tmp/debian-gpu.log") {
+        nanami_runtime::println!("[debian.gpu] {}", String::from_utf8_lossy(&bytes));
+    }
     if let Ok(bytes) = files.read("/alter/linux/debian/rootfs/tmp/debian-allocation.log") {
         nanami_runtime::println!("[debian.allocation] {}", String::from_utf8_lossy(&bytes));
     }
@@ -32,9 +112,13 @@ fn diagnostics(console: &Console, files: &files::Files) {
     }
 }
 
-pub fn desktop(client: &Client, files: &files::Files, timer: Word) {
+pub fn desktop(client: &Client, files: &files::Files, timer: Word, gpu: bool, monitor: Option<bool>) {
+    let graphics = gpu || monitor.is_some();
     let console = Console::connect();
     let root = "/alter/linux/debian/rootfs/tmp/";
+    if graphics {
+        let _ = files.remove(&format!("{root}debian-gpu.log"));
+    }
     for name in [
         "geometry",
         "ready",
@@ -42,16 +126,17 @@ pub fn desktop(client: &Client, files: &files::Files, timer: Word) {
         "x11-input-ok",
         "spawn-ok",
         "terminal-ok",
-        "terminal-input-ok",
+        "terminal-result",
     ] {
         let _ = files.remove(&format!("{root}debian-desktop-{name}"));
     }
     let native = NativeExec::connect();
+    let test = monitor.map(|bdw| (observer(&native, timer, bdw, true), bdw));
     let pid = native.spawn_cli(
         &[
             "create",
             "--bundle",
-            "/alter/linux/debian-desktop",
+            if graphics { "/alter/linux/debian-desktop-gpu" } else { "/alter/linux/debian-desktop" },
             "--resolution",
             "1280x720",
             "debian-desktop-test",
@@ -123,6 +208,11 @@ pub fn desktop(client: &Client, files: &files::Files, timer: Word) {
         }
         if turn % 100 == 99 {
             diagnostics(&console, files);
+            if files.read(&format!("{root}debian-desktop-probe-stage"))
+                .is_ok_and(|bytes| bytes == b"apps-failed\n")
+            {
+                panic!("Xfce clients did not start or xfce4-terminal did not become active");
+            }
         }
         timer::timer_service_sleep_milliseconds(timer, 100).unwrap();
     }
@@ -130,32 +220,60 @@ pub fn desktop(client: &Client, files: &files::Files, timer: Word) {
         input,
         "X11 input or Xfce application checks failed; see desktop.clients"
     );
-    nanami_runtime::println!("DEBIAN-DESKTOP-APPS-READY panel=true desktop=true terminal=true thunar=true settings=true about=true");
-    let mut terminal_input = false;
+    nanami_runtime::println!("DEBIAN-DESKTOP-APPS-READY panel=true desktop=true terminal=true thunar=true settings=true about=true active=terminal");
+    let profile = if test.is_some() { "observer" } else if gpu { "gpu" } else { "desktop" };
+    let mut terminal_input = None;
     for turn in 0..1800 {
-        if files
-            .read(&format!("{root}debian-desktop-terminal-input-ok"))
-            .is_ok_and(|bytes| bytes == b"terminal-input-ok\n")
-        {
-            terminal_input = true;
-            break;
+        if let Ok(bytes) = files.read(&format!("{root}debian-desktop-terminal-result")) {
+            if bytes.ends_with(b"\n") {
+                let result = String::from_utf8_lossy(&bytes);
+                nanami_runtime::println!("[debian.terminal] {}", result);
+                terminal_input = ["normal", "churn"].into_iter()
+                    .find(|mode| result == format!("{profile} {mode} 0\n"));
+                break;
+            }
         }
         if turn % 200 == 199 {
             diagnostics(&console, files);
         }
         timer::timer_service_sleep_milliseconds(timer, 100).unwrap();
     }
-    assert!(
-        terminal_input,
-        "typed command did not execute in xfce4-terminal"
-    );
-    nanami_runtime::println!("DEBIAN-TERMINAL-INPUT-PASS");
+    if graphics {
+        let output = files.read(&format!("{root}debian-gpu.log"))
+            .expect("xfce4-terminal did not produce a GPU report");
+        let text = String::from_utf8_lossy(&output);
+        nanami_runtime::println!("[debian.gpu] {}", text);
+        let (vulkan, zink) = text.split_once("DEBIAN-EGL-BEGIN\n").expect("missing EGL check");
+        let (egl, glx) = zink.split_once("DEBIAN-GLX-BEGIN\n").expect("missing GLX check");
+        if let Some((_, broadwell)) = test {
+            assert!(vulkan.contains("PASS cross-process DMA-BUF CPU mappings"));
+            rejected_vulkan(vulkan, broadwell);
+            rejected_zink(egl, true);
+            rejected_zink(glx, true);
+        } else {
+            assert!(vulkan.contains("PASS triangle+compute backend=venus-intel"));
+            for output in [egl, glx] {
+                assert!(output.contains("PASS Zink backend=venus-intel"));
+            }
+            for output in [vulkan, egl, glx] {
+                assert!(output.contains("X11 window pixels checked=65280 mismatches=0 black=0"));
+            }
+        }
+    }
+    let mode = terminal_input.expect("xfce4-terminal command failed or did not execute");
+    nanami_runtime::println!("DEBIAN-TERMINAL-INPUT-PASS {} {}", profile, mode);
     timer::timer_service_sleep_milliseconds(timer, 3000).unwrap();
     client
         .call(json!({"operation": "kill", "id": "debian-desktop-test", "signal": 9}))
         .unwrap();
     client.stopped("debian-desktop-test", timer);
     client.command("delete", "debian-desktop-test").unwrap();
+    // Stopping the leader need not close its descendants' files.
+    // DELETE_CONTEXT drains Xorg's and the desktop's resident clients.
+    // Check the final device-wide memory count only after that step.
+    if let Some((pid, _)) = test {
+        native.wait(pid, timer);
+    }
     assert!(client.command("state", "debian-desktop-test").is_err());
     nanami_runtime::println!(
         "DEBIAN-DESKTOP-PASS xorg=true xfwm=true keyboard=true pointer=true cleanup=true"

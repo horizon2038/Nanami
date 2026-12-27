@@ -1,0 +1,296 @@
+//! Display transactions using the capability already selected for Honoka.
+use super::{request, Layout, Rect, RequestError, Surface, Word};
+pub use nanami_uapi::gfx::display::transaction::*;
+
+/// Request a mode-sized surface with scanout-capable backing. This is
+/// independent of support for accelerating drawing or copying.
+pub fn create_scanout(port: Word, layout: Layout, accelerated: Word) -> Result<Surface, RequestError> {
+    super::allocate(port, layout, accelerated, CREATE_SCANOUT)
+}
+
+pub fn info(port: Word) -> Result<DisplayInfo, RequestError> {
+    let (a, b) = request(port, GET_DISPLAY_INFO, [VERSION, 0, 0, 0], 2)?;
+    DisplayInfo::decode(a, b).ok_or(RequestError::Protocol)
+}
+
+/// The display owns this plane independently of the primary. The image
+/// stays fixed until hide. Only coordinates cross IPC on pointer motion.
+pub struct Cursor(Surface);
+
+impl Cursor {
+    pub fn show(
+        port: Word,
+        x: u32,
+        y: u32,
+        mut pixel: impl FnMut(Word, Word) -> u32,
+    ) -> Result<Self, RequestError> {
+        let layout = Layout::new(CURSOR_SIDE, CURSOR_SIDE, CURSOR_SIDE * 4)
+            .ok_or(RequestError::InvalidArgument)?;
+        let cursor = Self(super::allocate(port, layout, 0, CREATE_CURSOR)?);
+        let result = cursor.position(TEST_CURSOR, x, y).and_then(|()| {
+            for row in 0..CURSOR_SIDE {
+                for col in 0..CURSOR_SIDE {
+                    // SAFETY: the cursor allocation spans all 64 rows and
+                    // has not been submitted to the display controller yet.
+                    unsafe {
+                        (cursor.0.address as *mut u32)
+                            .add(row * CURSOR_SIDE + col)
+                            .write(pixel(col, row));
+                    }
+                }
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            cursor.position(SET_CURSOR, x, y)
+        });
+        if let Err(error) = result {
+            cursor.hide()?;
+            return Err(error);
+        }
+        Ok(cursor)
+    }
+
+    fn position(&self, code: Word, x: u32, y: u32) -> Result<(), RequestError> {
+        let pos = x as Word | ((y as Word) << 32);
+        if request(self.0.port, code, [self.0.id, pos, 0, 0], 3)? != (0, 0) {
+            return Err(RequestError::Protocol);
+        }
+        Ok(())
+    }
+
+    pub fn move_to(&self, x: u32, y: u32) -> Result<(), RequestError> {
+        self.position(MOVE_CURSOR, x, y)
+    }
+
+    pub fn hide(self) -> Result<(), RequestError> {
+        super::destroy(&self.0)
+    }
+}
+
+/// Counter of the active display pipe, unrelated to commit serials.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VBlankEvent {
+    pub sequence: u32,
+}
+
+pub fn vblank(port: Word) -> Result<VBlankEvent, RequestError> {
+    let (sequence, reserved) = request(port, WAIT_VBLANK, [VERSION, 0, 0, 0], 2)?;
+    if sequence > u32::MAX as Word || reserved != 0 {
+        return Err(RequestError::Protocol);
+    }
+    Ok(VBlankEvent {
+        sequence: sequence as u32,
+    })
+}
+
+/// Complete immediately if a frame elapsed since the caller's sample.
+/// Otherwise park outside the display service. The caller supplies the
+/// sleeping primitive and a limit so a stopped pipe cannot stall it.
+/// Samples must be on the same pipe and less than 2^31 frames apart.
+pub fn wait_vblank(
+    port: Word,
+    after: VBlankEvent,
+    mut sleeps: usize,
+    mut park: impl FnMut() -> Result<(), RequestError>,
+) -> Result<Option<VBlankEvent>, RequestError> {
+    loop {
+        let current = vblank(port)?;
+        match current.sequence.wrapping_sub(after.sequence) {
+            0 if sleeps == 0 => return Ok(None),
+            0 => {
+                sleeps -= 1;
+                park()?;
+            }
+            1..=0x7fff_ffff => return Ok(Some(current)),
+            _ => return Err(RequestError::Protocol),
+        }
+    }
+}
+
+pub fn mode(port: Word, index: u32) -> Result<Option<Mode>, RequestError> {
+    let (a, b) = request(port, ENUMERATE_MODES, [index as Word, 0, 0, 0], 2)?;
+    if (a, b) == (0, 0) {
+        return Ok(None);
+    }
+    Mode::decode(a, b).map(Some).ok_or(RequestError::Protocol)
+}
+
+pub fn format(port: Word, index: u32) -> Result<Option<(u32, u64)>, RequestError> {
+    let (a, b) = request(port, GET_SUPPORTED_FORMATS, [index as Word, 0, 0, 0], 2)?;
+    if (a, b) == (0, 0) {
+        return Ok(None);
+    }
+    if a == 0 || a > u32::MAX as Word {
+        return Err(RequestError::Protocol);
+    }
+    Ok(Some((a as u32, b as u64)))
+}
+
+pub struct Image {
+    port: Word,
+    id: Word,
+    layout: Layout,
+    max_damage: usize,
+    pub kind: u8,
+    pub features: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PresentResult {
+    pub presented: u64,
+    pub released: u64,
+}
+
+impl Image {
+    pub fn import(surface: &Surface) -> Result<Self, RequestError> {
+        let port = surface.port;
+        let info = info(port)?;
+        let mode = mode(port, 0)?.ok_or(RequestError::Unsupported)?;
+        let layout = surface.layout;
+        if mode.width as Word != layout.width
+            || mode.height as Word != layout.height
+            || mode.stride_bytes as Word != layout.stride
+            || format(port, 0)? != Some((XRGB8888, LINEAR))
+        {
+            return Err(RequestError::Unsupported);
+        }
+        let (id, reserved) = request(
+            port,
+            IMPORT_IMAGE,
+            [surface.id, XRGB8888 as Word, LINEAR as Word, 0],
+            5,
+        )?;
+        if id == 0 || reserved != 0 {
+            return Err(RequestError::Protocol);
+        }
+        Ok(Self {
+            port,
+            id,
+            layout,
+            max_damage: info.max_damage as usize,
+            kind: info.kind,
+            features: info.features,
+        })
+    }
+
+    pub fn max_damage(&self) -> usize {
+        self.max_damage
+    }
+
+    fn submit(&self, code: Word, damage: &[Rect]) -> Result<(Word, Word), RequestError> {
+        if damage.is_empty() || damage.len() > self.max_damage {
+            return Err(RequestError::InvalidArgument);
+        }
+        let mut args = [self.id, 0, 0, 0];
+        for (field, rect) in args[1..].iter_mut().zip(damage) {
+            *field = rect
+                .packed(self.layout)
+                .ok_or(RequestError::InvalidArgument)?;
+        }
+        request(self.port, code, args, 5)
+    }
+
+    pub fn test_commit(&self, damage: &[Rect]) -> Result<(), RequestError> {
+        if self.submit(TEST_COMMIT, damage)? != (0, 0) {
+            return Err(RequestError::Protocol);
+        }
+        Ok(())
+    }
+
+    pub fn commit(&self, damage: &[Rect]) -> Result<PresentResult, RequestError> {
+        let (presented, released) = self.submit(COMMIT, damage)?;
+        if presented == 0 || released != presented {
+            return Err(RequestError::Protocol);
+        }
+        Ok(PresentResult {
+            presented: presented as u64,
+            released: released as u64,
+        })
+    }
+
+    /// Check support and lease without changing the displayed image.
+    pub fn test_scanout(&self) -> Result<(), RequestError> {
+        if request(self.port, TEST_SCANOUT, [self.id, 0, 0, 0], 2)? != (0, 0) {
+            return Err(RequestError::Protocol);
+        }
+        Ok(())
+    }
+
+    /// Validate the requested primary plane and timing without programming
+    /// the link. The driver rechecks both at commit.
+    pub fn test_modeset(&self, mode: Mode) -> Result<(), RequestError> {
+        let (size, timing) = mode.words();
+        if request(self.port, TEST_MODESET, [self.id, size, timing, VERSION], 5)? != (0, 0) {
+            return Err(RequestError::Protocol);
+        }
+        Ok(())
+    }
+
+    /// The requesting display owner accepts a blank interval. A missing
+    /// acknowledgement pins both images, as for a direct page flip.
+    pub fn modeset_scanout(&self, mode: Mode) -> Result<PresentResult, RequestError> {
+        let (size, timing) = mode.words();
+        let reply = request(self.port, MODESET_SCANOUT, [self.id, size, timing, VERSION], 5)?;
+        Self::direct_result(reply)
+    }
+
+    /// Present the entire image without copying. The caller must keep
+    /// every CPU alias immutable until a subsequent result releases this
+    /// point, or release() succeeds. Zero means no previous direct reader.
+    /// On transport loss, keep both images pinned and stop writing.
+    pub fn scanout(&self) -> Result<PresentResult, RequestError> {
+        self.scanout_writes(&[])
+    }
+
+    /// The nonempty list must cover every CPU write to this allocation
+    /// since its previous latch, including repairs from other buffers.
+    /// With no hint, the provider synchronizes the entire image.
+    pub fn scanout_writes(&self, writes: &[Rect]) -> Result<PresentResult, RequestError> {
+        Self::direct_result(self.submit_scanout(SCANOUT, writes)?)
+    }
+
+    /// Park outside a combined display/render service. The sleep is only
+    /// a hint. Even if the caller cannot park, always request proof of the
+    /// latch. Do not retry an uncertain queue request via SCANOUT.
+    pub fn scanout_with_wait(
+        &self, writes: &[Rect], park: impl FnOnce(Word),
+    ) -> Result<PresentResult, RequestError> {
+        if self.features & QUEUED_SCANOUT == 0 {
+            return self.scanout_writes(writes);
+        }
+        let (point, delay) = self.submit_scanout(QUEUE_SCANOUT, writes)?;
+        if point == 0 || delay > MAX_SCANOUT_WAIT_MS {
+            return Err(RequestError::Protocol);
+        }
+        if delay != 0 {
+            park(delay);
+        }
+        let result = request(self.port, WAIT_SCANOUT, [self.id, point, 0, 0], 3)?;
+        if result.0 != point {
+            return Err(RequestError::Protocol);
+        }
+        Self::direct_result(result)
+    }
+
+    fn submit_scanout(&self, code: Word, writes: &[Rect]) -> Result<(Word, Word), RequestError> {
+        if writes.is_empty() {
+            request(self.port, code, [self.id, 0, 0, 0], 2)
+        } else {
+            self.submit(code, writes)
+        }
+    }
+
+    fn direct_result((presented, released): (Word, Word)) -> Result<PresentResult, RequestError> {
+        if presented == 0 || released >= presented {
+            return Err(RequestError::Protocol);
+        }
+        Ok(PresentResult {
+            presented: presented as u64,
+            released: released as u64,
+        })
+    }
+
+    pub fn release(self) -> Result<(), RequestError> {
+        request(self.port, RELEASE_IMAGE, [self.id, 0, 0, 0], 2)?;
+        Ok(())
+    }
+}

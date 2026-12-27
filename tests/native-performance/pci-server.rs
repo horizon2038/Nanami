@@ -46,6 +46,11 @@ mod config;
 mod names;
 #[path = "../../nanami/servers/uapi/src/pci.rs"]
 pub mod pci;
+#[path = "../../nanami/servers/core-services/pci-server/src/dmar.rs"]
+mod dmar;
+#[path = "pci/dmar.rs"]
+mod remapping_tests;
+pub use remapping_tests::request_mmio;
 #[path = "../../nanami/servers/libs/nanami-client/src/registry/startup.rs"]
 mod startup;
 pub mod registry {
@@ -72,6 +77,11 @@ pub fn call_port(
     _: Word,
     words: u8,
 ) -> Result<(Word, Word, Word), RequestError> {
+    if code == pci::PCI_REQUEST_REMAPPING {
+        assert_eq!((words, index, field, offset), (2, 0x200, 0, 0));
+        let (value, reserved) = BAD_REPLY.with(|reply| reply.get()).unwrap();
+        return Ok((0, value, reserved));
+    }
     assert_eq!((code, words), (pci::PCI_REQUEST_NAME, 4));
     if let Some((length, chunk)) = BAD_REPLY.with(|reply| reply.get()) {
         return Ok((0, length, chunk));

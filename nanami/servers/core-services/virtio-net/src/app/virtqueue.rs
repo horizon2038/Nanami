@@ -35,6 +35,17 @@ pub(super) fn total_queue_bytes(queue_size: u16) -> usize {
     used_offset(queue_size) + (2 + 2 + q * core::mem::size_of::<VirtqUsedElem>() + 2)
 }
 
+/// Legacy PCI fixes the RX and TX ring sizes independently. The device
+/// takes page frame numbers even when the used rings end mid-page.
+pub(super) fn queue_offsets(rx: u16, tx: u16) -> Option<(usize, usize)> {
+    if [rx, tx].iter().any(|n| *n < 2 || !n.is_power_of_two()) {
+        return None;
+    }
+    let second = align_up(total_queue_bytes(rx), VIRTIO_QUEUE_ALIGN);
+    let end = second + align_up(total_queue_bytes(tx), VIRTIO_QUEUE_ALIGN);
+    Some((second, end))
+}
+
 pub(super) unsafe fn desc_ptr(base: *mut u8) -> *mut VirtqDesc {
     base as *mut VirtqDesc
 }

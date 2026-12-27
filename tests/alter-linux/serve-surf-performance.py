@@ -21,6 +21,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         content_type = "text/html; charset=utf-8"
         if self.path == "/page":
             body = pathlib.Path(__file__).with_name("surf-performance.html").read_bytes()
+        elif self.path in ("/interactive", "/page2"):
+            body = pathlib.Path(__file__).with_name("surf-interactive.html").read_bytes()
+        elif self.path.startswith("/interactive-event?event="):
+            content_type = "text/plain"
+            body = b"ok"
         elif self.path in ("/latency", "/latency/second"):
             body = pathlib.Path(__file__).with_name("surf-latency.html").read_bytes()
         elif self.path == "/workers":

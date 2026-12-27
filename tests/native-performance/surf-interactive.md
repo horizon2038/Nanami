@@ -12,6 +12,21 @@ The observer uses the guest's existing X11/XTest libraries and checks:
 - PageDown and a gold marker, then PageUp and the initial blue marker.
 - A real link click, second HTTP request and purple navigation marker.
 
+Start `python3 tests/alter-linux/serve-surf-performance.py` on the KVM
+host. Build the observer as described [below](#debian-startup-and-page-latency)
+and run `./surf-interactive http://10.0.2.2:18086/interactive` in Xfce.
+The host serves the second page at `/page2` and logs the JavaScript
+acknowledgements under `/interactive-event`. Require all seven
+`x11-pixels=pass` stages and `SURF-INTERACTIVE-STATUS=0`. An event
+acknowledgement alone cannot establish that the page was painted.
+
+At `5b462ee0`, the seven stages passed with both a display-only VirtIO
+device and Intel ANV through VirtIO Venus. Both trials used Debian
+trixie, Surf 2.1+git20250419-1, WebKitGTK 2.54.5, four KVM vCPUs,
+4 GiB of RAM and a 1920×1080 Xfce screen. The server recorded the
+complete input value and the link request. The trials overlapped
+other host work and only establish functionality.
+
 GTK's unmapped group leader is not the application window. Stock Surf's
 configuration/security indicators remain enabled: the exact document title
 must be the suffix of the actual title. The pointer moves off the link after
@@ -23,9 +38,9 @@ framebuffer screenshot; that controller terminates and reaps its snapshot VM.
 Observation subscribes to root/child creation, mapping, reparenting and
 property changes before launching Surf, and rejects an existing visible Surf
 window. A bounded one-second discovery fallback covers subscription races.
-Stage-title queries follow WM_NAME events (with a one-second fallback), rather
-than unconditional20-ms queries. Only a matching title awaiting its expected
-pixels uses20-ms pixel polling. Pending Xlib events are drained before waiting
+Stage-title queries follow WM_NAME events with a one-second fallback.
+Only a matching title awaiting its expected pixels uses 20-ms pixel
+polling. Pending Xlib events are drained before waiting
 on the connection, including events queued by a synchronous query. Query and
 discovery-visit counts are reported separately from the functional gates.
 

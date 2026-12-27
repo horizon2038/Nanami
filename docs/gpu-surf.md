@@ -136,7 +136,16 @@ accepted ID 197. On four vCPUs it rejected ID 168 twice and ID 208
 once, then accepted ID 208. In both runs Zink reported one allocation
 failure and the observer returned 0.
 
+With just one rejection on four vCPUs, the retry of ID 168 succeeded.
+Both pages painted and Zink logged no allocation error.
+
 ## Persistent memory pressure
+
+With the 56 MiB limit and four vCPUs, the same ICD received six
+rejections in pairs for IDs 136, 137 and 138 on memory types 0, 1 and 2.
+Each pair produced one allocation error in Zink. WebKit continued
+on the same context, and the observer verified both pages. This test
+distinguishes a recoverable failure from a successful allocation.
 
 The Debian console [negative control](gpu-linux-kvm.md#private-intel-memory-sharing-on-debian)
 caps the resident Intel pool at 128 MiB and runs

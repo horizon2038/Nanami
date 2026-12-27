@@ -76,9 +76,15 @@ pub enum VirtualNode {
     DevPci,
     ProcFdInfo,
     ProcFdInfoEntry,
+    ProcSys,
+    ProcSysFs,
+    ProcInotify,
+    ProcInotifyWatches,
+    ProcInotifyInstances,
+    ProcInotifyEvents,
 }
 
-pub const PROC_ROOT_ENTRIES: Word = 8;
+pub const PROC_ROOT_ENTRIES: Word = 9;
 
 impl VirtualNode {
     pub const fn id(self) -> Word {
@@ -158,6 +164,12 @@ impl VirtualNode {
             69 => Some(Self::DevPci),
             70 => Some(Self::ProcFdInfo),
             71 => Some(Self::ProcFdInfoEntry),
+            72 => Some(Self::ProcSys),
+            73 => Some(Self::ProcSysFs),
+            74 => Some(Self::ProcInotify),
+            75 => Some(Self::ProcInotifyWatches),
+            76 => Some(Self::ProcInotifyInstances),
+            77 => Some(Self::ProcInotifyEvents),
             _ => None,
         }
     }
@@ -194,6 +206,9 @@ impl VirtualNode {
                 | Self::SysDrmPlatform
                 | Self::SysDrmNodes
                 | Self::Proc
+                | Self::ProcSys
+                | Self::ProcSysFs
+                | Self::ProcInotify
                 | Self::ProcSelf
                 | Self::ProcProcess
                 | Self::ProcTask
@@ -223,6 +238,9 @@ impl VirtualNode {
                 | Self::ProcMounts
                 | Self::ProcMountInfo
                 | Self::ProcSystemStat
+                | Self::ProcInotifyWatches
+                | Self::ProcInotifyInstances
+                | Self::ProcInotifyEvents
                 | Self::ProcNetArp
                 | Self::ProcStat
                 | Self::ProcStatus
@@ -322,6 +340,12 @@ pub fn lookup(path: &[u8], graphics_enabled: bool) -> Option<VirtualNode> {
         b"/proc/version" => Some(VirtualNode::ProcVersion),
         b"/proc/cpuinfo" => Some(VirtualNode::ProcCpuInfo),
         b"/proc/stat" => Some(VirtualNode::ProcSystemStat),
+        b"/proc/sys" => Some(VirtualNode::ProcSys),
+        b"/proc/sys/fs" => Some(VirtualNode::ProcSysFs),
+        b"/proc/sys/fs/inotify" => Some(VirtualNode::ProcInotify),
+        b"/proc/sys/fs/inotify/max_user_watches" => Some(VirtualNode::ProcInotifyWatches),
+        b"/proc/sys/fs/inotify/max_user_instances" => Some(VirtualNode::ProcInotifyInstances),
+        b"/proc/sys/fs/inotify/max_queued_events" => Some(VirtualNode::ProcInotifyEvents),
         b"/proc/meminfo" => Some(VirtualNode::ProcMemInfo),
         b"/proc/self/mountinfo" => Some(VirtualNode::ProcMountInfo),
         b"/proc/mounts" | b"/proc/self/mounts" => Some(VirtualNode::ProcMounts),
@@ -429,6 +453,15 @@ pub fn directory_entry(
             },
             6 => DirectoryEntry { name: b"mounts", node: VirtualNode::ProcMounts },
             7 => DirectoryEntry { name: b"stat", node: VirtualNode::ProcSystemStat },
+            8 => DirectoryEntry { name: b"sys", node: VirtualNode::ProcSys },
+            _ => return None,
+        },
+        VirtualNode::ProcSys if index == 0 => DirectoryEntry { name: b"fs", node: VirtualNode::ProcSysFs },
+        VirtualNode::ProcSysFs if index == 0 => DirectoryEntry { name: b"inotify", node: VirtualNode::ProcInotify },
+        VirtualNode::ProcInotify => match index {
+            0 => DirectoryEntry { name: b"max_user_watches", node: VirtualNode::ProcInotifyWatches },
+            1 => DirectoryEntry { name: b"max_user_instances", node: VirtualNode::ProcInotifyInstances },
+            2 => DirectoryEntry { name: b"max_queued_events", node: VirtualNode::ProcInotifyEvents },
             _ => return None,
         },
         VirtualNode::ProcSelf => match index {

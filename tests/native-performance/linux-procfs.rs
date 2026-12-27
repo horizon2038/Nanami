@@ -1,6 +1,12 @@
 //! Production procfs lookup, enumeration and Linux text formats; only IPC is mocked.
 #![allow(dead_code)]
 extern crate self as nanami_runtime;
+extern crate self as nanami_client;
+#[path = "../../nanami/servers/uapi/src/vfs.rs"]
+mod vfs;
+mod inotify {
+    pub const PENDING_LIMIT: usize = 37;
+}
 use std::cell::RefCell;
 thread_local! {
     static PROCESS_QUERIES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
@@ -123,8 +129,50 @@ fn system_stat_lists_native_cpus_without_fabricating_cpu_time_and_is_enumerated(
         }));
     }
 }
+
+#[test]
+fn inotify_directories_and_limits_match_the_provider_and_support_short_reads() {
+    let mut runtime = Runtime::new();
+    let mut directory = VirtualNode::Proc;
+    let mut path = String::from("/proc");
+    for name in ["sys", "fs", "inotify"] {
+        path.push('/');
+        path.push_str(name);
+        let node = virtual_fs::lookup(path.as_bytes(), false).unwrap();
+        assert!(node.is_directory());
+        assert!((0..virtual_fs::PROC_ROOT_ENTRIES).any(|index| {
+            virtual_fs::directory_entry(directory, index, false)
+                .is_some_and(|e| e.name == name.as_bytes() && e.node == node)
+        }));
+        directory = node;
+    }
+    for (index, (name, limit)) in [
+        ("max_user_watches", vfs::watch::WATCH_LIMIT),
+        ("max_user_instances", state::poll_objects::OBJECT_LIMIT),
+        ("max_queued_events", inotify::PENDING_LIMIT),
+    ].into_iter().enumerate() {
+        let entry = virtual_fs::directory_entry(directory, index, false).unwrap();
+        assert_eq!(entry.name, name.as_bytes());
+        let node = virtual_fs::lookup(format!("{path}/{name}").as_bytes(), false).unwrap();
+        assert!(node.is_regular_file() && entry.node == node);
+        let expected = format!("{limit}\n");
+        for (offset, byte) in expected.bytes().enumerate() {
+            let mut buf = [0];
+            assert_eq!(procfs::read(&mut runtime, 9, node.id(), offset, &mut buf), Ok(1));
+            assert_eq!(buf[0], byte);
+        }
+        for offset in [expected.len(), usize::MAX] {
+            assert_eq!(procfs::read(&mut runtime, 9, node.id(), offset, &mut [0; 8]), Ok(0));
+        }
+    }
+    assert!(virtual_fs::directory_entry(directory, 3, false).is_none());
+}
+
 mod state {
     pub use super::Process as ManagedProcess;
+    pub mod poll_objects {
+        pub const OBJECT_LIMIT: usize = 123;
+    }
     pub mod pty {
         pub const TERMINAL_TAG: usize = 1 << 63;
     }

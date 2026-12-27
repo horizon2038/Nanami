@@ -218,8 +218,8 @@ Other edge-triggered providers, exclusive
 watches and nested epoll are explicitly rejected. `ppoll`, `pselect6`, and `epoll_pwait`
 temporarily install the supplied signal mask while parked and restore it on
 completion or signal delivery.
-Interest sets are bounded by the 256-descriptor guest limit; Alter holds at most
-256 counter/timer/signal/memory/inotify/pidfd/epoll/ring objects in total and allocates storage only on use.
+Interest sets are bounded by the 65,536-descriptor guest limit. Alter holds at most
+2,048 counter/timer/signal/memory/inotify/pidfd/epoll/ring objects in total and allocates storage only on use.
 
 ### File monitoring
 
@@ -232,6 +232,10 @@ queue overflow and final-close cleanup use the same open description.
 ACCESS is explicitly unsupported because cached file reads bypass the provider;
 it is not accepted with silently missing events. The shared native queue has
 63 usable entries, and each Linux instance retains a bounded 64-event queue.
+The read-only files under `/proc/sys/fs/inotify` expose the filesystem's
+4,096-watch ceiling (`max_user_watches`), Alter's shared object ceiling
+(`max_user_instances`) and the per-instance queue size (`max_queued_events`).
+Other clients may consume watches and object slots before these limits.
 Renaming onto an existing file replaces its directory entry while open handles
 and shared mappings retain the old inode until their last reference closes.
 

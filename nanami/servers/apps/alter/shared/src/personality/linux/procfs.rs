@@ -417,6 +417,19 @@ pub(super) fn read(
         crate::arch::write_cpu_info(&mut text, cores).map_err(|_| EIO)?;
         return Ok(text.used);
     }
+    // The current single-user guest shares native watches and poll slots
+    // with other clients. Report the ceilings even as free counts change.
+    let limit = match node {
+        VirtualNode::ProcInotifyWatches => Some(nanami_client::vfs::watch::WATCH_LIMIT),
+        VirtualNode::ProcInotifyInstances => Some(crate::state::poll_objects::OBJECT_LIMIT),
+        VirtualNode::ProcInotifyEvents => Some(super::inotify::PENDING_LIMIT),
+        _ => None,
+    };
+    if let Some(limit) = limit {
+        let mut text = Window { bytes: out, skip: offset, used: 0 };
+        writeln!(text, "{limit}").map_err(|_| EIO)?;
+        return Ok(text.used);
+    }
     if node == VirtualNode::ProcMaps {
         let process = visible(runtime, caller, subject).ok_or(ENOENT)?;
         return maps(runtime, process, offset, out);

@@ -4,6 +4,8 @@ use crate::state::poll_objects::{Inotify, Object};
 use alloc::collections::{BTreeSet, VecDeque};
 use nanami_client::vfs::{self, watch::*};
 
+pub(super) const PENDING_LIMIT: usize = 64;
+
 fn object(runtime: &Runtime, id: Word) -> Result<&Inotify, i32> {
     match runtime.poll_objects.get(id) {
         Some(Object::Inotify(value)) => Ok(value),
@@ -140,7 +142,6 @@ pub(super) fn drain(runtime: &mut Runtime) {
                 event.cookie,
                 name,
             );
-            const PENDING_LIMIT: usize = 64;
             if object.events.len() >= PENDING_LIMIT {
                 object.events.pop_back();
                 object.events.push_back(packet(u32::MAX, OVERFLOW, 0, &[]));

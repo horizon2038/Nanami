@@ -168,6 +168,8 @@ fn read_contents(
         || node == VirtualNode::ProcUptime
         || node == VirtualNode::ProcSystemStat
         || node == VirtualNode::ProcCpuInfo
+        || matches!(node, VirtualNode::ProcInotifyWatches | VirtualNode::ProcInotifyInstances
+            | VirtualNode::ProcInotifyEvents)
     {
         let amount = if let Some(result) = super::procfs::try_read_current_shm(
             runtime, pid, resource, offset, len,

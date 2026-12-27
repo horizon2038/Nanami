@@ -218,7 +218,6 @@ pub(super) fn handle(runtime: &mut Ext2Runtime, request: ServiceRequest) -> (Wor
             }
             return Ok((watch.cookie as Word, 0));
         }
-        const WATCH_LIMIT: usize = 4096;
         if state.watches.len() >= WATCH_LIMIT {
             return Err(Error::NoSpace);
         }

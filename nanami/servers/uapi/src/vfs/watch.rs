@@ -8,6 +8,8 @@ pub const ADD: Word = 0x9126;
 pub const REMOVE: Word = 0x9127;
 pub const NOTIFICATION: Word = 1 << 46;
 pub const CAPACITY: usize = 64;
+/// Maximum active watches shared by all clients of the filesystem.
+pub const WATCH_LIMIT: usize = 4096;
 pub const BYTES: Word = 32 * 1024;
 pub const ACCESS: u32 = 1;
 pub const MODIFY: u32 = 2;

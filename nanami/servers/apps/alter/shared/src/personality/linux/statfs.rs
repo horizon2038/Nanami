@@ -19,6 +19,12 @@ fn node_stats(node: VirtualNode) -> FilesystemStats {
         | VirtualNode::SysClassGraphics => 0x62656572,
         VirtualNode::DevPts | VirtualNode::DevPtmx => 0x1cd1,
         VirtualNode::Proc
+        | VirtualNode::ProcSys
+        | VirtualNode::ProcSysFs
+        | VirtualNode::ProcInotify
+        | VirtualNode::ProcInotifyWatches
+        | VirtualNode::ProcInotifyInstances
+        | VirtualNode::ProcInotifyEvents
         | VirtualNode::ProcSelf
         | VirtualNode::ProcSelfExe
         | VirtualNode::ProcVersion

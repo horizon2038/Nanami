@@ -1633,6 +1633,15 @@ guest data. QEMU uses snapshot disks. For the complete host suite, use
 `cargo test --manifest-path tests/native-performance/Cargo.toml -- --test-threads=1`;
 the heap fixtures share mock allocation state between tests.
 
+## Large thread groups
+
+Build `thread-burst.c` with `cc -O2 -Wall -Wextra -Werror -pthread` and run
+the executable in a Debian console with one and four vCPUs. Expect
+`THREAD-BURST-PASS` in isolated and UtD modes. Each of two rounds keeps
+272 pthreads alive, forks, execs and waits for `/bin/true`, then wakes
+and joins the group. This crosses both the 192-entry flat PCB range and
+the 256th task, checks distinct thread IDs and reuses the freed slots.
+
 ## Thread CPU clock
 
 Build `thread-clock.c` with `cc -O2 -Wall -Wextra -Werror -pthread`.
@@ -1700,6 +1709,16 @@ also check that `glXGetSyncValuesOML failed` does not recur with the
 Zink profile. Missing system D-Bus, udev and OOM score adjustment still
 produced warnings. This page test does not establish sandbox support,
 profile persistence or GPU acceleration for every layer.
+
+To test a burst of threads in a real browser, use the same isolated
+setup with `/workers` in place of `/latency` and run
+`./chromium-interactive --workers Chromium`. For the Surf test above,
+use `./chromium-interactive --workers surf`. Use one unobstructed window
+at 100% zoom on a 1920×1080 X11 screen. The observer checks the completion
+title and samples the visible colors of tiles 3 and 4, then sends
+`WM_DELETE_WINDOW`. Require `WORKERS-X11-PASS`, the server's
+`GET /workers/done` and a clean browser exit. Before the extended task
+table, Chromium could report `pthread_create` failures on this page.
 
 ## time(2), clock_nanosleep and ncurses regression (2026-10-15)
 

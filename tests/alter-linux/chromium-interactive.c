@@ -1,4 +1,4 @@
-/* Inspect a stock Chromium window on the local surf-latency.html fixture.
+/* Inspect Chromium on /latency, or Chromium or Surf on /workers.
  * No browser switches are added here. Use a disposable, single-window profile.
  * XTest exercises X11 input and does not test Honoka pointer delivery. */
 #include <X11/Xlib.h>
@@ -17,7 +17,8 @@ static int ignore_gone_window(Display *display, XErrorEvent *event) {
     _exit(2);
 }
 
-static Window find_window(Display *d, Window parent, Atom title, const char *stage, int depth) {
+static Window find_window(Display *d, Window parent, Atom title, const char *app,
+                          const char *stage, int depth) {
     Window root, owner, *children, found = None;
     unsigned count;
     if (!depth || !XQueryTree(d, parent, &root, &owner, &children, &count)) return None;
@@ -32,13 +33,13 @@ static Window find_window(Display *d, Window parent, Atom title, const char *sta
             format == 8 && name && strstr((char *)name, stage)) {
             XClassHint hint = {0};
             if (XGetClassHint(d, child, &hint)) {
-                if (hint.res_class && !strcasecmp(hint.res_class, "Chromium")) found = child;
+                if (hint.res_class && !strcasecmp(hint.res_class, app)) found = child;
                 XFree(hint.res_name);
                 XFree(hint.res_class);
             }
         }
         if (name) XFree(name);
-        if (found == None) found = find_window(d, child, title, stage, depth - 1);
+        if (found == None) found = find_window(d, child, title, app, stage, depth - 1);
     }
     if (children) XFree(children);
     return found;
@@ -72,10 +73,62 @@ static int square(Display *d, Window window, unsigned long rgb, int *x, int *y) 
     return found;
 }
 
-int main(void) {
-    Display *d = XOpenDisplay(NULL);
-    if (!d) return 1;
-    XSetErrorHandler(ignore_gone_window);
+/* After the final scroll in surf-workers.html, tiles 3 and 4 are visible
+ * in both browsers. Read the screen to catch a blank or obscured page,
+ * even when the JS completion callback and the window title succeeded. */
+static int worker_tiles(Display *d, Window w) {
+    Window child;
+    XWindowAttributes a;
+    int x, y;
+    if (!XGetWindowAttributes(d, w, &a) || a.map_state != IsViewable ||
+        a.width < 700 || a.height < 500 ||
+        !XTranslateCoordinates(d, w, a.root, a.width / 2 - 130, 0, &x, &y, &child) ||
+        x < 0 || x >= WidthOfScreen(a.screen) || y < 0 || y + a.height > HeightOfScreen(a.screen))
+        return 0;
+    XImage *image = XGetImage(d, a.root, x, y, 1, a.height, AllPlanes, ZPixmap);
+    if (!image) return 0;
+    int third = 0, fourth = 0;
+    for (int row = 0; row < a.height; ++row) {
+        unsigned long color = XGetPixel(image, 0, row) & 0xffffff;
+        if (color == 0xcddf68) ++third;
+        if (third >= 80 && color == 0x9fdf68) ++fourth;
+    }
+    XDestroyImage(image);
+    return fourth >= 80;
+}
+
+static int close_window(Display *d, Window window) {
+    XEvent close = {0};
+    close.xclient.type = ClientMessage;
+    close.xclient.window = window;
+    close.xclient.message_type = XInternAtom(d, "WM_PROTOCOLS", False);
+    close.xclient.format = 32;
+    close.xclient.data.l[0] = XInternAtom(d, "WM_DELETE_WINDOW", False);
+    close.xclient.data.l[1] = CurrentTime;
+    return XSendEvent(d, window, False, NoEventMask, &close);
+}
+
+static int workers(Display *d, const char *app) {
+    Window root = DefaultRootWindow(d);
+    Atom title = XInternAtom(d, "_NET_WM_NAME", False);
+    for (int i = 0; i < 240; ++i) {
+        Window w = find_window(d, root, title, app, "Workers complete", 5);
+        if (w != None && worker_tiles(d, w)) {
+            if (!close_window(d, w)) return 5;
+            puts("WORKERS-X11-PASS");
+            return 0;
+        }
+        if (find_window(d, root, title, app, "Workers failed", 5)) {
+            fprintf(stderr, "%s reported a worker failure\n", app);
+            return 6;
+        }
+        usleep(500000);
+    }
+    fprintf(stderr, "Timed out waiting for %s to paint the worker tiles\n", app);
+    return 3;
+}
+
+static int navigation(Display *d) {
     const char *stages[] = {"Nanami-Interactive-Ready", "Nanami-Navigation"};
     const unsigned long colors[] = {0x1256a1, 0x6d46a5};
     Window root = DefaultRootWindow(d), window = None;
@@ -85,7 +138,7 @@ int main(void) {
         struct timespec start, now;
         clock_gettime(CLOCK_MONOTONIC, &start);
         for (;;) {
-            Window candidate = find_window(d, root, title, stages[page], 5);
+            Window candidate = find_window(d, root, title, "Chromium", stages[page], 5);
             if (candidate != None && (!page || candidate == window) &&
                 square(d, candidate, colors[page], &x, &y)) {
                 window = candidate;
@@ -107,15 +160,21 @@ int main(void) {
             !XTestFakeButtonEvent(d, 1, False, 0)) return 4;
         XSync(d, False);
     }
-    XEvent close = {0};
-    close.xclient.type = ClientMessage;
-    close.xclient.window = window;
-    close.xclient.message_type = XInternAtom(d, "WM_PROTOCOLS", False);
-    close.xclient.format = 32;
-    close.xclient.data.l[0] = XInternAtom(d, "WM_DELETE_WINDOW", False);
-    close.xclient.data.l[1] = CurrentTime;
-    if (!XSendEvent(d, window, False, NoEventMask, &close)) return 5;
-    XCloseDisplay(d);
+    if (!close_window(d, window)) return 5;
     puts("CHROMIUM-INTERACTIVE-PASS");
     return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 1 && (argc != 3 || strcmp(argv[1], "--workers") ||
+        (strcasecmp(argv[2], "Chromium") && strcasecmp(argv[2], "surf")))) {
+        fprintf(stderr, "usage: %s [--workers Chromium|surf]\n", argv[0]);
+        return 2;
+    }
+    Display *d = XOpenDisplay(NULL);
+    if (!d) return 1;
+    XSetErrorHandler(ignore_gone_window);
+    int result = argc == 3 ? workers(d, argv[2]) : navigation(d);
+    XCloseDisplay(d);
+    return result;
 }

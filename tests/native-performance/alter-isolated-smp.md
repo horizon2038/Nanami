@@ -571,6 +571,29 @@ broadcast on four vCPUs ranged from 22.811–23.422 µs before and
 | Broadcast, 4 workers | 17.105 | 17.193 | 22.971 | 25.114 |
 | Broadcast, 16 workers | 14.998 | 15.152 | 17.653 | 17.795 |
 
+### When vCPUs share host cores
+
+One additional four-vCPU boot of `6c6e475d` ran the unmodified
+[`thread-clock-bursts`](../alter-linux/thread-clock-bursts.c) ten times
+per placement in the order below. Each entry in the first column is the
+host core assigned to the corresponding QEMU vCPU thread, from 0 to 3.
+Process and monotonic times are medians per invocation. The last column
+sums the increase in runnable wait time in the four host threads'
+`/proc/<pid>/task/<tid>/schedstat` over the entire group of ten.
+
+| Host cores | Passed | Process time (ms) | Wall time (ms) | Host wait for ten runs (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| 0, 1, 2, 3 | 10/10 | 237.5 | 227.7 | 320 |
+| 0, 1, 2, 2 | 4/10 | 280.3 | 219.2 | 715 |
+| 0, 0, 1, 1 | 5/10 | 310.7 | 215.3 | 1,105 |
+| 0, 1, 2, 3 | 10/10 | 235.9 | 226.1 | 264 |
+
+Alter sees a runnable guest thread even while the host deschedules its
+vCPU. The estimates can include this delay. The host statistics cover
+other guest work too, so subtracting that total from the process clock
+would be incorrect. Pin each vCPU to its own idle core when reproducing
+the clock bounds. The test keeps the same bounds under contention.
+
 ## Reproduction
 
 The host was a four-core Intel N150 without SMT running Linux

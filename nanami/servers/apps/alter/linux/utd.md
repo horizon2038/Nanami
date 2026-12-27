@@ -1,7 +1,10 @@
 # Under the Desk Linux dispatch
 
-The guest and its receiver run with the same page-table root. Both kinds of
-receiver start in the same assembly entry. The last 128 bytes of the RX page
+In UtD mode the guest and its receiver use the same page-table root.
+The isolated mode described in the [Alter overview](../README.md) can
+also serve repeated identity queries, using a separate address space
+with no guest mappings. Both modes start in the same assembly entry.
+The last 128 bytes of the RX page
 are reserved for the thread snapshot. For a private VM the controller
 derives this snapshot from the values it already admitted for the Rust
 dispatcher. For a shared VM it records the calling thread's TID and TGID
@@ -215,13 +218,14 @@ The AArch64 table includes placeholders for calls absent from its ABI.
 | Local | `getpid` `gettid` | A shared VM uses per-thread snapshots of both IDs. A sole leader uses its own PID for both. |
 | Local | `getuid` `getgid` `geteuid` `getegid` | Snapshot only values already confirmed by the same immutable POSIX session. Cold fields return to Alter. |
 | Local | `getgroups` | Valid counts return zero supplementary groups. Invalid counts take the normal error path. |
-| Local | `sched_get_priority_min` `sched_get_priority_max` `sched_getscheduler` | Use common policy limits and the current task's normal scheduler. Queries for other tasks require lookup. |
+| Local | `sched_get_priority_min` `sched_get_priority_max` | Return the fixed bounds for a recognized policy. |
 | Local | `brk` | Only a query for an already established break. Allocation and changes require the VM owner. |
 | Local | `fcntl` | Only F_GETFD on a captured private descriptor. Open-description flags and locks remain live. |
 | Local | `fstat` | One captured private FD with fixed metadata. Live provider metadata, dynamic sizes and unverified output go to the controller. |
 | Local | `read` `write` | A read from /dev/zero may directly initialize a verified output range. EOF from /dev/null and discard writes to /dev/null or /dev/zero require no payload access. All other paths retain their normal ownership, offset and blocking semantics. |
 | Local | `getppid` `getpgrp` | Revoke affected receivers before adoption, setpgid or setsid changes these values. |
 | Controller | `getpgid` `getsid` `getpriority` `getrusage` `sysinfo` | Consult live tasks and accounting state. |
+| Controller | `getcpu` `get_mempolicy` | Read the task's current placement or validate a live address. Check each supplied destination before copying out the CPU, node, policy or mask. |
 | Local | `getresuid` `getresgid` `uname` `sched_getparam` `sched_getaffinity` | Check every destination in the admitted writable page before any store. IDs and the effective CPU mask must be cached. Scheduling queries are for self only. Affinity writes one word. |
 | Controller | `getrlimit` `capget` | Results need checked guest writes. Retain mapping, permission and COW checks even for fixed output. |
 | Controller | `time` `clock_gettime` `clock_getres` `gettimeofday` `getitimer` `timer_gettime` `timer_getoverrun` `timerfd_gettime` | Retain the existing vDSO and authoritative timer state. Syscall output may fault. |
@@ -230,6 +234,7 @@ The AArch64 table includes placeholders for calls absent from its ABI.
 | Controller | `pread64` `pwrite64` `sendfile` `lseek` `getdents64` | Keep I/O submission, partial transfers, shared file positions and append ordering together. |
 | Controller | `open` `openat` `creat` `close` `close_range` `dup` `dup2` `dup3` `pipe` `pipe2` `memfd_create` `pidfd_open` | Allocate or retire descriptions, observe shared descriptor tables and release locks. |
 | Controller | `stat` `lstat` `statx` `getxattr` `lgetxattr` `fgetxattr` `newfstatat` `statfs` `fstatfs` `access` `faccessat` `faccessat2` `getcwd` `readlink` `readlinkat` `name_to_handle_at` `open_by_handle_at` | Resolve identities and permissions under a live root. ABI encoding could move after a provider reply. |
+| Controller | `setxattr` `lsetxattr` `fsetxattr` `listxattr` `llistxattr` `flistxattr` `removexattr` `lremovexattr` `fremovexattr` | Validate arguments and the path or descriptor before reporting the filesystem's extended attribute support. |
 | Controller | `mkdir` `mkdirat` `rmdir` `rename` `renameat` `symlink` `symlinkat` `link` `linkat` `unlink` `unlinkat` `mknod` `mknodat` `chdir` `fchdir` `umask` | Namespace mutations or shared filesystem context require ordered publication. |
 | Controller | `chown` `lchown` `fchown` `fchownat` `chmod` `fchmod` `fchmodat` `fchmodat2` `utimes` `utimensat` `futimesat` | Authorize and update inode metadata once. |
 | Controller | `fsync` `fdatasync` `sync` `syncfs` `sync_file_range` `fallocate` `ftruncate` `fadvise64` `flock` | Provider state, durability, grants or lock ownership must survive cancellation. |
@@ -241,6 +246,7 @@ The AArch64 table includes placeholders for calls absent from its ABI.
 | Controller | `clone` `clone3` `fork` `vfork` `execve` `exit` `exit_group` `wait4` `waitid` | Process identity, peer lifetimes, image replacement and reaping must remain serialized. |
 | Controller | `setuid` `setgid` `setresuid` `setresgid` `setfsuid` `setfsgid` `setgroups` `capset` `setpgid` `setsid` `setrlimit` `prlimit64` `prctl` `seccomp` `arch_prctl` | Keep policy, privilege errors, target lookup and hardware context changes in one owner. |
 | Controller | `sched_setaffinity` | Check the target session and detach any active receiver. Alpha intersects the requested set with the allowed CPUs and moves the stopped task when necessary. |
+| Controller | `sched_getattr` `sched_setattr` `sched_getscheduler` | Resolve the target and handle the versioned structure, nice value and reset-on-fork state together. Even self queries can observe a changed reset flag. |
 | Controller | `sched_setparam` `sched_setscheduler` `sched_yield` `setpriority` `futex` `rseq` `set_tid_address` `set_robust_list` `get_robust_list` | Scheduling, wait queues, task-lifetime pointers and unsupported operations retain controller semantics. |
 | Controller | `kill` `tkill` `tgkill` `pidfd_send_signal` `rt_sigaction` `rt_sigpending` `rt_sigprocmask` `rt_sigqueueinfo` `rt_sigreturn` `rt_sigsuspend` `rt_sigtimedwait` `sigaltstack` `signalfd` `signalfd4` `pause` | Signal selection, masks, restart and saved frames depend on live task state. |
 | Controller | `alarm` `setitimer` `timer_create` `timer_delete` `timer_settime` `timerfd_create` `timerfd_settime` `nanosleep` `clock_nanosleep` | Arm, cancel and wake through the common timer and park protocol. |

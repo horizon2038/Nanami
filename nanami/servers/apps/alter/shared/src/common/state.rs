@@ -3,6 +3,8 @@ mod clients;
 #[path = "state/cpu_time.rs"]
 mod cpu_time;
 pub(crate) use cpu_time::native_priority;
+#[path = "state/write_streams.rs"]
+mod write_streams;
 #[path = "state/descriptors.rs"]
 mod descriptors;
 #[path = "state/pipe.rs"]
@@ -678,10 +680,9 @@ pub struct Runtime {
     pub fresh_page_support: core::cell::Cell<Option<bool>>,
     pub large_fault_support: core::cell::Cell<Option<bool>>,
     pub anonymous_run_support: core::cell::Cell<Option<bool>>,
-    pub anonymous_write_tip: core::cell::Cell<Option<(Word, Word)>>,
+    pub anonymous_writes: write_streams::WriteStreams,
     // Advisory only. Each entry names a VM group, cluster and recent writes.
     pub anonymous_write_history: [core::cell::Cell<(Word, Word, u64)>; 64],
-    pub declined_anonymous_run: core::cell::Cell<Option<(Word, Word)>>,
     pub trapped_faults: Word,
     // False for the normal non-strace case. Once enabled it remains true so
     // hot syscall paths can skip all trace-related process-table scans.
@@ -814,9 +815,8 @@ impl Runtime {
             fresh_page_support: core::cell::Cell::new(None),
             large_fault_support: core::cell::Cell::new(None),
             anonymous_run_support: core::cell::Cell::new(None),
-            anonymous_write_tip: core::cell::Cell::new(None),
+            anonymous_writes: write_streams::WriteStreams::new(),
             anonymous_write_history: [const { core::cell::Cell::new((0, 0, 0)) }; 64],
-            declined_anonymous_run: core::cell::Cell::new(None),
             trapped_faults: 0,
             trace_ever_enabled: false,
             #[cfg(all(target_arch = "x86_64", target_os = "none"))]

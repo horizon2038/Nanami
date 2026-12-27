@@ -55,7 +55,7 @@ pub(crate) fn try_large_fault(
         reply.map(|accepted| accepted.then_some(true)).map_err(|_| EFAULT)
     }).unwrap_or(Some(false));
     if write && result == Some(true) {
-        runtime.anonymous_write_tip.set(Some((runtime.vm_group(pid), page)));
+        runtime.anonymous_writes.record(pid, runtime.vm_group(pid), page, false);
     }
     result
 }

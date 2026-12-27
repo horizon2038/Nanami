@@ -2476,6 +2476,22 @@ read before the first pair of adjacent loads, then checks data after another
 pipe read and a child's private writes. The starting offsets include a pair
 that crosses a 64-page window and the last two pages of the mapping.
 
+Build `anonymous-parallel.c` with
+`cc -O2 -Wall -Wextra -Werror -pthread -static -no-pie anonymous-parallel.c -o anonymous-parallel`.
+Run it on a 4 KiB page system. Each worker has a separate 2 MiB slice
+of the same fresh private anonymous mapping. A timed interval includes
+two barriers and one byte written per selected page. It excludes mapping,
+unmapping and verification. The main thread checks all markers, the zeros
+on skipped pages and the last byte of every page. Require
+`ANONYMOUS-PARALLEL-PASS`.
+
+Each row discards a warm-up, then reports the median and range of nine
+intervals in nanoseconds. The first two rows use increasing addresses.
+In the third, two of the four writers walk backwards. The last row
+touches one page in sixteen. The program measures the cost of the first
+writes, including synchronization. It does not measure streaming memory
+bandwidth.
+
 ## Debian desktop memory and socket timings
 
 Build `desktop-ipc.c` with `cc -O2 -Wall -Wextra -Werror -o desktop-ipc desktop-ipc.c`.

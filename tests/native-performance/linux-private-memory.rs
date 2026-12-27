@@ -3,6 +3,8 @@
 extern crate alloc;
 extern crate self as a9n_abi;
 extern crate self as nanami_runtime;
+#[path = "../../nanami/servers/apps/alter/shared/src/common/state/write_streams.rs"]
+mod write_streams;
 use std::cell::{Cell, RefCell};
 use std::alloc::{GlobalAlloc, Layout, System};
 thread_local! {
@@ -127,9 +129,8 @@ struct Runtime {
     readonly_mapping: state::ReadonlyOrigins,
     anonymous_fault_support: Cell<u8>,
     anonymous_run_support: core::cell::Cell<Option<bool>>,
-    anonymous_write_tip: core::cell::Cell<Option<(Word, Word)>>,
+    anonymous_writes: write_streams::WriteStreams,
     anonymous_write_history: [core::cell::Cell<(Word, Word, u64)>; 64],
-    declined_anonymous_run: core::cell::Cell<Option<(Word, Word)>>,
     managed: Vec<Process>,
     current_fault_pid: Word,
 }
@@ -312,9 +313,8 @@ fn setup() -> Runtime {
         readonly_mapping: state::ReadonlyOrigins::new(),
         anonymous_fault_support: Cell::new(0),
         anonymous_run_support: core::cell::Cell::new(None),
-        anonymous_write_tip: core::cell::Cell::new(None),
+        anonymous_writes: write_streams::WriteStreams::new(),
         anonymous_write_history: [const { Cell::new((0, 0, 0)) }; 64],
-        declined_anonymous_run: core::cell::Cell::new(None),
         current_fault_pid: 1,
         managed: (1..=8)
             .map(|pid| Process {
@@ -1481,8 +1481,49 @@ fn adjacent_write_misses_use_one_stopped_vm_request_in_either_direction() {
         assert!(private_repaired(&runtime, 1, fault, 6));
         calls(&[Call::Suspend(102), Call::Suspend(103), Call::Invalidate,
             Call::Run(fault, last), Call::Resume(103), Call::Resume(102)]);
-        assert_eq!(runtime.anonymous_write_tip.get(), Some((1, last)));
+        assert_eq!(runtime.anonymous_writes.get(1, 1).map(|tip| tip.page), Some(last));
     }
+}
+
+#[test]
+fn interleaved_writers_keep_independent_directions_and_declines() {
+    if !cfg!(target_arch = "x86_64") || option_env!("NANAMI_FUSED_ANONYMOUS_FAULT") == Some("0") {
+        return;
+    }
+    let mut runtime = anonymous_fault_fixture();
+    runtime.managed[0].mappings.1[0].size = 0x40000;
+    runtime.managed[1].mappings.1.push(Mapping {
+        base: 0x12000, size: 0x40000, prot: 3, anonymous: true,
+    });
+    BACKEND.with_borrow_mut(|b| b.fused_supported = true);
+    for (pid, page, decline, operation) in [
+        (1, 0x12000, false, Call::Fused),
+        (2, 0x31000, false, Call::Fused),
+        (1, 0x13000, true, Call::Run(0x13000, 0x1a000)),
+        (2, 0x30000, false, Call::Run(0x30000, 0x29000)),
+        (1, 0x14000, false, Call::Fused),
+        (2, 0x28000, false, Call::Run(0x28000, 0x21000)),
+    ] {
+        runtime.current_fault_pid = pid;
+        BACKEND.with_borrow_mut(|b| {
+            b.decline_run = decline;
+            b.calls.clear();
+        });
+        assert!(private_repaired(&runtime, pid, page, 6));
+        let peer = 100 + (3 - pid);
+        calls(&[Call::Suspend(peer), Call::Suspend(103), Call::Invalidate,
+            operation, Call::Resume(103), Call::Resume(peer)]);
+    }
+}
+
+#[test]
+fn colliding_writers_cannot_borrow_each_others_tip() {
+    let streams = write_streams::WriteStreams::new();
+    streams.record(1, 1, 0x12000, true);
+    streams.record(17, 1, 0x13000, false);
+    assert!(streams.get(1, 1).is_none());
+    assert!(streams.get(17, 2).is_none());
+    assert!(!streams.get(17, 1).unwrap().declined_for(0x14000));
 }
 
 #[test]
@@ -1493,11 +1534,11 @@ fn run_hints_never_override_mapping_identity_or_replay_a_failed_operation() {
     for kind in 0..5 {
         let mut runtime = anonymous_fault_fixture();
         runtime.managed[0].mappings.1[0].size = 0x10000;
-        runtime.anonymous_write_tip.set(Some((1, 0x12000)));
+        runtime.anonymous_writes.record(1, 1, 0x12000, false);
         BACKEND.with_borrow_mut(|b| b.fused_supported = true);
         match kind {
             0 => runtime.anonymous_run_support.set(Some(false)),
-            1 => runtime.anonymous_write_tip.set(Some((2, 0x12000))),
+            1 => runtime.anonymous_writes.record(1, 2, 0x12000, false),
             2 | 3 => runtime.managed[0].mappings.1.push(Mapping {
                 base: 0x16000, size: 4096, anonymous: kind == 2, prot: if kind == 2 { 1 } else { 3 },
             }),
@@ -1533,7 +1574,7 @@ fn a_declined_run_suppresses_only_speculation_in_the_current_window() {
         assert!(private_repaired(&runtime, 1, page, 6));
         calls(&[Call::Suspend(102), Call::Suspend(103), Call::Invalidate,
             expected, Call::Resume(103), Call::Resume(102)]);
-        assert_eq!(runtime.anonymous_write_tip.get(), Some((1, page)));
+        assert_eq!(runtime.anonymous_writes.get(1, 1).map(|tip| tip.page), Some(page));
     }
 }
 
@@ -1570,7 +1611,7 @@ fn unrelated_or_superseded_write_history_cannot_suppress_faults() {
         let mut runtime = anonymous_fault_fixture();
         runtime.managed[0].mappings.1[0].size = 1 << 21;
         BACKEND.with_borrow_mut(|b| b.fused_supported = true);
-        runtime.anonymous_write_tip.set(Some((1, 0x40000)));
+        runtime.anonymous_writes.record(1, 1, 0x40000, false);
         runtime.anonymous_write_history[1].set((group, base, history));
         assert!(private_repaired(&runtime, 1, 0x41000, 6));
         calls(&[Call::Suspend(102), Call::Suspend(103), Call::Invalidate,

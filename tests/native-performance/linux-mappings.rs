@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 extern crate alloc;
 extern crate self as nanami_runtime;
+#[path = "../../nanami/servers/apps/alter/shared/src/common/state/write_streams.rs"]
+mod write_streams;
 pub type Word = usize;
 const LINUX_STACK_TOP: Word = nanami_uapi::alter::LINUX_STACK_TOP;
 const LINUX_STACK_BYTES: Word = nanami_uapi::alter::LINUX_STACK_BYTES;
@@ -542,7 +544,7 @@ struct Runtime {
     read_window: read_window::ReadWindow,
     zero_tail_support: Cell<Option<bool>>,
     fresh_page_support: Cell<Option<bool>>,
-    anonymous_write_tip: Cell<Option<(Word, Word)>>,
+    anonymous_writes: write_streams::WriteStreams,
 }
 impl Runtime {
     fn file_io_mapping_changed(&mut self, _: Word, _: Word, _: Word, _: Word) {}
@@ -560,7 +562,7 @@ impl Runtime {
             read_window: read_window::ReadWindow::new(),
             zero_tail_support: Cell::new(None),
             fresh_page_support: Cell::new(None),
-            anonymous_write_tip: Cell::new(None),
+            anonymous_writes: write_streams::WriteStreams::new(),
         }
     }
     fn vm_group(&self, pid: Word) -> Word { self.managed_process(pid).unwrap().vm_group }
@@ -2024,7 +2026,7 @@ fn large_first_touch_only_retries_a_proven_decline_and_discards_stale_hints() {
         assert_eq!(try_large_fault(&r, 1, N + 4123, 6), expected);
         assert_eq!(try_large_fault(&r, 2, N + 4096, 4), None);
         assert_eq!(LARGE_CALLS.get(), 1);
-        assert_eq!(r.anonymous_write_tip.get(), (reply == Ok(true)).then_some((1, N + 4096)));
+        assert_eq!(r.anonymous_writes.get(1, 1).map(|tip| tip.page), (reply == Ok(true)).then_some(N + 4096));
         assert!(!STACK_QUIESCED.get());
         assert!(r.remove_mapping(1, 3 * N, N));
         assert!(r.add_anonymous_mapping(1, 3 * N, N, 3));
@@ -2082,7 +2084,7 @@ fn adjacent_reads_consume_the_tail_once_even_on_uncertain_replies() {
         assert_eq!(try_large_fault(&r, 1, N + 4123, 4), None);
         assert_eq!(SINGLE_CALLS.get(), 1);
         assert_eq!(LARGE_CALLS.get(), 1);
-        assert_eq!(r.anonymous_write_tip.get(), None);
+        assert_eq!(r.anonymous_writes.get(1, 1).map(|tip| tip.page), None);
         assert!(!STACK_QUIESCED.get());
         EXPECTED_INVALIDATION.set(N);
         EXPECT_WRITE.set(false);
@@ -2140,7 +2142,7 @@ fn isolated_reads_only_request_fresh_pages_with_current_rw_access_and_a_live_hin
     }
     assert_eq!(SINGLE_PROBES.get(), 1);
     assert_eq!(SINGLE_CALLS.get(), 3);
-    assert_eq!(r.anonymous_write_tip.get(), None);
+    assert_eq!(r.anonymous_writes.get(1, 1).map(|tip| tip.page), None);
 
     table.remember_first_touch(N, 2*N);
     STACK_QUIESCE_FAIL.set(true);

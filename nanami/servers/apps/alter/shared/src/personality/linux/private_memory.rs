@@ -51,14 +51,13 @@ fn remember_run(runtime: &Runtime, group: Word, base: Word, page: Word, last: Wo
 /// Alpha checks the complete interval again for existing ownership.
 fn anonymous_run_tip(runtime: &Runtime, pid: Word, page: Word, base: Word, bytes: Word) -> Option<Word> {
     const PAGE: Word = 4096;
-    let (group, previous) = runtime.anonymous_write_tip.get()?;
+    let group = runtime.vm_group(pid);
+    let tip = runtime.anonymous_writes.get(pid, group)?;
+    let previous = tip.page;
     // A scalar acknowledgement means this window did not admit the run.
     // Do not ask Alpha to prove absence again at every neighboring fault.
     // This suppresses speculation only. The scalar request still repairs CoW.
-    if runtime.declined_anonymous_run.get() == Some((group, base)) {
-        return None;
-    }
-    if group == 0 || group != runtime.vm_group(pid) || page.abs_diff(previous) != PAGE {
+    if tip.declined_for(page) || page.abs_diff(previous) != PAGE {
         return None;
     }
     let mapping = runtime.mapping_at(pid, page)?;
@@ -240,14 +239,9 @@ pub(crate) fn materialize_private_write_fault(
                 if let Some(process) = runtime.managed_process(pid) {
                     process.mappings.record_anonymous_write(page);
                     if fused {
-                        runtime.anonymous_write_tip.set(Some((process.vm_group, repaired)));
+                        runtime.anonymous_writes.record(pid, process.vm_group, repaired,
+                            tip.is_some() && repaired == page);
                         remember_run(runtime, process.vm_group, base, page, repaired);
-                        let window = (process.vm_group, base);
-                        if tip.is_some() && repaired == page {
-                            runtime.declined_anonymous_run.set(Some(window));
-                        } else if runtime.declined_anonymous_run.get() != Some(window) {
-                            runtime.declined_anonymous_run.set(None);
-                        }
                     }
                 }
             }

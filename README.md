@@ -32,6 +32,11 @@ newer, Docker, curl and the normal Nanami build tools.
 ./thirdparty/debian/build.py disk
 ```
 
+The default root filesystem is 2 GiB. For 4 GiB, add
+`--size-mib 4096`. The complete disk needs about 65 MiB more for
+UEFI and partition metadata. Use a new `--output` directory when
+rebuilding to preserve the old disk.
+
 Boot `out/debian/nanami-debian.img` on an x86_64 UEFI system. This
 single disk includes the console and Xfce. Nanami detects graphics
 devices at boot. Alter exposes a VirtGPU DRM render node for a ready

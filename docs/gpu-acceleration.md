@@ -15,6 +15,12 @@ driver still needs a successful boot and pixel verification on that GPU.
 
 Start with the [unified Debian disk](../thirdparty/debian/README.md#build-a-disk)
 and the [Alter render device contract](../nanami/servers/apps/alter/README.md#render-devices).
+The [release checks](gpu-linux-kvm.md#interactive-disk-at-3b779ba5)
+cover one disk under VGA, VirtIO 2D and VirtIO Venus, plus the
+[Linux and Apple Silicon builds](gpu-linux-kvm.md#host-builds-and-automated-debian-checks).
+See the [measured CPU and Intel paths](gpu-linux-kvm.md#performance-on-the-release-fixtures)
+and the [remaining stock Xfce validation errors](gpu-linux-kvm.md#stock-xfce-applications)
+when comparing results.
 The primary physical target is a Core i3-8100 with integrated UHD 630.
 The direct driver selects a platform from PCI identity, GT topology and
 stepping. No A9N change is needed to build the image.

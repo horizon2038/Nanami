@@ -4542,7 +4542,8 @@ the same command, checked SHA256SUMS and verified the x86-64 ELF
 architecture of Alter and the Intel server. The macOS job took
 7 min 44 s including setup. This tests cross compilation and image
 assembly. A cold Docker Desktop build on macOS and booting that
-runner's output remain untested.
+runner's output remain untested. [Both host builds passed again at
+341764a4](https://github.com/horizon2038/Nanami/actions/runs/52079499743).
 
 For the automatic negoto checks the local `--with-tests` image had
 SHA-256 `5bdf073552387aedc57fd8d557b02bb709c6de61829b51c200bae6f0e30b2908`.
@@ -4556,7 +4557,8 @@ counts include only the complete repeat and the other three boots.
 ### X11 and Wayland presentation controls
 
 A separate test disk carries the graphics fixtures, including nested
-Weston. The first CPU run passed Linux Venus and Zink, native and Linux
+Weston. On disk `dde4d23977d60a4bb133bfdfe4290619f7e4de2e3c045e23b906e6808105138c`
+the first CPU run passed Linux Venus and Zink, native and Linux
 WebGPU, GBM and DRI3 with one and four vCPUs. Both X11 presentation
 runs failed because the test starts Xorg without DRI3 while the
 renderer supports SYNC_FD. Both Wayland launches failed with an
@@ -4580,3 +4582,418 @@ showed the triangle in Honoka's scanout, and X11 also passed cursor
 image, position and hotspot checks. The application rendered on ANV
 and used the CPU for window presentation. These measurements include
 initialization and are not per-frame times.
+
+### Stock Xfce applications
+
+Add `--interactive-glx --interactive-apps` to the interactive GPU check
+for `--debian-desktop` without the console options. The checks require
+visible changes in the two application windows, measured i915 activity
+for both applications, Vulkan, EGL and GLX triangles on the compositor
+output, and a successful return to the native renderer.
+
+The two additional validation boots with the matched 1.3.0 host stack
+and layer 1.4.363 **failed strict validation**. They are outside the
+16-boot count above. Both completed the functional steps. At both
+one and four vCPUs the layer reported ten
+`Undefined-Value-ShaderOutputNotConsumed-DynamicRendering` warnings
+and one `VUID-VkBindImageMemoryInfo-memory-02728` error. The warning
+also occurs with [Zink on ordinary Linux](#host-fence-control-and-trixie-comparison).
+The error occurs when the renderer binds a host-exportable allocation
+to a linear texture created with PREINITIALIZED in trixie's vkcube.
+[Declaring that image external](#usb-verification-after-device-only-blob-support)
+would itself be invalid. No layout rewrite, warning filter or exception
+to the validation test is applied.
+
+Two further boots used Debian's unmodified libvirglrenderer and
+render server 1.1.0-2 with QEMU 10.0.13 and without the validation
+layer. Both passed the entire functional test. This comparison says
+nothing about absence of validation errors. The following i915
+render-engine deltas in milliseconds were measured for the distinct
+application clients during the motion checks. They are activity
+evidence only. Other KVM tests could be active at the same time.
+
+| Host | vCPUs | glxgears | vkcube | Result |
+| --- | ---: | ---: | ---: | --- |
+| 1.3.0 test renderer with validation | 1 | 24.08 | 28.23 | Motion passed, validation failed |
+| 1.3.0 test renderer with validation | 4 | 11.54 | 14.46 | Motion passed, validation failed |
+| Debian 1.1.0-2 | 1 | 18.09 | 26.93 | Functional pass |
+| Debian 1.1.0-2 | 4 | 13.94 | 16.86 | Functional pass |
+
+### Release regression coverage
+
+The local release build ran 81 host tool and protocol tests and
+4,484 native service tests with 51 ignored. Python discovery across
+Alter/Linux, Debian, Negoto, Tiny Core, macro and native performance
+ran 367 tests, including two skips. The separate five desktop checks
+are included in the Alter/Linux count. None of these suites failed.
+The test launcher change at `341764a4` was checked again with the
+19 Alter/Linux, 35 Debian and 57 Negoto cases (one skip).
+
+For the mixed disk with the Wayland probe use
+[the graphics checks](../tests/graphics/README.md),
+`tests/alter-linux/qemu-smoke.py`, KVM, VirtIO storage, networking,
+`--gpu virtio --virtio-venus /dev/dri/renderD128 --expect-virtio-msix
+--expect-display-transactions --expect-honoka-vulkan
+--expect-honoka-driver intel --validate-venus` and the paired 1.3.0
+host renderer and library. The client tests use the same QEMU 10.0.13
+and Vulkan validation layer 1.4.363 as the interactive disk.
+
+* For Linux use `--venus-service --venus-drm` with `info`, `vulkan`,
+  `zink`, `multi`, `recovery`, `external` and `vulkan --vulkan-kms`.
+  Add `--venus-cpu-wsi` for Zink.
+* For FreeBSD use `--freebsd-venus` with `vulkan`, `zink` or
+  `zink-pbo`, then `--freebsd-threads` and `--freebsd-kms` separately.
+* For WebGPU use `--venus-service --venus-drm webgpu` for the Linux
+  client and `--native-webgpu --expect-native-driver intel` for
+  the native client.
+
+| Group | Boots at 1 + 4 vCPUs | Validation instances | Application i915 clients | Honoka i915 clients |
+| --- | ---: | ---: | ---: | ---: |
+| Alter/Linux | 7 + 7 | 36 | 20 | 14 |
+| Alter/FreeBSD | 5 + 5 | 16 | 6 | 10 |
+| WebGPU | 2 + 2 | 8 | 4 | 4 |
+
+All 28 boots passed with 60 validated host instances. The counts
+exclude the six separate presentation runs. The 58 distinct renderer
+PID and DRM client pairs all recorded positive engine deltas. Linux
+device enumeration, FreeBSD thread startup and FreeBSD KMS contribute
+no application GPU claims. PRIME required two concurrent attachments
+to one resource and release by both processes. The recovery test
+checked the surviving client and a new client after a termination.
+
+### Rejecting the no-execution Intel renderer
+
+The [separate Debian observer procedure](../thirdparty/debian/README.md#intel-gpu-profiles)
+used the ANV, HasVK and native Venus archives, guest ICD and trixie
+rootfs from the common Docker cache. The manual guest checks were
+built on Linux amd64 with the Vulkan, EGL and X11 headers. Test disk
+SHA-256 `ff98eba68d6b071664e30bf562fd23f62e700e48e985db0423d1a3f3858a26ea`.
+This disk selects an isolated endpoint which observes commands but
+never executes them on hardware.
+
+All eight negative controls passed at one and four vCPUs. The two
+CPU configurations produced the same memory and release counts.
+The budget was 32,768 pages. All eight boots ended at zero live
+render pages. Reserved pages include buffers retained for reuse.
+
+| Driver | Profile | Peak pages | Reserved pages | Observed batches | Producers released |
+| --- | --- | ---: | ---: | ---: | ---: |
+| ANV Gen9 | Console | 3,085 | 3,626 | 67 | 3 |
+| HasVK Gen8 | Console | 2,603 | 3,174 | 67 | 3 |
+| ANV Gen9 | Xfce | 6,098 | 6,232 | 21 | 4 |
+| HasVK Gen8 | Xfce | 5,420 | 5,584 | 21 | 4 |
+
+Each boot verified a cross-process DMA-BUF mapping and rejected
+the rendered pixels. The console checked a pending fence before a
+host signal and an abandoned fence reporting EIO. The desktop also
+checked the two Zink paths, focus, keyboard, mouse and logout. These
+tests provide no evidence of GPU command execution or physical scanout.
+
+### Display fallback and pointer checks
+
+Another ten boots of the mixed disk used QEMU 10.0.13 at one and
+four vCPUs. With standard VGA or VirtIO-GPU requesting unsupported
+IOMMU operation, require framebuffer transactions, a positive
+framebuffer fallback check and `linux-syscall-smoke`. Both modes
+passed at both CPU counts. With VirtIO 2D, VirtIO 2D without MSI-X
+and VirtIO Venus, check cursor pixels and move the pointer from
+(1440, 540) to (1398, 557). All six checks passed. Only the two
+Venus boots included a hardware compositor. They each showed Honoka
+i915 activity and passed one synchronization validation instance.
+These tests exercise the virtual pointer plane. They do not verify
+the physical Intel display controller.
+
+### Rebuilding without access to Docker
+
+After building the observer and context-fence fixtures, run the
+following on a Linux x86_64 host with the populated Docker cache.
+Set `DOCKER_HOST` to a missing Unix socket and set
+`NANAMI_INTEL_TEST_OBSERVER=1` in the parent environment to check
+that a normal build remains independent of the test configuration.
+
+```sh
+./thirdparty/debian/build.py disk --offline --builder docker --output out/debian-2
+```
+
+The disk at `341764a4` had SHA-256
+`765b0446d054e7a3ef1daa785409efc9f18f929fc28df74dd11ea45b861580b9`.
+Its `manifest.json` matched the original interactive disk. The complete
+ext2 partition was byte-identical with SHA-256
+`d07e312ff1c07c01390eefa5bfff7a9cae5da287ec49f7396b23018348263fec`.
+Both ESPs passed filesystem checks and all three files matched.
+Comparing the two images located all 60 changed bytes in 12 FAT32
+directory records, at offsets 13–15 and 22–23 within each record.
+Those fields contain creation and modification times. This comparison
+used the same trixie archive and component cache on the same machine.
+
+Four more USB snapshot boots from this rebuild passed. At each
+CPU count the interactive fdinfo and timestamp test observed six i915
+clients with separate IDs and positive deltas and passed six host
+validation instances. The VirtIO 2D control had no render node and
+passed the software Vulkan and Zink checks on Lavapipe. The input
+digest remained unchanged.
+
+### Optional context fences
+
+For this test rebuild the mixed fixture with
+`NANAMI_VIRTIO_CONTEXT_FENCES=1`. Its SHA-256 was
+`c7642b4627070915d9d536731a2ca6a52256e8186cd259f4235e80f483f65e51`.
+Use Debian's QEMU 11.1.4 and the paired virglrenderer 1.3.0
+[host build with pending fence support](gpu-venus.md#exporting-pending-vulkan-fences).
+Keep the same Linux service options and layer 1.4.363 as above.
+Pass `--venus-cpu-wsi` to select the private ICD and run each case
+at one and four vCPUs.
+
+All 18 boots passed and reported `sharing=true timelines=true`.
+There were 36 successful validation instances. The two external cases
+each required two clients with positive i915 render-engine deltas and
+release of both references to one shared host resource. The table
+gives the client engine times in milliseconds. Each compositor also
+had its own client with a positive delta. No application GPU work is
+attributed to syncobj or CPU blob management.
+
+| `--venus-drm` | 1 vCPU | 4 vCPUs |
+| --- | ---: | ---: |
+| future | 27.737 | 28.144 |
+| external-sync | 6.853 and 6.437 | 6.917 and 6.946 |
+| external-fence | 6.307 and 6.487 | 6.602 and 6.820 |
+| sync | — | — |
+| blob | — | — |
+| transfer | 166.855 | 168.309 |
+| timeline | 167.492 | 168.367 |
+| record | 63.752 | 65.119 |
+| timestamp | 29.824 | 26.949 |
+
+These checks qualify the opt-in context-fence configuration only.
+On the ordinary Debian disk and QEMU 10.0.13 the host context
+timeline feature is disabled. Vulkan timeline semaphores and
+exporting pending sync files are separate operations.
+
+### Performance on the release fixtures
+
+Use the mixed disk with the Wayland probe and the default context
+fence setting, an Intel N150 (4 cores, one thread per core),
+Linux 6.12.116+deb13-amd64, i915 at 0000:00:02.0 (8086:46d4) and
+KVM with QEMU 10.0.13. The functional boots and local builds had
+finished. Run one VM at a time with the host CPU set 0–3, without
+validation layers. These results describe this virtual machine and
+its host. The physical i3-8100 needs its own measurements.
+
+Run the following with `image` set to the mixed test disk.
+
+```sh
+for n in 1 4; do
+    placement=same
+    if [ "$n" = 4 ]; then placement=mixed; fi
+    taskset -c 0-3 python3 -B tests/alter-linux/qemu-smoke.py \
+        --image "$image" --smp "$n" --accel kvm --storage virtio --gpu virtio \
+        --expect-virtio-msix --expect-display-transactions --gpu-resources \
+        --gpu-resource-runs 3 --gpu-channel-peers 9 --host-resources --kvm-stats \
+        --expect-channel-placement "$placement" --key-interval .09 --timeout 100
+done
+```
+
+For [system memory resources](../nanami/servers/apps/nanami-info/src/resource_bench.rs)
+each execution averages 16 samples after a warmup. Allocation and
+mapping use a 256 KiB buffer. Report the median of the three averages
+in microseconds. Wake includes the notification wait and querying
+the completed timeline value.
+
+| vCPUs | Open | Allocate | Map | Export and import | Signal | Wake and query |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 48.249 | 91.814 | 73.095 | 50.893 | 52.133 | 49.514 |
+| 4 | 81.348 | 165.646 | 120.443 | 99.790 | 82.110 | 84.304 |
+
+For the channel, each sender opens nine successive peers. Each
+peer supplies a 64-round-trip mean for one word and for 64 words.
+Group by observed guest CPU placement, take a median for each
+sender and then the median across senders. Four vCPUs gave three
+local and six remote peers per sender. No single-core run had a
+remote peer. Figures in microseconds are one word / 64 words.
+
+| vCPUs | QEMU thread placement | Same guest CPU | Different guest CPUs | KVM exits | Halt exits |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | CPU set 0–3 | 2.217 / 2.915 | — | 13,204 | 360 |
+| 4 | CPU set 0–3 | 3.940 / 3.017 | 10.603 / 9.327 | 33,708 | 10,873 |
+| 1 | vCPU fixed to 0 | 2.214 / 2.926 | — | 13,280 | 361 |
+| 4 | vCPUs fixed to 0,1,2,3 | 4.039 / 3.002 | 11.220 / 9.090 | 33,818 | 10,872 |
+
+The repeat added `--pin-vcpus 0` or `--pin-vcpus 0,1,2,3` and
+`--display-bench 3`. Host records verified the vCPU thread affinity.
+The KVM counters cover the three complete resource commands including
+process creation and teardown, excluding the earlier display benchmark.
+Moving each vCPU to a separate fixed core did not consistently reduce
+the cross-CPU cost. At four vCPUs a 64-word round trip took about the
+same time as one word. This supports batching independent requests,
+without forcing unrelated tasks to run on the same CPU.
+
+#### Native Vulkan and CPU rendering
+
+Use the same VM and CPU set with the following flags in place of
+the resource test. Run the hardware case with the matched renderer
+and library from the 1.3.0 build, selecting Intel on the host.
+
+```text
+--native-vulkan --native-runs 5 --profile-composition --honoka-layers \
+    --host-resources --key-interval .10 --timeout 125 \
+    --virtio-venus /dev/dri/renderD128 --expect-native-driver intel \
+    --expect-honoka-vulkan --expect-honoka-driver intel
+```
+
+For the CPU control keep the first two lines, drop the trailing
+continuation and use `--expect-native-driver lavapipe`. This runs
+the guest Lavapipe worker with CPU composition on VirtIO 2D. Each of
+the 20 launches verified the fill pattern, 64 frames containing
+4,177,920 checked pixels, two images and four presentations.
+All ten Intel launches had positive i915 deltas on separate clients
+(30.07–33.94 ms each) and ANV driver ID 6. The software tests reported
+llvmpipe, device type 4 and driver ID 13. All four boots also checked
+43,008 pixels before and after partial damage to five windows.
+
+The table shows median elapsed milliseconds over five launches.
+The frame column includes its minimum and maximum. The two query
+columns both time 64 physical device property queries. The submit
+column includes waiting for a 64 KiB pattern fill.
+
+| Renderer | vCPUs | Single queries | Batches of four | Submit and wait | 64 frames (range) | Four presents |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Intel via VirtIO | 1 | 3.264 | 0.834 | 1.913 | 49.719 (43.602–54.281) | 81.786 |
+| Intel via VirtIO | 4 | 5.174 | 1.738 | 1.715 | 54.199 (44.366–57.396) | 85.691 |
+| Guest Lavapipe | 1 | 23.311 | 6.111 | 0.889 | 95.230 (89.807–102.059) | 7.186 |
+| Guest Lavapipe | 4 | 23.190 | 5.332 | 0.747 | 105.987 (95.134–120.829) | 7.022 |
+
+Batching four queries cut the Intel median by 74% at one vCPU and
+66% at four. The offscreen Intel work finished in about half the
+time of the guest CPU renderer. The single-client workload did not
+scale with vCPU count. Its run ranges overlap between CPU counts.
+Presentation took longer in the accelerated configuration, which
+also changed the display transport.
+
+The harness also records the QEMU process during each launch. These
+samples include the window hold and independent display check. They
+exclude the CPU and memory of separate host render server processes.
+CPU percentage uses one logical processor as 100%. Each timing or
+percentage is a median over the five launch windows. Peak is the
+highest observed process high-water mark for that VM.
+
+| Renderer | vCPUs | QEMU CPU ms | CPU % | End RSS MiB | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Intel via VirtIO | 1 | 450 | 19.69 | 731.10 | 739.42 |
+| Intel via VirtIO | 4 | 620 | 28.42 | 742.12 | 750.10 |
+| Guest Lavapipe | 1 | 560 | 26.07 | 975.96 | 1,033.96 |
+| Guest Lavapipe | 4 | 1,050 | 48.89 | 979.96 | 1,037.96 |
+
+#### Linux reference with the same Debian client binaries
+
+Take vk-check and gl-check from the Debian recipe's output directory.
+The Linux host had Mesa 25.0.7-2+deb13u1. Follow the
+[direct driver procedure](#reference-measurements-on-linux) with
+`taskset -c 0` and `taskset -c 0,1,2,3`. Use the explicitly selected
+Lavapipe ICD without the local engine requirement for the CPU
+control. Discard one warmup launch and take the median of the next
+five per combination. Each program checks 64 frames. Each Intel
+launch also required an increase on its own i915 client. Engine
+time is the total over measured frames. Submit, fence and Zink
+draw/read are means per frame within a launch.
+
+| Backend | CPU count | Vulkan submit µs | Fence µs | Vulkan engine ms | Zink draw/read µs | Zink engine ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| ANV | 1 | 22.222 | 606.783 | 26.827 | 1,096.564 | 32.355 |
+| ANV | 4 | 17.346 | 544.434 | 25.919 | 1,211.588 | 32.483 |
+| Lavapipe | 1 | 0.597 | 424.567 | — | 712.313 | — |
+| Lavapipe | 4 | 1.763 | 342.128 | — | 609.873 | — |
+
+The tiny synchronous readback can finish earlier on the CPU. The
+native Nanami table measures a different application and includes
+the Venus transport. Subtracting the Linux engine time from its
+wall time would not isolate transport overhead.
+
+#### Isolating the compositor and the display path
+
+The profiling interval types the same shell command after the
+graphics client exits. The Honoka profiler reports elapsed time in
+composition and in the subsequent transfer and display wait. Each
+row is one interval, with means in milliseconds per observed frame.
+Use the display benchmark's virtual vblank check before interpreting
+the latter. Neither QEMU display reports a physical vblank counter.
+
+For the control build, set `NANAMI_HONOKA_VULKAN_DRIVER=cpu` and
+replace only the Honoka executable in the mixed fixture (control
+SHA-256 `e7cc2941d18f8eb91ec1d03a5255acd34c3a6339f15639651128e44122e300bb`).
+Keep Intel ANV and the same VirtIO Venus display. Run one native
+application before profiling, omit the two Honoka Vulkan requirements
+and check the absence of a Vulkan worker. Both runs showed positive
+application engine time (34.21 and 34.24 ms) and verified all five
+windows including partial damage.
+
+| Display | Honoka | vCPUs | Samples | Composition ms | Transfer and wait ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| VirtIO 3D | Vulkan | 1 | 104 | 2.607 | 22.796 |
+| VirtIO 3D | Vulkan | 4 | 105 | 2.393 | 22.545 |
+| VirtIO 3D | CPU | 1 | 106 | 0.223 | 22.993 |
+| VirtIO 3D | CPU | 4 | 105 | 0.193 | 22.883 |
+| VirtIO 2D | CPU | 1 | 106 | 0.195 | 0.712 |
+| VirtIO 2D | CPU | 4 | 106 | 0.228 | 0.732 |
+
+CPU composition cost less for small terminal updates. Switching
+compositors on the 3D display left the transfer and wait stage near
+23 ms. The 3D harness uses virtio-vga-gl, EGL headless and a local VNC
+connection for screen inspection. The 2D runs used plain virtio-vga.
+The comparison does not distinguish costs inside QEMU and its host
+graphics stack. It gives no basis for a fixed CPU or Vulkan threshold
+for a physical Intel display.
+
+#### Two simultaneous clients
+
+Use the mixed fixture with the Intel driver and host renderer from
+the native test. Pass `--venus-service --venus-drm multi --network`,
+keep the Honoka requirements and turn off validation for timing.
+Keep QEMU and its children on host CPUs 0–3. Boot one VM at a time,
+in the order 1, 4, 4, 1, 1, 4 vCPUs. Each boot opened two independent
+Alter/Linux Vulkan clients. All twelve had positive i915 engine
+deltas on separate DRM clients. Honoka also used Intel in each VM.
+
+[The test](../tests/graphics/multi.h) keeps both devices alive across
+four passes. Each client validates 64 frames per pass. The parent
+times 128 frames in total, including the socket barriers. It releases
+the clients in turn for the first and last passes and together for the
+middle two. Elapsed milliseconds are shown in execution order.
+
+| vCPUs | Boot | Serial 1 | Parallel 2 | Parallel 3 | Serial 4 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 136.3 | 54.8 | 46.1 | 63.9 |
+| 4 | 2 | 132.7 | 51.8 | 39.1 | 48.1 |
+| 4 | 3 | 142.0 | 47.6 | 34.6 | 47.7 |
+| 1 | 4 | 129.7 | 54.7 | 33.8 | 48.7 |
+| 1 | 5 | 151.5 | 75.2 | 71.8 | 75.6 |
+| 4 | 6 | 144.2 | 57.0 | 33.9 | 46.7 |
+
+With four vCPUs the medians were 142.0, 51.8, 34.6 and 47.7 ms.
+The first serial pass was consistently slower than the last one.
+Comparing only the first two passes would overstate the benefit
+of concurrency. The last parallel pass finished sooner than the
+last serial pass even at one vCPU. The host renderers and the GPU
+can run while a guest thread waits. These six boots show overlap
+and substantial variation with pass order. They do not establish
+linear scaling with the guest CPU count.
+
+### Sizing the Debian root filesystem
+
+Run the [4 GiB build](gpu-bare-metal.md#ディスク容量の指定) with the
+same graphics cache as the default disk. The test disk SHA-256 was
+`7affa5cd05d3b0ff2dafc3ac023ec5ff7fe7679f7ccc58c04f273523b9ce1fd7`.
+Both builds had the same Debian manifest, 4 KiB blocks and 22,305
+allocated inodes. Free space below is the number of unallocated
+ext2 blocks after assembly. Package updates can change this figure.
+
+| `--size-mib` | Root sectors | Image bytes | Allocated blocks | Free GiB |
+| ---: | ---: | ---: | ---: | ---: |
+| 2048 | 4,194,304 | 2,215,657,984 | 231,346 | 1.12 |
+| 4096 | 8,388,608 | 4,363,141,632 | 233,458 | 3.11 |
+
+The 4 GiB disk passed GPT verification and the read-only FAT and
+ext2 checks. The USB boot at four vCPUs passed the interactive
+Intel test including fdinfo, timestamp, six synchronization validation
+instances and return to native Vulkan. One vCPU with standard VGA
+passed the framebuffer check and the software Vulkan and Zink tests
+without a render node. The same disk was used for both boots.

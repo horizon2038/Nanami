@@ -25,6 +25,24 @@ VirtIO-GPU の仮想マシンと、描画用 GPU がない環境でも同じデ�
 詳細は [Debian のビルド手順](../thirdparty/debian/README.md#build-a-disk) を参照。
 GitHub Releases の標準イメージに Debian と Intel の Vulkan ドライバーは含まれない。
 
+### ディスク容量の指定
+
+`--size-mib` で Debian を含む ext2 ルート領域を MiB 単位で指定する。
+既定値は 2048（2 GiB）。今回の Debian 13 と Xfce では、
+初期状態の空きが既定値で約 1.12 GiB、4096 で約 3.11 GiB だった。
+追加するパッケージやユーザーデータの分も含めて選ぶ。
+4 GiB にする例では、初回ビルドと同じ環境で次のコマンドを実行する。
+
+```sh
+./thirdparty/debian/build.py disk --size-mib 4096 --output out/debian-4g
+```
+
+出力は `out/debian-4g/nanami-debian.img`。イメージ全体のサイズには、
+先頭の 1 MiB、EFI の 64 MiB、末尾の GPT 33 セクター分が加わる。
+4 GiB のルート領域なら、例えば 8 GB の USB メモリを用意する。
+書き込み先の空き領域に合わせて自動拡張する機能はない。
+`--output` は新しい出力先を指定する。既存ディスク内のデータは移行されない。
+
 ## 起動前
 
 - 中身を消してよい専用 USB メモリを使う。書き込み先の機種名と容量を確認し、

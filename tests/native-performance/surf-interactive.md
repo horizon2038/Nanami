@@ -265,6 +265,23 @@ individual boots. Interleave control and candidate boots, compare like
 accelerators and report the spread. The comparison tool rejects pooling
 this workload with the local HTTP fixture.
 
+### Signed-out public page check
+
+On the Debian image at `7fcec48a`, the `--google` observer passed once
+on VirtIO Venus with Intel ANV and once on display-only VirtIO. Both
+fresh guests used four KVM vCPUs, a 1920×1080 Xfce desktop and the
+same Debian packages as the local test above. With the stock CA store,
+`curl -fsS https://example.com/` returned the Example Domain page.
+Surf loaded the English home page and followed the Images link.
+The two X11 paint checks, link check, final Google Images framebuffer
+and exit status passed on both boots. Neither log contained the
+unsupported syscall 239 message or a Zink allocation error.
+
+These were functional checks. Other host jobs ran during both boots.
+The Venus run also logged one GLib `waitid` warning with `ECHILD` before
+the first paint. The display-only run completed without that warning.
+The test did not enter a search or sign in.
+
 ### Comparing desktop boots
 
 Collect `ff.log`, `redirect` and `json` from `/tmp/ff` alongside the

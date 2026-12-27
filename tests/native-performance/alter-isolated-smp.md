@@ -5,6 +5,70 @@ syscall throughput, parallel computation immediately after a syscall burst,
 and the time spent creating and reaping processes. They describe one host.
 Each figure is the median of the per-boot medians from three fresh boots.
 
+## Before and after the isolated-mode changes
+
+Each cell gives the value at `50a6cf8f` followed by the value at
+`7846ee59`. The first revision already includes the display and initial
+browser compatibility changes. Its disk also contained two unused
+programs in `/opt/nanami/bin`. The tests ran from `/tmp` on both disks.
+The Debian archive, guest Venus driver and A9N revision were the same.
+For four vCPUs the boot order was old, new, new, old, new, old.
+For one vCPU it was new, old, old, new, old, new.
+
+The first table reports aggregate operations per second. The second
+reports elapsed milliseconds. The compute rows use four workers even
+on one vCPU. The last three rows measure a single caller.
+
+| Operation | 1 vCPU, 1 worker | 1 vCPU, 4 workers | 4 vCPUs, 1 worker | 4 vCPUs, 4 workers |
+| --- | ---: | ---: | ---: | ---: |
+| getpid | 487,853 → 1,043,304 | 454,299 → 726,836 | 476,626 → 1,010,007 | 254,645 → 869,822 |
+| getppid | 475,607 → 1,054,589 | 456,749 → 722,192 | 458,828 → 1,029,265 | 255,373 → 872,118 |
+| getpgrp | 469,096 → 1,047,288 | 454,040 → 724,809 | 459,485 → 1,004,173 | 256,791 → 879,143 |
+| Alternating getpgrp/getppid | 473,359 → 1,009,985 | 451,920 → 712,162 | 463,731 → 985,054 | 255,174 → 877,358 |
+| UNIX 64 B | 176,996 → 175,993 | 160,179 → 150,792 | 169,759 → 178,030 | 120,519 → 126,814 |
+| 4 KiB untouched | 113,772 → 143,082 | 115,783 → 169,531 | 111,905 → 142,859 | 83,639 → 125,937 |
+| 4 KiB written | 67,753 → 74,605 | 53,647 → 68,441 | 74,054 → 75,464 | 25,871 → 49,100 |
+| 2 MiB untouched | 119,135 → 200,848 | 102,631 → 173,008 | 123,718 → 193,584 | 36,841 → 126,858 |
+| 2 MiB written | 25,959 → 26,297 | 19,501 → 19,018 | 26,439 → 25,790 | 8,748 → 8,681 |
+
+| Timed work | 1 vCPU, ms | 4 vCPUs, ms |
+| --- | ---: | ---: |
+| Compute only | 115.04 → 114.74 | 36.63 → 36.01 |
+| gettid then compute | 115.59 → 114.79 | 37.76 → 38.00 |
+| UNIX then compute | 116.66 → 115.91 | 38.05 → 38.38 |
+| Map/unmap then compute | 116.72 → 116.01 | 38.31 → 37.90 |
+| 2,048 getpid calls | 4.47 → 2.03 | 4.58 → 2.11 |
+| 16 fork and wait cycles | 10.95 → 10.73 | 11.52 → 11.44 |
+| 16 fork, exec and wait cycles | 27.81 → 28.32 | 29.97 → 29.41 |
+
+On four vCPUs with four workers, repeated getpid throughput rose
+3.42×. The three boot medians were 254,201 / 255,055 / 254,645 calls/s
+before and 881,206 / 869,822 / 825,803 after. Each thread can now use
+a receiver on its own CPU to answer repeated identity queries. In
+isolated mode the receiver has a private address space without guest
+mappings. The single-worker rate remains higher than the four-worker
+aggregate on this host.
+
+Untouched reservations can skip a release request to Alpha even when
+other threads interleave disjoint reservations. The 4 KiB first-touch
+policy also remembers a sample through unrelated VMA edits. With four
+workers on four vCPUs, written 4 KiB mappings gained 1.90× while written
+2 MiB mappings changed little. The latter still require coordination
+with active VM peers. The benchmark touches two bytes of each mapping.
+It does not measure sequential memory bandwidth.
+
+The four-worker socket result rose 5% on four vCPUs and fell 6% on
+one vCPU. On one vCPU the individual medians were 169,244 / 155,611 /
+160,179 versus 150,792 / 156,399 / 148,072. These ranges overlap.
+The process construction times also moved in both directions.
+
+On four vCPUs the baseline reported one allowed CPU despite using four.
+The updated image reported all four. All workers occupied distinct CPUs
+at the three sampled points in every four-vCPU transition trial. This
+includes the integer loop after 48 socket pairs, mapping pairs or gettid
+calls. The new compute-only median was 36.01 ms on four vCPUs and
+114.74 ms on one. The samples cannot rule out migration between probes.
+
 ## After a large thread group
 
 The first 192 PCB slots use the flat table. A directory extends the table

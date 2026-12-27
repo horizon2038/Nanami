@@ -25,8 +25,11 @@ def serial_record_end(text, record):
         offset = text.find(exact)
         if offset >= 0:
             return offset + len(exact)
+    # Appending a second record as corroboration must not increase the
+    # search window for the first one.
+    window = 8 * len(padded.splitlines(keepends=True)[0])
     for start in (m.start() for m in re.finditer(r"\[", text)):
-        end = start + 8 * len(padded)
+        end = start + window
         cursor = start
         for byte in padded:
             pos = text.find(byte, cursor, end)
@@ -59,18 +62,38 @@ def boot_record(text, record, *, intact_tail=None):
 
 def display_ready(text, kind):
     """Recognize Honoka's selected backend during concurrent service startup."""
-    for tag, verb in (("honoka", "ready"), ("honoka.perf", "presented")):
-        tail = f" transactions {verb} kind={kind}"
-        if boot_record(text, f"[{tag}] display{tail}", intact_tail=tail):
-            return True
-        # A preceding writer can finish its decimal value inside " kind=",
-        # leaving no second tag in this burst. Require the exact Honoka
-        # prefix and backend, including the newline after the value.
-        key = r"[0-9\r\n]{0,20}".join(" kind=")
+    tags = (("honoka", "ready"), ("honoka.perf", "presented"))
+    backends = ("virtual", "framebuffer", "native", "unknown")
+    # The tail of a concurrent decimal value may land inside " kind=".
+    # Prefer a complete tag and value to any subsequence matching.
+    key = r"[0-9\r\n]{0,20}".join(" kind=")
+    for tag, verb in tags:
         prefix = rf"\[ *{re.escape(tag)}\] display transactions {verb}"
-        if re.search(prefix + key + re.escape(kind) + r"\r?\n", text):
-            return True
-    return False
+        value = re.search(prefix + key + r"(\S+)\r?\n", text)
+        if value and value[1] in backends:
+            return value[1] == kind
+
+    # A later "framebuffer ready" can share a burst with "kind=virtual"
+    # and supply all the letters of a second, incorrect backend.
+    matches = set()
+    for tag, verb in tags:
+        for backend in backends:
+            tail = f" transactions {verb} kind={backend}"
+            if boot_record(text, f"[{tag}] display{tail}", intact_tail=tail):
+                matches.add(backend)
+    if len(matches) == 1:
+        return kind in matches
+
+    # Two Alter registrations can interrupt a single Honoka line across
+    # multiple column-zero tags. In that case require Honoka's subsequent
+    # surface confirmation in the same bounded window, in order. Never
+    # infer a second backend from an intact value or an ambiguous merge.
+    if re.search(r"\[ *honoka\] display transactions ready kind=\S+\r?\n", text):
+        return False
+    surface = "[              honoka] GPU surface ready (shared CPU/GPU canvas)\n"
+    matches = {backend for backend in backends
+               if serial_record(text, f"[honoka] display transactions ready kind={backend}\n" + surface)}
+    return matches == {kind}
 
 
 def shell_ready(text):

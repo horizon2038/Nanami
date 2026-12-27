@@ -53,6 +53,37 @@ class BootRecords(unittest.TestCase):
         self.assertFalse(boot_record(burst, "[alter] service registered: alter-linux"))
         self.assertFalse(boot_record(burst.split("\n")[0], self.terminal))
 
+    def test_display_split_across_multiple_alter_registration_records(self):
+        # Captured on four KVM vCPUs. Both Honoka lines share bytes
+        # with the registration and buffer sizes of the two personalities.
+        mixed = ("[               alter] service[  r e g i s t e r e d :  a l theorn-olkian]u xd\n"
+                 "i[s p  l a y           alter] file-window-bytes=4194304 io-quantum=65536\n"
+                 "[            tr a n saalctteri]o nsse rrveiacdey  rkegistered: alter-freebsd\n"
+                 "[         i      nadl=tveirr]t ufaill\ne\n"
+                 "-[wi  n          d o wh-obnyotkeas]= G2P0U9 7s1u5r2f iaoce- qrueaandtyu m(=s6h5a5r3e6d\n"
+                 " \nCPU/GPU canvas)\n")
+        self.assertTrue(display_ready(mixed, "virtual"))
+        self.assertFalse(display_ready(mixed, "framebuffer"))
+        self.assertFalse(display_ready(mixed[:-1], "virtual"))
+        self.assertFalse(display_ready(mixed.replace("=tvei", "=tei"), "virtual"))
+        self.assertFalse(display_ready(mixed.replace("CPU/GPU", "CPU"), "virtual"))
+        self.assertFalse(display_ready(mixed.replace("nadl=", "nadl=framebuffer"), "virtual"))
+        self.assertFalse(display_ready(mixed.replace("tr a n", " " * 512 + "tr a n"), "virtual"))
+        surface = "[              honoka] GPU surface ready (shared CPU/GPU canvas)\n"
+        ready = "[              honoka] display transactions ready kind=virtual2\n"
+        self.assertFalse(display_ready(ready + surface, "virtual"))
+
+    def test_framebuffer_dimensions_in_a_mixed_burst_do_not_select_the_backend(self):
+        mixed = ("[         [              honoka] display transactions ready kind=virtu a  l \n \n"
+                 " [a l t e r ]    s e r  v i cheo nroekgai]s teGrPeUd :s uraflatceer -rferaedeyb s(ds\n"
+                 "h[a r e d   C P U   / G P U   caalntvears]) \nf\n"
+                 "i[l e - w i n d o w - b y t e shon=o2k0a] frame9b7u1f5f2e ri or-eaqduya nvtaudmd=r6=505x3160\n"
+                 "9\n0d000 bytes=0x7e9000 size=1920x1080 stride=7680 bpp=32\n")
+        self.assertTrue(boot_record(mixed, "[honoka] display transactions ready kind=framebuffer"))
+        self.assertFalse(display_ready(mixed, "framebuffer"))
+        self.assertTrue(display_ready(mixed, "virtual"))
+        self.assertFalse(display_ready(mixed.replace("G P U", ""), "virtual"))
+
     def test_first_writer_finishes_before_the_other_tag(self):
         line = "[               alter] service registered: alter-linux\n"
         record = "[alter] service registered: alter-linux"

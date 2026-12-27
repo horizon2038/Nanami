@@ -305,8 +305,15 @@ int main(int argc, char **argv) {
     if (google && !equal(argv[1], GOOGLE_HOME)) { return 2; }
     latency = google || (argc == 3 && equal(argv[2], "--latency"));
     timing_split = argc == 3 && equal(argv[2], "--timing-split");
+    int repeat_input = argc == 3 && equal(argv[2], "--repeat-input");
+    char repeat_url[1024];
+    if (repeat_input) {
+        if (contains(argv[1], "#")) { return 2; }
+        int size = snprintf(repeat_url, sizeof(repeat_url), "%s#repeat-input", argv[1]);
+        if (size < 0 || (unsigned long)size >= sizeof(repeat_url)) { return 2; }
+    }
     host_pixels = native_only_pixels || (argc == 3 && equal(argv[2], "--host-pixels"));
-    if (argc == 3 && !host_pixels && !timing_split && !latency) { return 2; }
+    if (argc == 3 && !host_pixels && !timing_split && !latency && !repeat_input) { return 2; }
     void *extension = dlopen("libXtst.so.6", 2);
     if (extension == 0) { printf("SURF-INTERACTIVE-FAIL missing-XTest-library\n"); return 3; }
     fake_key = (int (*)(AppDisplay *, unsigned int, int, unsigned long))dlsym(extension, "XTestFakeKeyEvent");
@@ -330,7 +337,7 @@ int main(int argc, char **argv) {
     int child = fork();
     if (child < 0) { return 5; }
     if (child == 0) {
-        execl("/usr/bin/surf", "surf", argv[1], (char *)0);
+        execl("/usr/bin/surf", "surf", repeat_input ? repeat_url : argv[1], (char *)0);
         _exit(127);
     }
     struct app_pollfd socket = {XConnectionNumber(display), 1, 0};
@@ -391,11 +398,20 @@ int main(int argc, char **argv) {
         passed = click(display, 320, 48);
         sync_action(display);
         if (passed) { passed = await_stage(display, "Nanami-Focus", 0x237ca3, "focus", begin); }
-        begin = stamp();
-        const char *text = "nanami";
-        for (unsigned int i = 0; passed && text[i] != 0; ++i) { passed = key(display, text[i]); }
-        sync_action(display);
-        if (passed) { passed = await_stage(display, "Nanami-Input-nanami", 0x3a9c57, "input", begin); }
+        for (int round = 0; passed && round < (repeat_input ? 12 : 1); ++round) {
+            char title[48] = "Nanami-Input-nanami", stage[24] = "input";
+            unsigned long color = 0x3a9c57;
+            if (repeat_input) {
+                snprintf(title, sizeof(title), "Nanami-Round-%02d", round);
+                snprintf(stage, sizeof(stage), "input-%02d", round);
+                if (round % 2 == 0) { color = 0x4d805f; }
+            }
+            begin = stamp();
+            const char *text = "nanami";
+            for (unsigned int i = 0; passed && text[i] != 0; ++i) { passed = key(display, text[i]); }
+            sync_action(display);
+            if (passed) { passed = await_stage(display, title, color, stage, begin); }
+        }
     }
     if (passed && !latency) {
         begin = stamp(); passed = click(display, 320, 110); sync_action(display);

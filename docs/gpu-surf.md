@@ -159,3 +159,31 @@ GPU commands. With one and four vCPUs, ANV rejected the fifth 16 MiB
 request and HasVK rejected the fourth 32 MiB request. Both returned
 to zero live pages after the last producer exited. Desktop probes and
 physical boots keep the full calculated budget.
+
+## Repeated keys during successful allocations
+
+On four KVM vCPUs at 1920×1080 with VirtIO Venus, Surf sometimes read
+`nnanami` when XTest sent `nanami`. A WebKit event trace showed a second
+`keydown` with the repeat flag set. The first press and release were
+937 ms apart with the XKB repeat delay set to 500 ms.
+
+In a separate instrumented run, a single successful
+`VIRTGPU_RESOURCE_CREATE_BLOB` took 817 ms during input. The 1,921,024-byte
+mapping needed 469 page grants. Alpha checked the receiving process's
+RAM ownership for every destination. With multi-page allocations that
+check could walk both the active and deferred lists for each page.
+
+Since `8aec8a78`, a complete walk of a large list remembers the empty
+range between the nearest allocations. Insertion or moving a pool run
+for that owner invalidates the result. Each page still needs its own
+device, mapping, permission and capability checks. The
+[device view test](../tests/native-performance/alpha-device-views.rs)
+checks that a new deferred RAM alias in the middle stops a subsequent
+grant before that page.
+
+A repeat run on the updated disk recorded 72 ordered press and release
+pairs with no repeats. The median interval within a pair was 1 ms and
+the longest was 24 ms. The [X11 observer](../tests/native-performance/surf-interactive.md)
+can reproduce the twelve rounds with `--repeat-input`. These are
+guest event timestamps from a local test page. The physical Intel
+allocation failure above still needs a separate check on that board.

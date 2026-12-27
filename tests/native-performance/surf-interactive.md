@@ -20,6 +20,24 @@ acknowledgements under `/interactive-event`. Require all seven
 `x11-pixels=pass` stages and `SURF-INTERACTIVE-STATUS=0`. An event
 acknowledgement alone cannot establish that the page was painted.
 
+To check key repetition under rendering load, run
+`./surf-interactive http://10.0.2.2:18086/interactive --repeat-input`.
+The observer appends a fragment to enable twelve rounds in the same input.
+Each round requires the exact string `nanami`, six ordered press and release
+pairs, and no repeat flag. Only the final key release acknowledges a round.
+The page alternates two green colors so a previous paint cannot satisfy
+the next check. Keep the X server's keyboard repeat settings unchanged.
+Require all 18 stages, including `input-00` through `input-11`, and
+`SURF-INTERACTIVE-STATUS=0`. The server should receive `round-00` through
+`round-11` once each. A `bad-round-` event records the first incorrect
+sequence with uppercase presses, lowercase releases and `!` for repeats.
+
+On the Debian disk at `8aec8a78`, both modes passed on display-only
+VirtIO and on VirtIO Venus with Intel ANV. Each of the four boots used
+four KVM vCPUs and a 1920×1080 Xfce desktop. Both repeated-input runs
+had all twelve distinct acknowledgements and all 18 X11 paint checks.
+These were functional runs. Some overlapped host compilation.
+
 At `5b462ee0`, the seven stages passed with both a display-only VirtIO
 device and Intel ANV through VirtIO Venus. Both trials used Debian
 trixie, Surf 2.1+git20250419-1, WebKitGTK 2.54.5, four KVM vCPUs,

@@ -78,6 +78,17 @@ class RecipeTest(unittest.TestCase):
                 build.main(self.options)
             bootstrap.assert_not_called()
 
+    def test_manual_observer_still_needs_both_custom_drivers(self):
+        options = ["--image", "--with-graphics", "--with-tests", "--intel-observer", "--bootstrap",
+                   "--output", str(self.output)]
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch("sys.stderr", io.StringIO()):
+            with self.assertRaises(SystemExit):
+                build.arguments([*options, "--venus-build", "guest"])
+            os.environ["NANAMI_INTEL_MESA"] = "private"
+            with self.assertRaises(SystemExit):
+                build.arguments(options)
+            self.assertTrue(build.arguments([*options, "--venus-build", "guest"]).intel_observer)
+
     def test_cached_sources_must_match_pins_before_reuse(self):
         url = "https://example.invalid/source.tar"
         checksum = hashlib.sha256(b"release").hexdigest()
@@ -155,7 +166,7 @@ class RecipeTest(unittest.TestCase):
         self.assertEqual(list(first.parent.iterdir()), [first])
         self.assertEqual((first / "vk-check").read_bytes(), b"vk-check")
 
-    def test_automatic_profiles_share_one_disk_and_preserve_the_old_names(self):
+    def cached_graphics(self):
         self.cache.mkdir()
         tar = self.cache / "trixie-amd64-graphics.tar"
         archive(tar, [(name, b"test", None) for name in [
@@ -167,6 +178,50 @@ class RecipeTest(unittest.TestCase):
             data = b'{"ICD":{"library_path":"test"}}' if name.endswith(".json") else b"\x7fELF\x02\x01" + bytes(12) + b"\x3e\x00"
             (artifact / name).write_bytes(data)
         (artifact / "checksums.json").write_text("{}")
+        return artifact
+
+    def test_observer_uses_server_recipes_only_for_explicit_negative_tests(self):
+        artifact = self.cached_graphics()
+        for observe in (True, False):
+            output = self.root / ("observer" if observe else "smoke")
+            args = ["disk", "--cache-dir", str(self.cache), "--output", str(output),
+                    "--builder", "docker", "--offline", "--with-tests"]
+            if observe:
+                args.append("--intel-observer")
+            helpers = []
+
+            def cargo(command, **kwargs):
+                env = kwargs["env"]
+                self.assertEqual(env["NANAMI_BUILD_BACKEND"], "docker")
+                self.assertEqual(env["NANAMI_BUILD_CACHE"], str(self.cache))
+                self.assertIn("--offline", command)
+                if "--bin" in command:
+                    self.assertNotIn("NANAMI_INTEL_TEST_OBSERVER", env)
+                    binary = command[command.index("--bin") + 1]
+                    helpers.append(binary)
+                    if binary == "intel-icd-check":
+                        features = command[command.index("--features") + 1]
+                        self.assertEqual(set(features.split(",")), {"graphics", "guest-observer"})
+                    return
+                self.assertIn("--graphics", command)
+                self.assertEqual(env.get("NANAMI_INTEL_TEST_OBSERVER"), "1" if observe else None)
+                self.assertEqual([Path(command[i + 1]).name for i, arg in enumerate(command)
+                                  if arg == "--linux-bin"], helpers)
+                Path(command[command.index("--output-image") + 1]).write_bytes(b"disk")
+
+            with self.subTest(observer=observe), mock.patch.dict(
+                    os.environ, {"NANAMI_INTEL_TEST_OBSERVER": "1"}, clear=True), \
+                    mock.patch.object(build, "desktop_probe"), mock.patch("sys.stdout", io.StringIO()), \
+                    mock.patch.object(build.subprocess, "check_output", return_value=str(artifact)), \
+                    mock.patch.object(build.subprocess, "run", side_effect=cargo):
+                build.main(args)
+                self.assertEqual(helpers, ["negoto-smoke", "intel-icd-check"] if observe else ["negoto-smoke"])
+                manifest = json.loads((output / "manifest.json").read_text())
+                self.assertTrue(manifest["test_autostart"])
+                self.assertEqual(manifest["graphics"], "intel-observer" if observe else "auto")
+
+    def test_automatic_profiles_share_one_disk_and_preserve_the_old_names(self):
+        artifact = self.cached_graphics()
 
         def xtask(command, **kwargs):
             self.assertIn("--offline", command)
@@ -197,5 +252,6 @@ class RecipeTest(unittest.TestCase):
         self.assertEqual((self.output / "SHA256SUMS").read_text().split()[0], hashlib.sha256(b"disk").hexdigest())
         manifest = json.loads((self.output / "manifest.json").read_text())
         self.assertEqual(manifest["graphics"], "auto")
+        self.assertNotIn("test_autostart", manifest)
         self.assertEqual(manifest["rootfs_size_mib"], 4096)
         self.assertEqual(manifest["disk_size_bytes"], (self.output / "nanami-debian.img").stat().st_size)

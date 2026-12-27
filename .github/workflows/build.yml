@@ -221,3 +221,12 @@ jobs:
           for service in alter intel_graphics_server; do
             file "nanami/servers/target/x86_64-unknown-a9n/release/$service" | grep 'ELF 64-bit.*x86-64'
           done
+      - name: Cross-compile the Debian negative control with the same dependencies
+        run: |
+          set -euo pipefail
+          ./thirdparty/debian/build.py disk --builder docker --with-tests --intel-observer \
+            --output "$RUNNER_TEMP/debian-observer"
+          (cd "$RUNNER_TEMP/debian-observer" && shasum -a 256 -c SHA256SUMS)
+          for helper in intel-icd-check negoto-smoke; do
+            file "nanami/servers/target/x86_64-unknown-a9n/release/$helper" | grep 'ELF 64-bit.*x86-64'
+          done

@@ -647,30 +647,33 @@ or `nanami-gpu-check --sync`. In the interactive QEMU test combine
 `--interactive-profile` with the corresponding check. See
 [the sharing measurements](../../tests/graphics/README.md) for interpretation.
 
-For CI, build a separate image replacing --with-graphics-checks with
---with-tests. That option installs an Xfce autostart probe and package
-tests. Keep the manual image free of this option and --intel-observer.
-The observer deliberately withholds GPU execution. It must fail pixel
-validation.
+For CI, use `disk --with-tests --output out/debian-ci` to install the
+Xfce autostart probe and package tests. Test disks have
+`test_autostart` set to true in `manifest.json`. Omit these tests from
+the interactive disk.
 
-For the separate negative control use `--with-tests --intel-observer`
-with the graphics archive and private guest ICD. Keep the same Intel
-archive build in the environment and use a separate output directory.
+For the negative control, add `--intel-observer` to a test build.
+Cargo uses the same Intel server and Venus client recipes. This sets
+`graphics` to `intel-observer` in the manifest. The observer records
+commands without executing them on a GPU. The pixel checks must fail.
+Keep this image separate from disks used to check real hardware.
 
 ```sh
-python3 -B thirdparty/debian/build.py --image --with-graphics --with-tests \
-    --intel-observer --venus-build "$dir/guest" --no-shared-linux \
-    --rootfs-tar "$dir/trixie.tar" --output "$dir/observer"
+./thirdparty/debian/build.py disk --with-tests --intel-observer --output out/debian-observer
+image=out/debian-observer/nanami-debian.img
 for driver in anv hasvk; do
     for cpu in 1 4; do
         python3 -B tests/negoto/qemu-smoke.py --debian --intel-observer "$driver" \
-            --image "$dir/observer/nanami-debian.img" --accel kvm --smp "$cpu" --timeout 85
+            --image "$image" --storage usb --accel kvm --smp "$cpu" --timeout 165
         python3 -B tests/negoto/qemu-smoke.py --debian-desktop --net user \
-            --intel-observer "$driver" --image "$dir/observer/nanami-debian.img" \
-            --accel kvm --smp "$cpu" --timeout 250
+            --intel-observer "$driver" --image "$image" --storage usb \
+            --accel kvm --smp "$cpu" --timeout 310
     done
 done
 ```
+
+The manual build without `disk` still requires `--with-graphics`,
+`--image`, `--venus-build` and `NANAMI_INTEL_MESA` for this check.
 
 This checks cross-process CPU mappings and resource release through
 both private Intel drivers. In the console one peer also exits with

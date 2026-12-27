@@ -507,7 +507,7 @@ def arguments(argv=None):
     parser.add_argument("--with-graphics-checks", action="store_true",
                         help="include vk-check and gl-check without enabling any automated tests")
     parser.add_argument("--intel-observer", action="store_true",
-                        help="negative control only, bind Alter to a test service with no GPU execution")
+                        help="use a renderer that executes no GPU commands (requires --with-tests)")
     parser.add_argument("--venus-build", type=Path,
                         help="use the private ICD from nanami/servers/apps/alter/shared/mesa/build-mesa.sh for the GPU profiles")
     parser.add_argument("--xorg-build", type=Path,
@@ -520,8 +520,8 @@ def arguments(argv=None):
     parser.add_argument("--no-shared-linux", action="store_true")
     args = parser.parse_args(argv)
     if args.action == "disk":
-        if args.intel_observer or args.venus_build or args.xorg_build:
-            parser.error("custom drivers and --intel-observer require the individual build options without disk")
+        if args.venus_build or args.xorg_build:
+            parser.error("custom drivers require the individual build options without disk")
         args.image = args.with_graphics = args.with_graphics_checks = True
         args.output = args.output or REPO / "out/debian"
         args.cache_dir = (args.cache_dir or REPO / "out/dependencies").absolute()
@@ -544,8 +544,11 @@ def arguments(argv=None):
         args.shared_linux_dir = args.shared_linux_dir or REPO / "shared-linux"
     if (args.venus_build is not None or args.xorg_build is not None or args.with_graphics_checks) and not args.with_graphics:
         parser.error("--venus-build, --xorg-build and --with-graphics-checks require --with-graphics")
-    if args.intel_observer and not (args.with_tests and args.venus_build and os.environ.get("NANAMI_INTEL_MESA")):
-        parser.error("--intel-observer requires --with-tests, --venus-build and NANAMI_INTEL_MESA")
+    if args.intel_observer:
+        if not args.with_tests:
+            parser.error("--intel-observer requires --with-tests")
+        if args.action != "disk" and not (args.venus_build and os.environ.get("NANAMI_INTEL_MESA")):
+            parser.error("manual --intel-observer builds require --venus-build and NANAMI_INTEL_MESA")
     if args.size_mib < 512:
         parser.error("--size-mib must be at least 512")
     if args.with_tests and not args.image:
@@ -598,8 +601,9 @@ def package(args, directory, graphics_dir=None):
                 payload.extend(["--linux-bin", str(REPO / "nanami/servers/target/x86_64-unknown-a9n/release" / binary)])
             build_native("tests/negoto/guest/Cargo.toml", "negoto-smoke")
             if args.intel_observer:
+                features = "guest-observer,graphics" if args.action == "disk" else "guest-observer"
                 build_native("nanami/servers/core-services/intel-graphics-server/Cargo.toml",
-                             "intel-icd-check", "--features", "guest-observer")
+                             "intel-icd-check", "--features", features)
                 system["NANAMI_INTEL_TEST_OBSERVER"] = "1"
         if args.action == "disk":
             print("Building Nanami for x86_64 UEFI. The first Intel driver build can take several minutes.", flush=True)
@@ -646,10 +650,14 @@ def main(argv=None):
         manifest = json.loads((work / "manifest.json").read_text())
         manifest["rootfs_size_mib"] = args.size_mib
         manifest["disk_size_bytes"] = disk.stat().st_size
-        manifest["graphics"] = "auto"
+        manifest["graphics"] = "intel-observer" if args.intel_observer else "auto"
+        if args.with_tests:
+            manifest["test_autostart"] = True
         manifest["guest_graphics_sha256"] = json.loads((graphics_dir / "checksums.json").read_text())
         (result / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         result.rename(args.output)
+    if args.intel_observer:
+        print("Test disk only. The Intel observer deliberately runs no GPU commands.")
     print(f"Image ready: {args.output / disk.name}")
     print(f"Root filesystem {args.size_mib} MiB, whole disk {manifest['disk_size_bytes']} bytes")
     print(f"SHA-256: {sha256}")

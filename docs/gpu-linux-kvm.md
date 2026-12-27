@@ -5257,3 +5257,41 @@ blocks. At 4 KiB per block this accounts for 190.73 MiB or 97% of
 the additional bytes. A larger cache for repeat reads would not
 remove this initial load. The byte counts do not apportion elapsed
 time between I/O, mapping, linking and GLX initialization.
+
+### Testing the Intel drivers with the regular Debian build dependencies
+
+Use the [Debian test procedure](../thirdparty/debian/README.md#intel-gpu-profiles)
+with `disk --with-tests --intel-observer`. This is a negative control.
+The observer compiles shaders and records batches without submitting
+them to a GPU. It has a separate service name. Only the test build
+routes Alter's render discovery to that name. The `graphics` feature
+on the helper reuses the Intel and Venus component recipes, including
+when all the amd64 dependencies have already been built on Linux.
+Manual custom driver builds keep their explicit archive settings.
+
+The Linux x86_64 check used the Docker builder's cache offline. The
+2048 MiB test disk had SHA-256
+`d8f2ec753544dfd26fbb654622713868741269259bd852ba47688caf6b00b9e8`.
+Both service binaries in the ext2 image matched their local ELFs.
+The desktop autostart entry, `negoto-smoke` and `intel-icd-check`
+were present. Guest ICD and checker hashes matched the interactive disk.
+
+After building the test disk, a fresh 4096 MiB interactive build
+inherited `NANAMI_INTEL_TEST_OBSERVER=1` from the shell. The builder
+cleared the setting. Neither the Linux nor the FreeBSD adapter
+contained the test service name. There was no observer executable,
+smoke helper or test autostart. The manifest, entire ext2 partition,
+EFI loader, kernel and init matched the preceding interactive build.
+Of the 4,363,141,632 disk bytes, only 60 changed, all in FAT creation
+and modification timestamps in twelve directory entries. Use the
+checksum generated with each disk.
+
+All eight USB boots on KVM repeated the
+[earlier negative controls](#rejecting-the-no-execution-intel-renderer)
+with the same batch, release and memory counts. ANV Gen9 and HasVK Gen8
+each ran the console and Xfce with one and four vCPUs. The four
+console boots rejected both Vulkan and EGL pixels and checked the
+abandoned fence and surviving peer. The four desktop boots independently
+rejected Vulkan, EGL and GLX pixels, then passed the network, input
+and logout checks. This gives 20 rejected draws in total. Live render
+pages returned to zero on every boot. No physical GPU was used.

@@ -1675,10 +1675,13 @@ The readiness bitmap covers all 448 slots.
 Build `thread-clock.c` with `cc -O2 -Wall -Wextra -Werror -pthread`.
 Run it on an otherwise idle desktop or console with one and multiple
 vCPUs. Expect `THREAD-CLOCK-PASS`. A worker spins for about 300 ms while
-its parent waits in pthread_join. The check distinguishes the active
-thread from the parked one. It does not require an exact scheduler
-counter. The native `linux-clocks` tests also exercise oversubscription,
-failed resumes, duplicate transitions and timer failure.
+its parent waits at a barrier. The parent samples the worker through
+`pthread_getcpuclockid` while the worker is still alive, then joins it
+and reads the group balance through `clock_getcpuclockid`. The check
+distinguishes the active thread from the parked one and allows for
+setup and teardown time. The native `linux-clocks` tests also exercise
+oversubscription, repeated clock reads, stale IDs, failed resumes,
+duplicate transitions and timer failure.
 
 Build `thread-clock-placement.c` with the same compiler flags. Run with
 one and four CPUs and require `THREAD-CLOCK-PLACEMENT-PASS`. Three workers

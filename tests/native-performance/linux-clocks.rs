@@ -878,6 +878,62 @@ fn process_clock_follows_the_group_through_exit_reap_and_slot_reuse() {
 }
 
 #[test]
+fn polling_does_not_round_every_runnable_share_down_to_zero() {
+    let mut r = runtime(1_000_000_000);
+    for pid in 1..=3 {
+        r.managed[pid - 1].tgid = 1;
+        r.note_guest_cpu(pid, Some(0));
+        r.resume_guest(pid, pid).unwrap();
+    }
+    for now in 1..=302 {
+        assert_eq!(r.thread_cpu_ns(2, now, 1_000_000_000), Some(now / 3));
+        assert_eq!(r.process_cpu_ns(1, now, 1_000_000_000), Some(3 * (now / 3)));
+    }
+    FAKE.with_borrow_mut(|f| f.ticks = 302);
+    r.pause_guest(2);
+    assert_eq!(r.thread_cpu_ns(1, 303, 1_000_000_000), Some(100));
+    assert_eq!(r.thread_cpu_ns(1, 304, 1_000_000_000), Some(101));
+    assert_eq!(r.thread_cpu_ns(2, 304, 1_000_000_000), Some(100));
+}
+
+#[test]
+fn encoded_scheduler_clocks_resolve_the_task_at_each_query() {
+    let mut r = runtime(1_000_000_000);
+    let mut scratch = [0u64; 2];
+    r.posix_shm = scratch.as_mut_ptr() as Word;
+    r.managed[1].tgid = 1;
+    for pid in 1..=4 {
+        r.note_guest_cpu(pid, Some(pid - 1));
+        r.resume_guest(pid, pid).unwrap();
+        FAKE.with_borrow_mut(|f| f.ticks += 100);
+    }
+    let process = |id: Word| (!id << 3) | 2;
+    let thread = |id: Word| (!id << 3) | 6;
+    for (caller, id, expected) in [
+        (1, thread(2), 300), (2, thread(1) as u32 as Word, 400),
+        (2, thread(0), 300), (2, process(0), 700), (2, process(1), 700),
+        (2, process(2), 700), (2, process(3), 200),
+    ] {
+        assert_eq!(sys_clock_gettime(&mut r, caller, id, 1), Ok(0));
+        assert_eq!(scratch, [0, expected]);
+    }
+    assert_eq!(sys_clock_getres(&mut r, 2, process(2), 0), Err(EINVAL));
+    assert_eq!(sys_clock_getres(&mut r, 1, thread(2), 1), Ok(0));
+    assert_eq!(scratch, [0, 1]);
+    assert_eq!(sys_clock_getres(&mut r, 2, process(3) as u32 as Word, 0), Ok(0));
+    r.managed[3].rootfs.leader = 99;
+    let reads = FAKE.with_borrow(|f| f.clock_reads);
+    for id in [process(2), thread(3), process(4), thread(5), thread(1) - 1, process(1) - 2] {
+        assert_eq!(sys_clock_gettime(&mut r, 1, id, 1), Err(EINVAL));
+        assert_eq!(sys_clock_getres(&mut r, 1, id, 0), Err(EINVAL));
+    }
+    r.managed[1].pid = 8;
+    assert_eq!(sys_clock_gettime(&mut r, 1, thread(2), 1), Err(EINVAL));
+    assert_eq!(sys_clock_getres(&mut r, 1, thread(2), 1), Err(EINVAL));
+    FAKE.with_borrow(|f| assert_eq!(f.clock_reads, reads));
+}
+
+#[test]
 fn unavailable_and_tai_clocks_fail_without_timer_ipc() {
     let mut runtime = runtime(1_000_000_000);
     for id in [10, 11, Word::MAX] {

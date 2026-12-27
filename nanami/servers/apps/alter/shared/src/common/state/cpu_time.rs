@@ -64,16 +64,26 @@ impl CoreClock {
         share_ns: 0,
     };
 
-    fn advance(&mut self, now: Option<Word>) {
+    fn sample(&mut self, now: Option<Word>) {
         // A missing boundary cannot be reconstructed from the next sample.
         // Never charge a sleep across that gap.
         let last = core::mem::replace(&mut self.last_ns, now);
         if let (Some(last), Some(now)) = (last, now) {
             if self.runnable != 0 {
-                let elapsed = now.saturating_sub(last);
-                self.share_ns = self.share_ns.saturating_add(elapsed / self.runnable);
+                let share = now.saturating_sub(last) / self.runnable;
+                self.share_ns = self.share_ns.saturating_add(share);
+                // Frequent reads must not discard sub-nanosecond shares.
+                // Only consume the time already credited to every task.
+                self.last_ns = Some(last + share * self.runnable);
             }
         }
+    }
+
+    fn advance(&mut self, now: Option<Word>) {
+        self.sample(now);
+        // The membership is changing. Do not give newly runnable tasks
+        // any remainder from the previous set.
+        self.last_ns = now;
     }
 }
 
@@ -179,7 +189,7 @@ impl Runtime {
     pub fn thread_cpu_ns(&mut self, pid: Word, ticks: Word, hz: Word) -> Option<Word> {
         let task = self.managed[self.managed_slot(pid)?].cpu_time;
         let clock = &mut self.cpu_accounting.cores[task.cpu];
-        clock.advance(nanoseconds(ticks, hz));
+        clock.sample(nanoseconds(ticks, hz));
         Some(task.total(clock.share_ns))
     }
 
@@ -222,7 +232,7 @@ impl Runtime {
             }
             let task = member.cpu_time;
             let clock = &mut self.cpu_accounting.cores[task.cpu];
-            clock.advance(now);
+            clock.sample(now);
             total = total
                 .saturating_add(task.total(clock.share_ns))
                 .saturating_add(task.retired);

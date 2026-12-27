@@ -778,6 +778,13 @@ thread group at one sample time. It retains the time of exited and reaped
 threads, excludes other processes sharing the VM, and starts at zero for
 a new process. An exec within the same process preserves the balance.
 
+`clock_gettime` and `clock_getres` also accept the signed Linux scheduler
+clock IDs returned by `pthread_getcpuclockid` and `clock_getcpuclockid`.
+Thread clocks are visible within the caller's thread group. Process
+clock probes require a process leader in the same execution context.
+Alter resolves the target on every call, so reaping the task invalidates
+its ID. Separate user-only and profiling clocks remain unsupported.
+
 `clock_nanosleep` supports relative and absolute waits against `CLOCK_REALTIME`,
 `CLOCK_MONOTONIC`, and `CLOCK_BOOTTIME`, sharing the existing one-shot alarm and
 park/resume path with `nanosleep`. Known clocks without a sleep backend return

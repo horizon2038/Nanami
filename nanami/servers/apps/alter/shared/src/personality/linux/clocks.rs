@@ -28,6 +28,40 @@ pub(super) fn sys_gettimeofday(
     Ok(0)
 }
 
+enum CpuClock {
+    Process(Word),
+    Thread(Word),
+}
+
+// Linux clockid_t is signed and 32 bits wide. glibc encodes a PID/TID
+// as its complemented high 29 bits, followed by the per-thread flag
+// and a two-bit clock type. Only CPUCLOCK_SCHED reports elapsed CPU time.
+fn cpu_clock(runtime: &Runtime, caller: Word, id: i32, resolution: bool) -> Result<CpuClock, i32> {
+    match id {
+        2 => return Ok(CpuClock::Process(caller)),
+        3 => return Ok(CpuClock::Thread(caller)),
+        _ if id >= 0 || id & 3 != 2 => return Err(EINVAL),
+        _ => {}
+    }
+    let target = (!id >> 3) as Word;
+    let thread = id & 4 != 0;
+    if target == 0 {
+        return Ok(if thread { CpuClock::Thread(caller) } else { CpuClock::Process(caller) });
+    }
+    let current = runtime.managed_process(caller).ok_or(EINVAL)?;
+    let task = runtime.managed_process(target).ok_or(EINVAL)?;
+    if task.rootfs.leader != current.rootfs.leader {
+        return Err(EINVAL);
+    }
+    if thread {
+        return (task.tgid == current.tgid).then_some(CpuClock::Thread(target)).ok_or(EINVAL);
+    }
+    // clock_getcpuclockid probes with getres and requires a group leader.
+    // A direct gettime also accepts the calling thread's own TID.
+    (task.tgid == target || (!resolution && target == caller))
+        .then_some(CpuClock::Process(target)).ok_or(EINVAL)
+}
+
 pub(super) fn sys_clock_gettime(
     runtime: &mut Runtime,
     pid: Word,
@@ -37,24 +71,23 @@ pub(super) fn sys_clock_gettime(
     if timespec == 0 {
         return Err(EFAULT);
     }
-    let (seconds, nanoseconds) = match clock_id {
+    let (seconds, nanoseconds) = match clock_id as i32 {
         0 | 5 | 8 => super::realtime::realtime(runtime)?,
         1 | 4 | 6 | 7 | 9 => {
             refresh_clock_for(runtime, true)?;
             split_ticks(runtime.monotonic_ticks, runtime.monotonic_tick_hz)
         }
-        2 | 3 => {
+        id => {
+            let clock = cpu_clock(runtime, pid, id, false)?;
             refresh_clock_for(runtime, true)?;
             let ticks = runtime.monotonic_ticks;
             let hz = runtime.monotonic_tick_hz;
-            let ns = if clock_id == 2 {
-                runtime.process_cpu_ns(pid, ticks, hz)
-            } else {
-                runtime.thread_cpu_ns(pid, ticks, hz)
+            let ns = match clock {
+                CpuClock::Process(target) => runtime.process_cpu_ns(target, ticks, hz),
+                CpuClock::Thread(target) => runtime.thread_cpu_ns(target, ticks, hz),
             }.ok_or(ESRCH)?;
             split_ticks(ns, 1_000_000_000)
         }
-        _ => return Err(EINVAL),
     };
     write_guest_words(runtime, pid, timespec, [seconds, nanoseconds])?;
     Ok(0)
@@ -66,9 +99,9 @@ pub(super) fn sys_clock_getres(
     clock_id: Word,
     timespec: Word,
 ) -> Result<Word, i32> {
-    match clock_id {
+    match clock_id as i32 {
         0..=9 => {}
-        _ => return Err(EINVAL),
+        id => { cpu_clock(runtime, pid, id, true)?; }
     }
     if timespec != 0 {
         // The advertised timebase of a continuous source is immutable.

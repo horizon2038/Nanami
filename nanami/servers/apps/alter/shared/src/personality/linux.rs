@@ -805,9 +805,11 @@ pub fn dispatch_syscall(
             context.args[2],
             context.args[3],
         ),
-        SYS_GETXATTR | SYS_LGETXATTR | SYS_FGETXATTR => metadata::getxattr(
-            runtime, native_pid, context.number, context.args[0], context.args[1],
-        ),
+        SYS_SETXATTR | SYS_LSETXATTR | SYS_FSETXATTR
+        | SYS_GETXATTR | SYS_LGETXATTR | SYS_FGETXATTR
+        | SYS_LISTXATTR | SYS_LLISTXATTR | SYS_FLISTXATTR
+        | SYS_REMOVEXATTR | SYS_LREMOVEXATTR | SYS_FREMOVEXATTR =>
+            metadata::xattr(runtime, native_pid, context),
         SYS_STATX => sys_statx(
             runtime,
             native_pid,

@@ -1173,6 +1173,12 @@ mistaken for evidence that native capability access was actually removed.
 
 ## Permission changes and Tiny Core userspace
 
+Build `xattr.c` with `cc -O2 -Wall -Wextra -Werror -o xattr xattr.c` and
+run it in Alter/Linux. Require `XATTR-PASS`. The current VFS providers
+do not store extended attributes. Valid set, get, list and remove requests
+return EOPNOTSUPP. The probe checks file descriptors, dangling symlinks,
+bad input buffers, missing paths and unchanged output buffers.
+
 `file-mapping.c` exercises ordinary-file read-only `MAP_SHARED` through the real
 VFS/Alpha path: two aliases, native backing coherence via pwrite, fork, FD close,
 unlink, partial unmap, final-page zero fill, mprotect write rejection, and final

@@ -324,7 +324,10 @@ pub(super) fn syscall_arg_count(number: Word) -> usize {
         | SYS_SETITIMER
         | SYS_SCHED_GETAFFINITY | super::SYS_SCHED_SETAFFINITY | super::SYS_GETCPU => 3,
         super::SYS_MLOCK | super::SYS_MUNLOCK => 2,
+        super::SYS_SETXATTR | super::SYS_LSETXATTR | super::SYS_FSETXATTR => 5,
         super::SYS_GETXATTR | super::SYS_LGETXATTR | super::SYS_FGETXATTR => 4,
+        super::SYS_LISTXATTR | super::SYS_LLISTXATTR | super::SYS_FLISTXATTR => 3,
+        super::SYS_REMOVEXATTR | super::SYS_LREMOVEXATTR | super::SYS_FREMOVEXATTR => 2,
         SYS_MMAP
         | SYS_SENDMMSG
         | SYS_SELECT
@@ -453,9 +456,18 @@ pub(super) fn syscall_name(number: Word) -> &'static [u8] {
         SYS_SYNCFS => b"syncfs",
         SYS_STAT => b"stat",
         SYS_LSTAT => b"lstat",
+        super::SYS_SETXATTR => b"setxattr",
+        super::SYS_LSETXATTR => b"lsetxattr",
+        super::SYS_FSETXATTR => b"fsetxattr",
         super::SYS_GETXATTR => b"getxattr",
         super::SYS_LGETXATTR => b"lgetxattr",
         super::SYS_FGETXATTR => b"fgetxattr",
+        super::SYS_LISTXATTR => b"listxattr",
+        super::SYS_LLISTXATTR => b"llistxattr",
+        super::SYS_FLISTXATTR => b"flistxattr",
+        super::SYS_REMOVEXATTR => b"removexattr",
+        super::SYS_LREMOVEXATTR => b"lremovexattr",
+        super::SYS_FREMOVEXATTR => b"fremovexattr",
         SYS_STATX => b"statx",
         SYS_FSTAT => b"fstat",
         SYS_CHOWN => b"chown",

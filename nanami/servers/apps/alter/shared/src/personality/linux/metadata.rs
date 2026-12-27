@@ -8,24 +8,41 @@ use super::{
     LINUX_S_IFIFO, LINUX_S_IFSOCK, POSIX_FILE_TYPE_PIPE, POSIX_FILE_TYPE_SOCKET, STAT_SIZE,
 };
 
-/// No current VFS provider exports xattrs. Resolve the real target first
-/// so that a failed lookup is never mistaken for an unsupported attribute.
-/// Even a size probe must validate the name. Never touch the value buffer.
-pub(super) fn getxattr(runtime: &mut Runtime, pid: Word, syscall: Word, target: Word, name: Word)
+/// No current provider stores extended attributes. Validate inputs and
+/// resolve the actual file so callers can distinguish bad requests, missing
+/// files and an unsupported filesystem. Do not touch get/list output buffers.
+pub(super) fn xattr(runtime: &mut Runtime, pid: Word, call: super::LinuxSyscallContext)
     -> Result<Word, i32>
 {
-    match super::path_string::read_bounded(runtime, pid, name, 256) {
-        Ok(0) | Err(super::ENAMETOOLONG) => return Err(super::ERANGE),
-        Err(error) => return Err(error),
-        Ok(_) => {}
+    use super::{
+        SYS_SETXATTR, SYS_LSETXATTR, SYS_FSETXATTR, SYS_GETXATTR, SYS_FGETXATTR,
+        SYS_LISTXATTR, SYS_LLISTXATTR, SYS_FLISTXATTR, SYS_REMOVEXATTR, SYS_FREMOVEXATTR,
+    };
+    let [target, name, value, size, flags, _] = call.args;
+    let op = call.number;
+    let set = matches!(op, SYS_SETXATTR | SYS_LSETXATTR | SYS_FSETXATTR);
+    if set && flags as u32 & !3 != 0 { // XATTR_CREATE | XATTR_REPLACE
+        return Err(EINVAL);
     }
-    if syscall == super::SYS_FGETXATTR {
-        runtime.linux_file(pid, target).ok_or(EBADF)?;
+    if !matches!(op, SYS_LISTXATTR | SYS_LLISTXATTR | SYS_FLISTXATTR) {
+        match super::path_string::read_bounded(runtime, pid, name, 256) {
+            Ok(0) | Err(super::ENAMETOOLONG) => return Err(super::ERANGE),
+            Err(error) => return Err(error),
+            Ok(_) => {}
+        }
+    }
+    if set && size != 0 {
+        if size > 65536 { return Err(super::E2BIG); }
+        if size > runtime.posix_shm_size { return Err(EFAULT); }
+        super::read_target_memory(runtime, pid, value, size)?;
+    }
+    if matches!(op, SYS_FSETXATTR | SYS_FGETXATTR | SYS_FLISTXATTR | SYS_FREMOVEXATTR) {
+        runtime.linux_file(pid, target as u32 as Word).ok_or(EBADF)?;
     } else {
         let bytes = read_c_string(runtime, pid, target)?;
         if bytes == 0 { return Err(ENOENT); }
-        super::namespace::stat_at(runtime, pid, super::LINUX_AT_FDCWD, bytes,
-            syscall == super::SYS_GETXATTR)?;
+        let follow = matches!(op, SYS_SETXATTR | SYS_GETXATTR | SYS_LISTXATTR | SYS_REMOVEXATTR);
+        super::namespace::stat_at(runtime, pid, super::LINUX_AT_FDCWD, bytes, follow)?;
     }
     Err(EOPNOTSUPP)
 }

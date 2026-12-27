@@ -681,7 +681,7 @@ fn untouched_reservation_is_valid_only_for_the_next_controller_event() {
     let mut record = fault_route::Reservation::default();
     assert!(!record.cheap());
     for len in [4096, 2 << 20] {
-        record.reserved(42, 0x400000, len, 9);
+        record.reserved(42, 0x400000, len, 8, 9);
         assert!(record.cheap());
         assert!(!record.take_release(42, 0x400000, len, 9)); // nested operation
         record.begin_event();
@@ -690,7 +690,7 @@ fn untouched_reservation_is_valid_only_for_the_next_controller_event() {
         assert!(record.cheap());
         record.begin_event();
         assert!(!record.take_release(42, 0x400000, len, 9));
-        record.reserved(42, 0x400000, len, 10);
+        record.reserved(42, 0x400000, len, 9, 10);
         record.begin_event(); // page fault, signal, fork, copyout or another client
         record.begin_event();
         assert!(!record.take_release(42, 0x400000, len, 10));
@@ -708,17 +708,65 @@ fn release_needs_the_original_task_range_and_nonzero_backing_generation() {
         (42, 0x400000, 8192, 10),
     ] {
         let mut record = fault_route::Reservation::default();
-        record.reserved(42, 0x400000, 8192, 9);
+        record.reserved(42, 0x400000, 8192, 8, 9);
         record.begin_event();
         assert!(!record.take_release(pid, base, bytes, generation));
         assert!(!record.cheap());
         assert!(!record.take_release(42, 0x400000, 8192, 9));
     }
     let mut shared = fault_route::Reservation::default();
-    shared.reserved(42, 0x400000, 8192, 0);
+    shared.reserved(42, 0x400000, 8192, 8, 0);
     assert!(shared.cheap());
     shared.begin_event();
     assert!(!shared.take_release(42, 0x400000, 8192, 0));
+}
+
+#[test]
+fn disjoint_reservations_survive_only_a_contiguous_chain_of_logical_edits() {
+    let mut r = fault_route::Reservation::default();
+    for tid in 1..=8 {
+        r.begin_event();
+        r.reserved(tid, tid * 4096, 4096, tid, tid + 1);
+    }
+    let mut generation = 9;
+    for tid in [4, 2, 7, 6, 8, 1, 3, 5] {
+        r.begin_event();
+        assert!(r.take_release(tid, tid * 4096, 4096, generation));
+        generation += 1;
+        r.released(generation);
+    }
+    r.begin_event();
+    assert!(!r.take_release(4, 4 * 4096, 4096, generation));
+}
+
+#[test]
+fn backing_changes_interrupted_edits_and_slot_collisions_force_a_normal_release() {
+    for reason in 0..6 {
+        let mut r = fault_route::Reservation::default();
+        r.reserved(1, 4096, 4096, 5, 6);
+        r.begin_event();
+        match reason {
+            0 => r.reserved(2, 8192, 4096, 11, 12), // another VM or a backing change
+            1 => r.reserved(9, 8192, 4096, 6, 12), // same slot
+            2 => r.interrupt(), // signal or pending I/O
+            3 => r.reserved(2, 8192, 4096, 0, 12), // unknown prior generation
+            4 => {
+                r.reserved(2, 8192, 4096, 6, 12);
+                r.begin_event();
+                assert!(r.take_release(2, 8192, 4096, 12));
+                // Partial failure, no successful completion.
+            }
+            _ => {
+                r.reserved(2, 8192, 4096, 6, 12);
+                r.interrupt();
+                r.begin_event();
+                r.reserved(3, 12288, 4096, 12, 13);
+            }
+        }
+        r.begin_event();
+        let generation = match reason { 2 => 6, 5 => 13, _ => 12 };
+        assert!(!r.take_release(1, 4096, 4096, generation), "reason {reason}");
+    }
 }
 
 #[test]

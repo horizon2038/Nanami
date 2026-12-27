@@ -8,34 +8,56 @@ pub enum FaultRoute {
     Disabled,
 }
 
-/// One controller-wide record, never copied to a child or a VM peer. Only the
-/// very next event may return an untouched, private, unbacked reservation.
-/// Generation zero still describes cheap work, but cannot authorize a release.
+/// One controller-wide run of unbacked anonymous reservations and exact
+/// releases. Only these operations can carry evidence across a VMA edit.
+/// A fault, other IPC or a change to the shared backing generation breaks
+/// the run. Direct-mapped slots bound the cost of concurrent reservations.
 #[derive(Default)]
 pub struct Reservation {
     current: bool,
-    range: Option<(usize, usize, usize, usize)>,
+    generation: usize,
+    valid: u8,
+    ranges: [(usize, usize, usize); 8],
 }
 
 impl Reservation {
     pub fn begin_event(&mut self) {
         if !self.current {
-            self.range = None;
+            self.generation = 0;
         }
         self.current = false;
     }
 
-    pub fn reserved(&mut self, pid: usize, base: usize, bytes: usize, generation: usize) {
+    pub fn interrupt(&mut self) {
+        self.generation = 0;
+    }
+
+    pub fn reserved(&mut self, pid: usize, base: usize, bytes: usize, before: usize, after: usize) {
+        if before == 0 || before != self.generation || self.current {
+            self.valid = 0;
+        }
+        let index = pid % self.ranges.len();
+        self.ranges[index] = (pid, base, bytes);
+        self.valid |= 1 << index;
+        self.generation = after;
         self.current = true;
-        self.range = (generation != 0).then_some((pid, base, bytes, generation));
     }
 
     pub fn take_release(&mut self, pid: usize, base: usize, bytes: usize, generation: usize) -> bool {
-        if self.current || self.range.take() != Some((pid, base, bytes, generation)) {
+        let index = pid % self.ranges.len();
+        if self.current || core::mem::take(&mut self.generation) != generation || generation == 0
+            || self.valid & (1 << index) == 0 || self.ranges[index] != (pid, base, bytes)
+        {
             return false;
         }
+        self.valid &= !(1 << index);
         self.current = true;
         true
+    }
+
+    // Only a complete, successful logical unmap preserves the other slots.
+    pub fn released(&mut self, generation: usize) {
+        self.generation = generation;
     }
 
     /// Placement hint for the operation just completed, not evidence about PTEs.

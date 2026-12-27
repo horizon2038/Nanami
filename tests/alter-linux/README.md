@@ -11,6 +11,14 @@ Two threads then race their first stores to opposite ends of 256 sparse pages.
 Both stores must survive each fault and untouched bytes must remain zero.
 Build it with `build-glibc-fixtures.sh` and run `bin/anonymous-hole` in a disposable x86_64 guest.
 
+`anonymous-handoff.c` interleaves two threads' anonymous 4 KiB and 2 MiB
+reservations. One thread releases a range after its peer leaves it untouched,
+writes to it, or reads a pipe into it. The test checks both `mincore` and
+an actual faulting load after each release. Build with
+`gcc -O2 -pthread anonymous-handoff.c -o anonymous-handoff`. Run it together
+with `reservation-lifetime` in both isolated and UtD launches on 1 and 4 vCPUs.
+Require status zero and `ANONYMOUS-HANDOFF-PASS`.
+
 `file-sync-progress.c` alternates fsync and fdatasync on a dirty file. A
 child repeatedly asks the Linux controller for its process group. Build with
 `cc -O2 file-sync-progress.c -o file-sync-progress` and run on a writable

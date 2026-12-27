@@ -277,6 +277,15 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
                 }
             }
         };
+        // A completion, readiness wakeup or signal frame can write guest
+        // memory after dispatch, without a separate page-fault event.
+        #[cfg(target_arch = "x86_64")]
+        if runtime.reservation.cheap() && (runtime.readiness_changes != 0
+            || runtime.signals_pending || linux::queued_io::enabled()
+            || runtime.deferred_mmap.has_work())
+        {
+            runtime.reservation.interrupt();
+        }
         linux::queued_io::drive(&mut runtime);
         #[cfg(feature = "syscall-scope")]
         common::scope_events::record(&mut runtime, event_scope, event_kind);

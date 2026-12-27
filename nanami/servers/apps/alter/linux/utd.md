@@ -108,14 +108,21 @@ still use a receiver on the guest thread's CPU.
 
 ## Untouched anonymous reservations
 
-The controller remembers one newly deferred range until the next event.
-Only an exclusive UtD task can omit the release request to Alpha. Its
-next event must be a guest munmap for the same PID, exact page-rounded
-range and nonzero mapping generation. The controller still validates
-the request and removes the VMA. A page fault, copyout syscall, fork,
-notification or unrelated event consumes the opportunity. Shared VMs,
-partial unmaps, internal rollback and fixed replacements use the usual
-release path. The placement hint alone cannot authorize a release.
+On x86-64 the controller can omit the release request to Alpha for a
+fresh, unbacked anonymous reservation. The controller still validates
+the request and removes the VMA. Each guest munmap must match the
+reserving thread, base, page-rounded size and nonzero backing generation.
+UtD requires an exclusive VM. In isolated mode VM peers can interleave
+reservations because every first touch must go through the controller.
+
+Eight slots retain at most one range per thread. A collision replaces
+the older record. Only another fresh reservation or a successful exact
+release in the same VM carries the remaining records forward. The
+controller checks the generation before each edit and records its new
+value afterwards. Page faults, copyouts, notifications, fork, unrelated
+events and possible post-dispatch writes break the chain. Partial unmaps,
+internal rollback and fixed replacements always use the usual release
+path. The placement hint alone cannot authorize a release.
 
 The receiver cannot commit a VMA change from its read-only snapshot.
 Its stack is visible to the guest and discarded between requests. Local
@@ -128,6 +135,8 @@ Build `tests/alter-linux/reservation-lifetime.c` with
 `gcc -O2 -pthread -static -no-pie`. Check for exit status zero and
 `RESERVATION-LIFETIME-PASS` on 1 and 4 vCPUs. It checks reuse after a
 write or copyout, partial release, fork and access by a VM peer.
+Also run [anonymous-handoff](../../../../../tests/alter-linux/README.md)
+to check interleaved edits and the actual translation after release.
 
 ## Private address spaces
 

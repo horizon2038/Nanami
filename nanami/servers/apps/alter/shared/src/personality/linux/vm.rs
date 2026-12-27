@@ -213,6 +213,8 @@ fn mmap_inner(
             })
         };
     if _prot == LINUX_PROT_NONE || demand || deferred {
+        #[cfg(target_arch = "x86_64")]
+        let before = if deferred { reservation_generation(runtime, pid) } else { 0 };
         let (base, mapped) = mmap_stage!(runtime, AnonymousReserve, reserve_mapping(runtime, pid, len, Reservation::Anonymous(_prot)))?;
         if deferred && mapped == LINUX_PAGE_SIZE {
             runtime.managed_process(pid).ok_or(ESRCH)?.mappings.remember_single_page(base);
@@ -226,8 +228,8 @@ fn mmap_inner(
         if deferred {
             // Only this branch has just reserved a fresh gap without publishing
             // backing. MAP_FIXED, file mappings and eager allocations never arm it.
-            let generation = exclusive_generation(runtime, pid);
-            runtime.reservation.reserved(pid, base, mapped, generation);
+            let after = reservation_generation(runtime, pid);
+            runtime.reservation.reserved(pid, base, mapped, before, after);
         }
         return Ok(base);
     }
@@ -442,20 +444,22 @@ const STREAMED_FINAL_PERMISSIONS: bool = FINAL_PERMISSIONS
         None => true,
     };
 
-/// No other task may populate the reservation while the controller waits.
-/// A fresh mmap leaves the caller on the central fault route. Any first touch
-/// therefore delivers an event here before the next guest syscall.
+/// A first touch must reach this controller before acquiring any backing.
+/// All isolated threads have this property, including those with a private
+/// identity receiver. For UtD keep the sole-user restriction. Its private
+/// receiver must hand back before a new reservation can be created.
 #[cfg(target_arch = "x86_64")]
-fn exclusive_generation(runtime: &Runtime, pid: Word) -> Word {
+fn reservation_generation(runtime: &Runtime, pid: Word) -> Word {
     use crate::state::{OsPersonality, VmMembers};
     if pid == 0 || runtime.current_fault_pid != pid || runtime.signals_pending {
         return 0;
     }
     let Some(slot) = runtime.managed_slot(pid) else { return 0; };
     let task = &runtime.managed[slot];
-    if task.exited || task.vm_group == 0 || task.vm_members != VmMembers::singleton(slot)
+    if task.exited || task.vm_group == 0
+        || (task.mode != nanami_uapi::alter::ExecutionMode::Isolated
+            && task.vm_members != VmMembers::singleton(slot))
         || task.personality != OsPersonality::Linux
-        || task.mode != nanami_uapi::alter::ExecutionMode::UnderTheDesk
         || task.mmap_waiting || task.file_io_waiting || task.trace_enabled || task.diagnostics_enabled
     {
         return 0;
@@ -468,12 +472,18 @@ pub(super) fn guest_munmap(
 ) -> Result<Word, i32> {
     #[cfg(target_arch = "x86_64")]
     let untouched = {
-        let generation = exclusive_generation(runtime, pid);
+        let generation = reservation_generation(runtime, pid);
         runtime.reservation.take_release(pid, addr, len, generation)
     };
     #[cfg(not(target_arch = "x86_64"))]
     let untouched = false;
-    unmap(runtime, pid, addr, len, untouched)
+    let result = unmap(runtime, pid, addr, len, untouched);
+    #[cfg(target_arch = "x86_64")]
+    if untouched && result.is_ok() {
+        let after = reservation_generation(runtime, pid);
+        runtime.reservation.released(after);
+    }
+    result
 }
 
 pub(super) fn sys_munmap(

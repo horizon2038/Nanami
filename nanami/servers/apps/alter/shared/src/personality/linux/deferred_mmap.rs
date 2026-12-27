@@ -42,7 +42,7 @@ impl Controller {
         }
     }
 
-    fn has_work(&self) -> bool {
+    pub(crate) fn has_work(&self) -> bool {
         #[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
         if self.source_reader.has_pending() { return true; }
         !self.jobs.is_empty()

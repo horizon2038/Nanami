@@ -985,6 +985,40 @@ fn three_select_words_use_one_checked_batch_and_keep_overlapping_write_order() {
 }
 
 #[test]
+fn same_page_result_fields_share_one_permission_check_but_never_write_the_gap() {
+    #[repr(align(4096))]
+    struct Page([u8; 4096]);
+    for shared in [false, true] {
+        for gap_denied in [false, true] {
+            let mut scratch = [0; 32];
+            let mut r = runtime(&mut scratch);
+            r.private_shared = shared;
+            let mut output = Page([99; 4096]);
+            let base = output.0.as_mut_ptr() as Word;
+            r.denied = gap_denied.then_some(base + 50);
+            let fields = [
+                (base + 128, &[1u8; 64][..]),
+                (base + 8, &[2u8; 4][..]),
+                (base + 40, &[3u8; 8][..]),
+                (base + 52, &[4u8; 4][..]),
+            ];
+            guest_views::WRITE_HIT.with(|hit| hit.set(true));
+            guest_views::CACHED_WRITE_HIT.with(|hit| hit.set(true));
+            PERMISSION_CHECKS.with(|count| count.set(0));
+            assert_eq!(copyout_owned_many(&r, 5, &fields), Ok(()));
+            let checks = PERMISSION_CHECKS.with(|n| n.get());
+            assert_eq!(checks, if gap_denied { 1 + fields.len() } else { 1 });
+            let mut expected = [99; 4096];
+            for (target, bytes) in fields {
+                expected[target - base..target - base + bytes.len()].copy_from_slice(bytes);
+            }
+            assert_eq!(output.0, expected);
+            TRANSPORT.with(|t| assert!(t.borrow().calls.is_empty()));
+        }
+    }
+}
+
+#[test]
 fn owned_vector_hit_avoids_transport_and_scratch_without_writing_gaps() {
     let mut scratch = [0xabu8; 32];
     let runtime = runtime(&mut scratch);

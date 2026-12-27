@@ -457,6 +457,44 @@ fn preservation_excludes_touched_pages_stale_foreign_and_uncertain_leases() {
 }
 
 #[test]
+fn one_page_vectors_validate_the_whole_request_and_write_only_ordered_fields() {
+    let writer = WriteWindow::new();
+    let mut machine = Machine { batch: true, ..Machine::default() };
+    machine.page(7, PAGE, 11);
+    let fields = [
+        (2 * PAGE - 4, &[1u8; 4][..]),
+        (Word::MAX, &[][..]),
+        (PAGE, &[2u8; 4][..]),
+        (PAGE + 2, &[3u8; 2][..]),
+    ];
+    assert!(!writer.copy_from_many_cached(7, 1, 7, &fields, &mut machine));
+    assert_eq!(machine.grants, 0);
+    assert!(writer.copy_from_many(7, 1, 7, &fields, &mut machine));
+    assert_eq!(machine.grants, 1);
+    let mut expected = [11; PAGE];
+    expected[..4].copy_from_slice(&[2, 2, 3, 3]);
+    expected[PAGE - 4..].fill(1);
+    assert_eq!(*machine.pages[&(7, PAGE)].borrow(), expected);
+
+    let mut invalid = fields;
+    invalid[0] = (PAGE, &[9u8; 1]);
+    for tail in [Word::MAX, 2 * PAGE - 1] {
+        invalid[3].0 = tail;
+        assert!(!writer.copy_from_many_cached(7, 1, 7, &invalid, &mut machine));
+    }
+    let too_large = [(PAGE, &[7u8; PAGE][..]), (PAGE, &[8u8][..])];
+    assert!(!writer.copy_from_many_cached(7, 1, 7, &too_large, &mut machine));
+    for (owner, generation) in [(7, 0), (7, 2), (8, 1)] {
+        assert!(!writer.copy_from_many_cached(owner, generation, 7, &fields, &mut machine));
+    }
+    assert_eq!(*machine.pages[&(7, PAGE)].borrow(), expected);
+    machine.pages[&(7, PAGE)].borrow_mut().fill(11);
+    assert!(writer.copy_from_many_cached(7, 1, 7, &fields, &mut machine));
+    assert_eq!(*machine.pages[&(7, PAGE)].borrow(), expected);
+    assert_eq!((machine.grants, machine.releases), (1, 0));
+}
+
+#[test]
 fn cached_vectors_check_every_field_before_stores_and_keep_overlap_order() {
     let writer = WriteWindow::new();
     let mut machine = Machine::default();

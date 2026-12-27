@@ -696,33 +696,36 @@ impl WriteWindow {
             return false;
         }
         let mut total = 0usize;
+        let mut first = Word::MAX;
+        let mut last = 0;
         for &(destination, source) in buffers {
-            let Some(next) = total.checked_add(source.len()) else {
+            if source.is_empty() { continue; }
+            let Some(end) = destination.checked_add(source.len()) else {
                 return false;
             };
-            if next > PAGE || destination.checked_add(source.len()).is_none() {
-                return false;
-            }
-            total = next;
+            if source.len() > PAGE - total { return false; }
+            total += source.len();
+            first = first.min(destination);
+            last = last.max(end);
         }
+        if total == 0 { return true; }
         let mut state = self.0.state.borrow_mut();
-        let mut fragments = [WriteFragment::default(); MAX_WRITE_BUFFERS * 2];
-        let mut pages = [0; MAX_BATCH_PAGES];
-        let mut page_count = 0;
-        for &(destination, source) in buffers {
-            let mut offset = 0;
-            while offset < source.len() {
-                let address = destination + offset;
-                pages[page_count] = address & !(PAGE - 1);
-                page_count += 1;
-                offset += (PAGE - (address & (PAGE - 1))).min(source.len() - offset);
+        // A recvmsg result often shares one stack page with its payload.
+        // One ready lease covers all fields. No later grant can evict it.
+        let page = first & !(PAGE - 1);
+        if last - page <= PAGE {
+            let local = if CACHED {
+                self.0.cached(&state, owner, generation, page)
+            } else {
+                self.0.acquire(&mut state, owner, generation, pid, page, effects)
+            };
+            let Some(local) = local else { return false; };
+            for &(destination, source) in buffers {
+                if !source.is_empty() { effects.write(local, destination - page, source); }
             }
+            return true;
         }
-        let locals = if CACHED { None } else {
-            match self.0.prepare_pages(&mut state, owner, generation, pid, &pages[..page_count], effects) {
-                Some(locals) => Some(locals), None => return false,
-            }
-        };
+        let mut fragments = [WriteFragment::default(); MAX_WRITE_BUFFERS * 2];
         let mut count = 0;
         for &(destination, source) in buffers {
             let mut prepared = 0;
@@ -731,32 +734,41 @@ impl WriteWindow {
                 let page = address & !(PAGE - 1);
                 let offset = address - page;
                 let bytes = (PAGE - offset).min(source.len() - prepared);
-                let Some(local) = (if CACHED {
-                    self.0.cached(&state, owner, generation, page)
-                } else {
-                    Some(locals.as_ref().unwrap()[count])
-                })
-                else {
-                    return false;
-                };
-                fragments[count] = WriteFragment {
-                    local,
-                    page,
-                    offset,
-                    bytes,
-                };
+                fragments[count] = WriteFragment { local: 0, page, offset, bytes };
                 count += 1;
                 prepared += bytes;
             }
         }
-        for fragment in &fragments[..count] {
-            let lease = &state.leases[(fragment.local - self.0.base) / PAGE];
-            if !lease.ready
-                || lease.owner != owner
-                || lease.generation != generation
-                || lease.page != fragment.page
-            {
-                return false;
+        let fragments = &mut fragments[..count];
+        if CACHED {
+            // No grants can change a lease under this borrow. Check each
+            // page before any store and reuse adjacent translations.
+            let mut previous = (Word::MAX, 0);
+            for fragment in fragments.iter_mut() {
+                if fragment.page != previous.0 {
+                    let Some(local) = self.0.cached(&state, owner, generation, fragment.page) else {
+                        return false;
+                    };
+                    previous = (fragment.page, local);
+                }
+                fragment.local = previous.1;
+            }
+        } else {
+            let mut pages = [0; MAX_WRITE_BUFFERS * 2];
+            for (page, fragment) in pages.iter_mut().zip(fragments.iter()) {
+                *page = fragment.page;
+            }
+            let Some(locals) = self.0.prepare_pages(
+                &mut state, owner, generation, pid, &pages[..count], effects,
+            ) else { return false; };
+            for (fragment, local) in fragments.iter_mut().zip(locals) {
+                let lease = &state.leases[(local - self.0.base) / PAGE];
+                if !lease.ready || lease.owner != owner || lease.generation != generation
+                    || lease.page != fragment.page
+                {
+                    return false;
+                }
+                fragment.local = local;
             }
         }
         let mut fragment_index = 0;

@@ -405,14 +405,25 @@ pub(super) fn copyout_owned_many<const N: usize>(
 fn copyout_owned_many_inner<const N: usize>(
     runtime: &Runtime, pid: Word, buffers: &[(Word, &[u8]); N],
 ) -> Result<(), i32> {
-    if super::private_memory::needs_checked_write_preparation(runtime, pid) {
-        let cached_permissions_valid = N != 0 && N <= super::guest_views::MAX_WRITE_BUFFERS
-            && buffers.iter().all(|(target, source)| !source.is_empty()
-                && runtime.memory_access_allowed(pid, *target, source.len(), 2));
-        if cached_permissions_valid {
+    // One successful span check covers every field on that page. A gap
+    // can fail the check even when all actual destinations are permitted.
+    let span = single_page_copyout_span(buffers);
+    let checked = span.filter(|&(base, bytes)| runtime.memory_access_allowed(pid, base, bytes, 2));
+    let valid = checked.is_some() || buffers.iter().all(|(target, source)| {
+        !source.is_empty() && runtime.memory_access_allowed(pid, *target, source.len(), 2)
+    });
+    let prepare = super::private_memory::needs_checked_write_preparation(runtime, pid);
+    if valid && (!prepare || N <= super::guest_views::MAX_WRITE_BUFFERS) {
+        if let Some((base, bytes)) = checked {
+            super::private_memory::invalidate_checked_write_origin(runtime, pid, base, bytes);
+        } else {
             for &(target, source) in buffers {
                 super::private_memory::invalidate_checked_write_origin(runtime, pid, target, source.len());
             }
+        }
+    }
+    if prepare {
+        if valid && N != 0 && N <= super::guest_views::MAX_WRITE_BUFFERS {
             if super::guest_views::copy_from_owned_many_cached(runtime, pid, buffers) {
                 return Ok(());
             }
@@ -423,26 +434,19 @@ fn copyout_owned_many_inner<const N: usize>(
                 if copied { return Ok(()); }
             }
         }
-        if let Some((base, bytes)) = single_page_copyout_span(buffers) {
-            let permissions_valid = cached_permissions_valid || buffers.iter().all(|(target, source)|
-                runtime.memory_access_allowed(pid, *target, source.len(), 2));
-            if permissions_valid {
-                // Every field uses the same backing page: any COW detach
-                // failure would already fail the first field. Prepare once,
-                // then retain the original ordered view/vector stores.
-                return super::private_memory::with_checked_private_write(runtime, pid, base, bytes, ||
-                    copyout_owned_many_prepared(runtime, pid, buffers, true));
-            }
+        if let Some((base, bytes)) = span.filter(|_| valid) {
+            // Every field uses the same backing page: any COW detach
+            // failure would already fail the first field. Preparation
+            // invalidates that page's readonly origin before the stores.
+            return super::private_memory::with_checked_private_write(runtime, pid, base, bytes, ||
+                copyout_owned_many_prepared(runtime, pid, buffers, true));
         }
         // Keep ordered field faults: preparing every field before storing the
         // first would suppress its committed prefix when a later detach fails.
         for &(target, source) in buffers { copyout_owned(runtime, pid, target, source)?; }
         return Ok(());
     }
-    let permissions_valid = buffers.iter().all(|(target, source)| {
-        !source.is_empty() && runtime.memory_access_allowed(pid, *target, source.len(), 2)
-    });
-    copyout_owned_many_prepared(runtime, pid, buffers, permissions_valid)
+    copyout_owned_many_prepared(runtime, pid, buffers, valid)
 }
 
 fn single_page_copyout_span<const N: usize>(buffers: &[(Word, &[u8]); N]) -> Option<(Word, Word)> {
@@ -471,11 +475,6 @@ fn report_cold_write_view(_pid: Word, _kind: &str, _bytes: Word, _copied: bool) 
 fn copyout_owned_many_prepared<const N: usize>(
     runtime: &Runtime, pid: Word, buffers: &[(Word, &[u8]); N], permissions_valid: bool,
 ) -> Result<(), i32> {
-    if permissions_valid && !buffers.is_empty() {
-        for &(target, source) in buffers {
-            super::private_memory::invalidate_checked_write_origin(runtime, pid, target, source.len());
-        }
-    }
     if permissions_valid && super::guest_views::copy_from_owned_many(runtime, pid, buffers)
     {
         return Ok(());

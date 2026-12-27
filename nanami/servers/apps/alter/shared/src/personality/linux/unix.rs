@@ -1,7 +1,7 @@
 //! AF_UNIX is local to the Alter instance, not an IPv4/net-server transport.
 use super::*;
 use crate::state::readiness::{
-    PollFd, ReadinessWait, READY_UNIX, READY_UNIX_READ, READY_UNIX_WRITE,
+    PollFd, ReadinessWait, UnixWakeTargets, READY_UNIX, READY_UNIX_READ, READY_UNIX_WRITE,
 };
 use crate::state::unix_sockets::{Address, Credentials, Kind, Name, Socket};
 use alloc::vec::Vec;
@@ -443,6 +443,20 @@ pub(super) fn supports_edge(runtime: &Runtime, file: LinuxFile) -> bool {
 }
 
 pub(super) fn notify_edge(runtime: &mut Runtime, id: Word, events: i16) -> bool {
+    // Only a pure I/O edge has an exact direction in the cached epoll
+    // subscriptions. Close and error hints also reach other watch types.
+    let mut targets = UnixWakeTargets::EMPTY;
+    let source = match events {
+        LINUX_POLLIN => {
+            targets.note_read(id);
+            READY_UNIX_READ
+        }
+        LINUX_POLLOUT => {
+            targets.note_write(Some(id));
+            READY_UNIX_WRITE
+        }
+        _ => 0,
+    };
     let mut events = events;
     if events & LINUX_POLLIN != 0 {
         events |= LINUX_POLLRDNORM;
@@ -456,9 +470,9 @@ pub(super) fn notify_edge(runtime: &mut Runtime, id: Word, events: i16) -> bool 
         // full HUP when only the peer's write side has closed.
         events |= LINUX_POLLRDHUP;
     }
-    runtime
-        .poll_objects
-        .notify_file(file(id, 0), events as u16 as u32)
+    runtime.poll_objects.notify_file_if(file(id, 0), events as u16 as u32, |mask| {
+        source == 0 || targets.intersects(source, mask.unix)
+    })
 }
 
 pub(super) fn readiness(runtime: &Runtime, id: Word) -> Result<i16, i32> {

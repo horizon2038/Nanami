@@ -2364,6 +2364,22 @@ Test sequenced packets, streams and datagrams. For sequenced packets and
 streams also check that a peer closing with unread data raises POLLERR
 until SO_ERROR consumes ECONNRESET. Require `UNIX-HALF-CLOSE-PASS`.
 
+## UNIX notifications with unrelated epoll watches
+
+Build with `cc -std=c11 -O2 -static -Wall -Wextra -Werror -o epoll-unix-notify epoll-unix-notify.c`.
+Run on Linux and in the guest. Require `EPOLL-UNIX-NOTIFY-PASS`.
+The test creates 32 epoll sets and 24 stream socket pairs, then measures
+2,048 one-byte write/read pairs on a separate stream. The first series
+leaves the sets empty. The second registers the same 24 endpoints with
+each set and waits once so the supervisor can cache their interests.
+Each series prints seven samples after two warmups. Divide elapsed
+nanoseconds by the pair count and compare medians on the same machine.
+
+Unrelated data must leave every set quiet. A write to a watched stream
+must deliver one edge per set, alternating between IN and RDNORM.
+The test changes the registration to one-shot OUT, rearms with no
+requested I/O direction and verifies HUP after the peer closes.
+
 ## TCP epoll registrations across connect and FD reuse
 
 Build with `cc -std=c11 -O2 -static -Wall -Wextra -Werror -o epoll-tcp epoll-tcp.c`.

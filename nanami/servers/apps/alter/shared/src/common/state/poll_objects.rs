@@ -238,6 +238,8 @@ pub struct Objects {
     // so invalidate before handing out &mut Object; rebuild on the next query.
     timer_slots: core::cell::Cell<Option<[u64; TIMER_WORDS]>>,
     epoll_slots: core::cell::Cell<Option<[u64; TIMER_WORDS]>>,
+    #[cfg(test)]
+    pub edge_watch_visits: usize,
     ring_slots: core::cell::Cell<Option<[u64; TIMER_WORDS]>>,
     // None: unknown. Some(None): no armed timers. Some(Some(t)): no timer
     // can expire before t. Removal may leave this conservative bound early.
@@ -262,6 +264,8 @@ impl Objects {
             slots: [u16::MAX; OBJECT_LIMIT],
             timer_slots: core::cell::Cell::new(Some([0; TIMER_WORDS])),
             epoll_slots: core::cell::Cell::new(Some([0; TIMER_WORDS])),
+            #[cfg(test)]
+            edge_watch_visits: 0,
             ring_slots: core::cell::Cell::new(Some([0; TIMER_WORDS])),
             expiry_bound: Some(None),
         }
@@ -629,12 +633,29 @@ impl Objects {
 
     /// Coalesce provider events without consuming level readiness or allocating.
     pub fn notify_file(&mut self, file: LinuxFile, events: u32) -> bool {
+        self.notify_file_if(file, events, |_| true)
+    }
+
+    /// Skip a watch list only when its current subscriptions exclude this
+    /// notification. An unknown mask or possible match needs the exact
+    /// open-description check, including for a hash collision.
+    pub(crate) fn notify_file_if(
+        &mut self,
+        file: LinuxFile,
+        events: u32,
+        interested: impl Fn(EpollSources) -> bool,
+    ) -> bool {
         let mut notified = false;
         let slots = self.epoll_slots();
         for index in Self::slot_indices(slots) {
             let Some((_, Object::Epoll(epoll))) = self.entries.get_mut(index) else {
                 continue;
             };
+            if epoll.source_mask.get().is_some_and(|mask| !interested(mask)) {
+                continue;
+            }
+            #[cfg(test)]
+            { self.edge_watch_visits += epoll.watches.len(); }
             for watch in &mut epoll.watches {
                 if watch.armed
                     && watch.events & EPOLL_EDGE != 0

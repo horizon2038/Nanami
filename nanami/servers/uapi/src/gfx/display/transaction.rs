@@ -19,8 +19,9 @@ pub const TEST_SCANOUT: Word = 0x5018;
 pub const SCANOUT: Word = 0x5019;
 pub const CREATE_SCANOUT: Word = 0x501a;
 /// Optional fixed-size ARGB plane. Only the current primary owner may
-/// allocate it. A successful SET latches the image at its top-left
-/// hotspot. MOVE changes only the position. DESTROY hides and retires it.
+/// allocate it. TEST and SET take [id, x | y << 32, hotspot, 0].
+/// The default hotspot is the top left. MOVE takes [id, x | y << 32,
+/// 0, 0] and positions the latched hotspot. DESTROY hides and retires it.
 pub const CREATE_CURSOR: Word = 0x501b;
 pub const TEST_CURSOR: Word = 0x501c;
 pub const SET_CURSOR: Word = 0x501d;
@@ -52,6 +53,9 @@ pub const DAMAGE_TRACKING: u64 = 1 << 6;
 /// One pending direct flip. The provider can serve other clients while
 /// the compositor waits outside the display service.
 pub const QUEUED_SCANOUT: u64 = 1 << 8;
+/// TEST and SET accept an image-relative hotspot packed as x | y << 32.
+/// Both coordinates must be less than CURSOR_SIDE.
+pub const CURSOR_HOTSPOT: u64 = 1 << 9;
 pub const MAX_DAMAGE: usize = 3;
 
 pub const XRGB8888: u32 = u32::from_le_bytes(*b"XR24");

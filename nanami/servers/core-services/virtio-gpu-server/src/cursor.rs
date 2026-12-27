@@ -163,10 +163,10 @@ impl<T: Transport> Queue<T> {
         resource: u32,
         x: u32,
         y: u32,
-        upload: bool,
+        image_hotspot: Option<[u32; 2]>,
     ) -> Result<(), RequestError> {
         self.ensure_healthy()?;
-        let command = wire::Command::cursor(scanout, resource, x, y, upload);
+        let command = wire::Command::cursor(scanout, resource, x, y, image_hotspot);
         // On error quarantine only cursorq. Its DMA remains pinned until
         // device reset, and the primary plane can continue to present.
         let mut cursor = self.cursor.take().ok_or(RequestError::Unsupported)?;

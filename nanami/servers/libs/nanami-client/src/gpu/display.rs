@@ -22,12 +22,26 @@ impl Cursor {
         port: Word,
         x: u32,
         y: u32,
+        pixel: impl FnMut(Word, Word) -> u32,
+    ) -> Result<Self, RequestError> {
+        Self::show_with_hotspot(port, x, y, [0, 0], pixel)
+    }
+
+    pub fn show_with_hotspot(
+        port: Word,
+        x: u32,
+        y: u32,
+        hotspot: [Word; 2],
         mut pixel: impl FnMut(Word, Word) -> u32,
     ) -> Result<Self, RequestError> {
+        if hotspot.iter().any(|&v| v >= CURSOR_SIDE) {
+            return Err(RequestError::InvalidArgument);
+        }
+        let hot = hotspot[0] | (hotspot[1] << 32);
         let layout = Layout::new(CURSOR_SIDE, CURSOR_SIDE, CURSOR_SIDE * 4)
             .ok_or(RequestError::InvalidArgument)?;
         let cursor = Self(super::allocate(port, layout, 0, CREATE_CURSOR)?);
-        let result = cursor.position(TEST_CURSOR, x, y).and_then(|()| {
+        let result = cursor.position(TEST_CURSOR, x, y, hot).and_then(|()| {
             for row in 0..CURSOR_SIDE {
                 for col in 0..CURSOR_SIDE {
                     // SAFETY: the cursor allocation spans all 64 rows and
@@ -40,7 +54,7 @@ impl Cursor {
                 }
             }
             core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-            cursor.position(SET_CURSOR, x, y)
+            cursor.position(SET_CURSOR, x, y, hot)
         });
         if let Err(error) = result {
             cursor.hide()?;
@@ -49,16 +63,17 @@ impl Cursor {
         Ok(cursor)
     }
 
-    fn position(&self, code: Word, x: u32, y: u32) -> Result<(), RequestError> {
+    fn position(&self, code: Word, x: u32, y: u32, hot: Word) -> Result<(), RequestError> {
         let pos = x as Word | ((y as Word) << 32);
-        if request(self.0.port, code, [self.0.id, pos, 0, 0], 3)? != (0, 0) {
+        let words = if hot == 0 { 3 } else { 4 };
+        if request(self.0.port, code, [self.0.id, pos, hot, 0], words)? != (0, 0) {
             return Err(RequestError::Protocol);
         }
         Ok(())
     }
 
     pub fn move_to(&self, x: u32, y: u32) -> Result<(), RequestError> {
-        self.position(MOVE_CURSOR, x, y)
+        self.position(MOVE_CURSOR, x, y, 0)
     }
 
     pub fn hide(self) -> Result<(), RequestError> {

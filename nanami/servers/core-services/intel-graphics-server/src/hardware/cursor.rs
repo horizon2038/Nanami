@@ -23,6 +23,17 @@ const CSC: u32 = 1 << 24;
 const ARGB_64: u32 = 0x27;
 const _: () = assert!(CURSOR_SIDE == 64);
 
+// CURPOS stores each top-left coordinate as a sign and a magnitude.
+// Keep the hotspot on the requested pixel when the image extends past
+// the top or left of the pipe.
+fn coordinate(point: Word, hot: Word) -> Result<u32, RequestError> {
+    if hot >= CURSOR_SIDE || point.abs_diff(hot) > 0x7fff {
+        return Err(RequestError::InvalidArgument);
+    }
+    let sign = if point < hot { 1 << 15 } else { 0 };
+    Ok(sign | point.abs_diff(hot) as u32)
+}
+
 pub(super) struct Plane {
     control: u32,
     surface: Option<Word>,
@@ -113,6 +124,7 @@ impl Scanout {
         buffer: Buffer,
         x: Word,
         y: Word,
+        hotspot: [Word; 2],
         upload: bool,
     ) -> Result<(), RequestError> {
         self.ensure_healthy()?;
@@ -129,6 +141,7 @@ impl Scanout {
         {
             return Err(RequestError::InvalidArgument);
         }
+        let position = coordinate(x, hotspot[0])? | (coordinate(y, hotspot[1])? << 16);
         let plane = self.cursor.as_mut().ok_or(RequestError::Unsupported)?;
         if plane.failed {
             return Err(RequestError::Transport);
@@ -151,7 +164,7 @@ impl Scanout {
         }
         // BASE arms POS even when reusing the same GGTT image. Coalesced
         // movement needs no frame wait, rebind, cache clean or primary flip.
-        self.hardware.write(POS + step, (x | (y << 16)) as u32);
+        self.hardware.write(POS + step, position);
         self.hardware.write(BASE + step, gpu as u32);
         if upload {
             self.wait_cursor(gpu as u32, control)?;

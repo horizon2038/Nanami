@@ -9,6 +9,7 @@ struct TwoQueues {
     defer: bool,
     pending: Vec<u16>,
     commands: Vec<(u32, u32, u32, u32)>,
+    hotspot: [u32; 2],
 }
 
 impl TwoQueues {
@@ -75,17 +76,18 @@ impl Transport for TwoQueues {
         let command = model(|m| m.local(physical, 56));
         let word = |offset| unsafe { load32(command + offset) };
         assert_eq!(word(24), 2);
-        assert_eq!(
-            (word(4), word(36), word(44), word(48), word(52)),
-            (0, 0, 0, 0, 0)
-        );
+        assert_eq!((word(4), word(36), word(52)), (0, 0, 0));
+        let hot = [word(44), word(48)];
         if word(0) == wire::UPDATE_CURSOR && word(40) != 0 {
+            self.hotspot = hot;
             model(|m| {
                 let sprite = &m.resources[&word(40)];
                 assert_eq!(sprite.format, 1);
                 assert_eq!(sprite.pixels[..4], [1, 2, 3, 4]);
                 assert_eq!(m.commands.last(), Some(&wire::TRANSFER));
             });
+        } else {
+            assert_eq!(hot, [0, 0]);
         }
         self.commands.push((word(0), word(40), word(28), word(32)));
         if self.defer {
@@ -111,6 +113,7 @@ fn device() -> driver::Display<TwoQueues> {
             defer: false,
             pending: Vec::new(),
             commands: Vec::new(),
+            hotspot: [0, 0],
         },
         24,
     );
@@ -136,6 +139,7 @@ fn fenced_argb_upload_and_async_moves_survive_wrap_without_control_traffic() {
         .request(42, tx::SET_CURSOR, [id, 0, 0, 0], &mut display)
         .unwrap();
     let count = model(|m| m.commands.len());
+    assert_eq!(display.queue.transport.hotspot, [0, 0]);
     for i in 0..65_537 {
         let position = (i % 80) | ((i % 40) << 32);
         service
@@ -154,19 +158,38 @@ fn fenced_argb_upload_and_async_moves_survive_wrap_without_control_traffic() {
 }
 
 #[test]
+fn virtio_cursor_upload_carries_the_hotspot_and_moves_keep_logical_coordinates() {
+    let mut display = device();
+    let mut service = Service::default();
+    let mut call = |code, args| service.request(42, code, args, &mut display);
+    let (id, address) = call(tx::CREATE_CURSOR, [64 | 64 << 32, 256, tx::ARGB8888 as Word, 0]).unwrap();
+    unsafe { store32(address, 0x04030201) };
+    call(tx::SET_CURSOR, [id, 15 | 27 << 32, 11 | 12 << 32, 0]).unwrap();
+    call(tx::MOVE_CURSOR, [id, 0, 0, 0]).unwrap();
+    call(DESTROY, [id, 0, 0, 0]).unwrap();
+    let q = &display.queue.transport;
+    assert_eq!(q.hotspot, [11, 12]);
+    assert_eq!(q.commands, [
+        (wire::UPDATE_CURSOR, 2, 15, 27),
+        (wire::MOVE_CURSOR, 2, 0, 0),
+        (wire::UPDATE_CURSOR, 0, 0, 0),
+    ]);
+}
+
+#[test]
 fn cursor_reclaims_by_id_and_quarantines_bad_completions_independently() {
     let mut d = device();
     let q = &mut d.queue;
     q.transport.defer = true;
     for i in 0..4 {
-        q.cursor(2, 1, i, 0, false).unwrap();
+        q.cursor(2, 1, i, 0, None).unwrap();
     }
     let head = q.transport.pending.remove(2);
     q.transport.complete(head);
-    q.cursor(2, 1, 10, 0, false).unwrap();
+    q.cursor(2, 1, 10, 0, None).unwrap();
     assert_eq!(q.transport.pending.last(), Some(&head));
     q.transport.complete(9);
-    assert!(q.cursor(2, 1, 20, 0, false).is_err());
+    assert!(q.cursor(2, 1, 20, 0, None).is_err());
     assert!(!q.cursor_available());
     assert!(q.ensure_healthy().is_ok());
     let full = full(d.layout);

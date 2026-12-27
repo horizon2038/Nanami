@@ -22,7 +22,7 @@ impl Backend for Adapter<'_> {
                     | PAGE_FLIP
                     | VBLANK
                     | if self.display.modeset_available() { MODESET | ATOMIC_COMMIT } else { 0 }
-                    | if self.display.cursor_available() { HARDWARE_CURSOR } else { 0 }
+                    | if self.display.cursor_available() { HARDWARE_CURSOR | CURSOR_HOTSPOT } else { 0 }
                     | if self.display.queued_available() { QUEUED_SCANOUT } else { 0 }
                     | if self.display.direct_available() {
                         DIRECT_SCANOUT
@@ -68,8 +68,10 @@ impl Backend for Adapter<'_> {
         }
         self.display.allocate_scanout(owner, layout)
     }
-    fn update_cursor(&mut self, buffer: Buffer, x: Word, y: Word, upload: bool) -> Result<(), RequestError> {
-        self.display.update_cursor(buffer, x, y, upload)
+    fn update_cursor(
+        &mut self, buffer: Buffer, x: Word, y: Word, hotspot: [Word; 2], upload: bool,
+    ) -> Result<(), RequestError> {
+        self.display.update_cursor(buffer, x, y, hotspot, upload)
     }
     fn hide_cursor(&mut self, buffer: Buffer) -> Result<(), RequestError> {
         self.display.hide_cursor(buffer)

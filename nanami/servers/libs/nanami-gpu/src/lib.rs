@@ -62,6 +62,7 @@ pub trait Backend {
         _buffer: Buffer,
         _x: Word,
         _y: Word,
+        _hotspot: [Word; 2],
         _upload: bool,
     ) -> Result<(), RequestError> {
         Err(RequestError::Unsupported)
@@ -177,7 +178,7 @@ pub struct Service {
     // explicit retirement of either of the two possible display readers.
     queued: Option<(usize, Word)>,
     // Keep the plane pinned through a failed activation or hide.
-    cursor: Option<(Word, bool)>,
+    cursor: Option<display::CursorLease>,
     next_id: Word,
     bytes: Word,
 }
@@ -226,7 +227,7 @@ impl Service {
     fn retire(&mut self, index: usize, backend: &mut impl Backend) -> Result<(), RequestError> {
         self.detach_front(index, backend)?;
         let buffer = self.buffers[index].unwrap().buffer;
-        if self.cursor.is_some_and(|(id, _)| id == buffer.id) {
+        if self.cursor.is_some_and(|cursor| cursor.id == buffer.id) {
             backend.hide_cursor(buffer)?;
             self.cursor = None;
         }

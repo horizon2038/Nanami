@@ -73,12 +73,16 @@ impl Command {
         put32(&mut c.bytes, 24, id);
         c
     }
-    pub fn cursor(scanout: u32, id: u32, x: u32, y: u32, upload: bool) -> Self {
-        let mut c = Self::new(if upload { UPDATE_CURSOR } else { MOVE_CURSOR }, 56);
+    pub fn cursor(scanout: u32, id: u32, x: u32, y: u32, hotspot: Option<[u32; 2]>) -> Self {
+        let mut c = Self::new(if hotspot.is_some() { UPDATE_CURSOR } else { MOVE_CURSOR }, 56);
         put32(&mut c.bytes, 24, scanout);
         put32(&mut c.bytes, 28, x);
         put32(&mut c.bytes, 32, y);
         put32(&mut c.bytes, 40, id);
+        if let Some([hot_x, hot_y]) = hotspot {
+            put32(&mut c.bytes, 44, hot_x);
+            put32(&mut c.bytes, 48, hot_y);
+        }
         c
     }
     pub fn attach(id: u32, physical: Word, bytes: Word) -> Self {

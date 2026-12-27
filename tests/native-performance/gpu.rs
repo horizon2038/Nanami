@@ -401,6 +401,46 @@ fn cursor_needs_a_primary_lease_and_moves_without_primary_damage() {
 }
 
 #[test]
+fn cursor_hotspot_is_validated_before_upload_and_latched_until_retirement() {
+    use display::{Cursor, SET_CURSOR, TEST_CURSOR};
+    mock::reset();
+    mock::FAKE.with_borrow_mut(|fake| {
+        fake.cursor_support = true;
+        fake.display_owner = 42;
+    });
+    // A legacy provider and an out-of-bounds hotspot fail before writing any pixels.
+    for hot in [[1, 1], [64, 0], [0, 64], [Word::MAX, 0]] {
+        assert!(Cursor::show_with_hotspot(1, 0, 0, hot, |_, _| panic!("upload")).is_err());
+    }
+    mock::FAKE.with_borrow_mut(|fake| {
+        assert!(fake.cursor_updates.is_empty());
+        fake.cursor_hotspots = true;
+    });
+    let (status, id, _) = mock::call(
+        display::CREATE_CURSOR, [64 | (64 << 32), 256, display::ARGB8888 as Word, 0], 4,
+    ).unwrap();
+    assert_eq!(status, 0);
+    for code in [TEST_CURSOR, SET_CURSOR] {
+        for hot in [64, 64 << 32, Word::MAX] {
+            assert_ne!(mock::call(code, [id, 0, hot, 0], 4).unwrap().0, 0);
+        }
+    }
+    assert_eq!(mock::call(DESTROY, [id, 0, 0, 0], 2).unwrap().0, 0);
+    let cursor = Cursor::show_with_hotspot(1, 0, 0, [63, 12], |_, _| 0xff66_7788).unwrap();
+    cursor.move_to(79, 39).unwrap();
+    mock::FAKE.with_borrow(|fake| {
+        assert_eq!(fake.last_hotspot, [63, 12]);
+        assert_eq!(fake.cursor_updates, [(0, 0, 0xff66_7788, true), (79, 39, 0xff66_7788, false)]);
+        let (request, args, words) = fake.calls.last().copied().unwrap();
+        assert_eq!((request, words), (display::MOVE_CURSOR, 3));
+        assert_eq!(args[2..], [0, 0]);
+    });
+    cursor.hide().unwrap();
+    Cursor::show(1, 0, 0, |_, _| 0).unwrap().hide().unwrap();
+    mock::FAKE.with_borrow(|fake| assert_eq!(fake.last_hotspot, [0, 0]));
+}
+
+#[test]
 fn cursor_retains_uncertain_dma_until_hide_is_acknowledged() {
     mock::reset();
     mock::FAKE.with_borrow_mut(|fake| {

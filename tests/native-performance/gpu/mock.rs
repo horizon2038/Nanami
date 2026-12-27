@@ -35,6 +35,8 @@ pub struct Fake {
     pub alternate: Option<provider::transaction::Mode>,
     pub refresh: u32,
     pub cursor_support: bool,
+    pub cursor_hotspots: bool,
+    pub last_hotspot: [Word; 2],
     pub fail_cursor: bool,
     pub cursor_updates: Vec<(Word, Word, u32, bool)>,
     pub cursor_hides: usize,
@@ -119,6 +121,7 @@ impl Backend for Fake {
                 },
                 features: DAMAGE_TRACKING
                     | if self.cursor_support { HARDWARE_CURSOR } else { 0 }
+                    | if self.cursor_support && self.cursor_hotspots { CURSOR_HOTSPOT } else { 0 }
                     | if self.direct { DIRECT_SCANOUT } else { 0 }
                     | if self.queue_delay.is_some() { QUEUED_SCANOUT } else { 0 }
                     | if self.alternate.is_some() { MODESET | ATOMIC_COMMIT } else { 0 }
@@ -155,7 +158,10 @@ impl Backend for Fake {
     fn allocate_cursor(&mut self, owner: Word, layout: Layout) -> Result<provider::Allocation, RequestError> {
         self.allocate(owner, layout)
     }
-    fn update_cursor(&mut self, buffer: Buffer, x: Word, y: Word, upload: bool) -> Result<(), RequestError> {
+    fn update_cursor(
+        &mut self, buffer: Buffer, x: Word, y: Word, hotspot: [Word; 2], upload: bool,
+    ) -> Result<(), RequestError> {
+        self.last_hotspot = hotspot;
         let first = unsafe { *(buffer.allocation.local as *const u32) };
         self.cursor_updates.push((x, y, first, upload));
         if self.fail_work || self.fail_cursor { Err(RequestError::Protocol) } else { Ok(()) }
@@ -303,6 +309,7 @@ pub fn call(code: Word, args: [Word; 4], words: u8) -> Result<(Word, Word, Word)
         | resource::IMPORT_RESOURCE | resource::QUERY_RESOURCE | resource::SIGNAL_SYNC | resource::CANCEL_WAIT | resource::CREATE_CHANNEL => 4,
         GET_INFO => 1,
         CREATE | CREATE_SCANOUT | CREATE_CURSOR | PRESENT => 4,
+        TEST_CURSOR | SET_CURSOR if args[2] != 0 => 4,
         TEST_CURSOR | SET_CURSOR | MOVE_CURSOR => 3,
         DESTROY => 2,
         FILL | COPY | PRESENT_BATCH | venus::REQUEST => 5,

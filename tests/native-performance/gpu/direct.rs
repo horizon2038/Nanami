@@ -114,6 +114,33 @@ fn predicted_edge_never_confers_plane_ownership_or_extends_the_timeout() {
 }
 
 #[test]
+fn intel_cursor_hotspot_encodes_negative_coordinates_without_moving_the_pointer() {
+    for pipe in 0..3 {
+        cursor_firmware(pipe);
+        let mut display = scanout();
+        let mut shared = Shared { owner: 42 };
+        let mut adapter = adapter::Adapter { display: &mut display, shared: &mut shared };
+        assert_ne!(adapter.display().unwrap().info.features & CURSOR_HOTSPOT, 0);
+        let mut service = gpu_provider::Service::default();
+        let mut call = |code, args| service.request(42, code, args, &mut adapter);
+        let (id, _) = call(CREATE_CURSOR, [64 | 64 << 32, 256, ARGB8888 as Word, 0]).unwrap();
+        let read = || MODEL.with_borrow(|m| m.mmio[(0x70088 + pipe * 0x1000) / 4]);
+        call(SET_CURSOR, [id, 0, 11 | 12 << 32, 0]).unwrap();
+        assert_eq!(read(), 0x800c_800b);
+        for (x, y, register) in [
+            (10, 13, 0x0001_8001),
+            (12, 11, 0x8001_0001),
+            (11, 12, 0),
+            (12, 14, 0x0002_0001),
+        ] {
+            call(MOVE_CURSOR, [id, x | y << 32, 0, 0]).unwrap();
+            assert_eq!(read(), register);
+        }
+        call(DESTROY, [id, 0, 0, 0]).unwrap();
+    }
+}
+
+#[test]
 fn intel_cursor_reuses_inherited_watermarks_and_never_flips_the_primary_on_motion() {
     for pipe in 0..3 {
         cursor_firmware(pipe);

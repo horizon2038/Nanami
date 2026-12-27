@@ -5,6 +5,13 @@ use super::{Backend, Buffer, Layout, Rect, RequestError, Service, Word, CAP_PRES
 use nanami_uapi::gfx::display::transaction::*;
 
 #[derive(Clone, Copy)]
+pub(super) struct CursorLease {
+    pub(super) id: Word,
+    hotspot: [Word; 2],
+    active: bool,
+}
+
+#[derive(Clone, Copy)]
 pub struct Display {
     pub info: DisplayInfo,
     pub layout: Layout,
@@ -109,27 +116,33 @@ impl Service {
                 let slot = self.buffers[self.slot_index(owner, args[0])?].unwrap();
                 let x = args[1] & 0xffff_ffff;
                 let y = args[1] >> 32;
-                if !slot.cursor || args[2..] != [0; 2]
+                if !slot.cursor || args[3] != 0
                     || x >= display.layout.width || y >= display.layout.height
                 {
                     return Err(RequestError::InvalidArgument);
                 }
                 if code == MOVE_CURSOR {
-                    if self.cursor != Some((slot.buffer.id, true)) {
+                    let cursor = self.cursor.filter(|c| c.id == slot.buffer.id && c.active)
+                        .ok_or(RequestError::InvalidArgument)?;
+                    if args[2] != 0 {
                         return Err(RequestError::InvalidArgument);
                     }
-                    backend.update_cursor(slot.buffer, x, y, false)?;
+                    backend.update_cursor(slot.buffer, x, y, cursor.hotspot, false)?;
                 } else {
-                    if self.cursor.is_some() {
+                    let hotspot = [args[2] & 0xffff_ffff, args[2] >> 32];
+                    if self.cursor.is_some() || hotspot.iter().any(|&v| v >= CURSOR_SIDE)
+                        || (args[2] != 0 && display.info.features & CURSOR_HOTSPOT == 0)
+                    {
                         return Err(RequestError::InvalidArgument);
                     }
                     if code == SET_CURSOR {
                         // The plane may be armed even if completion times
                         // out. Require a successful hide before freeing DMA.
-                        self.cursor = Some((slot.buffer.id, false));
+                        let cursor = CursorLease { id: slot.buffer.id, hotspot, active: false };
+                        self.cursor = Some(cursor);
                         core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
-                        backend.update_cursor(slot.buffer, x, y, true)?;
-                        self.cursor = Some((slot.buffer.id, true));
+                        backend.update_cursor(slot.buffer, x, y, hotspot, true)?;
+                        self.cursor = Some(CursorLease { active: true, ..cursor });
                     }
                 }
                 Ok((0, 0))

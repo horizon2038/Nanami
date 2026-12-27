@@ -1044,13 +1044,24 @@ directly and do not isolate one transport bottleneck.
 
 The display endpoint advertises HARDWARE_CURSOR only when a separate
 plane is usable. The primary owner can request a pinned 64×64 ARGB
-image with a top-left hotspot. TEST_CURSOR checks ownership, format and
-position without touching the device. SET_CURSOR activates the plane.
+image. The hotspot defaults to the top left. With CURSOR_HOTSPOT the
+third argument of TEST_CURSOR and SET_CURSOR can specify a pixel within
+the image as `x | (y << 32)`. TEST_CURSOR checks ownership, format,
+hotspot and position without touching the device. SET_CURSOR activates
+the plane and latches the hotspot until retirement.
 MOVE_CURSOR carries just the handle and packed coordinates. DESTROY
 must retire it before releasing the allocation. A failed activation
 cannot authorize a move or free uncertain DMA. A cursor cannot be
 imported as a primary image. Framebuffer-only clients keep the CPU
-cursor with the original coverage mask and colors.
+cursor.
+
+The position always names the pixel under the pointer. VirtIO supplies
+the hotspot in UPDATE_CURSOR and keeps MOVE_CURSOR unchanged. Intel
+subtracts the hotspot before arming CURPOS. Each axis has its own sign
+bit and magnitude so the image can extend above or left of the screen.
+See the [i915 register definitions](https://raw.githubusercontent.com/torvalds/linux/master/drivers/gpu/drm/i915/display/intel_cursor_regs.h)
+and [coordinate calculation](https://raw.githubusercontent.com/torvalds/linux/master/drivers/gpu/drm/i915/display/intel_cursor.c).
+The Intel tests exercise all three pipe addresses in the register model.
 
 The VirtIO display uses a fenced transfer on controlq and distinct
 descriptor pairs on cursorq. Moves retire asynchronously. Queue pressure,

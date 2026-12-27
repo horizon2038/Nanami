@@ -144,7 +144,7 @@ impl<T: Transport> Backend for Display<T> {
                 max_damage: 1,
                 features: DAMAGE_TRACKING
                     | if self.queue.cursor_available() {
-                        HARDWARE_CURSOR
+                        HARDWARE_CURSOR | CURSOR_HOTSPOT
                     } else {
                         0
                     },
@@ -167,6 +167,7 @@ impl<T: Transport> Backend for Display<T> {
         buffer: Buffer,
         x: Word,
         y: Word,
+        hotspot: [Word; 2],
         upload: bool,
     ) -> Result<(), RequestError> {
         self.authorize(buffer.owner)?;
@@ -180,11 +181,11 @@ impl<T: Transport> Backend for Display<T> {
                 Self::full(buffer.layout),
             ))?;
         }
-        self.queue
-            .cursor(self.scanout, id, x as u32, y as u32, upload)
+        let image = upload.then_some(hotspot.map(|v| v as u32));
+        self.queue.cursor(self.scanout, id, x as u32, y as u32, image)
     }
     fn hide_cursor(&mut self, _: Buffer) -> Result<(), RequestError> {
-        self.queue.cursor(self.scanout, 0, 0, 0, true)
+        self.queue.cursor(self.scanout, 0, 0, 0, Some([0, 0]))
     }
     fn release(&mut self, buffer: Buffer) -> Result<(), RequestError> {
         self.destroy_resource(buffer.allocation.gpu as u32)?;

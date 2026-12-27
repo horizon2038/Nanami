@@ -350,6 +350,8 @@ pub struct ManagedProcess {
     // Linux USER_HZ (100), measured from the timer service's monotonic epoch.
     pub started_at: Word,
     cpu_time: cpu_time::ThreadTime,
+    /// Zero until Alpha reports this task's effective CPU set.
+    pub cpu_mask: Word,
     pub job: ProcessJobControl,
     pub owner_pid: Word,
     pub rootfs: super::context::RootfsContext,
@@ -450,6 +452,7 @@ impl ManagedProcess {
         argument_count: 0,
         started_at: 0,
         cpu_time: cpu_time::ThreadTime::EMPTY,
+        cpu_mask: 0,
         job: ProcessJobControl::EMPTY,
         owner_pid: 0,
         rootfs: super::context::RootfsContext::DEFAULT,

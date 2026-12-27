@@ -111,6 +111,10 @@ impl Burst {
         if self.unavailable() { *self = Self::Idle; }
     }
 
+    pub fn affinity_changed(&mut self) {
+        *self = Self::Idle;
+    }
+
     // A vfork parent is runnable again after exec. It may start other
     // children. Do not request co-location until it actually waits.
     pub fn after_vfork_exec(&mut self) {

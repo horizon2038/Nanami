@@ -832,6 +832,9 @@ impl Alpha {
             nanami_uapi::os::OS_REQUEST_PROCESS_BURST_PLACEMENT => {
                 response_from_detail_result(self.handle_burst_placement(request))
             }
+            nanami_uapi::os::OS_REQUEST_PROCESS_AFFINITY => {
+                response_from_detail_result(self.handle_supervised_affinity(request))
+            }
             nanami_uapi::os::OS_REQUEST_PROCESS_PREFER_SUPERVISOR => {
                 response_from_status_result(self.handle_prefer_supervisor(request))
             }

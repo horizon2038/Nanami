@@ -3,6 +3,22 @@
 use super::*;
 
 impl Alpha {
+    pub(super) fn handle_supervised_affinity(
+        &mut self, request: OsRequestEvent,
+    ) -> Result<Word, CapabilityError> {
+        if request.arg2 | request.arg3 != 0 {
+            return Err(CapabilityError::InvalidArgument);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if request.arg1 != 0 {
+            self.require_receiver_detached(request.arg0)?;
+        }
+        self.processes.supervised_affinity(
+            request.identifier, request.arg0, request.arg1,
+            super::process_requests::configure_pcb_affinity,
+        )
+    }
+
     pub(super) fn handle_prefer_supervisor(
         &mut self, request: OsRequestEvent,
     ) -> Result<(), CapabilityError> {
@@ -198,11 +214,12 @@ impl Alpha {
         *stage = "affinity";
         // Reserve the ordinary CPU even when the child starts close to its
         // supervisor. Other processes keep their round-robin assignments.
-        let fork_home = (!crate::nanami_core::process::SAME_CORE_DIAGNOSTIC
+        let constrained = self.processes.constrained_child_cpu(&source, pid);
+        let fork_home = (constrained.is_none() && !crate::nanami_core::process::SAME_CORE_DIAGNOSTIC
             && self.process_policies.local_fork(priority, source.capabilities_sealed, shared_vm))
             .then(|| self.processes.allocate_affinity());
         let affinity = self.configure_process_affinity(
-            pcb, fork_home.map(|_| caller.affinity), priority,
+            pcb, constrained.or_else(|| fork_home.map(|_| caller.affinity)), priority,
             if shared_vm { source.pending_fork_home().map(|_| source.affinity) } else { None },
         )?;
         *stage = "process-record";
@@ -226,6 +243,7 @@ impl Alpha {
         )?;
         if source.capabilities_sealed {
             self.processes.seal_capabilities(pid)?;
+            self.processes.initialize_guest_cpus(pid, Some(&source))?;
         }
         *stage = "vm-clone";
         if shared_vm {

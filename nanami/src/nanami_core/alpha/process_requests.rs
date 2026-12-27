@@ -562,6 +562,13 @@ impl Alpha {
         if resolver_port != child_os_port {
             spawn_try!(self.processes.root_types_mut(pid)).ipc(PROCESS_SLOT_FAULT_RESOLVER);
         }
+        // Only raw, suspended guests with automatic placement can later
+        // restrict their CPU set. The request itself also requires sealing.
+        if raw_fault_process && !auto_resume && policy.affinity.is_none()
+            && !crate::nanami_core::process::SAME_CORE_DIAGNOSTIC
+        {
+            spawn_try!(self.processes.initialize_guest_cpus(pid, None));
+        }
         spawn_try!(self
             .processes
             .set_platform_information_access(pid, policy.platform_information));

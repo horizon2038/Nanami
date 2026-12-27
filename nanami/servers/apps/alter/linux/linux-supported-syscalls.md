@@ -706,11 +706,18 @@ See `tests/alter-linux/README.md` at the repository root for reproducible tests.
 `rt_sigprocmask`, `rt_sigsuspend`, `sigaltstack`, `sched_yield`, `sched_getaffinity`,
 `sched_setaffinity`, and `futex`.
 
-The Linux scheduler exposes one virtual CPU. The effective affinity is
-the intersection of the requested set with that CPU. A request that
-excludes it returns EINVAL. Alter validates the guest pointer and target
-task. The local receiver reports the same mask as the supervisor. This
-interface does not pin a physical CPU or change Alpha's placement.
+Automatically placed Linux tasks can use all online Nanami CPUs (up to
+64). An explicitly fixed initial placement restricts the task to that
+CPU. `sched_setaffinity` intersects the requested mask with the allowed
+set and returns EINVAL for an empty result. Alpha moves the stopped
+task if necessary. Fork and clone inherit the mask before the child's
+first instruction and exec preserves it. Targets must be live tasks
+in the same rootfs session.
+
+The raw `sched_getaffinity` syscall accepts a whole number of 64-bit
+words. It returns 8 and writes only the first word. The local receiver
+can reuse a confirmed mask for self. Updating a sibling revokes its
+receiver before changing the mask. A blocked sibling stays blocked.
 
 `sched_yield` (x86_64 24 / AArch64 124) returns zero through the existing fault
 reply, which resets the caller's quantum and enqueues it at the tail of its

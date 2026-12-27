@@ -6,6 +6,8 @@ static VM_IMMUTABLE_LOOKUPS: core::sync::atomic::AtomicUsize = core::sync::atomi
 #[cfg(test)]
 static VM_MUTABLE_LOOKUPS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
+#[path = "process/affinity.rs"]
+mod affinity;
 #[path = "process/shared_memory.rs"]
 mod shared_memory;
 pub use shared_memory::SharedMemoryReservation;
@@ -75,6 +77,9 @@ pub struct ProcessEntry {
     pub os_port: CapabilityDescriptor,
     pub os_port_identifier: Word,
     pub affinity: Word,
+    // Zero leaves the original placement policy in charge. Only supervised
+    // raw guests can opt in to a nonzero set of eligible CPUs.
+    guest_cpus: Word,
     fork_placement: ForkPlacement,
     pub platform_information_access: bool,
     pub service_admin: bool,
@@ -265,6 +270,7 @@ impl ProcessManager {
             os_port: alpha_os_port,
             os_port_identifier: 0,
             affinity: 0,
+            guest_cpus: 0,
             fork_placement: ForkPlacement::Ordinary,
             platform_information_access: false,
             service_admin: false,
@@ -499,7 +505,11 @@ impl ProcessManager {
         &mut self, caller: Word, pid: Word, local: bool,
         configure: impl FnOnce(CapabilityDescriptor, Word) -> Result<(), CapabilityError>,
     ) -> Result<bool, CapabilityError> {
+        let all = self.online_cpu_mask();
         let (cpu, entry) = self.supervised_for_placement(caller, pid)?;
+        if entry.guest_cpus != 0 && entry.guest_cpus != all {
+            return Ok(false);
+        }
         use ForkPlacement::*;
         let (target, next) = match (entry.fork_placement, local) {
             (place @ (Distributed | Worker), true) if entry.affinity != cpu => {
@@ -523,7 +533,11 @@ impl ProcessManager {
         &mut self, caller: Word, pid: Word,
         configure: impl FnOnce(CapabilityDescriptor, Word) -> Result<(), CapabilityError>,
     ) -> Result<(), CapabilityError> {
+        let all = self.online_cpu_mask();
         let (cpu, entry) = self.supervised_for_placement(caller, pid)?;
+        if entry.guest_cpus != 0 && entry.guest_cpus != all {
+            return Ok(());
+        }
         if entry.fork_placement == ForkPlacement::Distributed {
             configure(entry.pcb, cpu)?;
             entry.affinity = cpu;
@@ -1335,6 +1349,7 @@ impl ProcessManager {
             os_port,
             os_port_identifier,
             affinity,
+            guest_cpus: 0,
             fork_placement: ForkPlacement::Ordinary,
             platform_information_access: false,
             service_admin: false,

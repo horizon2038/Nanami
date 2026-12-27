@@ -46,8 +46,13 @@ enum EmulationAction {
     Park,
 }
 #[derive(Default, Clone, Copy)]
+struct Context { leader: Word }
+#[derive(Default, Clone, Copy)]
 struct Process {
     cpu_time: cpu_time::ThreadTime,
+    cpu_mask: Word,
+    vm_group: Word,
+    rootfs: Context,
     pid: Word,
     pcb: Word,
     personality: Word,
@@ -171,6 +176,11 @@ impl Runtime {
 #[derive(Default)]
 struct Fake {
     cores: Word,
+    masks: [Word; 4],
+    mask_requests: Vec<(Word, Option<Word>)>,
+    mask_failure: bool,
+    suspended: Vec<Word>,
+    killed: Vec<Word>,
     resume_error: bool,
     ticks: Word,
     hz: Word,
@@ -315,6 +325,35 @@ pub mod arch {
 fn map_request_error(error: i32) -> i32 {
     error
 }
+
+fn request_process_affinity(pid: Word, mask: Option<Word>) -> Result<Word, i32> {
+    FAKE.with_borrow_mut(|f| {
+        f.mask_requests.push((pid, mask));
+        if f.mask_failure { return Err(EIO); }
+        let supported = Word::MAX >> (64 - f.cores.max(1));
+        let previous = &mut f.masks[pid - 1];
+        if let Some(requested) = mask {
+            if requested & supported == 0 { return Err(EINVAL); }
+            *previous = requested & supported;
+        }
+        Ok(if *previous == 0 { supported } else { *previous })
+    })
+}
+fn request_process_kill(pid: Word, _: Word) -> Result<(), i32> {
+    FAKE.with_borrow_mut(|f| f.killed.push(pid));
+    Ok(())
+}
+mod private_memory {
+    pub fn active_vm_user(r: &super::Runtime, i: usize, _: usize) -> bool {
+        !r.managed[i].sleep_waiting && !r.managed[i].stopped
+    }
+}
+mod fault_peer {
+    pub fn suspend(_: &super::Runtime, _: usize, pcb: usize) -> Result<(), ()> {
+        super::FAKE.with_borrow_mut(|f| f.suspended.push(pcb));
+        Ok(())
+    }
+}
 fn record_syscall_result(_: &mut Runtime, pid: Word, number: Word, _: isize) {
     FAKE.with(|f| f.borrow_mut().completed.push((pid, number)));
 }
@@ -347,6 +386,9 @@ fn present_mapped_framebuffers(_: &Runtime) {
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/clocks.rs"]
 mod clocks;
 use clocks::*;
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/affinity.rs"]
+mod affinity;
+use affinity::*;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/clock_events.rs"]
 mod clock_events;
 use clock_events::*;
@@ -979,10 +1021,6 @@ fn clock_getres_reports_backend_tick_and_accepts_null_destination() {
 mod guest_records;
 use guest_records::*;
 
-#[allow(dead_code)]
-#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/fixed_abi.rs"]
-mod fixed_abi;
-
 #[test]
 fn scheduler_intersects_requested_cpus_with_the_guest_mask() {
     let mut r = runtime(1_000_000);
@@ -1000,4 +1038,60 @@ fn scheduler_intersects_requested_cpus_with_the_guest_mask() {
     assert_eq!(sys_sched_setaffinity(&mut r, 1, 99, 128, 1), Err(ESRCH));
     FAKE.with(|f| f.borrow_mut().read_error = true);
     assert_eq!(sys_sched_setaffinity(&mut r, 1, 0, 8, 1), Err(EFAULT));
+}
+
+#[test]
+fn raw_affinity_returns_a_word_caches_queries_and_does_not_wake_parked_targets() {
+    let mut r = runtime(1_000_000);
+    FAKE.with_borrow_mut(|f| f.cores = 4);
+    let mut mask = [0xa5usize; 2];
+    r.posix_shm = mask.as_mut_ptr() as Word;
+    for size in [8, 16, 8192] {
+        assert_eq!(sys_sched_getaffinity(&mut r, 1, 0, size, 15), Ok(8));
+        assert_eq!(mask, [15, 0xa5]);
+    }
+    FAKE.with_borrow(|f| {
+        assert_eq!(f.mask_requests, [(1, None)]);
+        assert_eq!(f.memory_writes, [(1, 15, 8); 3]);
+    });
+    assert_eq!(sys_sched_getaffinity(&mut r, 1, 0, 9, 15), Err(EINVAL));
+    assert_eq!(sys_sched_getaffinity(&mut r, 1, 0, 8, 0), Err(EFAULT));
+    mask[0] = 0b10110;
+    assert_eq!(sys_sched_setaffinity(&mut r, 1, 0, 1, 17), Ok(0));
+    assert_eq!(sys_sched_getaffinity(&mut r, 1, 0, 8, 17), Ok(8));
+    assert_eq!(mask[0], 6);
+    r.managed[1].sleep_waiting = true;
+    assert_eq!(sys_sched_setaffinity(&mut r, 1, 2, 8, 17), Ok(0));
+    assert_eq!(r.managed[1].cpu_mask, 6);
+    FAKE.with_borrow(|f| assert!(f.suspended.is_empty() && f.resumed.is_empty()));
+    r.managed[2].rootfs.leader = 12;
+    assert_eq!(sys_sched_setaffinity(&mut r, 1, 3, 8, 17), Err(ESRCH));
+    r.managed[3].exited = true;
+    assert_eq!(sys_sched_getaffinity(&mut r, 1, 4, 8, 17), Err(ESRCH));
+}
+
+#[test]
+fn peer_affinity_releases_the_stopped_task_on_error_and_invalidates_its_snapshot() {
+    let mut r = runtime(1_000_000);
+    FAKE.with_borrow_mut(|f| f.cores = 4);
+    let mut mask = 4usize;
+    r.posix_shm = (&mut mask as *mut Word) as Word;
+    assert_eq!(sys_sched_setaffinity(&mut r, 1, 2, 8, 1), Ok(0));
+    assert_eq!(r.managed[1].cpu_mask, 4);
+    mask = 3;
+    FAKE.with_borrow_mut(|f| f.mask_failure = true);
+    assert_eq!(sys_sched_setaffinity(&mut r, 1, 2, 8, 1), Err(EIO));
+    assert_eq!(r.managed[1].cpu_mask, 0);
+    FAKE.with_borrow_mut(|f| {
+        assert_eq!(f.suspended, [2, 2]);
+        assert_eq!(f.resumed, [2, 2]);
+        f.mask_failure = false;
+    });
+    assert_eq!(sys_sched_getaffinity(&mut r, 1, 2, 8, 1), Ok(8));
+    assert_eq!(mask, 4);
+    FAKE.with_borrow_mut(|f| f.resume_error = true);
+    mask = 1;
+    assert_eq!(sys_sched_setaffinity(&mut r, 1, 2, 8, 1), Err(EIO));
+    assert_eq!(r.managed[1].cpu_mask, mask);
+    FAKE.with_borrow(|f| assert_eq!(f.killed, [2]));
 }

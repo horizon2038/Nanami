@@ -205,12 +205,15 @@ impl<F: FnMut(Word) -> Word> local::UserMemory for F {
     fn store(&mut self, _: Word, _: Word) { panic!("input wrote guest memory") }
 }
 
+#[derive(Default)]
 struct Guest {
+    cpu_mask: Word,
     shared_files: bool,
 }
 
 impl local::View for Guest {
     fn pid(&self) -> Word { 42 }
+    fn cpu_mask(&self) -> Word { self.cpu_mask }
     fn program_break(&self) -> Word { 0x40000 }
     fn identity(&self, number: Word) -> Option<Word> {
         match number {
@@ -234,7 +237,7 @@ impl local::View for Guest {
 
 #[test]
 fn live_and_embedded_views_agree_on_scalar_results_and_handback() {
-    let live = Guest { shared_files: false };
+    let live = Guest::default();
     let snapshot = local::Snapshot::capture(&live);
     assert!(local::IMAGE_OFFSET + core::mem::size_of_val(&snapshot) <= 4096);
     for (nr, args, expected) in [
@@ -280,7 +283,7 @@ fn live_and_embedded_views_agree_on_scalar_results_and_handback() {
 
 #[test]
 fn shared_descriptor_tables_never_contribute_local_results() {
-    let snapshot = local::Snapshot::capture(&Guest { shared_files: true });
+    let snapshot = local::Snapshot::capture(&Guest { shared_files: true, ..Guest::default() });
     for nr in [SYS_FCNTL, SYS_READ, SYS_WRITE] {
         let call = local::Call::decode(nr, [5, 1, 64]).unwrap();
         assert_eq!(call.resolve(&snapshot), None);
@@ -289,7 +292,7 @@ fn shared_descriptor_tables_never_contribute_local_results() {
 
 #[test]
 fn local_vector_input_requires_a_private_descriptor_and_a_complete_resident_page() {
-    let mut state = local::Snapshot::capture(&Guest { shared_files: false });
+    let mut state = local::Snapshot::capture(&Guest::default());
     let page = 0x20_000;
     let address = page + local::PAGE - 32;
     let args = [5, address, 2];
@@ -319,7 +322,7 @@ fn local_vector_input_requires_a_private_descriptor_and_a_complete_resident_page
     for words in [[0, 1, 2, 3], [1, isize::MAX as Word, 2, 1], [1, Word::MAX, 2, 1]] {
         assert_eq!(state.execute(SYS_WRITEV, args, |p| words[(p - address) / 8]), None);
     }
-    let mut shared = local::Snapshot::capture(&Guest { shared_files: true });
+    let mut shared = local::Snapshot::capture(&Guest { shared_files: true, ..Guest::default() });
     shared.authorize_input(page);
     assert_eq!(shared.execute(SYS_WRITEV, args, reject), None);
 }
@@ -334,7 +337,7 @@ fn local_output_checks_the_current_span_before_storing_any_words() {
         fn store(&mut self, p: Word, value: Word) { self.0.push((p, value)); }
     }
 
-    let mut state = local::Snapshot::capture(&Guest { shared_files: false });
+    let mut state = local::Snapshot::capture(&Guest::default());
     let mut writes = vec![];
     let page = 0x30000;
     let addr = page + local::PAGE - 8 * STAT_WORDS;
@@ -371,7 +374,7 @@ fn receiver_proves_all_output_addresses_before_writing_fixed_records() {
         }
         fn store_byte(&mut self, p: Word, value: u8) { self.0[p - PAGE] = value; }
     }
-    let mut state = local::Snapshot::capture(&Guest { shared_files: false });
+    let mut state = local::Snapshot::capture(&Guest { cpu_mask: 0b1011, ..Guest::default() });
     let mut out = Output([0xa5; local::PAGE]);
     let start = PAGE + 1;
     let end = PAGE + local::PAGE;
@@ -402,15 +405,19 @@ fn receiver_proves_all_output_addresses_before_writing_fixed_records() {
     assert_eq!(out.0[1 + fixed_abi::UTS.len()], 0xa5);
     assert_eq!(state.execute(SYS_SCHED_GETPARAM, [0, start, 0], &mut out), Some(0));
     assert_eq!(&out.0[1..5], &[0; 4]);
+    out.0.fill(0xa5);
     assert_eq!(state.execute(SYS_SCHED_GETAFFINITY, [0, 16, PAGE], &mut out), Some(8));
-    assert_eq!(out.0[0], 1);
-    assert_eq!(&out.0[1..16], &[0; 15]);
+    assert_eq!(&out.0[..8], &0b1011usize.to_ne_bytes());
+    assert_eq!(&out.0[8..16], &[0xa5; 8]);
+    let mut cold = local::Snapshot::capture(&Guest::default());
+    assert_eq!(cold.authorize_call(ids, [start, start + 1, end - 4], 0), Some(PAGE));
+    assert_eq!(cold.execute(SYS_SCHED_GETAFFINITY, [0, 16, PAGE], &mut out), None);
 }
 
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn shared_receiver_distinguishes_group_from_thread_and_rejects_uncached_values() {
-    let ids = local::ThreadSnapshot::capture(13, &Guest { shared_files: true });
+    let ids = local::ThreadSnapshot::capture(13, &Guest { shared_files: true, ..Guest::default() });
     assert_eq!(ids.private_dispatch, 0);
     assert_eq!(ids.result(SYS_GETPID), Some(13));
     assert_eq!(ids.result(SYS_GETTID), Some(42));
@@ -427,7 +434,7 @@ fn shared_receiver_distinguishes_group_from_thread_and_rejects_uncached_values()
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn private_register_replies_match_the_admitted_snapshot_and_decline_gaps() {
-    let state = local::Snapshot::capture(&Guest { shared_files: false });
+    let state = local::Snapshot::capture(&Guest::default());
     let ids = local::ThreadSnapshot::private(&state);
     assert_eq!(ids.private_dispatch, 1);
     for nr in [SYS_GETPID, SYS_GETTID].into_iter().chain(SYS_GETUID..=SYS_GETPGRP) {

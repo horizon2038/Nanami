@@ -75,6 +75,7 @@ impl Descriptor {
 
 pub trait View {
     fn pid(&self) -> Word;
+    fn cpu_mask(&self) -> Word;
     fn identity(&self, number: Word) -> Option<Word>;
     fn program_break(&self) -> Word;
     fn descriptor(&self, fd: Word) -> Option<Descriptor>;
@@ -167,7 +168,7 @@ impl Call {
     pub fn admits(self, view: &impl View, result: Word) -> bool {
         match self {
             Self::Uname | Self::Priority => result == 0,
-            Self::Affinity => result == WORD,
+            Self::Affinity => result == WORD && view.cpu_mask() != 0,
             Self::ResIds(number) => result == 0 && view.identity(number).is_some(),
             Self::Stat(fd) => result == 0 && view.descriptor(fd).is_some(),
             Self::Read(fd) if result != 0 =>
@@ -219,6 +220,7 @@ impl Call {
 pub struct Snapshot {
     pid: Word,
     brk: Word,
+    cpu_mask: Word,
     ids: [Word; IDENTITIES.len()],
     // Guest VA only. This is never an alias in the controller's address space.
     input_page: Word,
@@ -227,7 +229,7 @@ pub struct Snapshot {
     stat: [Word; STAT_WORDS],
     files: [Descriptor; FD_COUNT],
 }
-const _: () = assert!(core::mem::size_of::<Snapshot>() == (5 + IDENTITIES.len() + STAT_WORDS) * 8 + FD_COUNT);
+const _: () = assert!(core::mem::size_of::<Snapshot>() == (6 + IDENTITIES.len() + STAT_WORDS) * 8 + FD_COUNT);
 
 // Parent and group changes revoke affected receivers before publication.
 pub const IDENTITIES: [Word; 6] = [
@@ -288,6 +290,7 @@ impl Snapshot {
         Self {
             pid: view.pid(),
             brk: view.program_break(),
+            cpu_mask: view.cpu_mask(),
             ids: IDENTITIES.map(|nr| view.identity(nr).unwrap_or(UNKNOWN)),
             input_page: 0,
             output_page: 0,
@@ -357,11 +360,8 @@ impl Snapshot {
             }
             Call::Uname => memory.store_bytes(args[0], &fixed_abi::UTS),
             Call::Priority => memory.store_bytes(args[1], &fixed_abi::NORMAL_PRIORITY.to_ne_bytes()),
-            Call::Affinity => {
-                memory.store(args[2], fixed_abi::AFFINITY);
-                for index in 1..args[1] / WORD {
-                    memory.store(args[2] + index * WORD, 0);
-                }
+            Call::Affinity if self.cpu_mask != 0 => {
+                memory.store(args[2], self.cpu_mask);
                 return Some(WORD);
             }
             Call::ResIds(number) => {
@@ -391,6 +391,9 @@ impl Snapshot {
 impl View for Snapshot {
     fn pid(&self) -> Word {
         self.pid
+    }
+    fn cpu_mask(&self) -> Word {
+        self.cpu_mask
     }
     fn program_break(&self) -> Word {
         self.brk

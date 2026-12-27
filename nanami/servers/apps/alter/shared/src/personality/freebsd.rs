@@ -204,8 +204,8 @@ pub fn dispatch_syscall(
     }
     if context.number == FREEBSD_SYS_CPUSET_GETAFFINITY {
         let [level, which, id, size, mask, _] = context.args;
-        // Return the virtual scheduler's mask for this process or thread.
-        // Both personalities use the same CPU namespace.
+        // Match AT_NCPUS and hw.ncpu. FreeBSD fills the supplied cpuset,
+        // including any zero bytes beyond the first word.
         if !matches!(level, 1..=3)
             || !matches!(which, 1 | 2 | 9)
             || (id != Word::MAX && id != native_pid)
@@ -213,15 +213,12 @@ pub fn dispatch_syscall(
         {
             return EmulationAction::Return(-FREEBSD_EINVAL);
         }
-        let translated = LinuxSyscallContext {
-            number: linux::SYS_SCHED_GETAFFINITY,
-            args: [0, size, mask, 0, 0, 0],
-            ..context
-        };
-        return match linux::dispatch_syscall(runtime, native_pid, translated) {
-            EmulationAction::Return(n) => EmulationAction::Return(translate_error(n.min(0))),
-            action => action,
-        };
+        let mut cpus = [0u8; FREEBSD_CPUSET_BYTES];
+        cpus[0] = (1 << auxv::NCPUS) - 1;
+        return EmulationAction::Return(
+            linux::write_guest_bytes(runtime, native_pid, mask, &cpus[..size])
+                .map_or(-FREEBSD_EFAULT, |_| 0),
+        );
     }
     let Some(mut translated) = translate_syscall_context(context) else {
         nanami_runtime::println!(

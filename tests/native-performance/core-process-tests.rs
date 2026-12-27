@@ -1086,6 +1086,68 @@ fn affinity_allocation_preserves_topology_and_normal_round_robin() {
 }
 
 #[test]
+fn supervised_cpu_sets_require_the_native_owner_and_a_successful_transfer() {
+    use CapabilityError::*;
+    let mut m = manager();
+    install(&mut m, 4, 204); // supervisor on CPU 0
+    install(&mut m, 2, 202);
+    m.install_process(3, 4, 203, 230, 231, 232, 0, 3, 0, 0, 4096, 8192).unwrap();
+    m.initialize_guest_cpus(3, None).unwrap();
+    assert_eq!(m.supervised_affinity(4, 3, 0, |_, _| unreachable!()), Err(PermissionDenied));
+    m.seal_capabilities(3).unwrap();
+    m.remember_fork_home(3, 2);
+    assert_eq!(m.supervised_affinity(2, 3, 1, |_, _| unreachable!()), Err(PermissionDenied));
+    assert_eq!(m.supervised_affinity(4, 3, 16, |_, _| unreachable!()), Err(InvalidArgument));
+    assert_eq!(m.supervised_affinity(4, 3, 8, |_, _| Err(IllegalOperation)), Err(IllegalOperation));
+    assert_eq!(m.supervised_affinity(4, 3, 0, |_, _| unreachable!()), Ok(15));
+    let task = m.find_entry_by_pid(3).unwrap();
+    assert_eq!((task.affinity, task.pending_fork_home()), (0, Some(2)));
+    assert_eq!(m.supervised_affinity(4, 3, 24, |pcb, cpu| {
+        assert_eq!((pcb, cpu), (231, 3));
+        Ok(())
+    }), Ok(8));
+    m.finish_fork_placement(3, |_, _| unreachable!());
+    m.prefer_supervisor_cpu(4, 3, |_, _| unreachable!()).unwrap();
+    assert_eq!(m.burst_placement(4, 3, true, |_, _| unreachable!()), Ok(false));
+    let task = m.find_entry_by_pid(3).unwrap();
+    assert_eq!((task.affinity, task.pending_fork_home()), (3, None));
+    assert_eq!(m.supervised_affinity(4, 3, Word::MAX, |_, _| unreachable!()), Ok(15));
+    assert_eq!(m.burst_placement(4, 3, true, |_, _| Ok(())), Ok(true));
+    assert_eq!(m.supervised_affinity(4, 3, 1, |_, _| unreachable!()), Ok(1));
+    assert_eq!(m.burst_placement(4, 3, false, |_, _| unreachable!()), Ok(false));
+}
+
+#[test]
+fn constrained_children_span_sparse_masks_and_explicit_boot_placement_stays_fixed() {
+    for cores in [1, 4, 64] {
+        let mut m = ProcessManager::new_alpha(1, 2, 99, 3, 4096, &[], cores).unwrap();
+        install(&mut m, 4, 204);
+        m.install_process(3, 4, 203, 230, 231, 232, 0, 3, 0, 0, 4096, 8192).unwrap();
+        m.seal_capabilities(3).unwrap();
+        assert_eq!(m.supervised_affinity(4, 3, 0, |_, _| unreachable!()), Ok(1));
+        assert_eq!(m.supervised_affinity(4, 3, 2, |_, _| unreachable!()), Err(CapabilityError::InvalidArgument));
+        m.initialize_guest_cpus(3, None).unwrap();
+        let all = Word::MAX >> (64 - cores);
+        assert_eq!(m.supervised_affinity(4, 3, 0, |_, _| unreachable!()), Ok(all));
+        let parent = m.find_entry_by_pid(3).unwrap();
+        assert_eq!(m.constrained_child_cpu(&parent, 11), None);
+        if cores == 1 { continue; }
+        let mask = 1 | (1 << (cores - 1));
+        assert_eq!(m.supervised_affinity(4, 3, mask, |_, _| unreachable!()), Ok(mask));
+        let parent = m.find_entry_by_pid(3).unwrap();
+        for pid in [10, 11] {
+            let cpu = m.constrained_child_cpu(&parent, pid).unwrap();
+            assert_eq!(cpu, if pid == 10 { 0 } else { cores - 1 });
+            m.install_process(pid, 4, 200+pid, 300+pid, 400+pid, 500+pid, 0, pid,
+                cpu, 0, 4096, 8192).unwrap();
+            m.seal_capabilities(pid).unwrap();
+            m.initialize_guest_cpus(pid, Some(&parent)).unwrap();
+            assert_eq!(m.supervised_affinity(4, pid, 0, |_, _| unreachable!()), Ok(mask));
+        }
+    }
+}
+
+#[test]
 fn sealed_fork_moves_once_only_after_a_successful_pcb_update() {
     let mut m = ProcessManager::new_alpha(1, 2, 99, 3, 4096, &[], 4).unwrap();
     m.install_process(3, 0, 203, 204, 205, 206, 207, 3, 0, 0, 0x200000, 0x400000).unwrap();

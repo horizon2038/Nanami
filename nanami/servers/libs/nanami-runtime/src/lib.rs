@@ -686,6 +686,20 @@ pub fn request_process_burst_placement(pid: Word, local: bool) -> Result<bool, R
     Ok(active == 1)
 }
 
+/// Query a sealed guest's CPU set or change it while stopped. Alpha owns
+/// both the selected CPU and the mask inherited by new threads.
+pub fn request_process_affinity(pid: Word, mask: Option<Word>) -> Result<Word, RequestError> {
+    if pid == 0 || mask == Some(0) { return Err(RequestError::InvalidArgument); }
+    let (status, effective, _) = call_os_port(
+        nanami_uapi::os::OS_REQUEST_PROCESS_AFFINITY, pid, mask.unwrap_or(0), 0, 0, 5,
+    )?;
+    if status != OS_RESPONSE_OK { return Err(RequestError::Status(status)); }
+    if effective == 0 || mask.is_some_and(|requested| effective & !requested != 0) {
+        return Err(RequestError::Protocol);
+    }
+    Ok(effective)
+}
+
 pub fn request_process_thread_create(
     source_pid: Word,
     pcb_destination_slot: Word,

@@ -28,7 +28,5 @@ pub static UTS: [u8; 65 * 6] = {
     output
 };
 
-/// The emulated scheduler reports the same normal policy and mask to
-/// both dispatchers. Physical CPU placement is maintained separately.
+/// The emulated scheduler reports the same normal policy to both dispatchers.
 pub const NORMAL_PRIORITY: i32 = 0;
-pub const AFFINITY: usize = 1;

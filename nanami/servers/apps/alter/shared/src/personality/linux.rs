@@ -305,6 +305,9 @@ use socket_readiness::socket_readiness;
 #[path = "linux/clocks.rs"]
 mod clocks;
 use clocks::*;
+#[path = "linux/affinity.rs"]
+mod affinity;
+use affinity::*;
 #[path = "linux/clock_events.rs"]
 mod clock_events;
 #[path = "linux/realtime.rs"]

@@ -292,6 +292,9 @@ pub const ISOLATED_RECEIVER_ADDRESS: Word = 0x0040_0000;
 /// Request temporary locality for a parked task (arg0). arg1 = 1 selects
 /// its supervisor, 0 restores the assigned CPU. Returns 1 while temporary.
 pub const OS_REQUEST_PROCESS_BURST_PLACEMENT: Word = 0x1045;
+/// Supervised sealed task (arg0). Query with arg1=0, otherwise constrain
+/// the CPU set of the stopped task. The reply contains the effective mask.
+pub const OS_REQUEST_PROCESS_AFFINITY: Word = 0x1050;
 
 /// Optional supervisor VM endpoint. BIND installs a badged local endpoint.
 /// GRANT reserves a checked empty range. PAGE never forwards or retries.

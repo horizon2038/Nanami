@@ -38,6 +38,7 @@ mod native {
         brk: Word,
         parent: Word,
         group: Word,
+        cpu_mask: Word,
         files: &'a [LinuxFile],
     }
 
@@ -49,6 +50,7 @@ mod native {
             brk: task.program_break,
             parent: task.parent_pid,
             group: task.job.group,
+            cpu_mask: task.cpu_mask,
             files: &task.files,
         }
     }
@@ -59,6 +61,9 @@ mod native {
         }
         fn program_break(&self) -> Word {
             self.brk
+        }
+        fn cpu_mask(&self) -> Word {
+            self.cpu_mask
         }
         fn identity(&self, number: Word) -> Option<Word> {
             match number {

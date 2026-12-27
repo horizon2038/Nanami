@@ -560,6 +560,20 @@ per-driver device-range quota. The device-free child receives none of that
 authority, but finer restrictions inside a device-owning Alpha remain separate
 policy/accounting work.
 
+### Supervised Linux CPU affinity
+
+Alpha records an allowed CPU mask for raw guests launched suspended
+with automatic placement. Only the owning supervisor of a sealed task
+may query or restrict it. On a change, Alter detaches the target's
+receiver and stops a running sibling. Alpha intersects the request
+with the online mask, moves the PCB if necessary and commits the mask
+only on success. Explicitly placed tasks keep their fixed CPU.
+
+A restricted mask cancels temporary placement and prevents subsequent
+transfers to the supervisor CPU. Alpha selects an eligible CPU for each
+new child before its first resume, spreading consecutive children over
+the set even when the mask has gaps. The mask survives exec.
+
 ### Temporary placement for synchronous Linux requests
 
 On x86_64 SMP, Alter can ask Alpha to move a supervised guest to the
@@ -567,7 +581,7 @@ supervisor's CPU at a fault boundary. Alpha checks the caller, reaper,
 sealed capability space and placement state. Only a distributed private
 child or an eligible worker can start a transfer. Alpha retains the home
 CPU and worker state until the kernel accepts the return transfer.
-The guest cannot select the destination.
+The supervisor CPU is the only destination for this temporary transfer.
 
 Alter samples replies separately for each task. After eight consecutive
 eligible replies it requests temporary placement. A gap of more than

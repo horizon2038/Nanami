@@ -110,6 +110,7 @@ impl Runtime {
                     argument_count,
                     started_at,
                     cpu_time: cpu_time::ThreadTime::EMPTY,
+                    cpu_mask: 0,
                     job: ProcessJobControl::EMPTY,
                     owner_pid,
                     rootfs,

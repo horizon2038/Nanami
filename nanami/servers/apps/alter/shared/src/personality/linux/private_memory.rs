@@ -476,7 +476,7 @@ pub(super) fn with_vm_quiescence<T>(
     result
 }
 
-fn active_vm_user(runtime: &Runtime, index: usize, group: Word) -> bool {
+pub(super) fn active_vm_user(runtime: &Runtime, index: usize, group: Word) -> bool {
     let process = &runtime.managed[index];
     !(process.pid == 0
             || process.exited

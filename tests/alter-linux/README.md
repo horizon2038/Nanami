@@ -683,6 +683,15 @@ Each `FIXED-NS` sample includes 256 iterations. Check the handback count in
 a separate diagnostic run
 to distinguish local execution from the controller fallback.
 
+Build `sched-affinity.c` with
+`cc -O2 -Wall -Wextra -Werror -pthread -o sched-affinity sched-affinity.c`.
+Run it by path on x86-64 QEMU with 1 and 4 vCPUs, one socket, one thread
+per core and dense APIC IDs starting at zero. Run both isolated and UtD.
+Require `SCHED-AFFINITY-PASS` and matching online and available counts.
+The test compares CPUID with the effective mask after self and remote
+changes, fork, exec and thread creation. It also checks an offline CPU,
+a sparse mask and untouched bytes past the raw syscall's result.
+
 For x86-64, build the fault routing check with
 `cc -O2 -Wall -Wextra -Werror -o utd-fault-peer utd-fault-peer.c` and run
 the same binary by absolute path in both `--mode isolated` and `--mode utd`.

@@ -1,7 +1,6 @@
 use super::{
-    arm_clock_timer, map_request_error, read_guest_words, write_guest_words, write_target_memory,
+    arm_clock_timer, map_request_error, read_guest_words, write_guest_words,
     EmulationAction, LinuxSyscallContext, Runtime, Word, EFAULT, EINVAL, EIO, EOPNOTSUPP, ESRCH,
-    LINUX_CPU_MASK_BYTES, LINUX_PAGE_SIZE,
 };
 
 const LOCAL: bool = match option_env!("NANAMI_ALTER_LOCAL_CLOCK") {
@@ -27,62 +26,6 @@ pub(super) fn sys_gettimeofday(
         write_guest_words(runtime, pid, timeval, [seconds, nanos / 1000])?;
     }
     Ok(0)
-}
-
-// Alter exposes a singleton CPU set in both the local receiver and the
-// supervisor. The only valid effective set therefore already applies to
-// every guest task. Never interpret a guest CPU number as an Alpha CPU.
-pub(super) fn sys_sched_setaffinity(
-    runtime: &mut Runtime,
-    current_pid: Word,
-    target_pid: Word,
-    cpuset_size: Word,
-    mask: Word,
-) -> Result<Word, i32> {
-    const ALLOWED: Word = super::fixed_abi::AFFINITY;
-    const { assert!(ALLOWED.is_power_of_two()) };
-    let bytes = cpuset_size.min(LINUX_CPU_MASK_BYTES);
-    if bytes == 0 {
-        return Err(EINVAL);
-    }
-    if mask == 0 {
-        return Err(EFAULT);
-    }
-    super::read_target_memory(runtime, current_pid, mask, bytes).map_err(|_| EFAULT)?;
-    let mut requested = [0u8; LINUX_CPU_MASK_BYTES];
-    // SAFETY: read_target_memory staged exactly this many mask bytes.
-    unsafe {
-        core::ptr::copy_nonoverlapping(runtime.posix_shm as *const u8, requested.as_mut_ptr(), bytes);
-    }
-    if target_pid != 0 && target_pid != current_pid && runtime.managed_process(target_pid).is_none() {
-        return Err(ESRCH);
-    }
-    if Word::from_ne_bytes(requested) & ALLOWED == 0 {
-        return Err(EINVAL);
-    }
-    Ok(0)
-}
-
-pub(super) fn sys_sched_getaffinity(
-    runtime: &mut Runtime,
-    current_pid: Word,
-    target_pid: Word,
-    cpuset_size: Word,
-    mask: Word,
-) -> Result<Word, i32> {
-    if mask == 0 || cpuset_size < LINUX_CPU_MASK_BYTES || cpuset_size > LINUX_PAGE_SIZE {
-        return Err(EINVAL);
-    }
-    if target_pid != 0 && target_pid != current_pid && runtime.managed_process(target_pid).is_none()
-    {
-        return Err(ESRCH);
-    }
-    unsafe {
-        ::core::ptr::write_bytes(runtime.posix_shm as *mut u8, 0, cpuset_size as usize);
-        ::core::ptr::write_unaligned(runtime.posix_shm as *mut u64, super::fixed_abi::AFFINITY as u64);
-    }
-    write_target_memory(runtime, current_pid, mask, cpuset_size)?;
-    Ok(LINUX_CPU_MASK_BYTES)
 }
 
 pub(super) fn sys_clock_gettime(

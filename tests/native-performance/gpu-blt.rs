@@ -23,6 +23,8 @@ mod execlist;
 mod gen9;
 #[path = "../../nanami/servers/core-services/intel-graphics-server/src/ppgtt.rs"]
 mod ppgtt;
+#[path = "../../nanami/servers/core-services/intel-graphics-server/src/mesa.rs"]
+mod mesa;
 #[path = "../../nanami/servers/core-services/intel-graphics-server/src/rcs.rs"]
 mod rcs;
 #[path = "../../nanami/servers/core-services/intel-graphics-server/src/softpin.rs"]
@@ -48,6 +50,8 @@ struct Model {
     // The optional host ICD test lends the next allocation a file-backed
     // CPU alias. All physical translations remain private to this model.
     next_grant: Option<Memory>,
+    partitions: Vec<(Word, Word)>,
+    refuse_partition: bool,
     next_physical: Word,
     regs: BTreeMap<Word, u32>,
     ggtt: Vec<u64>,
@@ -66,10 +70,12 @@ struct Model {
     reset_ack: bool,
     expected_pat_bits: u64,
     pat_writable: bool,
+    dropped_setup_write: Option<Word>,
     invalid_idle_event: bool,
     flushes: Vec<(Word, Word)>,
     table_barriers: usize,
     local_clock: bool,
+    fail_next_sleep: bool,
     clock_ns: Word,
 }
 impl Default for Model {
@@ -79,6 +85,8 @@ impl Default for Model {
         Self {
             memory: Vec::new(),
             next_grant: None,
+            partitions: Vec::new(),
+            refuse_partition: false,
             next_physical: 0x1000000,
             regs: [
                 (0x2209c, 0),
@@ -104,10 +112,12 @@ impl Default for Model {
             reset_ack: true,
             expected_pat_bits: 8,
             pat_writable: true,
+            dropped_setup_write: None,
             invalid_idle_event: false,
             flushes: Vec::new(),
             table_barriers: 0,
             local_clock: false,
+            fail_next_sleep: false,
             clock_ns: 0,
         }
     }
@@ -127,11 +137,17 @@ impl Model {
         self.local((pte as Word & !4095) + gpu % PAGE)
     }
     fn ppgtt(&self, root: Word, gpu: Word) -> Word {
+        self.walk(root, gpu).expect("GPU access outside private PPGTT")
+    }
+    fn walk(&self, root: Word, gpu: Word) -> Option<Word> {
         let mut table = root;
         for shift in [39, 30, 21, 12] {
             let pte =
                 unsafe { ((self.local(table) as *const u64).add((gpu >> shift) & 511)).read() };
-            assert_eq!(pte & 3, 3, "GPU access outside private PPGTT");
+            if pte == 0 {
+                return None;
+            }
+            assert_eq!(pte & 3, 3, "malformed private PPGTT entry");
             if shift == 12 {
                 assert_eq!(
                     pte & 0x98,
@@ -141,7 +157,7 @@ impl Model {
             }
             table = pte as Word & !4095;
         }
-        self.local(table + gpu % PAGE)
+        Some(self.local(table + gpu % PAGE))
     }
     fn execute(&mut self, descriptor: u64) {
         assert_eq!(descriptor & 0x119, 0x119); // valid, privileged, 48-bit PPGTT.
@@ -304,7 +320,9 @@ impl Registers for Hardware {
     fn write(&mut self, offset: Word, value: u32) {
         let mut model = self.0.borrow_mut();
         model.writes.push((offset, value));
-        if matches!(offset, 0x40e0 | 0x40e4) && !model.pat_writable {
+        if model.dropped_setup_write == Some(offset)
+            || matches!(offset, 0x40e0 | 0x40e4) && !model.pat_writable
+        {
             return;
         }
         if matches!(
@@ -356,6 +374,18 @@ impl Registers for Hardware {
         assert_ne!(index, 0);
         self.0.borrow_mut().ggtt[index] = value;
     }
+}
+pub fn prepare_render_dma_pages(local: Word, bytes: Word) -> Result<(), RequestError> {
+    MODEL.with(|model| {
+        let mut model = model.borrow_mut();
+        assert!(model.memory.iter().any(|m| m.local == local && m.bytes == bytes));
+        assert!(!model.partitions.contains(&(local, bytes)));
+        model.partitions.push((local, bytes));
+        if model.refuse_partition {
+            return Err(RequestError::Transport);
+        }
+        Ok(())
+    })
 }
 pub fn request_dma(bytes: Word) -> Result<(Word, Word), RequestError> {
     MODEL.with(|model| {
@@ -425,6 +455,10 @@ pub mod timer {
                 Ok((model.clock_ns, 1_000_000_000))
             })
         }
+        pub fn local_nanoseconds(&mut self) -> Option<usize> {
+            if !self.uses_local_counter() { return None; }
+            Some(self.sample(0).ok()?.0)
+        }
         pub fn uses_local_counter(&self) -> bool {
             crate::MODEL.with(|model| model.borrow().local_clock)
         }
@@ -434,6 +468,9 @@ pub mod timer {
         milliseconds: usize,
     ) -> Result<(), crate::RequestError> {
         assert_eq!(milliseconds, 1);
+        if crate::MODEL.with(|m| core::mem::take(&mut m.borrow_mut().fail_next_sleep)) {
+            return Err(crate::RequestError::Transport);
+        }
         crate::MODEL.with(|model| {
             let mut model = model.borrow_mut();
             model.sleeps += 1;
@@ -631,6 +668,7 @@ fn neither_a_breadcrumb_nor_context_completion_alone_retires_dma() {
         hardware.0.borrow_mut().fence = fence;
         hardware.0.borrow_mut().completion = !fence;
         let before = hardware.0.borrow().ggtt.clone();
+        let start = hardware.0.borrow().writes.len();
         assert!(engine
             .fill(
                 &mut hardware,
@@ -649,6 +687,12 @@ fn neither_a_breadcrumb_nor_context_completion_alone_retires_dma() {
         assert!(engine.failed);
         assert!(engine.unmap(gpu, layout.bytes).is_err());
         assert_eq!(hardware.0.borrow().ggtt, before);
+        let model = hardware.0.borrow();
+        let writes = &model.writes[start..];
+        let stop = writes.iter().position(|v| *v == (0x2209c, 0x0100_0100)).unwrap();
+        let request = writes.iter().position(|v| *v == (0x220d0, 0x1_0001)).unwrap();
+        assert!(stop < request);
+        assert_eq!(writes.iter().filter(|&&v| v == (0x941c, 8)).count(), 2);
     }
 }
 
@@ -783,6 +827,29 @@ fn reset_failures_do_not_allocate_dma_and_release_only_our_forcewake_bits() {
 }
 
 #[test]
+fn ignored_bcs_setup_write_keeps_firmware_and_releases_wake_before_first_post() {
+    for register in [0x22080, 0x2229c, 0x223a0] {
+        let mut hardware = reset();
+        let before = hardware.0.borrow().ggtt.clone();
+        {
+            let mut model = hardware.0.borrow_mut();
+            model.dropped_setup_write = Some(register);
+            model.regs.insert(0x223a0, 3);
+        }
+        assert!(matches!(
+            blt::Engine::new(&mut hardware, 8192, 24),
+            Err(RequestError::Protocol)
+        ));
+        let model = hardware.0.borrow();
+        assert!(model.writes.iter().any(|&(reg, _)| reg == register));
+        assert!(!model.writes.iter().any(|&(reg, _)| reg == 0x22230));
+        assert_eq!(model.ggtt, before);
+        assert_eq!(model.regs[&0xa188], 0);
+        assert_eq!(model.regs[&0xa278], 0);
+    }
+}
+
+#[test]
 fn missing_wake_or_llc_policy_never_submits_a_context() {
     for missing_wake in [false, true] {
         let mut hardware = reset();
@@ -814,7 +881,11 @@ fn a_posted_self_test_timeout_keeps_all_dma_mappings_and_forcewake_pinned() {
     assert!(model.ggtt.iter().filter(|pte| **pte & 1 != 0).count() >= 7);
     assert_eq!(model.regs[&0xa188] & 2, 2);
     assert_eq!(model.regs[&0xa278] & 2, 2);
-    assert!(model.sleeps <= 201);
+    // 1 ms for initial BCS reset, 200 ms for the descriptor and up to
+    // 50 ms for the independent STOP_RING handshake. No reset while busy.
+    assert!(model.sleeps <= 251);
+    assert_eq!(model.regs[&0x2209c] & 0x300, 0x100);
+    assert_eq!(model.writes.iter().filter(|&&v| v == (0x941c, 8)).count(), 2);
 }
 
 #[test]
@@ -928,6 +999,8 @@ mod exec_tests;
 mod render_tests;
 #[path = "gpu/softpin.rs"]
 mod softpin_tests;
+#[path = "gpu/leaf.rs"]
+mod leaf_tests;
 
 /// Measure CPU table maintenance only. The allocator supplies host pages,
 /// while cache writeback uses the driver's actual CLFLUSH and MFENCE path.

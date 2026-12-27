@@ -243,3 +243,257 @@ fn device_query_is_effect_free_and_exec_discards_only_retired_vm_metadata() {
     assert!(alpha.processes.shared_memory_reservation(GUEST, VIEW, 1).is_none());
     assert!(alpha.processes.vm_space(1).unwrap().device_page(SOURCE).is_some());
 }
+
+#[test]
+fn native_device_lease_is_non_inheritable_and_revoked_by_original_owner() {
+    let (mut alpha, original) = setup();
+    let peer = CHILD + 1;
+    install(&mut alpha, peer, 1, false);
+    let lease = |peer, revoke| OsRequestEvent {
+        identifier: 1, code: nanami_uapi::os::OS_REQUEST_DEVICE_PAGE_LEASE,
+        arg0: peer, arg1: SOURCE, arg2: revoke,
+        arg3: nanami_uapi::os::OS_DEVICE_PAGE_LEASE_VERSION,
+    };
+    assert!(alpha.handle_device_page_lease(lease(GUEST, 0)).is_err());
+    let (address, bytes) = alpha.handle_device_page_lease(lease(peer, 0)).unwrap();
+    assert_eq!(bytes, PAGE_SIZE);
+    let vm = alpha.processes.vm_space(peer).unwrap();
+    let alias = vm.device_page(address).unwrap();
+    assert_eq!((alias.maximum, alias.cache, alias.canonical, alias.view),
+        (3, original.cache, original.canonical, true));
+    assert_eq!(vm.permissions(address), 3);
+    assert!(!vm.device_permissions_allowed(address, address + PAGE_SIZE, 7));
+    assert!(alpha.clone_device_view(peer, address, CHILD, VIEW, alias, 3).is_err());
+    let mut forward = lease(1, 0);
+    forward.identifier = peer;
+    forward.arg1 = address;
+    assert!(alpha.handle_device_page_lease(forward).is_err());
+    assert_eq!(alpha.handle_device_page_lease(lease(peer, address)), Ok((address, PAGE_SIZE)));
+    assert!(alpha.processes.vm_space(peer).unwrap().device_page(address).is_none());
+    assert_eq!(alpha.processes.vm_space(1).unwrap().device_page(SOURCE), Some(original));
+}
+
+#[test]
+fn absence_proof_conservatively_tracks_the_canonical_loan() {
+    let (mut alpha, _) = setup();
+    let peer = CHILD + 1;
+    let query = |address, check| OsRequestEvent {
+        identifier: 1, code: nanami_uapi::os::OS_REQUEST_DEVICE_PAGE_LEASE,
+        arg0: peer, arg1: SOURCE, arg2: address,
+        arg3: if check { nanami_uapi::os::OS_DEVICE_PAGE_LEASE_ABSENT }
+            else { nanami_uapi::os::OS_DEVICE_PAGE_LEASE_VERSION },
+    };
+    assert!(alpha.handle_device_page_lease(query(0, false)).is_err());
+    assert_eq!(alpha.handle_device_page_lease(query(0, true)), Ok((0, PAGE_SIZE)));
+    assert_eq!(alpha.handle_device_page_lease(query(VIEW, false)), Ok((VIEW, PAGE_SIZE)));
+    install(&mut alpha, peer, 1, false);
+    let (a, _) = alpha.handle_device_page_lease(query(0, false)).unwrap();
+    let (b, _) = alpha.handle_device_page_lease(query(0, false)).unwrap();
+    assert!(alpha.handle_device_page_lease(query(a, true)).is_err());
+    assert!(alpha.handle_device_page_lease(query(0, true)).is_err());
+    alpha.handle_device_page_lease(query(a, false)).unwrap();
+    assert!(alpha.handle_device_page_lease(query(0, true)).is_err());
+    alpha.handle_device_page_lease(query(b, false)).unwrap();
+    assert_eq!(alpha.handle_device_page_lease(query(0, true)), Ok((0, PAGE_SIZE)));
+}
+
+#[test]
+fn supervised_device_window_remains_pinned_until_the_last_sealed_fork_releases() {
+    let (mut alpha, original) = setup();
+    let peer = CHILD + 1;
+    let app = peer + 1;
+    let fork = app + 1;
+    install(&mut alpha, peer, 1, false);
+    install(&mut alpha, app, peer, true);
+    install(&mut alpha, fork, peer, true);
+    let grant = || OsRequestEvent {
+        identifier: 1, code: nanami_uapi::os::OS_REQUEST_DEVICE_PAGE_LEASE,
+        arg0: peer, arg1: SOURCE, arg2: 0,
+        arg3: nanami_uapi::os::OS_DEVICE_PAGE_LEASE_SUPERVISED,
+    };
+    let (local, _) = alpha.handle_device_page_lease(grant()).unwrap();
+    let revoke = || OsRequestEvent { arg2: local, ..grant() };
+    let absent = || OsRequestEvent { arg3: nanami_uapi::os::OS_DEVICE_PAGE_LEASE_ABSENT, ..grant() };
+    let share = OsRequestEvent { identifier: peer, code: 0, arg0: app, arg1: local,
+        arg2: PAGE_SIZE, arg3: VIEW };
+    assert!(alpha.share_render_device_page(OsRequestEvent {arg0: CHILD, ..share}).is_err());
+    assert_eq!(alpha.share_render_device_page(share), Ok((local, VIEW)));
+    let vm = alpha.processes.vm_space(app).unwrap();
+    let page = vm.device_page(VIEW).unwrap();
+    assert_eq!((page.canonical, page.maximum, page.cache), (original.canonical, 3, original.cache));
+    assert!(alpha.clone_device_view(app, VIEW, CHILD, VIEW, page, 3).is_err());
+    alpha.clone_device_view(app, VIEW, fork, VIEW, page, 3).unwrap();
+    assert!(alpha.handle_device_page_lease(revoke()).is_err());
+    // A supervisor dropping its own view never releases a descendant.
+    for (pid, va) in [(peer, local), (app, VIEW), (fork, VIEW)] {
+        assert!(alpha.handle_device_page_lease(absent()).is_err());
+        assert!(alpha.handle_device_page_lease(revoke()).is_err());
+        let entry = alpha.processes.memory_entry(pid).unwrap();
+        let res = alpha.processes.shared_memory_reservation(pid, va, 1).unwrap();
+        alpha.release_device_view(entry, res).unwrap();
+    }
+    assert_eq!(alpha.handle_device_page_lease(revoke()), Ok((local, PAGE_SIZE)));
+    assert_eq!(alpha.handle_device_page_lease(absent()), Ok((0, PAGE_SIZE)));
+    let (next, _) = alpha.handle_device_page_lease(grant()).unwrap();
+    alpha.handle_device_page_lease(OsRequestEvent {arg2: next, ..grant()}).unwrap();
+}
+
+#[test]
+fn supervised_render_reuses_only_acknowledged_unmapped_pool_pages() {
+    let (mut alpha, _) = setup();
+    let peer = CHILD + 1;
+    let app = peer + 1;
+    install(&mut alpha, peer, 1, false);
+    install(&mut alpha, app, peer, true);
+    let grant = OsRequestEvent {
+        identifier: 1, code: nanami_uapi::os::OS_REQUEST_DEVICE_PAGE_LEASE,
+        arg0: peer, arg1: SOURCE, arg2: 0,
+        arg3: nanami_uapi::os::OS_DEVICE_PAGE_LEASE_SUPERVISED,
+    };
+    let (local, _) = alpha.handle_device_page_lease(grant).unwrap();
+    let share = || OsRequestEvent { identifier: peer, code: 0, arg0: app, arg1: local,
+        arg2: PAGE_SIZE, arg3: VIEW };
+    alpha.map_process_initialized_pages_protected(app, Some(VIEW), 1, None, 3).unwrap();
+    let before = KERNEL.with_borrow(|kernel| kernel.cap_copies);
+    assert_eq!(alpha.share_render_device_page(share()), Err(CapabilityError::IllegalOperation));
+    alpha.handle_mapping_release_request(OsRequestEvent { identifier: peer, code: 0,
+        arg0: VIEW, arg1: PAGE_SIZE, arg2: app, arg3: 0 }).unwrap();
+    assert!(alpha.processes.physical_ownership_overlaps(app, VIEW, VIEW + PAGE_SIZE));
+    alpha.memory.fail_free = true;
+    assert_eq!(alpha.share_render_device_page(share()), Err(CapabilityError::Fatal));
+    assert!(alpha.processes.physical_ownership_overlaps(app, VIEW, VIEW + PAGE_SIZE));
+    assert_eq!(KERNEL.with_borrow(|kernel| kernel.cap_copies), before);
+    alpha.memory.fail_free = false;
+    for _ in 0..2 {
+        let frame = alpha.memory.allocate_physical_any(PAGE_SIZE).unwrap();
+        let (_, _, slot) = alpha.processes.reserve_private_replacement_slot(app, PROCESS_FRAME_TOTAL_PAGES).unwrap();
+        alpha.processes.register_pool_aliases(app, VIEW, slot, core::iter::once(frame)).unwrap();
+        alpha.processes.defer_active_physical_allocation(app, VIEW, 1).unwrap();
+    }
+    assert_eq!(alpha.processes.deferred_physical_allocations_for_pid(app)
+        .filter(|entry| entry.base_va == VIEW).count(), 3);
+    assert_eq!(alpha.share_render_device_page(share()), Ok((local, VIEW)));
+    assert!(!alpha.processes.physical_ownership_overlaps(app, VIEW, VIEW + PAGE_SIZE));
+    assert_eq!(alpha.memory.freed_pages, 3);
+    assert_eq!(KERNEL.with_borrow(|kernel| kernel.cap_copies), before + 1);
+    assert_eq!(alpha.share_render_device_page(share()), Err(CapabilityError::IllegalOperation));
+
+    // A single unconfirmed deferral under a newer munmap blocks reuse.
+    let va = VIEW + PAGE_SIZE;
+    let frame = alpha.memory.allocate_physical_any(PAGE_SIZE).unwrap();
+    let (_, _, slot) = alpha.processes.reserve_private_replacement_slot(app, PROCESS_FRAME_TOTAL_PAGES).unwrap();
+    alpha.processes.defer_physical_allocation_for_pid(app, nanami_core::process::ProcessPhysicalAllocation {
+        base_va: va, base_page: frame, page_count: 1, start_slot: slot, owns_frame_cap: false,
+    });
+    let other = alpha.memory.allocate_physical_any(PAGE_SIZE).unwrap();
+    let (_, _, slot) = alpha.processes.reserve_private_replacement_slot(app, PROCESS_FRAME_TOTAL_PAGES).unwrap();
+    alpha.processes.register_pool_aliases(app, va, slot, core::iter::once(other)).unwrap();
+    alpha.processes.defer_active_physical_allocation(app, va, 1).unwrap();
+    assert_eq!(alpha.share_render_device_page(OsRequestEvent { arg3: va, ..share() }),
+        Err(CapabilityError::IllegalOperation));
+    assert_eq!(alpha.memory.freed_pages, 4);
+    assert_eq!(alpha.processes.deferred_physical_allocations_for_pid(app)
+        .find(|entry| entry.base_va == va).unwrap().base_page, frame);
+    assert_eq!(KERNEL.with_borrow(|kernel| kernel.cap_copies), before + 1);
+}
+
+fn device_run(count: usize) -> (Alpha, OsRequestEvent) {
+    let (mut alpha, page) = setup();
+    let peer = CHILD + 1;
+    install(&mut alpha, peer, 1, false);
+    let entry = alpha.processes.memory_entry(1).unwrap();
+    for i in 1..count {
+        let va = SOURCE + i * PAGE_SIZE;
+        let (_, _, slot) = alpha.processes.reserve_process_heap_at(1, va, 1,
+            PAGE_SIZE, PROCESS_FRAME_TOTAL_PAGES).unwrap();
+        let next = DevicePage { frame: process_frame_descriptor(entry.root_node, slot),
+            canonical: page.canonical + i, ..page };
+        let vm = alpha.processes.vm_space_mut(1).unwrap();
+        vm.record_device_page(va, next).unwrap();
+        vm.confirm_unmapped(va);
+        alpha.map_device_page(1, entry.address_space, va, 7).unwrap();
+    }
+    let request = OsRequestEvent {
+        identifier: 1, code: nanami_uapi::os::OS_REQUEST_DEVICE_PAGE_LEASES,
+        arg0: peer, arg1: SOURCE, arg2: 0,
+        arg3: nanami_uapi::os::OS_DEVICE_PAGE_LEASES_SUPERVISED | count,
+    };
+    (alpha, request)
+}
+
+#[test]
+fn lease_run_query_and_invalid_ranges_do_not_install_or_remove_pages() {
+    use nanami_uapi::os::*;
+    let (mut alpha, grant) = device_run(OS_DEVICE_PAGE_LEASES_MAX);
+    let query = OsRequestEvent { arg0: 0, arg1: 0, arg2: 0, arg3: 0, ..grant };
+    assert_eq!(alpha.handle_device_page_leases(query),
+        Ok((OS_DEVICE_PAGE_LEASES_MAGIC, OS_DEVICE_PAGE_LEASES_VERSION, Ok(()))));
+    let first = alpha.processes.next_device_view_address(grant.arg0).unwrap();
+    for invalid in [
+        OsRequestEvent { identifier: 0, ..query },
+        OsRequestEvent { arg3: 0, ..grant },
+        OsRequestEvent { arg3: OS_DEVICE_PAGE_LEASES_MAX + 1, ..grant },
+        OsRequestEvent { arg3: (1 << 17) | 2, ..grant },
+        OsRequestEvent { arg1: 0, arg2: first, ..grant },
+        OsRequestEvent { arg1: usize::MAX - PAGE_SIZE + 1, ..grant },
+        OsRequestEvent { arg2: usize::MAX - PAGE_SIZE + 1, ..grant },
+        OsRequestEvent { arg2: first + 1, ..grant },
+    ] {
+        assert!(alpha.handle_device_page_leases(invalid).is_err());
+    }
+    assert_eq!(alpha.processes.next_device_view_address(grant.arg0), Some(first));
+    assert_eq!(alpha.handle_device_page_leases(grant),
+        Ok((first, OS_DEVICE_PAGE_LEASES_MAX, Ok(()))));
+    let revoke = OsRequestEvent { arg2: first, ..grant };
+    assert_eq!(alpha.handle_device_page_leases(revoke),
+        Ok((first, OS_DEVICE_PAGE_LEASES_MAX, Ok(()))));
+    assert_eq!(alpha.processes.next_device_view_address(grant.arg0), Some(first));
+}
+
+#[test]
+fn device_run_stops_before_a_hole_and_reports_only_completed_grants() {
+    let (mut alpha, grant) = device_run(5);
+    let group = OsRequestEvent { arg3: 3, ..grant };
+    let (first, count, status) = alpha.handle_device_page_leases(group).unwrap();
+    assert_eq!((count, status), (3, Ok(())));
+    let hole = first + PAGE_SIZE;
+    alpha.handle_device_page_lease(OsRequestEvent { arg1: SOURCE + PAGE_SIZE, arg2: hole,
+        arg3: nanami_uapi::os::OS_DEVICE_PAGE_LEASE_VERSION, ..grant }).unwrap();
+    let more = OsRequestEvent { arg1: SOURCE + 3 * PAGE_SIZE, arg3: 2, ..grant };
+    assert_eq!(alpha.handle_device_page_leases(more), Ok((hole, 1, Ok(()))));
+    let vm = alpha.processes.vm_space(grant.arg0).unwrap();
+    assert_eq!(vm.device_page(hole).unwrap().canonical, 0x123456 + 3);
+    assert_eq!(vm.device_page(hole + PAGE_SIZE).unwrap().canonical, 0x123456 + 2);
+
+    let tail = first + 3 * PAGE_SIZE;
+    let missing = OsRequestEvent { arg1: SOURCE + 4 * PAGE_SIZE, ..more };
+    assert_eq!(alpha.handle_device_page_leases(missing),
+        Ok((tail, 1, Err(CapabilityError::PermissionDenied))));
+    assert_eq!(alpha.processes.next_device_view_address(grant.arg0), Some(tail + PAGE_SIZE));
+}
+
+#[test]
+fn supervised_device_run_revokes_only_the_suffix_above_a_live_alias() {
+    let (mut alpha, grant) = device_run(4);
+    let peer = grant.arg0;
+    let app = peer + 1;
+    install(&mut alpha, app, peer, true);
+    let (first, count, status) = alpha.handle_device_page_leases(grant).unwrap();
+    assert_eq!((count, status), (4, Ok(())));
+    let share = OsRequestEvent { identifier: peer, code: 0, arg0: app,
+        arg1: first + PAGE_SIZE, arg2: PAGE_SIZE, arg3: VIEW };
+    alpha.share_render_device_page(share).unwrap();
+    let revoke = OsRequestEvent { arg2: first, ..grant };
+    assert_eq!(alpha.handle_device_page_leases(revoke),
+        Ok((first, 2, Err(CapabilityError::IllegalOperation))));
+    let vm = alpha.processes.vm_space(peer).unwrap();
+    for i in 0..4 {
+        assert_eq!(vm.device_page(first + i * PAGE_SIZE).is_some(), i < 2);
+    }
+    let entry = alpha.processes.memory_entry(app).unwrap();
+    let res = alpha.processes.shared_memory_reservation(app, VIEW, 1).unwrap();
+    alpha.release_device_view(entry, res).unwrap();
+    assert_eq!(alpha.handle_device_page_leases(OsRequestEvent {
+        arg3: nanami_uapi::os::OS_DEVICE_PAGE_LEASES_SUPERVISED | 2, ..revoke
+    }), Ok((first, 2, Ok(()))));
+}

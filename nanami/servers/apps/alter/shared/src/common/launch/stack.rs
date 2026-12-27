@@ -1,4 +1,5 @@
 use super::*;
+use crate::personality::freebsd::auxv as bsd;
 
 pub(super) fn prepare_initial_stack(
     runtime: &mut Runtime,
@@ -83,18 +84,21 @@ pub(super) fn prepare_initial_stack(
         &mut random_guest,
         stack_base,
     )?;
-    let mut platform_guest = 0usize;
+    let freebsd = personality == OsPersonality::FreeBsd;
+    let page_sizes = bsd::PAGE_SIZE.to_ne_bytes();
+    let mut extra_guest = 0usize;
     string_cursor = push_raw_bytes(
         stack_buffer,
         string_cursor,
-        PLATFORM_NUL,
-        &mut platform_guest,
+        if freebsd { &page_sizes } else { PLATFORM_NUL },
+        &mut extra_guest,
         stack_base,
     )?;
 
     let vdso = crate::common::vdso::install(runtime, pid, personality)
         .map_err(map_request_error_to_status)?;
-    let aux_pairs = 18usize + usize::from(vdso != 0);
+    // 11 common entries, personality-specific entries, then AT_NULL.
+    let aux_pairs = 12 + if freebsd { bsd::PAIRS } else { 6 + usize::from(vdso != 0) };
     let word_count = 1 + info.argc + 1 + info.envc + 1 + aux_pairs * 2;
     let table_bytes = word_count * ::core::mem::size_of::<Word>();
     let aligned_cursor = align_down_usize(string_cursor, 16);
@@ -134,18 +138,36 @@ pub(super) fn prepare_initial_stack(
     );
     out = write_aux(stack_buffer, out, AT_FLAGS, 0);
     out = write_aux(stack_buffer, out, AT_ENTRY, elf.entry_point);
-    out = write_aux(stack_buffer, out, AT_HWCAP, 0);
-    out = write_aux(stack_buffer, out, AT_CLKTCK, 100);
+    if !freebsd {
+        out = write_aux(stack_buffer, out, AT_HWCAP, 0);
+        out = write_aux(stack_buffer, out, AT_CLKTCK, 100);
+    }
     out = write_aux(stack_buffer, out, AT_UID, 0);
     out = write_aux(stack_buffer, out, AT_EUID, 0);
     out = write_aux(stack_buffer, out, AT_GID, 0);
     out = write_aux(stack_buffer, out, AT_EGID, 0);
-    out = write_aux(stack_buffer, out, AT_SECURE, 0);
-    out = write_aux(stack_buffer, out, AT_RANDOM, random_guest as Word);
-    out = write_aux(stack_buffer, out, AT_EXECFN, execfn_guest as Word);
-    out = write_aux(stack_buffer, out, AT_PLATFORM, platform_guest as Word);
-    if vdso != 0 {
-        out = write_aux(stack_buffer, out, crate::common::vdso::AT_SYSINFO_EHDR, vdso);
+    if freebsd {
+        for (key, value) in bsd::entries(
+            execfn_guest,
+            random_guest,
+            random_bytes.len(),
+            extra_guest,
+            info.argc,
+            info.envc,
+            stack_base + sp_offset,
+            LINUX_STACK_TOP,
+            LINUX_STACK_BYTES,
+        ) {
+            out = write_aux(stack_buffer, out, key, value);
+        }
+    } else {
+        out = write_aux(stack_buffer, out, AT_SECURE, 0);
+        out = write_aux(stack_buffer, out, AT_RANDOM, random_guest as Word);
+        out = write_aux(stack_buffer, out, AT_EXECFN, execfn_guest as Word);
+        out = write_aux(stack_buffer, out, AT_PLATFORM, extra_guest as Word);
+        if vdso != 0 {
+            out = write_aux(stack_buffer, out, crate::common::vdso::AT_SYSINFO_EHDR, vdso);
+        }
     }
     out = write_aux(stack_buffer, out, AT_NULL, 0);
     // Payload/table bytes are initialized by their writers; only the gap

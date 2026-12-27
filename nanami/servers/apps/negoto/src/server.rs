@@ -246,6 +246,9 @@ impl Server {
                 .get(crate::graphics::RESOLUTION_ANNOTATION)
                 .map(String::as_str),
         )?;
+        if config.render_only() && resolution.is_some() {
+            return Err("a render-only session has no framebuffer resolution".into());
+        }
         let root = guest_path(&bundle, &config.root).map_err(|e| e.0)?;
         let (root_inode, _, kind) = files.stat(&root)?;
         if root == "/" || kind != vfs::VFS_FILE_TYPE_DIRECTORY {

@@ -185,10 +185,12 @@ pub(super) fn ioctl(
     let (number, bytes, direction) = layout(request)?;
     let id = file.resource;
     let drm = device(runtime, id)?;
-    if graphics_session(runtime, drm.session)?.width == 0 {
+    // The renderer is independent of KMS. Headless sessions still
+    // need DRM_VERSION and GET_CAP to discover their render node.
+    let render = drm.render.is_some();
+    if graphics_session(runtime, drm.session)?.width == 0 && !render {
         return Err(ENODEV);
     }
-    let render = drm.render.is_some();
     if render && !matches!(number, 0x00 | 0x01 | 0x09 | 0x0c | 0x2d) {
         return Err(EACCES);
     }
@@ -252,7 +254,7 @@ pub(super) fn ioctl(
                 5 if render => {
                     let importer = device(runtime, id)?.render.as_ref()
                         .and_then(|render| render.broker.upgrade())
-                        .is_some_and(|broker| broker.abi >= crate::state::poll_objects::virtgpu::IMPORT_ABI);
+                        .is_some_and(|broker| broker.imports());
                     2 | Word::from(importer)
                 }
                 1 | 4 | 6 => 1,        // dumb buffers, shadow preference, monotonic timestamps
@@ -449,8 +451,12 @@ pub(super) fn ioctl(
 }
 
 fn require_master(runtime: &Runtime, id: Word) -> Result<(), i32> {
-    if !device(runtime, id)?.master {
+    let card = device(runtime, id)?;
+    if !card.master {
         return Err(EACCES);
+    }
+    if graphics_session(runtime, card.session)?.width == 0 {
+        return Err(ENODEV);
     }
     Ok(())
 }

@@ -3,15 +3,21 @@ extern crate self as nanami_client;
 extern crate self as nanami_runtime;
 pub use std::println;
 pub type Word = usize;
-pub use nanami_uapi::RequestError;
+pub use nanami_uapi::{device, RequestError};
 pub const OS_RESPONSE_OK: Word = 0;
 pub const OS_RESPONSE_PERMISSION_DENIED: Word = 2;
 #[path = "../../nanami/servers/libs/nanami-client/src/gpu.rs"]
 mod client;
 #[path = "../../nanami/servers/apps/nanami-info/src/display_bench.rs"]
 mod display_bench;
+#[path = "../../nanami/servers/apps/nanami-info/src/renderer_info.rs"]
+mod renderer_info;
 #[path = "gpu/mock.rs"]
 mod mock;
+#[path = "gpu/endpoint.rs"]
+mod endpoint;
+#[path = "gpu/render.rs"]
+mod render;
 pub mod gpu {
     pub use super::client::*;
 }
@@ -77,6 +83,9 @@ pub fn request_notification_port_create(slot: Word, badge: Word) -> Result<(), R
         assert!(fake.delay_notification.replace((slot, badge)).is_none());
         Ok(())
     })
+}
+pub fn request_process_alive(peer: Word) -> Result<bool, RequestError> {
+    Ok(mock::FAKE.with_borrow(|fake| !fake.dead_owners.contains(&peer)))
 }
 pub fn request_shared_memory(peer: Word, bytes: Word) -> Result<(Word, Word), RequestError> {
     mock::shared(peer, bytes)
@@ -355,6 +364,73 @@ fn offscreen_measurement_requires_a_clock_before_allocating() {
 }
 
 #[test]
+fn cursor_needs_a_primary_lease_and_moves_without_primary_damage() {
+    use display::Cursor;
+    mock::reset();
+    let show = || Cursor::show(1, 79, 39, |x, y| 0xff00_0033 + x as u32 + y as u32);
+    assert!(show().is_err());
+    mock::FAKE.with_borrow_mut(|fake| fake.cursor_support = true);
+    assert!(show().is_err());
+    mock::FAKE.with_borrow_mut(|fake| fake.display_owner = 42);
+    let cursor = show().unwrap();
+    let id = mock::FAKE.with_borrow(|fake| {
+        assert_eq!(fake.cursor_updates, [(79, 39, 0xff00_0033, true)]);
+        fake.calls.last().unwrap().1[0]
+    });
+    assert!(show().is_err());
+    assert!(cursor.move_to(80, 0).is_err());
+    assert!(cursor.move_to(0, 40).is_err());
+    mock::caller(7);
+    assert!(cursor.move_to(5, 4).is_err());
+    mock::FAKE.with_borrow_mut(|fake| fake.display_owner = 7);
+    assert!(cursor.move_to(5, 4).is_err());
+    mock::caller(42);
+    assert!(cursor.move_to(5, 4).is_err());
+    mock::FAKE.with_borrow_mut(|fake| fake.display_owner = 42);
+    assert_ne!(mock::call(display::MOVE_CURSOR, [id, 0, 1, 0], 3).unwrap().0, 0);
+    assert_ne!(mock::call(display::IMPORT_IMAGE, [id, display::XRGB8888 as Word, 0, 0], 5).unwrap().0, 0);
+    cursor.move_to(0, 1).unwrap();
+    cursor.hide().unwrap();
+    assert_ne!(mock::call(display::MOVE_CURSOR, [id, 0, 0, 0], 3).unwrap().0, 0);
+    mock::FAKE.with_borrow(|fake| {
+        assert_eq!(fake.cursor_updates.len(), 2);
+        assert_eq!(fake.cursor_updates[1], (0, 1, 0xff00_0033, false));
+        assert_eq!(fake.cursor_hides, 1);
+        assert_eq!(fake.presents, 0);
+    });
+}
+
+#[test]
+fn cursor_retains_uncertain_dma_until_hide_is_acknowledged() {
+    mock::reset();
+    mock::FAKE.with_borrow_mut(|fake| {
+        fake.cursor_support = true;
+        fake.display_owner = 42;
+        fake.fail_work = true;
+        fake.fail_release = true;
+    });
+    let args = [64 | (64 << 32), 256, display::ARGB8888 as Word, 0];
+    for i in 0..3 {
+        let mut invalid = args;
+        invalid[i] += 1;
+        assert_ne!(mock::call(display::CREATE_CURSOR, invalid, 4).unwrap().0, 0);
+    }
+    let (status, id, _) = mock::call(display::CREATE_CURSOR, args, 4).unwrap();
+    assert_eq!(status, 0);
+    let plane = [id, 0, 0, 0];
+    assert_eq!(mock::call(display::TEST_CURSOR, plane, 3).unwrap().0, 0);
+    assert_ne!(mock::call(display::SET_CURSOR, plane, 3).unwrap().0, 0);
+    assert_ne!(mock::call(DESTROY, plane, 2).unwrap().0, 0);
+    mock::FAKE.with_borrow_mut(|fake| {
+        fake.fail_work = false;
+        fake.fail_release = false;
+    });
+    assert_ne!(mock::call(display::MOVE_CURSOR, plane, 3).unwrap().0, 0);
+    assert_eq!(mock::call(DESTROY, plane, 2).unwrap().0, 0);
+    mock::FAKE.with_borrow(|fake| assert_eq!(fake.cursor_hides, 2));
+}
+
+#[test]
 fn display_discovery_and_test_commit_are_side_effect_free() {
     mock::reset();
     mock::FAKE.with_borrow_mut(|fake| fake.batch_supported = true);
@@ -387,6 +463,58 @@ fn display_discovery_and_test_commit_are_side_effect_free() {
     });
     image.release().unwrap();
     destroy(&surface).unwrap();
+}
+
+#[test]
+fn modeset_revalidates_the_owner_image_and_timing_before_atomic_scanout() {
+    mock::reset();
+    let a = surface();
+    let b = surface();
+    let first = display::Image::import(&a).unwrap();
+    let second = display::Image::import(&b).unwrap();
+    let current = display::mode(a.port, 0).unwrap().unwrap();
+    let target = display::Mode { refresh_millihz: 50000, ..current };
+    assert!(second.test_modeset(target).is_err());
+    mock::FAKE.with_borrow_mut(|f| {
+        f.direct = true;
+        f.alternate = Some(target);
+    });
+    assert_eq!(display::mode(a.port, 1).unwrap(), Some(target));
+    assert_eq!(display::mode(a.port, 2).unwrap(), None);
+    assert!(second.test_modeset(target).is_err());
+    assert_eq!(first.scanout().unwrap().presented, 1);
+    assert!(second.test_modeset(target).is_err());
+    mock::FAKE.with_borrow_mut(|f| f.display_owner = 42);
+    assert!(first.test_modeset(target).is_err());
+    assert!(second.test_modeset(display::Mode { height: 1, ..target }).is_err());
+    assert!(second.test_modeset(display::Mode { refresh_millihz: 0, ..target }).is_err());
+    assert!(second.test_modeset(display::Mode { refresh_millihz: 1, ..target }).is_err());
+    second.test_modeset(target).unwrap();
+    assert_eq!(display::mode(a.port, 0).unwrap(), Some(current));
+    mock::FAKE.with_borrow_mut(|f| {
+        assert_eq!(f.scanout, Some(a.id));
+        f.display_owner = 43;
+    });
+    assert!(second.modeset_scanout(target).is_err());
+    mock::FAKE.with_borrow_mut(|f| {
+        f.display_owner = 42;
+        f.fail_work = true;
+    });
+    assert!(second.modeset_scanout(target).is_err());
+    mock::FAKE.with_borrow_mut(|f| {
+        assert_eq!(f.scanout, Some(a.id));
+        assert_eq!(f.refresh, 0);
+        f.fail_work = false;
+    });
+    let point = second.modeset_scanout(target).unwrap();
+    assert_eq!((point.presented, point.released), (2, 1));
+    assert_eq!(display::mode(a.port, 0).unwrap(), Some(target));
+    assert_eq!(display::mode(a.port, 1).unwrap(), None);
+    assert!(fill(&b, rect(0, 0, 1, 1), 0).is_err());
+    first.release().unwrap();
+    second.release().unwrap();
+    destroy(&a).unwrap();
+    destroy(&b).unwrap();
 }
 
 #[test]
@@ -606,4 +734,246 @@ fn vblank_benchmark_counts_skips_and_fails_on_stopped_pipe() {
     );
     assert!(report.is_empty());
     mock::FAKE.with_borrow(|f| assert_eq!(f.private_sleeps, 200));
+}
+
+#[test]
+fn renderer_activity_separates_posting_retirement_and_delivery() {
+    use gpu::renderer::{Activity, QueueFault};
+    let stats = Activity {
+        submitted: 8, completed: 7, interrupts: 6, interrupt_mode: true,
+        fault: QueueFault::InterruptDelivery,
+    };
+    let (jobs, irq) = stats.encode();
+    assert_eq!(Activity::decode(jobs, irq), Some(stats));
+    assert_eq!(Activity::decode(jobs, irq | 1 << 33), None);
+    assert_eq!(Activity::decode(jobs, irq | 1 << 60), None);
+    assert_eq!(Activity::decode(jobs, irq & !(1 << 32)), None);
+    assert_eq!(Activity::decode(jobs, irq + 2), None);
+    assert_eq!(Activity::decode(jobs - 2, irq), None);
+    let full = Activity { submitted: u32::MAX, completed: u32::MAX, ..Activity::default() };
+    let (a, b) = full.encode();
+    assert_eq!(Activity::decode(a, b), Some(full));
+}
+
+#[test]
+fn local_queue_stall_report_requires_a_reset_and_a_valid_snapshot() {
+    use gpu::renderer::{Activity, QueueFault, QueueStall, StallReason, State, Status};
+    let stall = QueueStall {
+        reason: StallReason::Timeout, sleeps: 200, fence: true, context_saved: false,
+        idle: true, address_fault: false, engine_error: true, unreadable: false,
+    };
+    let (flags, waits) = stall.encode();
+    assert_eq!(QueueStall::decode(flags, waits), Some(stall));
+    for invalid in [flags & !0xff, flags | 4, flags | (1 << 14), usize::MAX] {
+        assert_eq!(QueueStall::decode(invalid, waits), None);
+    }
+    assert_eq!(QueueStall::decode(flags, 1 << 32), None);
+    let status = Status {
+        state: State::Lost, vendor: 0x8086, device: 0x3e91, revision: 0xb, checked_pixels: 0,
+    };
+    for (fault, snapshot) in [
+        (QueueFault::None, true), (QueueFault::EngineReset, false),
+        (QueueFault::EngineReset, true), (QueueFault::RetirementUnknown, true),
+    ] {
+        let stats = Activity { submitted: 1, fault, ..Activity::default() };
+        mock::FAKE.with_borrow_mut(|f| {
+            *f = Default::default();
+            f.diagnostics.insert(venus::ACTIVITY, stats.encode());
+            if snapshot {
+                f.diagnostics.insert(venus::QUEUE_STALL, stall.encode());
+            }
+        });
+        let mut text = String::new();
+        renderer_info::write(&mut text, 20, status);
+        let visible = snapshot && fault != QueueFault::None;
+        assert_eq!(text.contains("Before reset attempt timeout, waits=200"), visible);
+        assert_eq!(text.contains("Observed fence=true saved=false idle=true"), visible);
+        assert_eq!(text.contains("Address fault=false engine error=true unreadable=false"), visible);
+    }
+}
+
+#[test]
+fn queue_timing_is_optional_and_never_inferred_from_successful_posting() {
+    use gpu::renderer::{Activity, ClientUsage, QueueTiming, State, Status};
+    let usage = ClientUsage { completed: 73, samples: 69, engine_ns: 6_800_000_000 };
+    let (counts, ns) = usage.encode();
+    assert_eq!(ClientUsage::decode(counts, ns), Some(usage));
+    assert_eq!(ClientUsage::decode(0, 0), Some(ClientUsage::default()));
+    assert_eq!(ClientUsage::decode(counts, 0), None);
+    assert_eq!(ClientUsage::decode(1, 1), None);
+    assert_eq!(ClientUsage::decode(1 | 2 << 32, 8), None);
+    let status = Status {
+        state: State::Verified, vendor: 0x8086, device: 0x3e91,
+        revision: 0xb, checked_pixels: 65536,
+    };
+    let stats = Activity { submitted: 13, completed: 12, ..Activity::default() };
+    mock::FAKE.with_borrow_mut(|f| {
+        *f = Default::default();
+        f.diagnostics.insert(venus::ACTIVITY, stats.encode());
+    });
+    let mut text = String::new();
+    renderer_info::write(&mut text, 20, status);
+    assert!(text.contains("GPU batches completed 12 / submitted 13"));
+    assert!(!text.contains("Queue retirement"));
+    assert!(!text.contains("Render buffers"));
+    use gpu::renderer::BufferMemory;
+    let memory = BufferMemory { live: 12, peak: 701, reserved: 720, budget: 32768 };
+    let (usage, capacity) = memory.encode();
+    assert_eq!(BufferMemory::decode(usage, capacity), Some(memory));
+    assert_eq!(BufferMemory::decode(0, 0), None);
+    assert_eq!(BufferMemory::decode(702 | 701 << 32, capacity), None);
+    assert_eq!(BufferMemory::decode(usage, 730 | 729 << 32), None);
+    assert_eq!(BufferMemory::decode(usage, 700 | 720 << 32), None);
+    mock::FAKE.with_borrow_mut(|f| f.diagnostics.insert(venus::BUFFER_MEMORY, (usage, capacity)));
+    let timing = QueueTiming { samples: 10, delayed: 3, total_ns: 5_000_000_000 };
+    let (counts, ns) = timing.encode();
+    assert_eq!(QueueTiming::decode(counts, ns), Some(timing));
+    assert_eq!(QueueTiming::decode(0, 5), None);
+    assert_eq!(QueueTiming::decode(2 | 3 << 32, ns), None);
+    mock::FAKE.with_borrow_mut(|f| f.diagnostics.insert(venus::QUEUE_TIMING, (counts, ns)));
+    text.clear();
+    renderer_info::write(&mut text, 20, status);
+    assert!(text.contains("Queue retirement 500000000 ns mean, 10 timed, 3 needed sleep"));
+    assert!(text.contains("Total measured queue time 5000000000 ns"));
+    assert!(text.contains("Render buffers (KiB) live=48 peak=2804 reserved=2880 budget=131072"));
+}
+
+#[test]
+fn local_failure_report_preserves_phase_and_stays_optional_on_older_providers() {
+    use gpu::renderer::{StartupFailure, State, Status};
+    let mut status = Status {
+        state: State::QueueUnavailable, vendor: 0x8086, device: 0x3e91,
+        revision: 0xb, checked_pixels: 0,
+    };
+    mock::FAKE.with_borrow_mut(|f| *f = Default::default());
+    let mut text = String::new();
+    renderer_info::write(&mut text, 20, status);
+    assert!(text.contains("GPU queue unavailable"));
+    assert!(!text.contains("stopped at"));
+    let set = |step: StartupFailure| mock::FAKE.with_borrow_mut(|f| {
+        f.diagnostics.insert(venus::STARTUP_FAILURE, step.encode());
+    });
+    for (reason, label) in [
+        (StartupFailure::Workarounds, "render engine workarounds"),
+        (StartupFailure::BatchRegisters, "batch register permissions"),
+        (StartupFailure::ObjectPolicy, "memory object cache policy"),
+        (StartupFailure::ContextMemory, "render context allocation"),
+        (StartupFailure::ContextMapping, "render context mapping"),
+        (StartupFailure::StatusPage, "hardware status page"),
+        (StartupFailure::StatusPointer, "context status pointer"),
+        (StartupFailure::ExecutionLists, "execution list mode"),
+        (StartupFailure::CommandParser, "command parser enable"),
+    ] {
+        set(reason);
+        text.clear();
+        renderer_info::write(&mut text, 20, status);
+        assert!(text.contains(&format!("GPU startup stopped at {label}")));
+        assert!(!text.contains("Verified pixels"));
+    }
+    set(StartupFailure::Topology);
+    text.clear();
+    renderer_info::write(&mut text, 20, status);
+    assert!(text.contains("GPU startup stopped at GPU topology"));
+    set(StartupFailure::Device(device::DisplayStage::Reset));
+    text.clear();
+    renderer_info::write(&mut text, 20, status);
+    assert!(text.contains("GPU startup stopped at GPU reset"));
+    set(StartupFailure::Memory {
+        batch: 7, first_ok: false, last_ok: true, neighbors_ok: false, interior_ok: true,
+    });
+    status.state = State::SubmissionFailed;
+    text.clear();
+    renderer_info::write(&mut text, 20, status);
+    assert!(text.contains("GPU memory check failed in batch 7"));
+    assert!(text.contains("GPU writes matched first=false last=true"));
+    assert!(text.contains("CPU data preserved neighbors=false interior=true"));
+    assert!(!text.contains("Verified pixels"));
+    set(StartupFailure::Vulkan { phase: 10, result: -4, checked: 287 });
+    status.state = State::ReadbackFailed;
+    text.clear();
+    renderer_info::write(&mut text, 20, status);
+    assert!(text.contains("probe step 10 (pixel validation and cleanup), result -4"));
+    assert!(text.contains("Matching pixels before failure 287"));
+    assert!(!text.contains("Verified pixels"));
+    status.state = State::Forwarded;
+    let before = mock::FAKE.with_borrow(|f| f.calls.len());
+    text.clear();
+    renderer_info::write(&mut text, 20, status);
+    assert!(text.contains("host renderer unverified"));
+    mock::FAKE.with_borrow(|f| assert_eq!(f.calls.len(), before));
+}
+
+#[test]
+fn renderer_reports_boot_failure_without_exposing_device_or_client_memory() {
+    use gpu::renderer::{StartupFailure::{self, *}, State::*};
+    for batch in [1, 7, u32::MAX] {
+        for checks in 0..15 {
+            let detail = (batch as Word) << 32 | checks;
+            let step = StartupFailure::decode(14, detail).unwrap();
+            assert_eq!(step.encode(), (14, detail));
+        }
+    }
+    for invalid in [0, 1, 14, 1 << 32 | 15, 7 << 32 | 16, Word::MAX] {
+        assert_eq!(StartupFailure::decode(14, invalid), None);
+    }
+    let (tag, _) = Device(device::DisplayStage::Reset).encode();
+    for invalid in [0, 16, 1 << 32 | 7] {
+        assert_eq!(StartupFailure::decode(tag, invalid), None);
+    }
+    for code in 1..=15 {
+        let stage = device::DisplayStage::decode(code).unwrap();
+        assert_eq!(StartupFailure::decode(tag, code), Some(Device(stage)));
+        let (vendor, device) = if code <= 2 { (0, 0) } else { (0x8086, 0x3e91) };
+        let failure = device::DisplayFailure { stage, vendor, device };
+        assert_eq!(device::DisplayFailure::decode(failure.encode()), Some(failure));
+        let mut text = String::new();
+        renderer_info::write_display_failure(&mut text, failure);
+        assert_eq!(text.contains("Display candidate 8086:3e91"), vendor != 0);
+        assert!(text.contains("Display probe stopped at "));
+        assert!(!text.contains("Verified"));
+    }
+    for step in [
+        Firmware, AddressSpace, Ownership, Topology, BusMaster, CachePolicy, Engine, Blitter,
+        Submission, Driver, Endpoint, Workarounds, BatchRegisters, ObjectPolicy, ContextMemory,
+        ContextMapping, StatusPage, StatusPointer, ExecutionLists, CommandParser,
+        Vulkan { phase: 10, result: -4, checked: 65535 },
+        Vulkan { phase: 4, result: i32::MIN, checked: 0 },
+    ] {
+        let (tag, detail) = step.encode();
+        assert_eq!(StartupFailure::decode(tag, detail), Some(step));
+        assert_eq!(StartupFailure::decode(tag | 1 << 17, detail), None);
+        if !matches!(step, Vulkan { .. }) {
+            assert_eq!(StartupFailure::decode(tag, 1), None);
+            assert_eq!(StartupFailure::decode(tag | 1 << 32, 0), None);
+        }
+    }
+    for state in [Disabled, Verified, Forwarded, Lost] {
+        assert!(!state.startup_failed());
+    }
+    for state in [QueueUnavailable, SubmissionFailed, DriverFailed, ReadbackFailed, ServiceFailed] {
+        assert!(state.startup_failed());
+    }
+}
+
+#[test]
+fn renderer_status_requires_actual_readback_and_distinguishes_forwarding() {
+    use gpu::renderer::{State::*, Status};
+    let native = Status {
+        state: Verified, vendor: 0x8086, device: 0x3e91, revision: 0xb, checked_pixels: 65536,
+    };
+    let (id, result) = native.encode();
+    assert_eq!(Status::decode(id, result), Some(native));
+    assert_eq!(Status::decode(id, Verified as usize), None);
+    assert_eq!(Status::decode(0, result), None);
+    assert_eq!(Status::decode(id | 1 << 40, result), None);
+    assert_eq!(Status::decode(id, result | 1 << 8), None);
+    assert_eq!(Status::decode(id, Forwarded as usize), None);
+    assert_eq!(Status::decode(0, Forwarded as usize).unwrap().state, Forwarded);
+    for state in [Disabled, QueueUnavailable, SubmissionFailed, DriverFailed, ReadbackFailed,
+                  ServiceFailed, Lost] {
+        let failed = Status { state, checked_pixels: 0, ..native };
+        let (a, b) = failed.encode();
+        assert_eq!(Status::decode(a, b), Some(failed));
+        assert_eq!(Status::decode(a, b | 1 << 32), None);
+    }
 }

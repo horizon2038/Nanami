@@ -1,9 +1,17 @@
 use nanami_runtime::Word;
 
+#[path = "freebsd/auxv.rs"]
+pub(crate) mod auxv;
 #[path = "freebsd/drm.rs"]
 mod drm;
 #[path = "freebsd/files.rs"]
 mod files;
+#[path = "freebsd/pci.rs"]
+mod pci;
+#[path = "freebsd/threads.rs"]
+mod threads;
+#[path = "freebsd/umtx.rs"]
+mod umtx;
 
 use crate::linux::{self, EmulationAction};
 use crate::process::{write_register_value, LinuxSyscallContext, REG_FS_BASE};
@@ -43,6 +51,7 @@ const FREEBSD_SYS_EXECVE: Word = 59;
 const FREEBSD_SYS_UMASK: Word = 60;
 const FREEBSD_SYS_MUNMAP: Word = 73;
 const FREEBSD_SYS_MPROTECT: Word = 74;
+const FREEBSD_SYS_MADVISE: Word = 75;
 const FREEBSD_SYS_DUP2: Word = 90;
 const FREEBSD_SYS_FCNTL: Word = 92;
 const FREEBSD_SYS_SELECT: Word = 93;
@@ -59,13 +68,21 @@ const FREEBSD_SYS_FSTAT: Word = 189;
 const FREEBSD_SYS_LSTAT: Word = 190;
 const FREEBSD_SYS_GETDIRENTRIES: Word = 196;
 const FREEBSD_SYS___SYSCTL: Word = 202;
+const FREEBSD_SYS___SYSCTLBYNAME: Word = 570;
 const FREEBSD_SYS_GETPGID: Word = 207;
 const FREEBSD_SYS_POLL: Word = 209;
 const FREEBSD_SYS_CLOCK_GETTIME: Word = 232;
+const FREEBSD_SYS_CLOCK_GETRES: Word = 234;
+const FREEBSD_SYS_NANOSLEEP: Word = 240;
+const FREEBSD_SYS_CLOCK_NANOSLEEP: Word = 244;
 const FREEBSD_SYS_ISSETUGID: Word = 253;
 const FREEBSD_SYS_SIGACTION: Word = 416;
+const FREEBSD_SYS_SCHED_YIELD: Word = 331;
+const FREEBSD_SYS_GETRANDOM: Word = 563;
 const FREEBSD_SYS_SIGPROCMASK: Word = 340;
 const FREEBSD_SYS_THR_EXIT: Word = 431;
+const FREEBSD_SYS_UMTX_OP: Word = 454;
+const FREEBSD_SYS_THR_NEW: Word = 455;
 const FREEBSD_SYS_THR_SELF: Word = 432;
 const FREEBSD_SYS_MMAP: Word = 477;
 const FREEBSD_SYS_LSEEK: Word = 478;
@@ -116,10 +133,12 @@ const FREEBSD_HW_BYTEORDER: u32 = 4;
 const FREEBSD_HW_PHYSMEM: u32 = 5;
 const FREEBSD_HW_USERMEM: u32 = 6;
 const FREEBSD_HW_PAGESIZE: u32 = 7;
+const FREEBSD_HW_REALMEM: u32 = 12;
+const FREEBSD_CPUSET_BYTES: Word = 128;
 
 const FREEBSD_USER_CS_PATH: u32 = 1;
 
-const FREEBSD_USRSTACK: Word = 0x4040000;
+const FREEBSD_USRSTACK: Word = nanami_client::uapi::alter::LINUX_STACK_TOP;
 
 pub fn dispatch_syscall(
     runtime: &mut Runtime,
@@ -137,11 +156,29 @@ pub fn dispatch_syscall(
             native_pid,
         ));
     }
+    if context.number == FREEBSD_SYS_THR_NEW {
+        return EmulationAction::Return(match threads::create(runtime, native_pid, context) {
+            Ok(()) => 0,
+            Err(errno) => translate_error(-(errno as isize)),
+        });
+    }
+    if context.number == FREEBSD_SYS_UMTX_OP {
+        return umtx::dispatch(runtime, native_pid, context).unwrap_or_else(|errno| {
+            if runtime.managed_process(native_pid).is_some_and(|p| p.diagnostics_enabled) {
+                nanami_runtime::println!("[alter/freebsd] umtx op={} error={}", context.args[1], errno);
+            }
+            EmulationAction::Return(translate_error(-(errno as isize)))
+        });
+    }
     if context.number == FREEBSD_SYS_THR_EXIT {
+        threads::exit(runtime, native_pid, context.args[0]);
         return EmulationAction::Exit(0);
     }
     if context.number == FREEBSD_SYS___SYSCTL {
         return EmulationAction::Return(sys_sysctl(runtime, native_pid, context));
+    }
+    if context.number == FREEBSD_SYS___SYSCTLBYNAME {
+        return EmulationAction::Return(sysctl_by_name(runtime, native_pid, context));
     }
     if context.number == FREEBSD_SYS_UMASK
         || context.number == FREEBSD_SYS_ISSETUGID
@@ -172,7 +209,7 @@ pub fn dispatch_syscall(
         if !matches!(level, 1..=3)
             || !matches!(which, 1 | 2 | 9)
             || (id != Word::MAX && id != native_pid)
-            || !(8..=128).contains(&size)
+            || !(8..=FREEBSD_CPUSET_BYTES).contains(&size)
         {
             return EmulationAction::Return(-FREEBSD_EINVAL);
         }
@@ -194,6 +231,35 @@ pub fn dispatch_syscall(
         return EmulationAction::Return(-FREEBSD_ENOSYS);
     };
     translate_open_flags(&mut translated);
+    if matches!(context.number, FREEBSD_SYS_CLOCK_GETTIME | FREEBSD_SYS_CLOCK_GETRES
+        | FREEBSD_SYS_CLOCK_NANOSLEEP)
+    {
+        // CLOCK_*_FAST and CLOCK_*_PRECISE share their parent's epoch.
+        let Some(clock) = clock(context.args[0]) else {
+            return EmulationAction::Return(-FREEBSD_EINVAL);
+        };
+        translated.args[0] = clock;
+    }
+    if context.number == FREEBSD_SYS_MADVISE {
+        // FreeBSD DONTNEED is a reclaim hint. Linux DONTNEED could
+        // discard data, so use COLD for the non-destructive operation.
+        translated.args[2] = match context.args[2] {
+            0..=3 => context.args[2],
+            4 => 20, // MADV_COLD
+            5 => 8,  // MADV_FREE
+            8 => 16, // MADV_DONTDUMP
+            9 => 17, // MADV_DODUMP
+            _ => return EmulationAction::Return(-FREEBSD_EINVAL),
+        };
+    }
+    if context.number == FREEBSD_SYS_FCNTL {
+        match context.args[1] {
+            0..=3 => {}
+            4 => translated.args[2] = translate_file_flags(context.args[2]),
+            17 => translated.args[1] = 1030, // F_DUPFD_CLOEXEC
+            _ => return EmulationAction::Return(-FREEBSD_EINVAL),
+        }
+    }
     if context.number == FREEBSD_SYS_SOCKETPAIR {
         let kind = context.args[1];
         if context.args[0] != 1 || kind & !0x3000_000f != 0 {
@@ -231,6 +297,12 @@ pub fn dispatch_syscall(
         }
     }
     if context.number == FREEBSD_SYS_IOCTL {
+        if context.args[1] == pci::GETCONF {
+            return EmulationAction::Return(match pci_inventory(runtime, native_pid, context) {
+                Ok(()) => 0,
+                Err(errno) => translate_error(-(errno as isize)),
+            });
+        }
         let Some(request) = drm::request(context.args[1]) else {
             return EmulationAction::Return(-25); // ENOTTY
         };
@@ -238,19 +310,49 @@ pub fn dispatch_syscall(
     }
     if context.number == FREEBSD_SYS_MMAP {
         // MAP_SHARED, MAP_PRIVATE and MAP_FIXED match on amd64.
+        const MAP_SHARED: Word = 1;
+        const MAP_PRIVATE: Word = 2;
+        // FreeBSD permits neither bit and defaults to a private mapping.
+        if translated.args[3] & MAP_SHARED == 0 {
+            translated.args[3] |= MAP_PRIVATE;
+        }
+        const MAP_STACK: Word = 0x0400;
         const MAP_ANON: Word = 0x1000;
+        // FreeBSD MAP_STACK uses an anonymous fd and offset. libthr
+        // installs its guard with a separate mprotect after this call.
+        if context.args[3] & MAP_STACK != 0
+            && (context.args[4] as i32 != -1 || context.args[5] != 0)
+        {
+            return EmulationAction::Return(-FREEBSD_EINVAL);
+        }
         const LINUX_MAP_ANONYMOUS: Word = 0x20;
-        translated.args[3] &= !(MAP_ANON | LINUX_MAP_ANONYMOUS);
-        if context.args[3] & MAP_ANON != 0 {
+        translated.args[3] &= !(MAP_ANON | MAP_STACK | LINUX_MAP_ANONYMOUS);
+        if context.args[3] & (MAP_ANON | MAP_STACK) != 0 {
             translated.args[3] |= LINUX_MAP_ANONYMOUS;
         }
     }
     let action = linux::dispatch_syscall(runtime, native_pid, translated);
+    if context.number == FREEBSD_SYS_FCNTL && context.args[1] == 3 {
+        if let EmulationAction::Return(value) = action {
+            if value < 0 { return EmulationAction::Return(translate_error(value)); }
+            let flags = value as Word;
+            let mut out = flags & 3;
+            if flags & LINUX_O_NONBLOCK != 0 { out |= FREEBSD_O_NONBLOCK; }
+            if flags & LINUX_O_APPEND != 0 { out |= FREEBSD_O_APPEND; }
+            if flags & LINUX_O_DIRECTORY != 0 { out |= FREEBSD_O_DIRECTORY; }
+            return EmulationAction::Return(out as isize);
+        }
+    }
     if matches!(
         context.number,
         FREEBSD_SYS_IOCTL
+            | FREEBSD_SYS_FCNTL
+            | FREEBSD_SYS_GETRANDOM
             | FREEBSD_SYS_READ
             | FREEBSD_SYS_POLL
+            | FREEBSD_SYS_MADVISE
+            | FREEBSD_SYS_NANOSLEEP
+            | FREEBSD_SYS_CLOCK_NANOSLEEP
             | FREEBSD_SYS_MMAP
             | FREEBSD_SYS_SOCKETPAIR
             | FREEBSD_SYS_SENDMSG
@@ -261,6 +363,14 @@ pub fn dispatch_syscall(
         }
     }
     action
+}
+
+fn clock(id: Word) -> Option<Word> {
+    match id {
+        0 | 9 | 10 => Some(0), // REALTIME
+        4 | 5 | 7 | 8 | 11 | 12 => Some(1), // MONOTONIC and UPTIME
+        _ => None,
+    }
 }
 
 fn translate_error(result: isize) -> isize {
@@ -285,6 +395,8 @@ fn translate_error(result: isize) -> isize {
 
 fn translate_syscall_context(context: LinuxSyscallContext) -> Option<LinuxSyscallContext> {
     let number = match context.number {
+        FREEBSD_SYS_SCHED_YIELD => linux::SYS_SCHED_YIELD,
+        FREEBSD_SYS_GETRANDOM => linux::SYS_GETRANDOM,
         FREEBSD_SYS_SOCKETPAIR => linux::SYS_SOCKETPAIR,
         FREEBSD_SYS_RECVMSG => linux::SYS_RECVMSG,
         FREEBSD_SYS_SENDMSG => linux::SYS_SENDMSG,
@@ -312,6 +424,7 @@ fn translate_syscall_context(context: LinuxSyscallContext) -> Option<LinuxSyscal
         FREEBSD_SYS_EXECVE => linux::SYS_EXECVE,
         FREEBSD_SYS_MUNMAP => linux::SYS_MUNMAP,
         FREEBSD_SYS_MPROTECT => linux::SYS_MPROTECT,
+        FREEBSD_SYS_MADVISE => linux::SYS_MADVISE,
         FREEBSD_SYS_DUP2 => linux::SYS_DUP2,
         FREEBSD_SYS_FCNTL => linux::SYS_FCNTL,
         FREEBSD_SYS_SELECT => linux::SYS_SELECT,
@@ -329,6 +442,9 @@ fn translate_syscall_context(context: LinuxSyscallContext) -> Option<LinuxSyscal
         FREEBSD_SYS_GETPGID => linux::SYS_GETPGID,
         FREEBSD_SYS_POLL => linux::SYS_POLL,
         FREEBSD_SYS_CLOCK_GETTIME => linux::SYS_CLOCK_GETTIME,
+        FREEBSD_SYS_CLOCK_GETRES => linux::SYS_CLOCK_GETRES,
+        FREEBSD_SYS_NANOSLEEP => linux::SYS_NANOSLEEP,
+        FREEBSD_SYS_CLOCK_NANOSLEEP => linux::SYS_CLOCK_NANOSLEEP,
         FREEBSD_SYS_MMAP => linux::SYS_MMAP,
         FREEBSD_SYS_LSEEK => linux::SYS_LSEEK,
         FREEBSD_SYS_FACCESSAT => linux::SYS_FACCESSAT,
@@ -345,6 +461,65 @@ fn translate_syscall_context(context: LinuxSyscallContext) -> Option<LinuxSyscal
     };
 
     Some(LinuxSyscallContext { number, ..context })
+}
+
+fn pci_inventory(runtime: &Runtime, pid: Word, context: LinuxSyscallContext) -> Result<(), i32> {
+    let fd = runtime.linux_file(pid, context.args[0]).ok_or(9)?;
+    if fd.kind != crate::state::LinuxFileKind::VirtualFile
+        || fd.resource != crate::common::virtual_fs::VirtualNode::DevPci.id()
+        || !linux::render_enabled(runtime, pid)
+    {
+        return Err(25);
+    }
+    let mut query = [0; 48];
+    let pointer = context.args[2];
+    linux::read_guest_slice(runtime, pid, pointer, &mut query)?;
+    let result = pci::enumerate(&mut query, |at, pattern| {
+        linux::read_guest_slice(runtime, pid, at, pattern)
+    })?;
+    if let Some((at, dev)) = result {
+        linux::write_guest_bytes(runtime, pid, at, &dev)?;
+    }
+    linux::write_guest_bytes(runtime, pid, pointer, &query)
+}
+
+fn sysctl_by_name(runtime: &mut Runtime, pid: Word, context: LinuxSyscallContext) -> isize {
+    let [address, len, old, old_len, new, new_len] = context.args;
+    let mut storage = [0; 256];
+    let Some(name) = storage.get_mut(..len).filter(|name| !name.is_empty()) else {
+        return -FREEBSD_EINVAL;
+    };
+    if linux::read_guest_slice(runtime, pid, address, name).is_err() {
+        return -FREEBSD_EFAULT;
+    }
+    let value: &[u8] = match &*name {
+        b"hw.availpages" | b"hw.physmem" | b"hw.realmem" if new == 0 && new_len == 0 => {
+            let Ok(memory) = nanami_runtime::request_nanami_info_memory() else {
+                return -5; // EIO
+            };
+            // FreeBSD libc asks for total usable pages, not the current
+            // number of free frames, for sysconf(_SC_PHYS_PAGES).
+            let divisor = if name == b"hw.availpages" { auxv::PAGE_SIZE } else { 1 };
+            return write_sysctl_word(runtime, pid, old, old_len, memory.total_bytes / divisor);
+        }
+        b"kern.sched.cpusetsize" if new == 0 && new_len == 0 =>
+            &(FREEBSD_CPUSET_BYTES as u32).to_ne_bytes(),
+        b"hw.pagesizes" if new == 0 && new_len == 0 => &auxv::PAGE_SIZE.to_ne_bytes(),
+        b"kern.devname" if new_len == 8 => {
+            let Ok(dev) = read_user_word(runtime, pid, new) else { return -FREEBSD_EFAULT };
+            if dev as u64 == files::device(226, 0)
+                && runtime.managed_process(pid).is_some_and(|p| p.graphics_enabled) {
+                b"drm/0\0"
+            } else if dev as u64 == files::device(226, 128) && linux::render_enabled(runtime, pid) {
+                b"drm/128\0"
+            } else {
+                return -2;
+            }
+        }
+        b"hw.dri.0.busid" if new == 0 && new_len == 0 && linux::render_enabled(runtime, pid) => pci::BUS_ID,
+        _ => return -2, // ENOENT
+    };
+    write_sysctl_bytes(runtime, pid, old, old_len, value)
 }
 
 fn sys_sysctl(runtime: &mut Runtime, pid: Word, context: LinuxSyscallContext) -> isize {
@@ -379,7 +554,7 @@ fn sys_sysctl(runtime: &mut Runtime, pid: Word, context: LinuxSyscallContext) ->
             write_sysctl_bytes(runtime, pid, old_ptr, old_len_ptr, b"14.0-Nanami\0")
         }
         (FREEBSD_CTL_KERN, FREEBSD_KERN_OSREV) => {
-            write_sysctl_u32(runtime, pid, old_ptr, old_len_ptr, 1400000)
+            write_sysctl_u32(runtime, pid, old_ptr, old_len_ptr, auxv::OSRELDATE)
         }
         (FREEBSD_CTL_KERN, FREEBSD_KERN_VERSION) => {
             write_sysctl_bytes(runtime, pid, old_ptr, old_len_ptr, b"FreeBSD on Nanami\0")
@@ -388,18 +563,22 @@ fn sys_sysctl(runtime: &mut Runtime, pid: Word, context: LinuxSyscallContext) ->
             write_sysctl_bytes(runtime, pid, old_ptr, old_len_ptr, b"nanami\0")
         }
         (FREEBSD_CTL_KERN, FREEBSD_KERN_OSRELDATE) => {
-            write_sysctl_u32(runtime, pid, old_ptr, old_len_ptr, 1400000)
+            write_sysctl_u32(runtime, pid, old_ptr, old_len_ptr, auxv::OSRELDATE)
         }
         (FREEBSD_CTL_KERN, FREEBSD_KERN_USRSTACK) => {
             write_sysctl_word(runtime, pid, old_ptr, old_len_ptr, FREEBSD_USRSTACK)
         }
-        (FREEBSD_CTL_KERN, FREEBSD_KERN_ARND) => write_sysctl_bytes(
-            runtime,
-            pid,
-            old_ptr,
-            old_len_ptr,
-            b"\x39\xa5\x7c\x12\x81\xde\x44\x03\xba\x91\x20\x6f\xd7\x5e\xca\x18",
-        ),
+        (FREEBSD_CTL_KERN, FREEBSD_KERN_ARND) => {
+            let Ok(len) = read_user_word(runtime, pid, old_len_ptr) else {
+                return -FREEBSD_EFAULT;
+            };
+            let mut random = zeroize::Zeroizing::new([0u8; 256]);
+            let bytes = &mut random[..len.min(256)];
+            if runtime.random.fill(bytes).is_err() {
+                return -5; // EIO
+            }
+            write_sysctl_bytes(runtime, pid, old_ptr, old_len_ptr, bytes)
+        }
         (FREEBSD_CTL_HW, FREEBSD_HW_MACHINE) => {
             write_sysctl_bytes(runtime, pid, old_ptr, old_len_ptr, b"amd64\0")
         }
@@ -407,13 +586,16 @@ fn sys_sysctl(runtime: &mut Runtime, pid: Word, context: LinuxSyscallContext) ->
             write_sysctl_bytes(runtime, pid, old_ptr, old_len_ptr, b"Nanami Virtual CPU\0")
         }
         (FREEBSD_CTL_HW, FREEBSD_HW_NCPU) => {
-            write_sysctl_u32(runtime, pid, old_ptr, old_len_ptr, 1)
+            write_sysctl_u32(runtime, pid, old_ptr, old_len_ptr, auxv::NCPUS)
         }
         (FREEBSD_CTL_HW, FREEBSD_HW_BYTEORDER) => {
             write_sysctl_u32(runtime, pid, old_ptr, old_len_ptr, 1234)
         }
-        (FREEBSD_CTL_HW, FREEBSD_HW_PHYSMEM) | (FREEBSD_CTL_HW, FREEBSD_HW_USERMEM) => {
-            write_sysctl_word(runtime, pid, old_ptr, old_len_ptr, 256 * 1024 * 1024)
+        (FREEBSD_CTL_HW, FREEBSD_HW_PHYSMEM | FREEBSD_HW_REALMEM | FREEBSD_HW_USERMEM) => {
+            let Ok(memory) = nanami_runtime::request_nanami_info_memory() else {
+                return -5;
+            };
+            write_sysctl_word(runtime, pid, old_ptr, old_len_ptr, memory.total_bytes)
         }
         (FREEBSD_CTL_HW, FREEBSD_HW_PAGESIZE) => {
             write_sysctl_u32(runtime, pid, old_ptr, old_len_ptr, 4096)

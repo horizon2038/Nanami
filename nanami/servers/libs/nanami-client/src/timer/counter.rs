@@ -134,15 +134,25 @@ impl MonotonicReader {
             // never the older pre-discovery reference as the current time.
             return self.rpc(provider);
         }
+        if let Some(now) = self.local_nanoseconds() {
+            return Ok((now, 1_000_000_000));
+        }
+        self.rpc(provider)
+    }
+
+    /// Read only an already validated local counter. Never discover a
+    /// source or issue an RPC inside a short polling or timing window.
+    /// Call sample() first to bind the reader to a live timer provider.
+    pub fn local_nanoseconds(&mut self) -> Option<Word> {
         if let Some(counter) = &mut self.counter {
             if let Some(now) = counter.nanoseconds().filter(|now| *now >= self.last) {
                 self.last = now;
-                return Ok((now, 1_000_000_000));
+                return Some(now);
             }
             // Disabled/reset/incoherent hardware is not a cached clock hit.
             self.counter = None;
         }
-        self.rpc(provider)
+        None
     }
 
     fn rpc(&mut self, provider: Word) -> Result<(Word, Word), RequestError> {

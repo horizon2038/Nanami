@@ -3,15 +3,17 @@
 //! consumed by Mesa. This is not an ioctl on the public render node.
 use crate::gen9::Registers;
 use nanami_runtime::{RequestError, Word};
-use nanami_uapi::intel_graphics::{generation, Generation};
+pub use nanami_uapi::intel_graphics::Platform;
 
+const MAX_EUS_PER_SUBSLICE: u8 = 8;
 const FUSE2: Word = 0x9120;
 const EU_DISABLE: Word = 0x9134;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Platform {
-    Broadwell,
-    Gen9(Generation),
+pub fn slice_mask(regs: &impl Registers) -> Result<u8, RequestError> {
+    let fuses = regs.read(FUSE2);
+    let mask = ((fuses >> 25) & 7) as u8;
+    if mask == 0 || fuses == u32::MAX { return Err(RequestError::Unsupported); }
+    Ok(mask)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,18 +37,8 @@ impl Identity {
         if id != u32::from(vendor) | (u32::from(device) << 16) || class_rev >> 8 != class {
             return Err(RequestError::Protocol);
         }
-        if vendor != 0x8086 || !matches!(class >> 8, 0x0300 | 0x0302 | 0x0380) {
-            return Err(RequestError::Unsupported);
-        }
-        // Broadwell has three GT bins and six PCI variants in each.
-        // Detection alone never opts a chip into Gen9 display takeover.
-        let platform = if matches!(device >> 4, 0x160..=0x162)
-            && matches!(device & 15, 2 | 6 | 10 | 11 | 13 | 14)
-        {
-            Platform::Broadwell
-        } else {
-            Platform::Gen9(generation(vendor, device, class).ok_or(RequestError::Unsupported)?)
-        };
+        let platform = nanami_uapi::intel_graphics::platform(vendor, device, class)
+            .ok_or(RequestError::Unsupported)?;
         Ok(Self {
             device,
             revision: class_rev as u8,
@@ -61,11 +53,36 @@ const EU_OFFSET: usize = 1 + SLICES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Topology {
+    pub platform: Platform,
+    pub revision: u8,
+    /// GT context and command streamer timestamp clock, in hertz.
+    pub timestamp_hz: u32,
     packet: [u8; HEADER + EU_OFFSET + SLICES * 4],
 }
 
+// See i915 intel_gt_clock_utils.c. Gen9 Core uses the crystal with
+// a programmable shift, or the separate microsecond divider. The
+// shift does not apply to the divider. Read these once under forcewake.
+fn timestamp_frequency(regs: &impl Registers, platform: Platform) -> Result<u32, RequestError> {
+    if platform == Platform::Broadwell {
+        return Ok(12_500_000);
+    }
+    let mode = regs.read(0xa26c);
+    if mode == u32::MAX {
+        return Err(RequestError::Protocol);
+    }
+    if mode & 1 == 0 {
+        return Ok(24_000_000 >> (3 - ((mode >> 1) & 3)));
+    }
+    let divider = regs.read(0x44074);
+    if divider == u32::MAX {
+        return Err(RequestError::Protocol);
+    }
+    Ok(((divider & 0x3ff) + 1) * 1_000_000 + 1_000_000 / (((divider >> 12) & 15) + 1))
+}
+
 impl Topology {
-    pub fn read(regs: &impl Registers, platform: Platform) -> Result<Self, RequestError> {
+    pub fn read(regs: &impl Registers, platform: Platform, revision: u8) -> Result<Self, RequestError> {
         let fuses = regs.read(FUSE2);
         let slices = ((fuses >> 25) & 7) as u8;
         let (width, subslices) = match platform {
@@ -82,7 +99,7 @@ impl Topology {
             0u16,
             SLICES as u16,
             width as u16,
-            8,
+            MAX_EUS_PER_SUBSLICE as u16,
             1,
             1,
             EU_OFFSET as u16,
@@ -119,7 +136,13 @@ impl Topology {
                 data[EU_OFFSET + index] = mask;
             }
         }
-        Ok(Self { packet })
+        Ok(Self { platform, revision, timestamp_hz: timestamp_frequency(regs, platform)?, packet })
+    }
+
+    /// Revision 1 is B0. Both 2 and 5 map to C0 in i915 intel_step.c.
+    pub fn early_kaby_lake(&self) -> bool {
+        self.platform == Platform::Gen9(nanami_uapi::intel_graphics::Generation::KabyLake)
+            && self.revision < 2
     }
 
     pub fn slices(&self) -> u8 {
@@ -141,5 +164,26 @@ impl Topology {
 
     pub fn eu_count(&self) -> u32 {
         self.eu_masks().iter().map(|mask| mask.count_ones()).sum()
+    }
+
+    /// Follow i915 intel_sseu_make_rpcs. Gen8 needs no explicit request,
+    /// including on parts with multiple slices. On Gen9 Core the subslice
+    /// field is unused (LP parts have a separate power policy).
+    pub fn power_request(&self) -> u32 {
+        const ENABLE: u32 = 1 << 31;
+        const SLICES: u32 = 1 << 18;
+        if self.platform == Platform::Broadwell {
+            return 0;
+        }
+        let slices = self.slices().count_ones();
+        let mut request = 0;
+        if slices > 1 {
+            request |= ENABLE | SLICES | (slices << 15);
+        }
+        if self.eu_count() > 2 * slices * self.subslices().count_ones() {
+            let maximum = u32::from(MAX_EUS_PER_SUBSLICE);
+            request |= ENABLE | maximum << 4 | maximum;
+        }
+        request
     }
 }

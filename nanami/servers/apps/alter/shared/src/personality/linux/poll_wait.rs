@@ -516,6 +516,10 @@ pub fn handle_readiness_changes(runtime: &mut Runtime) {
             super::memfd::collect(runtime, memory);
         }
         let mut sources = ::core::mem::take(&mut runtime.readiness_changes);
+        if sources & (READY_DRM_SYNC | READY_OBJECT) != 0 && !runtime.poll_objects.render_waiters.is_empty() {
+            super::virtgpu::driver::resume(runtime);
+            sources |= ::core::mem::take(&mut runtime.readiness_changes);
+        }
         if sources & READY_UNIX_COLLECT != 0 {
             sources &= !READY_UNIX_COLLECT;
             super::unix::collect(runtime);
@@ -534,6 +538,9 @@ pub fn handle_readiness_changes(runtime: &mut Runtime) {
 }
 
 pub fn handle_readiness_notification(runtime: &mut Runtime, identifier: Word) {
+    if identifier & nanami_uapi::gpu::venus::render::EVENT_MASK != 0 {
+        super::virtgpu::driver::notify_timelines(runtime, identifier);
+    }
     if identifier & nanami_client::vfs::watch::NOTIFICATION != 0 {
         super::inotify::drain(runtime);
     }

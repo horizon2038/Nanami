@@ -8,6 +8,7 @@ pub const STRING_COUNT_MAX: usize = 64;
 pub const LAUNCH_STRING_MAX_BYTES: usize = 12 * 1024;
 pub const ANNOTATION_MAX_BYTES: usize = 8 * 1024;
 pub const GRAPHICS_ANNOTATION: &str = "io.nanami.graphics";
+pub const RENDER_ONLY_ANNOTATION: &str = "io.nanami.graphics.render-only";
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -23,6 +24,12 @@ impl Config {
     pub fn graphics(&self) -> bool {
         self.annotations
             .get(GRAPHICS_ANNOTATION)
+            .is_some_and(|value| value == "true")
+    }
+
+    pub fn render_only(&self) -> bool {
+        self.annotations
+            .get(RENDER_ONLY_ANNOTATION)
             .is_some_and(|value| value == "true")
     }
 
@@ -184,11 +191,18 @@ impl Config {
                 annotations.insert(key.clone(), value.into());
             }
         }
-        if annotations
-            .get(GRAPHICS_ANNOTATION)
-            .is_some_and(|value: &String| value != "true" && value != "false")
+        for key in [GRAPHICS_ANNOTATION, RENDER_ONLY_ANNOTATION] {
+            if annotations
+                .get(key)
+                .is_some_and(|value: &String| value != "true" && value != "false")
+            {
+                return Err(Error(format!("{key} must be true or false")));
+            }
+        }
+        if annotations.get(RENDER_ONLY_ANNOTATION).map(String::as_str) == Some("true")
+            && annotations.get(GRAPHICS_ANNOTATION).map(String::as_str) != Some("true")
         {
-            return Err(Error("io.nanami.graphics must be true or false".into()));
+            return Err(Error("render-only requires io.nanami.graphics=true".into()));
         }
         Ok(Self {
             root: root_path.into(),
@@ -327,6 +341,26 @@ mod tests {
         ] {
             json["annotations"] = serde_json::json!({GRAPHICS_ANNOTATION: value});
             assert!(Config::parse(&serde_json::to_vec(&json).unwrap()).is_err());
+        }
+    }
+    #[test]
+    fn render_only_is_an_explicit_graphics_session() {
+        let mut json = minimal();
+        for (graphics, render, valid) in [
+            ("true", "true", true),
+            ("true", "false", true),
+            ("false", "true", false),
+            ("false", "false", true),
+            ("true", "yes", false),
+        ] {
+            json["annotations"] = serde_json::json!({
+                GRAPHICS_ANNOTATION: graphics, RENDER_ONLY_ANNOTATION: render
+            });
+            let config = Config::parse(&serde_json::to_vec(&json).unwrap());
+            assert_eq!(config.is_ok(), valid);
+            if valid {
+                assert_eq!(config.unwrap().render_only(), render == "true");
+            }
         }
     }
     #[test]

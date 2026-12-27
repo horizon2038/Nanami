@@ -1,7 +1,7 @@
 //! Serialized compare/register and wake at the Linux personality boundary.
 //! Shared keys use backing identity plus byte offset, never a process's alias VA.
 use super::*;
-use crate::state::task_sync::{FutexKey, FutexWait};
+use crate::state::task_sync::{FutexKey, FutexWait, WaitQueue};
 
 const PRIVATE: Word = 128;
 const CLOCK_REALTIME: Word = 256;
@@ -10,7 +10,7 @@ const WAKE: Word = 1;
 const WAIT_BITSET: Word = 9;
 const WAKE_BITSET: Word = 10;
 
-fn key(runtime: &Runtime, pid: Word, address: Word, private: bool) -> Result<FutexKey, i32> {
+pub(crate) fn key(runtime: &Runtime, pid: Word, address: Word, private: bool) -> Result<FutexKey, i32> {
     if address & 3 != 0 {
         return Err(EINVAL);
     }
@@ -18,6 +18,7 @@ fn key(runtime: &Runtime, pid: Word, address: Word, private: bool) -> Result<Fut
         if let Some((id, mapping)) = super::memfd::mapping_at(runtime, pid, address) {
             if mapping.shared {
                 return Ok(FutexKey {
+                    queue: WaitQueue::Address,
                     scope: id,
                     address: mapping.offset + address - mapping.base,
                     shared: true,
@@ -26,6 +27,7 @@ fn key(runtime: &Runtime, pid: Word, address: Word, private: bool) -> Result<Fut
         }
     }
     Ok(FutexKey {
+        queue: WaitQueue::Address,
         scope: runtime.vm_group(pid),
         address,
         shared: false,
@@ -84,18 +86,12 @@ fn abandon_lock(runtime: &mut Runtime, pid: Word, node: Word, offset: isize) {
         return;
     };
     let Ok(mut observed) = read_guest_u32(runtime, pid, address) else { return; };
-    if !runtime.memory_access_allowed(pid, address, 4, LINUX_PROT_WRITE) {
-        return;
-    }
     for _ in 0..8 {
         if observed & TID_MASK != pid as u32 {
             return;
         }
         let desired = (observed & WAITERS) | OWNER_DIED;
-        let Ok(previous) = super::private_memory::with_private_write(runtime, pid, address, 4, || {
-            nanami_runtime::request_process_memory_compare_exchange_u32(pid, address, observed, desired)
-                .map_err(|_| super::EFAULT)
-        }) else {
+        let Ok(previous) = compare_exchange(runtime, pid, address, observed, desired) else {
             return;
         };
         if previous == observed {
@@ -182,9 +178,20 @@ pub(super) fn pump(runtime: &mut Runtime) {
         let value = wait.result.or_else(|| {
             wait.deadline
                 .filter(|deadline| *deadline <= now)
-                .map(|_| -(ETIMEDOUT as isize))
+                .map(|_| -(wait.timeout_errno as isize))
         });
         if let Some(value) = value {
+            // A condition variable exposes the presence of kernel waiters
+            // in its first word. Signals clear it on wake. A timeout also
+            // removes a waiter, even if its thread is currently stopped.
+            if wait.key.queue == WaitQueue::Condition && wait.result.is_none()
+                && waiter_count(runtime, wait.key) == 1
+            {
+                if let Some(process) = runtime.managed_process(pid) {
+                    let address = process.signal_context.args[0];
+                    let _ = write_guest_u32(runtime, pid, address, 0);
+                }
+            }
             if runtime.is_signal_stopped(pid) {
                 if let Some(wait) = runtime
                     .tasks
@@ -201,12 +208,17 @@ pub(super) fn pump(runtime: &mut Runtime) {
 }
 
 fn wake(runtime: &mut Runtime, key: FutexKey, count: Word, bitset: u32) -> Word {
+    wake_matching(runtime, count, |wait| wait.key == key && wait.bitset & bitset != 0)
+}
+
+fn wake_matching(
+    runtime: &mut Runtime, count: Word, matches: impl Fn(&FutexWait) -> bool,
+) -> Word {
     let mut cursor = 0;
     let mut woken = 0;
     while woken < count {
         let Some((pid, wait)) = runtime.tasks.next_waiter(&mut cursor) else { break; };
-        if wait.result.is_some() || wait.key != key || wait.bitset & bitset == 0
-            || !waiting(runtime, pid) { continue; }
+        if wait.result.is_some() || !matches(&wait) || !waiting(runtime, pid) { continue; }
         // Mark every selected result before pumping completions, as before.
         // Updating this row does not change another row's eligibility/order.
         if let Some(wait) = runtime
@@ -220,6 +232,69 @@ fn wake(runtime: &mut Runtime, key: FutexKey, count: Word, bitset: u32) -> Word 
     }
     pump(runtime);
     woken
+}
+
+/// Both personalities serialize the value check and queue insertion
+/// within one fault dispatch. Never spin in Alter waiting for another task.
+pub(crate) fn park(
+    runtime: &mut Runtime, pid: Word, mut context: LinuxSyscallContext, wait: FutexWait,
+) -> Result<(), i32> {
+    context.number = SYS_FUTEX;
+    runtime.tasks.ensure(pid).ok_or(ENOMEM)?.wait = Some(wait);
+    if !runtime.park_signal_waiter(pid, Word::MAX, context) {
+        runtime.tasks.ensure(pid).unwrap().wait = None;
+        return Err(ESRCH);
+    }
+    if let Err(errno) = arm_clock_timer(runtime) {
+        runtime.tasks.ensure(pid).unwrap().wait = None;
+        runtime.managed_process_mut(pid).unwrap().signal_waiting = false;
+        return Err(errno);
+    }
+    Ok(())
+}
+
+pub(crate) fn wake_waiters(runtime: &mut Runtime, key: FutexKey, count: Word) -> Result<(), i32> {
+    wake(runtime, key, count, u32::MAX);
+    arm_clock_timer(runtime)
+}
+
+/// One task walk, completion pump and timer rearm for a libthr deferred wake.
+pub(crate) fn wake_private_batch(
+    runtime: &mut Runtime, pid: Word, addresses: &[u8],
+) -> Result<(), i32> {
+    let scope = runtime.vm_group(pid);
+    wake_matching(runtime, Word::MAX, |wait| {
+        wait.key.queue == WaitQueue::Address && !wait.key.shared && wait.key.scope == scope
+            && addresses.chunks_exact(size_of::<Word>())
+                .any(|bytes| bytes == wait.key.address.to_ne_bytes())
+    });
+    arm_clock_timer(runtime)
+}
+
+pub(crate) fn waiter_count(runtime: &Runtime, key: FutexKey) -> usize {
+    runtime.tasks.waiters()
+        .filter(|(pid, wait)| wait.key == key && wait.result.is_none() && waiting(runtime, *pid))
+        .count()
+}
+
+pub(crate) fn deadline(
+    runtime: &mut Runtime, pid: Word, address: Word, clock: Word, absolute: bool,
+) -> Result<Word, i32> {
+    Ok(clocks::sleep_deadline(runtime, pid, address, clock, absolute)?
+        .unwrap_or(runtime.monotonic_ticks))
+}
+
+/// Protect copy-on-write pages just as for Linux robust list cleanup.
+pub(crate) fn compare_exchange(
+    runtime: &Runtime, pid: Word, address: Word, old: u32, new: u32,
+) -> Result<u32, i32> {
+    if !runtime.memory_access_allowed(pid, address, 4, LINUX_PROT_WRITE) {
+        return Err(EFAULT);
+    }
+    super::private_memory::with_private_write(runtime, pid, address, 4, || {
+        nanami_runtime::request_process_memory_compare_exchange_u32(pid, address, old, new)
+            .map_err(|_| EFAULT)
+    })
 }
 
 pub(super) fn dispatch(
@@ -264,8 +339,7 @@ pub(super) fn dispatch(
             } else {
                 1
             };
-            let deadline = clocks::sleep_deadline(runtime, pid, timeout, clock, absolute)?;
-            Some(deadline.unwrap_or(runtime.monotonic_ticks))
+            Some(deadline(runtime, pid, timeout, clock, absolute)?)
         };
         if read_guest_u32(runtime, pid, address)? != value as u32 {
             return Err(EAGAIN);
@@ -273,20 +347,9 @@ pub(super) fn dispatch(
         if deadline.is_some_and(|deadline| deadline <= runtime.monotonic_ticks) {
             return Err(ETIMEDOUT);
         }
-        runtime.tasks.ensure(pid).ok_or(ENOMEM)?.wait = Some(FutexWait {
-            key,
-            bitset,
-            deadline,
-            result: None,
-        });
-        if !runtime.park_signal_waiter(pid, Word::MAX, context) {
-            return Err(ESRCH);
-        }
-        if let Err(errno) = arm_clock_timer(runtime) {
-            runtime.tasks.ensure(pid).unwrap().wait = None;
-            runtime.managed_process_mut(pid).unwrap().signal_waiting = false;
-            return Err(errno);
-        }
+        park(runtime, pid, context, FutexWait {
+            key, bitset, deadline, timeout_errno: ETIMEDOUT, result: None,
+        })?;
         Ok(None)
     })();
     let action = match result {

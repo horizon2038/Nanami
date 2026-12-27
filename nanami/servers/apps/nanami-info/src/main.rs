@@ -7,6 +7,8 @@ use nanami_runtime::Word;
 mod channel_bench;
 mod display_bench;
 mod layers;
+mod monitor_info;
+mod renderer_info;
 mod resource_bench;
 mod storage_info;
 
@@ -14,6 +16,8 @@ const SLOT_TERMINAL_SERVICE: Word = 22;
 const SLOT_DISPLAY_SERVICE: Word = 23;
 const SLOT_TIMER_SERVICE: Word = 24;
 const SLOT_HONOKA_SERVICE: Word = 25;
+const SLOT_GPU_SERVICE: Word = 26;
+const SLOT_DEVICE_MANAGER: Word = 28;
 const OUTPUT_SHM_BYTES: Word = 0x1000;
 const OUTPUT_BYTES: usize = 2048;
 
@@ -48,7 +52,8 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         }
         _ => {
             let _ = text.write_str("usage: nanami-info memory|process|smp|platform|display|storage\n");
-            let _ = text.write_str("       nanami-info display --bench|--resources [peers]|--layers|--vblank\n");
+            let _ = text.write_str("       nanami-info display --gpu|--bench|--resources [peers]|--layers|--vblank\n");
+            let _ = text.write_str("       nanami-info display --monitor [connector [first]]\n");
             let _ = text.write_str("       nanami-info display --profile start|stop|vulkan\n");
         }
     }
@@ -118,6 +123,28 @@ fn write_platform_info(text: &mut FixedText) {
     }
 }
 
+fn write_renderer_info(text: &mut FixedText) {
+    use nanami_client::gpu;
+    // The render service need not be the scanout provider.
+    let status = nanami_runtime::connect_service_by_name(gpu::GPU_SERVICE, SLOT_GPU_SERVICE)
+        .and_then(|_| gpu::renderer_status(nanami_runtime::ipc::process_slot_descriptor(SLOT_GPU_SERVICE)));
+    let Ok(status) = status else {
+        let _ = writeln!(text, "  Vulkan renderer status unavailable");
+        // A declined probe can exit before publishing the GPU service.
+        // Query only on this path, never during normal rendering.
+        use nanami_client::device;
+        if let Ok(Some(failure)) =
+            nanami_runtime::connect_service_by_name(device::DEVICE_MANAGER_SERVICE, SLOT_DEVICE_MANAGER)
+                .and_then(|_| device::display_failure(nanami_runtime::ipc::process_slot_descriptor(SLOT_DEVICE_MANAGER)))
+        {
+            renderer_info::write_display_failure(text, failure);
+        }
+        return;
+    };
+    let port = nanami_runtime::ipc::process_slot_descriptor(SLOT_GPU_SERVICE);
+    renderer_info::write(text, port, status);
+}
+
 fn write_display_info(text: &mut FixedText) {
     use nanami_client::{gfx, gpu, registry};
     let result = (|| -> Result<(), nanami_runtime::RequestError> {
@@ -125,6 +152,7 @@ fn write_display_info(text: &mut FixedText) {
         let port = nanami_runtime::ipc::process_slot_descriptor(SLOT_DISPLAY_SERVICE);
         let (geometry, format) = gfx::display_service_get_screen_info(port)?;
         let capabilities = gfx::display_service_get_capabilities(port)?;
+        let monitor = nanami_runtime::process_arg(2) == Some(b"--monitor");
         let _ = writeln!(text, "Display");
         let _ = writeln!(
             text,
@@ -162,6 +190,17 @@ fn write_display_info(text: &mut FixedText) {
                 if let Ok(display) = gpu::display::info(port) {
                     let _ = writeln!(text, "  direct scanout supported={}",
                         display.features & gpu::display::DIRECT_SCANOUT != 0);
+                    if monitor {
+                        monitor_info::scanout(text, display.features, |i| gpu::display::mode(port, i))?;
+                    }
+                    if display.features & gpu::display::VBLANK != 0 {
+                        if let Ok(Some(mode)) = gpu::display::mode(port, 0) {
+                            if mode.refresh_millihz != 0 {
+                                let _ = writeln!(text, "  measured refresh {}.{:03} Hz",
+                                    mode.refresh_millihz / 1000, mode.refresh_millihz % 1000);
+                            }
+                        }
+                    }
                 }
             }
             if nanami_runtime::process_arg(2) == Some(b"--vblank") {
@@ -194,6 +233,27 @@ fn write_display_info(text: &mut FixedText) {
             }
         } else {
             let _ = writeln!(text, "  GPU interface: unavailable");
+        }
+        if monitor {
+            if capabilities & gfx::DISPLAY_CAP_CONNECTOR_INFO == 0 {
+                let _ = writeln!(text, "  Connector information unavailable");
+                return Ok(());
+            }
+            let ordinal = monitor_info::index(nanami_runtime::process_arg(3))?;
+            let start = monitor_info::index(nanami_runtime::process_arg(4))?;
+            let Some(info) = gfx::display::connector_info(port, ordinal)? else {
+                let _ = writeln!(text, "  No connector at index {}", ordinal);
+                return Ok(());
+            };
+            monitor_info::monitor(text, ordinal, info, start, |i| {
+                if capabilities & gfx::DISPLAY_CAP_MONITOR_MODES == 0 {
+                    return Err(nanami_runtime::RequestError::Unsupported);
+                }
+                gfx::display::monitor_mode(port, ordinal, i)
+            })?;
+        }
+        if nanami_runtime::process_arg(2) == Some(b"--gpu") {
+            write_renderer_info(text);
         }
         if nanami_runtime::process_arg(2) == Some(b"--profile") {
             write_frame_profile(text)?;
@@ -293,7 +353,7 @@ fn write_driver_profile(text: &mut FixedText, operation: Word) {
             for (name, stage) in [
                 ("copy + cache flush", DISPLAY_PROFILE_TRANSFER),
                 ("flip latch wait", DISPLAY_PROFILE_LATCH),
-                ("1ms timer wait", DISPLAY_PROFILE_SLEEP),
+                ("flip timer wait", DISPLAY_PROFILE_SLEEP),
             ] {
                 let (mean, max) = display_service_profile(port, stage)?;
                 let _ = writeln!(

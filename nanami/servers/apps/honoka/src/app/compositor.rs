@@ -7,6 +7,7 @@ use crate::constants::{
     TITLE_BAR_HEIGHT,
 };
 use crate::font::TextRenderer;
+use crate::framebuffer::CursorPlane;
 use crate::framebuffer::{clamp_i32, compact_present_damage, intersect_rect, union_rect, Framebuffer, Rect, ScreenInfo};
 use crate::info_panel::InfoPanel;
 use crate::input::InputEvent;
@@ -179,6 +180,7 @@ pub struct Compositor {
     next_window_generation: Word,
     cursor_x: i32,
     cursor_y: i32,
+    cursor_plane: CursorPlane,
     dragging_window: Option<usize>,
     fbdev_poll_available: bool,
     drag_origin_x: i32,
@@ -232,7 +234,7 @@ impl Compositor {
         let framebuffer = {
             let mut target = framebuffer;
             match crate::vulkan::Worker::start(
-                exec_port, exec_shm, exec_shm_size, timer_port, env!("NANAMI_HONOKA_VULKAN_ICD"),
+                exec_port, exec_shm, exec_shm_size, timer_port, env!("NANAMI_HONOKA_RENDERER"),
             ) {
                 Ok(worker) => target.vulkan = Some(worker),
                 Err(error) => nanami_runtime::println!("[honoka] Vulkan startup failed {}", error),
@@ -240,6 +242,7 @@ impl Compositor {
             target
         };
         let mut this = Self {
+            cursor_plane: CursorPlane::new(&framebuffer),
             framebuffer,
             #[cfg(honoka_vulkan)]
             frame: composition::Frame::new(),
@@ -293,6 +296,7 @@ impl Compositor {
         version: Word,
         op: Word,
         count: Word,
+        handle: Word,
     ) -> Result<(Word, Word), nanami_runtime::RequestError> {
         let worker = self.framebuffer.vulkan.as_mut()
             .ok_or(nanami_runtime::RequestError::Unsupported)?;
@@ -302,13 +306,17 @@ impl Compositor {
         if op != nanami_client::gfx::honoka::composition::REGISTER {
             return Err(nanami_runtime::RequestError::InvalidArgument);
         }
-        let result = worker.register(owner, version, count)?;
+        let result = worker.register(owner, version, count, handle)?;
         let screen = self.framebuffer.screen();
         self.mark_dirty(Rect::new(0, 0, screen.width as i32, screen.height as i32));
         Ok(result)
     }
 
     pub fn render_if_needed(&mut self) -> bool {
+        // A display cursor does not need the primary's in-flight tiles.
+        if matches!(self.cursor_plane, CursorPlane::Active(_)) {
+            self.flush_cursor_motion();
+        }
         #[cfg(honoka_vulkan)]
         if let Some(worker) = &mut self.framebuffer.vulkan {
             worker.drain();
@@ -348,12 +356,14 @@ impl Compositor {
             i += 1;
         }
 
-        self.present_frame(count, before);
-        false
+        let presented = self.present_frame(count, before);
+        self.finish_cursor_setup(presented);
+        self.has_pending_render()
     }
 
-    fn present_frame(&mut self, count: usize, before: Option<u64>) {
+    fn present_frame(&mut self, count: usize, before: Option<u64>) -> bool {
         let composited = self.profile.now();
+        let mut presented = true;
         let mut present_count = count;
         if self.framebuffer.merged_present() && count > self.framebuffer.present_batch_size() {
             present_count = compact_present_damage(
@@ -363,12 +373,39 @@ impl Compositor {
         }
         for rects in self.dirty_rects[..present_count].chunks(self.framebuffer.present_batch_size()) {
             if let Err(error) = self.framebuffer.present_composited(rects) {
+                presented = false;
                 nanami_runtime::println!("[honoka] display present failed: {}", error);
             } else if option_env!("NANAMI_FB_PROFILE") == Some("1") {
                 self.profile.transaction_kind = self.framebuffer.transaction_kind();
             }
         }
         self.profile.record(before, composited, count);
+        presented
+    }
+
+    // The first successful primary commit establishes our display lease.
+    // Queue any software repaint on the live damage list, never on a
+    // completed Vulkan frame that will be discarded after presentation.
+    fn finish_cursor_setup(&mut self, presented: bool) {
+        if matches!(self.cursor_plane, CursorPlane::Pending) {
+            if !presented {
+                self.cursor_plane = CursorPlane::Composited;
+                // The first primary frame and its pointer may both be
+                // missing. Retry the full scene once with a CPU cursor.
+                self.mark_dirty(self.screen_rect());
+                return;
+            }
+            self.cursor_plane.show(
+                &self.framebuffer,
+                self.cursor_x,
+                self.cursor_y,
+                self.theme.cursor,
+                self.theme.cursor_shadow,
+            );
+            if matches!(self.cursor_plane, CursorPlane::Composited) {
+                self.mark_dirty(self.cursor_rect());
+            }
+        }
     }
 
     pub fn process_input(&mut self, event: InputEvent) -> bool {
@@ -909,8 +946,19 @@ impl Compositor {
             self.mark_dirty_outline(before, DRAG_OUTLINE_THICKNESS + 1);
             self.mark_dirty_outline(after, DRAG_OUTLINE_THICKNESS + 1);
         }
-        if let Some((before, after)) = self.cursor_damage.take() {
+        self.flush_cursor_motion();
+    }
+
+    fn flush_cursor_motion(&mut self) {
+        let Some((before, after)) = self.cursor_damage.take() else {
+            return;
+        };
+        if matches!(self.cursor_plane, CursorPlane::Composited) {
             self.mark_dirty(before);
+        } else if before.x != after.x || before.y != after.y {
+            self.cursor_plane.move_to(self.cursor_x, self.cursor_y);
+        }
+        if matches!(self.cursor_plane, CursorPlane::Composited) {
             self.mark_dirty(after);
         }
     }
@@ -1245,7 +1293,7 @@ impl Compositor {
             }
         }
 
-        if intersects(self.cursor_rect(), dirty) {
+        if matches!(self.cursor_plane, CursorPlane::Composited) && intersects(self.cursor_rect(), dirty) {
             self.framebuffer.draw_cursor(
                 self.cursor_x,
                 self.cursor_y,

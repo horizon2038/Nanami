@@ -24,6 +24,30 @@ pub fn info(port: Word) -> Result<Info, RequestError> {
     let (a, b) = request(port, GET_INFO, [0; 4], 1)?;
     Info::decode(a, b).ok_or(RequestError::Protocol)
 }
+pub fn renderer_status(port: Word) -> Result<renderer::Status, RequestError> {
+    let (a, b) = request(port, venus::REQUEST, [venus::STATUS, 0, 0, 0], 5)?;
+    renderer::Status::decode(a, b).ok_or(RequestError::Protocol)
+}
+pub fn renderer_activity(port: Word) -> Result<renderer::Activity, RequestError> {
+    let (counts, details) = request(port, venus::REQUEST, [venus::ACTIVITY, 0, 0, 0], 5)?;
+    renderer::Activity::decode(counts, details).ok_or(RequestError::Protocol)
+}
+pub fn renderer_queue_stall(port: Word) -> Result<renderer::QueueStall, RequestError> {
+    let (status, sleeps) = request(port, venus::REQUEST, [venus::QUEUE_STALL, 0, 0, 0], 5)?;
+    renderer::QueueStall::decode(status, sleeps).ok_or(RequestError::Protocol)
+}
+pub fn renderer_buffer_memory(port: Word) -> Result<renderer::BufferMemory, RequestError> {
+    let (usage, capacity) = request(port, venus::REQUEST, [venus::BUFFER_MEMORY, 0, 0, 0], 5)?;
+    renderer::BufferMemory::decode(usage, capacity).ok_or(RequestError::Protocol)
+}
+pub fn renderer_queue_timing(port: Word) -> Result<renderer::QueueTiming, RequestError> {
+    let (counts, ns) = request(port, venus::REQUEST, [venus::QUEUE_TIMING, 0, 0, 0], 5)?;
+    renderer::QueueTiming::decode(counts, ns).ok_or(RequestError::Protocol)
+}
+pub fn renderer_startup_failure(port: Word) -> Result<renderer::StartupFailure, RequestError> {
+    let (tag, detail) = request(port, venus::REQUEST, [venus::STARTUP_FAILURE, 0, 0, 0], 5)?;
+    renderer::StartupFailure::decode(tag, detail).ok_or(RequestError::Protocol)
+}
 pub fn create(port: Word, layout: Layout, accelerated: Word) -> Result<Surface, RequestError> {
     allocate(port, layout, accelerated, CREATE)
 }
@@ -38,7 +62,11 @@ fn allocate(port: Word, layout: Layout, accelerated: Word, code: Word) -> Result
         [
             layout.width | (layout.height << 32),
             layout.stride,
-            FORMAT_XRGB8888,
+            if code == display::CREATE_CURSOR {
+                display::ARGB8888 as Word
+            } else {
+                FORMAT_XRGB8888
+            },
             0,
         ],
         4,
@@ -134,3 +162,9 @@ pub mod session;
 
 #[path = "gpu/transport.rs"]
 pub mod transport;
+
+#[path = "gpu/staging.rs"]
+pub mod staging;
+
+#[path = "gpu/render.rs"]
+pub mod render;

@@ -136,20 +136,32 @@ fn block_dma_allocation_contains_full_transfer_and_status() {
     use dma::*;
     assert_eq!(MAX_TRANSFER_BYTES, block::BLOCK_DEVICE_DEFAULT_SHM_BYTES);
     assert_eq!(core::mem::size_of::<VirtioBlkReqHeader>(), 16);
-    assert!(DMA_QUEUE_OFFSET + QUEUE_MEM_BYTES <= DMA_HEADER_OFFSET);
-    assert!(DMA_HEADER_OFFSET + 16 <= DMA_DATA_OFFSET);
-    assert!(DMA_DATA_OFFSET + MAX_TRANSFER_BYTES <= DMA_STATUS_OFFSET);
-    assert!(DMA_STATUS_OFFSET < DMA_TOTAL_BYTES);
-    assert_eq!(DMA_TOTAL_BYTES % 4096, 0);
-    assert!(DMA_TOTAL_BYTES - (DMA_STATUS_OFFSET + 1) < 4096);
-    // A DMA completion used to land outside the old fixed 0x9000-byte mapping.
-    assert!(DMA_STATUS_OFFSET >= 0x9000);
-    let mut memory = vec![0xa5u8; DMA_TOTAL_BYTES + 4096];
-    memory[DMA_DATA_OFFSET..DMA_DATA_OFFSET + MAX_TRANSFER_BYTES].fill(0x42);
-    memory[DMA_STATUS_OFFSET] = 0;
-    assert!(memory[DMA_TOTAL_BYTES..].iter().all(|&byte| byte == 0xa5));
-    assert_eq!(memory[DMA_DATA_OFFSET + MAX_TRANSFER_BYTES - 1], 0x42);
-    assert_eq!(memory[DMA_STATUS_OFFSET], 0);
+    for invalid in [0, 1, 2, 3, 255, 1023, u16::MAX] {
+        assert!(DmaLayout::new(invalid).is_none());
+    }
+    for shift in 2..=15 {
+        let size = 1u16 << shift;
+        let layout = DmaLayout::new(size).unwrap();
+        let count = usize::from(size);
+        assert_eq!(used_offset(size), (18 * count + 6).next_multiple_of(4096));
+        assert_eq!(
+            layout.header,
+            (used_offset(size) + 8 * count + 6).next_multiple_of(4096)
+        );
+        assert!(layout.header + 16 <= layout.data);
+        assert!(layout.data + MAX_TRANSFER_BYTES <= layout.status);
+        assert!(layout.status < layout.bytes);
+        assert_eq!(layout.bytes % 4096, 0);
+        assert!(layout.bytes - (layout.status + 1) < 4096);
+        // A DMA completion used to land outside the old fixed 0x9000-byte mapping.
+        assert!(layout.status >= 0x9000);
+        let mut memory = vec![0xa5u8; layout.bytes + 4096];
+        memory[layout.data..layout.data + MAX_TRANSFER_BYTES].fill(0x42);
+        memory[layout.status] = 0;
+        assert!(memory[layout.bytes..].iter().all(|&byte| byte == 0xa5));
+        assert_eq!(memory[layout.data + MAX_TRANSFER_BYTES - 1], 0x42);
+        assert_eq!(memory[layout.status], 0);
+    }
 }
 
 #[test]

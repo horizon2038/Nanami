@@ -7,6 +7,7 @@ edition = "2021"
 nanami-runtime = { path = "../../libs/nanami-runtime" }
 nanami-client = { path = "../../libs/nanami-client" }
 nanami-uapi = { path = "../../uapi" }
+nanami-venus = { path = "../../libs/nanami-venus", optional = true }
 nanami-gpu = { path = "../../libs/nanami-gpu" }
 
 [profile.dev]
@@ -16,3 +17,17 @@ panic = "abort"
 panic = "abort"
 
 [workspace]
+
+[features]
+guest-observer = ["dep:nanami-venus"]
+
+# Explicitly built test binary. Never installed as a hardware driver.
+[[bin]]
+name = "intel-icd-check"
+path = "src/observer.rs"
+required-features = ["guest-observer"]
+
+[[bin]]
+name = "intel-icd-peer"
+path = "src/peer.rs"
+required-features = ["guest-observer"]

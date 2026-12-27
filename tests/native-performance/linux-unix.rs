@@ -1861,6 +1861,7 @@ fn dri3_can_transfer_only_render_nodes_and_retains_the_open_description() {
     }
     let mut render = Device::new(10, false);
     render.render = Some(Box::new(Render {
+        driver: None,
         broker: Default::default(),
         context: 0,
         rings: 0,

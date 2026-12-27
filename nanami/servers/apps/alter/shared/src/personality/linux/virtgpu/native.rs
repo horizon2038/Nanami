@@ -240,6 +240,7 @@ pub(crate) fn control(
         queue.next_token = sequence as u64;
         queue.jobs.push_back(Job {
             waits: Vec::new(),
+            pins: Vec::new(),
             header,
             command,
             completion: None,

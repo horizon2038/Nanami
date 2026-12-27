@@ -27,4 +27,4 @@ if [ "${NANAMI_VK_HOST_LIBRARY:-0}" = 1 ]; then
     set -- "$@" -Dmain=nanami_vk_check -fPIC -shared
     target="$out/libvk-check.so"
 fi
-"${CC:-cc}" $drm_cflags -std=c11 -Wall -Wextra -Werror -O2 -I"$out" "$src/vulkan.c" "$src/kms.c" "$src/wsi.c" "$src/dri3.c" "$src/atomic.c" "$@" -l:libvulkan.so.1 -l:libgbm.so.1 -l:libxcb.so.1 -l:libxcb-dri3.so.0 -l:libxcb-present.so.0 -l:libxcb-sync.so.1 -l:libxshmfence.so.1 -l:libdrm.so.2 -o "$target"
+"${CC:-cc}" $drm_cflags -std=c11 -Wall -Wextra -Werror -O2 -pthread -I"$out" "$src/vulkan.c" "$src/kms.c" "$src/wsi.c" "$src/dri3.c" "$src/atomic.c" "$@" -l:libvulkan.so.1 -l:libgbm.so.1 -l:libxcb.so.1 -l:libxcb-dri3.so.0 -l:libxcb-present.so.0 -l:libxcb-sync.so.1 -l:libxshmfence.so.1 -l:libdrm.so.2 -o "$target"

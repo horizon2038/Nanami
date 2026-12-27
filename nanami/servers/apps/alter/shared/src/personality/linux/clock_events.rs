@@ -48,6 +48,7 @@ pub(super) fn arm_clock_timer(runtime: &mut Runtime) -> Result<(), i32> {
         .chain(runtime.deferred_mmap.deadline)
         .chain(file_io_deadline)
         .chain(runtime.poll_objects.timer_deadline())
+        .chain(runtime.poll_objects.render_timelines.iter().map(|t| t.deadline))
         .chain(super::futex::next_deadline(runtime))
         .min();
     if runtime.clock_deadline != deadline {
@@ -100,6 +101,7 @@ pub fn handle_timer_notification(runtime: &mut Runtime, identifier: Word) {
     #[cfg(target_os = "none")]
     super::queued_io::watchdog(runtime);
     super::posix_timers::expire(runtime);
+    super::virtgpu::driver::poll_timelines(runtime);
     let drm_ready = runtime.poll_objects.expire_timers(runtime.monotonic_ticks);
     super::futex::pump(runtime);
     super::signals_runtime::pump(runtime, 0);

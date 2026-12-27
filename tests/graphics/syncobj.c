@@ -288,7 +288,7 @@ static void transfer_check(int fd) {
 
 #include "kms-transfer.h"
 
-static void render_fence(void) {
+static int open_venus(void) {
     int fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
     CHECK(fd >= 0);
     struct drm_virtgpu_context_set_param params[] = {
@@ -299,6 +299,51 @@ static void render_fence(void) {
         .num_params = 2, .ctx_set_params = (uintptr_t)params,
     };
     CHECK(ioctl(fd, DRM_IOCTL_VIRTGPU_CONTEXT_INIT, &context) == 0);
+    return fd;
+}
+
+// Measure host-visible command storage, including reusing a released slot.
+// This deliberately submits no work to the GPU.
+static void blob_profile(void) {
+    static const unsigned sizes_kib[] = {4, 64, 256, 1024, 8192};
+    int fd = open_venus();
+    puts("Blob KiB run create-ns map-ns unmap-ns close-ns");
+    for (size_t i = 0; i < sizeof(sizes_kib) / sizeof(*sizes_kib); i++) {
+        const size_t bytes = (size_t)sizes_kib[i] * 1024;
+        for (unsigned run = 0; run < 3; run++) {
+            struct drm_virtgpu_resource_create_blob blob = {
+                .blob_mem = VIRTGPU_BLOB_MEM_HOST3D,
+                .blob_flags = VIRTGPU_BLOB_FLAG_USE_MAPPABLE,
+                .size = bytes,
+            };
+            int64_t start = now();
+            CHECK(ioctl(fd, DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, &blob) == 0);
+            int64_t created = now();
+            struct drm_virtgpu_map map = {.handle = blob.bo_handle};
+            CHECK(ioctl(fd, DRM_IOCTL_VIRTGPU_MAP, &map) == 0);
+            volatile uint32_t *data = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, map.offset);
+            CHECK(data != MAP_FAILED);
+            int64_t mapped = now();
+            for (size_t page = 0; page < bytes / 4096; page++)
+                data[page * 1024] = 0xfeed0000u ^ (run << 12) ^ page;
+            for (size_t page = 0; page < bytes / 4096; page++)
+                CHECK(data[page * 1024] == (0xfeed0000u ^ (run << 12) ^ page));
+            int64_t verified = now();
+            CHECK(munmap((void *)data, bytes) == 0);
+            int64_t unmapped = now();
+            struct drm_gem_close drop = {.handle = blob.bo_handle};
+            CHECK(ioctl(fd, DRM_IOCTL_GEM_CLOSE, &drop) == 0);
+            int64_t released = now();
+            printf("Blob %u %u %lld %lld %lld %lld\n", sizes_kib[i], run,
+                   (long long)(created - start), (long long)(mapped - created),
+                   (long long)(unmapped - verified), (long long)(released - unmapped));
+        }
+    }
+    CHECK(close(fd) == 0);
+}
+
+static void render_fence(void) {
+    int fd = open_venus();
     transfer_check(fd);
     transfer_flip(fd);
     struct drm_syncobj_create sync = {0};
@@ -361,6 +406,10 @@ static void render_fence(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "blob")) {
+        blob_profile();
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "venus")) {
         render_fence();
         return 0;

@@ -7,15 +7,17 @@ use nanami_runtime::{RequestError, Word};
 pub struct Msi {
     pci: Word,
     address: pci::Address,
+    remapping: pci::Remapping,
     command: Option<u32>,
     receiver: Option<Receiver<27, 28>>,
 }
 
 impl Msi {
-    pub fn new(pci: Word, address: pci::Address) -> Self {
+    pub fn new(pci: Word, address: pci::Address, remapping: pci::Remapping) -> Self {
         Self {
             pci,
             address,
+            remapping,
             command: None,
             receiver: None,
         }
@@ -23,8 +25,14 @@ impl Msi {
 }
 
 impl Message for Msi {
-    fn enable(&mut self) -> Result<(), RequestError> {
-        let route = pci::inactive_msi(self.pci, self.address)?.ok_or(RequestError::Unsupported)?;
+    fn enable(&mut self) -> Result<bool, RequestError> {
+        if !self.remapping.allows_direct_msi() {
+            nanami_runtime::println!("[intel-graphics] MSI requires interrupt remapping");
+            return Ok(false);
+        }
+        let Some(route) = pci::inactive_msi(self.pci, self.address)? else {
+            return Ok(false);
+        };
         // The notification and interrupt slots belong to this queue
         // for its lifetime. Masking PCI MSI does not release either grant.
         if self.command.is_some() {
@@ -39,7 +47,7 @@ impl Message for Msi {
             self.disable()?;
             return Err(error);
         }
-        Ok(())
+        Ok(true)
     }
 
     fn wait(&mut self, timer: Word) -> Result<(), RequestError> {

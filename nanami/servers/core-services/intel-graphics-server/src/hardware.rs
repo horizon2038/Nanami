@@ -7,7 +7,9 @@ use core::{
 };
 use nanami_client::pci::{self, Device};
 use nanami_runtime::{RequestError, Word};
-use nanami_uapi::gpu::{Layout, Rect as DamageRect, MAX_PRESENT_BATCH};
+use nanami_uapi::device::DisplayStage;
+use nanami_uapi::gfx::display::transaction::MAX_SCANOUT_WAIT_MS;
+use nanami_uapi::gpu::{renderer::StartupFailure, Layout, Rect as DamageRect, MAX_PRESENT_BATCH};
 
 const MMIO_BYTES: Word = 2 * 1024 * 1024;
 const GGTT_OFFSET: Word = 8 * 1024 * 1024;
@@ -19,6 +21,7 @@ pub struct Hardware {
     table: Word,
     entries: Word,
     owned: Range<Word>,
+    next_page: Word,
     protected: [Range<Word>; 4],
 }
 
@@ -46,6 +49,12 @@ impl Registers for Hardware {
     fn allocatable(&self, index: Word) -> bool {
         self.owned.contains(&index) && !self.protected.iter().any(|range| range.contains(&index))
     }
+    fn search_window(&self) -> (Range<Word>, Word) {
+        (self.owned.clone(), self.next_page)
+    }
+    fn record_span(&mut self, range: Range<Word>, bound: bool) {
+        self.next_page = if bound { range.end } else { self.next_page.min(range.start) };
+    }
 }
 
 struct FirmwareArena {
@@ -53,6 +62,21 @@ struct FirmwareArena {
     saved: Vec<u64>,
 }
 impl FirmwareArena {
+    /// Only after full GT retirement, never while another engine is active.
+    fn take(&self, hardware: &mut Hardware) -> Result<(), RequestError> {
+        hardware.owned = self.range.clone();
+        for index in self.range.clone() {
+            hardware.write_pte(index, 0);
+            if hardware.pte(index) != 0 {
+                self.restore(hardware);
+                return Err(RequestError::Protocol);
+            }
+        }
+        hardware.write(gen9::GGTT_FLUSH_CONTROL, 1);
+        let _ = hardware.read(gen9::GGTT_FLUSH_CONTROL);
+        Ok(())
+    }
+
     fn restore(&self, hardware: &mut Hardware) {
         for (index, pte) in self.saved.iter().enumerate() {
             hardware.write_pte(self.range.start + index, *pte);
@@ -62,9 +86,14 @@ impl FirmwareArena {
     }
 }
 
+struct QueuedFlip {
+    before: Option<Word>,
+    delay: Word,
+}
+
 /// DMA remains owned for the lifetime of scanout, even on a flip timeout.
 pub struct Scanout {
-    identity: crate::topology::Identity,
+    pub(super) identity: crate::topology::Identity,
     pub mode: Mode,
     pub output: Option<crate::connector::Connector>,
     hardware: Hardware,
@@ -77,6 +106,10 @@ pub struct Scanout {
     // A failed latch pins the prospective reader as well as the old one.
     direct: Option<nanami_gpu::Buffer>,
     pending_direct: Option<Word>,
+    queued_flip: Option<QueuedFlip>,
+    pub(crate) render_service: bool,
+    cursor: Option<cursor::Plane>,
+    pipeline: Option<modeset::Pipeline>,
     dirty: [[Option<DamageRect>; MAX_PRESENT_BATCH]; 2],
     started: bool,
     failed: bool,
@@ -86,78 +119,61 @@ pub struct Scanout {
     // GT ownership and GGTT allocation are different facts. Vacant PTEs do
     // not grant permission to modify the GT-wide private PAT.
     gt_retired: bool,
+    engines_initialized: bool,
     firmware_arena: Option<FirmwareArena>,
 }
 
+#[path = "hardware/firmware.rs"]
+pub(super) mod firmware;
+#[path = "hardware/cursor.rs"]
+mod cursor;
+#[path = "hardware/modeset.rs"]
+mod modeset;
+#[path = "hardware/controller.rs"]
+mod controller;
+pub use controller::Controller;
+
+pub enum Acceleration<'irq, 'diagnostic> {
+    Blitter,
+    Probe(crate::rcs::Probe<'irq>),
+    Resident(&'diagnostic mut StartupFailure),
+}
+
+pub struct RenderQueue {
+    pub regs: Hardware,
+    pub queue: crate::execlist::Queue,
+    pub identity: crate::topology::Identity,
+    pub topology: crate::topology::Topology,
+}
+
+/// No display, GGTT or engine write is allowed while constructing this
+/// plan. A failed plan leaves the controller usable for render-only boot.
+pub struct ScanoutPlan {
+    mode: Mode,
+    frame_bytes: Word,
+    physical: Word,
+    memory: Word,
+    region: ScanoutRegion,
+}
+
+enum ScanoutRegion {
+    Vacant { start: Word, render_hint: Option<Word> },
+    Firmware(FirmwareArena),
+}
+
 impl Scanout {
+    #[cfg(test)]
     pub fn new(port: Word, device: Device, timer: Word) -> Result<Self, RequestError> {
-        let identity = crate::topology::Identity::read(
-            device.vendor_id,
-            device.device_id,
-            device.class,
-            |offset| pci::read(port, device.address, offset, 4),
-        )?;
-        if !matches!(identity.platform, crate::topology::Platform::Gen9(_)) {
-            return Err(RequestError::Unsupported);
-        }
-        nanami_runtime::println!(
-            "[intel-graphics] PCI device={:04x} revision={:02x} platform={:?}",
-            identity.device,
-            identity.revision,
-            identity.platform
-        );
-        // probe_bar() disables decode/bus mastering and writes all ones. That
-        // requires a quiesced device, not a firmware pipe still scanning out.
-        let layout =
-            crate::pci_layout::read(|offset, width| pci::read(port, device.address, offset, width))
-                .map_err(|error| {
-                    nanami_runtime::println!(
-                        "[intel-graphics] inherited PCI layout unavailable: {}",
-                        error
-                    );
-                    error
-                })?;
-        let ggc = pci::read(port, device.address, 0x50, 2)?;
-        let size_code = (ggc >> 6) & 3;
-        if size_code == 0 {
-            nanami_runtime::println!("[intel-graphics] GGTT disabled GGC={:#x}", ggc);
-            return Err(RequestError::Unsupported);
-        }
-        let table_bytes = (1usize << size_code) * 1024 * 1024;
-        let (_, mmio) = nanami_runtime::request_mmio(layout.registers, MMIO_BYTES)?;
-        let (_, table) = nanami_runtime::request_mmio(layout.registers + GGTT_OFFSET, table_bytes)?;
-        let mut hardware = Hardware {
-            mmio,
-            table,
-            entries: table_bytes / 8,
-            // GuC/firmware reserve the top of the GGTT even when PTEs happen
-            // to be non-present. Never allocate there on the vacant path.
-            owned: 1..(table_bytes / 8).min((1usize << 32) / PAGE_BYTES)
-                - 32 * 1024 * 1024 / PAGE_BYTES,
-            protected: core::array::from_fn(|_| 0..0),
-        };
-        let mode = gen9::discover_mode(&hardware, layout.aperture_bytes).map_err(|reason| {
-            nanami_runtime::println!("[intel-graphics] inherited mode rejected: {} GGC={:#x} FBC={:#x} PSR={:#x} DC={:#x}",
-                reason, ggc, hardware.read(0x43208), hardware.read(0x64800), hardware.read(0x45504));
-            for pipe in 0..3 {
-                let step = pipe * 0x1000;
-                nanami_runtime::println!("[intel-graphics] pipe={} plane-ctl={:#x} stride={:#x} size={:#x} source={:#x}",
-                    pipe, hardware.read(0x70180 + step), hardware.read(0x70188 + step),
-                    hardware.read(0x70190 + step), hardware.read(0x6001c + step));
-            }
-            RequestError::Unsupported
-        })?;
-        // An enabled-looking but stopped pipe cannot complete a flip.
-        let frame = gen9::frame(&hardware, mode);
-        nanami_client::timer::timer_service_sleep_milliseconds(timer, 40)?;
-        if gen9::frame(&hardware, mode) == frame {
-            nanami_runtime::println!(
-                "[intel-graphics] pipe={} frame counter stopped value={:#x}",
-                mode.pipe,
-                frame
-            );
-            return Err(RequestError::Unsupported);
-        }
+        let mut stage = DisplayStage::Discovery;
+        let mut mapped = Controller::map(port, device, timer, &mut stage)?;
+        let mode = mapped.display_mode()?;
+        let plan = Self::prepare(&mut mapped, mode, false)?;
+        Self::attach(mapped, plan, &mut stage)
+    }
+
+    pub fn prepare(mapped: &mut Controller, mode: Mode, render: bool) -> Result<ScanoutPlan, RequestError> {
+        let hardware = &mut mapped.hardware;
+        let layout = &mapped.layout;
         let frame_bytes = mode
             .bytes
             .checked_add(PAGE_BYTES - 1)
@@ -166,7 +182,7 @@ impl Scanout {
         let pages = (frame_bytes / PAGE_BYTES) * 2;
         let original_start = mode.original_surface as Word / PAGE_BYTES;
         hardware.protected[0] = original_start..original_start + frame_bytes / PAGE_BYTES;
-        let cursors = crate::handoff::cursors(&hardware);
+        let cursors = crate::handoff::cursors(hardware);
         for (slot, cursor) in hardware.protected[1..].iter_mut().zip(cursors) {
             *slot = cursor;
         }
@@ -174,9 +190,21 @@ impl Scanout {
         // A full table requires explicit command-engine ownership transfer,
         // not guessing which valid firmware PTEs are scratch mappings.
         let scanout_entries = hardware.entries.min((1usize << 32) / PAGE_BYTES);
-        let vacant = gen9::free_span(&hardware, scanout_entries, pages).ok();
-        let mut firmware_arena = if vacant.is_none() {
-            let range = crate::handoff::arena(&hardware, scanout_entries, layout.aperture_bytes)
+        let render_pages = if render {
+            crate::execlist::render::Bank::required(mapped.identity.platform) / PAGE_BYTES
+        } else {
+            0
+        };
+        let vacant = if render {
+            gen9::boot_spans(hardware, scanout_entries, pages, render_pages)
+                .map(|(start, next)| (start, Some(next)))
+        } else {
+            gen9::free_span(hardware, scanout_entries, pages).ok().map(|start| (start, None))
+        };
+        let region = if let Some((start, render_hint)) = vacant {
+            ScanoutRegion::Vacant { start, render_hint }
+        } else {
+            let range = crate::handoff::arena(hardware, scanout_entries, layout.aperture_bytes)
                 .map_err(|reason| {
                     nanami_runtime::println!(
                         "[intel-graphics] GGTT takeover unavailable: {}",
@@ -184,27 +212,30 @@ impl Scanout {
                     );
                     RequestError::Unsupported
                 })?;
-            if range.len() < pages {
+            if range.len() < pages + render_pages {
                 return Err(RequestError::Unsupported);
             }
-            Some(FirmwareArena {
+            ScanoutRegion::Firmware(FirmwareArena {
                 saved: range.clone().map(|index| hardware.pte(index)).collect(),
                 range,
             })
-        } else {
-            None
         };
-        let (physical, memory) = nanami_runtime::request_dma(frame_bytes * 2)?;
+        let bytes = frame_bytes.checked_mul(2).ok_or(RequestError::Protocol)?;
+        let (physical, memory) = nanami_runtime::request_dma(bytes)?;
         if physical
-            .checked_add(frame_bytes * 2)
+            .checked_add(bytes)
             .is_none_or(|end| end > ADDRESS_LIMIT)
         {
+            let _ = nanami_runtime::request_mapping_release(memory, bytes);
             return Err(RequestError::Unsupported);
         }
         let (_, original) = nanami_runtime::request_mmio(
             layout.aperture + mode.original_surface as Word,
             frame_bytes,
-        )?;
+        ).map_err(|error| {
+            let _ = nanami_runtime::request_mapping_release(memory, bytes);
+            error
+        })?;
         unsafe {
             ptr::copy_nonoverlapping(original as *const u8, memory as *mut u8, mode.bytes);
             ptr::copy_nonoverlapping(
@@ -214,39 +245,42 @@ impl Scanout {
             );
         }
         crate::cache::flush(memory, frame_bytes * 2);
-        let mut gt_retired = false;
-        let start = if let Some(arena) = &firmware_arena {
-            crate::handoff::retire_firmware(&mut hardware, device.device_id, mode, || {
-                nanami_client::timer::timer_service_sleep_milliseconds(timer, 1)
-                    .map_err(|_| "timer unavailable during GT takeover")
-            })
-            .map_err(|reason| {
+        Ok(ScanoutPlan { mode, frame_bytes, physical, memory, region })
+    }
+
+    pub fn attach(mapped: Controller, plan: ScanoutPlan, stage: &mut DisplayStage) -> Result<Self, RequestError> {
+        *stage = DisplayStage::Scanout;
+        let Controller { identity, mut hardware, timer, .. } = mapped;
+        let ScanoutPlan { mode, frame_bytes, physical, memory, region } = plan;
+        let pages = (frame_bytes / PAGE_BYTES) * 2;
+        let mut firmware_arena = None;
+        let (start, render_hint) = match region {
+            ScanoutRegion::Vacant { start, render_hint } => (start, render_hint),
+            ScanoutRegion::Firmware(arena) => {
+                crate::handoff::retire_firmware(&mut hardware, identity.device, mode, || {
+                    nanami_client::timer::timer_service_sleep_milliseconds(timer, 1)
+                        .map_err(|_| "timer unavailable during GT takeover")
+                })
+                .map_err(|(failed, reason)| {
+                    *stage = failed;
+                    nanami_runtime::println!(
+                        "[intel-graphics] GT ownership transfer refused: {}",
+                        reason
+                    );
+                    RequestError::Unsupported
+                })?;
+                arena.take(&mut hardware)?;
                 nanami_runtime::println!(
-                    "[intel-graphics] GT ownership transfer refused: {}",
-                    reason
+                    "[intel-graphics] firmware GT retired; owned GGTT arena={:#x}..{:#x}",
+                    arena.range.start * PAGE_BYTES,
+                    arena.range.end * PAGE_BYTES
                 );
-                RequestError::Unsupported
-            })?;
-            gt_retired = true;
-            hardware.owned = arena.range.clone();
-            for index in arena.range.clone() {
-                hardware.write_pte(index, 0);
-                if hardware.pte(index) != 0 {
-                    arena.restore(&mut hardware);
-                    return Err(RequestError::Protocol);
-                }
+                let start = arena.range.start;
+                firmware_arena = Some(arena);
+                (start, None)
             }
-            hardware.write(gen9::GGTT_FLUSH_CONTROL, 1);
-            let _ = hardware.read(gen9::GGTT_FLUSH_CONTROL);
-            nanami_runtime::println!(
-                "[intel-graphics] firmware GT retired; owned GGTT arena={:#x}..{:#x}",
-                arena.range.start * PAGE_BYTES,
-                arena.range.end * PAGE_BYTES
-            );
-            arena.range.start
-        } else {
-            vacant.unwrap()
         };
+        let gt_retired = firmware_arena.is_some();
         // Restore the exact firmware PTEs on any pre-publication failure. The
         // live aperture/cursor PTEs and display registers were never changed.
         if let Err(error) = gen9::bind(&mut hardware, start, physical, pages) {
@@ -254,6 +288,11 @@ impl Scanout {
                 arena.restore(&mut hardware);
             }
             return Err(error);
+        }
+        // RCS rechecks the whole span before binding. No client allocation
+        // can run until the boot-time engine setup has returned.
+        if let Some(next) = render_hint {
+            hardware.next_page = next;
         }
         nanami_runtime::println!(
             "[intel-graphics] native scanout pipe={} {}x{} stride={} GGTT={:#x} buffers=2",
@@ -267,6 +306,8 @@ impl Scanout {
             identity,
             mode,
             output: None,
+            cursor: cursor::Plane::discover(&hardware, mode),
+            pipeline: None,
             hardware,
             memory,
             frame_bytes,
@@ -275,6 +316,8 @@ impl Scanout {
             front: 0,
             direct: None,
             pending_direct: None,
+            queued_flip: None,
+            render_service: false,
             dirty: [[None; MAX_PRESENT_BATCH]; 2],
             started: false,
             failed: false,
@@ -282,13 +325,17 @@ impl Scanout {
             profile: crate::profile::Profile::default(),
             blitter: None,
             gt_retired,
+            engines_initialized: false,
             firmware_arena,
         })
     }
 
     pub fn inspect_output(&mut self, pci: Word, device: Device) {
         match crate::connector::inspect(&mut self.hardware, self.mode, pci, device, self.timer) {
-            Ok(output) => self.output = Some(output),
+            Ok(output) => {
+                self.discover_modes(&output);
+                self.output = Some(output);
+            }
             Err(error) => {
                 nanami_runtime::println!("[intel-graphics] output discovery unavailable: {}", error)
             }
@@ -337,7 +384,7 @@ impl Scanout {
 
     pub fn copy_current(&self, destination: Word) -> Result<(), RequestError> {
         self.ensure_healthy()?;
-        if self.direct.is_some() {
+        if self.direct.is_some() || self.pending_direct.is_some() {
             return Err(RequestError::Unsupported);
         }
         unsafe {
@@ -351,7 +398,7 @@ impl Scanout {
     }
 
     pub fn present(&mut self, source: Word, rect: Rect) -> Result<Word, RequestError> {
-        if self.direct.is_some() {
+        if self.direct.is_some() || self.pending_direct.is_some() {
             return Err(RequestError::Unsupported);
         }
         self.present_rects(
@@ -450,15 +497,33 @@ impl Scanout {
         Ok(frame)
     }
 
-    fn latch(&mut self, surface: Word) -> Result<Word, RequestError> {
+    fn arm_flip(&mut self, surface: Word) -> Result<Word, RequestError> {
         gen9::flip(&mut self.hardware, self.mode, surface)?;
         self.started = true;
-        // Waiting on the timer yields the CPU; no unbounded MMIO spin loop.
-        // SURFLIVE, not the double-buffered SURF readback, proves ownership.
-        for _ in 0..200 {
+        // Sample once before checking SURFLIVE. An edge between sampling
+        // and the ownership check must not cost an extra frame.
+        Ok(gen9::Vblank::until_next_us(&self.hardware, self.mode)
+            .filter(|&us| us < MAX_SCANOUT_WAIT_MS * 1000)
+            .unwrap_or(0))
+    }
+
+    fn latch(&mut self, surface: Word) -> Result<Word, RequestError> {
+        let delay = self.arm_flip(surface)? / 1000;
+        self.wait_latch(surface, delay.max(1), MAX_SCANOUT_WAIT_MS)
+    }
+
+    fn wait_latch(
+        &mut self, surface: Word, mut delay: Word, mut remaining: Word,
+    ) -> Result<Word, RequestError> {
+        // If we miss the predicted edge, stick to short waits within
+        // the same budget. Only a matching live plane releases the front.
+        loop {
             if gen9::latched(&self.hardware, self.mode, surface) {
                 fence(Ordering::Release);
                 return Ok(gen9::frame(&self.hardware, self.mode) as Word);
+            }
+            if remaining == 0 {
+                break;
             }
             let before = self.profile.now(self.timer);
             // Only sequential flip waits use this notification. A successful
@@ -466,7 +531,7 @@ impl Scanout {
             // On failure the scanout is closed below; never reuse an uncertain alarm.
             let slept = nanami_client::timer::timer_service_sleep_on_notification_milliseconds(
                 self.timer,
-                1,
+                delay,
                 SLOT_FLIP_NOTIFICATION,
             );
             self.profile.record(
@@ -477,6 +542,8 @@ impl Scanout {
             if slept.is_err() {
                 break;
             }
+            remaining -= delay;
+            delay = 1;
         }
         self.failed = true;
         nanami_runtime::println!(
@@ -489,79 +556,143 @@ impl Scanout {
         &mut self,
         pci: Word,
         device: Device,
-        probe: Option<crate::rcs::Probe>,
-    ) {
-        // Retirement may reset every command context, so this is boot-only,
-        // before any client or scanout flip. Never repeat it on a live engine.
-        assert!(!self.started && self.blitter.is_none());
-        let Some(_) =
-            nanami_uapi::gpu::Layout::new(self.mode.width, self.mode.height, self.mode.stride)
-        else {
-            return;
-        };
-        let result: Result<crate::blt::Engine, RequestError> = (|| {
-            let command = pci::read(pci, device.address, 4, 2)?;
-            pci::write(pci, device.address, 4, 2, command | 6)?;
-            if !self.gt_retired && crate::handoff::known_inventory(device.device_id) {
-                crate::handoff::retire_firmware(
-                    &mut self.hardware,
-                    device.device_id,
-                    self.mode,
-                    || {
-                        nanami_client::timer::timer_service_sleep_milliseconds(self.timer, 1)
-                            .map_err(|_| "timer unavailable during GT takeover")
-                    },
-                )
-                .map_err(|reason| {
-                    nanami_runtime::println!(
-                        "[intel-graphics] GT ownership transfer refused: {}",
-                        reason
-                    );
-                    RequestError::Unsupported
-                })?;
-                self.gt_retired = true;
-                nanami_runtime::println!(
-                    "[intel-graphics] firmware GT retired; vacant GGTT bindings preserved"
-                );
+        mut target: Acceleration,
+    ) -> Option<RenderQueue> {
+        // All command engines share a GT reset and PAT. Complete ownership
+        // transfer once, before submitting on either engine or flipping.
+        assert!(!self.started && !self.engines_initialized);
+        self.engines_initialized = true;
+        let resident = matches!(target, Acceleration::Resident(_));
+        let enabled = (|| {
+            if let Acceleration::Resident(step) = &mut target {
+                **step = StartupFailure::Ownership;
             }
-            let entries = self.hardware.entries;
-            let engine = if self.gt_retired {
-                // The complete GT handshake, not allocation strategy, permits
-                // initializing an LLC slot in the reset/default private PAT.
-                crate::blt::Engine::after_gt_retirement(&mut self.hardware, entries, self.timer)?
-            } else {
-                crate::blt::Engine::new(&mut self.hardware, entries, self.timer)?
+            let timer = self.timer;
+            let sleep = || {
+                nanami_client::timer::timer_service_sleep_milliseconds(timer, 1)
+                    .map_err(|_| "timer unavailable during GT takeover")
             };
-            // A live BCS owns both GT and render forcewake. Query fuses
-            // only in that interval. A missing topology cannot disable BCS.
-            match crate::topology::Topology::read(&self.hardware, self.identity.platform) {
-                Ok(topology) => {
-                    nanami_runtime::println!(
-                        "[intel-graphics] Gen9 slice-mask={:#x} subslice-mask={:#x} EUs={} masks={:x?}",
-                        topology.slices(), topology.subslices(), topology.eu_count(), topology.eu_masks()
-                    );
-                    if let Some(mode) = probe {
-                        let msi = matches!(mode, crate::rcs::Probe::Interrupt(_));
-                        match crate::rcs::probe(&mut self.hardware, entries, self.timer, &topology, &engine, mode) {
-                            Ok(()) => nanami_runtime::println!("[intel-graphics] Gen9 RCS PPGTT batch write and completion verified msi={}", msi),
-                            Err(error) => nanami_runtime::println!("[intel-graphics] Gen9 RCS probe unavailable: {}", error),
+            let result = if resident && self.gt_retired {
+                crate::handoff::acquire(&mut self.hardware, self.identity.platform, sleep)
+                    .map_err(|reason| (DisplayStage::Forcewake, reason))
+            } else if resident {
+                crate::handoff::retire_for_render(
+                    &mut self.hardware, device.device_id, 1 << self.mode.pipe, sleep,
+                )
+            } else if !self.gt_retired && crate::handoff::known_inventory(device.device_id) {
+                crate::handoff::retire_firmware(&mut self.hardware, device.device_id, self.mode, sleep)
+            } else {
+                return crate::pci_layout::ensure_bus_master(pci, device.address, self.gt_retired);
+            };
+            result.map_err(|(stage, reason)| {
+                if let Acceleration::Resident(step) = &mut target {
+                    **step = StartupFailure::Device(stage);
+                }
+                nanami_runtime::println!("[intel-graphics] GT ownership transfer refused: {}", reason);
+                RequestError::Unsupported
+            })?;
+            self.gt_retired = true;
+            if let Acceleration::Resident(step) = &mut target {
+                **step = StartupFailure::BusMaster;
+            }
+            crate::pci_layout::ensure_bus_master(pci, device.address, true).inspect_err(|_| {
+                if resident {
+                    crate::handoff::release(&mut self.hardware, self.identity.platform);
+                }
+            })
+        })();
+        if let Err(error) = enabled {
+            nanami_runtime::println!("[intel-graphics] command engines unavailable: {}", error);
+            return None;
+        }
+
+        let can_blit = nanami_uapi::gpu::Layout::new(
+            self.mode.width, self.mode.height, self.mode.stride,
+        ).is_some();
+        let entries = self.hardware.entries;
+        if let Acceleration::Resident(step) = &mut target {
+            match self.claim_awake_render(step) {
+                Ok(queue) => {
+                    if can_blit {
+                        match crate::blt::Engine::alongside_render(&mut self.hardware, entries, self.timer) {
+                            Ok(engine) => self.blitter = engine,
+                            Err(error) => {
+                                **step = StartupFailure::Blitter;
+                                nanami_runtime::println!("[intel-graphics] BCS retirement uncertain: {}; retaining both queues", error);
+                                return None;
+                            }
                         }
                     }
+                    return Some(queue);
                 }
-                Err(error) => nanami_runtime::println!(
-                    "[intel-graphics] Gen9 topology unavailable: {}",
-                    error
-                ),
+                Err(error) => {
+                    // No descriptor has been posted. The standalone BCS
+                    // path takes its own wake references.
+                    crate::handoff::release(&mut self.hardware, self.identity.platform);
+                    nanami_runtime::println!("[intel-graphics] RCS unavailable before submission: {}", error);
+                }
             }
-            Ok(engine)
-        })();
-        match result {
-            Ok(engine) => self.blitter = Some(engine),
+        }
+        if !can_blit { return None; }
+        let engine = if self.gt_retired {
+            crate::blt::Engine::after_gt_retirement(&mut self.hardware, entries, self.timer)
+        } else {
+            crate::blt::Engine::new(&mut self.hardware, entries, self.timer)
+        };
+        match engine {
+            Ok(engine) => {
+                if let Acceleration::Probe(mode) = target {
+                    let result = self.topology().and_then(|topology| {
+                        crate::rcs::probe(&mut self.hardware, entries, self.timer, &topology, &engine, mode)
+                    });
+                    if let Err(error) = result {
+                        nanami_runtime::println!("[intel-graphics] RCS probe unavailable: {}", error);
+                    }
+                } else {
+                    let _ = self.topology();
+                }
+                self.blitter = Some(engine);
+            }
+            Err(error) => nanami_runtime::println!("[intel-graphics] BCS unavailable: {}", error),
+        }
+        None
+    }
+
+    fn topology(&self) -> Result<crate::topology::Topology, RequestError> {
+        let result = crate::topology::Topology::read(
+            &self.hardware, self.identity.platform, self.identity.revision,
+        );
+        match &result {
+            Ok(topology) => nanami_runtime::println!(
+                "[intel-graphics] Gen9 slice-mask={:#x} subslice-mask={:#x} EUs={} masks={:x?}",
+                topology.slices(), topology.subslices(), topology.eu_count(), topology.eu_masks()
+            ),
             Err(error) => nanami_runtime::println!(
-                "[intel-graphics] acceleration unavailable: {}; retaining CPU rendering",
-                error
+                "[intel-graphics] Gen9 topology unavailable: {}", error
             ),
         }
+        result
+    }
+
+    /// RCS holds its own forcewake and takes priority over the optional
+    /// blitter. After setup the render view cannot edit any GGTT entries.
+    fn claim_awake_render(&mut self, step: &mut StartupFailure) -> Result<RenderQueue, RequestError> {
+        *step = StartupFailure::Topology;
+        let topology = self.topology()?;
+        let entries = self.hardware.entries;
+        *step = StartupFailure::CachePolicy;
+        let pat = crate::ppgtt::pat(&mut self.hardware, true)?;
+        *step = StartupFailure::Engine;
+        let queue = crate::rcs::prepare_awake(&mut self.hardware, entries, self.timer, &topology, pat, step)?;
+        let view = Hardware {
+            mmio: self.hardware.mmio,
+            table: 0,
+            entries: 0,
+            owned: 0..0,
+            next_page: 0,
+            protected: core::array::from_fn(|_| 0..0),
+        };
+        Ok(RenderQueue { regs: view, queue, identity: self.identity, topology })
     }
     pub fn accelerated(&self) -> Word {
         if self.blitter.as_ref().is_some_and(|engine| !engine.failed) {
@@ -642,8 +773,13 @@ impl Scanout {
         !self.failed && self.blitter.as_ref().is_none_or(|engine| !engine.failed)
     }
 
+    pub fn queued_available(&self) -> bool {
+        self.render_service && self.mode.refresh_millihz != 0 && self.direct_available()
+    }
+
     fn pinned(&self, buffer: nanami_gpu::Buffer) -> bool {
-        self.pending_direct == Some(buffer.allocation.gpu)
+        self.cursor.as_ref().is_some_and(|plane| plane.pins(buffer))
+            || self.pending_direct == Some(buffer.allocation.gpu)
             || self
                 .direct
                 .is_some_and(|front| front.allocation.gpu == buffer.allocation.gpu)
@@ -655,7 +791,7 @@ impl Scanout {
             return Err(RequestError::Unsupported);
         }
         let gpu = buffer.allocation.gpu;
-        if self.pinned(buffer)
+        if self.pending_direct.is_some() || self.pinned(buffer)
             || buffer.layout.width != self.mode.width
             || buffer.layout.height != self.mode.height
             || buffer.layout.stride != self.mode.stride
@@ -670,7 +806,7 @@ impl Scanout {
         Ok(())
     }
 
-    pub fn scanout(
+    fn prepare_direct(
         &mut self,
         buffer: nanami_gpu::Buffer,
         writes: &[DamageRect],
@@ -700,9 +836,50 @@ impl Scanout {
             nanami_client::gfx::DISPLAY_PROFILE_TRANSFER,
             before,
         );
-        let before = self.profile.now(self.timer);
         self.pending_direct = Some(buffer.allocation.gpu);
+        Ok(())
+    }
+
+    pub fn scanout(
+        &mut self, buffer: nanami_gpu::Buffer, writes: &[DamageRect],
+    ) -> Result<(), RequestError> {
+        self.prepare_direct(buffer, writes)?;
+        let before = self.profile.now(self.timer);
         self.latch(buffer.allocation.gpu)?;
+        self.record_direct(buffer, before);
+        Ok(())
+    }
+
+    pub fn queue_scanout(
+        &mut self, buffer: nanami_gpu::Buffer, writes: &[DamageRect],
+    ) -> Result<Word, RequestError> {
+        if !self.queued_available() {
+            return Err(RequestError::Unsupported);
+        }
+        self.prepare_direct(buffer, writes)?;
+        let before = self.profile.now(self.timer);
+        let surface = buffer.allocation.gpu;
+        // Round up once when parking the client. The renderer stays
+        // available during the fractional millisecond as well.
+        let estimate = self.arm_flip(surface)?.div_ceil(1000);
+        let delay = if gen9::latched(&self.hardware, self.mode, surface) { 0 } else { estimate };
+        self.queued_flip = Some(QueuedFlip { before, delay });
+        Ok(delay)
+    }
+
+    pub fn wait_scanout(&mut self, buffer: nanami_gpu::Buffer) -> Result<(), RequestError> {
+        self.ensure_healthy()?;
+        let surface = buffer.allocation.gpu;
+        if self.pending_direct != Some(surface) {
+            return Err(RequestError::InvalidArgument);
+        }
+        let queued = self.queued_flip.take().ok_or(RequestError::InvalidArgument)?;
+        self.wait_latch(surface, 1, MAX_SCANOUT_WAIT_MS - queued.delay)?;
+        self.record_direct(buffer, queued.before);
+        Ok(())
+    }
+
+    fn record_direct(&mut self, buffer: nanami_gpu::Buffer, before: Option<Word>) {
         self.direct = Some(buffer);
         self.pending_direct = None;
         self.profile.record(
@@ -710,11 +887,10 @@ impl Scanout {
             nanami_client::gfx::DISPLAY_PROFILE_LATCH,
             before,
         );
-        Ok(())
     }
 
     pub fn detach_scanout(&mut self, buffer: nanami_gpu::Buffer) -> Result<(), RequestError> {
-        if !self.direct.is_some_and(|front| front.id == buffer.id) {
+        if self.pending_direct.is_some() || !self.direct.is_some_and(|front| front.id == buffer.id) {
             return Err(RequestError::InvalidArgument);
         }
         // Copy only on explicit teardown. After the internal surface is
@@ -809,7 +985,7 @@ impl Scanout {
         {
             return Err(RequestError::InvalidArgument);
         }
-        if self.direct.is_some() {
+        if self.direct.is_some() || self.pending_direct.is_some() {
             return Err(RequestError::Unsupported);
         }
         self.present_rects(buffer.allocation.local, rects)

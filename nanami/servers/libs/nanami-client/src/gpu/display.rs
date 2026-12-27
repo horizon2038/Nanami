@@ -13,6 +13,59 @@ pub fn info(port: Word) -> Result<DisplayInfo, RequestError> {
     DisplayInfo::decode(a, b).ok_or(RequestError::Protocol)
 }
 
+/// The display owns this plane independently of the primary. The image
+/// stays fixed until hide. Only coordinates cross IPC on pointer motion.
+pub struct Cursor(Surface);
+
+impl Cursor {
+    pub fn show(
+        port: Word,
+        x: u32,
+        y: u32,
+        mut pixel: impl FnMut(Word, Word) -> u32,
+    ) -> Result<Self, RequestError> {
+        let layout = Layout::new(CURSOR_SIDE, CURSOR_SIDE, CURSOR_SIDE * 4)
+            .ok_or(RequestError::InvalidArgument)?;
+        let cursor = Self(super::allocate(port, layout, 0, CREATE_CURSOR)?);
+        let result = cursor.position(TEST_CURSOR, x, y).and_then(|()| {
+            for row in 0..CURSOR_SIDE {
+                for col in 0..CURSOR_SIDE {
+                    // SAFETY: the cursor allocation spans all 64 rows and
+                    // has not been submitted to the display controller yet.
+                    unsafe {
+                        (cursor.0.address as *mut u32)
+                            .add(row * CURSOR_SIDE + col)
+                            .write(pixel(col, row));
+                    }
+                }
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            cursor.position(SET_CURSOR, x, y)
+        });
+        if let Err(error) = result {
+            cursor.hide()?;
+            return Err(error);
+        }
+        Ok(cursor)
+    }
+
+    fn position(&self, code: Word, x: u32, y: u32) -> Result<(), RequestError> {
+        let pos = x as Word | ((y as Word) << 32);
+        if request(self.0.port, code, [self.0.id, pos, 0, 0], 3)? != (0, 0) {
+            return Err(RequestError::Protocol);
+        }
+        Ok(())
+    }
+
+    pub fn move_to(&self, x: u32, y: u32) -> Result<(), RequestError> {
+        self.position(MOVE_CURSOR, x, y)
+    }
+
+    pub fn hide(self) -> Result<(), RequestError> {
+        super::destroy(&self.0)
+    }
+}
+
 /// Counter of the active display pipe, unrelated to commit serials.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VBlankEvent {
@@ -162,6 +215,24 @@ impl Image {
         Ok(())
     }
 
+    /// Validate the requested primary plane and timing without programming
+    /// the link. The driver rechecks both at commit.
+    pub fn test_modeset(&self, mode: Mode) -> Result<(), RequestError> {
+        let (size, timing) = mode.words();
+        if request(self.port, TEST_MODESET, [self.id, size, timing, VERSION], 5)? != (0, 0) {
+            return Err(RequestError::Protocol);
+        }
+        Ok(())
+    }
+
+    /// The requesting display owner accepts a blank interval. A missing
+    /// acknowledgement pins both images, as for a direct page flip.
+    pub fn modeset_scanout(&self, mode: Mode) -> Result<PresentResult, RequestError> {
+        let (size, timing) = mode.words();
+        let reply = request(self.port, MODESET_SCANOUT, [self.id, size, timing, VERSION], 5)?;
+        Self::direct_result(reply)
+    }
+
     /// Present the entire image without copying. The caller must keep
     /// every CPU alias immutable until a subsequent result releases this
     /// point, or release() succeeds. Zero means no previous direct reader.
@@ -174,11 +245,41 @@ impl Image {
     /// since its previous latch, including repairs from other buffers.
     /// With no hint, the provider synchronizes the entire image.
     pub fn scanout_writes(&self, writes: &[Rect]) -> Result<PresentResult, RequestError> {
-        let (presented, released) = if writes.is_empty() {
-            request(self.port, SCANOUT, [self.id, 0, 0, 0], 2)?
+        Self::direct_result(self.submit_scanout(SCANOUT, writes)?)
+    }
+
+    /// Park outside a combined display/render service. The sleep is only
+    /// a hint. Even if the caller cannot park, always request proof of the
+    /// latch. Do not retry an uncertain queue request via SCANOUT.
+    pub fn scanout_with_wait(
+        &self, writes: &[Rect], park: impl FnOnce(Word),
+    ) -> Result<PresentResult, RequestError> {
+        if self.features & QUEUED_SCANOUT == 0 {
+            return self.scanout_writes(writes);
+        }
+        let (point, delay) = self.submit_scanout(QUEUE_SCANOUT, writes)?;
+        if point == 0 || delay > MAX_SCANOUT_WAIT_MS {
+            return Err(RequestError::Protocol);
+        }
+        if delay != 0 {
+            park(delay);
+        }
+        let result = request(self.port, WAIT_SCANOUT, [self.id, point, 0, 0], 3)?;
+        if result.0 != point {
+            return Err(RequestError::Protocol);
+        }
+        Self::direct_result(result)
+    }
+
+    fn submit_scanout(&self, code: Word, writes: &[Rect]) -> Result<(Word, Word), RequestError> {
+        if writes.is_empty() {
+            request(self.port, code, [self.id, 0, 0, 0], 2)
         } else {
-            self.submit(SCANOUT, writes)?
-        };
+            self.submit(code, writes)
+        }
+    }
+
+    fn direct_result((presented, released): (Word, Word)) -> Result<PresentResult, RequestError> {
         if presented == 0 || released >= presented {
             return Err(RequestError::Protocol);
         }

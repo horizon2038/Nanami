@@ -35,6 +35,7 @@ mod memory_staging;
 mod memory_transfer;
 mod mmio;
 mod device_views;
+mod dma_lease;
 mod process_policy;
 mod process_requests;
 mod spawn_cleanup;
@@ -139,7 +140,7 @@ const PROCESS_COPY_TEMP_BASE: usize = 0x6800_0000;
 const PROCESS_COPY_TEMP_WINDOW_SIZE: usize = 0x0100_0000;
 const PROCESS_ZERO_TEMP_BASE: usize = PROCESS_COPY_TEMP_BASE + PROCESS_COPY_TEMP_WINDOW_SIZE;
 // Input reads now stream through the process-copy mapping cache.
-// Preserve the legacy input-size limit without enlarging this static buffer:
+// Larger native executables use the paged ELF reader. Keep this buffer fixed:
 // extra backing inflates BSS and can exceed A9N's init-image load capacity.
 const PROCESS_SPAWN_MEMORY_MAX_BYTES: usize = PROCESS_COPY_TEMP_WINDOW_SIZE;
 #[cfg_attr(target_arch = "x86_64", link_section = ".alpha_staging")]
@@ -751,6 +752,21 @@ impl Alpha {
             }
             OS_REQUEST_MMIO_REQUEST => {
                 response_from_details_result(self.handle_mmio_request(request))
+            }
+            nanami_uapi::os::OS_REQUEST_DMA_LEASE => {
+                response_from_details_result(self.handle_dma_lease(request))
+            }
+            nanami_uapi::os::OS_REQUEST_RENDER_LEASE => {
+                response_from_details_result(self.handle_render_lease(request))
+            }
+            nanami_uapi::os::OS_REQUEST_DEVICE_PAGE_LEASE => {
+                response_from_details_result(self.handle_device_page_lease(request))
+            }
+            nanami_uapi::os::OS_REQUEST_DEVICE_PAGE_LEASES => {
+                match self.handle_device_page_leases(request) {
+                    Ok((address, count, result)) => (response_from_status_result(result).0, address, count),
+                    Err(error) => response_from_status_result(Err(error)),
+                }
             }
             nanami_uapi::os::OS_REQUEST_READONLY_DEVICE_VIEW => {
                 response_from_details_result(self.handle_readonly_device_view(request))

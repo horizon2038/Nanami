@@ -1,10 +1,12 @@
 //! Optional Vulkan path for ordered, clipped window layers. The renderer
 //! never receives a capability to a client window or the display canvas.
 use core::{cell::Cell, sync::atomic::Ordering};
-use nanami_client::{exec, gfx::honoka::composition as wire, timer};
+use nanami_client::{exec, gfx::honoka::composition as wire, gpu, timer};
 use nanami_runtime::{self as rt, ipc, RequestError, Word};
 
 const SEND: Word = 30;
+const GPU: Word = 31;
+const DRIVER_ARGS: &[u8] = b"alter\0--gpu-compositor\0";
 const PROGRAM: &[u8] = b"/bin/alter";
 const PREFIX: &[u8] = b"alter\0-g\0--honoka-compositor\0/alter/linux/bin/venus-server\0";
 const SUFFIX: &[u8] = b"\0--native\0";
@@ -15,6 +17,9 @@ pub struct Worker {
     timer: Word,
     address: Cell<Word>,
     staging: [Word; wire::PAGES],
+    renderer: Option<gpu::renderer::DeviceInfo>,
+    gpu: Option<Word>,
+    import: Cell<Word>,
     sequence: Cell<u64>,
     pixels: Cell<Word>,
     tiles: Cell<Word>,
@@ -93,20 +98,25 @@ impl Worker {
         base: Word,
         size: Word,
         timer: Word,
-        icd: &str,
+        renderer: &str,
     ) -> Result<Self, RequestError> {
         let offset = PROGRAM.len().next_multiple_of(8);
-        if !icd.starts_with('/') || icd.as_bytes().contains(&0) {
+        let direct = renderer == gpu::GPU_SERVICE;
+        let args = if direct {
+            [DRIVER_ARGS, &[], &[]]
+        } else if renderer.starts_with('/') && !renderer.as_bytes().contains(&0) {
+            [PREFIX, renderer.as_bytes(), SUFFIX]
+        } else {
             return Err(RequestError::InvalidArgument);
-        }
-        let launch = 24 + PREFIX.len() + icd.len() + SUFFIX.len();
+        };
+        let launch = 24 + args.iter().map(|s| s.len()).sum::<usize>();
         if base == 0 || size < offset + launch {
             return Err(RequestError::InvalidArgument);
         }
         let bytes = unsafe { core::slice::from_raw_parts_mut(base as *mut u8, offset + launch) };
         bytes[..PROGRAM.len()].copy_from_slice(PROGRAM);
         let mut cursor = offset + 24;
-        for arg in [PREFIX, icd.as_bytes(), SUFFIX] {
+        for arg in args {
             bytes[cursor..cursor + arg.len()].copy_from_slice(arg);
             cursor += arg.len();
         }
@@ -114,6 +124,12 @@ impl Worker {
         for (field, value) in bytes[offset..].chunks_exact_mut(8).zip([16, argc, 0]) {
             field.copy_from_slice(&value.to_le_bytes());
         }
+        let gpu = if direct {
+            rt::connect_service_by_name(gpu::GPU_SERVICE, GPU)?;
+            Some(ipc::process_slot_descriptor(GPU))
+        } else {
+            None
+        };
         let pid = exec::exec_spawn_path_arguments(exec, 0, PROGRAM.len(), offset, launch)?;
         Ok(Self {
             pid,
@@ -121,6 +137,9 @@ impl Worker {
             timer,
             address: Cell::new(0),
             staging: [0; wire::PAGES],
+            renderer: None,
+            gpu,
+            import: Cell::new(0),
             sequence: Cell::new(0),
             pixels: Cell::new(0),
             tiles: Cell::new(0),
@@ -154,14 +173,15 @@ impl Worker {
         self.arm(now, end)
     }
 
-    // Only our own native child can publish these addresses. It obtains
-    // them directly from Alpha, outside the Linux renderer's address space.
-    // Snapshot once before making the worker visible to composition.
+    // Only our own native child can register. A service-backed worker
+    // names the session. Obtain its pages directly from the GPU driver,
+    // ignoring any addresses in the worker mailbox.
     pub fn register(
         &mut self,
         owner: Word,
         version: Word,
         count: Word,
+        handle: Word,
     ) -> Result<(Word, Word), RequestError> {
         let base = self.address.get();
         if base == 0
@@ -169,20 +189,34 @@ impl Worker {
             || self.pid != owner
             || version != wire::VERSION
             || count > wire::PAGES
+            || (handle != 0) != self.gpu.is_some()
         {
             return Err(RequestError::InvalidArgument);
         }
         self.pid = 0;
-        let pages = self.snapshot(count);
-        if pages != wire::PAGES {
+        if let Some(port) = self.gpu {
+            if count != wire::PAGES {
+                self.disable(RequestError::Protocol);
+                return Err(RequestError::Protocol);
+            }
+            // The capability in GPU is installed by the service registry.
+            // The worker has transferred ownership of the staging span.
+            if let Err(error) =
+                unsafe { gpu::staging::import(port, handle, owner, &mut self.staging) }
+            {
+                self.disable(error);
+                return Err(error);
+            }
+            self.import.set(handle);
+        } else if self.snapshot(count) != wire::PAGES {
             self.disable(RequestError::Protocol);
             return Err(RequestError::Protocol);
         }
-        rt::println!(
-            "[honoka] Vulkan staging pages={} bytes={}",
-            count,
-            wire::BYTES
-        );
+        self.renderer = unsafe { &*(base as *const wire::Mailbox) }.renderer();
+        // Report the renderer only after authenticating the worker and
+        // accepting its pages. Logging in the child during startup raced
+        // Honoka's first frame and interleaved both records on SMP.
+        self.report_renderer();
         Ok((count, 0))
     }
 
@@ -263,8 +297,15 @@ impl Worker {
         header.stop.store(1, Ordering::Release);
         let _ = ipc::notification_notify(ipc::process_slot_descriptor(SEND));
         let _ = timer::timer_service_set_alarm_ticks(self.timer, wire::COMPLETE_SLOT, None);
-        for &page in self.staging.iter().take_while(|&&p| p != 0) {
-            let _ = rt::request_mapping_release(page, wire::PAGE);
+        if let Some(port) = self.gpu {
+            let handle = self.import.replace(0);
+            if handle != 0 {
+                let _ = gpu::staging::release(port, handle);
+            }
+        } else {
+            for &page in self.staging.iter().take_while(|&&p| p != 0) {
+                let _ = rt::request_mapping_release(page, wire::PAGE);
+            }
         }
         let _ = rt::request_mapping_release(base, wire::PAGE);
         rt::println!(
@@ -359,8 +400,21 @@ impl Worker {
         Ok(())
     }
 
+    fn report_renderer(&self) {
+        if let Some(info) = self.renderer {
+            rt::println!("[honoka.venus] Vulkan {}", info);
+        }
+        rt::println!("[honoka] Vulkan staging pages={} bytes={}", wire::PAGES, wire::BYTES);
+    }
+
     pub fn counters(&self) -> Option<(Word, Word)> {
-        (self.pid == 0 && self.address.get() != 0).then(|| (self.tiles.get(), self.pixels.get()))
+        if self.pid != 0 || self.address.get() == 0 {
+            return None;
+        }
+        if self.renderer.is_some() {
+            self.report_renderer();
+        }
+        Some((self.tiles.get(), self.pixels.get()))
     }
 
     // The expired tile has already been redrawn on the CPU. Only the
@@ -384,7 +438,9 @@ impl Worker {
             ) {
                 let _ = exec::exec_process_reap(self.exec, self.pid);
                 self.pid = 0;
-                self.snapshot(wire::PAGES);
+                if self.gpu.is_none() {
+                    self.snapshot(wire::PAGES);
+                }
                 self.disable(RequestError::Transport);
             } else {
                 let _ = self.check_registration_later();

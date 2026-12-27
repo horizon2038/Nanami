@@ -26,9 +26,18 @@ impl Drop for Memory {
 }
 #[derive(Default)]
 pub struct Fake {
+    pub diagnostics: BTreeMap<Word, (Word, Word)>,
     pub display_layout: Option<Layout>,
     pub display_owner: Word,
     pub direct: bool,
+    pub queue_delay: Option<Word>,
+    pub pending_plane: Option<Word>,
+    pub alternate: Option<provider::transaction::Mode>,
+    pub refresh: u32,
+    pub cursor_support: bool,
+    pub fail_cursor: bool,
+    pub cursor_updates: Vec<(Word, Word, u32, bool)>,
+    pub cursor_hides: usize,
     pub pipe: Option<u32>,
     pub frames_per_park: u32,
     pub scanout: Option<Word>,
@@ -109,7 +118,10 @@ impl Backend for Fake {
                     1
                 },
                 features: DAMAGE_TRACKING
+                    | if self.cursor_support { HARDWARE_CURSOR } else { 0 }
                     | if self.direct { DIRECT_SCANOUT } else { 0 }
+                    | if self.queue_delay.is_some() { QUEUED_SCANOUT } else { 0 }
+                    | if self.alternate.is_some() { MODESET | ATOMIC_COMMIT } else { 0 }
                     | if self.pipe.is_some() { VBLANK } else { 0 },
             },
             layout: self
@@ -120,6 +132,37 @@ impl Backend for Fake {
     }
     fn vblank_counter(&self) -> Result<u32, RequestError> {
         self.pipe.ok_or(RequestError::Unsupported)
+    }
+    fn refresh_millihz(&self) -> u32 {
+        self.refresh
+    }
+    fn alternate_mode(&self, ordinal: Word) -> Option<provider::transaction::Mode> {
+        self.alternate.filter(|_| ordinal == 1)
+    }
+    fn test_modeset(&self, _: Buffer, mode: provider::transaction::Mode) -> Result<(), RequestError> {
+        if Some(mode) != self.alternate {
+            return Err(RequestError::Unsupported);
+        }
+        Ok(())
+    }
+    fn modeset_scanout(&mut self, source: Buffer, mode: provider::transaction::Mode) -> Result<(), RequestError> {
+        self.test_modeset(source, mode)?;
+        self.scanout(source, &[])?;
+        self.refresh = mode.refresh_millihz;
+        self.alternate = None;
+        Ok(())
+    }
+    fn allocate_cursor(&mut self, owner: Word, layout: Layout) -> Result<provider::Allocation, RequestError> {
+        self.allocate(owner, layout)
+    }
+    fn update_cursor(&mut self, buffer: Buffer, x: Word, y: Word, upload: bool) -> Result<(), RequestError> {
+        let first = unsafe { *(buffer.allocation.local as *const u32) };
+        self.cursor_updates.push((x, y, first, upload));
+        if self.fail_work || self.fail_cursor { Err(RequestError::Protocol) } else { Ok(()) }
+    }
+    fn hide_cursor(&mut self, _: Buffer) -> Result<(), RequestError> {
+        self.cursor_hides += 1;
+        if self.fail_release { Err(RequestError::Transport) } else { Ok(()) }
     }
     fn allocate_scanout(&mut self, owner: Word, layout: Layout) -> Result<provider::Allocation, RequestError> {
         if self.no_scanout_memory {
@@ -142,6 +185,21 @@ impl Backend for Fake {
         }
         self.scanout_writes = writes.to_vec();
         self.scanout = Some(source.id);
+        self.scanout_address = source.allocation.local;
+        Ok(())
+    }
+    fn queue_scanout(&mut self, source: Buffer, writes: &[Rect]) -> Result<Word, RequestError> {
+        assert_eq!(self.pending_plane, None);
+        self.pending_plane = Some(source.id);
+        self.scanout_writes = writes.to_vec();
+        Ok(self.queue_delay.unwrap())
+    }
+    fn wait_scanout(&mut self, source: Buffer) -> Result<(), RequestError> {
+        assert_eq!(self.pending_plane, Some(source.id));
+        if self.fail_work {
+            return Err(RequestError::Transport);
+        }
+        self.scanout = self.pending_plane.take();
         self.scanout_address = source.allocation.local;
         Ok(())
     }
@@ -233,8 +291,9 @@ pub fn call(code: Word, args: [Word; 4], words: u8) -> Result<(Word, Word, Word)
     use nanami_uapi::gfx::display::transaction::*;
     let expected = match code {
         GET_DISPLAY_INFO | WAIT_VBLANK | ENUMERATE_MODES | GET_SUPPORTED_FORMATS | RELEASE_IMAGE | TEST_SCANOUT => 2,
-        SCANOUT => if args[1..] == [0; 3] { 2 } else { 5 },
-        IMPORT_IMAGE | TEST_COMMIT | COMMIT => 5,
+        SCANOUT | QUEUE_SCANOUT => if args[1..] == [0; 3] { 2 } else { 5 },
+        WAIT_SCANOUT => 3,
+        IMPORT_IMAGE | TEST_COMMIT | COMMIT | TEST_MODESET | MODESET_SCANOUT => 5,
         resource::GET_PROTOCOL_INFO | resource::OPEN_SESSION | resource::CLOSE_SESSION => 2,
         resource::QUERY_RESOURCE if args[2] == 0 => 3,
         resource::RELEASE_RESOURCE | resource::UNMAP_RESOURCE | resource::QUERY_SYNC => 3,
@@ -243,13 +302,21 @@ pub fn call(code: Word, args: [Word; 4], words: u8) -> Result<(Word, Word, Word)
         resource::CREATE_RESOURCE | resource::CREATE_SYNC | resource::MAP_RESOURCE
         | resource::IMPORT_RESOURCE | resource::QUERY_RESOURCE | resource::SIGNAL_SYNC | resource::CANCEL_WAIT | resource::CREATE_CHANNEL => 4,
         GET_INFO => 1,
-        CREATE | CREATE_SCANOUT | PRESENT => 4,
+        CREATE | CREATE_SCANOUT | CREATE_CURSOR | PRESENT => 4,
+        TEST_CURSOR | SET_CURSOR | MOVE_CURSOR => 3,
         DESTROY => 2,
-        FILL | COPY | PRESENT_BATCH => 5,
+        FILL | COPY | PRESENT_BATCH | venus::REQUEST => 5,
         _ => panic!("Unknown GPU operation"),
     };
     assert_eq!(words, expected);
     FAKE.with(|fake| fake.borrow_mut().calls.push((code, args, words)));
+    if code == venus::REQUEST {
+        assert_eq!(args[1..], [0; 3]);
+        return FAKE.with_borrow(|fake| match fake.diagnostics.get(&args[0]) {
+            Some(&(a, b)) => Ok((0, a, b)),
+            None => Ok((4, 0, 0)),
+        });
+    }
     let result = SERVICE.with(|service| {
         FAKE.with(|fake| {
             service.borrow_mut().request(

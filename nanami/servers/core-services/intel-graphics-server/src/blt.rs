@@ -8,7 +8,6 @@ use nanami_runtime::{RequestError, Word};
 use nanami_uapi::gpu::{Layout, Rect};
 const PAGE: Word = 4096;
 const MAX_COMMAND_DWORDS: usize = 64;
-const PAT_WB_LLC: u64 = 3 | (1 << 2);
 const BASE: Word = 0x22000;
 const FORCEWAKE: Word = 0xa188;
 const FORCEWAKE_ACK: Word = 0x130044;
@@ -22,46 +21,10 @@ const IDLE: u32 = 1 << 9;
 
 pub struct Engine {
     pub failed: bool,
+    retirement: Result<(), RequestError>,
     queue: Queue,
     retired_gt: bool,
 }
-fn pat(regs: &mut impl Registers, retired_gt: bool) -> Result<u64, RequestError> {
-    let low = regs.read(0x40e0);
-    let high = regs.read(0x40e4);
-    if low == u32::MAX || high == u32::MAX {
-        return Err(RequestError::Protocol);
-    }
-    let entries = low as u64 | ((high as u64) << 32);
-    for index in 0..8 {
-        if (entries >> (index * 8)) & 15 == PAT_WB_LLC {
-            // PPGTT PAT index: PAT bit 7, PCD bit 4, PWT bit 3.
-            return Ok(((index & 4) << 5) | ((index & 2) << 3) | ((index & 1) << 3));
-        }
-    }
-    if retired_gt {
-        // A full acknowledged firmware-GT retirement gives us ownership of
-        // every command context. Its reset/default PAT may be all WB (0x03).
-        // Reserve entry 7 for WB/LLC PPGTT leaves BEFORE submitting anything.
-        // This is not allowed on the path that merely borrows vacant GGTT
-        // entries: other inherited contexts could still use the same index.
-        let next = (high & 0x00ff_ffff) | ((PAT_WB_LLC as u32) << 24);
-        regs.write(0x40e4, next);
-        if regs.read(0x40e4) != next {
-            regs.write(0x40e4, high);
-            return Err(RequestError::Protocol);
-        }
-        nanami_runtime::println!(
-            "[intel-graphics] owned GT private PAT entry 7 initialized WB/LLC"
-        );
-        return Ok(0x98); // PAT=1, PCD=1, PWT=1: index 7
-    }
-    nanami_runtime::println!(
-        "[intel-graphics] BCS no WB/LLC policy in private PAT={:#x}",
-        entries
-    );
-    Err(RequestError::Unsupported)
-}
-
 fn reset_bcs(regs: &mut impl Registers, timer: Word) -> Result<(), RequestError> {
     let control = regs.read(BASE + 0x3c);
     if control == u32::MAX {
@@ -101,6 +64,38 @@ impl Engine {
         Self::initialize(regs, entries, timer, true)
     }
 
+    /// The prepared RCS owns forcewake and has installed the shared PAT.
+    /// All engines have already acknowledged GT reset. Set up the optional
+    /// blitter without taking a second wake client or touching global policy.
+    /// A failed allocation or pixel check costs only 2D acceleration. If a
+    /// submitted job cannot be retired, require a BCS-only reset before RCS.
+    pub fn alongside_render(
+        regs: &mut impl Registers,
+        entries: Word,
+        timer: Word,
+    ) -> Result<Option<Self>, RequestError> {
+        if regs.read(BASE + 0x3c) & 1 != 0
+            || regs.read(BASE + 0xd0) & 7 != 0
+            || regs.read(0x941c) != 0
+        {
+            return Err(RequestError::Protocol);
+        }
+        let mut engine = match Self::prepare(regs, entries, timer, false) {
+            Ok(engine) => engine,
+            Err(error) => {
+                nanami_runtime::println!("[intel-graphics] BCS unavailable: {}; leaving RCS enabled", error);
+                return Ok(None);
+            }
+        };
+        if engine.verify(regs).is_err() {
+            // A pixel mismatch after confirmed completion needs no
+            // reset. A timeout already attempted retirement in submit.
+            engine.retirement?;
+            return Ok(None);
+        }
+        Ok(Some(engine))
+    }
+
     fn initialize(
         regs: &mut impl Registers,
         entries: Word,
@@ -134,7 +129,12 @@ impl Engine {
             }
         }
         let mut engine = result?;
-        if let Err(error) = engine.self_test(regs) {
+        engine.verify(regs)?;
+        Ok(engine)
+    }
+
+    fn verify(&mut self, regs: &mut impl Registers) -> Result<(), RequestError> {
+        if let Err(error) = self.self_test(regs) {
             nanami_runtime::println!(
                 "[intel-graphics] BCS self-test failed: {}; retaining private engine DMA",
                 error
@@ -142,7 +142,7 @@ impl Engine {
             return Err(error);
         }
         nanami_runtime::println!("[intel-graphics] Gen9 BCS accelerated fill/copy/present ready");
-        Ok(engine)
+        Ok(())
     }
     fn prepare(
         regs: &mut impl Registers,
@@ -152,11 +152,15 @@ impl Engine {
     ) -> Result<Self, RequestError> {
         // reset_bcs acknowledged and retired the inherited context. MI_MODE's
         // idle indication need not be asserted on a reset/disabled streamer.
-        let policy = pat(regs, retired_gt)?;
+        let policy = crate::ppgtt::pat(regs, retired_gt)?;
         Ok(Self {
             failed: false,
+            retirement: Ok(()),
             retired_gt,
-            queue: Queue::new(regs, Streamer::Blitter, entries, timer, policy)?,
+            queue: Queue::new(
+                regs, entries, timer, policy, None,
+                &mut nanami_uapi::gpu::renderer::StartupFailure::Blitter,
+            )?,
         })
     }
     pub fn render_policy(&self, regs: &mut impl Registers) -> Result<u64, RequestError> {
@@ -170,7 +174,7 @@ impl Engine {
             }
         }
         // Never modify the PAT after submitting the first BCS context.
-        pat(regs, false)
+        crate::ppgtt::pat(regs, false)
     }
 
     fn submit(&mut self, regs: &mut impl Registers, command: &[u32]) -> Result<(), RequestError> {
@@ -188,11 +192,19 @@ impl Engine {
         let end = 5 + command.len();
         words[end..end + 4].copy_from_slice(&commands::flush(fence, self.queue.next_id(), false));
         let count = (end + 4 + 1) & !1;
-        let result = self.queue.submit(regs, &words[..count], || {});
-        if result.is_err() {
+        let mut posted = false;
+        let result = self.queue.submit(regs, &words[..count], || posted = true);
+        if result.is_err() && posted {
+            // A late write must not reach a scanout or client after
+            // the timeout. Never retry this operation or reuse its DMA,
+            // even if the engine-specific reset acknowledged.
             self.failed = true;
+            self.retirement = self.queue.stop_and_reset(regs);
+            nanami_runtime::println!(
+                "[intel-graphics] BCS timeout reset={:?}, DMA retained", self.retirement
+            );
         }
-        result
+        result.map(|_| ())
     }
     fn self_test(&mut self, regs: &mut impl Registers) -> Result<(), RequestError> {
         // Nonzero origins and padded rows expose pitch/coordinate mistakes;

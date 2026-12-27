@@ -6,6 +6,7 @@ extern crate self as nanami_runtime;
 
 use std::collections::VecDeque;
 use std::hint::black_box;
+pub use std::println;
 
 pub type Word = usize;
 #[derive(Debug)]

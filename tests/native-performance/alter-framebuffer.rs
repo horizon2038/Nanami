@@ -51,7 +51,7 @@ fn native_compositor_requires_an_exclusive_linux_graphics_session() {
     assert_eq!((worker.first_arg, worker.argc), (3, 1));
     assert!(parse(&[b"alter", b"--honoka-compositor", b"worker"]).is_err());
     assert!(parse(&[b"alter", b"-g", b"--honoka-compositor", b"freebsd", b"worker"]).is_err());
-    for flag in [b"--native-vulkan".as_slice(), b"--native-webgpu"] {
+    for flag in [b"--native-vulkan".as_slice(), b"--native-webgpu", b"--native-webgpu-service"] {
         assert!(parse(&[b"alter", b"-g", flag, b"--honoka-compositor", b"worker"]).is_err());
         assert!(parse(&[b"alter", b"-g", flag, b"--fb-size", b"640x480", b"worker"]).is_ok());
     }

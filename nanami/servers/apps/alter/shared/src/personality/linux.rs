@@ -42,6 +42,7 @@ mod statfs;
 mod sysv_shm;
 #[path = "linux/threads.rs"]
 mod threads;
+pub(crate) use threads::{start_thread, ThreadEntry};
 #[path = "linux/group_exit.rs"]
 mod group_exit;
 pub(crate) use group_exit::GroupExit;
@@ -112,6 +113,12 @@ mod guest_memory;
 mod guest_views;
 use guest_memory::*;
 
+pub(crate) fn read_guest_slice(
+    runtime: &Runtime, pid: Word, address: Word, bytes: &mut [u8],
+) -> Result<(), i32> {
+    copyin_bytes(runtime, pid, address, bytes)
+}
+
 pub(crate) fn write_guest_bytes(
     runtime: &Runtime, pid: Word, address: Word, bytes: &[u8],
 ) -> Result<(), i32> {
@@ -142,7 +149,7 @@ mod flock;
 #[path = "linux/record_lock.rs"]
 mod record_lock;
 #[path = "linux/futex.rs"]
-mod futex;
+pub(crate) mod futex;
 #[path = "linux/io_uring.rs"]
 mod io_uring;
 #[path = "linux/memfd.rs"]
@@ -190,6 +197,8 @@ mod proc_net;
 
 #[path = "linux/procfs.rs"]
 mod procfs;
+#[path = "linux/fdinfo.rs"]
+mod fdinfo;
 
 #[path = "linux/resolver.rs"]
 mod resolver;
@@ -216,6 +225,7 @@ mod truncate;
 
 #[path = "linux/graphics_session.rs"]
 mod graphics_session;
+pub(crate) use graphics_session::render_enabled;
 use graphics_session::*;
 
 #[path = "linux/framebuffer_info.rs"]

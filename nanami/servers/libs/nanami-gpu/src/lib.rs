@@ -4,6 +4,9 @@ use core::sync::atomic::{fence, Ordering};
 use nanami_runtime::{RequestError, Word};
 pub use nanami_uapi::gfx::display::transaction;
 pub use nanami_uapi::gpu::*;
+#[path = "endpoint.rs"]
+pub mod endpoint;
+pub mod render;
 #[path = "display.rs"]
 mod display;
 pub use display::Display;
@@ -31,9 +34,39 @@ pub trait Backend {
     fn display(&self) -> Result<Display, RequestError> {
         Err(RequestError::Unsupported)
     }
+    /// Active timing only. EDID preferences do not establish a live rate.
+    fn refresh_millihz(&self) -> u32 {
+        0
+    }
+    /// Mode zero is the active layout. Only advertise transitions that
+    /// can be committed together with a complete primary scanout.
+    fn alternate_mode(&self, _ordinal: Word) -> Option<transaction::Mode> {
+        None
+    }
+    fn test_modeset(&self, _source: Buffer, _mode: transaction::Mode) -> Result<(), RequestError> {
+        Err(RequestError::Unsupported)
+    }
+    fn modeset_scanout(&mut self, _source: Buffer, _mode: transaction::Mode) -> Result<(), RequestError> {
+        Err(RequestError::Unsupported)
+    }
     /// Sample a free-running physical pipe. Never synthesize a tick
     /// from a completed transaction or a timer.
     fn vblank_counter(&self) -> Result<u32, RequestError> {
+        Err(RequestError::Unsupported)
+    }
+    fn allocate_cursor(&mut self, _owner: Word, _layout: Layout) -> Result<Allocation, RequestError> {
+        Err(RequestError::Unsupported)
+    }
+    fn update_cursor(
+        &mut self,
+        _buffer: Buffer,
+        _x: Word,
+        _y: Word,
+        _upload: bool,
+    ) -> Result<(), RequestError> {
+        Err(RequestError::Unsupported)
+    }
+    fn hide_cursor(&mut self, _buffer: Buffer) -> Result<(), RequestError> {
         Err(RequestError::Unsupported)
     }
     fn supported(&self) -> Word {
@@ -83,6 +116,12 @@ pub trait Backend {
     fn scanout(&mut self, _source: Buffer, _writes: &[Rect]) -> Result<(), RequestError> {
         Err(RequestError::Unsupported)
     }
+    fn queue_scanout(&mut self, _source: Buffer, _writes: &[Rect]) -> Result<Word, RequestError> {
+        Err(RequestError::Unsupported)
+    }
+    fn wait_scanout(&mut self, _source: Buffer) -> Result<(), RequestError> {
+        Err(RequestError::Unsupported)
+    }
     fn detach_scanout(&mut self, _source: Buffer) -> Result<(), RequestError> {
         Err(RequestError::Unsupported)
     }
@@ -124,6 +163,7 @@ pub fn cpu_copy(source: Buffer, destination: Buffer, from: Rect, x: Word, y: Wor
 struct Slot {
     buffer: Buffer,
     image: Option<Word>,
+    cursor: bool,
     closed: bool,
 }
 
@@ -133,6 +173,11 @@ pub struct Service {
     presented: Word,
     // Allocation id and presentation point on the primary plane.
     front: Option<(Word, Word)>,
+    // Slot and reserved point. Its image name stays pinned until wait or
+    // explicit retirement of either of the two possible display readers.
+    queued: Option<(usize, Word)>,
+    // Keep the plane pinned through a failed activation or hide.
+    cursor: Option<(Word, bool)>,
     next_id: Word,
     bytes: Word,
 }
@@ -144,6 +189,8 @@ impl Default for Service {
             next_id: 1,
             presented: 0,
             front: None,
+            queued: None,
+            cursor: None,
             bytes: 0,
         }
     }
@@ -155,6 +202,14 @@ impl Service {
     }
 
     fn buffer_index(&self, owner: Word, id: Word) -> Result<usize, RequestError> {
+        let index = self.slot_index(owner, id)?;
+        if self.buffers[index].unwrap().cursor {
+            return Err(RequestError::InvalidArgument);
+        }
+        Ok(index)
+    }
+
+    fn slot_index(&self, owner: Word, id: Word) -> Result<usize, RequestError> {
         let index = self
             .buffers
             .iter()
@@ -170,6 +225,11 @@ impl Service {
 
     fn retire(&mut self, index: usize, backend: &mut impl Backend) -> Result<(), RequestError> {
         self.detach_front(index, backend)?;
+        let buffer = self.buffers[index].unwrap().buffer;
+        if self.cursor.is_some_and(|(id, _)| id == buffer.id) {
+            backend.hide_cursor(buffer)?;
+            self.cursor = None;
+        }
         // Invalidate both names first. Uncertain backing stays charged.
         let buffer = self.buffers[index].take().unwrap().buffer;
         backend.release(buffer)?;
@@ -180,7 +240,7 @@ impl Service {
     pub fn handles(code: Word) -> bool {
         (GET_INFO..=PRESENT_BATCH).contains(&code)
             || (resource::GET_PROTOCOL_INFO..=resource::CREATE_MAPPED_IMAGE).contains(&code)
-            || (transaction::GET_DISPLAY_INFO..=transaction::CREATE_SCANOUT).contains(&code)
+            || (transaction::GET_DISPLAY_INFO..=transaction::WAIT_SCANOUT).contains(&code)
     }
     pub fn request(
         &mut self,
@@ -192,7 +252,7 @@ impl Service {
         if owner == 0 {
             return Err(RequestError::InvalidArgument);
         }
-        if self.front.is_some()
+        if (self.front.is_some() || self.queued.is_some())
             && matches!(
                 code,
                 PRESENT | PRESENT_BATCH | transaction::COMMIT | transaction::TEST_COMMIT
@@ -204,7 +264,8 @@ impl Service {
             resource::GET_PROTOCOL_INFO..=resource::CREATE_MAPPED_IMAGE => {
                 self.resources.request(owner, code, args, backend)
             }
-            transaction::GET_DISPLAY_INFO..=transaction::SCANOUT => {
+            transaction::GET_DISPLAY_INFO..=transaction::SCANOUT
+            | transaction::TEST_CURSOR..=transaction::WAIT_SCANOUT => {
                 self.display_request(owner, code, args, backend)
             }
             GET_INFO => {
@@ -217,13 +278,22 @@ impl Service {
                 }
                 .words())
             }
-            CREATE | transaction::CREATE_SCANOUT => {
-                if args[2] != FORMAT_XRGB8888 || args[3] != 0 {
+            CREATE | transaction::CREATE_SCANOUT | transaction::CREATE_CURSOR => {
+                let cursor = code == transaction::CREATE_CURSOR;
+                let format = if cursor { transaction::ARGB8888 as Word } else { FORMAT_XRGB8888 };
+                if args[2] != format || args[3] != 0 {
                     return Err(RequestError::Unsupported);
                 }
                 let layout = Layout::new(args[0] & 0xffff_ffff, args[0] >> 32, args[1])
                     .ok_or(RequestError::InvalidArgument)?;
-                if code == transaction::CREATE_SCANOUT {
+                if cursor {
+                    let display = backend.display()?;
+                    display.check_cursor(owner)?;
+                    let side = transaction::CURSOR_SIDE;
+                    if args[1] != side * 4 || layout.width != side || layout.height != side {
+                        return Err(RequestError::InvalidArgument);
+                    }
+                } else if code == transaction::CREATE_SCANOUT {
                     let display = backend.display()?;
                     if display.info.features & transaction::DIRECT_SCANOUT == 0 {
                         return Err(RequestError::Unsupported);
@@ -258,7 +328,9 @@ impl Service {
                 if layout.bytes > MAX_TOTAL_BYTES - self.bytes || self.next_id == Word::MAX {
                     return Err(RequestError::Unsupported);
                 }
-                let allocation = if code == transaction::CREATE_SCANOUT {
+                let allocation = if cursor {
+                    backend.allocate_cursor(owner, layout)?
+                } else if code == transaction::CREATE_SCANOUT {
                     backend.allocate_scanout(owner, layout)?
                 } else {
                     backend.allocate(owner, layout)?
@@ -273,6 +345,7 @@ impl Service {
                         allocation,
                     },
                     image: None,
+                    cursor,
                     closed: false,
                 });
                 self.bytes += layout.bytes;
@@ -282,7 +355,7 @@ impl Service {
                 if args[1..] != [0; 3] {
                     return Err(RequestError::InvalidArgument);
                 }
-                let index = self.buffer_index(owner, args[0])?;
+                let index = self.slot_index(owner, args[0])?;
                 let slot = self.buffers[index].as_mut().unwrap();
                 if slot.image.is_some() {
                     slot.closed = true;

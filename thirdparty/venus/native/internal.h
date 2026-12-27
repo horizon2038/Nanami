@@ -2,6 +2,17 @@
 #include "nanami_venus.h"
 #include "vn_cs.h"
 
+// The renderer can export the coherent staging allocation to map it
+// into the guest. Query precisely the usage used in vkCreateBuffer.
+enum {
+    NN_STAGING_USAGE = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                       VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+};
+struct staging_memory {
+    VkExternalMemoryHandleTypeFlags handles;
+    bool dedicated;
+};
+
 static inline size_t nn_strlen(const char *s) {
     const char *end = s;
     while (*end) ++end;
@@ -42,6 +53,7 @@ extern int nn_venus_control(struct connection *, const uint32_t *, size_t);
 extern size_t nn_venus_ring_bytes(void);
 extern int nn_venus_protocol_extension(struct connection *, uint32_t);
 extern int nn_venus_indirect(struct connection *, const uint32_t *, size_t, size_t, size_t *);
+enum ring_action { WAIT_WORKER, NOTIFY_IDLE, ALREADY_ACTIVE };
 extern int nn_venus_publish(struct connection *, const uint32_t *, size_t, uint32_t *);
 extern int nn_venus_read(struct connection *, uint32_t, uint32_t *, size_t);
 
@@ -90,13 +102,24 @@ static bool execute(struct stream *s, VkCommandTypeEXT operation, size_t bytes) 
         }
         vn_encode_vkExecuteCommandStreamsMESA(enc, 0, 1, &indirect, NULL, 0, NULL, 0);
     }
-    if (s->enc.failed || nn_venus_publish(s->connection, s->command, s->enc.bytes, &seqno))
+    if (s->enc.failed) return false;
+    // A worker uses a context fence. The native GPU path acquires the
+    // shared head and needs a control packet only to wake an idle ring.
+    switch (nn_venus_publish(s->connection, s->command, s->enc.bytes, &seqno)) {
+    case WAIT_WORKER:
+        vn_encode_vkWaitRingSeqnoMESA(begin(s, false), 0, s->ring, seqno);
+        if (!control(s)) return false;
+        break;
+    case NOTIFY_IDLE:
+        vn_encode_vkNotifyRingMESA(begin(s, false), 0, s->ring, seqno, 0);
+        if (!control(s)) return false;
+        break;
+    case ALREADY_ACTIVE:
+        break;
+    default:
         return false;
-    // WaitRingSeqno wakes an idle renderer. The separate context fence
-    // orders the reply page before the native process snapshots it.
-    vn_encode_vkWaitRingSeqnoMESA(begin(s, false), 0, s->ring, seqno);
-    if (!control(s) || nn_venus_read(s->connection, seqno, s->snapshot, bytes))
-        return false;
+    }
+    if (nn_venus_read(s->connection, seqno, s->snapshot, bytes)) return false;
     s->dec = (struct vn_cs_decoder){(const uint8_t *)s->snapshot, bytes, false};
     return !bytes || s->snapshot[0] == (uint32_t)operation;
 }

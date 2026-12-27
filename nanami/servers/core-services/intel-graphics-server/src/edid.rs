@@ -1,8 +1,12 @@
-//! Bounded EDID 1.x/CTA detailed-timing parsing. No hardware mode is changed.
+//! Bounded EDID 1.x/CTA parsing. No hardware mode is changed.
+#[path = "edid/cta.rs"]
+mod cta;
 use nanami_client::gfx::display::*;
 use nanami_runtime::RequestError;
 pub const BLOCK_BYTES: usize = 128;
-const MAX_TIMINGS: usize = 16;
+// Four base DTDs, up to six extension DTDs and each distinct VIC timing.
+const MAX_TIMINGS: usize = 4 + 6 + cta::UNIQUE_TIMINGS;
+const _: () = assert!(MAX_TIMINGS <= u128::BITS as usize);
 
 pub struct Edid {
     pub bytes: [u8; EDID_MAX_BYTES],
@@ -10,6 +14,9 @@ pub struct Edid {
     pub timings: [Timing; MAX_TIMINGS],
     pub timing_count: usize,
     pub truncated: bool,
+    // Stereo and borders aren't represented by the public Timing fields.
+    // Keep them visible in the EDID inventory, but never arm them as 2D.
+    programmable: u128,
 }
 impl Default for Edid {
     fn default() -> Self {
@@ -19,6 +26,7 @@ impl Default for Edid {
             timings: [Timing::default(); MAX_TIMINGS],
             timing_count: 0,
             truncated: false,
+            programmable: 0,
         }
     }
 }
@@ -32,6 +40,15 @@ pub fn base_extensions(block: &[u8]) -> Result<u8, RequestError> {
     Ok(block[126])
 }
 impl Edid {
+    pub fn progressive_rgb(&self) -> impl Iterator<Item = Timing> + '_ {
+        self.timings[..self.timing_count]
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &timing)| {
+                (self.programmable & (1 << i) != 0 && self.bytes[20] & 0x80 != 0).then_some(timing)
+            })
+    }
+
     pub fn parse(bytes: &[u8]) -> Result<Self, RequestError> {
         if !matches!(bytes.len(), 128 | 256) {
             return Err(RequestError::Protocol);
@@ -58,6 +75,11 @@ impl Edid {
                 for descriptor in extension[start..127].chunks_exact(18) {
                     result.add_timing(descriptor, false);
                 }
+                // Keep the existing detailed mode ordinals and prefer the
+                // base descriptor when a video block repeats its timing.
+                if extension[1] >= 3 {
+                    cta::add_video_modes(&mut result, &extension[4..start]);
+                }
             }
         }
         Ok(result)
@@ -69,17 +91,27 @@ impl Edid {
         if preferred {
             timing.flags |= MODE_PREFERRED;
         }
-        for existing in &mut self.timings[..self.timing_count] {
+        let programmable = bytes[15] == 0 && bytes[16] == 0 && bytes[17] & 0x61 == 0;
+        self.insert(timing, programmable);
+    }
+    fn insert(&mut self, timing: Timing, programmable: bool) {
+        for (i, existing) in self.timings[..self.timing_count].iter_mut().enumerate() {
             let mut comparable = *existing;
             comparable.flags &= !MODE_PREFERRED;
             let mut candidate = timing;
             candidate.flags &= !MODE_PREFERRED;
             if comparable == candidate {
                 existing.flags |= timing.flags & MODE_PREFERRED;
+                if programmable {
+                    self.programmable |= 1 << i;
+                }
                 return;
             }
         }
         if self.timing_count < self.timings.len() {
+            if programmable {
+                self.programmable |= 1 << self.timing_count;
+            }
             self.timings[self.timing_count] = timing;
             self.timing_count += 1;
         }

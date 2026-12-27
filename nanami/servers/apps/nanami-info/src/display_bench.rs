@@ -8,7 +8,7 @@ const SAMPLES: Word = 16;
 const SIDE: Word = 256;
 const SLOT_DELAY_NOTIFICATION: Word = 26;
 
-fn measure(
+fn mean_ns(
     clock: &mut MonotonicReader,
     timer: Word,
     mut operation: impl FnMut(u32) -> Result<(), RequestError>,
@@ -24,7 +24,16 @@ fn measure(
     if hz == 0 || hz != end_hz || end < start {
         return Err(RequestError::Protocol);
     }
-    Ok(((end - start) as u128 * 1_000_000 / hz as u128 / SAMPLES as u128) as Word)
+    Word::try_from((end - start) as u128 * 1_000_000_000 / hz as u128 / SAMPLES as u128)
+        .map_err(|_| RequestError::Protocol)
+}
+
+fn measure(
+    clock: &mut MonotonicReader,
+    timer: Word,
+    operation: impl FnMut(u32) -> Result<(), RequestError>,
+) -> Result<Word, RequestError> {
+    Ok(mean_ns(clock, timer, operation)? / 1000)
 }
 
 pub fn run(port: Word, timer: Word, text: &mut impl Write) -> Result<(), RequestError> {
@@ -48,24 +57,24 @@ pub fn run(port: Word, timer: Word, text: &mut impl Write) -> Result<(), Request
             "timer RPC (overhead included)"
         }
     );
-    let rpc = measure(&mut clock, timer, |_| gpu::info(port).map(|_| ()))?;
-    let _ = writeln!(text, "  GET_INFO API: {} us/op", rpc);
-    let sleep = measure(&mut clock, timer, |_| {
+    let rpc = mean_ns(&mut clock, timer, |_| gpu::info(port).map(|_| ()))?;
+    let _ = writeln!(text, "  GET_INFO API: {} us/op", rpc / 1000);
+    let sleep = mean_ns(&mut clock, timer, |_| {
         nanami_client::timer::timer_service_sleep_milliseconds(timer, 1)
     })?;
-    let _ = writeln!(text, "  1ms timer sleep: {} us/op", sleep);
+    let _ = writeln!(text, "  1ms timer sleep: {} us/op", sleep / 1000);
     nanami_runtime::request_notification_port_create(
         SLOT_DELAY_NOTIFICATION,
         nanami_client::timer::TIMER_NOTIFICATION_IDENTIFIER_BIT,
     )?;
-    let sleep = measure(&mut clock, timer, |_| {
+    let private = mean_ns(&mut clock, timer, |_| {
         nanami_client::timer::timer_service_sleep_on_notification_milliseconds(
             timer,
             1,
             SLOT_DELAY_NOTIFICATION,
         )
     })?;
-    let _ = writeln!(text, "  1ms private timer sleep: {} us/op", sleep);
+    let _ = writeln!(text, "  1ms private timer sleep: {} us/op", private / 1000);
     let layout = gpu::Layout::new(SIDE, SIDE, 0).ok_or(RequestError::Protocol)?;
     let surface = gpu::create(port, layout, info.accelerated)?;
     // Only this command owns/writes this private surface. No GPU work is in
@@ -125,7 +134,14 @@ pub fn run(port: Word, timer: Word, text: &mut impl Write) -> Result<(), Request
         Ok(())
     })();
     match result {
-        Ok(()) => gpu::destroy(&surface),
+        Ok(()) => {
+            gpu::destroy(&surface)?;
+            nanami_runtime::println!(
+                "[display.bench] samples={} local-clock={} info-ns={} sleep-ns={} private-ns={}",
+                SAMPLES, clock.uses_local_counter(), rpc, sleep, private
+            );
+            Ok(())
+        }
         Err(error) => {
             // A transport/device error can leave work in flight. Do not free
             // or inspect possibly active backing as though it completed.

@@ -2,6 +2,7 @@
 //! Coverage is evaluated at compile time, never in the pointer motion hot path.
 use super::{Framebuffer, Rect};
 use crate::constants::{CURSOR_HEIGHT, CURSOR_WIDTH};
+use nanami_client::gpu::display;
 
 const OUTER: [(i32, i32); 7] = [
     (0, 0),
@@ -77,6 +78,71 @@ const fn mask() -> [[(u8, u8); CURSOR_WIDTH as usize]; CURSOR_HEIGHT as usize] {
 // Coverage and fill/outline mix are both fixed for every drawing operation.
 const MASK: [[(u8, u8); CURSOR_WIDTH as usize]; CURSOR_HEIGHT as usize] = mask();
 
+fn mix(fill: u32, outline: u32, ratio: u8) -> u32 {
+    let ratio = u32::from(ratio);
+    let mut color = 0;
+    for shift in [0, 8, 16] {
+        let a = (fill >> shift) & 255;
+        let b = (outline >> shift) & 255;
+        color |= ((a * ratio + b * (255 - ratio) + 127) / 255) << shift;
+    }
+    color
+}
+
+// ARGB8888 with premultiplied alpha. The transparent area of the
+// fixed-size plane must stay transparent, including the row padding.
+fn sprite(x: usize, y: usize, fill: u32, outline: u32) -> u32 {
+    let Some(&(alpha, ratio)) = MASK.get(y).and_then(|row| row.get(x)) else {
+        return 0;
+    };
+    let color = mix(fill, outline, ratio);
+    (u32::from(alpha) << 24) | mix(color, 0, alpha)
+}
+
+pub(crate) enum CursorPlane {
+    Composited,
+    Pending,
+    Active(display::Cursor),
+}
+
+impl CursorPlane {
+    pub fn new(fb: &Framebuffer) -> Self {
+        if fb.image.as_ref().is_some_and(|i| i.features & display::HARDWARE_CURSOR != 0) {
+            Self::Pending
+        } else {
+            Self::Composited
+        }
+    }
+
+    pub fn show(&mut self, fb: &Framebuffer, x: i32, y: i32, fill: u32, outline: u32) {
+        match display::Cursor::show(fb.display_port, x as u32, y as u32, |col, row| {
+            sprite(col, row, fill, outline)
+        }) {
+            Ok(cursor) => {
+                nanami_runtime::println!("[honoka] display cursor enabled x={} y={}", x, y);
+                *self = Self::Active(cursor);
+            }
+            Err(error) => {
+                nanami_runtime::println!("[honoka] display cursor unavailable: {:?}", error);
+                *self = Self::Composited;
+            }
+        }
+    }
+
+    pub fn move_to(&mut self, x: i32, y: i32) {
+        if let Self::Active(cursor) = self {
+            if let Err(error) = cursor.move_to(x as u32, y as u32) {
+                nanami_runtime::println!("[honoka] cursor move failed: {:?}", error);
+                if let Self::Active(cursor) = core::mem::replace(self, Self::Composited) {
+                    if let Err(error) = cursor.hide() {
+                        nanami_runtime::println!("[honoka] cursor retirement failed: {:?}", error);
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn draw(fb: &Framebuffer, x: i32, y: i32, fill: u32, outline: u32, clip: Rect) {
     for (row, samples) in MASK.iter().enumerate() {
         for (column, &(outer, ratio)) in samples.iter().enumerate() {
@@ -92,14 +158,7 @@ pub(super) fn draw(fb: &Framebuffer, x: i32, y: i32, fill: u32, outline: u32, cl
             }
             // Mix the outline/fill first, then composite once over the restored
             // background. Repainting a clipped region cannot darken old edges.
-            let ratio = ratio as u32;
-            let mut color = 0;
-            for shift in [0, 8, 16] {
-                let a = (fill >> shift) & 255;
-                let b = (outline >> shift) & 255;
-                color |= ((a * ratio + b * (255 - ratio) + 127) / 255) << shift;
-            }
-            fb.blend_pixel(px, py, color, outer);
+            fb.blend_pixel(px, py, mix(fill, outline, ratio), outer);
         }
     }
 }

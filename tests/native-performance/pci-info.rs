@@ -17,6 +17,23 @@ mod output;
 #[path = "../../nanami/servers/uapi/src/pci.rs"]
 pub mod pci;
 
+#[test]
+fn display_remapping_is_distinct_from_an_unavailable_pci_query() {
+    let mut text = String::new();
+    listing::write_remapping(&mut text, Some(pci::Remapping::Unit {
+        translation: true,
+        protected_memory: false,
+        interrupts: true,
+    })).unwrap();
+    assert_eq!(text, "  DMA translation=true protected=false interrupt-remapping=true\n");
+    text.clear();
+    listing::write_remapping(&mut text, Some(pci::Remapping::NotReported)).unwrap();
+    assert!(text.contains("No DMA remapping unit reported"));
+    text.clear();
+    listing::write_remapping(&mut text, None).unwrap();
+    assert!(text.contains("status unknown"));
+}
+
 struct Terminal {
     environment: Option<&'static [u8]>,
     shared: Box<[u8; 4096]>,

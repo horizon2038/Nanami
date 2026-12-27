@@ -93,7 +93,9 @@ static void compare_readback(void) {
     glGenBuffers(1, &shared);
     glBindBuffer(GL_PIXEL_PACK_BUFFER, shared);
     GLbitfield flags = GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
-    glBufferStorage(GL_PIXEL_PACK_BUFFER, DEPTH * sizeof(pixels), NULL, flags);
+    PFNGLBUFFERSTORAGEPROC store = (PFNGLBUFFERSTORAGEPROC)eglGetProcAddress("glBufferStorage");
+    check(store != NULL, "glBufferStorage");
+    store(GL_PIXEL_PACK_BUFFER, DEPTH * sizeof(pixels), NULL, flags);
     const uint32_t *mapping = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, DEPTH * sizeof(pixels), flags);
     check(mapping != NULL, "persistent map");
     measure_readback(NULL, 0, DEPTH);

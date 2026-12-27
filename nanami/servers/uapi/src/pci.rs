@@ -8,6 +8,9 @@ pub const PCI_REQUEST_ENUMERATE: Word = 0xd103;
 pub const PCI_REQUEST_PROBE_BAR: Word = 0xd104;
 /// (inventory ordinal, name field, byte offset) -> (total bytes, LE byte chunk).
 pub const PCI_REQUEST_NAME: Word = 0xd105;
+/// Current firmware DMA and interrupt remapping status for an enumerated
+/// function. This query neither creates a DMA mapping nor transfers control.
+pub const PCI_REQUEST_REMAPPING: Word = 0xd106;
 pub const PCI_NAME_VENDOR: Word = 0;
 pub const PCI_NAME_DEVICE: Word = 1;
 pub const PCI_NAME_CLASS: Word = 2;
@@ -18,6 +21,47 @@ pub const PCI_NAME_BUFFER_BYTES: usize = 512;
 pub const PCI_ENUM_END: Word = Word::MAX;
 pub const PCI_BAR_IO: Word = 1;
 pub const PCI_BAR_PREFETCHABLE: Word = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Remapping {
+    NotReported,
+    Unit {
+        translation: bool,
+        protected_memory: bool,
+        interrupts: bool,
+    },
+}
+
+impl Remapping {
+    pub fn encode(self) -> Word {
+        match self {
+            Self::NotReported => 0,
+            Self::Unit { translation, protected_memory, interrupts } => {
+                8 | translation as Word | (protected_memory as Word) << 1 | (interrupts as Word) << 2
+            }
+        }
+    }
+
+    pub fn decode(word: Word) -> Option<Self> {
+        match word {
+            0 => Some(Self::NotReported),
+            8..=15 => Some(Self::Unit {
+                translation: word & 1 != 0,
+                protected_memory: word & 2 != 0,
+                interrupts: word & 4 != 0,
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn allows_physical_dma(self) -> bool {
+        !matches!(self, Self::Unit { translation: true, .. } | Self::Unit { protected_memory: true, .. })
+    }
+
+    pub fn allows_direct_msi(self) -> bool {
+        !matches!(self, Self::Unit { interrupts: true, .. })
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Address {

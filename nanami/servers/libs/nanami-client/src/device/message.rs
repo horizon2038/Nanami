@@ -50,6 +50,20 @@ impl<const NOTIFICATION: Word, const INTERRUPT: Word> Receiver<NOTIFICATION, INT
         self.wait_until(timer, |delivered| delivered).map(|_| ())
     }
 
+    /// A service may also receive this queue's interrupts while it is
+    /// waiting for IPC. An unrelated alarm never acknowledges an IRQ.
+    pub fn notification(&self) -> Word {
+        ipc::process_slot_descriptor(NOTIFICATION)
+    }
+
+    pub fn acknowledge(&self, badges: Word) -> Result<bool, RequestError> {
+        if badges & self.badge == 0 {
+            return Ok(false);
+        }
+        ipc::interrupt_ack(ipc::process_slot_descriptor(INTERRUPT))?;
+        Ok(true)
+    }
+
     fn wait_until(
         &mut self,
         timer: Word,
@@ -77,9 +91,8 @@ impl<const NOTIFICATION: Word, const INTERRUPT: Word> Receiver<NOTIFICATION, INT
                     break;
                 }
             }
-            let badges = ipc::notification_wait(ipc::process_slot_descriptor(NOTIFICATION))?;
-            if badges & self.badge != 0 {
-                ipc::interrupt_ack(ipc::process_slot_descriptor(INTERRUPT))?;
+            let badges = ipc::notification_wait(self.notification())?;
+            if self.acknowledge(badges)? {
                 interrupted = true;
             }
             now = self.clock.sample(timer)?.0;

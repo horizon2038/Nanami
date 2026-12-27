@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[features]
+profile = []
+
 [[bin]]
 name = "webgpu-check"
 path = "../../tests/graphics/webgpu/src/main.rs"

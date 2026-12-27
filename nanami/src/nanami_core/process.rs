@@ -1283,6 +1283,18 @@ impl ProcessManager {
         self.physical_allocations.count(allocation)
     }
 
+    /// A renderer's private DMA grant was a single extent at allocation.
+    /// Convert its ledger once, while uniquely held, so partial guest VMAs
+    /// and the original frame caps all retain the same physical pages.
+    pub fn split_dma_references(&mut self, pid: usize, allocation: ProcessPhysicalAllocation)
+        -> Result<(), CapabilityError> {
+        if !allocation.owns_frame_cap || self.memory_owner_pid(pid) != pid {
+            return Err(CapabilityError::PermissionDenied);
+        }
+        self.physical_allocations.split_unique_extent(pid, allocation)
+            .map_err(|_| CapabilityError::IllegalOperation)
+    }
+
     /// Commit a copied private page without another search or refcount gap.
     pub fn replace_private_backing(
         &mut self,

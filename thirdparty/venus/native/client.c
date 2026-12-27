@@ -55,8 +55,9 @@ static int enumerate(struct stream *s, VkDeviceSize bytes, nn_venus_application 
         .instance = instance, .physical = physical, .version = version,
         .properties = &properties.properties, .memory = &memory, .capacity = bytes,
     };
-    int status = inspect_device(s, physical, &properties, &memory, &session.info)
-               ? with_device(s, &session, app_fn, data) : 7;
+    struct staging_memory staging = {0};
+    int status = inspect_device(s, physical, &properties, &memory, &session.info, &staging)
+               ? with_device(s, &session, staging, app_fn, data) : 7;
     vn_encode_vkDestroyInstance(begin(s,false), 0, instance, NULL);
     return execute(s, VK_COMMAND_TYPE_vkDestroyInstance_EXT, 0) ? status : 9;
 }

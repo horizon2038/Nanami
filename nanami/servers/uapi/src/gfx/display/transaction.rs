@@ -18,14 +18,40 @@ pub const WAIT_VBLANK: Word = 0x5017;
 pub const TEST_SCANOUT: Word = 0x5018;
 pub const SCANOUT: Word = 0x5019;
 pub const CREATE_SCANOUT: Word = 0x501a;
+/// Optional fixed-size ARGB plane. Only the current primary owner may
+/// allocate it. A successful SET latches the image at its top-left
+/// hotspot. MOVE changes only the position. DESTROY hides and retires it.
+pub const CREATE_CURSOR: Word = 0x501b;
+pub const TEST_CURSOR: Word = 0x501c;
+pub const SET_CURSOR: Word = 0x501d;
+pub const MOVE_CURSOR: Word = 0x501e;
+pub const CURSOR_SIDE: Word = 64;
+/// Optional atomic transition of timing and one complete primary image.
+/// [imported image, Mode size, Mode timing, VERSION]. Requires a current
+/// scanout lease. The link can blank during this explicit mode change.
+pub const TEST_MODESET: Word = 0x501f;
+pub const MODESET_SCANOUT: Word = 0x5020;
+/// Same arguments as SCANOUT. Returns a reservation and an advisory
+/// client sleep in milliseconds. Neither plane is released by this call.
+pub const QUEUE_SCANOUT: Word = 0x5021;
+/// [image, reservation, 0, 0]. Only a confirmed latch returns the new
+/// presentation point and the old release point, exactly as for SCANOUT.
+pub const WAIT_SCANOUT: Word = 0x5022;
+pub const MAX_SCANOUT_WAIT_MS: Word = 200;
 
 pub const FRAMEBUFFER: u8 = 1;
 pub const NATIVE: u8 = 2;
 pub const VIRTUAL: u8 = 3;
+pub const MODESET: u64 = 1 << 0;
 pub const PAGE_FLIP: u64 = 1 << 1;
+pub const ATOMIC_COMMIT: u64 = 1 << 2;
 pub const VBLANK: u64 = 1 << 3;
 pub const DIRECT_SCANOUT: u64 = 1 << 4;
+pub const HARDWARE_CURSOR: u64 = 1 << 5;
 pub const DAMAGE_TRACKING: u64 = 1 << 6;
+/// One pending direct flip. The provider can serve other clients while
+/// the compositor waits outside the display service.
+pub const QUEUED_SCANOUT: u64 = 1 << 8;
 pub const MAX_DAMAGE: usize = 3;
 
 pub const XRGB8888: u32 = u32::from_le_bytes(*b"XR24");

@@ -115,6 +115,28 @@ pub mod composition {
     pub struct Mailbox {
         pub header: Header,
         pub aliases: [AtomicU64; PAGES],
+        // Optional registration-time diagnostics in the previously unused
+        // mailbox tail. These values never determine staging access.
+        renderer: [AtomicU64; 8],
+    }
+
+    impl Mailbox {
+        pub fn publish_renderer(&self, info: crate::gpu::renderer::DeviceInfo) {
+            // DeviceInfo is a 64-byte repr(C) value with no padding.
+            let words: [u64; 8] = unsafe { core::mem::transmute(info) };
+            for (slot, word) in self.renderer.iter().zip(words) {
+                slot.store(word, core::sync::atomic::Ordering::Release);
+            }
+        }
+
+        // Snapshot once when the authenticated producer sends REGISTER.
+        pub fn renderer(&self) -> Option<crate::gpu::renderer::DeviceInfo> {
+            let words = self.renderer.each_ref().map(|slot| {
+                slot.load(core::sync::atomic::Ordering::Acquire)
+            });
+            // All bit patterns of the fixed-width fields are valid.
+            (words != [0; 8]).then(|| unsafe { core::mem::transmute(words) })
+        }
     }
 
     const _: () = assert!(PIXEL_OFFSET <= HEADER_BYTES);

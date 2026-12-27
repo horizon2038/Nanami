@@ -104,6 +104,18 @@ there was none. Do not modify any alias of the displayed allocation
 until that point is released. Buffer writes through the service and
 legacy copy presents are rejected while they conflict with scanout.
 
+When a verified local renderer shares the service and a measured period
+is available, Intel also offers QUEUED_SCANOUT (bit 8). QUEUE_SCANOUT
+(0x5021) accepts the same arguments as SCANOUT. It returns a reservation
+and an advisory delay in milliseconds. Keep both allocations immutable.
+The compositor can park outside the service, allowing other producers
+to submit work. WAIT_SCANOUT (0x5022) takes the image ID and reservation.
+It returns the two regular SCANOUT points only after a confirmed latch.
+The service permits one outstanding primary flip. Closing an image that
+could be on screen first resolves the pending flip. A failed latch
+preserves both pins. The legacy path and providers without this feature
+use the synchronous request.
+
 Honoka tests two imports at startup before enabling the path. It
 rotates the drawing surface only after the live plane address and
 previous release point are confirmed. Before composing a new frame
@@ -161,9 +173,19 @@ rebooting. A validated local timer counter avoids clock RPC per frame where
 available; the output identifies the RPC fallback. Invalid clock samples fail
 the session explicitly. Profiling adds no clock reads while disabled.
 The Intel driver additionally separates copy-plus-cache-flush time, flip-latch
-wait time, and actual elapsed time per requested 1-ms sleep. Other display
+wait time, and actual elapsed time per flip timer wait. Other display
 providers can decline these optional counters without disabling Honoka profiling.
-Intel flip waits use a Notification reserved exclusively for sequential sleeps.
+Intel estimates the first sleep from the measured refresh rate and age of
+the last vblank, rounding down to whole milliseconds. If timing is missing
+or inconsistent, or the surface is still pending, the driver checks again
+at 1-ms intervals. Total requested sleep stays bounded at 200 ms. See the
+[register model measurements](gpu-linux-kvm.md#intel-plane-flip-waits).
+For queued flips, Honoka sleeps once on its own private Notification.
+An early wake still requires a successful WAIT_SCANOUT. A failed alarm
+retires that notification and later frames use synchronous SCANOUT.
+The latch profile covers the whole interval including the client sleep.
+The driver sleep profile counts only waits inside the display service.
+Intel driver waits use a Notification reserved exclusively for sequential sleeps.
 Each successful sleep needs one timer reservation RPC and a Notification wait,
 without the two clock RPCs required to distinguish mixed interval/IRQ badges on
 the bound Notification. SURFLIVE still proves flip completion. A failed wait

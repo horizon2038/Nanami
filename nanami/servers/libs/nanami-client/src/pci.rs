@@ -55,6 +55,18 @@ pub fn name<'a>(
     }
 }
 
+pub fn remapping(port: Word, address: Address) -> Result<Remapping, RequestError> {
+    let (status, value, reserved) =
+        call_port(port, PCI_REQUEST_REMAPPING, address.packed(), 0, 0, 0, 2)?;
+    if status != OS_RESPONSE_OK {
+        return Err(RequestError::Status(status));
+    }
+    if reserved != 0 {
+        return Err(RequestError::Protocol);
+    }
+    Remapping::decode(value).ok_or(RequestError::Protocol)
+}
+
 pub fn read(port: Word, address: Address, offset: Word, width: Word) -> Result<u32, RequestError> {
     if !valid_register(address, offset, width) {
         return Err(RequestError::InvalidArgument);

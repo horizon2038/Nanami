@@ -13,9 +13,12 @@ pub const FLUSH: u32 = 0x0104;
 pub const TRANSFER: u32 = 0x0105;
 pub const ATTACH: u32 = 0x0106;
 pub const DETACH: u32 = 0x0107;
+pub const UPDATE_CURSOR: u32 = 0x0300;
+pub const MOVE_CURSOR: u32 = 0x0301;
 pub const OK: u32 = 0x1100;
 pub const OK_DISPLAY_INFO: u32 = 0x1101;
 const FORMAT_BGRX: u32 = 2;
+const FORMAT_BGRA: u32 = 1;
 
 pub fn read32(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
@@ -50,9 +53,15 @@ impl Command {
         Self::new(GET_DISPLAY_INFO, HEADER_BYTES)
     }
     pub fn create(id: u32, layout: Layout) -> Self {
+        Self::create_2d(id, layout, FORMAT_BGRX)
+    }
+    pub fn create_cursor(id: u32, layout: Layout) -> Self {
+        Self::create_2d(id, layout, FORMAT_BGRA)
+    }
+    fn create_2d(id: u32, layout: Layout, format: u32) -> Self {
         let mut c = Self::new(CREATE_2D, 40);
         put32(&mut c.bytes, 24, id);
-        put32(&mut c.bytes, 28, FORMAT_BGRX);
+        put32(&mut c.bytes, 28, format);
         // 2D resources have implicit width*4 pitch. Include row padding in
         // the resource width; scanout and damage keep the visible width.
         put32(&mut c.bytes, 32, (layout.stride / 4) as u32);
@@ -62,6 +71,14 @@ impl Command {
     pub fn resource(kind: u32, id: u32) -> Self {
         let mut c = Self::new(kind, 32);
         put32(&mut c.bytes, 24, id);
+        c
+    }
+    pub fn cursor(scanout: u32, id: u32, x: u32, y: u32, upload: bool) -> Self {
+        let mut c = Self::new(if upload { UPDATE_CURSOR } else { MOVE_CURSOR }, 56);
+        put32(&mut c.bytes, 24, scanout);
+        put32(&mut c.bytes, 28, x);
+        put32(&mut c.bytes, 32, y);
+        put32(&mut c.bytes, 40, id);
         c
     }
     pub fn attach(id: u32, physical: Word, bytes: Word) -> Self {

@@ -15,6 +15,9 @@ enum ReferenceUnit {
     Extent,
     Page,
     PoolExtent,
+    DmaLoan,
+    DmaPages,
+    RenderPages,
     PoolPage,
     SourceExtent,
     SourcePage,
@@ -33,12 +36,17 @@ impl SharedMemoryReservation {
         })
     }
     pub fn has_page_references(self) -> bool {
-        matches!(self.references, ReferenceUnit::Page | ReferenceUnit::PoolPage | ReferenceUnit::SourcePage)
+        matches!(self.references, ReferenceUnit::Page | ReferenceUnit::PoolPage
+            | ReferenceUnit::SourcePage | ReferenceUnit::DmaPages | ReferenceUnit::RenderPages)
     }
 
     pub fn owns_frame_caps(self) -> bool {
         matches!(self.references, ReferenceUnit::Extent | ReferenceUnit::Page | ReferenceUnit::Device)
     }
+    pub fn is_dma_loan(self) -> bool {
+        matches!(self.references, ReferenceUnit::DmaLoan | ReferenceUnit::DmaPages | ReferenceUnit::RenderPages)
+    }
+    pub fn allows_supervised_views(self) -> bool { self.references == ReferenceUnit::RenderPages }
     pub fn is_device(self) -> bool { self.references == ReferenceUnit::Device }
 
     pub fn immutable_source(self) -> bool {
@@ -168,7 +176,7 @@ impl ProcessManager {
         Ok((entry.root_node, entry.address_space, entry.next_frame_slot))
     }
 
-    pub(crate) fn retire_worker_candidate(
+    pub(crate) fn retire_unmapped_pool_page(
         &mut self, pid: usize, base: usize, free: impl FnOnce(usize) -> Result<(), CapabilityError>,
     ) -> Result<bool, CapabilityError> {
         let owner = self.memory_owner_pid(pid);
@@ -237,6 +245,18 @@ impl ProcessManager {
         self.reserve_shared_memory_at(pid, page_count, max_frame_slots, 0)
     }
 
+    /// Predict the next automatic one-page reservation without consuming
+    /// a slot. Only valid until the next mutation of the address space.
+    pub fn next_device_view_address(&self, pid: usize) -> Option<usize> {
+        let owner = self.memory_owner_pid(pid);
+        let entry = self.find_entry_by_pid(owner)?;
+        let page = self.shared_memory.get(&owner).and_then(|space| space.pages.find(1));
+        match page {
+            Some(page) => page.checked_mul(USER_PAGE_SIZE),
+            None => Some(entry.user_heap_next_va),
+        }
+    }
+
     pub fn reserve_device_view_at(&mut self, pid: usize, max_slots: usize, address: usize)
         -> Result<SharedMemoryReservation, CapabilityError> {
         let reservation = self.reserve_shared_memory_at(pid, 1, max_slots, address)?;
@@ -262,6 +282,31 @@ impl ProcessManager {
             .get_mut(&reservation.base_va).unwrap();
         stored.references = ReferenceUnit::PoolExtent;
         Ok(*stored)
+    }
+
+    pub fn mark_dma_loan(&mut self, pid: usize, reservation: SharedMemoryReservation,
+        page_refs: bool, supervised: bool)
+        -> Result<SharedMemoryReservation, CapabilityError> {
+        let owner = self.memory_owner_pid(pid);
+        let stored = self.shared_memory.get_mut(&owner)
+            .and_then(|space| space.active.get_mut(&reservation.base_va))
+            .filter(|stored| **stored == reservation && stored.references == ReferenceUnit::PoolExtent)
+            .ok_or(CapabilityError::IllegalOperation)?;
+        stored.references = match (page_refs, supervised) {
+            (true, true) => ReferenceUnit::RenderPages,
+            (true, false) => ReferenceUnit::DmaPages,
+            (false, false) => ReferenceUnit::DmaLoan,
+            (false, true) => return Err(CapabilityError::IllegalOperation),
+        };
+        Ok(*stored)
+    }
+
+    pub fn dma_loan_overlaps(&self, pid: usize, base: usize, end: usize) -> bool {
+        if end <= base { return false; }
+        let Some(space) = self.shared_memory.get(&self.memory_owner_pid(pid)) else { return false; };
+        space.active.range(..end).rev()
+            .take_while(|(_, r)| r.base_va + r.page_count * USER_PAGE_SIZE > base)
+            .any(|(_, r)| r.is_dma_loan())
     }
 
     pub fn mark_immutable_memory_source(&mut self, pid: usize,
@@ -481,7 +526,7 @@ impl ProcessManager {
         {
             return Err(CapabilityError::InvalidArgument);
         }
-        if reservation.is_device() { return Err(CapabilityError::PermissionDenied); }
+        if reservation.is_device() || reservation.is_dma_loan() { return Err(CapabilityError::PermissionDenied); }
         if reservation.has_page_references() || reservation.page_count == 1 {
             return Ok(());
         }

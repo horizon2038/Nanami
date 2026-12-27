@@ -30,6 +30,10 @@ fn node_stats(node: VirtualNode) -> FilesystemStats {
         | VirtualNode::ProcNetArp
         | VirtualNode::ProcProcess
         | VirtualNode::ProcTask
+        | VirtualNode::ProcFd
+        | VirtualNode::ProcFdEntry
+        | VirtualNode::ProcFdInfo
+        | VirtualNode::ProcFdInfoEntry
         | VirtualNode::ProcStat
         | VirtualNode::ProcSystemStat
         | VirtualNode::ProcStatus

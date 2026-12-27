@@ -13,6 +13,15 @@
        extra_exts[extra_count++] = VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME;
     }
 
+@@ -554,2 +554,6 @@
+-   dev->has_sync2 = physical_dev->renderer_version >= VK_API_VERSION_1_3 ||
+-                    dev->base.vk.enabled_extensions.KHR_synchronization2;
++   /* Mesa WSI uses QueueSubmit2 internally even for legacy applications.
++    * Use Venus' existing submit conversion unless the application actually
++    * enabled synchronization2 on this device (VUID 03866). */
++   dev->has_sync2 = dev->base.vk.enabled_features.synchronization2 &&
++                    (physical_dev->renderer_version >= VK_API_VERSION_1_3 ||
++                     dev->base.vk.enabled_extensions.KHR_synchronization2);
 --- a/src/virtio/vulkan/vn_physical_device.c
 +++ b/src/virtio/vulkan/vn_physical_device.c
 @@ -1222,6 +1222,11 @@

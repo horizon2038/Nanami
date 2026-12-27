@@ -1,5 +1,17 @@
 use core::fmt::{self, Write};
-use nanami_client::pci::Device;
+use nanami_client::pci::{Device, Remapping};
+
+pub fn write_remapping(out: &mut impl Write, status: Option<Remapping>) -> fmt::Result {
+    match status {
+        Some(Remapping::Unit { translation, protected_memory, interrupts }) => writeln!(
+            out,
+            "  DMA translation={} protected={} interrupt-remapping={}",
+            translation, protected_memory, interrupts,
+        ),
+        Some(Remapping::NotReported) => writeln!(out, "  No DMA remapping unit reported"),
+        None => writeln!(out, "  DMA remapping status unknown"),
+    }
+}
 
 pub const USAGE: &str = "usage: pci-info [-n|-nn] [-v]\n  -n   numeric IDs only\n  -nn  names and numeric IDs (default)\n  -v   include programming interface and command/status\n";
 

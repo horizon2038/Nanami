@@ -53,6 +53,27 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         let _ = terminal.connect(terminal_id);
     }
 
+    #[cfg(native_venus)]
+    if nanami_runtime::process_argc() == 2
+        && nanami_runtime::process_arg(1) == Some(b"--gpu-compositor".as_slice())
+    {
+        if let Err(error) = compositor::run_driver() {
+            nanami_runtime::println!("[honoka.venus] service failed {}", error);
+            return Err(error.into());
+        }
+        return Ok(());
+    }
+    #[cfg(native_venus)]
+    if nanami_runtime::process_argc() == 2
+        && nanami_runtime::process_arg(1) == Some(b"--gpu-vulkan".as_slice())
+    {
+        if let Err(error) = native::probe(None, &mut terminal) {
+            terminal.write_line(b"Vulkan check failed. Run nanami-info display --gpu for renderer status.");
+            nanami_runtime::println!("[native.venus] FAIL GPU service error={}", error);
+            return Err(error.into());
+        }
+        return Ok(());
+    }
     let launch = match parse_cli(nanami_runtime::process_argc(), nanami_runtime::process_arg) {
         Ok(launch) => launch,
         Err(()) => {
@@ -129,9 +150,9 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         let result = if launch.compositor {
             compositor::run(&alter, pid)
         } else if launch.native_webgpu {
-            native::webgpu_probe(&alter, pid)
+            native::webgpu_probe(&alter, pid, launch.webgpu_service)
         } else {
-            native::probe(&alter, pid)
+            native::probe(Some((&alter, pid)), &mut terminal)
         };
         let cleanup = nanami_runtime::call_service_port(
             alter.port, ALTER_REQUEST_KILL, pid, 0, 0, 0, 3,
@@ -238,6 +259,14 @@ struct TerminalClient {
     port: Word,
     shm: Word,
     terminal_id: Word,
+}
+
+#[cfg(native_venus)]
+impl core::fmt::Write for TerminalClient {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        self.write(text.as_bytes());
+        Ok(())
+    }
 }
 
 impl TerminalClient {

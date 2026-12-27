@@ -28,6 +28,55 @@ pub const MAX_COMMAND: usize = 65536;
 pub const MAX_CAPS: usize = 4096;
 pub const MAX_JOBS: usize = 256;
 pub const MAX_RESOURCES: usize = 256;
+// Internal only. Never accepted as a worker registration ABI.
+pub const DRIVER_ABI: u32 = 0;
+
+/// Poll objects retain the backing across GEM_CLOSE, fork, mremap and
+/// dma-buf export. Dropping the last lease releases it at the GPU service.
+pub trait Lease {
+    fn resource(&self) -> u32;
+    // Only a shareable, provider-created memory allocation has an origin.
+    fn origin(&self) -> Option<Word> { None }
+
+    /// Only legacy linear resources have separate renderer and GEM stores.
+    fn transfer(&self, _header: Header) -> Result<(), i32> { Err(EIO) }
+}
+
+pub trait Renderer {
+    fn usage(&self) -> Result<nanami_uapi::gpu::renderer::ClientUsage, i32>;
+    fn blob(&self, blob: u64, bytes: Word, flags: u32)
+        -> Result<(alloc::boxed::Box<dyn Lease>, Vec<Word>), i32>;
+    fn submit(&self, control: &[u8], ring: Option<u32>) -> Result<(), i32>;
+    fn defer(&self, control: &[u8], ring: u32) -> Result<u32, i32>;
+    fn notification(&self) -> Word { 0 }
+    fn poll(&self) -> Result<(u32, u32), i32>;
+    /// No more submissions can arrive through this open file description.
+    fn finish_submissions(&self);
+    fn attach(&self, lease: Rc<dyn Lease>) -> Result<Rc<dyn Lease>, i32>;
+}
+
+// Keep the renderer and the actual BO list alive even after the issuing
+// process exits. One service request retires all ready bits of a context.
+pub struct Timeline {
+    pub renderer: Rc<dyn Renderer>,
+    pub notification: Word,
+    pub deadline: Word,
+    pub delay_ms: u8,
+    pub flights: Vec<Flight>,
+}
+
+pub struct Flight {
+    pub bit: u32,
+    pub submitted: Word,
+    pub completion: Completion,
+    pub pins: Vec<Rc<dyn Lease>>,
+}
+
+pub struct FenceProfile {
+    pub queries: Word,
+    pub wakes: Word,
+    pub ns: Vec<Word>,
+}
 
 #[derive(Clone, Copy, Default)]
 pub struct Header {
@@ -165,6 +214,8 @@ pub struct Job {
     pub waits: Vec<super::syncobj::Snapshot>,
     pub command: Vec<u8>,
     pub completion: Option<Completion>,
+    // The client can close its handles while a dependency is pending.
+    pub pins: Vec<Rc<dyn Lease>>,
 }
 
 /// One private native connection per worker. No handles from this
@@ -172,6 +223,9 @@ pub struct Job {
 #[derive(Default)]
 pub struct Native {
     pub webgpu: bool,
+    /// Only native WebGPU can opt in to a separate supervised Vulkan
+    /// provider. Its dispatch queue never accepts VirtGPU commands.
+    pub provider: Option<Rc<Broker>>,
     pub fd: Word,
     pub memory: Word,
     pub session: Word,
@@ -231,6 +285,7 @@ impl Queue {
             },
             command: Vec::new(),
             waits: Vec::new(),
+            pins: Vec::new(),
             completion: None,
         });
     }
@@ -240,7 +295,15 @@ pub struct Broker {
     pub caps: Vec<u8>,
     pub abi: u32,
     pub version: u32,
+    pub features: Word,
     pub queue: RefCell<Queue>,
+}
+
+impl Broker {
+    pub fn imports(&self) -> bool {
+        self.abi >= IMPORT_ABI || (self.abi == DRIVER_ABI
+            && self.features & nanami_uapi::gpu::venus::render::SHARED_BLOBS != 0)
+    }
 }
 
 impl Drop for Broker {
@@ -271,10 +334,12 @@ pub struct Linear {
 pub struct Resource {
     pub id: u32,
     pub linear: Option<Linear>,
+    pub attachment: Option<Rc<dyn Lease>>,
 }
 
 pub struct Render {
     pub broker: Weak<Broker>,
+    pub driver: Option<Rc<dyn Renderer>>,
     pub context: u32,
     pub rings: u32,
     pub resources: BTreeMap<u32, Resource>,
@@ -284,6 +349,7 @@ pub struct Render {
 impl Render {
     pub fn release(&mut self, handle: u32) {
         if let Some(resource) = self.resources.remove(&handle) {
+            if self.driver.is_some() { return; }
             if let Some(broker) = self.broker.upgrade() {
                 broker
                     .queue
@@ -296,8 +362,23 @@ impl Render {
 
 impl Drop for Render {
     fn drop(&mut self) {
+        if let Some(driver) = &self.driver {
+            // A pending fence can retain the renderer even after the last
+            // file and broker are gone. Signal the end of submission first.
+            driver.finish_submissions();
+        }
         if let Some(broker) = self.broker.upgrade() {
             let mut queue = broker.queue.borrow_mut();
+            if broker.abi == DRIVER_ABI {
+                // The driver's resources have independent mapping leases.
+                // No unrelated description may inherit these blocked jobs.
+                queue.jobs.retain(|job| {
+                    if job.header.context != self.context { return true; }
+                    if let Some(c) = &job.completion { c.finish(EIO); }
+                    false
+                });
+                return;
+            }
             // An exiting client may leave a live decoder on one of
             // these blobs. Stop the context and its ring threads before
             // releasing their backing stores. Explicit GEM_CLOSE while

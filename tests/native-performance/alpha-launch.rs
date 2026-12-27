@@ -907,6 +907,44 @@ fn assert_final_reservations(source: &AlphaEnvironment, k: &Kernel) {
 }
 
 #[test]
+fn archive_with_resident_drivers_uses_the_available_frame_window() {
+    let mut source = source();
+    let image = elf();
+    let mut archive = vec![0; (22 << 20) + 1];
+    archive[16 << 20] = 0x69;
+    *archive.last_mut().unwrap() = 0x42;
+    let prepared = launch::prepare(&mut source, slots(600), launch::Inputs {
+        image: &image, archive: &archive, configuration: b"role\n", retire_launcher: true,
+    }, &mut Writer).unwrap();
+    KERNEL.with(|kernel| {
+        let k = kernel.borrow();
+        let (_, space, _, _, _) = k.configured[0];
+        let input = prepared.environment.boot_archive;
+        assert_eq!(input.bytes, archive.len());
+        assert_eq!(k.bytes(space, input.address + (16 << 20), 1), [0x69]);
+        assert_eq!(k.bytes(space, input.address + input.bytes - 1, 3), [0x42, 0, 0]);
+        let config = prepared.environment.boot_configuration;
+        assert_eq!(k.bytes(space, config.address, config.bytes), b"role\n");
+    });
+}
+
+#[test]
+fn overfull_combined_frame_node_fails_before_converting_any_generic() {
+    let image = elf();
+    for size in [(64 << 20) - 1, 64 << 20, (64 << 20) + 1] {
+        let mut source = source();
+        let before = source.resources;
+        let archive = vec![0; size];
+        let result = launch::prepare(&mut source, slots(600), launch::Inputs {
+            image: &image, archive: &archive, configuration: b"a", retire_launcher: true,
+        }, &mut Writer);
+        assert!(matches!(result, Err(CapabilityError::InvalidArgument)));
+        assert_eq!(source.resources, before);
+        KERNEL.with(|kernel| assert!(kernel.borrow().configured.is_empty()));
+    }
+}
+
+#[test]
 fn large_image_and_archive_keep_exact_bytes_zero_tails_header_and_ipc_small() {
     let mut source = source();
     let image = large_elf();

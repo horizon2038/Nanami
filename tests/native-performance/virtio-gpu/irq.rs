@@ -31,7 +31,11 @@ pub fn request_irq_receiver(
 
 pub mod ipc {
     use super::*;
-    pub use crate::resource_runtime::ipc::*;
+    pub use crate::resource_runtime::ipc::process_slot_descriptor;
+    pub fn notification_notify(port: Word) -> Result<(), RequestError> {
+        model(|m| m.notices.push(port));
+        Ok(())
+    }
     pub fn interrupt_ack(irq: Word) -> Result<(), RequestError> {
         assert_eq!(irq, 27);
         model(|m| m.acks += 1);

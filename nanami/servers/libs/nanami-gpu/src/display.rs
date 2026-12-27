@@ -1,4 +1,4 @@
-//! Fixed-mode display adapter. An imported image pins its original allocation
+//! Display adapter. An imported image pins its original allocation
 //! independently of the creating handle. Every commit rechecks the display
 //! lease, including commits following a successful test.
 use super::{Backend, Buffer, Layout, Rect, RequestError, Service, Word, CAP_PRESENT};
@@ -12,6 +12,19 @@ pub struct Display {
 }
 
 impl Display {
+    pub(super) fn check_cursor(&self, owner: Word) -> Result<(), RequestError> {
+        if self.info.features & HARDWARE_CURSOR == 0 {
+            return Err(RequestError::Unsupported);
+        }
+        // The primary plane must have established the display lease.
+        if self.owner != owner {
+            return Err(RequestError::Status(
+                nanami_runtime::OS_RESPONSE_PERMISSION_DENIED,
+            ));
+        }
+        Ok(())
+    }
+
     fn check(&self, owner: Word, buffer: Buffer) -> Result<(), RequestError> {
         if buffer.owner != owner || (self.owner != 0 && self.owner != owner) {
             return Err(RequestError::Status(
@@ -27,10 +40,23 @@ impl Display {
 
 impl Service {
     pub(super) fn check_writable(&self, buffer: Buffer) -> Result<(), RequestError> {
-        if self.front.is_some_and(|(id, _)| id == buffer.id) {
+        if self.front.is_some_and(|(id, _)| id == buffer.id)
+            || self.queued.is_some_and(|(i, _)| self.buffers[i].unwrap().buffer.id == buffer.id)
+        {
             return Err(RequestError::InvalidArgument);
         }
         Ok(())
+    }
+
+    fn finish_scanout(&mut self, backend: &mut impl Backend) -> Result<(Word, Word), RequestError> {
+        let (index, point) = self.queued.ok_or(RequestError::InvalidArgument)?;
+        let buffer = self.buffers[index].unwrap().buffer;
+        // Keep both pins on any error, including a lost completion.
+        backend.wait_scanout(buffer)?;
+        let previous = self.front.replace((buffer.id, point));
+        self.presented = point;
+        self.queued = None;
+        Ok((point, previous.map_or(0, |(_, point)| point)))
     }
 
     pub(super) fn detach_front(
@@ -39,6 +65,11 @@ impl Service {
         backend: &mut impl Backend,
     ) -> Result<(), RequestError> {
         let buffer = self.buffers[index].unwrap().buffer;
+        if let Some((next, _)) = self.queued {
+            if next == index || self.front.is_some_and(|(id, _)| id == buffer.id) {
+                self.finish_scanout(backend)?;
+            }
+        }
         if self.front.is_some_and(|(id, _)| id == buffer.id) {
             // Preserve the name, quota and pin if retirement fails.
             backend.detach_scanout(buffer)?;
@@ -73,6 +104,36 @@ impl Service {
         }
         let display = backend.display()?;
         match code {
+            TEST_CURSOR | SET_CURSOR | MOVE_CURSOR => {
+                display.check_cursor(owner)?;
+                let slot = self.buffers[self.slot_index(owner, args[0])?].unwrap();
+                let x = args[1] & 0xffff_ffff;
+                let y = args[1] >> 32;
+                if !slot.cursor || args[2..] != [0; 2]
+                    || x >= display.layout.width || y >= display.layout.height
+                {
+                    return Err(RequestError::InvalidArgument);
+                }
+                if code == MOVE_CURSOR {
+                    if self.cursor != Some((slot.buffer.id, true)) {
+                        return Err(RequestError::InvalidArgument);
+                    }
+                    backend.update_cursor(slot.buffer, x, y, false)?;
+                } else {
+                    if self.cursor.is_some() {
+                        return Err(RequestError::InvalidArgument);
+                    }
+                    if code == SET_CURSOR {
+                        // The plane may be armed even if completion times
+                        // out. Require a successful hide before freeing DMA.
+                        self.cursor = Some((slot.buffer.id, false));
+                        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+                        backend.update_cursor(slot.buffer, x, y, true)?;
+                        self.cursor = Some((slot.buffer.id, true));
+                    }
+                }
+                Ok((0, 0))
+            }
             GET_DISPLAY_INFO if args == [VERSION, 0, 0, 0] => Ok(display.info.words()),
             WAIT_VBLANK if args == [VERSION, 0, 0, 0] && display.info.features & VBLANK != 0 => {
                 Ok((backend.vblank_counter()? as Word, 0))
@@ -83,6 +144,9 @@ impl Service {
                     return Err(RequestError::InvalidArgument);
                 }
                 if args[0] != 0 {
+                    if code == ENUMERATE_MODES && display.info.features & MODESET != 0 {
+                        return Ok(backend.alternate_mode(args[0]).map_or((0, 0), Mode::words));
+                    }
                     return Ok((0, 0));
                 }
                 if code == GET_SUPPORTED_FORMATS {
@@ -91,7 +155,7 @@ impl Service {
                 Ok(Mode {
                     width: display.layout.width as u32,
                     height: display.layout.height as u32,
-                    refresh_millihz: 0,
+                    refresh_millihz: backend.refresh_millihz(),
                     stride_bytes: display.layout.stride as u32,
                 }
                 .words())
@@ -112,16 +176,55 @@ impl Service {
                 slot.image = Some(image);
                 Ok((image, 0))
             }
-            TEST_SCANOUT | SCANOUT | TEST_COMMIT | COMMIT => {
-                let direct = matches!(code, TEST_SCANOUT | SCANOUT);
+            WAIT_SCANOUT => {
+                let index = self.image_index(owner, args[0])?;
+                if args[2..] != [0; 2] || self.queued != Some((index, args[1])) {
+                    return Err(RequestError::InvalidArgument);
+                }
+                display.check(owner, self.buffers[index].unwrap().buffer)?;
+                self.finish_scanout(backend)
+            }
+            TEST_SCANOUT | SCANOUT | QUEUE_SCANOUT | TEST_COMMIT | COMMIT
+            | TEST_MODESET | MODESET_SCANOUT => {
+                if self.queued.is_some() {
+                    return Err(RequestError::InvalidArgument);
+                }
+                if code == QUEUE_SCANOUT && display.info.features & QUEUED_SCANOUT == 0 {
+                    return Err(RequestError::Unsupported);
+                }
+                let modeset = matches!(code, TEST_MODESET | MODESET_SCANOUT);
+                let direct = modeset || matches!(code, TEST_SCANOUT | SCANOUT | QUEUE_SCANOUT);
                 if direct && display.info.features & DIRECT_SCANOUT == 0 {
                     return Err(RequestError::Unsupported);
                 }
                 let index = self.image_index(owner, args[0])?;
                 let buffer = self.buffers[index].unwrap().buffer;
                 display.check(owner, buffer)?;
+                let target = if modeset {
+                    if display.info.features & (MODESET | ATOMIC_COMMIT) != (MODESET | ATOMIC_COMMIT)
+                        || self.front.is_none() || self.cursor.is_some()
+                    {
+                        return Err(RequestError::Unsupported);
+                    }
+                    if display.owner != owner {
+                        return Err(RequestError::Status(nanami_runtime::OS_RESPONSE_PERMISSION_DENIED));
+                    }
+                    let mode = Mode::decode(args[1], args[2]).ok_or(RequestError::InvalidArgument)?;
+                    if args[3] != VERSION || mode.refresh_millihz == 0
+                        || mode.width as Word != buffer.layout.width
+                        || mode.height as Word != buffer.layout.height
+                        || mode.stride_bytes as Word != buffer.layout.stride
+                    {
+                        return Err(RequestError::InvalidArgument);
+                    }
+                    Some(mode)
+                } else {
+                    None
+                };
                 let mut damage = [Rect::default(); MAX_DAMAGE];
-                let count = args[1..].iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
+                let count = if modeset { 0 } else {
+                    args[1..].iter().rposition(|&v| v != 0).map_or(0, |i| i + 1)
+                };
                 if (!direct && count == 0) || count > display.info.max_damage as usize {
                     return Err(RequestError::InvalidArgument);
                 }
@@ -136,12 +239,24 @@ impl Service {
                 if direct {
                     self.check_writable(buffer)?;
                     backend.test_scanout(buffer)?;
+                    if let Some(target) = target {
+                        backend.test_modeset(buffer, target)?;
+                    }
                 }
-                if matches!(code, TEST_SCANOUT | TEST_COMMIT) {
+                if matches!(code, TEST_SCANOUT | TEST_COMMIT | TEST_MODESET) {
                     return Ok((0, 0));
                 }
                 if direct {
-                    backend.scanout(buffer, &damage[..count])?;
+                    if code == QUEUE_SCANOUT {
+                        let delay = backend.queue_scanout(buffer, &damage[..count])?;
+                        self.queued = Some((index, next));
+                        return Ok((next, delay.min(MAX_SCANOUT_WAIT_MS)));
+                    }
+                    if let Some(target) = target {
+                        backend.modeset_scanout(buffer, target)?;
+                    } else {
+                        backend.scanout(buffer, &damage[..count])?;
+                    }
                     let previous = self.front.replace((buffer.id, next));
                     self.presented = next;
                     return Ok((next, previous.map_or(0, |(_, point)| point)));

@@ -1,5 +1,60 @@
 #!/bin/sh
 # Real Debian programs; run only in a disposable, networked test VM.
+if test "${1:-}" = --terminal; then
+    # Keep the command typed through the emulated USB keyboard short.
+    # Echo the exact requested profile only after all its checks return.
+    test "$#" -eq 3 || exit 2
+    case "$2" in desktop|gpu|observer) ;; *) exit 2 ;; esac
+    case "$3" in normal|churn) ;; *) exit 2 ;; esac
+    status=0
+    if test "$3" = churn; then
+        sh "$0" --process-churn || status=$?
+    fi
+    if test "$status" -eq 0; then
+        case "$2" in
+            gpu) sh "$0" --gpu || status=$? ;;
+            observer) sh "$0" --gpu-observer || status=$? ;;
+        esac
+    fi
+    if test "$status" -eq 0; then
+        sh "$0" --interactive-install || status=$?
+    fi
+    printf '%s %s %s\n' "$2" "$3" "$status" > /tmp/debian-desktop-terminal-result
+    exit "$status"
+fi
+if test "${1:-}" = --gpu-observer; then
+    exec > /tmp/debian-gpu.log 2>&1
+    set -eu
+    # The isolated test endpoint accepts work but never executes it.
+    # Use renderer queries for feedback and demand each pixel failure.
+    VN_PERF=no_fence_feedback vk-check venus-intel external-map
+    status=0
+    VN_PERF=no_fence_feedback vk-check venus-intel x11 || status=$?
+    echo "DEBIAN-REJECT-$status"
+    test "$status" -eq 1
+    for interface in x11 glx; do
+        case "$interface" in
+            x11) echo DEBIAN-EGL-BEGIN ;;
+            glx) echo DEBIAN-GLX-BEGIN ;;
+        esac
+        status=0
+        VN_PERF=no_fence_feedback,no_semaphore_feedback gl-check venus-intel "$interface" || status=$?
+        echo "DEBIAN-GL-REJECT-$status"
+        test "$status" -eq 1
+    done
+    exit 0
+fi
+if test "${1:-}" = --gpu; then
+    exec > /tmp/debian-gpu.log 2>&1
+    set -eu
+    export NANAMI_CHECK_X11=1
+    vk-check venus-intel x11
+    echo DEBIAN-EGL-BEGIN
+    gl-check venus-intel x11
+    echo DEBIAN-GLX-BEGIN
+    gl-check venus-intel glx
+    exit 0
+fi
 if test "${1:-}" = --interactive-install; then
     status=0
     script -q -e -c 'apt -y --reinstall install fastfetch libyyjson0' /tmp/debian-install-tty.log || status=$?
@@ -20,6 +75,7 @@ if test "${1:-}" = --process-churn; then
     printf 'DEBIAN-PIPE-CHURN-PASS iterations=%s\n' "$iteration"
     exit 0
 fi
+test "$#" -eq 0 || exit 2
 exec > /tmp/debian-tools.log 2>&1
 set -eux
 # Exercise the raw Linux dirent64 ABI as well as GNU find's physical/logical

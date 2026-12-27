@@ -240,7 +240,7 @@ pub(super) fn cleanup_graphics_for_process(runtime: &mut Runtime, pid: Word) {
     runtime.graphics[index] = crate::state::GraphicsSession::EMPTY;
 }
 
-pub(super) fn render_enabled(r: &Runtime, pid: Word) -> bool {
+pub(crate) fn render_enabled(r: &Runtime, pid: Word) -> bool {
     if !graphics_enabled(r, pid) { return false; }
     let Ok(root) = process_tree_root(r, pid) else { return false; };
     r.graphics.iter().enumerate().any(|(i, s)| s.active && s.root_pid == root
@@ -248,6 +248,12 @@ pub(super) fn render_enabled(r: &Runtime, pid: Word) -> bool {
 }
 
 pub(super) fn render_node(r: &Runtime, pid: Word, path: &[u8]) -> Option<super::VirtualNode> {
+    // FreeBSD libdrm uses PCIOCGETCONF to identify the virtual transport.
+    // Export only the guest device in sessions with a registered renderer.
+    if path == b"/dev/pci" && r.managed_process(pid)
+        .is_some_and(|p| p.personality == crate::state::OsPersonality::FreeBsd) {
+        return render_enabled(r, pid).then_some(super::VirtualNode::DevPci);
+    }
     let node = super::virtual_fs::render_node(path)?;
     render_enabled(r, pid).then_some(node)
 }

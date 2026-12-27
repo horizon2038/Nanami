@@ -21,9 +21,14 @@ if [ "${1:-}" = "--desktop" ]; then
     # Reduce the number of database files opened during GL initialization.
     # Keep Mesa's size-limited disk cache and respect explicit overrides.
     export MESA_DISK_CACHE_DATABASE_NUM_PARTS="${MESA_DISK_CACHE_DATABASE_NUM_PARTS:-1}"
+    # Use the same KMS, input and Xfwm setup for both desktop profiles.
+    modules=/etc/X11/nanami-kms.d
+    if [ "${NANAMI_XORG_GLX:-}" = 1 ]; then
+        modules=/etc/X11/nanami-graphics.d
+    fi
     exec /usr/bin/xinit /usr/bin/dbus-run-session /usr/bin/xfce4-session -- \
         /usr/bin/Xorg :0 -nolisten tcp -noreset -keeptty -dumbSched \
-        -config /etc/X11/xorg-nanami.conf -logfile /tmp/Xorg.0.log
+        -config /etc/X11/xorg-nanami.conf -configdir "$modules" -logfile /tmp/Xorg.0.log
 fi
 printf '\nDebian trixie on Alter/Linux. Type exit to return to Nanami.\n'
 exec /bin/bash --noprofile --norc -i

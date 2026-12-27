@@ -6,7 +6,7 @@ export PATH=/bin:/usr/bin HOME=/tmp XDG_RUNTIME_DIR=/tmp MESA_SHADER_CACHE_DISAB
 export DISPLAY=:0
 case "${1:-lvp}" in
     lvp) export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json ;;
-    venus-lvp) test -n "${VK_DRIVER_FILES:-}" ;;
+    venus-lvp|venus-intel) test -n "${VK_DRIVER_FILES:-}" ;;
     *) exit 2 ;;
 esac
 config=/etc/X11/xorg-nanami.conf
@@ -22,8 +22,13 @@ elif [ "${2:-}" = wayland ] || [ "${2:-}" = wayland-vk ]; then
     /bin/busybox mkdir -m 700 "$XDG_RUNTIME_DIR"
     set -- /bin/busybox sh /bin/alter-weston.sh "$1" "$2"
 elif [ "${2:-}" = glx11 ]; then
+    if [ "$1" = venus-intel ]; then
+        unset LIBGL_ALWAYS_SOFTWARE
+    else
+        export LIBGL_ALWAYS_SOFTWARE=1
+    fi
     set -- /bin/busybox env MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink \
-        LIBGL_ALWAYS_SOFTWARE=1 /bin/gl-check "$1" x11
+        /bin/gl-check "$1" x11
 else
     if [ "${2:-x11}" = x11 ]; then export NANAMI_CHECK_X_CURSOR=1; fi
     set -- /bin/vk-check "${1:-lvp}" "${2:-x11}"

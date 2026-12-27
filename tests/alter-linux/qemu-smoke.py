@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Boot a snapshot, exercise Alter through the shell, and check guest exit codes."""
 import argparse
+import contextlib
 import pathlib
 import os
 import re
@@ -12,25 +13,23 @@ import sys
 import tempfile
 import time
 
+from graphics_pixels import has_triangle, read_ppm
+from serial_records import DISPLAY_BENCH, honoka_ready, serial_record, serial_record_end, shell_ready
+from shell_prompt import ShellPrompt
+from venus_engine import venus_identity
+from venus_validation import capture_validation
+
 # The legacy launch metadata uses this byte limit (common/abi.rs).
 ALTER_IMAGE_NAME_MAX = 24
 
-def serial_record(text, record):
-    # Other vCPUs can insert bytes even inside a tag. Match the complete
-    # record in order within a short serial burst, allowing tag padding.
-    # nanami-runtime/debug.rs right-aligns the tag in a 20-byte field.
-    # A compositor child can print its spawn and Linux image records in
-    # the middle of the shell tag, even when preempting a single vCPU.
-    # Keep a bounded search including both intervening records.
-    tag, message = record[1:].split("]", 1)
-    padded = f"[{tag:>20}]{message}"
-    if record in text or padded in text:
-        return True
-    for start in (m.start() for m in re.finditer(r"\[", text)):
-        burst = iter(text[start:start + 8 * len(padded)])
-        if all(byte in burst for byte in padded):
-            return True
-    return False
+def started_once(text, binary):
+    # Alpha and driver-manager both log the child PID. Either writer can
+    # be interrupted. Require at least one intact executable/PID pair and
+    # reject duplicates or disagreement even if service registration worked.
+    path = re.escape(f"./bin/{binary}")
+    spawned = re.findall(rf"spawn pid=(\d+) {path} cpu=", text)
+    reported = re.findall(rf"spawned {path} pid=(\d+)\b", text)
+    return len(spawned) <= 1 and len(reported) <= 1 and len(set(spawned + reported)) == 1
 
 
 def msix_enabled(text):
@@ -40,32 +39,14 @@ def msix_enabled(text):
         or serial_record(text, "[virtio-gpu] controlq MSI-X enabled"))
 
 
-def venus_identity(text, service, expected):
-    match = re.search(
-        rf"\[ *{service}\.venus\] Vulkan type=(\d+) vendor=(0x[\da-f]+) "
-        r"device=(0x[\da-f]+) driver=(\d+) revision=(0x[\da-f]+) api=(0x[\da-f]+) "
-        r"features=(0x[\da-f]+) queried=(0x[\da-f]+) uuid=([\da-f]{32}) driver-uuid=([\da-f]{32})\n",
-        text)
-    if not match:
-        return None
-    kind, vendor, device, driver, _, api, features, queried = (
-        int(field, 0) for field in match.groups()[:8])
-    if (api < 0x402000 or queried & 0xf != 0xf or features & ~queried
-            or not features & 8 or not int(match[9], 16) or not int(match[10], 16)):
-        raise RuntimeError(f"Inconsistent Vulkan device report from {service}: {match[0]}")
-    if expected == "lavapipe" and (kind, vendor, driver) != (4, 0x10005, 13):
-        raise RuntimeError(f"Expected Mesa Lavapipe from {service}: {match[0]}")
-    if expected == "intel" and (kind not in (1, 2) or vendor != 0x8086 or not device or driver != 6):
-        raise RuntimeError(f"Expected Mesa Intel Vulkan from {service}: {match[0]}")
-    return match
-
-
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--image", type=pathlib.Path, required=True)
 parser.add_argument("--smp", type=int, default=4)
 parser.add_argument("--accel", choices=("tcg", "kvm"), default="tcg")
 parser.add_argument("--expect-display-transactions", action="store_true",
                     help="require Honoka to validate an imported display image and finish its initial frame")
+parser.add_argument("--expect-display-cursor", action="store_true",
+                    help="check a separate VirtIO cursor image and movement in QEMU")
 parser.add_argument("--memory-mib", type=int, default=4096,
                     help="guest RAM size for memory-pressure fixtures")
 parser.add_argument("--key-interval", type=float, default=0.35,
@@ -79,14 +60,20 @@ parser.add_argument("--program", action="append", help="guest basename and optio
 parser.add_argument("--graphics", action="store_true",
                     help="enable a 640x480 Honoka graphics session for --program")
 venus = parser.add_mutually_exclusive_group()
-venus.add_argument("--venus-drm", nargs="?", const="vulkan", choices=("vulkan", "zink", "zink-pbo", "info", "webgpu", "sync", "multi", "recovery", "timeline", "external", "external-sync", "external-fence"),
+venus.add_argument("--venus-drm", nargs="?", const="vulkan", choices=("vulkan", "zink", "zink-pbo", "info", "webgpu", "sync", "blob", "multi", "recovery", "timeline", "transfer", "record", "timestamp", "future", "external", "external-sync", "external-fence"),
                    help="launch the session worker and use Mesa Venus through renderD128")
+venus.add_argument("--freebsd-threads", action="store_true",
+                   help="check libthr worker startup, synchronization and TLS without a GPU client")
 venus.add_argument("--freebsd-kms", action="store_true",
                    help="check the FreeBSD amd64 KMS ABI using CPU-generated test pixels")
+venus.add_argument("--freebsd-venus", nargs="?", const="vulkan", choices=("vulkan", "zink", "zink-pbo"),
+                   help="check the FreeBSD Mesa Venus ICD and require Intel render engine activity")
 venus.add_argument("--webgpu-lvp", action="store_true",
                    help="run the WebGPU draw and compute fixture on direct Lavapipe")
 venus.add_argument("--venus-vtest", nargs="?", const="vulkan", choices=("vulkan", "zink", "info"),
                     help="launch a local virglrenderer and require Mesa Venus with Lavapipe in Alter/Linux")
+parser.add_argument("--venus-service", action="store_true",
+                    help="bind GPU_SERVICE from Alter/Linux and require Intel Venus renderer activity")
 parser.add_argument("--venus-cpu-wsi", action="store_true",
                     help="use the separately staged CPU WSI Venus build with --venus-drm")
 parser.add_argument("--venus-inline-present", action="store_true",
@@ -94,7 +81,7 @@ parser.add_argument("--venus-inline-present", action="store_true",
 parser.add_argument("--venus-notify", choices=("protocol", "futex", "client", "server", "server-protocol"),
                     help="compare Venus ring wakeups or check one unmodified endpoint")
 parser.add_argument("--venus-profile", action="store_true",
-                    help="report worker and Zink timings for --venus-drm")
+                    help="report worker and Zink timings, or per-peer times for shared buffers")
 parser.add_argument("--lp-threads", type=int,
                     help="override Lavapipe thread count for a --venus-profile run")
 presentation = parser.add_mutually_exclusive_group()
@@ -141,10 +128,14 @@ venus.add_argument("--native-vulkan", action="store_true",
                     help="run a native Venus client against the Lavapipe renderer worker")
 parser.add_argument("--host-resources", action="store_true",
                     help="record Linux host CPU time and RSS for this QEMU process")
+parser.add_argument("--intel-icd-check", action="store_true",
+                    help="run the Nanami ANV negative execution test (no hardware submission)")
 parser.add_argument("--kvm-stats", action="store_true",
                     help="measure KVM exits and Linux scheduling for each vCPU during host samples")
 parser.add_argument("--pin-vcpus", metavar="LIST",
                     help="bind vCPU threads individually to comma-separated Linux CPU IDs")
+parser.add_argument("--display-bench", type=int, metavar="RUNS", default=0,
+                    help="repeat the offscreen display RPC and timer benchmark after boot")
 parser.add_argument("--gpu-resources", action="store_true",
                     help="verify native graphics resource sharing, timeline events and measurements")
 parser.add_argument("--gpu-resource-runs", type=int, default=1,
@@ -166,9 +157,18 @@ parser.add_argument("--profile-composition", action="store_true",
 parser.add_argument("--honoka-idle-seconds", type=int, default=0,
                     help="pause between Vulkan composition counters and the guest workload")
 parser.add_argument("--native-info", action="store_true",
-                    help="also capture pci-info, its numeric/verbose modes and net-info for visual inspection")
+                    help="also capture pci-info, network and GPU diagnostics for visual inspection")
+parser.add_argument("--intel-dmar", action="store_true",
+                    help="use Q35 with a firmware-reported Intel DMA remapping unit")
 parser.add_argument("--expect-framebuffer", action="store_true",
                     help="require exactly one fb-server startup, published after initialization, with no active native display")
+parser.add_argument("--virtio-venus", type=pathlib.Path, metavar="RENDER_NODE",
+                    help="enable host GPU access for a trusted VirtIO guest and use the native GPU service")
+parser.add_argument("--validate-venus", action="store_true",
+                    help="require host Vulkan synchronization validation for each renderer instance")
+parser.add_argument("--native-runs", type=int, default=1,
+                    help="repeat the native application in this boot to verify resource retirement")
+parser.add_argument("--expect-native-driver", choices=("intel", "lavapipe"), default="lavapipe")
 parser.add_argument("--gpu", choices=("std", "virtio"), default="std",
                     help="select the emulated display; defaults to the framebuffer regression")
 parser.add_argument("--expect-virtio-gpu", action="store_true",
@@ -183,7 +183,13 @@ parser.add_argument("--network", action="store_true", help="attach an isolated u
 parser.add_argument("--internet", action="store_true", help="allow outbound NAT for DNS/ICMP interoperability tests (no port forwarding)")
 parser.add_argument("--ui-stress", action="store_true", help="exercise scrollback wrap, page scrolling, clear, and command history; retain screenshots for inspection")
 args = parser.parse_args()
+if args.validate_venus and not args.virtio_venus:
+    parser.error("--validate-venus requires --virtio-venus")
 venus_test = args.venus_drm or args.venus_vtest
+service_prime = args.venus_service and venus_test in ("external", "external-sync", "external-fence")
+if args.venus_service and (not args.virtio_venus or not args.venus_drm or args.venus_notify
+                           or args.lp_threads is not None or (args.venus_profile and not service_prime)):
+    parser.error("--venus-service needs --virtio-venus and a supported --venus-drm client")
 if args.venus_inline_present and not (args.venus_cpu_wsi and args.vulkan_output in ("swap", "x11")):
     parser.error("--venus-inline-present needs --venus-cpu-wsi with --vulkan-swapchain or --vulkan-x11")
 if args.venus_cpu_wsi and not args.venus_drm:
@@ -201,6 +207,8 @@ if args.expect_channel_placement == "mixed" and args.gpu_channel_peers < 2:
 if args.gpu_resource_runs < 1 or (not args.gpu_resources and (
         args.gpu_resource_runs != 1 or args.expect_channel_placement)):
     parser.error("channel placement and repeated runs require --gpu-resources with a positive count")
+if args.display_bench < 0:
+    parser.error("--display-bench requires a nonnegative run count")
 if args.graphics and not args.program:
     parser.error("--graphics requires --program")
 output = args.vulkan_output
@@ -217,22 +225,40 @@ if output == "glx11" and args.venus_vtest:
     parser.error("--zink-x11 supports direct or --venus-drm")
 if output == "x11" and args.venus_vtest:
     parser.error("--vulkan-x11 supports direct or DRM clients")
-if args.webgpu_lvp or args.freebsd_kms:
+freebsd = args.freebsd_kms or args.freebsd_threads or args.freebsd_venus
+if args.freebsd_venus and not args.virtio_venus:
+    parser.error("--freebsd-venus requires --virtio-venus and an Intel render node")
+if args.webgpu_lvp or freebsd:
     if output or args.program or args.ctrl_c_after is not None or args.capture_running_after is not None or args.nvim_pty:
         parser.error("graphics probes launch their own program")
-    args.program = ["kms-bsd" if args.freebsd_kms else "busybox sh /bin/alter-virtgpu.sh webgpu-lvp"]
-    args.graphics = True
+    args.program = ["thr-bsd" if args.freebsd_threads else
+                    "kms-bsd" if args.freebsd_kms else
+                    "gl-bsd venus-intel pipeline" if args.freebsd_venus == "zink-pbo" else
+                    "gl-bsd venus-intel" if args.freebsd_venus == "zink" else
+                    "vk-bsd" if args.freebsd_venus else "busybox sh /bin/alter-virtgpu.sh webgpu-lvp"]
+    args.graphics = not args.freebsd_threads
     args.exit_diagnostics = not args.diagnostics
 if args.expect_honoka_driver and not args.expect_honoka_vulkan:
     parser.error("--expect-honoka-driver requires --expect-honoka-vulkan")
 if args.honoka_idle_seconds < 0 or (args.honoka_idle_seconds and not args.expect_honoka_vulkan):
     parser.error("a nonnegative idle period requires --expect-honoka-vulkan")
+if args.virtio_venus and (args.gpu != "virtio" or args.virtio_gpu_iommu):
+    parser.error("--virtio-venus requires --gpu virtio without IOMMU")
+direct = bool(args.virtio_venus and args.native_vulkan)
+webgpu_service = bool(args.virtio_venus and args.native_webgpu and args.expect_native_driver == "intel")
+if args.expect_native_driver == "intel" and not (direct or webgpu_service):
+    parser.error("--expect-native-driver intel requires a native client and --virtio-venus")
 native_client = args.native_vulkan or args.native_webgpu
+if args.native_runs < 1 or (args.native_runs != 1 and not native_client):
+    parser.error("--native-runs needs a positive count and a native graphics test")
 if native_client:
     if output or venus_test or args.program or args.ctrl_c_after is not None or args.nvim_editor or args.nvim_pty:
         parser.error("a native graphics probe launches its own dedicated worker")
     worker_mode = "native-webgpu" if args.native_webgpu else "native"
-    args.program = [f"busybox sh /bin/alter-virtgpu.sh {worker_mode}"]
+    if webgpu_service:
+        worker_mode = "service native-webgpu"
+    args.program = ["alter --gpu-vulkan"] if direct else [f"busybox sh /bin/alter-virtgpu.sh {worker_mode}"]
+    args.program *= args.native_runs
     args.graphics = True
     args.exit_diagnostics = not args.diagnostics
 if output or venus_test:
@@ -250,6 +276,8 @@ if output or venus_test:
             test = f"notify-{args.venus_notify} {test}"
         if args.venus_cpu_wsi:
             test = ("cpu-inline " if args.venus_inline_present else "cpu-wsi ") + test
+        if args.venus_service:
+            test = "service " + test
         args.program = [f"busybox sh /bin/{script}.sh {test}".strip()]
     elif cube or wayland:
         args.program = [f"busybox sh /bin/alter-xorg.sh lvp {output}"]
@@ -292,6 +320,10 @@ if args.expect_framebuffer and args.expect_virtio_gpu:
     parser.error("framebuffer and native virtio-gpu expectations are mutually exclusive")
 if args.expect_virtio_gpu and args.gpu != "virtio":
     parser.error("--expect-virtio-gpu requires --gpu virtio")
+if args.expect_display_cursor:
+    if args.gpu != "virtio" or args.virtio_gpu_iommu:
+        parser.error("--expect-display-cursor requires native virtio-gpu scanout")
+    args.expect_display_transactions = True
 if args.virtio_gpu_no_msix or args.expect_virtio_msix:
     if args.gpu != "virtio" or args.virtio_gpu_iommu or (args.virtio_gpu_no_msix and args.expect_virtio_msix):
         parser.error("select a single MSI-X configuration with --gpu virtio and without IOMMU")
@@ -300,29 +332,6 @@ if args.virtio_gpu_iommu and args.gpu != "virtio":
     parser.error("--virtio-gpu-iommu requires --gpu virtio")
 repo = pathlib.Path(__file__).resolve().parents[2]
 logs = pathlib.Path(tempfile.mkdtemp(prefix="nanami-alter-test-"))
-
-
-def read_ppm(path):
-    # QEMU's binary PPM avoids a host image-library dependency. Count complete
-    # RGB pixels, not byte substrings that could straddle adjacent pixels.
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        try:
-            fields = path.read_bytes().split(b"\n", 3)
-        except FileNotFoundError:
-            fields = []
-        if len(fields) == 4:
-            magic, dimensions, maximum, pixels = fields
-            width, height = map(int, dimensions.split())
-            if len(pixels) == width * height * 3:
-                break
-        # HMP may return its prompt before the screenshot is written.
-        time.sleep(0.05)
-    else:
-        raise RuntimeError(f"QEMU screenshot was not completed: {path}")
-    if magic != b"P6" or maximum != b"255":
-        raise RuntimeError(f"Unexpected QEMU PPM format: {path}")
-    return width, height, pixels
 
 
 def expected_layers(updated):
@@ -391,33 +400,6 @@ def cube_surface(path):
     return None
 
 
-def has_triangle(path, cursor=None):
-    width, height, pixels = read_ppm(path)
-    # Locate the fixture inside the moving Honoka window, then check both
-    # sides of the rasterized diagonal. Allow either edge fill convention.
-    green = bytes((0, 255, 0))
-    red = bytes((255, 0, 0))
-    start = pixels.find(green * 255)
-    while start >= 0:
-        y, x = divmod(start // 3, width)
-        if start % 3 == 0 and x + 256 <= width and y + 256 <= height:
-            for row in range(256):
-                offset = start + row * width * 3
-                line = pixels[offset:offset + 256 * 3]
-                prefix = green * (255 - row)
-                if cursor == "x11" and 16 <= row < 32:
-                    prefix = green * 16 + bytes((255, 0, 255)) * 16 + green * (255 - row - 32)
-                if cursor == "kms" and 16 <= row < 48:
-                    marker = bytes((0, 0, 255)) * 16 + bytes((128, 127, 0)) * 16
-                    prefix = green * 16 + marker + green * (255 - row - 48)
-                if not line.startswith(prefix) or not line.endswith(red * row):
-                    break
-            else:
-                return True
-        start = pixels.find(green * 255, start + 3)
-    return False
-
-
 def verify_xorg_cursor(run):
     server = re.search(r'exit pid=(\d+) syscall=\d+ status=0 [^\n]*tgid=\1 image="Xorg"', run)
     if not server:
@@ -450,8 +432,14 @@ firmware = repo / "spencer/a9nloader-rs/tools"
 shutil.copyfile(firmware / "OVMF_VARS.fd", logs / "OVMF_VARS.fd")
 serial = logs / "serial.log"
 print(f"Test logs: {logs}", flush=True)
+machine = "hpet=on"
+if args.intel_dmar:
+    # The PCI storage profiles supply their own controller. Keep the
+    # onboard AHCI function for USB to exercise real boot disk selection.
+    machine = "q35,hpet=on" + ("" if args.storage == "usb" else ",sata=off")
 command = [
-    "qemu-system-x86_64", "-machine", "hpet=on", "-accel", args.accel,
+    "qemu-system-x86_64", "-machine", machine, "-accel", args.accel,
+    *(["-device", "intel-iommu,intremap=off"] if args.intel_dmar else []),
     "-cpu", "host" if args.accel == "kvm" else "max", "-smp", str(args.smp),
     "-m", str(args.memory_mib), "-display", "none", "-serial", f"file:{serial}",
     "-monitor", "stdio",
@@ -464,6 +452,19 @@ command = [
 ]
 if args.gpu == "virtio":
     gpu = "virtio-vga,addr=2,xres=1920,yres=1080"
+    if args.virtio_venus:
+        command[command.index("-display") + 1] = f"egl-headless,rendernode={args.virtio_venus}"
+        gpu = gpu.replace("virtio-vga,", "virtio-vga-gl,blob=on,venus=on,hostmem=256M,")
+    if args.virtio_venus or args.expect_display_cursor:
+        command += ["-vnc", f"unix:{os.path.relpath(logs / 'vnc.sock')}"]
+    if args.expect_display_cursor:
+        command += ["-trace", "enable=virtio_gpu_update_cursor"]
+    if service_prime:
+        for event in ("attach", "detach"):
+            command += ["-trace", "enable=virtio_gpu_cmd_ctx_res_" + event]
+        if args.diagnostics:
+            for event in ("cmd_ctx_submit", "fence_ctrl", "fence_resp"):
+                command += ["-trace", "enable=virtio_gpu_" + event]
     if args.virtio_gpu_no_msix:
         gpu += ",vectors=0"
     if args.virtio_gpu_iommu:
@@ -489,8 +490,11 @@ if args.reorder_download:
 if args.pcap:
     command += ["-object", f"filter-dump,id=capture,netdev=net0,file={logs / 'network.pcap'}"]
 monitor = None
-with (logs / "qemu.log").open("w") as diagnostics:
-    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=diagnostics)
+validation = capture_validation(logs) if args.validate_venus else contextlib.nullcontext({})
+with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
+    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=diagnostics,
+                               env=dict(os.environ, **overrides))
+    application_engine = None
     try:
         monitor = process.stdin
         def send(command):
@@ -507,6 +511,20 @@ with (logs / "qemu.log").open("w") as diagnostics:
                     raise RuntimeError("QEMU monitor closed")
                 received += chunk
             return received
+
+        def screen(path):
+            if args.virtio_venus:
+                from venus_capture import capture
+                capture(path)
+            else:
+                fmt = " -f png" if path.suffix == ".png" else ""
+                send(f"screendump {path}{fmt}")
+
+        def engine(expected):
+            if args.virtio_venus and expected == "intel":
+                from venus_engine import IntelEngine
+                return IntelEngine(args.virtio_venus, process.pid)
+            return None
 
         send(None)  # Consume the initial prompt before the first request.
 
@@ -551,7 +569,7 @@ with (logs / "qemu.log").open("w") as diagnostics:
             send("cpu 0")
             return snapshot
 
-        def wait_for(predicate, timeout=None):
+        def wait_for(predicate, timeout=None, interval=0.2):
             if timeout is None:
                 timeout = args.timeout
             deadline = time.monotonic() + timeout
@@ -561,8 +579,8 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 text = serial.read_text(errors="replace") if serial.exists() else ""
                 if args.expect_honoka_vulkan or args.native_vulkan:
                     failure = re.search(
-                        r"\[ *native\.venus\] (?:codec stage=|FAIL )[^\r\n]*"
-                        r"|\[ *honoka\] Vulkan (?:disabled|startup failed)[^\r\n]*"
+                        r"\[ *native\.venus\] (?:(?:GPU )?codec stage=|FAIL )[^\r\n]*"
+                        r"|\[ *honoka\] Vulkan (?:disabled|startup failed|tile \d+ expired|discarded late tile)[^\r\n]*"
                         r"|\[ *honoka\.venus\] (?:service|staging page=\d+) failed[^\r\n]*", text)
                     if failure:
                         raise RuntimeError(f"Vulkan failure {failure[0]}")
@@ -571,7 +589,7 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 result = predicate(text)
                 if result:
                     return result
-                time.sleep(0.2)
+                time.sleep(interval)
             # Firmware stalls can leave only terminal control codes on
             # serial. Record the vCPU state even if the loader never started.
             with (logs / "timeout.log").open("wb") as report:
@@ -586,10 +604,7 @@ with (logs / "qemu.log").open("w") as diagnostics:
         # The first compositor frame can predate creation of the shell
         # window. Wait for its input queue and notification binding before
         # injecting the first scancode, even when other CPUs are logging.
-        wait_for(lambda text: "[              honoka] online" in text
-                 or "[              honoka] initial render done" in text)
-        def shell_ready(text):
-            return serial_record(text, "[shell] input-ready")
+        wait_for(honoka_ready)
 
         text = serial.read_text(errors="replace")
         if not shell_ready(text):
@@ -604,7 +619,8 @@ with (logs / "qemu.log").open("w") as diagnostics:
         if args.expect_display_transactions:
             text = serial.read_text(errors="replace")
             kind = "virtual" if args.gpu == "virtio" and not args.virtio_gpu_iommu else "framebuffer"
-            if f"display transactions ready kind={kind}" not in text or "initial render done" not in text:
+            if (not serial_record(text, f"[honoka] display transactions ready kind={kind}")
+                    or not serial_record(text, "[honoka] initial render done")):
                 # Require positive evidence from a completed frame if either
                 # boot record was split by concurrent serial writers.
                 wait_for(lambda log: f"display transactions presented kind={kind}" in log)
@@ -615,15 +631,16 @@ with (logs / "qemu.log").open("w") as diagnostics:
             print(f"PASS {kind} display transactions (smp={args.smp})", flush=True)
         if args.expect_framebuffer:
             text = serial.read_text(errors="replace")
-            startups = re.findall(r"spawned \./bin/fb-server pid=\d+", text)
             # SMP serial messages can interleave inside the prefix of the
             # multi-part mapping log. The cache marker is emitted only after
             # mapping, validation and the initial framebuffer clear complete.
-            initialized = re.search(r"unchanged-pixel cache bytes=", text)
-            published = re.search(r"\[\s*fb-server\] service registered: display_service", text)
-            if len(startups) != 1 or initialized is None or published is None:
+            initialized = serial_record_end(text, "[fb-server] unchanged-pixel cache bytes=0x")
+            publication = "[fb-server] service registered: display_service"
+            published = serial_record_end(text, publication)
+            if (not started_once(text, "fb-server") or initialized is None or published is None
+                    or serial_record(text[published:], publication)):
                 raise RuntimeError("Framebuffer fallback was not started/published exactly once")
-            if initialized.start() >= published.start():
+            if not serial_record(text[initialized:], publication):
                 raise RuntimeError("Framebuffer service was published before initialization")
             if re.search(r"\[\s*driver-manager\] (?:Intel )?native display ready", text):
                 raise RuntimeError("Native and framebuffer display backends are both active")
@@ -632,7 +649,7 @@ with (logs / "qemu.log").open("w") as diagnostics:
         if args.expect_virtio_gpu:
             text = serial.read_text(errors="replace")
             # Another CPU may print between "spawned" and the image path.
-            if len(re.findall(r"\./bin/virtio-gpu-server pid=\d+", text)) != 1:
+            if not started_once(text, "virtio-gpu-server"):
                 raise RuntimeError("Virtio GPU was not selected exactly once")
             if re.search(r"\[\s*virtio-gpu\] native 2D scanout=", text) is None or "GPU surface ready" not in text:
                 raise RuntimeError("Virtio GPU or Honoka common GPU canvas did not initialize")
@@ -652,8 +669,48 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 send(f"sendkey {key} 50")
                 time.sleep(args.key_interval)
 
+        if args.expect_display_cursor:
+            from venus_capture import capture
+            wait_for(lambda log: "display cursor enabled" in log)
+            capture(logs / "cursor.bgra", cursor=True)
+
+            def cursor_trace():
+                return re.findall(
+                    r"virtio_gpu_update_cursor scanout (\d+), x (\d+), y (\d+), (update|move), res (0x[0-9a-f]+)",
+                    (logs / "qemu.log").read_text(errors="replace"))
+
+            updates = cursor_trace()
+            if not updates or updates[-1][3] != "update" or updates[-1][4] == "0x0":
+                raise RuntimeError(f"Missing nonzero cursor resource in QEMU trace {updates}")
+            scanout, x, y, _, resource = updates[-1]
+            send("mouse_move -42 17")
+            wait_for(lambda _: len(cursor_trace()) > len(updates), interval=0.025)
+            moves = cursor_trace()[len(updates):]
+            if (any(m[0] != scanout or m[3:] != ("move", resource) for m in moves)
+                    or moves[-1][1:3] == (x, y)):
+                raise RuntimeError(f"Unexpected VirtIO cursor moves {moves}")
+            print(f"PASS VirtIO cursor image and move {x},{y} -> {moves[-1][1]},{moves[-1][2]}", flush=True)
+
         def type_command(command):
             type_keys(command + "\n")
+
+        def focus_shell():
+            # Closing the foreground client intentionally clears keyboard
+            # focus. Return to the shell content before typing diagnostics.
+            # As in the Negoto desktop harness, keep each PS/2 displacement
+            # small and let the queue drain between relative moves.
+            for _ in range(30):
+                send("mouse_move -100 -100")
+                time.sleep(0.08)
+            # Keep the pointer inside shell content and outside the
+            # independently verified triangle and layer rectangles.
+            for _ in range(5):
+                send("mouse_move 100 40")
+                time.sleep(0.1)
+            send("mouse_button 1")
+            time.sleep(0.15)
+            send("mouse_button 0")
+            time.sleep(0.5)
 
         def host_snapshot():
             if not args.host_resources:
@@ -704,19 +761,39 @@ with (logs / "qemu.log").open("w") as diagnostics:
             return int(match[1]), int(match[2])
 
         if args.expect_honoka_vulkan:
+            # A counter query repeats the immutable registration snapshot
+            # after noisy SMP boot diagnostics. Keep all identity checks.
+            wait_for(lambda text: re.search(
+                r"honoka\] Vulkan tiles=[1-9]\d* pixels=[1-9]\d* alpha=224 layers=[1-9]\d*\n", text))
+            compositor_engine = engine(args.expect_honoka_driver)
+            before_composition = composition_counts()
             driver = wait_for(lambda text: venus_identity(text, "honoka", args.expect_honoka_driver))
             print(driver[0].strip(), flush=True)
             staging = wait_for(lambda text: re.search(
                 r"\[\s*honoka\] Vulkan staging pages=([1-9]\d*) bytes=([1-9]\d*)\n", text))
             if int(staging[1]) * 4096 != int(staging[2]):
                 raise RuntimeError(f"Inconsistent Vulkan staging size {staging[0]}")
-            wait_for(lambda text: re.search(
-                r"\[\s*honoka\] Vulkan tiles=1 pixels=[1-9]\d* alpha=224", text))
-            before_composition = composition_counts()
             time.sleep(args.honoka_idle_seconds)
+        if args.intel_icd_check:
+            start = len(serial.read_text(errors="replace"))
+            type_command("/bin/intel-icd-check")
+            def observed(text):
+                run = text[start:]
+                failure = re.search(r"intel\.(?:check|peer)\] (?:panic|failed)[^\n]*", run)
+                if failure:
+                    raise RuntimeError(failure[0])
+                if not serial_record(run, "[intel.peer] PASS Venus rejected missing fill vendor=0x8086 device=0x3e91 stage=30"):
+                    return None
+                return re.search(r"intel\.check\] PASS rejected unchanged pixels batches=(\d+)\n", run)
+            checked = wait_for(observed)
+            if int(checked[1]) < 4:
+                raise RuntimeError("Missing Mesa initialization or render batch")
+            print(f"PASS native ANV negative test (no GPU, {checked[1]} batches, smp={args.smp})",
+                  flush=True)
         programs = args.program
         if programs is None:
-            if args.nvim_pty or args.gpu_resources or args.profile_composition or args.honoka_layers:
+            if (args.nvim_pty or args.gpu_resources or args.display_bench or args.profile_composition
+                    or args.honoka_layers or args.intel_icd_check or args.expect_display_cursor):
                 programs = []
             elif args.nvim_editor:
                 programs = ["nvim --headless -u /dev/null -i NONE -c q"]
@@ -729,18 +806,28 @@ with (logs / "qemu.log").open("w") as diagnostics:
                         "nvim --headless -u /dev/null -i NONE -l /tmp/nvim-pty.lua",
                         "busybox grep -x nvim-pty-ok /tmp/nvim-pty-ok"]
         for index, program in enumerate(programs):
+            if index and native_client:
+                focus_shell()
             # Match against the same decoded/newline-normalized text used below.
             # Byte offsets drift with CRLF or UTF-8 serial output.
             start = len(serial.read_text(errors="replace"))
             flags = "-d" if args.exit_diagnostics else ("-t -d" if args.diagnostics else "-t")
             if native_client:
-                flags += " -g --native-webgpu" if args.native_webgpu else " -g --native-vulkan"
+                if webgpu_service:
+                    flags += " -g --native-webgpu-service"
+                else:
+                    flags += " -g --native-webgpu" if args.native_webgpu else " -g --native-vulkan"
             elif args.graphics or output or venus_test:
                 flags += " -g --fb-size 640x480"
-            guest = "freebsd" if args.freebsd_kms else "linux"
-            if args.freebsd_kms:
+            guest = "freebsd" if freebsd else "linux"
+            if freebsd:
                 flags += " -os freebsd"
-            type_keys(f"alter {flags} /alter/{guest}/bin/{program}")
+            type_keys(program if direct else f"alter {flags} /alter/{guest}/bin/{program}")
+            trace_engine = args.venus_service or args.freebsd_venus or webgpu_service
+            application_engine = engine("intel") if trace_engine else (
+                engine(args.expect_native_driver) if direct else None)
+            if trace_engine:
+                application_engine.start()
             host_start = host_snapshot()
             type_keys("\n")
             if args.ctrl_c_after is not None:
@@ -757,9 +844,19 @@ with (logs / "qemu.log").open("w") as diagnostics:
                     r"managed rootfs process image=" + re.escape(program.split()[0]) + r" pid=(\d+)",
                     text[start:]))
                 time.sleep(args.capture_running_after)
-                send(f"screendump {logs / f'running-{index}.png'} -f png")
+                screen(logs / f'running-{index}.png')
             def guest_exit(text):
                 text = text[start:]
+                if trace_engine:
+                    launch = re.search(r"\[ *alter\] spawn failed stage=[^\n]+", text)
+                    if launch:
+                        raise RuntimeError(launch[0])
+                    failure = re.search(
+                        r"\[ *alter\.gpu\] (?:.*error=|context failed)[^\n]*"
+                        r"|\[ *virtio-gpu\] (?:controlq failed|device lacks context fence)[^\n]*"
+                        r"|\[ *honoka\] display present failed[^\n]*", text)
+                    if failure:
+                        raise RuntimeError(f"GPU service failure {failure[0]}")
                 spawned = re.search(r"managed rootfs process image=" + re.escape(program.split()[0]) + r" pid=(\d+)", text)
                 if not spawned:
                     return None
@@ -773,7 +870,7 @@ with (logs / "qemu.log").open("w") as diagnostics:
                     if guest_exit(text):
                         raise RuntimeError("vkcube exited before two distinct frames reached scanout")
                     screenshot.unlink(missing_ok=True)
-                    send(f"screendump {screenshot}")
+                    screen(screenshot)
                     capture = cube_surface(screenshot)
                     if capture is None:
                         return False
@@ -792,7 +889,7 @@ with (logs / "qemu.log").open("w") as diagnostics:
                     if guest_exit(text):
                         raise RuntimeError(f"{program} exited before a valid triangle appeared")
                     screenshot.unlink(missing_ok=True)
-                    send(f"screendump {screenshot}")
+                    screen(screenshot)
                     cursor = "kms" if output in ("kms", "gbm", "atomic") else output
                     return has_triangle(screenshot, cursor=cursor)
                 wait_for(verify_frame)
@@ -815,19 +912,25 @@ with (logs / "qemu.log").open("w") as diagnostics:
                         return re.search(
                             r"\[ *native\.webgpu\] PASS renderer=(\d+) frames=64 checked=4177920 render-ns=[1-9]\d*\n",
                             run)
+                    if direct:
+                        return re.search(
+                            r"\[ *native\.venus\] PASS renderer=(\d+) version=0x[0-9a-f]+ api=0x[0-9a-f]+ "
+                            r"vendor=0x[0-9a-f]+ device=0x[0-9a-f]+ type=\d+ name=[^\n]+\n", run)
                     return re.search(
                         r"\[ *native\.venus\] PASS renderer=(\d+) version=0x[0-9a-f]+ api=0x[0-9a-f]+ "
                         r"vendor=0x10005 device=0x[0-9a-f]+ type=4 name=llvmpipe[^\n]*\n", run)
                 screenshot = logs / "triangle.ppm"
                 def native_frame(text):
+                    if application_engine and not trace_engine:
+                        application_engine.observe_new()
                     if native_device(text):
                         raise RuntimeError(f"Native {api} window closed before triangle capture")
                     if not re.search(rf"\[ *native\.{tag}\] window ready", text[start:]):
                         return False
                     screenshot.unlink(missing_ok=True)
-                    send(f"screendump {screenshot}")
+                    screen(screenshot)
                     return has_triangle(screenshot)
-                wait_for(native_frame)
+                wait_for(native_frame, interval=0.025 if application_engine else 0.2)
                 print(f"PASS native {api} triangle on Honoka display", flush=True)
                 device = wait_for(native_device)
                 count = 1 if args.native_webgpu else 4
@@ -836,13 +939,23 @@ with (logs / "qemu.log").open("w") as diagnostics:
                     raise RuntimeError(f"Missing {api} image release receipts")
                 if args.native_webgpu:
                     run = serial.read_text(errors="replace")[start:]
-                    if not re.search(r"\[ *native\.webgpu\] driver=llvmpipe type=CPU vendor=0x10005 ", run):
+                    if webgpu_service:
+                        match = re.search(
+                            r"\[ *native\.webgpu\] driver=venus type=integrated vendor=0x8086 device=(0x[0-9a-f]+)", run)
+                        if not match or int(match[1], 16) != application_engine.device:
+                            raise RuntimeError("WebGPU adapter does not match the Intel render node")
+                        if not re.search(r"alter\.gpu\] Venus service bound session=\d+ capset=[1-9]\d*", run):
+                            raise RuntimeError("Missing the native WebGPU service binding")
+                        application_engine.require_progress("native WebGPU")
+                    elif not re.search(r"\[ *native\.webgpu\] driver=llvmpipe type=CPU vendor=0x10005 ", run):
                         raise RuntimeError("Missing WebGPU software adapter identity")
                     print(device[0].strip(), flush=True)
             if args.native_vulkan:
-                identity = venus_identity(serial.read_text(errors="replace")[start:], "native", "lavapipe")
+                identity = venus_identity(serial.read_text(errors="replace")[start:], "native", args.expect_native_driver)
                 if not identity:
                     raise RuntimeError("Missing native Vulkan capability report")
+                if application_engine:
+                    application_engine.require("native", identity)
                 print(identity[0].strip(), flush=True)
                 metrics = re.search(
                     r"\[ *native\.venus\] properties=64 single-ns=([1-9]\d*) batch4-ns=([1-9]\d*)\n",
@@ -876,10 +989,34 @@ with (logs / "qemu.log").open("w") as diagnostics:
                     raise RuntimeError("Native swapchain did not present both images twice")
                 print(device[0].strip(), metrics[0].strip(), transfer[0].strip(),
                       blends[0].strip(), planes[0].strip(), frames[0].strip(), swap[0].strip(), flush=True)
-            exited = wait_for(guest_exit)
+            if direct:
+                report_host(f"program-{index}", host_start)
+                # Alpha and driver-manager both report the provider. Their
+                # serial writes can interleave with unrelated CPUs. Require
+                # a complete executable name and exact PID in either report.
+                provider = rf"(?:spawn pid={device[1]} \./bin/virtio-gpu-server |" \
+                           rf"driver-manager\] spawned \./bin/virtio-gpu-server pid={device[1]}\n)"
+                if not re.search(provider, serial.read_text(errors="replace")):
+                    raise RuntimeError("Vulkan provider PID does not match the VirtIO GPU server")
+                print(f"PASS native VirtIO Venus ({args.expect_native_driver}, smp={args.smp})", flush=True)
+                continue
+            exited = wait_for(guest_exit, interval=0.025 if trace_engine else 0.2)
+            if trace_engine:
+                application_engine.stop()
             report_host(f"program-{index}", host_start)
             if exited[1] != "0":
+                if freebsd:
+                    # Let the graphics session close and the shell repaint
+                    # the terminal with libdrm and EGL diagnostics.
+                    time.sleep(1)
+                    screen(logs / "screen.png")
                 raise RuntimeError(f"{program} exited with status {exited[1]}")
+            if args.freebsd_venus:
+                run = serial.read_text(errors="replace")[start:]
+                if not re.search(r"alter\.gpu\] Venus service bound session=\d+ capset=[1-9]\d*", run):
+                    raise RuntimeError("Missing the FreeBSD GPU service binding")
+                application_engine.require_progress("Alter/FreeBSD")
+                print(f"PASS FreeBSD Mesa Venus {args.freebsd_venus} readback (smp={args.smp})")
             if native_client:
                 worker = "webgpu-worker" if args.native_webgpu else "venus-server"
                 if not re.search(
@@ -890,11 +1027,42 @@ with (logs / "qemu.log").open("w") as diagnostics:
             if venus_test or cube or wayland or output in ("x11", "glx11") or args.webgpu_lvp:
                 client = "vkcube" if cube else "gl-check" if output == "glx11" else {
                     "vulkan": "vk-check", "info": "vulkaninfo", "zink": "gl-check", "zink-pbo": "gl-check",
-                    "webgpu": "webgpu-check", "sync": "sync-check", "multi": "vk-check", "recovery": "vk-check",
-                    "timeline": "vk-check", "external": "vk-check", "external-sync": "vk-check",
+                    "webgpu": "webgpu-check", "sync": "sync-check", "blob": "sync-check", "multi": "vk-check", "recovery": "vk-check",
+                    "timeline": "vk-check", "transfer": "vk-check", "record": "vk-check", "timestamp": "vk-check", "future": "vk-check", "external": "vk-check", "external-sync": "vk-check",
                     "external-fence": "vk-check",
                 }["webgpu" if args.webgpu_lvp else venus_test or "vulkan"]
                 run = serial.read_text(errors="replace")[start:]
+                if args.venus_service:
+                    if not re.search(r"alter\.gpu\] Venus service bound session=\d+ capset=[1-9]\d*", run):
+                        raise RuntimeError("Missing the Alter GPU service binding")
+                    if service_prime:
+                        if not re.search(r"alter\.gpu\] Venus service bound [^\n]*sharing=true", run):
+                            raise RuntimeError("Renderer did not advertise shared blobs")
+                        if venus_test != "external" and "sharing=true timelines=true" not in run:
+                            raise RuntimeError("Renderer did not advertise context timelines")
+                        # Independently require the same host resource in two
+                        # live contexts and both DETACHes before application exit.
+                        live = {}
+                        shared = set()
+                        for op, ctx, res in re.findall(
+                            r"virtio_gpu_cmd_ctx_res_(attach|detach) ctx (0x[0-9a-f]+), res (0x[0-9a-f]+)",
+                            (logs / "qemu.log").read_text(errors="replace"),
+                        ):
+                            owners = live.setdefault(res, set())
+                            if op == "attach":
+                                owners.add(ctx)
+                                if len(owners) >= 2:
+                                    shared.add(res)
+                            else:
+                                owners.discard(ctx)
+                        if not shared or any(live[res] for res in shared):
+                            raise RuntimeError(f"Missing PRIME attach/detach pair for {shared}")
+                        print(f"PASS shared VirtIO resource and release {sorted(shared)}", flush=True)
+                        application_engine.require_progress("Alter/Linux PRIME", minimum=2)
+                    elif venus_test not in ("info", "sync", "blob"):
+                        application_engine.require_progress("Alter/Linux")
+                    if not re.search(r'exit pid=(\d+) syscall=\d+ status=0 [^\n]*tgid=\1 image="nanami-gpu"', run):
+                        raise RuntimeError("GPU service launcher did not exit cleanly")
                 if args.diagnostics and output == "x11":
                     verify_xorg_cursor(run)
                 if venus_test in ("multi", "recovery", "external", "external-sync", "external-fence"):
@@ -930,20 +1098,7 @@ with (logs / "qemu.log").open("w") as diagnostics:
             print(f"PASS {program} (smp={args.smp})", flush=True)
             time.sleep(1)
         if programs and (args.profile_composition or args.expect_honoka_vulkan):
-            # Closing the foreground client intentionally clears keyboard
-            # focus. Return to the shell content before typing diagnostics.
-            # As in the Negoto desktop harness, keep each PS/2 displacement
-            # small and let the queue drain between relative moves.
-            for _ in range(30):
-                send("mouse_move -100 -100")
-                time.sleep(0.08)
-            for _ in range(5):
-                send("mouse_move 40 40")
-                time.sleep(0.1)
-            send("mouse_button 1")
-            time.sleep(0.15)
-            send("mouse_button 0")
-            time.sleep(0.5)
+            focus_shell()
         if args.profile_composition:
             start = len(serial.read_text(errors="replace"))
             type_command("nanami-info display --profile start")
@@ -963,6 +1118,8 @@ with (logs / "qemu.log").open("w") as diagnostics:
             time.sleep(1)
         if args.expect_honoka_vulkan:
             end_tiles, end_pixels = composition_counts()
+            if compositor_engine:
+                compositor_engine.require("Honoka", driver, resident=True)
             tiles, pixels = end_tiles - before_composition[0], end_pixels - before_composition[1]
             if tiles <= 0 or pixels <= 0:
                 raise RuntimeError("No new Vulkan tiles were displayed")
@@ -970,6 +1127,15 @@ with (logs / "qemu.log").open("w") as diagnostics:
                   f"tiles={tiles} pixels={pixels} (smp={args.smp})", flush=True)
         if reorder is not None:
             reorder.assert_reordered()
+        prompt = ShellPrompt(logs, screen)
+        for run_index in range(args.display_bench):
+            start = len(serial.read_text(errors="replace"))
+            type_command("nanami-info display --bench")
+            metric = wait_for(lambda text: DISPLAY_BENCH.search(text, start))
+            print(f"PASS {metric[0]} (run={run_index + 1} smp={args.smp})", flush=True)
+            # The benchmark writes serial before nanami-info returns. Do
+            # not let the next command's first keys reach that child.
+            wait_for(prompt.ready)
         if args.gpu_resources:
             start = len(serial.read_text(errors="replace"))
             if args.expect_display_transactions:
@@ -1046,7 +1212,7 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 deadline = time.monotonic() + 1.4
                 while time.monotonic() < deadline:
                     capture.unlink(missing_ok=True)
-                    send(f"screendump {capture}")
+                    screen(capture)
                     if layers_match(capture, rows):
                         break
                     time.sleep(0.06)
@@ -1060,11 +1226,12 @@ with (logs / "qemu.log").open("w") as diagnostics:
             print(f"PASS Honoka 5 windows, 43008 pixels, partial damage (smp={args.smp})", flush=True)
         if args.native_info:
             for label, command in [("pci", "pci-info"), ("pci-numeric", "pci-info -n"),
-                                   ("pci-verbose", "pci-info -nn -v"), ("network", "net-info")]:
+                                   ("pci-verbose", "pci-info -nn -v"), ("network", "net-info"),
+                                   ("gpu", "nanami-info display --gpu")]:
                 type_command("clear")
                 type_command(command)
                 time.sleep(2)
-                send(f"screendump {logs / f'native-{label}.png'} -f png")
+                screen(logs / f'native-{label}.png')
             print("Captured native info commands; inspect native-*.png", flush=True)
         if args.nvim_editor:
             start = len(serial.read_text(errors="replace"))
@@ -1073,11 +1240,11 @@ with (logs / "qemu.log").open("w") as diagnostics:
             wait_for(lambda text: re.search(r"managed rootfs process image=nvim pid=(\d+)", text[start:]))
             # Keep strace out of the alternate screen; it is itself terminal output.
             time.sleep(7)
-            send(f"screendump {logs / 'nvim-started.png'} -f png")
+            screen(logs / 'nvim-started.png')
             type_keys("invim-compat-ok")
             send("sendkey esc 50")
             time.sleep(0.5)
-            send(f"screendump {logs / 'nvim-edited.png'} -f png")
+            screen(logs / 'nvim-edited.png')
             if args.nvim_pty:
                 type_keys(":w\n")
                 type_keys(":terminal /bin/busybox sh -i\n")
@@ -1085,7 +1252,7 @@ with (logs / "qemu.log").open("w") as diagnostics:
                 send("sendkey i 50")
                 type_keys("echo ui-pty-visible\n")
                 time.sleep(1)
-                send(f"screendump {logs / 'nvim-pty-visible.png'} -f png")
+                screen(logs / 'nvim-pty-visible.png')
                 type_keys("exit\n")
                 time.sleep(2)
                 send("sendkey ctrl-backslash 50")
@@ -1101,12 +1268,12 @@ with (logs / "qemu.log").open("w") as diagnostics:
                         type_keys(":" + command + "\n")
                     time.sleep(1)
                     screenshot = logs / f"nvim-{label}.ppm"
-                    send(f"screendump {screenshot}")
+                    screen(screenshot)
                     verify_ppm_color(screenshot, color)
                 print(f"PASS Neovim automatic RGB and indexed-color rendering (smp={args.smp})", flush=True)
             type_keys(":wq\n")
             time.sleep(2)
-            send(f"screendump {logs / 'nvim-after-quit.png'} -f png")
+            screen(logs / 'nvim-after-quit.png')
             start = len(serial.read_text(errors="replace"))
             type_command("alter -t /alter/linux/bin/busybox grep -x nvim-compat-ok /tmp/nvim-editor.txt")
 
@@ -1135,7 +1302,7 @@ with (logs / "qemu.log").open("w") as diagnostics:
             # verification remains in the checked --program runs above.
             for frame in range(2):
                 time.sleep(1)
-                send(f"screendump {logs / f'visual-{frame}.png'} -f png")
+                screen(logs / f'visual-{frame}.png')
             print(f"Captured untraced {args.visual_program}; inspect visual-*.png", flush=True)
         if args.ui_stress:
             type_command("clear")
@@ -1148,10 +1315,10 @@ with (logs / "qemu.log").open("w") as diagnostics:
             # a pre-existing, separate limitation.
             send("sendkey kp_9 50")
             time.sleep(1)
-            send(f"screendump {logs / 'scroll-up.png'} -f png")
+            screen(logs / 'scroll-up.png')
             send("sendkey kp_3 50")
             time.sleep(1)
-            send(f"screendump {logs / 'scroll-bottom.png'} -f png")
+            screen(logs / 'scroll-bottom.png')
             type_command("clear")
             type_command("echo ring-cache-ok")
             send("sendkey kp_8 50")
@@ -1160,15 +1327,25 @@ with (logs / "qemu.log").open("w") as diagnostics:
             send("mouse_move -120 -80")
             time.sleep(1)
             print(f"UI stress finished; inspect scroll-up.png, scroll-bottom.png, screen.png (smp={args.smp})", flush=True)
-        send(f"screendump {logs / 'screen.png'} -f png")
+        screen(logs / 'screen.png')
         if args.expect_display_transactions:
             text = serial.read_text(errors="replace")
             if "display present failed" in text or "controlq failed" in text:
                 raise RuntimeError("Display commit failed during guest activity")
     finally:
+        if application_engine:
+            application_engine.stop()
         if monitor is not None:
+            if args.virtio_venus and not (logs / 'screen.png').exists():
+                try:
+                    from venus_capture import capture
+                    capture(logs / 'screen.png')
+                except (OSError, RuntimeError):
+                    pass  # Preserve the original boot or rendering error.
             try:
-                monitor.write(f"screendump {logs / 'screen.png'} -f png\nquit\n".encode())
+                if not args.virtio_venus:
+                    monitor.write(f"screendump {logs / 'screen.png'} -f png\n".encode())
+                monitor.write(b"quit\n")
                 monitor.flush()
             except OSError:
                 pass

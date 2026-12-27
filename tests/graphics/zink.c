@@ -1,13 +1,22 @@
-// Verify real EGL context creation, GLSL compilation and OpenGL readback.
+// Verify EGL and GLX context creation, GLSL compilation and OpenGL readback.
 #define _POSIX_C_SOURCE 200809L
 #define GL_GLEXT_PROTOTYPES 1
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
+#ifdef NANAMI_FREEBSD_STATIC
 #include <GL/glcorearb.h>
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#else
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
+#include <GL/glx.h>
+#include <GL/glxext.h>
+#include "x11-readback.h"
+#endif
 #include <unistd.h>
 #include <stdint.h>
+#include "engine.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,11 +38,12 @@ static int compare_ns(const void *left, const void *right) {
 
 static void check(int success, const char *op) {
     if (!success) {
-        fprintf(stderr, "%s failed (EGL %#x)\n", op, eglGetError());
+        fprintf(stderr, "%s failed\n", op);
         exit(EXIT_FAILURE);
     }
 }
 
+#include "zink-context.h"
 #include "zink-readback.h"
 
 static GLuint shader(GLenum type, const char *src) {
@@ -53,67 +63,39 @@ static GLuint shader(GLenum type, const char *src) {
 
 int main(int argc, char **argv) {
     int compare = argc == 3 && !strcmp(argv[2], "pipeline");
-    int windowed = argc == 3 && !strcmp(argv[2], "x11");
-    int venus = argc >= 2 && !strcmp(argv[1], "venus-lvp");
-    if ((!windowed && !compare && argc != 2) || (!venus && strcmp(argv[1], "lvp"))) {
-        fprintf(stderr, "Usage: %s lvp|venus-lvp [x11|pipeline]\n", argv[0]);
+    int glx = argc == 3 && !strcmp(argv[2], "glx");
+    int windowed = glx || (argc == 3 && !strcmp(argv[2], "x11"));
+    int intel = argc >= 2 && (!strcmp(argv[1], "venus-intel") || !strcmp(argv[1], "intel"));
+    int venus = argc >= 2 && (!strcmp(argv[1], "venus-intel") || !strcmp(argv[1], "venus-lvp"));
+    if ((!windowed && !compare && argc != 2) || (!venus && !intel && strcmp(argv[1], "lvp"))) {
+        fprintf(stderr, "Usage: %s intel|lvp|venus-lvp|venus-intel [x11|glx|pipeline]\n", argv[0]);
         return 2;
     }
     uint64_t start = now_ns();
-    Display *x = NULL;
-    Window window = 0;
-    Colormap colormap = 0;
+    struct zink_context ctx = {0};
+#ifdef NANAMI_FREEBSD_STATIC
+    check(!windowed && venus, "static surfaceless Venus");
+    int master = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    check(master >= 0 && ioctl(master, _IO('N', 0x76), 0) == 0, "FreeBSD GPU service");
+    check(!setenv("MESA_LOADER_DRIVER_OVERRIDE", "zink", 1), "select Zink");
+#else
     if (windowed) {
         check(XInitThreads(), "XInitThreads");
-        x = XOpenDisplay(NULL);
-        check(x != NULL, "XOpenDisplay");
+        ctx.x = XOpenDisplay(NULL);
+        check(ctx.x != NULL, "XOpenDisplay");
     }
-    EGLDisplay display = x ? eglGetPlatformDisplay(EGL_PLATFORM_X11_KHR, x, NULL) :
-                             eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, NULL, NULL);
-    check(display != EGL_NO_DISPLAY && eglInitialize(display, NULL, NULL), "eglInitialize");
-    check(eglBindAPI(EGL_OPENGL_API), "eglBindAPI");
-    const EGLint attrs[] = {
-        EGL_SURFACE_TYPE, x ? EGL_WINDOW_BIT : EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
-        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, x ? 0 : 8, EGL_NONE,
-    };
-    EGLConfig config;
-    EGLint count;
-    check(eglChooseConfig(display, attrs, &config, 1, &count) && count == 1, "eglChooseConfig");
-    const EGLint dims[] = {EGL_WIDTH, SIDE, EGL_HEIGHT, SIDE, EGL_NONE};
-    EGLSurface surface;
-    if (x) {
-        EGLint visual;
-        check(eglGetConfigAttrib(display, config, EGL_NATIVE_VISUAL_ID, &visual), "get visual");
-        XVisualInfo query = {.visualid = (VisualID)visual, .screen = DefaultScreen(x)};
-        int matches;
-        XVisualInfo *vi = XGetVisualInfo(x, VisualIDMask | VisualScreenMask, &query, &matches);
-        check(vi && matches > 0, "find X visual");
-        Window root = RootWindow(x, vi->screen);
-        colormap = XCreateColormap(x, root, vi->visual, AllocNone);
-        XSetWindowAttributes options = {.colormap = colormap, .border_pixel = 0};
-        window = XCreateWindow(x, root, 32, 32, SIDE, SIDE, 0, vi->depth, InputOutput,
-                               vi->visual, CWColormap | CWBorderPixel, &options);
-        XFree(vi);
-        XStoreName(x, window, "Nanami Zink");
-        XMapWindow(x, window);
-        XSync(x, False);
-        surface = eglCreatePlatformWindowSurface(display, config, &window, NULL);
-    } else {
-        surface = eglCreatePbufferSurface(display, config, dims);
-    }
-    check(surface != EGL_NO_SURFACE, "EGL surface");
-    const EGLint profile[] = {
-        EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 3,
-        EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT, EGL_NONE,
-    };
-    EGLContext context = eglCreateContext(display, config, EGL_NO_CONTEXT, profile);
-    check(context != EGL_NO_CONTEXT, "eglCreateContext");
-    check(eglMakeCurrent(display, surface, surface, context), "eglMakeCurrent");
+    if (glx)
+        init_glx(&ctx);
+    else
+#endif
+        init_egl(&ctx, windowed);
     uint64_t init = now_ns() - start;
     const char *renderer = (const char *)glGetString(GL_RENDERER);
     check(renderer != NULL, "GL_RENDERER");
     printf("renderer=%s version=%s\n", renderer, glGetString(GL_VERSION));
-    check(strstr(renderer, "zink") && strstr(renderer, "llvmpipe") &&
+    check(strstr(renderer, "zink") &&
+          (intel ? strstr(renderer, "Intel") && !strstr(renderer, "llvmpipe") :
+                   strstr(renderer, "llvmpipe") != NULL) &&
           !!strstr(renderer, "Venus") == venus, "Zink backend selection");
     GLuint vert = shader(GL_VERTEX_SHADER,
         "#version 330 core\n"
@@ -132,14 +114,20 @@ int main(int argc, char **argv) {
     glUseProgram(program);
     // X11 screen coordinates run downwards. Keep the captured triangle
     // in the upper-left, matching the Vulkan presentation probes.
-    glUniform1f(glGetUniformLocation(program, "ySign"), x ? -1.0f : 1.0f);
+    glUniform1f(glGetUniformLocation(program, "ySign"), windowed ? -1.0f : 1.0f);
     GLuint vao;
     glGenVertexArrays(1, &vao);
     glBindVertexArray(vao);
     glViewport(0, 0, SIDE, SIDE);
     const int profiling = getenv("NANAMI_VENUS_PROFILE") != NULL;
     uint64_t elapsed = 0, draw = 0, swapped = 0, latency[FRAMES];
+#ifdef __linux__
+    struct engine_snapshot engine = {0};
+#endif
     for (unsigned frame = 0; frame <= FRAMES; ++frame) {
+#ifdef __linux__
+        if (frame == 1 && !engine_check(&engine, argv[1], 0)) return EXIT_FAILURE;
+#endif
         memset(pixels, 0, sizeof(pixels));
         start = now_ns();
         glClearColor(1, 0, 0, 1);
@@ -153,19 +141,35 @@ int main(int argc, char **argv) {
             draw += mid - start;
         }
         check(glGetError() == GL_NO_ERROR, "OpenGL draw and readback");
-        verify_readback(pixels, 0, x != NULL);
-        if (x) {
+        verify_readback(pixels, 0, windowed);
+        if (windowed) {
             start = now_ns();
-            check(eglSwapBuffers(display, surface), "eglSwapBuffers");
+            swap_window(&ctx);
             if (frame) swapped += now_ns() - start;
         }
     }
-    if (x) {
+#ifdef __linux__
+    if (!engine_check(&engine, argv[1], 1)) return EXIT_FAILURE;
+#endif
+    if (windowed) {
         glFinish();
-        XSync(x, False);
+#ifndef NANAMI_FREEBSD_STATIC
+        XSync(ctx.x, False);
+#endif
         printf("X11 swap-mean-ns=%llu\n", (unsigned long long)(swapped / FRAMES));
         fflush(stdout);
         sleep(5); // Allow the harness to verify the actual composited pixels.
+#ifndef NANAMI_FREEBSD_STATIC
+        if (getenv("NANAMI_CHECK_X11")) {
+            XImage *image = XGetImage(ctx.x, ctx.window, 0, 0, SIDE, SIDE, AllPlanes, ZPixmap);
+            check(image && image->bits_per_pixel == 32 && image->byte_order == LSBFirst &&
+                  image->red_mask == 0xff0000 && image->green_mask == 0xff00 &&
+                  image->blue_mask == 0xff && image->bytes_per_line >= SIDE * 4, "X11 window image");
+            int valid = check_x11_pixels(image->data, SIDE, image->bytes_per_line);
+            XDestroyImage(image);
+            check(valid, "Zink window presentation");
+        }
+#endif
     }
     if (profiling) {
         qsort(latency, FRAMES, sizeof(*latency), compare_ns);
@@ -180,14 +184,10 @@ int main(int argc, char **argv) {
     glDeleteProgram(program);
     glDeleteShader(vert);
     glDeleteShader(frag);
-    check(eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT), "unbind");
-    check(eglDestroyContext(display, context) && eglDestroySurface(display, surface)
-          && eglTerminate(display), "EGL teardown");
-    if (x) {
-        XDestroyWindow(x, window);
-        XFreeColormap(x, colormap);
-        XCloseDisplay(x);
-    }
+    close_context(&ctx);
+#ifdef NANAMI_FREEBSD_STATIC
+    close(master);
+#endif
     printf("PASS Zink backend=%s frames=%d init-ns=%llu draw-read-mean-ns=%llu\n",
            argv[1], FRAMES, (unsigned long long)init, (unsigned long long)(elapsed / FRAMES));
 }

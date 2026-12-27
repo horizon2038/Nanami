@@ -62,7 +62,6 @@ const VIRTIO_STATUS_DRIVER_OK: u8 = 4;
 const VIRTIO_STATUS_FAILED: u8 = 128;
 
 const NET_MAX_PACKET_BYTES: usize = nanami_client::net::NET_DEVICE_RX_FRAME_MAX;
-const QUEUE_MEM_BYTES: usize = 16384;
 const QUEUE_RX_INDEX: u16 = 0;
 const QUEUE_TX_INDEX: u16 = 1;
 const DESC_F_NEXT: u16 = 1;
@@ -101,17 +100,6 @@ struct NetRuntime {
     client_rx_notification: Word,
     mac_addr: [u8; 6],
 }
-
-const DMA_QUEUE0_OFFSET: usize = 0;
-const DMA_QUEUE1_OFFSET: usize = DMA_QUEUE0_OFFSET + QUEUE_MEM_BYTES;
-const DMA_RX_HDR_OFFSET: usize = DMA_QUEUE1_OFFSET + QUEUE_MEM_BYTES;
-const DMA_RX_HDR_BYTES: usize = RX_BUFFER_COUNT * VIRTIO_NET_HDR_LEN;
-const DMA_TX_HDR_OFFSET: usize = DMA_RX_HDR_OFFSET + DMA_RX_HDR_BYTES;
-const DMA_RX_BUF_OFFSET: usize = DMA_TX_HDR_OFFSET + TX_BUFFER_COUNT * VIRTIO_NET_HDR_LEN;
-const DMA_RX_BUF_BYTES: usize = RX_BUFFER_COUNT * NET_MAX_PACKET_BYTES;
-const DMA_TX_BUF_OFFSET: usize = DMA_RX_BUF_OFFSET + DMA_RX_BUF_BYTES;
-const DMA_TOTAL_BYTES: usize =
-    (DMA_TX_BUF_OFFSET + TX_BUFFER_COUNT * NET_MAX_PACKET_BYTES + 4095) & !4095;
 
 #[derive(Clone, Copy)]
 struct VirtioPciDevice {
@@ -224,35 +212,35 @@ fn init_virtio_legacy_queues(
 
     let rx_qsize = select_queue_and_get_size(io_desc, io_base, QUEUE_RX_INDEX)?;
     let tx_qsize = select_queue_and_get_size(io_desc, io_base, QUEUE_TX_INDEX)?;
-    if rx_qsize == 0 || tx_qsize == 0 {
+    let (tx_offset, headers) =
+        queue_offsets(rx_qsize, tx_qsize).ok_or(RequestError::Unsupported)?;
+    let tx_hdr = headers + RX_BUFFER_COUNT * VIRTIO_NET_HDR_LEN;
+    let rx_buf = tx_hdr + TX_BUFFER_COUNT * VIRTIO_NET_HDR_LEN;
+    let tx_buf = rx_buf + RX_BUFFER_COUNT * NET_MAX_PACKET_BYTES;
+    let total = (tx_buf + TX_BUFFER_COUNT * NET_MAX_PACKET_BYTES).next_multiple_of(4096);
+
+    let (dma_paddr, dma_vaddr) = nanami_runtime::request_dma(total)?;
+    let rx_queue_paddr = dma_paddr as usize;
+    let rx_queue_vaddr = dma_vaddr as usize;
+    let tx_queue_paddr = rx_queue_paddr + tx_offset;
+    let tx_queue_vaddr = rx_queue_vaddr + tx_offset;
+    let rx_buf_vaddr_base = rx_queue_vaddr + rx_buf;
+    let tx_buf_vaddr = rx_queue_vaddr + tx_buf;
+    let rx_hdr_paddr_base = rx_queue_paddr + headers;
+    let tx_hdr_paddr = rx_queue_paddr + tx_hdr;
+    let rx_buf_paddr_base = rx_queue_paddr + rx_buf;
+    let tx_buf_paddr = rx_queue_paddr + tx_buf;
+    if rx_queue_paddr % 4096 != 0 || tx_queue_paddr >> 12 > u32::MAX as usize {
         return Err(RequestError::Unsupported);
     }
-    if rx_qsize < 2 || tx_qsize < 2 {
-        return Err(RequestError::Unsupported);
-    }
-    if total_queue_bytes(rx_qsize) > QUEUE_MEM_BYTES
-        || total_queue_bytes(tx_qsize) > QUEUE_MEM_BYTES
-    {
-        return Err(RequestError::Unsupported);
-    }
-
-    let (dma_paddr, dma_vaddr) = nanami_runtime::request_dma(DMA_TOTAL_BYTES)?;
-    let dma_paddr = dma_paddr as usize;
-    let dma_vaddr = dma_vaddr as usize;
-    let rx_queue_vaddr = dma_vaddr + DMA_QUEUE0_OFFSET;
-    let tx_queue_vaddr = dma_vaddr + DMA_QUEUE1_OFFSET;
-    let rx_buf_vaddr_base = dma_vaddr + DMA_RX_BUF_OFFSET;
-    let tx_buf_vaddr = dma_vaddr + DMA_TX_BUF_OFFSET;
-
-    let rx_queue_paddr = dma_paddr + DMA_QUEUE0_OFFSET;
-    let tx_queue_paddr = dma_paddr + DMA_QUEUE1_OFFSET;
-    let rx_hdr_paddr_base = dma_paddr + DMA_RX_HDR_OFFSET;
-    let tx_hdr_paddr = dma_paddr + DMA_TX_HDR_OFFSET;
-    let rx_buf_paddr_base = dma_paddr + DMA_RX_BUF_OFFSET;
-    let tx_buf_paddr = dma_paddr + DMA_TX_BUF_OFFSET;
-
+    nanami_runtime::println!(
+        "[virtio-net] split rings rx={} tx={} dma={}",
+        rx_qsize,
+        tx_qsize,
+        total
+    );
     unsafe {
-        ptr::write_bytes(dma_vaddr as *mut u8, 0, DMA_TOTAL_BYTES);
+        ptr::write_bytes(rx_queue_vaddr as *mut u8, 0, total);
     }
 
     // RX queue (0)

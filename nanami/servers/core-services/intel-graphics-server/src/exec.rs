@@ -80,13 +80,23 @@ pub enum Retirement {
 }
 
 pub trait Engine {
+    const CLIENT_USAGE: bool = false;
+    fn usage(&self, _owner: &Rc<()>) -> Option<nanami_uapi::gpu::renderer::ClientUsage> {
+        None
+    }
+
+    /// A multiplexed hardware engine must select the owner's address
+    /// space before binding any objects. A dedicated engine has one VM.
+    fn select(&mut self, _owner: &Rc<()>) -> Result<(), RequestError> {
+        Ok(())
+    }
     fn tables(&mut self) -> &mut PageTables;
-    fn post(&mut self, batch: Word) -> Retirement;
+    fn post(&mut self, batch: Word, owner: &Rc<()>) -> Retirement;
 }
 
 // A CPU mapping pins the original allocation even across handle reuse.
 // Never hand a raw CPU pointer to the client or use one after unmap.
-pub struct Mapping(Rc<GpuBuffer>);
+pub struct Mapping(Rc<GpuBuffer>, Rc<()>);
 
 impl Mapping {
     #[cfg(test)]
@@ -98,11 +108,17 @@ impl Mapping {
 // Only the trusted, in-process driver can retain this mapping while
 // submitting work. It is deliberately neither Send nor Sync. Retain the
 // BO itself so that closing and reusing a GEM handle cannot redirect it.
-pub struct DriverMapping(Rc<GpuBuffer>);
+pub struct DriverMapping(Rc<DriverPin>, Rc<()>);
 
-impl Drop for DriverMapping {
+// The source and its imports share one cache-coherency lease. Each
+// producer still receives a mapping tied to its own private handle table.
+pub(super) struct DriverPin {
+    buffer: Rc<GpuBuffer>,
+}
+
+impl Drop for DriverPin {
     fn drop(&mut self) {
-        self.0.unshare();
+        self.buffer.unshare();
     }
 }
 
@@ -111,9 +127,24 @@ pub struct Context<E> {
     engine: E,
     // Field order matters. Drop this before any quarantined handles.
     pool: Rc<BufferPool>,
-    buffers: BTreeMap<u32, Rc<GpuBuffer>>,
-    syncs: BTreeMap<u32, Completion>,
+    pub(super) handles: Handles,
     lost: bool,
+}
+
+/// Server-private identity. A guest cannot supply a slot, GGTT address
+/// or a numeric handle that selects another producer's namespace.
+#[derive(Default)]
+pub(super) struct Handles {
+    owner: Rc<()>,
+    buffers: BTreeMap<u32, Rc<GpuBuffer>>,
+    imports: BTreeMap<u32, Rc<DriverPin>>,
+    syncs: BTreeMap<u32, Completion>,
+}
+
+impl Handles {
+    pub(super) fn empty(&self) -> bool {
+        self.buffers.is_empty() && self.syncs.is_empty() && self.imports.is_empty()
+    }
 }
 
 impl<E: Engine> Context<E> {
@@ -122,35 +153,96 @@ impl<E: Engine> Context<E> {
             id,
             engine,
             pool: BufferPool::new(budget),
-            buffers: BTreeMap::new(),
-            syncs: BTreeMap::new(),
+            handles: Handles::default(),
             lost: false,
         }
     }
 
     pub fn allocate(&mut self, handle: u32, bytes: Word) -> Result<(), RequestError> {
-        if self.lost || handle == 0 || self.buffers.contains_key(&handle) {
+        if self.lost || handle == 0 || self.handles.buffers.contains_key(&handle) {
             return Err(RequestError::InvalidArgument);
         }
-        self.buffers.insert(handle, self.pool.allocate(bytes)?);
+        self.handles.buffers.insert(handle, self.pool.allocate(bytes)?);
         Ok(())
+    }
+
+    pub(super) fn usage(&self, handles: &Handles) -> Option<nanami_uapi::gpu::renderer::ClientUsage> {
+        if self.lost { return None; }
+        self.engine.usage(&handles.owner)
+    }
+
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    pub fn empty(&self) -> bool {
+        self.handles.empty()
+    }
+
+    pub fn buffer_memory(&self) -> Option<nanami_uapi::gpu::renderer::BufferMemory> {
+        self.pool.memory()
+    }
+
+    pub fn lost(&self) -> bool {
+        self.lost
+    }
+
+    pub fn buffer_bytes(&self, handle: u32) -> Result<Word, RequestError> {
+        if self.lost {
+            return Err(RequestError::Transport);
+        }
+        self.handles.buffers
+            .get(&handle)
+            .map(|bo| bo.len())
+            .ok_or(RequestError::InvalidArgument)
     }
 
     pub fn map(&self, handle: u32) -> Result<Mapping, RequestError> {
         if self.lost {
             return Err(RequestError::Transport);
         }
-        self.buffers
+        self.handles.buffers
             .get(&handle)
             .cloned()
-            .map(Mapping)
+            .map(|buffer| Mapping(buffer, self.handles.owner.clone()))
             .ok_or(RequestError::InvalidArgument)
     }
 
     pub fn map_driver(&self, handle: u32) -> Result<DriverMapping, RequestError> {
         let mapping = self.map(handle)?;
+        if let Some(pin) = self.handles.imports.get(&handle) {
+            return Ok(DriverMapping(pin.clone(), mapping.1));
+        }
         mapping.0.share(&self.pool)?;
-        Ok(DriverMapping(mapping.0))
+        Ok(DriverMapping(Rc::new(DriverPin { buffer: mapping.0 }), mapping.1))
+    }
+
+    pub(super) fn export(&self, mapping: &DriverMapping) -> Result<Rc<DriverPin>, RequestError> {
+        if self.lost || !Rc::ptr_eq(&mapping.1, &self.handles.owner) {
+            return Err(RequestError::InvalidArgument);
+        }
+        Ok(mapping.0.clone())
+    }
+
+    pub(super) fn import(
+        &mut self, next: u32, pin: &Rc<DriverPin>, bytes: Word,
+    ) -> Result<u32, RequestError> {
+        if self.lost || next == 0 || pin.buffer.len() != bytes || self.handles.buffers.contains_key(&next) {
+            return Err(RequestError::InvalidArgument);
+        }
+        // This also checks the physical device's allocator identity. No
+        // address from the caller is used to find an allocation.
+        pin.buffer.shared_address(&self.pool)?;
+        // Mesa's per-device BO cache requires a stable handle for repeated
+        // imports, including an export imported by its own producer.
+        if let Some((&handle, _)) = self.handles.buffers.iter()
+            .find(|(_, bo)| Rc::ptr_eq(bo, &pin.buffer))
+        {
+            return Ok(handle);
+        }
+        self.handles.imports.insert(next, pin.clone());
+        self.handles.buffers.insert(next, pin.buffer.clone());
+        Ok(next)
     }
 
     /// Local pointer for the trusted ICD only. Never export through IPC.
@@ -163,7 +255,10 @@ impl<E: Engine> Context<E> {
         if self.lost {
             return Err(RequestError::Transport);
         }
-        mapping.0.shared_address(&self.pool)
+        if !Rc::ptr_eq(&mapping.1, &self.handles.owner) {
+            return Err(RequestError::InvalidArgument);
+        }
+        mapping.0.buffer.shared_address(&self.pool)
     }
 
     // A CPU view borrows the entire VM exclusively for its duration.
@@ -178,6 +273,9 @@ impl<E: Engine> Context<E> {
     ) -> Result<Word, RequestError> {
         if self.lost {
             return Err(RequestError::Transport);
+        }
+        if !Rc::ptr_eq(&mapping.1, &self.handles.owner) {
+            return Err(RequestError::InvalidArgument);
         }
         mapping.0.cpu_access(&self.pool, offset, bytes, write)
     }
@@ -218,7 +316,8 @@ impl<E: Engine> Context<E> {
         if self.lost {
             return Err(RequestError::Transport);
         }
-        self.buffers
+        self.handles.imports.remove(&handle);
+        self.handles.buffers
             .remove(&handle)
             .map(drop)
             .ok_or(RequestError::InvalidArgument)
@@ -228,22 +327,41 @@ impl<E: Engine> Context<E> {
         if self.lost {
             return Err(RequestError::Transport);
         }
-        self.syncs
+        self.handles.syncs
             .remove(&handle)
             .map(drop)
             .ok_or(RequestError::InvalidArgument)
     }
 
     pub fn add_sync(&mut self, handle: u32, initial: Completion) -> Result<(), RequestError> {
-        if self.lost || handle == 0 || self.syncs.contains_key(&handle) {
+        if self.lost || handle == 0 || self.handles.syncs.contains_key(&handle) {
             return Err(RequestError::InvalidArgument);
         }
-        self.syncs.insert(handle, initial);
+        self.handles.syncs.insert(handle, initial);
         Ok(())
     }
 
     pub fn completion(&self, handle: u32) -> Option<Completion> {
-        self.syncs.get(&handle).copied()
+        self.handles.syncs.get(&handle).copied()
+    }
+
+    /// The trusted ICD may signal/reset a binary object, or advance
+    /// a timeline on the CPU. Never retype a live synchronization object.
+    pub fn set_sync(&mut self, handle: u32, value: Completion) -> Result<(), RequestError> {
+        if self.lost {
+            return Err(RequestError::Transport);
+        }
+        let current = self.handles
+            .syncs
+            .get_mut(&handle)
+            .ok_or(RequestError::InvalidArgument)?;
+        match (*current, value) {
+            (Completion::Binary(_), Completion::Binary(_)) => {}
+            (Completion::Timeline(a), Completion::Timeline(b)) if b > a => {}
+            _ => return Err(RequestError::InvalidArgument),
+        }
+        *current = value;
+        Ok(())
     }
 
     fn ready(&self, exec: &ExecBuffer) -> Result<bool, RequestError> {
@@ -320,7 +438,7 @@ impl<E: Engine> Context<E> {
             {
                 return Err(RequestError::InvalidArgument);
             }
-            let buffer = self
+            let buffer = self.handles
                 .buffers
                 .get(&binding.handle)
                 .ok_or(RequestError::InvalidArgument)?;
@@ -330,13 +448,14 @@ impl<E: Engine> Context<E> {
                 flags: binding.flags,
             });
         }
+        self.engine.select(&self.handles.owner)?;
         let work = Submission::bind(
             self.engine.tables(),
             &objects,
             exec.batch_start as Word,
             exec.batch_length as Word,
         )?;
-        let status = self.engine.post(work.batch);
+        let status = self.engine.post(work.batch, &self.handles.owner);
         if let Retirement::Uncertain(error) = status {
             self.lost = true;
             return Err(error);
@@ -351,7 +470,7 @@ impl<E: Engine> Context<E> {
         // Signal only after engine idle, context save, and the matching
         // breadcrumb. Submission and retirement use the same private table.
         for point in exec.points.iter().filter(|p| p.flags == SIGNAL) {
-            let slot = self
+            let slot = self.handles
                 .syncs
                 .get_mut(&point.handle)
                 .ok_or(RequestError::Protocol)?;

@@ -35,6 +35,12 @@ impl Runtime {
 }
 struct VirtualNode;
 fn graphics_enabled(_: &Runtime, _: Word) -> bool { false }
+mod graphics_session {
+    pub fn render_node(r: &super::Runtime, pid: usize, _: &[u8]) -> Option<super::VirtualNode> {
+        assert!(!super::graphics_enabled(r, pid));
+        None
+    }
+}
 mod virtual_fs {
     pub fn lookup(_: &[u8], _: bool) -> Option<super::VirtualNode> { None }
 }

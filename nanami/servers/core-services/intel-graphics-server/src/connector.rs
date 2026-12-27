@@ -67,6 +67,7 @@ pub fn active_route(regs: &impl Registers, pipe: u8) -> Result<Route, RequestErr
 pub enum Pch {
     Sunrise,
     Cannon,
+    Tiger,
 }
 impl Pch {
     pub fn from_id(vendor: u16, device: u16) -> Option<Self> {
@@ -76,54 +77,65 @@ impl Pch {
         match device & 0xff80 {
             0xa100 | 0x9d00 | 0xa280 | 0xa380 => Some(Self::Sunrise),
             0xa300 | 0x9d80 | 0x0280 | 0x0680 => Some(Self::Cannon),
+            0xa080 | 0x4380 => Some(Self::Tiger),
             _ => None,
         }
     }
-    pub fn pin(self, port: u8, alternate: u8) -> Result<u8, RequestError> {
-        let pin = match self {
-            Self::Sunrise => {
-                if alternate != 0 {
-                    alternate
-                } else {
-                    match port {
-                        1 => 5,
-                        2 => 4,
-                        3 => 6,
-                        _ => return Err(RequestError::Unsupported),
-                    }
-                }
-            }
-            Self::Cannon => {
-                let vbt = if alternate == 0 {
-                    match port {
-                        1..=3 => port,
-                        _ => return Err(RequestError::Unsupported),
-                    }
-                } else {
-                    alternate
+    pub fn pin(self, port: u8, alternate: u8) -> Result<DdcPin, RequestError> {
+        // VBT for Sunrise/Kaby describes a physical GMBUS pin. Later
+        // PCHs encode a DDI bus instead. Decode an override with the
+        // same table as the default route, never try unrelated pins.
+        let number = match self {
+            Self::Sunrise => match (port, alternate) {
+                (_, 4..=6) => alternate,
+                (1, 0) => 5,
+                (2, 0) => 4,
+                (3, 0) => 6,
+                _ => return Err(RequestError::Unsupported),
+            },
+            Self::Cannon | Self::Tiger => {
+                let bus = match (port, alternate) {
+                    (1..=3, 0) => port,
+                    (_, 0) => return Err(RequestError::Unsupported),
+                    _ => alternate,
                 };
-                match vbt {
-                    1 => 1,
-                    2 => 2,
-                    3 => 4,
-                    4 => 3,
+                match (self, bus) {
+                    (Self::Cannon, 1..=2) => bus,
+                    (Self::Cannon, 3) => 4,
+                    (Self::Cannon, 4) => 3,
+                    // Gen9 Core on TGP uses the Type-C DDC pins for C/D.
+                    (Self::Tiger, 1) => 2,
+                    (Self::Tiger, 2) => 9,
+                    (Self::Tiger, 3) => 10,
                     _ => return Err(RequestError::Unsupported),
                 }
             }
         };
-        let valid = match self {
-            Self::Sunrise => matches!(pin, 4 | 5 | 6),
-            Self::Cannon => (1..=4).contains(&pin),
-        };
-        if !valid {
-            return Err(RequestError::Unsupported);
-        }
-        Ok(pin)
+        Ok(DdcPin { pch: self, number })
+    }
+}
+
+/// Only a known PCH with a supported wiring assignment can select a
+/// GMBUS pin. Preserve its clock gating policy across EDID rechecks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DdcPin {
+    pch: Pch,
+    number: u8,
+}
+
+impl DdcPin {
+    pub fn number(self) -> u8 {
+        self.number
+    }
+
+    pub fn needs_clock_gate_wa(self) -> bool {
+        matches!(self.pch, Pch::Sunrise | Pch::Cannon)
     }
 }
 
 pub struct Connector {
     pub route: Route,
+    pub ddc_pin: Option<DdcPin>,
     pub edid: Edid,
     pub width: u16,
     pub height: u16,
@@ -215,6 +227,7 @@ pub fn inspect(
     let route = active_route(regs, mode.pipe as u8)?;
     let mut result = Connector {
         route,
+        ddc_pin: None,
         edid: Edid::default(),
         width: mode.width as u16,
         height: mode.height as u16,
@@ -247,14 +260,18 @@ pub fn inspect(
             }
             pch.ok_or(RequestError::Unsupported)
                 .and_then(|pch| pch.pin(route.port, wiring.ddc_pin))
-                .and_then(|pin| ddc::gmbus(regs, &mut delay, pin))
+                .and_then(|pin| {
+                    let edid = ddc::gmbus(regs, &mut delay, pin)?;
+                    result.ddc_pin = Some(pin);
+                    Ok(edid)
+                })
         }
         _ => Err(RequestError::Unsupported),
     };
     match edid {
         Ok(edid) => {
             nanami_runtime::println!(
-                "[intel-graphics] output={} kind={} EDID={} bytes detailed-modes={}",
+                "[intel-graphics] output={} kind={} EDID={} bytes modes={}",
                 route.port + 1,
                 route.kind,
                 edid.len,

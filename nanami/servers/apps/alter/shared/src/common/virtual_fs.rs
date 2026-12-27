@@ -73,7 +73,9 @@ pub enum VirtualNode {
     SysDrmSubsystem,
     SysDrmDeviceUevent,
     SysDrmNodes,
-
+    DevPci,
+    ProcFdInfo,
+    ProcFdInfoEntry,
 }
 
 pub const PROC_ROOT_ENTRIES: Word = 8;
@@ -153,7 +155,9 @@ impl VirtualNode {
             66 => Some(Self::SysDrmSubsystem),
             67 => Some(Self::SysDrmDeviceUevent),
             68 => Some(Self::SysDrmNodes),
-
+            69 => Some(Self::DevPci),
+            70 => Some(Self::ProcFdInfo),
+            71 => Some(Self::ProcFdInfoEntry),
             _ => None,
         }
     }
@@ -194,6 +198,7 @@ impl VirtualNode {
                 | Self::ProcProcess
                 | Self::ProcTask
                 | Self::ProcFd
+                | Self::ProcFdInfo
                 | Self::Sys
                 | Self::SysClass
                 | Self::SysClassInput
@@ -224,6 +229,7 @@ impl VirtualNode {
                 | Self::ProcCmdline
                 | Self::ProcComm
                 | Self::ProcStatm
+                | Self::ProcFdInfoEntry
                 | Self::ProcMaps
                 | Self::ProcUptime
                 | Self::ResolvConf

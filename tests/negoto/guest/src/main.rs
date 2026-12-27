@@ -57,7 +57,9 @@ impl NativeExec {
         self.wait(pid, timer);
     }
     fn spawn_cli(&self, args: &[&str], terminal_id: Option<Word>) -> Word {
-        let path = b"/bin/negoto";
+        self.spawn("/bin/negoto", args, terminal_id)
+    }
+    fn spawn(&self, path: &str, args: &[&str], terminal_id: Option<Word>) -> Word {
         let mut launch = Vec::new();
         for word in [
             16u64,
@@ -66,7 +68,7 @@ impl NativeExec {
         ] {
             launch.extend_from_slice(&word.to_le_bytes());
         }
-        for value in core::iter::once("/bin/negoto").chain(args.iter().copied()) {
+        for value in core::iter::once(path).chain(args.iter().copied()) {
             launch.extend_from_slice(value.as_bytes());
             launch.push(0);
         }
@@ -226,20 +228,38 @@ fn main() -> nanami_runtime::NanamiResult {
     assert_eq!(status, OS_RESPONSE_OK);
     let client = Client { port, shm, bytes };
     let files = files::Files::connect().unwrap();
-    if nanami_runtime::process_arg(1) == Some(b"--debian-desktop") {
-        debian::desktop(&client, &files, timer);
+    let profile = nanami_runtime::process_arg(1);
+    let desktop_observer = match profile {
+        Some(b"--debian-desktop-observer-bdw") => Some(true),
+        Some(b"--debian-desktop-observer") => Some(false),
+        _ => None,
+    };
+    let desktop_gpu = profile == Some(b"--debian-desktop-gpu");
+    if profile == Some(b"--debian-desktop") || desktop_gpu || desktop_observer.is_some() {
+        debian::desktop(&client, &files, timer, desktop_gpu, desktop_observer);
         return Ok(());
     }
-    if nanami_runtime::process_arg(1) == Some(b"--debian") {
+    let broadwell = profile == Some(b"--debian-observer-bdw");
+    let observer = broadwell || profile == Some(b"--debian-observer");
+    if profile == Some(b"--debian") || profile == Some(b"--debian-gpu") || observer {
+        let graphics = profile == Some(b"--debian-gpu") || observer;
+        let bundle = if graphics { "/alter/linux/debian-gpu" } else { "/alter/linux/debian" };
         let console = Console::connect();
         let native = NativeExec::connect();
+        let test = observer.then(|| debian::observer(&native, timer, broadwell, false));
         let pid = native.spawn_cli(
-            &["run", "--bundle", "/alter/linux/debian", "debian-smoke"],
+            &["run", "--bundle", bundle, "debian-smoke"],
             Some(console.id),
         );
         console.expect(b"Debian trixie on Alter/Linux", timer);
         console.send(b"test -f /etc/debian_version && printf 'DEBIAN-CONSOLE-OK\\n'\n");
         console.expect(b"DEBIAN-CONSOLE-OK\r\n", timer);
+        if let Some(test) = test {
+            debian::negative(&console, timer, broadwell);
+            native.wait(test, timer);
+        } else if graphics {
+            debian::render(&console, timer);
+        }
         console.send(b"exit\n");
         native.wait(pid, timer);
         assert!(client.command("state", "debian-smoke").is_err(), "negoto run must delete its stopped container");

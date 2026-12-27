@@ -1,0 +1,402 @@
+//! Direct GPU service binding. A graphics session leader opts in to a
+//! provider independent of CPU workers. Mesa still uses the ordinary render
+//! node, VirtGPU ioctls, mmap, sync_file and syncobj paths.
+use super::*;
+use alloc::{collections::BTreeMap, rc::Weak};
+use core::cell::RefCell;
+use crate::state::poll_objects::MemoryFile;
+use nanami_client::gpu::{render as service, GPU_SERVICE};
+
+// The VM worker uses slot 38. Managed guest PCBs start at slot 40.
+const SLOT: Word = 39;
+
+pub(super) fn provider(r: &mut Runtime, session: Word) -> Result<Rc<Broker>, i32> {
+    if r.poll_objects.render_port == 0 {
+        // The no-execution integration test uses an isolated service name.
+        // Neither the Linux process nor its environment can override it.
+        let provider = if option_env!("NANAMI_INTEL_TEST_OBSERVER") == Some("1") {
+            "intel-icd-test"
+        } else {
+            GPU_SERVICE
+        };
+        nanami_runtime::connect_service_by_name(provider, SLOT).map_err(|_| ENODEV)?;
+        r.poll_objects.render_port = nanami_runtime::ipc::process_slot_descriptor(SLOT);
+    }
+    // SAFETY: the provider is bound by the registry. The guest supplies
+    // neither a service name nor an address, descriptor or capset.
+    let caps = unsafe { service::caps(r.poll_objects.render_port) }.map_err(|_| ENODEV)?;
+    if caps.is_empty() || caps.len() > MAX_CAPS { return Err(ENODEV); }
+    let features = service::features(r.poll_objects.render_port);
+    use nanami_uapi::gpu::venus::render::{SHARED_BLOBS, CONTEXT_FENCES};
+    nanami_runtime::println!(
+        "[alter.gpu] Venus service bound session={} capset={} sharing={} timelines={}",
+        session, caps.len(), features & SHARED_BLOBS != 0, features & CONTEXT_FENCES != 0
+    );
+    Ok(Rc::new(Broker {
+        caps, abi: DRIVER_ABI, version: 0, features, queue: Default::default(),
+    }))
+}
+
+struct Context {
+    client: Rc<service::Context>,
+    notification: Cell<Option<Word>>,
+    draining: Option<Cell<bool>>,
+    // GEM_CLOSE followed by a second import can race a queued job that
+    // still pins the previous handle. Do not issue a second ATTACH.
+    imports: RefCell<BTreeMap<u32, Weak<dyn Lease>>>,
+}
+
+impl Lease for service::Blob {
+    fn resource(&self) -> u32 { self.resource() }
+    fn origin(&self) -> Option<Word> { self.origin() }
+}
+
+struct Attachment {
+    // Field drop order releases the destination before the source.
+    target: service::Blob,
+    _source: Rc<dyn Lease>,
+}
+
+impl Lease for Attachment {
+    fn resource(&self) -> u32 { self.target.resource() }
+}
+
+impl Renderer for Context {
+    fn usage(&self) -> Result<nanami_uapi::gpu::renderer::ClientUsage, i32> {
+        self.client.usage().map_err(|_| EIO)
+    }
+
+    fn blob(&self, blob: u64, bytes: Word, flags: u32)
+        -> Result<(Box<dyn Lease>, Vec<Word>), i32> {
+        // SAFETY: memfd collection retains the lease until every
+        // description, export, mapping and pending reference is gone.
+        let (lease, pages) = unsafe { self.client.blob(blob, bytes, flags) }.map_err(|e| {
+            nanami_runtime::println!("[alter.gpu] blob bytes={} flags={} error={}", bytes, flags, e);
+            EIO
+        })?;
+        Ok((Box::new(lease), pages))
+    }
+
+    fn submit(&self, control: &[u8], ring: Option<u32>) -> Result<(), i32> {
+        self.client.submit(control, ring).map_err(|e| {
+            nanami_runtime::println!("[alter.gpu] submit bytes={} ring={:?} error={}", control.len(), ring, e);
+            EIO
+        })
+    }
+
+    fn defer(&self, control: &[u8], ring: u32) -> Result<u32, i32> {
+        self.client.defer(control, ring).map_err(|e| {
+            nanami_runtime::println!("[alter.gpu] defer bytes={} ring={} error={}", control.len(), ring, e);
+            EIO
+        })
+    }
+
+    fn poll(&self) -> Result<(u32, u32), i32> {
+        if self.draining.as_ref().is_some_and(Cell::get) {
+            self.client.drain()
+        } else {
+            self.client.poll()
+        }.map_err(|_| EIO)
+    }
+
+    fn finish_submissions(&self) {
+        // Fold DRAIN into the next query, with no IPC on an idle context.
+        if let Some(draining) = &self.draining {
+            draining.set(true);
+        }
+    }
+
+    fn notification(&self) -> Word {
+        // Subscribe only when a guest actually exports a queue fence.
+        // An older provider or unavailable notification uses timer polls.
+        if let Some(badge) = self.notification.get() {
+            return badge;
+        }
+        let badge = self.client.watch().unwrap_or(0);
+        self.notification.set(Some(badge));
+        badge
+    }
+
+    fn attach(&self, lease: Rc<dyn Lease>) -> Result<Rc<dyn Lease>, i32> {
+        let origin = lease.origin().ok_or(EACCES)?;
+        let id = lease.resource();
+        let mut imports = self.imports.borrow_mut();
+        if let Some(live) = imports.get(&id).and_then(Weak::upgrade) {
+            return Ok(live);
+        }
+        if imports.len() >= MAX_RESOURCES {
+            imports.retain(|_, weak| weak.strong_count() != 0);
+            if imports.len() == MAX_RESOURCES { return Err(ENOSPC); }
+        }
+        let Some(target) = self.client.attach(origin, id).map_err(|_| EIO)? else {
+            return Ok(lease);
+        };
+        let guard: Rc<dyn Lease> = Rc::new(Attachment { target, _source: lease });
+        imports.insert(id, Rc::downgrade(&guard));
+        Ok(guard)
+    }
+}
+
+fn renderer(r: &Runtime, header: Header, broker: &Rc<Broker>) -> Result<Rc<dyn Renderer>, i32> {
+    let render = card(r, header.context as Word)?.render.as_ref().ok_or(ENODEV)?;
+    if !render.broker.ptr_eq(&Rc::downgrade(broker)) || render.lost.get() { return Err(EIO); }
+    render.driver.clone().ok_or(ENODEV)
+}
+
+pub(super) fn control(r: &mut Runtime, broker: &Rc<Broker>, mut header: Header, pending: &Pending)
+    -> Result<(), i32> {
+    if header.op == OPEN {
+        let port = r.poll_objects.render_port;
+        let render = r.poll_objects.drm_mut(header.context as Word).ok_or(EBADF)?
+            .render.as_mut().ok_or(ENODEV)?;
+        if render.driver.is_some() || !render.broker.ptr_eq(&Rc::downgrade(broker)) || port == 0 {
+            return Err(EACCES);
+        }
+        // SAFETY: bind established a private service slot for this supervisor.
+        let client = unsafe { service::Context::open(port) }.map_err(|e| {
+            nanami_runtime::println!("[alter.gpu] context failed {}", e);
+            EIO
+        })?;
+        let events = broker.features & nanami_uapi::gpu::venus::render::FENCE_EVENTS != 0;
+        let drain = broker.features & nanami_uapi::gpu::venus::render::DRAIN_UNPOSTED != 0;
+        render.driver = Some(Rc::new(Context {
+            client, notification: Cell::new((!events).then_some(0)), draining: drain.then(|| Cell::new(false)),
+            imports: Default::default(),
+        }));
+        render.context = header.context;
+        render.rings = header.flags;
+        return Ok(());
+    }
+    if header.op == IMPORT {
+        let view = pending.import.ok_or(EINVAL)?;
+        if !broker.imports() || !view.writable || view.offset != 0
+            || view.bytes as u64 != header.bytes
+            || !matches!(r.poll_objects.get(view.memory),
+                Some(Object::Memory(file)) if file.size == view.bytes)
+        {
+            return Err(EACCES);
+        }
+        let origin = r.poll_objects.render_leases.get(&view.memory).ok_or(EACCES)?;
+        let guard = renderer(r, header, broker)?.attach(Rc::clone(origin))?;
+        header.resource = guard.resource();
+        return install(r, broker, header, Backing::Attachment(guard), pending);
+    }
+    if !matches!(header.op, BLOB | LINEAR) { return Err(EINVAL); }
+    let bytes = header.bytes as Word;
+    let driver = renderer(r, header, broker)?;
+    let (lease, pages) = if header.op == LINEAR {
+        linear::allocate(r, &*driver, bytes)?
+    } else {
+        driver.blob(header.blob, bytes, header.flags)?
+    };
+    if pages.len() != bytes / LINUX_PAGE_SIZE || lease.resource() == 0 { return Err(EIO); }
+    // Identity must match the renderer's true physical resource table.
+    // This is essential when multiple clients use the same VirtIO device.
+    header.resource = lease.resource();
+    let memory = r.poll_objects.insert(Object::Memory(MemoryFile {
+        sysv: None, anonymous: false, retirement_uncertain: false, backing: None,
+        pages: core::cell::RefCell::new(pages.into_iter().enumerate().collect()),
+        resident: Default::default(), size: bytes, offset: 0, status_flags: 0, seals: 0,
+        maps: Vec::new(),
+    })).ok_or(ENOMEM)?;
+    r.poll_objects.render_leases.insert(memory, Rc::from(lease));
+    let view = DmaBuf { memory, offset: 0, bytes, writable: true };
+    let result = install(r, broker, header, Backing::Driver(view), pending);
+    if result.is_err() { r.poll_objects.remove(memory); }
+    result
+}
+
+pub(super) fn progress(r: &mut Runtime, broker: &Rc<Broker>) {
+    loop {
+        let job = {
+            let mut queue = broker.queue.borrow_mut();
+            let Some(index) = queue.ready_index() else {
+                if !queue.jobs.is_empty() && !r.poll_objects.render_waiters.iter()
+                    .any(|w| w.ptr_eq(&Rc::downgrade(broker))) {
+                    r.poll_objects.render_waiters.push(Rc::downgrade(broker));
+                }
+                return;
+            };
+            queue.jobs.remove(index).unwrap()
+        };
+        let Some(completion) = job.completion else { continue; };
+        let h = job.header;
+        let result = if job.waits.iter().any(|w| w.get() != Some(0)) {
+            Err(EIO)
+        } else if h.op == SUBMIT {
+            let ring = (h.flags & FENCE_OUT != 0).then_some(h.ring);
+            match renderer(r, h, broker) {
+                Err(error) => Err(error),
+                Ok(c) if ring.is_some_and(|v| v != 0)
+                    && broker.features & nanami_uapi::gpu::venus::render::CONTEXT_FENCES != 0 => {
+                    defer(r, c, &job.command, h.ring, completion, job.pins);
+                    continue;
+                }
+                Ok(c) => c.submit(&job.command, ring),
+            }
+        } else if matches!(h.op, TO_HOST | FROM_HOST) {
+            match job.pins.as_slice() {
+                [lease] if lease.resource() == h.resource => lease.transfer(h),
+                _ => Err(EIO),
+            }
+        } else if let Some(pending) = completion.pending.as_ref().and_then(|p| p.upgrade()) {
+            control(r, broker, h, &pending)
+        } else {
+            Err(ESRCH)
+        };
+        finish_job(r, completion, result.err().unwrap_or(0));
+    }
+}
+
+pub(in super::super) fn resume(r: &mut Runtime) {
+    // Take the snapshot before progressing callbacks. A blocked context
+    // can re-arm itself without delaying other ready sessions.
+    for waiter in core::mem::take(&mut r.poll_objects.render_waiters) {
+        if let Some(broker) = waiter.upgrade() { progress(r, &broker); }
+    }
+}
+
+
+// Record a whole window without a serial write between issue and
+// completion. Clock sampling is local on systems with the clock page.
+fn profile_fences() -> bool {
+    option_env!("NANAMI_RENDER_DIAG") == Some("timings")
+}
+
+fn record_fence(r: &mut Runtime, submitted: Word) {
+    let hz = r.monotonic_tick_hz;
+    if hz == 0 || submitted == 0 || refresh_clock(r).is_err() {
+        return;
+    }
+    let ticks = r.monotonic_ticks.saturating_sub(submitted);
+    let profile = &mut r.poll_objects.fence_profile;
+    profile.ns.push((ticks as u128 * 1_000_000_000 / hz as u128) as Word);
+    if profile.ns.len() == 32 {
+        profile.ns.sort_unstable();
+        let ns = &profile.ns;
+        nanami_runtime::println!(
+            "[alter.gpu] fence samples=32 queries={} wakes={} median-ns={} p95-ns={} max-ns={}",
+            profile.queries, profile.wakes, ns[15] + (ns[16] - ns[15]) / 2, ns[30], ns[31]
+        );
+        profile.ns.clear();
+        profile.queries = 0;
+        profile.wakes = 0;
+    }
+}
+
+// External fences can wait for a future call from a different process on
+// this same supervisor. Never block that call in a synchronous service IPC.
+fn defer(
+    r: &mut Runtime,
+    renderer: Rc<dyn Renderer>,
+    command: &[u8],
+    ring: u32,
+    completion: Completion,
+    pins: Vec<Rc<dyn Lease>>,
+) {
+    let notification = renderer.notification();
+    if let Err(error) = refresh_clock(r) {
+        finish_job(r, completion, error);
+        return;
+    }
+    let submitted = r.monotonic_ticks;
+    let delay_ms = if notification != 0 { WATCHDOG_MS } else { 1 };
+    let deadline = poll_deadline(submitted, r.monotonic_tick_hz, delay_ms as u128 * 1_000_000);
+    let timelines = &mut r.poll_objects.render_timelines;
+    let index = match timelines.iter().position(|t| Rc::ptr_eq(&t.renderer, &renderer)) {
+        Some(index) => index,
+        None => {
+            timelines.push(Timeline {
+                renderer: renderer.clone(), notification, deadline, delay_ms, flights: Vec::new(),
+            });
+            timelines.len() - 1
+        }
+    };
+    let t = &mut timelines[index];
+    t.deadline = deadline.min(t.deadline);
+    t.delay_ms = delay_ms;
+    // Arm before exposing a request to the device. A timer failure
+    // cannot leave a live DMA request without its owner and pins.
+    match arm_clock_timer(r).and_then(|_| renderer.defer(command, ring)) {
+        Ok(bit) => {
+            if option_env!("NANAMI_RENDER_DIAG") == Some("1") {
+                nanami_runtime::println!("[alter.gpu] deferred ring={} bit={:#x} now={} deadline={}",
+                    ring, bit, r.monotonic_ticks, deadline);
+            }
+            r.poll_objects.render_timelines[index].flights.push(Flight { bit, submitted, completion, pins });
+        }
+        Err(error) => {
+            if r.poll_objects.render_timelines[index].flights.is_empty() {
+                r.poll_objects.render_timelines.swap_remove(index);
+            }
+            finish_job(r, completion, error);
+        }
+    }
+}
+
+// Notification loss must not strand a pinned client. Bound the recovery
+// delay to the previous maximum polling interval.
+const WATCHDOG_MS: u8 = 16;
+
+pub(in super::super) fn notify_timelines(r: &mut Runtime, badges: Word) {
+    if !r.poll_objects.render_timelines.iter().any(|t| badges & t.notification != 0) {
+        return;
+    }
+    let _ = refresh_clock(r);
+    reap_timelines(r, badges);
+    if let Err(error) = arm_clock_timer(r) {
+        nanami_runtime::println!("[alter.gpu] timer rearm failed errno={}", error);
+    }
+}
+
+pub(in super::super) fn poll_timelines(r: &mut Runtime) {
+    reap_timelines(r, 0)
+}
+
+fn reap_timelines(r: &mut Runtime, badges: Word) {
+    // No traffic while idle. One query per due context, with capped
+    // backoff for unsignalled dependencies. Do not wake unrelated jobs.
+    for index in (0..r.poll_objects.render_timelines.len()).rev() {
+        let timeline = &r.poll_objects.render_timelines[index];
+        if (badges != 0 && badges & timeline.notification == 0) ||
+            (badges == 0 && timeline.deadline > r.monotonic_ticks) {
+            continue;
+        }
+        let mut t = r.poll_objects.render_timelines.swap_remove(index);
+        let mask = t.flights.iter().fold(0, |bits, f| bits | f.bit);
+        if profile_fences() {
+            r.poll_objects.fence_profile.queries += 1;
+            r.poll_objects.fence_profile.wakes += Word::from(badges != 0);
+        }
+        let (ok, failed) = match t.renderer.poll() {
+            Ok((ok, failed)) if ok & failed == 0 && (ok | failed) & !mask == 0 => (ok, failed),
+            _ => (0, mask),
+        };
+        if option_env!("NANAMI_RENDER_DIAG") == Some("1") && (t.delay_ms == 1 || ok | failed != 0) {
+            nanami_runtime::println!("[alter.gpu] timeline pending={:#x} complete={:#x} failed={:#x} now={}",
+                mask, ok, failed, r.monotonic_ticks);
+        }
+        if ok | failed != 0 {
+            t.delay_ms = if t.notification != 0 { WATCHDOG_MS } else { 1 };
+            for n in (0..t.flights.len()).rev() {
+                if t.flights[n].bit & (ok | failed) != 0 {
+                    let flight = t.flights.swap_remove(n);
+                    if profile_fences() && ok & flight.bit != 0 {
+                        record_fence(r, flight.submitted);
+                    }
+                    finish_job(r, flight.completion, if ok & flight.bit != 0 { 0 } else { EIO });
+                    drop(flight.pins);
+                }
+            }
+        } else {
+            t.delay_ms = (t.delay_ms * 2).min(WATCHDOG_MS);
+        }
+        if !t.flights.is_empty() {
+            // A stale/coalesced badge may only advance the next check.
+            // Never let it push a still-pending watchdog into the future.
+            let deadline = poll_deadline(r.monotonic_ticks, r.monotonic_tick_hz, t.delay_ms as u128 * 1_000_000);
+            t.deadline = if badges == 0 { deadline } else { deadline.min(t.deadline) };
+            r.poll_objects.render_timelines.push(t);
+        }
+    }
+}

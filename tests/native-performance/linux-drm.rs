@@ -122,14 +122,14 @@ fn runtime() -> Runtime {
 fn ensure_graphics_session(_: &mut Runtime, _: Word) -> Result<Word, i32> {
     Ok(1)
 }
-fn graphics_session(_: &Runtime, id: Word) -> Result<Session, i32> {
+fn graphics_session(runtime: &Runtime, id: Word) -> Result<Session, i32> {
     if id != 1 {
         return Err(ENODEV);
     }
     Ok(Session {
-        width: 64,
-        height: 48,
-        framebuffer_bytes: 64 * 48 * 4,
+        width: if runtime.framebuffer.is_empty() { 0 } else { 64 },
+        height: if runtime.framebuffer.is_empty() { 0 } else { 48 },
+        framebuffer_bytes: runtime.framebuffer.len(),
     })
 }
 fn ensure_framebuffer_mapping(
@@ -362,6 +362,34 @@ fn put64(data: &mut [u8], offset: usize, value: usize) {
 fn open(runtime: &mut Runtime) -> LinuxFile {
     let fd = drm::open(runtime, 1, 0).unwrap();
     runtime.files[fd]
+}
+#[test]
+fn headless_render_discovery_does_not_grant_display_access() {
+    let mut r = runtime();
+    r.framebuffer = Box::default();
+    let card = open(&mut r);
+    assert_eq!(ioctl(&mut r, card, 0xa0, &mut [0; 64]), Err(ENODEV));
+    assert_eq!(ioctl(&mut r, card, 0xa2, &mut [0; 104]), Err(ENODEV));
+    let render = open(&mut r);
+    let Some(poll_objects::Object::Drm(node)) = r.poll_objects.get_mut(render.resource) else {
+        unreachable!()
+    };
+    node.render = Some(Box::new(poll_objects::virtgpu::Render {
+        broker: Default::default(),
+        driver: None,
+        context: 0,
+        rings: 0,
+        resources: Default::default(),
+        lost: Default::default(),
+    }));
+    let mut version = [0; 64];
+    let mut name = [0u8; 10];
+    put64(&mut version, 16, name.len());
+    put64(&mut version, 24, name.as_mut_ptr() as usize);
+    assert_eq!(ioctl(&mut r, render, 0x00, &mut version), Ok(0));
+    assert_eq!(&name, b"virtio_gpu");
+    assert_eq!(ioctl(&mut r, render, 0xa0, &mut [0; 64]), Err(EACCES));
+    assert_eq!(ioctl(&mut r, render, 0xa2, &mut [0; 104]), Err(EACCES));
 }
 fn buffer(runtime: &mut Runtime, file: LinuxFile) -> (u32, u32, usize) {
     let mut data = [0; 32];
@@ -814,3 +842,5 @@ mod sequence;
 
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/freebsd/drm.rs"]
 mod freebsd_drm;
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/freebsd/pci.rs"]
+mod freebsd_pci;

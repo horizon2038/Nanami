@@ -70,6 +70,10 @@ fn decimal(bytes: &[u8]) -> Option<Word> {
 pub(super) fn self_fd(path: &[u8]) -> Option<Word> {
     let digits = path.strip_prefix(b"/proc/self/fd/")
         .or_else(|| path.strip_prefix(b"/proc/thread-self/fd/"))?;
+    descriptor(digits)
+}
+
+fn descriptor(digits: &[u8]) -> Option<Word> {
     if digits == b"0" { Some(0) } else { decimal(digits) }
 }
 
@@ -86,6 +90,8 @@ pub(super) fn lookup(runtime: &Runtime, caller: Word, path: &[u8]) -> Option<Wor
         .unwrap_or(rest.len());
     let subject = if &rest[..split] == b"self" {
         runtime.thread_group(caller)
+    } else if &rest[..split] == b"thread-self" && rest[split..].starts_with(b"/fdinfo") {
+        caller
     } else {
         decimal(&rest[..split])?
     };
@@ -107,6 +113,16 @@ pub(super) fn lookup(runtime: &Runtime, caller: Word, path: &[u8]) -> Option<Wor
     } else {
         (subject, suffix)
     };
+    if subject == caller || subject == runtime.thread_group(caller) {
+        if suffix == b"fdinfo" {
+            return Some(VirtualNode::ProcFdInfo.id());
+        }
+        if let Some(digits) = suffix.strip_prefix(b"fdinfo/") {
+            let fd = descriptor(digits)?;
+            runtime.linux_file(caller, fd)?;
+            return Some(resource(VirtualNode::ProcFdInfoEntry, fd + 1));
+        }
+    }
     let node = match suffix {
         b"" => VirtualNode::ProcProcess,
         b"stat" => VirtualNode::ProcStat,
@@ -130,6 +146,12 @@ pub(super) fn lookup(runtime: &Runtime, caller: Word, path: &[u8]) -> Option<Wor
 
 pub(super) fn validate(runtime: &Runtime, caller: Word, value: Word) -> Result<(), i32> {
     let subject = value >> 32;
+    if node(value) == Some(VirtualNode::ProcFdInfoEntry) {
+        let fd = subject.checked_sub(1).ok_or(ENOENT)?;
+        // The directory and entry never confer access to someone else's
+        // file table. Resolve dup, close and reuse against the current task.
+        return runtime.linux_file(caller, fd).map(|_| ()).ok_or(ENOENT);
+    }
     if subject != 0 && visible(runtime, caller, subject).is_none() {
         return Err(ENOENT);
     }
@@ -141,6 +163,7 @@ pub(super) fn directory_path(value: Word, out: &mut [u8]) -> Option<usize> {
     match node(value)? {
         VirtualNode::ProcProcess => write!(text, "/proc/{}", value >> 32).ok()?,
         VirtualNode::ProcFd => text.write_str("/proc/self/fd").ok()?,
+        VirtualNode::ProcFdInfo => text.write_str("/proc/self/fdinfo").ok()?,
         VirtualNode::ProcTask => write!(text, "/proc/{}/task", value >> 32).ok()?,
         _ => return None,
     }
@@ -163,7 +186,7 @@ pub(super) fn directory_entry<'a>(
     validate(runtime, caller, value)?;
     let directory = node(value).ok_or(ENOTDIR)?;
     let subject = value >> 32;
-    if directory == VirtualNode::ProcFd {
+    if matches!(directory, VirtualNode::ProcFd | VirtualNode::ProcFdInfo) {
         // Resume at the next descriptor number, independent of holes and
         // closes. No table snapshot, file pin or capability is exported.
         let Some(fd) = (cookie..runtime.fd_table_len(caller)).find(|&fd| runtime.linux_file(caller, fd).is_some()) else {
@@ -174,7 +197,11 @@ pub(super) fn directory_entry<'a>(
         let used = text.used;
         return Ok(Some(Entry {
             name: &name[..used],
-            resource: resource(VirtualNode::ProcFdEntry, fd + 1),
+            resource: resource(if directory == VirtualNode::ProcFd {
+                VirtualNode::ProcFdEntry
+            } else {
+                VirtualNode::ProcFdInfoEntry
+            }, fd + 1),
             next: fd + 1,
         }));
     }
@@ -192,10 +219,13 @@ pub(super) fn directory_entry<'a>(
             (b"mountinfo", VirtualNode::ProcMountInfo),
             (b"mounts", VirtualNode::ProcMounts),
         ];
-        if cookie == entries.len() && (subject == caller || subject == runtime.thread_group(caller)) {
-            return Ok(Some(Entry {
-                name: b"fd", resource: VirtualNode::ProcFd.id(), next: cookie + 1,
-            }));
+        if cookie >= entries.len() && (subject == caller || subject == runtime.thread_group(caller)) {
+            let (name, node) = match cookie - entries.len() {
+                0 => (b"fd".as_slice(), VirtualNode::ProcFd),
+                1 => (b"fdinfo".as_slice(), VirtualNode::ProcFdInfo),
+                _ => return Ok(None),
+            };
+            return Ok(Some(Entry { name, resource: node.id(), next: cookie + 1 }));
         }
         return Ok(entries.get(cookie).map(|(name, node)| Entry {
             name,
@@ -336,6 +366,11 @@ pub(super) fn read(
     validate(runtime, caller, value)?;
     let node = node(value).ok_or(EBADF)?;
     let subject = value >> 32;
+    if node == VirtualNode::ProcFdInfoEntry {
+        let mut text = Window { bytes: out, skip: offset, used: 0 };
+        super::fdinfo::write(runtime, caller, subject - 1, &mut text)?;
+        return Ok(text.used);
+    }
     if node == VirtualNode::ProcCpuInfo {
         let cores = nanami_runtime::request_nanami_info_smp().map_err(map_request_error)?.online_cores;
         let mut text = Window { bytes: out, skip: offset, used: 0 };

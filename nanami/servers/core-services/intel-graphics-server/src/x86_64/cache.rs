@@ -1,5 +1,16 @@
 use core::arch::asm;
+use core::sync::atomic::{AtomicBool, Ordering};
 use nanami_runtime::Word;
+
+static OPTIMIZED: AtomicBool = AtomicBool::new(false);
+
+/// Select the writeback instruction once, before publishing DMA pages.
+/// Broadwell can use the same service without CLFLUSHOPT.
+pub fn initialize() {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    let supported = __cpuid(0).eax >= 7 && __cpuid_count(7, 0).ebx & (1 << 23) != 0;
+    OPTIMIZED.store(supported, Ordering::Relaxed);
+}
 
 pub fn flush(address: Word, bytes: Word) {
     flush_lines(address, bytes);
@@ -11,11 +22,23 @@ pub fn flush_lines(address: Word, bytes: Word) {
     // exposing them to display hardware, without creating WB/WC aliases.
     let end = address + bytes;
     let mut line = address & !63;
-    while line < end {
-        unsafe {
-            asm!("clflush [{line}]", line = in(reg) line, options(nostack, preserves_flags));
+    if OPTIMIZED.load(Ordering::Relaxed) {
+        // Each instruction is ordered after prior writes to its line.
+        // Different lines can complete in parallel. The caller issues
+        // finish_flush() before CPU access or device ownership changes.
+        while line < end {
+            unsafe {
+                asm!("clflushopt [{line}]", line = in(reg) line, options(nostack, preserves_flags));
+            }
+            line += 64;
         }
-        line += 64;
+    } else {
+        while line < end {
+            unsafe {
+                asm!("clflush [{line}]", line = in(reg) line, options(nostack, preserves_flags));
+            }
+            line += 64;
+        }
     }
 }
 

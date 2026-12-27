@@ -69,6 +69,32 @@ and context destruction. Closing the worker invalidates outstanding waits
 and fences. Synchronous control requests have a 30 s deadline.
 The Linux session worker is not a system-wide native GPU driver service.
 
+### Direct render service
+
+The supervised Intel service uses the same guest VirtGPU and Venus
+interfaces. Alter/Linux keeps the descriptors. An exported queue
+completion has a context-local ticket until the provider reports
+success or failure. WATCH notifications may coalesce. POLL consumes
+both masks. A watchdog covers lost notifications. Each renderer owns
+its pending requests independently of other applications.
+
+The guest ICD built by `build-mesa.sh` uses private CPU storage for
+supervised command buffers that fit the primary ring's direct limit.
+Mesa already copies those bytes into the ring at submission. A reset
+can reuse the local allocation. On overflow the encoder moves the
+prefix into shared storage once and stays pooled for subsequent
+recordings. Indirect descriptors refer exclusively to renderer
+resources. Other transports keep their original storage policy. See
+[command recording tests](../../docs/gpu-linux-kvm.md#recording-and-resetting-command-buffers).
+
+After the last submitting description closes, a provider advertising
+DRAIN_UNPOSTED can receive DRAIN in place of the next POLL. This stops
+new submissions and permits a failed completion for a queue dependency
+which has never reached hardware. Mappings and shared page grants have
+their own lifetime through UNREF and CLOSE. A provider without this
+capability continues normal polling. See the [client exit
+test](../../docs/gpu-linux-kvm.md#client-exit-behind-a-cpu-dependency).
+
 ## Worker protocol negotiation
 
 REGISTER tries v7, v6, v5, v2 and v1 in order on EINVAL. Versions 3 and 4
@@ -152,6 +178,15 @@ bash thirdparty/venus/build-mesa.sh mesa_26.0.3.orig.tar.xz out/venus-wsi
 bash tests/graphics/stage-cpu-wsi.sh out/lvp-root out/venus-wsi/build
 ```
 
+Both the Linux and FreeBSD builds apply
+`mesa-26.0.3-blob-buffers.patch`. The supervised renderer may export
+host-visible allocations as blobs even for buffers private to one
+client. The ICD queries the renderer's external memory properties once
+per physical device. It declares the corresponding handle type for
+buffer creation and maintenance4 memory requirements, including ordinary
+buffers, to satisfy VUID-VkBindBufferMemoryInfo-memory-02726. This does
+not grant the guest permission to share those buffers via PRIME.
+
 For nested Weston add the Wayland development headers, wayland-scanner
 and wayland-protocols and set `NANAMI_VENUS_PLATFORMS=x11,wayland` on
 the build-mesa.sh invocation above. X11 remains the default. With
@@ -234,11 +269,20 @@ DeviceInfo::supports returns None for an empty or unqueried mask.
 
 | Bit | Query |
 | ---: | --- |
-| 0 | Opaque FD buffer import and export with STORAGE_BUFFER and TRANSFER_DST |
+| 0 | Opaque FD buffer import and export with STORAGE_BUFFER, TRANSFER_DST and INDIRECT_BUFFER |
 | 1 | Opaque FD binary semaphore import and export |
 | 2 | Timeline semaphore feature |
 | 3 | At least one host-visible memory type |
 | 4 | Nonempty BGRA8 UNORM DRM modifier list when protocol extension 159 is present |
+
+The staging allocation can be exposed as a host-visible blob. For
+protocol extension 126 the same exchange also asks about DMA-BUFs
+with the exact buffer usage above. The native client declares the
+compatible external handles on the buffer before querying its memory
+requirements, including when the renderer adds the export at allocation
+time. A dedicated-only allocation must match the buffer requirement
+exactly and still cover complete mapping pages. The FD capability bit
+remains specific to opaque FDs. The guest never receives a host FD.
 
 These results describe the ICD behind the worker. Transport permissions,
 a particular compatible memory type, explicit synchronization and
@@ -326,14 +370,26 @@ pipeline barrier commands. It cannot load arbitrary Vulkan programs.
 ## Optional Linux ring notification comparison
 
 Build the patched Mesa client as above. To reproduce the private render
-server also install the build dependencies for virglrenderer 1.2.0,
-including libepoxy, Linux futex and Vulkan headers, Meson and Ninja.
-Use the matching upstream tarball from Ubuntu's source package.
+server also install the build dependencies for virglrenderer 1.2.0
+or 1.3.0, including libepoxy, Linux futex and Vulkan headers, Meson
+and Ninja. Use the matching upstream tarball from Ubuntu's source
+package. The script verifies the SHA-256 before extraction. Set
+`JOBS` to limit parallel compilation.
 
 ```sh
 bash thirdparty/venus/build-render-server.sh virglrenderer_1.2.0.orig.tar.bz2 out/renderer
 bash tests/graphics/stage-cpu-wsi.sh out/lvp-root out/venus-wsi/build out/renderer/build
 ```
+
+Substitute `virglrenderer_1.3.0.orig.tar.bz2` in the first command for
+1.3. Both versions need the pending fence fix below. The two shared
+patches retain their original filenames. Only 1.2 needs the glibc
+patch. To run a QEMU host server use the executable under
+`out/renderer/build/server` on the host. The optional [fixed mapping
+path](../../docs/gpu-linux-kvm.md#fixed-address-host-memory-experiment)
+also requires QEMU to be built with a libvirglrenderer exposing
+`virgl_renderer_resource_map_fixed`. Changing the server alone cannot
+add that capability to a QEMU binary.
 
 After rebuilding the image compare `--venus-drm multi --venus-profile`
 with `--venus-notify protocol` and `--venus-notify futex` in separate

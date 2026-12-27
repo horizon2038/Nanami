@@ -4,12 +4,15 @@ use super::{gpu, Framebuffer, Rect};
 use core::sync::atomic::{fence, Ordering};
 use nanami_runtime::{RequestError, Word};
 
+type Park = fn(Word) -> Result<(), RequestError>;
+
 pub(super) struct Front {
     pub(super) surface: gpu::Surface,
     image: gpu::display::Image,
     point: u64,
     damage: [gpu::Rect; gpu::display::MAX_DAMAGE],
     count: usize,
+    park: Option<Park>,
 }
 
 impl Front {
@@ -31,6 +34,7 @@ impl Front {
             surface,
             image,
             point: 0,
+            park: None,
             damage: [gpu::Rect::default(); gpu::display::MAX_DAMAGE],
             count: 0,
         })
@@ -78,6 +82,17 @@ impl Front {
 }
 
 impl Framebuffer {
+    pub(crate) fn configure_scanout_wait(
+        &mut self, setup: impl FnOnce() -> Result<Park, RequestError>,
+    ) -> Result<(), RequestError> {
+        if let Some(front) = &mut self.direct {
+            if front.image.features & gpu::display::QUEUED_SCANOUT != 0 {
+                front.park = Some(setup()?);
+            }
+        }
+        Ok(())
+    }
+
     // Called only for a fresh screen before composition. Keep the
     // original copy target if the second plane allocation is rejected.
     pub(super) fn enable_scanout(&mut self) -> Result<(), RequestError> {
@@ -164,7 +179,19 @@ impl Framebuffer {
         let surface = self.gpu.as_mut().ok_or(RequestError::Protocol)?;
         fence(Ordering::Release);
         let (writes, write_count) = front.writes(&damage[..count], image.max_damage());
-        let result = match image.scanout_writes(&writes[..write_count]) {
+        let writes = &writes[..write_count];
+        let submitted = if let Some(park) = front.park {
+            image.scanout_with_wait(writes, |ms| {
+                if park(ms).is_err() {
+                    // The alarm might still arrive. Never reuse its slot.
+                    // The driver will finish this flip synchronously.
+                    front.park = None;
+                }
+            })
+        } else {
+            image.scanout_writes(writes)
+        };
+        let result = match submitted {
             Ok(result) if result.released == front.point => result,
             other => {
                 // A missing/mismatched acknowledgement leaves both
@@ -177,12 +204,79 @@ impl Framebuffer {
         core::mem::swap(&mut front.image, image);
         core::mem::swap(&mut front.surface, surface);
         self.vaddr = surface.address;
-        if front.point == 0 {
+        let first = front.point == 0;
+        if first {
             nanami_runtime::println!("[honoka] first direct scanout latched point={}", result.presented);
         }
         front.point = result.presented;
         front.damage = damage;
         front.count = count;
+        if first {
+            if let Some(refresh) = option_env!("NANAMI_HONOKA_REFRESH_MILLIHZ")
+                .and_then(|s| s.parse::<u32>().ok()).filter(|&v| v != 0)
+            {
+                if let Err(error) = self.select_refresh(refresh) {
+                    nanami_runtime::println!("[honoka] refresh {} mHz unavailable: {:?}", refresh, error);
+                    if self.gpu_failed.get() {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Only Honoka owns the display. Run once after establishing ownership
+    /// and before attaching the independent cursor. No app supplies timings.
+    pub(crate) fn select_refresh(&mut self, refresh: u32) -> Result<(), RequestError> {
+        use gpu::display::{mode, ATOMIC_COMMIT, MODESET};
+        let image = self.image.as_ref().ok_or(RequestError::Unsupported)?;
+        let port = self.gpu.as_ref().ok_or(RequestError::Unsupported)?.port;
+        if self.gpu_failed.get() || refresh == 0
+            || image.features & (MODESET | ATOMIC_COMMIT) != (MODESET | ATOMIC_COMMIT)
+            || self.direct.as_ref().is_none_or(|front| front.point == 0)
+        {
+            return Err(RequestError::Unsupported);
+        }
+        let active = mode(port, 0)?.ok_or(RequestError::Protocol)?;
+        let mut selected = None;
+        for ordinal in 1..=256 {
+            let Some(candidate) = mode(port, ordinal)? else { break };
+            if candidate.refresh_millihz == refresh && candidate.width == active.width
+                && candidate.height == active.height && candidate.stride_bytes == active.stride_bytes
+            {
+                selected = Some(candidate);
+                break;
+            }
+        }
+        let target = selected.ok_or(RequestError::Unsupported)?;
+        image.test_modeset(target)?;
+        // Repair the spare from the latched frame. Both images are
+        // identical on success, so the next frame needs no repair.
+        self.prepare_scanout(&[]);
+        let front = self.direct.as_mut().ok_or(RequestError::Protocol)?;
+        let image = self.image.as_mut().ok_or(RequestError::Protocol)?;
+        let surface = self.gpu.as_mut().ok_or(RequestError::Protocol)?;
+        fence(Ordering::Release);
+        let result = match image.modeset_scanout(target) {
+            Ok(result) if result.released == front.point => result,
+            Err(error @ RequestError::Status(_)) if matches!(mode(port, 0), Ok(Some(current)) if current == active) => {
+                return Err(error);
+            }
+            other => {
+                // Missing reply or failed rollback. Neither mapping can
+                // safely become a drawing target until ownership is known.
+                self.gpu_failed.set(true);
+                return Err(other.err().unwrap_or(RequestError::Protocol));
+            }
+        };
+        fence(Ordering::Acquire);
+        core::mem::swap(&mut front.image, image);
+        core::mem::swap(&mut front.surface, surface);
+        self.vaddr = surface.address;
+        front.point = result.presented;
+        front.count = 0;
+        nanami_runtime::println!("[honoka] display refresh requested={} mHz latched point={}", refresh, result.presented);
         Ok(())
     }
 }

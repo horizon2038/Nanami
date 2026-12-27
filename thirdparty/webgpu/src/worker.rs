@@ -130,6 +130,8 @@ struct Session {
     output: Option<Shared>,
     bytes: usize,
     has_compute: bool,
+    #[cfg(feature = "profile")]
+    completions: std::time::Duration,
 }
 
 fn word(bytes: &[u8], i: usize) -> u32 {
@@ -165,6 +167,13 @@ impl Session {
             wire::INFO if bytes == 4 => {
                 self.pages
                     .copy(venus::PAGE, &adapter_reply(self.adapter.get_info()));
+            }
+            #[cfg(feature = "profile")]
+            wire::PROFILE if bytes == 4 => {
+                let data = self.target.as_ref().ok_or_else(invalid)?.profile(self.completions);
+                for (i, value) in data.iter().enumerate() {
+                    self.pages.copy(venus::PAGE + i * 8, &value.to_le_bytes());
+                }
             }
             wire::CREATE if bytes > 16 && self.target.is_none() => {
                 let (width, height, flags) = (get(1), get(2), get(3));
@@ -229,26 +238,46 @@ impl Session {
 }
 
 fn main() -> io::Result<()> {
+    let mut args = std::env::args().skip(1);
+    let service = match (args.next().as_deref(), args.next()) {
+        (None, None) => false,
+        (Some("--gpu-service"), None) => true,
+        _ => return Err(invalid()),
+    };
     let card = OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/dri/card0")?;
-    let mut session = Session {
-        pages: Shared::new(2 * venus::PAGE)?,
-        adapter: adapters().into_iter().next().ok_or_else(invalid)?,
-        target: None,
-        output: None,
-        bytes: 0,
-        has_compute: false,
-    };
+    // Venus opens the render node during adapter discovery. Acquire the
+    // dedicated provider before wgpu enumerates any devices.
+    let pages = Shared::new(2 * venus::PAGE)?;
     let mut registration = [
         wire::WORKER_ABI,
         wire::VERSION,
         0,
         venus::PAGE as u32,
-        session.pages.file.as_raw_fd() as u32,
+        pages.file.as_raw_fd() as u32,
     ];
-    control(&card, wire::REGISTER, &mut registration)?;
+    if service {
+        control(&card, wire::REGISTER_GPU, &mut registration)?;
+    }
+    let adapter = adapters()
+        .into_iter()
+        .find(|a| !service || nanami_wgpu::hardware_venus(&a.get_info()))
+        .ok_or_else(invalid)?;
+    let mut session = Session {
+        pages,
+        adapter,
+        target: None,
+        output: None,
+        bytes: 0,
+        has_compute: false,
+        #[cfg(feature = "profile")]
+        completions: Default::default(),
+    };
+    if !service {
+        control(&card, wire::REGISTER, &mut registration)?;
+    }
     loop {
         let [token, id, bytes, op, _, _] = receive(&card)?;
         if op >> 32 != u64::from(venus::CONTEXT) {
@@ -263,7 +292,14 @@ fn main() -> io::Result<()> {
         let status =
             u64::from(result.is_err()) | ((result.as_ref().copied().unwrap_or(0) as u64) << 32);
         fence(Ordering::Release);
+        #[cfg(feature = "profile")]
+        let start = (op as u32 == wire::WORKER_DISPATCH && session.output.is_some())
+            .then(std::time::Instant::now);
         control(&card, wire::COMPLETE, &mut [token, status])?;
+        #[cfg(feature = "profile")]
+        if let Some(start) = start {
+            session.completions += start.elapsed();
+        }
         result?;
     }
 }
@@ -303,6 +339,8 @@ mod tests {
             output: None,
             bytes: 0,
             has_compute: false,
+            #[cfg(feature = "profile")]
+            completions: Default::default(),
         };
         let write = |session: &mut Session, args: &[u32], text: &str| {
             let mut data: Vec<u8> = args.iter().flat_map(|n| n.to_le_bytes()).collect();
@@ -327,6 +365,15 @@ mod tests {
         assert!(write(&mut session, &draw, "").is_err());
         draw[7..].fill(0);
         write(&mut session, &draw, "").unwrap();
+        assert!(write(&mut session, &[wire::PROFILE, 0], "").is_err());
+        #[cfg(feature = "profile")]
+        {
+            write(&mut session, &[wire::PROFILE], "").unwrap();
+            let count = unsafe { session.pages.base.add(venus::PAGE).cast::<u64>().read() };
+            assert_eq!(u64::from_le(count), 1);
+        }
+        #[cfg(not(feature = "profile"))]
+        assert!(write(&mut session, &[wire::PROFILE], "").is_err());
         let output = session.output.as_ref().unwrap();
         for y in 0..19 {
             for x in 0..65 {

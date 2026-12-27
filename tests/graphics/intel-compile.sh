@@ -7,7 +7,7 @@ vulkan=$(realpath "${2:?pass a trusted Mesa build with intel and intel_hasvk}")
 tools=$(realpath "${3:-$vulkan}")
 shim=$tools/src/intel/tools/libintel_noop_drm_shim.so
 test -x "$test_bin" && test -f "$shim" || exit 1
-for pci in 1616 1626 1912 193b 5916 5917 3e92; do
+for pci in 1616 1626 1912 193b 5916 5917 3e91 3e92; do
     case "$pci" in
         16*) suffix=_hasvk ;;
         *) suffix= ;;

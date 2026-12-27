@@ -1,4 +1,5 @@
-//! One synchronous, fenced request on a modern PCI split control virtqueue.
+//! One synchronous control pair, independent render fences and cursorq.
+//! Scanout uses device fences. Venus controls wait only for consumption.
 //! DMA is explicitly released only after reset acknowledgement or detach.
 use crate::{interrupt::Receiver, wire};
 use core::{
@@ -7,10 +8,23 @@ use core::{
 };
 use nanami_runtime::{RequestError, Word};
 
+#[path = "cursor.rs"]
+mod cursor;
+#[path = "timeline.rs"]
+mod timeline;
+
 pub const PAGE: Word = 4096;
 const DMA_BYTES: Word = 3 * PAGE;
-const AVAIL: Word = 128;
-const USED: Word = 256;
+const RENDER_BYTES: Word = 32 + nanami_gpu::venus::render::MAX_COMMAND;
+const INFO_RING_IDX: u32 = 1 << 1;
+// Reserve the second half of page zero for the cursor queue.
+const MAX_DESCRIPTORS: u16 = 64;
+const AVAIL: Word = 1024;
+const USED: Word = 1216;
+const _: () = assert!(MAX_DESCRIPTORS as Word * 16 <= AVAIL
+    && AVAIL + 6 + MAX_DESCRIPTORS as Word * 2 <= USED
+    && USED + 6 + MAX_DESCRIPTORS as Word * 8 <= PAGE / 2
+    && MAX_DESCRIPTORS / 2 - 1 <= u32::BITS as u16);
 const ACKNOWLEDGE: u32 = 1;
 const DRIVER: u32 = 2;
 const DRIVER_OK: u32 = 4;
@@ -36,7 +50,13 @@ const DESCRIPTOR_NEXT: u16 = 1;
 const DESCRIPTOR_WRITE: u16 = 2;
 const AVAILABLE_NO_INTERRUPT: u16 = 1;
 
+// VIRGL, RESOURCE_BLOB and CONTEXT_INIT are required together for Venus.
+const VENUS_FEATURES: u32 = 1 | (1 << 3) | (1 << 4);
+
 pub trait Transport {
+    fn has_host_memory(&self) -> bool {
+        false
+    }
     fn enable_interrupt(&mut self, _receiver: &mut Option<Receiver>) -> Result<bool, RequestError> {
         Ok(false)
     }
@@ -45,7 +65,7 @@ pub trait Transport {
     }
     fn read(&self, offset: Word, width: Word) -> u32;
     fn write(&mut self, offset: Word, width: Word, value: u32);
-    fn notify(&mut self, offset: Word) -> Result<(), RequestError>;
+    fn notify(&mut self, offset: Word, queue: u16) -> Result<(), RequestError>;
     fn notify_offset(&self, queue_offset: u32) -> Result<Word, RequestError>;
 }
 
@@ -62,7 +82,7 @@ struct Profile {
 impl Profile {
     fn record(
         &mut self,
-        command: &wire::Command,
+        command: &[u8],
         sleeps: u32,
         delayed: bool,
         interrupted: bool,
@@ -71,7 +91,7 @@ impl Profile {
         if option_env!("NANAMI_FB_PROFILE") != Some("1") {
             return;
         }
-        match wire::read32(command.bytes(), 0) {
+        match wire::read32(command, 0) {
             wire::TRANSFER => {
                 self.transfers += 1;
                 self.transfer_waits += delayed as u32;
@@ -100,11 +120,24 @@ impl Profile {
     }
 }
 
+// Only a complete, checked used entry proves descriptor consumption.
+// Transport errors (including Unsupported) cannot carry this evidence.
+enum Completion {
+    Accepted,
+    Rejected(u32),
+}
+
 pub struct Queue<T> {
+    cursor: Option<cursor::CursorQueue>,
+    timelines: timeline::Timelines,
     profile: Profile,
     irq: Option<Receiver>,
     interrupt_enabled: bool,
-    transport: T,
+    pub transport: T,
+    pub venus: bool,
+    /// The platform implements the CONTEXT_INIT timeline contract.
+    /// Older hosts advertise the capset but use a global fence instead.
+    pub context_fences: bool,
     claimed: bool,
     pub failed: bool,
     physical: Word,
@@ -132,9 +165,20 @@ unsafe fn load32(address: Word) -> u32 {
     u32::from_le(ptr::read_volatile(address as *const u32))
 }
 impl<T: Transport> Queue<T> {
+    fn dma_bytes(&self) -> usize {
+        if self.venus {
+            DMA_BYTES + RENDER_BYTES.next_multiple_of(PAGE)
+        } else {
+            DMA_BYTES
+        }
+    }
     pub fn new(transport: T, timer: Word) -> Self {
         Self {
+            cursor: None,
+            timelines: timeline::Timelines::default(),
             transport,
+            venus: false,
+            context_fences: false,
             profile: Profile::default(),
             irq: None,
             interrupt_enabled: false,
@@ -162,6 +206,7 @@ impl<T: Transport> Queue<T> {
     /// Acknowledged reset is the only way to retire an uncertain virtqueue.
     pub fn reset(&mut self) -> Result<(), RequestError> {
         self.failed = true;
+        self.cursor = None;
         self.size = 0;
         // Discovery may decline a firmware-owned device before takeover.
         // Do not destroy its existing scanout merely to report inapplicability.
@@ -175,8 +220,9 @@ impl<T: Transport> Queue<T> {
         self.transport.write(STATUS, 1, 0);
         for _ in 0..100 {
             if self.transport.read(STATUS, 1) == 0 {
+                self.timelines.reset()?;
                 if self.local != 0 {
-                    nanami_runtime::request_mapping_release(self.local, DMA_BYTES)?;
+                    nanami_runtime::request_mapping_release(self.local, self.dma_bytes())?;
                     self.local = 0;
                 }
                 return Ok(());
@@ -205,8 +251,11 @@ impl<T: Transport> Queue<T> {
         if high & 1 == 0 || high & 2 != 0 {
             return Err(RequestError::Unsupported);
         }
+        self.transport.write(DEVICE_FEATURE_SELECT, 4, 0);
+        let low = self.transport.read(DEVICE_FEATURE, 4);
+        self.venus = self.transport.has_host_memory() && low & VENUS_FEATURES == VENUS_FEATURES;
         self.transport.write(DRIVER_FEATURE_SELECT, 4, 0);
-        self.transport.write(DRIVER_FEATURE, 4, 0); // No optional GPU/ring features.
+        self.transport.write(DRIVER_FEATURE, 4, if self.venus { VENUS_FEATURES } else { 0 });
         self.transport.write(DRIVER_FEATURE_SELECT, 4, 1);
         self.transport.write(DRIVER_FEATURE, 4, 1); // VIRTIO_F_VERSION_1.
         self.transport
@@ -218,27 +267,28 @@ impl<T: Transport> Queue<T> {
             return Err(RequestError::Unsupported);
         }
         self.transport.write(CONFIG_VECTOR, 2, 0xffff);
-        self.transport.write(QUEUE_SELECT, 2, 0); // controlq; cursorq stays unused.
+        self.transport.write(QUEUE_SELECT, 2, 0);
         let maximum = self.transport.read(QUEUE_SIZE, 2) as u16;
         if maximum < 2 || !maximum.is_power_of_two() || self.transport.read(QUEUE_ENABLE, 2) != 0 {
             return Err(RequestError::Unsupported);
         }
-        let size = maximum.min(8);
+        let size = maximum.min(MAX_DESCRIPTORS);
         self.notify = self
             .transport
             .notify_offset(self.transport.read(QUEUE_NOTIFY_OFFSET, 2))?;
-        let (physical, local) = nanami_runtime::request_dma(DMA_BYTES)?;
+        let dma_bytes = self.dma_bytes();
+        let (physical, local) = nanami_runtime::request_dma(dma_bytes)?;
         self.physical = physical;
         self.local = local;
         if physical & (PAGE - 1) != 0
             || local == 0
             || local & (PAGE - 1) != 0
-            || physical.checked_add(DMA_BYTES).is_none()
+            || physical.checked_add(dma_bytes).is_none() || local.checked_add(dma_bytes).is_none()
         {
             return Err(RequestError::Protocol);
         }
         unsafe {
-            ptr::write_bytes(local as *mut u8, 0, DMA_BYTES);
+            ptr::write_bytes(local as *mut u8, 0, dma_bytes);
             store16(local + AVAIL, AVAILABLE_NO_INTERRUPT);
         }
         self.transport.write(QUEUE_SIZE, 2, size as u32);
@@ -269,6 +319,8 @@ impl<T: Transport> Queue<T> {
         if self.transport.read(QUEUE_ENABLE, 2) != 1 {
             return Err(RequestError::Protocol);
         }
+        self.cursor = cursor::CursorQueue::configure(&mut self.transport, physical, local);
+        self.transport.write(QUEUE_SELECT, 2, 0);
         self.transport
             .write(STATUS, 1, ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK);
         if self.transport.read(STATUS, 1) != ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK {
@@ -286,86 +338,134 @@ impl<T: Transport> Queue<T> {
         response: u32,
         length: usize,
     ) -> Result<&[u8], RequestError> {
+        self.execute_packet(command.bytes(), response, length, true)
+    }
+
+    pub fn execute_packet(
+        &mut self, command: &[u8], response: u32, length: usize, fenced: bool,
+    ) -> Result<&[u8], RequestError> {
+        self.execute_control(command, response, length, fenced)
+    }
+
+    /// Only the CPU control timeline can complete synchronously. A
+    /// nonzero timeline may depend on another supervisor request.
+    pub fn execute_render(&mut self, command: &[u8], ring: Option<u32>) -> Result<(), RequestError> {
+        if !self.venus || command.len() < 32 || wire::read32(command, 16) == 0
+            || ring.is_some_and(|r| r as Word >= nanami_gpu::venus::render::MAX_RINGS) {
+            return Err(RequestError::InvalidArgument);
+        }
+        if ring.is_some_and(|r| r != 0) {
+            return Err(RequestError::Unsupported);
+        }
+        self.execute_control(command, wire::OK, wire::HEADER_BYTES, ring.is_some()).map(|_| ())
+    }
+
+    fn execute_control(&mut self, command: &[u8], response: u32, length: usize, fenced: bool)
+        -> Result<&[u8], RequestError> {
         self.ensure_healthy()?;
-        if !(wire::HEADER_BYTES..=PAGE).contains(&length) {
+        let max = if self.venus { RENDER_BYTES } else { PAGE };
+        if !(wire::HEADER_BYTES..=max).contains(&command.len())
+            || !(wire::HEADER_BYTES..=PAGE).contains(&length) {
             return Err(RequestError::InvalidArgument);
         }
         self.sequence = self
             .sequence
             .checked_add(1)
             .ok_or(RequestError::Unsupported)?;
-        let result = self.submit(command, response, length);
-        if let Err(error) = result {
-            self.failed = true;
-            nanami_runtime::println!(
-                "[virtio-gpu] controlq failed: {}; retaining DMA and resources",
-                error
-            );
-            return Err(error);
+        match self.submit(command, response, length, fenced) {
+            Ok(Completion::Accepted) => Ok(unsafe {
+                core::slice::from_raw_parts((self.local + 2 * PAGE) as *const u8, length)
+            }),
+            Ok(Completion::Rejected(kind)) => {
+                nanami_runtime::println!(
+                    "[virtio-gpu] rejected op={:#x} reply={:#x}",
+                    wire::read32(command, 0), kind
+                );
+                Err(RequestError::Unsupported)
+            }
+            Err(error) => {
+                self.failed = true;
+                nanami_runtime::println!(
+                    "[virtio-gpu] controlq failed: {}; retaining DMA and resources",
+                    error
+                );
+                Err(error)
+            }
         }
-        Ok(unsafe { core::slice::from_raw_parts((self.local + 2 * PAGE) as *const u8, length) })
     }
-    fn submit(
-        &mut self,
-        command: &wire::Command,
-        response: u32,
-        length: usize,
+    fn offer(
+        &mut self, id: u16, request: Word, bytes: Word, reply: Word, capacity: Word,
     ) -> Result<(), RequestError> {
-        let request = self.local + PAGE;
-        let reply = self.local + 2 * PAGE;
+        let descriptor = self.local + id as Word * 16;
         unsafe {
-            ptr::write_bytes(reply as *mut u8, 0, length);
-            ptr::copy_nonoverlapping(
-                command.bytes().as_ptr(),
-                request as *mut u8,
-                command.bytes().len(),
-            );
-            store32(request + 4, wire::FENCE);
-            store64(request + 8, self.sequence);
-            // Descriptor 0: read-only request, followed by device-write reply.
-            store64(self.local, (self.physical + PAGE) as u64);
-            store32(self.local + 8, command.bytes().len() as u32);
-            store16(self.local + 12, DESCRIPTOR_NEXT);
-            store16(self.local + 14, 1);
-            store64(self.local + 16, (self.physical + 2 * PAGE) as u64);
-            store32(self.local + 24, length as u32);
-            store16(self.local + 28, DESCRIPTOR_WRITE);
-            store16(self.local + 30, 0);
-            store16(
-                self.local + AVAIL + 4 + (self.available % self.size) as Word * 2,
-                0,
-            );
+            store64(descriptor, request as u64);
+            store32(descriptor + 8, bytes as u32);
+            store16(descriptor + 12, DESCRIPTOR_NEXT);
+            store16(descriptor + 14, id + 1);
+            store64(descriptor + 16, reply as u64);
+            store32(descriptor + 24, capacity as u32);
+            store16(descriptor + 28, DESCRIPTOR_WRITE);
+            store16(descriptor + 30, 0);
+            store16(self.local + AVAIL + 4 + (self.available % self.size) as Word * 2, id);
             fence(Ordering::Release);
             self.available = self.available.wrapping_add(1);
             store16(self.local + AVAIL + 2, self.available);
         }
         fence(Ordering::SeqCst);
-        self.transport.notify(self.notify)?;
+        self.transport.notify(self.notify, 0)
+    }
+
+    fn submit(
+        &mut self,
+        command: &[u8],
+        response: u32,
+        length: usize,
+        fenced: bool,
+    ) -> Result<Completion, RequestError> {
+        let offset = if command.len() <= PAGE { PAGE } else { DMA_BYTES };
+        let request = self.local + offset;
+        let (flags, sequence, context) = if fenced {
+            (wire::FENCE, self.sequence, wire::read32(command, 16))
+        } else {
+            (0, 0, 0)
+        };
+        let reply = self.local + 2 * PAGE;
+        unsafe {
+            ptr::write_bytes(reply as *mut u8, 0, length);
+            ptr::copy_nonoverlapping(
+                command.as_ptr(),
+                request as *mut u8,
+                command.len(),
+            );
+            store32(request + 4, flags);
+            store64(request + 8, sequence);
+            store32(request + 20, 0);
+        }
+        self.offer(0, self.physical + offset, command.len(), self.physical + 2 * PAGE, length)?;
         let mut interrupted = false;
         let mut delayed = false;
         for attempt in 0..=250 {
-            if self.transport.read(STATUS, 1) & (NEEDS_RESET | FAILED) != 0 {
-                return Err(RequestError::Transport);
-            }
-            let used = unsafe { load16(self.local + USED + 2) };
-            if used != self.used {
-                fence(Ordering::Acquire);
-                let element = self.local + USED + 4 + (self.used % self.size) as Word * 8;
-                let id = unsafe { load32(element) };
-                let bytes = unsafe { load32(element + 4) } as usize;
-                if used != self.used.wrapping_add(1) || id != 0 || bytes != length {
+            if let Some(bytes) = self.collect()? {
+                if bytes < wire::HEADER_BYTES || bytes > length {
                     return Err(RequestError::Protocol);
                 }
                 let header = unsafe { core::slice::from_raw_parts(reply as *const u8, length) };
-                if wire::read32(header, 0) != response
-                    || wire::read32(header, 4) != wire::FENCE
-                    || wire::read64(header, 8) != self.sequence
-                    || wire::read32(header, 16) != 0
+                if wire::read32(header, 4) != flags
+                    || wire::read64(header, 8) != sequence
+                    || wire::read32(header, 16) != context
                     || wire::read32(header, 20) != 0
                 {
                     return Err(RequestError::Protocol);
                 }
-                self.used = used;
+                let kind = wire::read32(header, 0);
+                if !fenced && bytes == wire::HEADER_BYTES && (0x1200..=0x1205).contains(&kind) {
+                    // A device-declared rejection consumes the descriptor.
+                    // It must not take an independent scanout offline.
+                    return Ok(Completion::Rejected(kind));
+                }
+                if kind != response || bytes != length {
+                    return Err(RequestError::Protocol);
+                }
                 self.profile.record(
                     command,
                     if self.interrupt_enabled { 0 } else { attempt },
@@ -373,7 +473,7 @@ impl<T: Transport> Queue<T> {
                     interrupted,
                     self.interrupt_enabled,
                 );
-                return Ok(());
+                return Ok(Completion::Accepted);
             }
             delayed = true;
             if self.interrupt_enabled {
@@ -391,8 +491,8 @@ impl<T: Transport> Queue<T> {
                 } else {
                     Ok(false)
                 };
-                unsafe {
-                    store16(self.local + AVAIL, AVAILABLE_NO_INTERRUPT);
+                if !self.timelines.armed {
+                    unsafe { store16(self.local + AVAIL, AVAILABLE_NO_INTERRUPT) };
                 }
                 interrupted = result?;
             } else if attempt < 250 {

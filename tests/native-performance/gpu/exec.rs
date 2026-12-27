@@ -4,6 +4,8 @@ use super::*;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "live.rs"]
 mod live;
+#[path = "resident.rs"]
+mod resident;
 use crate::exec::*;
 use crate::softpin::{ADDRESS_48, PINNED};
 
@@ -15,7 +17,7 @@ impl<F: FnMut(Word, Word) -> Retirement> Engine for Inspector<F> {
     fn tables(&mut self) -> &mut ppgtt::PageTables {
         &mut self.tables
     }
-    fn post(&mut self, batch: Word) -> Retirement {
+    fn post(&mut self, batch: Word, _owner: &std::rc::Rc<()>) -> Retirement {
         (self.inspect)(self.tables.root(), batch)
     }
 }
@@ -306,6 +308,143 @@ fn buffer_view_benchmark() {
             }
         }
     }
+}
+
+#[test]
+#[ignore = "host DMA accounting for independently resizing triple-buffered render targets"]
+fn render_target_resize_budget() {
+    use std::{sync::Barrier, thread, time::Instant};
+    for workers in [1, 4] {
+        let start = Barrier::new(workers);
+        let results = thread::scope(|scope| {
+            let run = || {
+                let hw = reset();
+                let mut ctx = context(7, |_, _| unreachable!());
+                let base = hw.0.borrow().memory.len();
+                start.wait();
+                let now = Instant::now();
+                let mut completed = 0;
+                let mut peak = 0;
+                // Three 32-bit linear attachments, from 1920x1080 down to
+                // 1280x720 in 80x45 increments, then back up to full HD.
+                for step in (16usize..=24).rev().chain(17..=24) {
+                    let pitch = (80 * step * 4).next_multiple_of(256);
+                    let bytes = (pitch * 45 * step).next_multiple_of(PAGE);
+                    if (1..=3).any(|id| ctx.allocate(id, bytes).is_err()) {
+                        break;
+                    }
+                    peak = peak.max(bytes * 3);
+                    for id in 1..=3 {
+                        ctx.close(id).unwrap();
+                    }
+                    completed += 1;
+                }
+                let ns = now.elapsed().as_nanos();
+                let model = hw.0.borrow();
+                let grants = &model.memory[base..];
+                let retained: usize = grants.iter().map(|m| m.bytes).sum();
+                (completed, peak, retained, grants.len(), ns)
+            };
+            let handles: Vec<_> = (0..workers).map(|_| scope.spawn(run)).collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>()
+        });
+        for (completed, peak, retained, grants, ns) in results {
+            std::println!(
+                "resize workers={workers} steps={completed} peak={peak} retained={retained} grants={grants} ns={ns}"
+            );
+            assert_eq!(completed, 17);
+            assert_eq!((retained, grants), (peak, 3));
+        }
+    }
+}
+
+#[test]
+fn dma_parts_pin_and_scrub_only_their_own_pages_then_rejoin() {
+    let hw = reset();
+    let base = std::cell::Cell::new(0usize);
+    let mut ctx = limited(7, 8 * PAGE, |root, batch| {
+        let model = hw.0.borrow();
+        assert_eq!(model.ppgtt(root, batch), base.get() + 2 * PAGE + 8);
+        assert_eq!(model.ppgtt(root, 3 * PAGE), base.get() + 4 * PAGE);
+        assert_eq!(model.ppgtt(root, 8 * PAGE), base.get() + 5 * PAGE);
+        Retirement::Retired
+    });
+    ctx.allocate(1, 8 * PAGE).unwrap();
+    let original = ctx.map(1).unwrap();
+    base.set(original.local());
+    ctx.write(&original, 0, 8 * PAGE, |b| b.fill(0x68)).unwrap();
+    let check = |usage: nanami_uapi::gpu::renderer::BufferMemory, live| {
+        assert_eq!((usage.live, usage.peak, usage.reserved, usage.budget), (live, 8, 8, 8));
+    };
+    check(ctx.buffer_memory().unwrap(), 8);
+    ctx.close(1).unwrap();
+    assert_eq!(ctx.allocate(2, PAGE), Err(RequestError::Unsupported));
+    check(ctx.buffer_memory().unwrap(), 8);
+    drop(original);
+    check(ctx.buffer_memory().unwrap(), 0);
+    assert!(ctx.allocate(2, 0).is_err());
+    assert!(ctx.allocate(2, PAGE - 1).is_err());
+    ctx.allocate(2, 2 * PAGE).unwrap();
+    let left = ctx.map(2).unwrap();
+    assert_eq!(left.local(), base.get());
+    ctx.write(&left, 0, 2 * PAGE, |b| {
+        assert!(b.iter().all(|x| *x == 0));
+        b.fill(0x45);
+    }).unwrap();
+    ctx.allocate(1, 3 * PAGE).unwrap();
+    let middle = ctx.map(1).unwrap();
+    assert_eq!(middle.local(), base.get() + 2 * PAGE);
+    ctx.write(&middle, 0, 3 * PAGE, |b| b.fill(0x32)).unwrap();
+    ctx.allocate(3, 3 * PAGE).unwrap();
+    let right = ctx.map(3).unwrap();
+    assert_eq!(right.local(), base.get() + 5 * PAGE);
+    assert!(ctx.read(&middle, 3 * PAGE - 1, 2, |_| ()).is_err());
+    let bindings = [Binding::new(3, 8 * PAGE, PINNED, PAGE), BATCH];
+    assert_eq!(ctx.submit(&ExecBuffer { objects: &bindings, ..REQUEST }), Ok(Outcome::Complete));
+    ctx.close(1).unwrap();
+    ctx.close(2).unwrap();
+    ctx.close(3).unwrap();
+    drop(right);
+    drop(left);
+    check(ctx.buffer_memory().unwrap(), 3);
+    assert!(ctx.allocate(1, 4 * PAGE).is_err());
+    // Best fit must choose the shorter run to the left of the pinned middle.
+    ctx.allocate(1, 2 * PAGE).unwrap();
+    let part = ctx.map(1).unwrap();
+    assert_eq!(part.local(), base.get());
+    assert!(ctx.read(&part, 0, 2 * PAGE, |b| b.iter().all(|v| *v == 0)).unwrap());
+    assert!(ctx.read(&middle, 0, 3 * PAGE, |b| b.iter().all(|v| *v == 0x32)).unwrap());
+    ctx.close(1).unwrap();
+    check(ctx.buffer_memory().unwrap(), 5);
+    drop(part);
+    drop(middle);
+    check(ctx.buffer_memory().unwrap(), 0);
+    ctx.allocate(4, 8 * PAGE).unwrap();
+    let all = ctx.map(4).unwrap();
+    assert_eq!(all.local(), base.get());
+    assert!(ctx.read(&all, 0, 8 * PAGE, |b| b.iter().all(|v| *v == 0)).unwrap());
+    assert_eq!(hw.0.borrow().partitions, [(base.get(), 8 * PAGE)]);
+}
+
+#[test]
+fn unconfirmed_dma_partition_is_quarantined_without_scrubbing_or_reuse() {
+    let hw = reset();
+    let mut ctx = limited(7, 3 * PAGE, |_, _| unreachable!());
+    ctx.allocate(1, 3 * PAGE).unwrap();
+    let mapping = ctx.map(1).unwrap();
+    let local = mapping.local();
+    ctx.write(&mapping, 0, 3 * PAGE, |b| b.fill(0xa4)).unwrap();
+    drop(mapping);
+    ctx.close(1).unwrap();
+    hw.0.borrow_mut().refuse_partition = true;
+    assert_eq!(ctx.allocate(2, PAGE), Err(RequestError::Transport));
+    hw.0.borrow_mut().refuse_partition = false;
+    let usage = ctx.buffer_memory().unwrap();
+    assert_eq!((usage.live, usage.peak, usage.reserved, usage.budget), (0, 3, 3, 3));
+    assert_eq!(ctx.allocate(2, PAGE), Err(RequestError::Unsupported));
+    assert_eq!(ctx.allocate(2, 3 * PAGE), Err(RequestError::Unsupported));
+    assert!(unsafe { std::slice::from_raw_parts(local as *const u8, 3 * PAGE) }
+        .iter().all(|v| *v == 0xa4));
 }
 
 #[test]

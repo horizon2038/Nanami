@@ -1,9 +1,13 @@
 //! Native launcher-side Venus client. Vulkan objects, encoding and decoding
-//! run in this process. Only virglrenderer and its ICD use the Linux ABI.
+//! run in this process. Select a GPU service or a Linux renderer worker.
 #![no_std]
 
-pub mod device;
+pub use nanami_client::uapi::gpu::renderer as device;
+mod driver;
 mod surface;
+pub use driver::{with_driver, with_service, DriverSession};
+pub mod probe;
+use nanami_client::gpu::venus as service;
 pub mod webgpu;
 
 pub use self::surface::Surface;
@@ -31,10 +35,17 @@ struct Venus<'a, 'b> {
     extensions: [u32; wire::EXTENSION_WORDS],
 }
 
+#[derive(Clone, Copy)]
+enum Route {
+    Worker(Word),
+    Driver(Word),
+}
+
 struct Connection<'a> {
     launcher: &'a Launcher,
-    pid: Word,
+    route: Route,
     token: Word,
+    profile: driver::Profile,
     timer: Word,
     clock: timer::MonotonicReader,
     reply: &'a [AtomicU32],
@@ -91,6 +102,14 @@ impl Connection<'_> {
         {
             return Err(RequestError::InvalidArgument);
         }
+        if let Route::Driver(handle) = self.route {
+            let dst = (self.launcher.shm + service::CONTROL) as *const AtomicU32;
+            for (i, &word) in commands.iter().enumerate() {
+                unsafe { &*dst.add(i) }.store(word, Ordering::Relaxed);
+            }
+            self.token = self.token.checked_add(1).ok_or(RequestError::Protocol)?;
+            return driver::call(self.launcher.port, service::SUBMIT, handle, 0, bytes).map(|_| ());
+        }
         // This launcher's argument block has already been consumed.
         let base = self.launcher.shm;
         unsafe {
@@ -104,15 +123,18 @@ impl Connection<'_> {
     }
 
     fn submit(&mut self, operation: Word, bytes: Word) -> Result<(), RequestError> {
+        let Route::Worker(pid) = self.route else {
+            return Err(RequestError::Unsupported);
+        };
         self.token = self.token.checked_add(1).ok_or(RequestError::Protocol)?;
         let status = unsafe { &*(self.launcher.shm as *const AtomicU64) };
         status.store(0, Ordering::Release);
-        request(self.launcher, self.pid, operation, bytes, self.token)?;
+        request(self.launcher, pid, operation, bytes, self.token)?;
         loop {
             wake()?;
             let done = status.load(Ordering::Acquire);
             if done == 0 {
-                if worker_status(self.launcher, self.pid)?.is_some() {
+                if worker_status(self.launcher, pid)?.is_some() {
                     return Err(RequestError::Transport);
                 }
                 continue;
@@ -137,9 +159,25 @@ impl Connection<'_> {
         {
             return Err(RequestError::Protocol);
         }
-        let base = (self.launcher.shm + wire::CONTROL_OFFSET) as *const AtomicU64;
-        unsafe { &*base }.store(id, Ordering::Release);
-        self.submit(wire::EXPORT, bytes)?;
+        let offset = match self.route {
+            Route::Driver(handle) => {
+                driver::call(
+                    self.launcher.port,
+                    service::EXPORT,
+                    handle,
+                    id as Word,
+                    bytes,
+                )?;
+                service::CONTROL
+            }
+            Route::Worker(_) => {
+                let base = (self.launcher.shm + wire::CONTROL_OFFSET) as *const AtomicU64;
+                unsafe { &*base }.store(id, Ordering::Release);
+                self.submit(wire::EXPORT, bytes)?;
+                wire::CONTROL_OFFSET
+            }
+        };
+        let base = (self.launcher.shm + offset) as *const AtomicU64;
         for (i, slot) in self.pages[..count].iter_mut().enumerate() {
             let address = unsafe { &*base.add(i) }.load(Ordering::Relaxed) as Word;
             if address == 0 || address % wire::PAGE != 0 {
@@ -271,13 +309,23 @@ unsafe extern "C" fn nn_venus_publish(
     if bytes > wire::RING_BYTES || bytes & 3 != 0 {
         return -1;
     }
+    let profile = driver::Profile::enabled() && matches!(c.connection.route, Route::Driver(_));
+    let start = if profile { nn_venus_clock_ns(c) } else { 0 };
     match c
         .sender
         .submit(core::slice::from_raw_parts(data, bytes / 4))
     {
-        Ok(Submission::Published { .. }) => {
+        Ok(Submission::Published { notify }) => {
+            if profile {
+                c.connection.profile.begin(start, notify, notify);
+            }
             *seq = c.sender.sequence();
-            0
+            // ring_action in the companion freestanding client.
+            match c.connection.route {
+                Route::Worker(_) => 0,
+                Route::Driver(_) if notify => 1,
+                Route::Driver(_) => 2,
+            }
         }
         _ => -1,
     }
@@ -290,6 +338,26 @@ unsafe extern "C" fn nn_venus_read(
     dst: *mut u32,
     bytes: Word,
 ) -> i32 {
+    if let Route::Driver(handle) = c.connection.route {
+        let submitted = if driver::Profile::enabled() {
+            nn_venus_clock_ns(c)
+        } else {
+            0
+        };
+        let parks = match driver::wait(&c.sender, &mut c.connection.clock, c.connection.timer) {
+            Ok(parks) => parks,
+            Err(error) => {
+                rt::println!("[native.venus] ring wait failed {}", error);
+                return -1;
+            }
+        };
+        if driver::Profile::enabled() {
+            let finished = nn_venus_clock_ns(c);
+            c.connection
+                .profile
+                .record(handle, submitted, finished, parks);
+        }
+    }
     if bytes > wire::PAGE
         || bytes & 3 != 0
         || c.sender.sequence() != seq
@@ -305,7 +373,7 @@ unsafe extern "C" fn nn_venus_read(
 
 fn run(
     launcher: &Launcher,
-    pid: Word,
+    route: Route,
     ring: Word,
     reply: Word,
     timer: Word,
@@ -322,14 +390,19 @@ fn run(
     let mut connection = Connection {
         timer,
         launcher,
-        pid,
+        route,
         token: 0,
+        profile: driver::Profile::default(),
         clock: timer::MonotonicReader::new(),
         reply: words(reply, wire::PAGE),
         pages: [0; wire::MAX_EXPORT_PAGES],
         surface,
     };
     let result = invoke(&mut connection, ring);
+    // The device owner revokes a driver session's exact borrowed pages.
+    if matches!(route, Route::Driver(_)) {
+        return result;
+    }
     let mut release_error = None;
     for &address in connection.pages.iter().take_while(|&&a| a != 0) {
         if let Err(error) = rt::request_mapping_release(address, wire::PAGE) {
@@ -440,7 +513,15 @@ unsafe fn with_graphics_worker(
         wake()?;
     };
     let mut surface = None;
-    let result = run(launcher, pid, ring, reply, timer, &mut surface, invoke);
+    let result = run(
+        launcher,
+        Route::Worker(pid),
+        ring,
+        reply,
+        timer,
+        &mut surface,
+        invoke,
+    );
     let release_command = rt::request_mapping_release(ring, wire::PAGE);
     let release_reply = rt::request_mapping_release(reply, wire::PAGE);
     let close = request(launcher, pid, wire::CLOSE, 0, 0);

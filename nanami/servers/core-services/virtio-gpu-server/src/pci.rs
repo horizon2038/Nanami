@@ -16,6 +16,7 @@ pub struct Capabilities {
     pub notify: Region,
     pub config: Region,
     pub multiplier: Word,
+    pub host_visible: Option<Region>,
     msix: Option<(Word, Region, Region)>,
 }
 pub fn matches(device: Device) -> bool {
@@ -30,6 +31,7 @@ pub fn capabilities(port: Word, address: Address) -> Result<Capabilities, Reques
     let mut config = None;
     let mut multiplier = 0;
     let mut msix = None;
+    let mut host_visible = None;
     let mut visited = [false; 64];
     let mut offset = pci::read(port, address, 0x34, 1)? as Word;
     for _ in 0..48 {
@@ -40,6 +42,7 @@ pub fn capabilities(port: Word, address: Address) -> Result<Capabilities, Reques
                 config: config.ok_or(RequestError::Unsupported)?,
                 multiplier,
                 msix,
+                host_visible,
             });
         }
         if offset < 0x40 || offset > 0xfc || offset & 3 != 0 || visited[offset / 4] {
@@ -68,6 +71,24 @@ pub fn capabilities(port: Word, address: Address) -> Result<Capabilities, Reques
         } else if header & 0xff == 9 {
             let length = ((header >> 16) & 0xff) as Word;
             let kind = header >> 24;
+            // VIRTIO_PCI_CAP_SHARED_MEMORY_CFG is a 64-bit capability.
+            if kind == 8 {
+                if length < 24 || offset + length > 256 {
+                    return Err(RequestError::Protocol);
+                }
+                let fields = pci::read(port, address, offset + 4, 4)?;
+                if (fields >> 8) & 0xff == 1 {
+                    let field = |at| pci::read(port, address, offset + at, 4).map(|v| v as Word);
+                    let region = Region {
+                        bar: (fields & 0xff) as Word,
+                        offset: field(8)? | (field(16)? << 32),
+                        bytes: field(12)? | (field(20)? << 32),
+                    };
+                    if host_visible.replace(region).is_some() {
+                        return Err(RequestError::Protocol);
+                    }
+                }
+            }
             if matches!(kind, 1 | 2 | 4) {
                 if length < 16 || offset + length > 256 || (kind == 2 && length < 20) {
                     return Err(RequestError::Protocol);
@@ -210,6 +231,8 @@ impl Table {
 }
 
 pub struct Pci {
+    pub aperture: Option<(Word, Word)>,
+    pub capsets: u32,
     table: Option<Table>,
     common: Word,
     notify: Word,
@@ -234,6 +257,23 @@ impl Pci {
             return Err(RequestError::Protocol);
         }
         let table = Table::discover(caps, port, device, &mut bars)?;
+        let aperture = caps.host_visible.and_then(|region| {
+            // Exclude register and MSI-X BARs from client mappings.
+            if region.bar >= 6 || [caps.common, caps.notify, caps.config].iter()
+                .any(|r| r.bar == region.bar) || caps.msix.is_some_and(|(_, table, pending)| {
+                    table.bar == region.bar || pending.bar == region.bar
+                }) {
+                return None;
+            }
+            let bar = pci::probe_bar(port, device.address, region.bar).ok()?;
+            let start = bar.physical.checked_add(region.offset)?;
+            if bar.io || region.offset.checked_add(region.bytes)? > bar.bytes
+                || start == 0 || start & 4095 != 0 || region.bytes < 8192 {
+                return None;
+            }
+            start.checked_add(region.bytes)?;
+            Some((start, region.bytes))
+        });
         pci::disable_message_interrupts(port, device.address)?;
         let command = pci::read(port, device.address, 4, 2)?;
         pci::write(port, device.address, 4, 2, command | 6 | (1 << 10))?;
@@ -243,6 +283,8 @@ impl Pci {
             return Err(RequestError::Unsupported);
         }
         Ok(Self {
+            aperture,
+            capsets: unsafe { ptr::read_volatile((config + 12) as *const u32) },
             table,
             common,
             notify,
@@ -252,6 +294,9 @@ impl Pci {
     }
 }
 impl Transport for Pci {
+    fn has_host_memory(&self) -> bool {
+        self.aperture.is_some() && self.capsets != 0
+    }
     fn enable_interrupt(&mut self, receiver: &mut Option<Receiver>) -> Result<bool, RequestError> {
         let Some(table) = &self.table else {
             return Ok(false);
@@ -318,7 +363,7 @@ impl Transport for Pci {
         }
         Ok(offset)
     }
-    fn notify(&mut self, offset: Word) -> Result<(), RequestError> {
+    fn notify(&mut self, offset: Word, queue: u16) -> Result<(), RequestError> {
         if offset
             .checked_add(2)
             .is_none_or(|end| end > self.notify_bytes)
@@ -326,7 +371,7 @@ impl Transport for Pci {
             return Err(RequestError::Protocol);
         }
         unsafe {
-            ptr::write_volatile((self.notify + offset) as *mut u16, 0);
+            ptr::write_volatile((self.notify + offset) as *mut u16, queue.to_le());
         }
         Ok(())
     }

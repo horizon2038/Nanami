@@ -1,6 +1,7 @@
 //! GPU-independent synchronous 2D protocol. The provider validates all handles
 //! and rectangles; clients never submit GPU addresses or native commands.
 use crate::Word;
+pub mod renderer;
 pub const GPU_SERVICE: &str = "gpu-service";
 pub const ABI_VERSION: Word = 1;
 pub const GET_INFO: Word = 0x6001;
@@ -141,3 +142,104 @@ pub mod resource;
 
 #[path = "gpu/channel.rs"]
 pub mod channel;
+
+/// Native render service. The stream and control mappings belong to
+/// the authenticated opener. Only staging can be granted to a peer.
+/// Handles identify sessions but confer no authority on their own.
+pub mod venus {
+    use super::Word;
+    /// Maximum resident producers per device. Hardware drivers reserve
+    /// context save areas against these same endpoint limits.
+    pub const NATIVE_CONTEXTS: usize = 4;
+    pub const RENDER_CONTEXTS: usize = 8;
+    pub const REQUEST: Word = 0x6040;
+    pub const VERSION: Word = 1;
+    pub const QUERY: Word = VERSION << 32;
+    pub const OPEN: Word = QUERY | 1;
+    pub const SUBMIT: Word = QUERY | 2;
+    pub const EXPORT: Word = QUERY | 3;
+    pub const CLOSE: Word = QUERY | 4;
+    /// Owner authorizes one importer (handle, peer PID, bytes).
+    pub const GRANT: Word = QUERY | 5;
+    /// Named peer accepts (handle, owner PID, bytes). Returns the peer's
+    /// temporary directory page and the number of staging page addresses.
+    pub const IMPORT: Word = QUERY | 6;
+    /// Peer drops the entire import (handle, 0, 0).
+    pub const RELEASE: Word = QUERY | 7;
+    /// Read-only renderer diagnostics. No client allocation or queue kick.
+    /// The response is encoded by renderer::Status.
+    pub const STATUS: Word = QUERY | 8;
+    /// Optional hardware queue counters, encoded by renderer::Activity.
+    pub const ACTIVITY: Word = QUERY | 9;
+    /// Optional failed startup step. Contains no register contents,
+    /// addresses or client work. See renderer::StartupFailure.
+    pub const STARTUP_FAILURE: Word = QUERY | 10;
+    /// Optional local wall time from command posting to confirmed
+    /// retirement. No per-client timings. See renderer::QueueTiming.
+    pub const QUEUE_TIMING: Word = QUERY | 11;
+    /// Optional owner-only hardware totals for a native producer.
+    pub const USAGE: Word = QUERY | 12;
+    /// Optional device-wide buffer pool counters, encoded by renderer::BufferMemory.
+    pub const BUFFER_MEMORY: Word = QUERY | 13;
+    /// Optional evidence captured before attempting a queue reset.
+    pub const QUEUE_STALL: Word = QUERY | 14;
+    pub const RING: usize = 0;
+    pub const REPLY: usize = 8;
+    pub const RESOURCE: usize = 16;
+    pub const CONTROL: usize = 64;
+
+    /// Full Venus contexts for virtual DRM supervisors. A context has a
+    /// private control mapping. Guest ring/reply and memory objects have
+    /// their own page grants. Only protocol data crosses this interface.
+    pub mod render {
+        use super::Word;
+        pub const BASE: Word = super::QUERY | (1 << 16);
+        pub const CAPS: Word = BASE;
+        pub const OPEN: Word = BASE | 1;
+        pub const BLOB: Word = BASE | 2;
+        pub const SUBMIT: Word = BASE | 3;
+        pub const UNREF: Word = BASE | 4;
+        pub const CLOSE: Word = BASE | 5;
+        pub const FEATURES: Word = BASE | 6;
+        /// [ATTACH, destination context, origin context, resource].
+        /// Reuse the same grant. UNREF drops just that context's reference.
+        pub const ATTACH: Word = BASE | 7;
+        /// Nonzero queue timeline. Return a single outstanding bit. POLL
+        /// consumes completed bits for this context (success, failure).
+        pub const DEFER: Word = BASE | 8;
+        pub const POLL: Word = BASE | 9;
+        /// Subscribe the calling supervisor's bound notification. The
+        /// returned badge is a hint only. POLL still validates retirement.
+        pub const WATCH: Word = BASE | 10;
+        /// The final DRM description has gone away. Seal submission and
+        /// poll, allowing only work never posted to hardware to be failed.
+        /// Buffer leases and the control mapping still require UNREF/CLOSE.
+        pub const DRAIN: Word = BASE | 11;
+        /// Read-only totals for this DRM context. See renderer::ClientUsage.
+        pub const USAGE: Word = BASE | 12;
+        pub const SHARED_BLOBS: Word = 1;
+        pub const CONTEXT_FENCES: Word = 2;
+        pub const FENCE_EVENTS: Word = 4;
+        pub const DRAIN_UNPOSTED: Word = 8;
+        pub const CLIENT_USAGE: Word = 16;
+        // Each active render context has a distinct bit below the IRQ
+        // badge range. Multiple simultaneous completions may coalesce.
+        pub const FIRST_EVENT: Word = 1 << 24;
+        pub const EVENT_MASK: Word = ((1 << super::RENDER_CONTEXTS) - 1) * FIRST_EVENT;
+        const _: () = assert!(EVENT_MASK < (1 << crate::os::IRQ_NOTIFICATION_BASE_BIT));
+        pub const PAGE: usize = 4096;
+        pub const MAX_COMMAND: usize = 65536;
+        pub const MAX_BLOB: usize = super::super::MAX_BUFFER_BYTES;
+        pub const MAX_RESOURCES: usize = 256;
+        pub const MAPPABLE: Word = 1;
+        pub const SHAREABLE: Word = 2;
+        /// A BLOB reply publishes one peer VA per page, a SUBMIT request
+        /// publishes a bounded command snapshot. Neither contains an fd.
+        pub const CONTROL_BYTES: usize = MAX_BLOB / PAGE * 8;
+        const _: () = assert!(CONTROL_BYTES >= MAX_COMMAND);
+        pub const MAX_RINGS: Word = 64;
+        pub fn accepts(op: Word) -> bool {
+            matches!(op, CAPS | OPEN | BLOB | SUBMIT | UNREF | CLOSE | FEATURES | ATTACH | DEFER | POLL | WATCH | DRAIN | USAGE)
+        }
+    }
+}

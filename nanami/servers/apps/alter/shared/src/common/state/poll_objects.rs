@@ -224,6 +224,11 @@ pub struct Objects {
     pub sync_events: Vec<syncobj::Event>,
     pub drm_commits: VecDeque<Word>,
     pub dma_reservations: dma_resv::Reservations,
+    pub render_port: Word,
+    pub render_leases: BTreeMap<Word, alloc::rc::Rc<dyn virtgpu::Lease>>,
+    pub render_waiters: Vec<alloc::rc::Weak<virtgpu::Broker>>,
+    pub render_timelines: Vec<virtgpu::Timeline>,
+    pub fence_profile: virtgpu::FenceProfile,
     // Slot hints never establish identity. IDs are monotonic and collisions
     // fall back to the authoritative entries without changing their order.
     slots: [u16; OBJECT_LIMIT],
@@ -245,6 +250,11 @@ impl Objects {
             sync_events: Vec::new(),
             drm_commits: VecDeque::new(),
             dma_reservations: dma_resv::Reservations::new(),
+            render_port: 0,
+            render_leases: BTreeMap::new(),
+            render_waiters: Vec::new(),
+            render_timelines: Vec::new(),
+            fence_profile: virtgpu::FenceProfile { queries: 0, wakes: 0, ns: Vec::new() },
             slots: [u16::MAX; OBJECT_LIMIT],
             timer_slots: core::cell::Cell::new(Some([0; TIMER_WORDS])),
             epoll_slots: core::cell::Cell::new(Some([0; TIMER_WORDS])),
@@ -504,6 +514,7 @@ impl Objects {
             }
             if matches!(self.entries[index].1, Object::Memory(_)) {
                 self.dma_reservations.forget(id);
+                self.render_leases.remove(&id);
             }
             if !self.drm_commits.is_empty() && matches!(self.entries[index].1, Object::Drm(_)) {
                 self.drm_commits.retain(|device| *device != id);

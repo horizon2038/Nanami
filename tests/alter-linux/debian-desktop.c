@@ -13,7 +13,18 @@ struct key_event {
     unsigned int state, keycode;
     int same_screen;
 };
-union event { long pad[24]; struct key_event key; };
+struct client_message {
+    int type;
+    unsigned long serial;
+    int send_event;
+    Display *display;
+    Window window;
+    Atom message_type;
+    int format;
+    long data[5];
+};
+union event { long pad[24]; struct key_event key; struct client_message message; };
+extern int XSendEvent(Display *, Window, int, long, union event *);
 extern Display *XOpenDisplay(const char *);
 extern Window XDefaultRootWindow(Display *);
 extern Atom XInternAtom(Display *, const char *, int);
@@ -135,16 +146,28 @@ static int check_allocation(void) {
     // Linux amd64 stat/statfs buffers, as used by this amd64 Debian fixture.
     unsigned long before[15] = {0}, after[15] = {0}, stat[18] = {0};
     if (fd < 0 || write(fd, "old", 3) != 3 || fstatfs(fd, before) != 0
-        || fallocate(fd, 1, 131072, 16384) != 0 || fstatfs(fd, after) != 0
-        || after[3] >= before[3] || fstat(fd, stat) != 0 || stat[6] != 3
+        || before[1] == 0 || before[2] == 0 || before[3] > before[2]
+        || fstat(fd, stat) != 0 || stat[6] != 3) {
+        return 0;
+    }
+    // Xfce, Xorg and this probe's own log modify free space concurrently.
+    // Account for this inode in 512-byte st_blocks units. A sparse range
+    // may require additional indirect blocks on its first allocation.
+    unsigned long initial = stat[8];
+    if (fallocate(fd, 1, 131072, 16384) != 0 || fstatfs(fd, after) != 0
+        || after[1] != before[1] || after[2] != before[2] || after[3] > after[2]
+        || fstat(fd, stat) != 0 || stat[6] != 3 || stat[8] < initial + 16384 / 512
         || lseek(fd, 0, 1) != 3) {
         return 0;
     }
-    unsigned long reserved = after[3];
+    unsigned long reserved = stat[8], free_blocks = after[3];
     save("/tmp/debian-allocation.log", "grow", 4);
     if (fallocate(fd, 1, 131072, 16384) != 0 || fstatfs(fd, after) != 0
-        || after[3] != reserved || fallocate(fd, 0, 131072, 16384) != 0
-        || fstat(fd, stat) != 0 || stat[6] != 147456 || lseek(fd, 0, 1) != 3) {
+        || after[1] != before[1] || after[2] != before[2] || after[3] > after[2]
+        || fstat(fd, stat) != 0 || stat[6] != 3 || stat[8] != reserved
+        || lseek(fd, 0, 1) != 3 || fallocate(fd, 0, 131072, 16384) != 0
+        || fstat(fd, stat) != 0 || stat[6] != 147456 || stat[8] != reserved
+        || lseek(fd, 0, 1) != 3) {
         return 0;
     }
     char bytes[16] = {0};
@@ -167,7 +190,12 @@ static int check_allocation(void) {
         && fstat(memfd, stat) == 0 && stat[6] == 8192;
     close(memfd);
     if (ok) {
-        save("/tmp/debian-allocation.log", "ok", 2);
+        if (free_blocks != after[3]) {
+            const char note[] = "ok (inode stable, free space changed)";
+            save("/tmp/debian-allocation.log", note, sizeof(note) - 1);
+        } else {
+            save("/tmp/debian-allocation.log", "ok", 2);
+        }
     }
     return ok;
 }
@@ -425,14 +453,15 @@ static int save(const char *path, const char *text, unsigned long bytes) {
     return ok;
 }
 
-static int desktop_clients_ready(Display *display, Window root) {
+static Window desktop_terminal(Display *display, Window root) {
     Atom type = 0;
     int format = 0;
     unsigned long count = 0, remaining = 0;
     unsigned char *clients = 0;
     XGetWindowProperty(display, root, XInternAtom(display, "_NET_CLIENT_LIST", 0),
                        0, 256, 0, 0, &type, &format, &count, &remaining, &clients);
-    int panel = 0, desktop = 0, terminal = 0, files = 0, settings = 0, about = 0;
+    int panel = 0, desktop = 0, files = 0, settings = 0, about = 0;
+    Window target = 0;
     if (format == 32 && clients != 0) {
         for (unsigned long i = 0; i < count; ++i) {
             unsigned char *name = 0;
@@ -443,7 +472,9 @@ static int desktop_clients_ready(Display *display, Window root) {
             if (format == 8 && name != 0 && bytes != 0) {
                 panel |= strcmp((const char *)name, "xfce4-panel") == 0;
                 desktop |= strcmp((const char *)name, "xfdesktop") == 0;
-                terminal |= strcmp((const char *)name, "xfce4-terminal") == 0;
+                if (strcmp((const char *)name, "xfce4-terminal") == 0) {
+                    target = ((Window *)clients)[i];
+                }
                 files |= strcmp((const char *)name, "thunar") == 0 || strcmp((const char *)name, "Thunar") == 0;
                 settings |= strcmp((const char *)name, "xfce4-settings-manager") == 0;
                 about |= strcmp((const char *)name, "xfce4-about") == 0;
@@ -457,15 +488,50 @@ static int desktop_clients_ready(Display *display, Window root) {
         XFree(clients);
     }
     static int previous = -1;
+    int terminal = target != 0;
     int state = panel | (desktop << 1) | (terminal << 2) | (files << 3) | (settings << 4) | (about << 5);
     if (state != previous) {
         printf("[desktop.clients] panel=%d desktop=%d terminal=%d files=%d settings=%d about=%d\n", panel, desktop, terminal, files, settings, about);
         previous = state;
     }
-    return panel && desktop && terminal && files && settings && about;
+    return panel && desktop && files && settings && about ? target : 0;
 }
 
-static int check_terminal_and_desktop(Display *display, Window root) {
+static int activate_terminal(Display *display, Window root, Window target, unsigned long time) {
+    /* The concurrently launched clients can finish in any stacking order.
+     * Ask Xfwm to switch tasks (EWMH 3.8) and require its acknowledgement.
+     * The pointer challenge and the subsequent shell input still use USB. */
+    Atom active = XInternAtom(display, "_NET_ACTIVE_WINDOW", 0);
+    Atom window = XInternAtom(display, "WINDOW", 0);
+    union event request = {.message = {
+        .type = 33, .display = display, .window = target, .message_type = active,
+        .format = 32, .data = {2, (long)time, 0, 0, 0},
+    }};
+    if (!XSendEvent(display, root, 0, (1L << 19) | (1L << 20), &request)) {
+        return 0;
+    }
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        Atom type = 0;
+        int format = 0;
+        unsigned long count = 0, remaining = 0;
+        unsigned char *value = 0;
+        int result = XGetWindowProperty(display, root, active, 0, 1, 0, window,
+                                        &type, &format, &count, &remaining, &value);
+        /* Only the first WINDOW is the active client. Xfwm appends a
+         * timestamp, so a one-element read can leave bytes remaining. */
+        int focused = result == 0 && type == window && format == 32 && count == 1
+            && value && *(Window *)value == target;
+        if (value) XFree(value);
+        if (focused) {
+            printf("[desktop.terminal] active window=%lu\n", target);
+            return 1;
+        }
+        usleep(100000);
+    }
+    return 0;
+}
+
+static int check_terminal_and_desktop(Display *display, Window root, unsigned long time) {
     unsigned long thread;
     int launched = 0;
     if (pthread_create(&thread, 0, launch_desktop_apps, &launched) != 0
@@ -473,11 +539,12 @@ static int check_terminal_and_desktop(Display *display, Window root) {
         return 0;
     }
     for (int attempt = 0; attempt < 1200; ++attempt) {
-        if (desktop_clients_ready(display, root)) {
+        Window target = desktop_terminal(display, root);
+        if (target) {
             int fd = open("/tmp/debian-desktop-terminal-ok", 0);
             if (fd >= 0) {
                 close(fd);
-                return 1;
+                return activate_terminal(display, root, target, time);
             }
         }
         usleep(100000);
@@ -603,7 +670,7 @@ int main(int argc, char **argv) {
         }
         if (clicked && matched == sizeof(expected) - 1) {
             save("/tmp/debian-desktop-x11-input-ok", "ok\n", 3);
-            if (!check_terminal_and_desktop(display, root)) {
+            if (!check_terminal_and_desktop(display, root, event.key.time)) {
                 save("/tmp/debian-desktop-probe-stage", "apps-failed\n", 12);
                 return 6;
             }

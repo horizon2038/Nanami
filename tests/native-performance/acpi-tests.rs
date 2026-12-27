@@ -135,6 +135,31 @@ fn nvs_and_reclaim_tables_are_discoverable_without_modifying_firmware() {
 }
 
 #[test]
+fn dmar_entries_require_the_complete_checksummed_table_across_pages() {
+    let kind = MemoryType::ACPI_RECLAIM;
+    let address = HPET + 0x15c;
+    install(kind, address);
+    assert_eq!(acpi::dma_remapping_entries(RSDP), Ok(Vec::new()));
+    for size in [36, 47, 48] {
+        let mut table = sdt(b"DMAR", size);
+        checksum(&mut table, 9);
+        write(address, &table, kind);
+        assert_eq!(acpi::dma_remapping_entries(RSDP), Err(RequestError::Protocol));
+    }
+    let mut table = sdt(b"DMAR", 64);
+    table[50] = 16;
+    table[52] = 1;
+    table[56..].copy_from_slice(&0xfed9_0000u64.to_le_bytes());
+    checksum(&mut table, 9);
+    write(address, &table, kind);
+    assert_eq!(acpi::dma_remapping_entries(RSDP).unwrap(), &table[48..]);
+    table[63] ^= 1;
+    write(address, &table, kind);
+    assert_eq!(acpi::dma_remapping_entries(RSDP), Err(RequestError::Protocol));
+    assert!(acpi::dma_remapping_entries(0).unwrap().is_empty());
+}
+
+#[test]
 fn fadt_i8042_flag_controls_legacy_controller_discovery() {
     let kind = MemoryType::ACPI_RECLAIM;
     install(kind, HPET);

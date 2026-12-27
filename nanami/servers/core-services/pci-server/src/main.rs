@@ -7,6 +7,7 @@ compile_error!("pci-server's current configuration backend is x86_64/pc99");
 
 mod backend;
 mod config;
+mod dmar;
 mod names;
 use config::Access;
 use nanami_client::pci::*;
@@ -23,11 +24,17 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
     loop {}
 }
 
+struct RemappingQuery {
+    rsdp: Word,
+    units: Option<Result<dmar::Units, RequestError>>,
+}
+
 fn handle(
     request: ServiceRequest,
     backend: &mut backend::Backend,
     devices: &[Device],
     names: &[names::Names],
+    remapping: &mut RemappingQuery,
 ) -> Result<(Word, Word), RequestError> {
     if request.code == PCI_REQUEST_ENUMERATE {
         return Ok(devices
@@ -44,6 +51,16 @@ fn handle(
     }
     let address = Address::from_packed(request.arg0).ok_or(RequestError::InvalidArgument)?;
     match request.code {
+        PCI_REQUEST_REMAPPING => {
+            if request.arg1 | request.arg2 | request.arg3 != 0 {
+                return Err(RequestError::InvalidArgument);
+            }
+            let rsdp = remapping.rsdp;
+            let units = remapping.units.get_or_insert_with(|| {
+                nanami_client::firmware::dma_remapping_entries(rsdp).map(dmar::Units::new)
+            }).as_mut().map_err(|error| *error)?;
+            Ok((units.status(backend, devices, address)?.encode(), 0))
+        }
         PCI_REQUEST_READ => backend
             .read(address, request.arg1, request.arg2)
             .map(|value| (value as Word, 0)),
@@ -94,6 +111,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
     .0;
     let mut backend = backend::Backend::new(rsdp)?;
     let devices = config::scan(&mut backend)?;
+    let mut remapping = RemappingQuery { rsdp, units: None };
     let mut names = alloc::vec::Vec::new();
     names
         .try_reserve(devices.len())
@@ -126,7 +144,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
             nanami_runtime::ipc::service_receive_event(port)?
         };
         if let ServiceEvent::Request(request) = event {
-            reply = Some(match handle(request, &mut backend, &devices, &names) {
+            reply = Some(match handle(request, &mut backend, &devices, &names, &mut remapping) {
                 Ok((a, b)) => (nanami_runtime::OS_RESPONSE_OK, a, b),
                 Err(error) => (status(error), 0, 0),
             });

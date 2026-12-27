@@ -155,6 +155,9 @@ pub(super) fn page(runtime: &Runtime, id: Word, index: Word) -> Result<Word, i32
     if let Some(address) = memory.pages.borrow().get(&index).copied() {
         return Ok(address);
     }
+    if runtime.poll_objects.render_leases.contains_key(&id) {
+        return Err(EFAULT);
+    }
     let address = if let Some(fd) = memory.backing {
         let offset = index * LINUX_PAGE_SIZE;
         if memory.seals & SEAL_WRITE == 0 {
@@ -385,6 +388,9 @@ fn alias_page(
     let key = memory.backing.map(|_| (runtime.vm_group(mapping.pid), target));
     if let Some(key) = key { memory.resident.borrow_mut().insert(key, FilePageState::Pending); }
     if let Err(error) = nanami_runtime::request_mapping_share_at(mapping.pid, source, LINUX_PAGE_SIZE, target) {
+        if option_env!("NANAMI_RENDER_DIAG") == Some("1") && runtime.poll_objects.render_leases.contains_key(&id) {
+            nanami_runtime::println!("[alter.gpu] share pid={} va={:#x} failed {}", mapping.pid, target, error);
+        }
         if let Some(key) = key.filter(|_| nanami_runtime::request_process_mapping_release_sparse(mapping.pid, target, LINUX_PAGE_SIZE).is_ok()) {
             memory.resident.borrow_mut().remove(&key);
         }
@@ -394,6 +400,9 @@ fn alias_page(
         .mapping_at(mapping.pid, target)
         .map_or(mapping.prot, |vma| vma.prot);
     if let Err(error) = nanami_runtime::request_process_mapping_protect(mapping.pid, target, LINUX_PAGE_SIZE, prot) {
+        if option_env!("NANAMI_RENDER_DIAG") == Some("1") && runtime.poll_objects.render_leases.contains_key(&id) {
+            nanami_runtime::println!("[alter.gpu] protect pid={} va={:#x} failed {}", mapping.pid, target, error);
+        }
         if let Some(key) = key.filter(|_| nanami_runtime::request_process_mapping_release_sparse(mapping.pid, target, LINUX_PAGE_SIZE).is_ok()) {
             memory.resident.borrow_mut().remove(&key);
         }
@@ -1437,6 +1446,12 @@ pub(super) fn collect(runtime: &mut Runtime, id: Word) {
     {
         return;
     }
+    if runtime.poll_objects.render_leases.contains_key(&id) {
+        // The server owns all of these pages as one resource. Never
+        // release them through the ordinary memfd RAM reclamation path.
+        runtime.poll_objects.remove(id);
+        return;
+    }
     if object(runtime, id).is_ok_and(|memory| memory.backing.is_none()) {
         if retire_owned_pages(runtime, id) {
             runtime.poll_objects.remove(id);
@@ -1481,7 +1496,16 @@ pub(super) fn collect(runtime: &mut Runtime, id: Word) {
 }
 
 pub(super) fn forget_process(runtime: &mut Runtime, pid: Word) {
-    // Alpha tears down the address space at exec/exit. Drop only the bookkeeping here.
+    forget_vm(runtime, pid, false);
+}
+
+pub(super) fn forget_replaced_vm(runtime: &mut Runtime, pid: Word) {
+    // Alpha has already switched address spaces. Old VAs must never be
+    // unmapped from a newly installed executable.
+    forget_vm(runtime, pid, true);
+}
+
+fn forget_vm(runtime: &mut Runtime, pid: Word, replaced: bool) {
     let ids: Snapshot<_> = runtime
         .poll_objects
         .iter()
@@ -1511,6 +1535,18 @@ pub(super) fn forget_process(runtime: &mut Runtime, pid: Word) {
         .map(|process| process.pid);
     let departing_group = group.unwrap_or_else(|| runtime.vm_group(pid));
     for id in ids.iter().copied() {
+        if !replaced && replacement.is_none() && runtime.poll_objects.render_leases.contains_key(&id) {
+            // exit closes descriptors before wait4 necessarily reaps the
+            // address space. Release the last VM user's renderer aliases
+            // before UNREF, or the driver cannot prove sole ownership. A
+            // prior reap may already have removed them. The driver still
+            // independently verifies exclusivity and retains uncertain RAM.
+            if let Ok(memory) = object(runtime, id) {
+                for map in memory.maps.iter().filter(|map| map.pid == pid && map.shared) {
+                    let _ = release_anonymous_range(runtime, pid, map.base, map.base + map.bytes);
+                }
+            }
+        }
         if let Ok(memory) = object_mut(runtime, id) {
             if replacement.is_none() {
                 memory.resident.get_mut().retain(|&(group, _), _| group != departing_group);

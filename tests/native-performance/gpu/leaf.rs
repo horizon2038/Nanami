@@ -1,0 +1,229 @@
+//! Walk the DMA tables independently of the driver's occupancy metadata.
+use super::*;
+use crate::softpin::{GpuBuffer, Object, Submission, ADDRESS_48, PINNED};
+use nanami_uapi::intel_graphics::{Generation::*, Platform::*};
+use ppgtt::PageTables;
+
+const PAGES: Word = 512;
+const REGION: Word = PAGES * PAGE;
+const BASE: Word = 3 * REGION;
+
+fn check(hw: &Hardware, vm: &PageTables, at: Word, pages: Word, local: Option<Word>) {
+    let hw = hw.0.borrow();
+    for i in 0..pages {
+        assert_eq!(
+            hw.walk(vm.root(), at + i * PAGE + 37),
+            local.map(|start| start + i * PAGE + 37),
+            "page {i} at {at:#x}"
+        );
+    }
+}
+
+#[test]
+fn only_render_reconnects_a_whole_retired_leaf_and_keeps_it_private() {
+    let hw = reset();
+    let (physical, local) = request_dma(REGION).unwrap();
+    for platform in [Broadwell, Gen9(Skylake), Gen9(KabyLake), Gen9(CoffeeLake)] {
+        let mut vm = PageTables::for_render(8, platform).unwrap();
+        let mut other = vm.sibling().unwrap();
+        let (different, addr) = request_dma(REGION).unwrap();
+        vm.map(BASE, physical, REGION).unwrap();
+        vm.unmap(BASE, REGION);
+        assert!(vm.vacant());
+        check(&hw, &vm, BASE, PAGES, None);
+        other.map(BASE, different, REGION).unwrap();
+        let barriers = hw.0.borrow().table_barriers;
+        hw.0.borrow_mut().flushes.clear();
+        vm.map(BASE, physical, REGION).unwrap();
+        assert!(!vm.vacant());
+        check(&hw, &vm, BASE, PAGES, Some(local));
+        vm.unmap(BASE, REGION);
+        check(&hw, &vm, BASE, PAGES, None);
+        check(&hw, &other, BASE, PAGES, Some(addr));
+        let model = hw.0.borrow();
+        assert_eq!(model.table_barriers - barriers, 2);
+        let [(map, 8), (unmap, 8)] = model.flushes[..] else {
+            panic!("expected just two directory writes");
+        };
+        assert_eq!(map, unmap);
+    }
+    let mut vm = PageTables::new(8).unwrap();
+    vm.map(BASE, physical, REGION).unwrap();
+    vm.unmap(BASE, REGION);
+    hw.0.borrow_mut().flushes.clear();
+    vm.map(BASE, physical, REGION).unwrap();
+    vm.unmap(BASE, REGION);
+    assert!(matches!(hw.0.borrow().flushes[..], [(_, PAGE), (_, PAGE)]));
+    check(&hw, &vm, BASE, PAGES, None);
+}
+
+#[test]
+fn changed_span_or_backing_exposes_only_the_current_extent() {
+    let hw = reset();
+    let mut vm = PageTables::for_render(8, Gen9(CoffeeLake)).unwrap();
+    let (a, first) = request_dma(REGION).unwrap();
+    let (b, second) = request_dma(REGION).unwrap();
+    for (start, count, phys, local) in [
+        (0, PAGES, a, first),
+        (0, PAGES, b, second),
+        (64, 264, b, second),
+        (1, 264, b, second),
+        (304, 208, a, first),
+        (27, 1, a, first),
+        (0, PAGES, a, first),
+    ] {
+        let addr = BASE + start * PAGE;
+        vm.map(addr, phys, count * PAGE).unwrap();
+        check(&hw, &vm, BASE, start, None);
+        check(&hw, &vm, addr, count, Some(local));
+        check(&hw, &vm, addr + count * PAGE, PAGES - start - count, None);
+        vm.unmap(addr, count * PAGE);
+        check(&hw, &vm, BASE, PAGES, None);
+        assert!(vm.vacant());
+        assert!(vm.map(addr, phys + 4, count * PAGE).is_err());
+        assert!(vm.map(addr, 1 << 39, count * PAGE).is_err());
+        check(&hw, &vm, BASE, PAGES, None);
+    }
+}
+
+#[test]
+fn partial_unmaps_and_neighbors_do_not_detach_live_translations() {
+    let hw = reset();
+    let mut vm = PageTables::for_render(8, Gen9(KabyLake)).unwrap();
+    let (a, first) = request_dma(REGION).unwrap();
+    let (b, second) = request_dma(REGION).unwrap();
+    vm.map(BASE, a, REGION).unwrap();
+    vm.unmap(BASE, REGION);
+    vm.map(BASE, a, REGION).unwrap();
+    let hole = BASE + 127 * PAGE;
+    vm.unmap(hole, 259 * PAGE);
+    check(&hw, &vm, BASE, 127, Some(first));
+    check(&hw, &vm, hole, 259, None);
+    check(&hw, &vm, hole + 259 * PAGE, 126, Some(first + 386 * PAGE));
+    vm.map(hole, b, 259 * PAGE).unwrap();
+    vm.unmap(BASE, 127 * PAGE);
+    vm.unmap(BASE + 386 * PAGE, 126 * PAGE);
+    check(&hw, &vm, hole, 259, Some(second));
+    vm.unmap(hole, 259 * PAGE);
+    vm.map(BASE, a, REGION / 2).unwrap();
+    vm.map(BASE + REGION / 2, b, REGION / 2).unwrap();
+    vm.unmap(BASE, REGION / 2);
+    check(&hw, &vm, BASE, PAGES / 2, None);
+    check(&hw, &vm, BASE + REGION / 2, PAGES / 2, Some(second));
+    vm.unmap(BASE + REGION / 2, REGION / 2);
+    vm.map(BASE, a, REGION).unwrap();
+    check(&hw, &vm, BASE, PAGES, Some(first));
+}
+
+#[test]
+fn recycling_across_directory_levels_returns_a_clean_page_without_growing_dma() {
+    let hw = reset();
+    let mut vm = PageTables::for_render(8, Broadwell).unwrap();
+    let (a, _) = request_dma(REGION).unwrap();
+    let (b, local) = request_dma(PAGE).unwrap();
+    vm.map(BASE, a, REGION).unwrap();
+    vm.unmap(BASE, REGION);
+    let blocks = hw.0.borrow().memory.len();
+    for span in [1 << 21, 1 << 30, 1 << 39, (1usize << 48) - REGION - BASE] {
+        let addr = BASE + span;
+        vm.map(addr, b, PAGE).unwrap();
+        check(&hw, &vm, addr, 1, Some(local));
+        check(&hw, &vm, addr + PAGE, PAGES - 1, None);
+        check(&hw, &vm, BASE, PAGES, None);
+        vm.unmap(addr, PAGE);
+        vm.map(BASE, a, REGION).unwrap();
+        vm.unmap(BASE, REGION);
+        check(&hw, &vm, addr, PAGES, None);
+        assert_eq!(blocks, hw.0.borrow().memory.len());
+    }
+}
+
+#[test]
+fn a_late_conflict_rolls_back_a_reconnected_directory_link() {
+    let hw = reset();
+    let mut vm = PageTables::for_render(8, Gen9(Skylake)).unwrap();
+    let (a, local) = request_dma(PAGE).unwrap();
+    let batch = GpuBuffer::allocate(REGION).unwrap();
+    let tail = GpuBuffer::allocate(PAGE).unwrap();
+    let flags = PINNED | ADDRESS_48;
+    let objects = [
+        Object {
+            buffer: &batch,
+            offset: BASE,
+            flags,
+        },
+        Object {
+            buffer: &tail,
+            offset: BASE + REGION,
+            flags,
+        },
+    ];
+    Submission::bind(&mut vm, &objects, 0, 8)
+        .unwrap()
+        .retire(&mut vm)
+        .unwrap();
+    vm.map(BASE + REGION, a, PAGE).unwrap();
+    let barriers = hw.0.borrow().table_barriers;
+    assert!(matches!(
+        Submission::bind(&mut vm, &objects, 0, 8),
+        Err(RequestError::Protocol)
+    ));
+    assert_eq!(hw.0.borrow().table_barriers - barriers, 1);
+    check(&hw, &vm, BASE, PAGES, None);
+    check(&hw, &vm, BASE + REGION, 1, Some(local));
+    vm.unmap(BASE + REGION, PAGE);
+    let work = Submission::bind(&mut vm, &objects, 0, 8).unwrap();
+    check(&hw, &vm, BASE, PAGES, Some(batch.local()));
+    work.retire(&mut vm).unwrap();
+    assert!(vm.vacant());
+}
+
+#[test]
+fn mixed_edits_match_an_independent_page_map_across_leaf_boundaries() {
+    let hw = reset();
+    let mut vm = PageTables::for_render(8, Gen9(CoffeeLake)).unwrap();
+    let banks = [
+        request_dma(2 * REGION).unwrap(),
+        request_dma(2 * REGION).unwrap(),
+    ];
+    let mut pages = [None; 2 * PAGES];
+    let mut seed = 0x88873114u32;
+    let mut sample = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 8) as usize
+    };
+    for attempt in 0..2048 {
+        let mut start = sample() % pages.len();
+        let mut len = 1 + sample() % (pages.len() - start);
+        if attempt % 16 == 0 {
+            start = 0;
+            len = pages.len();
+        }
+        let span = &mut pages[start..start + len];
+        let addr = BASE + start * PAGE;
+        if attempt % 16 == 0 || sample() % 3 == 0 {
+            vm.unmap(addr, len * PAGE);
+            span.fill(None);
+        } else {
+            let (physical, local) = banks[sample() % banks.len()];
+            let result = vm.map(addr, physical, len * PAGE);
+            if span.iter().any(Option::is_some) {
+                assert_eq!(result, Err(RequestError::Protocol));
+            } else {
+                result.unwrap();
+                for (i, page) in span.iter_mut().enumerate() {
+                    *page = Some(local + i * PAGE);
+                }
+            }
+        }
+        let model = hw.0.borrow();
+        for (i, page) in pages.iter().enumerate() {
+            assert_eq!(
+                model.walk(vm.root(), BASE + i * PAGE),
+                *page,
+                "edit {attempt} page {i}"
+            );
+        }
+        assert_eq!(vm.vacant(), pages.iter().all(Option::is_none));
+    }
+}

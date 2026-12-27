@@ -9,7 +9,12 @@ pub mod io;
 pub mod ipc;
 mod mmio;
 mod device_views;
-pub use device_views::{readonly_device_views_supported, request_readonly_device_view};
+pub use device_views::{
+    device_page_leases_supported, request_device_page_leases, DeviceLeaseProgress,
+    prepare_render_dma_pages, request_render_device_lease, request_render_dma_lease,
+    confirm_dma_exclusive, request_dma_lease, confirm_device_page_absent, readonly_device_views_supported, request_device_page_lease,
+    request_readonly_device_view,
+};
 mod platform;
 mod page_views;
 mod share_pages;

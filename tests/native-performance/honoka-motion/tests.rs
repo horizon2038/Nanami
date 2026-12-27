@@ -574,7 +574,7 @@ fn setup_framebuffer(fb: framebuffer::Framebuffer) -> Compositor {
     let mut compositor =
         Compositor::new(fb, font::TextRenderer, 0, 0, 0, 0, theme, fields).unwrap();
     compositor.create_window(18, 80, 80, 400, 300).unwrap();
-    compositor.render_if_needed();
+    while compositor.render_if_needed() {}
     PRESENTED.with(|rects| rects.borrow_mut().clear());
     compositor
 }
@@ -641,18 +641,113 @@ fn gpu_protocol_compositor_matches_cpu_pixels_through_motion_and_drag() {
 }
 
 fn direct_screen(replace_first: bool, reject: bool) -> framebuffer::Framebuffer {
+    direct_screen_with_refresh(replace_first, reject, None)
+}
+
+fn direct_screen_with_refresh(replace_first: bool, reject: bool, refresh: Option<u32>) -> framebuffer::Framebuffer {
+    configured_screen(replace_first, reject, refresh, None)
+}
+
+fn configured_screen(
+    replace_first: bool, reject: bool, refresh: Option<u32>, delay: Option<Word>,
+) -> framebuffer::Framebuffer {
     gpu_mock::reset();
     let screen = gpu_screen();
     gpu_mock::FAKE.with_borrow_mut(|fake| {
         fake.batch_supported = true;
         fake.direct = true;
+        fake.queue_delay = delay;
         fake.direct_only = replace_first;
         fake.no_scanout_memory = reject;
         fake.display_layout = gpu::Layout::new(screen.width, screen.height, screen.stride_bytes);
+        fake.alternate = refresh.map(|refresh_millihz| gpu::display::Mode {
+            width: screen.width as u32, height: screen.height as u32,
+            stride_bytes: screen.stride_bytes as u32, refresh_millihz,
+        });
     });
     let mut fb = framebuffer::Framebuffer::try_gpu(1, screen).unwrap().unwrap();
     fb.enable_transactions().unwrap();
     fb
+}
+
+#[test]
+fn compositor_parks_outside_the_driver_and_retires_once_even_if_the_alarm_fails() {
+    use gpu::display::{QUEUE_SCANOUT, SCANOUT, WAIT_SCANOUT};
+    fn park(delay: Word) -> Result<(), RequestError> {
+        assert_eq!(delay, 9);
+        gpu_mock::FAKE.with_borrow(|f| {
+            assert!(f.pending_plane.is_some());
+            assert_ne!(f.pending_plane, f.scanout);
+        });
+        // An unrelated client can query the provider inside the wait.
+        gpu::info(1)?;
+        Err(RequestError::Transport)
+    }
+    let rect = [framebuffer::Rect::new(1, 2, 6, 5)];
+    for delay in [None, Some(0), Some(9)] {
+        let mut fb = configured_screen(true, false, None, delay);
+        fb.configure_scanout_wait(|| {
+            assert!(delay.is_some());
+            Ok(park)
+        }).unwrap();
+        gpu_mock::FAKE.with_borrow_mut(|f| f.calls.clear());
+        for _ in 0..2 {
+            fb.prepare_scanout(&rect);
+            fb.present_composited(&rect).unwrap();
+        }
+        gpu_mock::FAKE.with_borrow(|f| {
+            let calls: Vec<_> = f.calls.iter().map(|x| x.0).collect();
+            match delay {
+                None => assert_eq!(calls, [SCANOUT, SCANOUT]),
+                Some(0) => assert_eq!(calls, [QUEUE_SCANOUT, WAIT_SCANOUT, QUEUE_SCANOUT, WAIT_SCANOUT]),
+                _ => assert_eq!(calls, [QUEUE_SCANOUT, gpu::GET_INFO, WAIT_SCANOUT, SCANOUT]),
+            }
+            assert!(f.scanout.is_some());
+            assert!(f.pending_plane.is_none());
+        });
+    }
+}
+
+#[test]
+fn refresh_selection_requires_a_latched_frame_and_repairs_the_spare_before_blank() {
+    let mut fb = direct_screen_with_refresh(true, false, Some(50_000));
+    assert!(fb.select_refresh(50_000).is_err());
+    let region = framebuffer::Rect::new(0, 0, 4, 8);
+    fb.fill_rect(0, 0, 4, 8, 0x00aabbcc);
+    fb.present_composited(&[region]).unwrap();
+    let old = gpu_mock::FAKE.with_borrow_mut(|fake| {
+        fake.display_owner = 42;
+        fake.fail_work = true;
+        fake.scanout_address
+    });
+    assert!(fb.select_refresh(49_999).is_err());
+    assert!(fb.select_refresh(50_000).is_err());
+    gpu_mock::FAKE.with_borrow_mut(|fake| {
+        assert_eq!(fake.scanout_address, old);
+        fake.fail_work = false;
+    });
+    fb.select_refresh(50_000).unwrap();
+    gpu_mock::FAKE.with_borrow(|fake| {
+        assert_eq!(fake.refresh, 50_000);
+        assert_ne!(fake.scanout_address, old);
+        let size = fake.display_layout.unwrap().bytes;
+        unsafe {
+            assert_eq!(core::slice::from_raw_parts(fake.scanout_address as *const u8, size),
+                       core::slice::from_raw_parts(old as *const u8, size));
+        }
+    });
+    // Subsequent sparse updates no longer carry the first frame's damage.
+    let next = framebuffer::Rect::new(32, 0, 4, 8);
+    fb.prepare_scanout(&[next]);
+    fb.fill_rect(32, 0, 4, 8, 0x00442211);
+    fb.present_composited(&[next]).unwrap();
+    gpu_mock::FAKE.with_borrow(|fake| {
+        assert_eq!(fake.scanout_address, old);
+        assert_eq!(fake.scanout_writes.len(), 1);
+        assert_eq!(fake.scanout_writes[0].x, 32);
+    });
+    drop(fb);
+    assert_eq!(gpu_mock::live(), 0);
 }
 
 #[test]
@@ -1260,6 +1355,87 @@ fn compare(events: &[InputEvent], drag: bool) -> Vec<framebuffer::Rect> {
         "batched motion differs from drawing each position"
     );
     PRESENTED.with(|rects| std::mem::take(&mut *rects.borrow_mut()))
+}
+
+#[test]
+fn failed_cursor_setup_redraws_on_the_live_primary_without_waiting_for_motion() {
+    for primary_fails in [false, true] {
+        gpu_mock::reset();
+        let screen = gpu_screen();
+        gpu_mock::FAKE.with_borrow_mut(|fake| {
+            fake.display_layout = gpu::Layout::new(screen.width, screen.height, screen.stride_bytes);
+            fake.cursor_support = true;
+            fake.display_owner = 42;
+            fake.fail_cursor = true;
+        });
+        let mut fb = framebuffer::Framebuffer::try_gpu(1, screen).unwrap().unwrap();
+        fb.enable_transactions().unwrap();
+        gpu_mock::FAKE.with_borrow_mut(|fake| fake.fail_work = primary_fails);
+        let compositor = setup_framebuffer(fb);
+        assert!(!compositor.has_pending_render());
+        gpu_mock::FAKE.with_borrow(|fake| {
+            if primary_fails {
+                assert!(fake.cursor_updates.is_empty());
+                assert!(!fake.calls.iter().any(|call| call.0 == gpu::display::CREATE_CURSOR));
+            } else {
+                assert_eq!(fake.cursor_updates.len(), 1);
+                assert_eq!(fake.presents, 2);
+            }
+        });
+    }
+}
+
+#[test]
+fn display_cursor_motion_needs_no_primary_damage_or_image_upload() {
+    gpu_mock::reset();
+    let screen = gpu_screen();
+    gpu_mock::FAKE.with_borrow_mut(|fake| {
+        fake.display_layout = gpu::Layout::new(screen.width, screen.height, screen.stride_bytes);
+        fake.cursor_support = true;
+        fake.display_owner = 42;
+    });
+    let mut fb = framebuffer::Framebuffer::try_gpu(1, screen).unwrap().unwrap();
+    fb.enable_transactions().unwrap();
+    let mut compositor = setup_framebuffer(fb);
+    let presents = gpu_mock::FAKE.with_borrow_mut(|fake| {
+        assert_eq!(fake.cursor_updates.len(), 1);
+        assert!(fake.cursor_updates[0].3);
+        fake.calls.clear();
+        fake.presents
+    });
+    for _ in 0..64 {
+        compositor.process_input(move_by(2, 1));
+    }
+    assert!(compositor.has_pending_render());
+    compositor.render_if_needed();
+    assert!(!compositor.has_pending_render());
+    gpu_mock::FAKE.with_borrow(|fake| {
+        assert_eq!(fake.cursor_updates.len(), 2);
+        let (x, y, _, upload) = fake.cursor_updates[1];
+        assert_eq!((x, y, upload), (728, 364, false));
+        assert_eq!(fake.presents, presents);
+        assert_eq!(fake.calls.len(), 1);
+        assert_eq!(fake.calls[0].0, gpu::display::MOVE_CURSOR);
+    });
+    compositor.process_input(move_by(1, 2));
+    compositor.process_input(move_by(-1, -2));
+    compositor.render_if_needed();
+    gpu_mock::FAKE.with_borrow_mut(|fake| {
+        assert_eq!(fake.calls.len(), 1);
+        fake.fail_work = true;
+    });
+    compositor.process_input(move_by(10, 20));
+    compositor.render_if_needed();
+    gpu_mock::FAKE.with_borrow_mut(|fake| {
+        assert_eq!(fake.cursor_hides, 1);
+        fake.fail_work = false;
+    });
+    compositor.process_input(move_by(-20, -30));
+    compositor.render_if_needed();
+    gpu_mock::FAKE.with_borrow(|fake| {
+        assert_eq!(fake.cursor_updates.len(), 3);
+        assert!(fake.presents > presents);
+    });
 }
 
 #[test]

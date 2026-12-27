@@ -29,6 +29,11 @@ impl<T: Transport> Display<T> {
             legacy: None,
         }
     }
+    pub fn resource_id(&mut self) -> Result<u32, RequestError> {
+        let id = self.next_resource;
+        self.next_resource = id.checked_add(1).ok_or(RequestError::Unsupported)?;
+        Ok(id)
+    }
     fn authorize(&self, owner: Word) -> Result<(), RequestError> {
         if owner == 0 || (self.owner != 0 && self.owner != owner) {
             return Err(RequestError::Status(
@@ -72,6 +77,44 @@ impl<T: Transport> Display<T> {
         self.present(buffer, rect)?;
         Ok((rect.width * rect.height, 0))
     }
+    fn allocate_2d(
+        &mut self,
+        owner: Word,
+        layout: Layout,
+        create: fn(u32, Layout) -> Command,
+    ) -> Result<Allocation, RequestError> {
+        self.queue.ensure_healthy()?;
+        let id = self.resource_id()?;
+        let (physical, local) = nanami_runtime::request_dma(layout.bytes)?;
+        if local == 0
+            || local & (PAGE - 1) != 0
+            || physical & (PAGE - 1) != 0
+            || physical.checked_add(layout.bytes).is_none()
+        {
+            return Err(RequestError::Protocol);
+        }
+        unsafe {
+            ptr::write_bytes(local as *mut u8, 0, layout.bytes);
+        }
+        // Do not release this backing if a command's completion is uncertain.
+        self.queue.command(create(id, layout))?;
+        self.queue
+            .command(Command::attach(id, physical, layout.bytes))?;
+        let peer = match nanami_runtime::request_mapping_share(owner, local, layout.bytes) {
+            Ok(peer) => peer,
+            Err(error) => {
+                if self.destroy_resource(id).is_ok() {
+                    let _ = nanami_runtime::request_mapping_release(local, layout.bytes);
+                }
+                return Err(error);
+            }
+        };
+        Ok(Allocation {
+            local,
+            peer,
+            gpu: id as Word,
+        })
+    }
     fn destroy_resource(&mut self, id: u32) -> Result<(), RequestError> {
         self.queue.ensure_healthy()?;
         if id == self.active {
@@ -99,7 +142,12 @@ impl<T: Transport> Backend for Display<T> {
             info: DisplayInfo {
                 kind: VIRTUAL,
                 max_damage: 1,
-                features: DAMAGE_TRACKING,
+                features: DAMAGE_TRACKING
+                    | if self.queue.cursor_available() {
+                        HARDWARE_CURSOR
+                    } else {
+                        0
+                    },
             },
             layout: self.layout,
             owner: self.owner,
@@ -109,38 +157,34 @@ impl<T: Transport> Backend for Display<T> {
         nanami_runtime::request_process_alive(owner)
     }
     fn allocate(&mut self, owner: Word, layout: Layout) -> Result<Allocation, RequestError> {
-        self.queue.ensure_healthy()?;
-        let id = self.next_resource;
-        self.next_resource = id.checked_add(1).ok_or(RequestError::Unsupported)?;
-        let (physical, local) = nanami_runtime::request_dma(layout.bytes)?;
-        if local == 0
-            || local & (PAGE - 1) != 0
-            || physical & (PAGE - 1) != 0
-            || physical.checked_add(layout.bytes).is_none()
-        {
-            return Err(RequestError::Protocol);
+        self.allocate_2d(owner, layout, Command::create)
+    }
+    fn allocate_cursor(&mut self, owner: Word, layout: Layout) -> Result<Allocation, RequestError> {
+        self.allocate_2d(owner, layout, Command::create_cursor)
+    }
+    fn update_cursor(
+        &mut self,
+        buffer: Buffer,
+        x: Word,
+        y: Word,
+        upload: bool,
+    ) -> Result<(), RequestError> {
+        self.authorize(buffer.owner)?;
+        let id = buffer.allocation.gpu as u32;
+        if upload {
+            // The pointer queue runs independently. Wait for the control
+            // fence before it is allowed to sample the ARGB resource.
+            self.queue.command(Command::transfer(
+                id,
+                buffer.layout,
+                Self::full(buffer.layout),
+            ))?;
         }
-        unsafe {
-            ptr::write_bytes(local as *mut u8, 0, layout.bytes);
-        }
-        // Do not release this backing if a command's completion is uncertain.
-        self.queue.command(Command::create(id, layout))?;
         self.queue
-            .command(Command::attach(id, physical, layout.bytes))?;
-        let peer = match nanami_runtime::request_mapping_share(owner, local, layout.bytes) {
-            Ok(peer) => peer,
-            Err(error) => {
-                if self.destroy_resource(id).is_ok() {
-                    let _ = nanami_runtime::request_mapping_release(local, layout.bytes);
-                }
-                return Err(error);
-            }
-        };
-        Ok(Allocation {
-            local,
-            peer,
-            gpu: id as Word,
-        })
+            .cursor(self.scanout, id, x as u32, y as u32, upload)
+    }
+    fn hide_cursor(&mut self, _: Buffer) -> Result<(), RequestError> {
+        self.queue.cursor(self.scanout, 0, 0, 0, true)
     }
     fn release(&mut self, buffer: Buffer) -> Result<(), RequestError> {
         self.destroy_resource(buffer.allocation.gpu as u32)?;

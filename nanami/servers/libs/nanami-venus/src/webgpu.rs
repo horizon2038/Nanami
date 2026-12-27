@@ -122,6 +122,14 @@ impl Client<'_, '_> {
         Ok(())
     }
 
+    /// Query a profiling worker after a series of draws. The counters
+    /// are untrusted diagnostics and never authorize resource access.
+    pub fn profile(&mut self) -> Result<[u64; api::PROFILE_WORDS], RequestError> {
+        self.dispatch(&[api::PROFILE], "")?;
+        let get = |i: usize| u64::from(self.connection.reply[i].load(Ordering::Relaxed));
+        Ok(core::array::from_fn(|i| get(i * 2) | (get(i * 2 + 1) << 32)))
+    }
+
     /// Access pixels only after wgpu has delivered the map callback.
     pub fn pixel(&self, x: Word, y: Word) -> Option<u32> {
         if !self.ready || x >= self.width || y >= self.height {

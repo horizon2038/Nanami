@@ -1,0 +1,98 @@
+//! Freestanding single-owner Intel device. A checked draw, transfer and
+//! compute result is mandatory before this queue can accept renderer work.
+use crate::{
+    hardware::{RenderQueue, Scanout},
+    rcs::{self, Probe},
+};
+use nanami_client::{gpu::{renderer::{StartupFailure, State, Status}, venus}, pci::Address};
+use nanami_runtime::{RequestError, Word};
+
+const VM_BUDGET: Word = 128 << 20;
+pub fn run(
+    mut display: Option<&mut Scanout>,
+    prepared: RenderQueue,
+    address: Address,
+    mode: Probe,
+    diagnostic: &mut Status,
+    counters: &rcs::Counters,
+    failure: &mut StartupFailure,
+) -> Result<(), RequestError> {
+    let RenderQueue { mut regs, queue, identity: id, topology } = prepared;
+    diagnostic.state = State::SubmissionFailed;
+    *failure = StartupFailure::Submission;
+    rcs::with_device(
+        &mut regs,
+        queue,
+        crate::linked::timer(),
+        mode,
+        VM_BUDGET,
+        counters,
+        |vm| {
+            nanami_runtime::println!(
+                "[intel-graphics] RCS verified device={:04x} rev={:02x} msi={} starting Mesa",
+                id.device,
+                id.revision,
+                counters.activity.get().interrupt_mode
+            );
+            diagnostic.state = State::DriverFailed;
+            *failure = StartupFailure::Driver;
+            let physical = vm.physical(address, id, &topology)?;
+            let driver = crate::linked::initialize(&physical)?;
+            let (result, report, elapsed) = crate::linked::check(vm, driver)?;
+            diagnostic.state = State::ReadbackFailed;
+            if !report.verified(result, id.device) || !vm.drained() {
+                *failure = StartupFailure::Vulkan {
+                    phase: report.phase,
+                    result,
+                    checked: report.checked,
+                };
+                nanami_runtime::println!(
+                    "[intel-graphics] Mesa readback failed status={} drained={} {:?}",
+                    result,
+                    vm.drained(),
+                    report
+                );
+                return Err(RequestError::Protocol);
+            }
+            nanami_runtime::println!(
+                "[intel-graphics] Mesa triangle+compute verified device={:04x} pixels={} elapsed-ns={:?}",
+                id.device, report.checked, elapsed
+            );
+            diagnostic.state = State::ServiceFailed;
+            *failure = StartupFailure::Endpoint;
+            let mut server = crate::renderer::server(driver)?;
+            let mut device = crate::renderer::Device {
+                vm,
+                driver,
+            };
+            nanami_runtime::println!("[intel-graphics] Venus ready slots={}", server.count());
+            diagnostic.state = State::Verified;
+            diagnostic.checked_pixels = report.checked;
+            if let Some(screen) = display.as_deref_mut() {
+                screen.render_service = true;
+            }
+            if let Err(error) = crate::serve(display, |owner, args| {
+                if owner != 0 {
+                    if let Some(reply) = counters.query(args) {
+                        return Ok(reply);
+                    }
+                }
+                if owner != 0 && args == [venus::BUFFER_MEMORY, 0, 0, 0] {
+                    return device.vm.buffer_memory().map(|m| m.encode()).ok_or(RequestError::Unsupported);
+                }
+                if owner != 0 && args == [venus::STATUS, 0, 0, 0] {
+                    let mut current = *diagnostic;
+                    if device.vm.lost() {
+                        current.state = State::Lost;
+                        current.checked_pixels = 0;
+                    }
+                    return Ok(current.encode());
+                }
+                server.request(&mut device, owner, args)
+            }) {
+                nanami_runtime::println!("[intel-graphics] service failed: {}", error);
+            }
+            crate::retain_scanout()
+        },
+    )
+}

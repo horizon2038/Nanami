@@ -11,7 +11,9 @@ pub struct Peripherals {
 
 impl Peripherals {
     pub fn observe(&mut self, vendor: u16, device: u16, class: u32) {
-        self.intel_graphics |= intel_graphics::generation(vendor, device, class).is_some();
+        let render = option_env!("NANAMI_INTEL_MESA").is_some()
+            && intel_graphics::render_probe(option_env!("NANAMI_INTEL_RCS_PROBE")).is_some();
+        self.intel_graphics |= intel_graphics::supported(vendor, device, class, render).is_some();
         self.virtio_graphics |= vendor == 0x1af4 && device == 0x1050 && class >> 16 == 3;
         self.intel_network |= intel_net::family(vendor, device, class).is_some();
         self.virtio_network |=

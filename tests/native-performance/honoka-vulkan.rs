@@ -55,6 +55,7 @@ fn pixel(pages: &mut [Page], index: usize) -> &mut u32 {
 struct State {
     pages: Vec<Page>,
     unmapped: Vec<Word>,
+    imported: bool,
     storage: Vec<Line>,
     requests: usize,
     batches: Vec<(usize, u64)>,
@@ -120,6 +121,37 @@ pub fn request_mapping_release(addr: Word, size: Word) -> Result<(), RequestErro
     });
     Ok(())
 }
+pub fn connect_service_by_name(name: &str, slot: Word) -> Result<(), RequestError> {
+    assert_eq!((name, slot), (gpu::GPU_SERVICE, 31));
+    Ok(())
+}
+pub mod gpu {
+    pub use nanami_uapi::gpu::{renderer, GPU_SERVICE};
+    pub mod staging {
+        use super::super::*;
+        pub unsafe fn import(port: Word, handle: Word, owner: Word, pages: &mut [Word]) -> Result<(), RequestError> {
+            assert_eq!((port, owner, pages.len()), (31, 42, wire::PAGES));
+            if handle != 9 { return Err(RequestError::InvalidArgument); }
+            STATE.with_borrow_mut(|s| {
+                assert!(!s.imported);
+                s.imported = true;
+                for (slot, page) in pages.iter_mut().zip(s.pages.iter_mut().rev()) {
+                    *slot = page.0.as_mut_ptr() as Word;
+                }
+            });
+            Ok(())
+        }
+        pub fn release(port: Word, handle: Word) -> Result<(), RequestError> {
+            assert_eq!((port, handle), (31, 9));
+            STATE.with_borrow_mut(|s| {
+                assert!(s.imported);
+                s.imported = false;
+            });
+            Ok(())
+        }
+    }
+}
+
 pub mod timer {
     use super::*;
     pub struct MonotonicReader;
@@ -199,7 +231,7 @@ fn connect(worker: &mut Worker) {
     assert!(!worker.ready());
     publish();
     assert_eq!(
-        worker.register(42, wire::VERSION, wire::PAGES),
+        worker.register(42, wire::VERSION, wire::PAGES, 0),
         Ok((wire::PAGES, 0))
     );
     // Peer updates after handoff cannot redirect any CPU access.
@@ -233,12 +265,12 @@ fn only_spawned_child_gets_one_mailbox() {
     assert!(worker.attach(42, wire::VERSION).is_err());
     assert!(worker.attach(0, wire::VERSION).is_err());
     publish();
-    assert!(worker.register(41, wire::VERSION, wire::PAGES).is_err());
-    assert!(worker.register(42, 0, wire::PAGES).is_err());
-    assert!(worker.register(42, wire::VERSION, wire::PAGES + 1).is_err());
+    assert!(worker.register(41, wire::VERSION, wire::PAGES, 0).is_err());
+    assert!(worker.register(42, 0, wire::PAGES, 0).is_err());
+    assert!(worker.register(42, wire::VERSION, wire::PAGES + 1, 0).is_err());
     assert!(!worker.ready());
-    worker.register(42, wire::VERSION, wire::PAGES).unwrap();
-    assert!(worker.register(42, wire::VERSION, wire::PAGES).is_err());
+    worker.register(42, wire::VERSION, wire::PAGES, 0).unwrap();
+    assert!(worker.register(42, wire::VERSION, wire::PAGES, 0).is_err());
 }
 
 #[test]
@@ -246,7 +278,7 @@ fn interrupted_registration_releases_all_transferred_pages_once() {
     let mut worker = start();
     worker.attach(42, wire::VERSION).unwrap();
     publish();
-    assert!(worker.register(42, wire::VERSION, 7).is_err());
+    assert!(worker.register(42, wire::VERSION, 7, 0).is_err());
     assert!(!worker.ready());
     assert!(worker.attach(42, wire::VERSION).is_err());
     STATE.with_borrow(|s| assert_eq!(s.unmapped.len(), 8));
@@ -264,7 +296,7 @@ fn repeated_page_cannot_become_a_second_plane() {
             Ordering::Release,
         );
     });
-    assert!(worker.register(42, wire::VERSION, wire::PAGES).is_err());
+    assert!(worker.register(42, wire::VERSION, wire::PAGES, 0).is_err());
     assert!(!worker.ready());
     STATE.with_borrow(|s| assert_eq!(s.unmapped.len(), wire::PAGES));
 }
@@ -290,7 +322,7 @@ fn registration_timeout_waits_for_publisher_exit_before_release() {
     });
     worker.drain();
     assert!(!worker.ready());
-    assert!(worker.register(42, wire::VERSION, wire::PAGES).is_err());
+    assert!(worker.register(42, wire::VERSION, wire::PAGES, 0).is_err());
     STATE.with_borrow(|s| {
         assert!(s.reaped);
         assert_eq!(s.unmapped.len(), 5);
@@ -462,6 +494,8 @@ struct Compositor {
     frame: composition::Frame,
     dirty_rects: [Rect; 2],
     presents: Vec<Rect>,
+    present_ok: bool,
+    cursor_damage: Option<Rect>,
     overlays: std::cell::Cell<usize>,
     redraws: std::cell::Cell<usize>,
     acquired: usize,
@@ -472,10 +506,19 @@ impl Compositor {
         assert!(!self.presents.is_empty());
         self.acquired += 1;
     }
-    fn present_frame(&mut self, n: usize, before: Option<u64>) {
+    fn present_frame(&mut self, n: usize, before: Option<u64>) -> bool {
         assert_eq!(before, Some(11));
         self.presents.extend_from_slice(&self.dirty_rects[..n]);
         self.dirty_rects[0] = Rect::EMPTY;
+        self.present_ok
+    }
+    fn finish_cursor_setup(&mut self, presented: bool) {
+        assert!(!self.frame.active());
+        assert!(!self.presents.is_empty());
+        assert_eq!(presented, self.present_ok);
+        if let Some(damage) = self.cursor_damage.take() {
+            self.dirty_rects[0] = damage;
+        }
     }
     fn first_visible_window_for_dirty(&self, _: Rect) -> usize {
         0
@@ -531,12 +574,37 @@ fn fixture(width: usize, height: usize, values: &[u32]) -> (Compositor, Vec<u32>
         frame: composition::Frame::new(),
         dirty_rects: [Rect::EMPTY; 2],
         presents: Vec::new(),
+        present_ok: true,
+        cursor_damage: None,
         overlays: std::cell::Cell::new(0),
         redraws: std::cell::Cell::new(0),
         acquired: 0,
     };
     c.frame.begin(&[area], Some(11));
     (c, pixels, sources)
+}
+
+fn check_cursor_repair(ok: bool) {
+    let (mut c, _pixels, _sources) = fixture(16, 16, &[7]);
+    c.present_ok = ok;
+    let repair = if ok { Rect { y: 2, width: 3, height: 4 } } else { c.windows[0].area };
+    c.cursor_damage = Some(repair);
+    assert!(!c.resume_frame());
+    assert!(c.resume_frame());
+    assert_eq!(c.presents, [c.windows[0].area]);
+    assert_eq!(c.cursor_damage, None);
+    assert_eq!(c.dirty_rects[0], repair);
+    assert!(c.has_pending_render());
+}
+
+#[test]
+fn cursor_repair_is_queued_on_the_live_frame_after_presentation() {
+    check_cursor_repair(true);
+}
+
+#[test]
+fn full_scene_repair_is_queued_after_failed_initial_presentation() {
+    check_cursor_repair(false);
 }
 
 #[test]
@@ -749,4 +817,37 @@ fn coincident_layers_remain_fused_across_a_capacity_boundary() {
     assert_eq!(c.presents.len(), 1);
     assert!(pixels.iter().all(|&p| p == 33));
     STATE.with_borrow(|s| assert_eq!(s.batches, vec![(4, 0x2040807f); bands]));
+}
+
+#[test]
+fn service_staging_uses_authenticated_directory_and_releases_on_fault() {
+    STATE.with_borrow_mut(|s| *s = State::default());
+    let mut block = [0u8; 256];
+    let mut worker = Worker::start(1, block.as_mut_ptr() as Word, block.len(), 2, gpu::GPU_SERVICE).unwrap();
+    assert_eq!(u64::from_le_bytes(block[24..32].try_into().unwrap()), 2);
+    assert!(block[40..].starts_with(b"alter\0--gpu-compositor\0"));
+    worker.attach(42, wire::VERSION).unwrap();
+    assert!(worker.register(42, wire::VERSION, wire::PAGES, 0).is_err());
+    assert!(worker.register(43, wire::VERSION, wire::PAGES, 9).is_err());
+    worker.register(42, wire::VERSION, wire::PAGES, 9).unwrap();
+    assert!(worker.ready());
+    STATE.with_borrow_mut(|s| {
+        assert!(s.imported);
+        s.fault = true;
+    });
+    let mut pixel = 1u32;
+    let source = 7u32;
+    let plane = |address| Plane { address, pitch: 4 };
+    for expected in [Completion::Ready, Completion::Redraw] {
+        assert!(unsafe {
+            worker.submit(plane((&raw mut pixel) as Word), plane((&raw const source) as Word), 1, 1, 255)
+        });
+        assert_eq!(worker.poll(), expected);
+        assert_eq!(pixel, source);
+    }
+    STATE.with_borrow(|s| {
+        assert!(!s.imported);
+        assert_eq!(s.unmapped.len(), 1);
+    });
+    assert!(!worker.ready());
 }

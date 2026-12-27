@@ -5948,6 +5948,38 @@ fn memfd_forget_process_only_queries_vm_group_for_memory_cleanup() {
 }
 
 #[test]
+fn render_exit_releases_final_vm_views_but_never_a_survivor_or_new_exec_image() {
+    struct RenderLease;
+    impl poll_objects::virtgpu::Lease for RenderLease {
+        fn resource(&self) -> u32 { 9 }
+    }
+    for (exec, peer) in [(false, false), (true, false), (false, true)] {
+        let mut r = runtime();
+        r.managed.truncate(1);
+        r.managed[0].vm_group = 7;
+        if peer { r.managed.push(Process { pid: 2, vm_group: 7, ..Process::default() }); }
+        let fd = memfd::create(&mut r, 1, c"render".as_ptr() as Word, 0).unwrap();
+        let id = r.linux_file(1, fd).unwrap().resource;
+        let maps = &mut r.poll_objects.memory_mut(id).unwrap().maps;
+        maps.extend([lookup_mapping(1, 0x10000), lookup_mapping(3, 0x20000),
+            lookup_mapping(1, 0x30000)]);
+        r.poll_objects.render_leases.insert(id, std::rc::Rc::new(RenderLease));
+        SPARSE_RELEASE_TRACE.with_borrow_mut(|trace| *trace = Some((vec![], None)));
+        if exec { memfd::forget_replaced_vm(&mut r, 1); }
+        else { memfd::forget_process(&mut r, 1); }
+        let released = SPARSE_RELEASE_TRACE.with_borrow_mut(|trace| trace.take().unwrap().0);
+        let maps = &r.poll_objects.memory_mut(id).unwrap().maps;
+        if peer {
+            assert_eq!(maps.iter().map(|m| m.pid).collect::<Vec<_>>(), [2, 3, 2]);
+        } else {
+            assert_eq!(maps.iter().map(|m| m.pid).collect::<Vec<_>>(), [3]);
+        }
+        if exec || peer { assert!(released.is_empty()); }
+        else { assert_eq!(released, [(1, 0x10000, LINUX_PAGE_SIZE), (1, 0x30000, LINUX_PAGE_SIZE)]); }
+    }
+}
+
+#[test]
 fn memfd_forget_process_keeps_first_live_replacement_and_mapping_order() {
     for replacement in [None, Some(2), Some(9)] {
         let mut r = runtime();
@@ -6600,7 +6632,8 @@ fn futex_deadline_ignores_untimed_completed_stale_and_nonfutex_waits() {
     }).collect();
     for pid in 1..=64 {
         r.tasks.ensure(pid).unwrap().wait = Some(task_sync::FutexWait {
-            key: task_sync::FutexKey { scope: 1, address: pid * 4096, shared: false },
+            timeout_errno: ETIMEDOUT,
+            key: task_sync::FutexKey { queue: task_sync::WaitQueue::Address, scope: 1, address: pid * 4096, shared: false },
             bitset: u32::MAX, deadline: None, result: None,
         });
     }
@@ -6615,7 +6648,8 @@ fn futex_deadline_ignores_untimed_completed_stale_and_nonfutex_waits() {
     r.managed[4].signal_waiting = false;
     r.tasks.ensure(6).unwrap().wait.as_mut().unwrap().result = Some(0);
     r.tasks.ensure(99).unwrap().wait = Some(task_sync::FutexWait {
-        key: task_sync::FutexKey { scope: 1, address: 0, shared: false },
+        timeout_errno: ETIMEDOUT,
+        key: task_sync::FutexKey { queue: task_sync::WaitQueue::Address, scope: 1, address: 0, shared: false },
         bitset: 1, deadline: Some(50), result: None,
     });
     // Only pid 2 is both timed and currently blocked in this syscall.
@@ -6638,7 +6672,8 @@ fn futex_pump_reuses_walk_slots_when_clearing_stale_waiters() {
             task.clear_tid = pid * 8;
             task.robust_list = pid * 16;
             task.wait = Some(task_sync::FutexWait {
-                key: task_sync::FutexKey { scope: pid, address: pid * 4096, shared: false },
+                timeout_errno: ETIMEDOUT,
+                key: task_sync::FutexKey { queue: task_sync::WaitQueue::Address, scope: pid, address: pid * 4096, shared: false },
                 bitset: u32::MAX, deadline: None, result: None,
             });
         }
@@ -6677,7 +6712,8 @@ fn futex_pump_and_wake_keep_wait_state_without_temporary_allocations() {
     let stale = r.tasks.ensure(99).unwrap();
     stale.clear_tid = 1234;
     stale.wait = Some(task_sync::FutexWait {
-        key: task_sync::FutexKey { scope: 1, address: &value as *const _ as Word, shared: false },
+        timeout_errno: ETIMEDOUT,
+        key: task_sync::FutexKey { queue: task_sync::WaitQueue::Address, scope: 1, address: &value as *const _ as Word, shared: false },
         bitset: u32::MAX, deadline: None, result: None,
     });
     assert_eq!(futex::dispatch(&mut r, 1, context), EmulationAction::Park);
@@ -7003,4 +7039,11 @@ fn blocking_vblank_only_resumes_on_its_deadline_and_reports_clock_at_wake() {
     r.clock_deadline = None;
     assert_eq!(poll_wait::park_vblank(&mut r, 1, context, 150), Err(EIO));
     assert!(r.managed[0].readiness_wait.is_none());
+}
+
+#[path = "linux-render.rs"]
+mod gpu;
+fn connect_service_by_name(name: &str, slot: Word) -> Result<(), RequestError> {
+    assert_eq!((name, slot), (gpu::GPU_SERVICE, 39));
+    Ok(())
 }

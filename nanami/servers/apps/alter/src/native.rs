@@ -3,85 +3,39 @@ use super::{connect_timer_service, AlterClient};
 use nanami_client::{timer, uapi::alter::venus as wire};
 use nanami_runtime::{self as rt, RequestError, Word};
 
-#[repr(C)]
-struct Report {
-    version: u32,
-    api: u32,
-    vendor: u32,
-    device: u32,
-    kind: u32,
-    name: [u8; 256],
-    samples: u32,
-    single_ns: u64,
-    batched_ns: u64,
-    family: u32,
-    verified: u32,
-    map_ns: u64,
-    submit_ns: u64,
-    frames: u32,
-    checked: u32,
-    render_ns: u64,
-    presented: u32,
-    images: u32,
-    present_ns: u64,
-    blends: u32,
-    pixels: u32,
-    blend_ns: u64,
-    info: nanami_venus::device::DeviceInfo,
-    plane_ns: [u64; 2],
-    plane_pixels: u64,
-}
+use nanami_venus::probe::{nn_venus_probe, Report};
 
-extern "C" {
-    fn nn_venus_probe(
-        connection: *mut core::ffi::c_void,
-        resource: u32,
-        report: *mut Report,
-    ) -> i32;
-}
-
-pub(super) fn probe(launcher: &AlterClient, pid: Word) -> Result<(), RequestError> {
+pub(super) fn probe(worker: Option<(&AlterClient, Word)>, terminal: &mut super::TerminalClient) -> Result<(), RequestError> {
     let timer = connect_timer_service().ok_or(RequestError::Transport)?;
     let slot = wire::NOTIFICATION_SLOT;
-    let mut report = Report {
-        version: 0,
-        api: 0,
-        vendor: 0,
-        device: 0,
-        kind: 0,
-        name: [0; 256],
-        samples: 0,
-        single_ns: 0,
-        batched_ns: 0,
-        family: 0,
-        verified: 0,
-        map_ns: 0,
-        submit_ns: 0,
-        frames: 0,
-        checked: 0,
-        render_ns: 0,
-        presented: 0,
-        images: 0,
-        present_ns: 0,
-        blends: 0,
-        pixels: 0,
-        blend_ns: 0,
-        info: Default::default(),
-        plane_ns: [0; 2],
-        plane_pixels: 0,
+    let mut report = Report::default();
+    let mut local = Ok(None);
+    let (pid, surface) = unsafe {
+        let mut probe = |transport, resource| nn_venus_probe(transport, resource, &mut report);
+        if let Some((launcher, pid)) = worker {
+            let control = nanami_venus::Launcher {
+                port: launcher.port,
+                shm: launcher.shm,
+                shm_size: launcher.shm_size,
+            };
+            (
+                pid,
+                nanami_venus::with_worker(&control, pid, timer, 30_000, probe)?,
+            )
+        } else {
+            nanami_venus::with_driver(
+                super::SLOT_ALTER_SERVICE,
+                timer,
+                |transport, resource, session| {
+                    let stage = probe(transport, resource);
+                    if stage == 0 {
+                        local = session.local_usage();
+                    }
+                    stage
+                },
+            )?
+        }
     };
-    let control = nanami_venus::Launcher {
-        port: launcher.port,
-        shm: launcher.shm,
-        shm_size: launcher.shm_size,
-    };
-    // SPAWN_LINUX consumed this control block. The application does not
-    // reuse it until the synchronous codec and renderer have both exited.
-    let surface = unsafe {
-        nanami_venus::with_worker(&control, pid, timer, 30_000, |transport, resource| {
-            nn_venus_probe(transport, resource, &mut report)
-        })
-    }?;
     // Keep the test window visible for the independent display capture.
     let mut surface = surface.ok_or(RequestError::Protocol)?;
     if surface.commits() != report.presented as Word || surface.commits() == 0 {
@@ -91,6 +45,17 @@ pub(super) fn probe(launcher: &AlterClient, pid: Word) -> Result<(), RequestErro
     rt::println!("[native.venus] window ready");
     timer::timer_service_sleep_on_notification_milliseconds(timer, 1500, slot)?;
     surface.close()?;
+    let local = local?;
+    if let Some((status, usage)) = local {
+        if u32::from(status.vendor) != report.vendor || u32::from(status.device) != report.device
+            || !matches!(report.kind, 1 | 2) || report.checked == 0 || usage.completed == 0
+        {
+            rt::println!("[native.venus] local device or batch evidence missing");
+            return Err(RequestError::Protocol);
+        }
+        rt::println!("[native.venus] local batches={} samples={} engine-ns={}",
+            usage.completed, usage.samples, usage.engine_ns);
+    }
     let end = report
         .name
         .iter()
@@ -137,11 +102,35 @@ pub(super) fn probe(launcher: &AlterClient, pid: Word) -> Result<(), RequestErro
     rt::println!("[native.venus] Vulkan {}", report.info);
     rt::println!("[native.venus] PASS renderer={} version={:#x} api={:#x} vendor={:#x} device={:#x} type={} name={}",
         pid,report.version,report.api,report.vendor,report.device,report.kind,name);
+    if terminal.connected {
+        use core::fmt::Write;
+        let route = if worker.is_some() { "Linux worker" } else { "GPU service" };
+        let kind = match report.kind {
+            1 => "integrated GPU",
+            2 => "discrete GPU",
+            3 => "virtual GPU",
+            4 => "CPU",
+            _ => "other",
+        };
+        let _ = writeln!(terminal, "Vulkan PASS via {} ({})", route, kind);
+        let _ = writeln!(terminal, "Device {:04x}:{:04x}  Vulkan driver ID {}", report.vendor, report.device, report.info.driver_id);
+        let _ = writeln!(terminal, "{} frames, {} verified pixels, {} presentations",
+            report.frames, report.checked, report.presented);
+        if let Some((_, usage)) = local {
+            let _ = writeln!(terminal, "Local GPU batches completed {}", usage.completed);
+            if usage.samples != 0 {
+                let _ = writeln!(terminal, "GPU engine {} ns over {} timed batches",
+                    usage.engine_ns, usage.samples);
+            }
+        } else if worker.is_none() {
+            let _ = writeln!(terminal, "Forwarded via Venus, host execution unverified");
+        }
+    }
     Ok(())
 }
 
-pub(super) fn webgpu_probe(launcher: &AlterClient, pid: Word) -> Result<(), RequestError> {
-    use nanami_client::uapi::alter::webgpu::SOFTWARE;
+pub(super) fn webgpu_probe(launcher: &AlterClient, pid: Word, service: bool) -> Result<(), RequestError> {
+    use nanami_client::uapi::alter::webgpu::{DISCRETE, INTEGRATED, SOFTWARE};
     use nanami_venus::webgpu::{self, Draw};
 
     const SIDE: Word = 256;
@@ -168,17 +157,26 @@ pub(super) fn webgpu_probe(launcher: &AlterClient, pid: Word) -> Result<(), Requ
     let surface = unsafe {
         webgpu::with_worker(&control, pid, timer, 30_000, |client| {
             let info = client.adapter()?;
-            if info.kind != SOFTWARE
-                || !info.driver.starts_with(b"llvmpipe\0")
-                || !info.name.starts_with(b"llvmpipe")
-                || info.vendor != 0x10005
-            {
-                return Err(RequestError::Protocol);
-            }
+            let (driver, kind) = if service {
+                if !info.driver.starts_with(b"venus\0") || info.vendor == 0 || info.device == 0 {
+                    return Err(RequestError::Protocol);
+                }
+                ("venus", match info.kind {
+                    INTEGRATED => "integrated",
+                    DISCRETE => "discrete",
+                    _ => return Err(RequestError::Protocol),
+                })
+            } else {
+                if info.kind != SOFTWARE || !info.driver.starts_with(b"llvmpipe\0")
+                    || !info.name.starts_with(b"llvmpipe") || info.vendor != 0x10005
+                {
+                    return Err(RequestError::Protocol);
+                }
+                ("llvmpipe", "CPU")
+            };
             rt::println!(
-                "[native.webgpu] driver=llvmpipe type=CPU vendor={:#x} device={:#x}",
-                info.vendor,
-                info.device
+                "[native.webgpu] driver={} type={} vendor={:#x} device={:#x}",
+                driver, kind, info.vendor, info.device
             );
             client.create_target(SIDE as u32, SIDE as u32, WGSL, true)?;
             let draw = |clear, workgroups| Draw {
@@ -221,6 +219,13 @@ pub(super) fn webgpu_probe(launcher: &AlterClient, pid: Word) -> Result<(), Requ
                         checked += 1;
                     }
                 }
+            }
+            if option_env!("NANAMI_WGPU_PROFILE") == Some("1") {
+                let [frames, encode, submit, wait, copy, unmap, complete] = client.profile()?;
+                rt::println!(
+                    "[wgpu.profile] frames={} encode-ns={} submit-ns={} wait-ns={} copy-ns={} unmap-ns={} complete-ns={}",
+                    frames, encode, submit, wait, copy, unmap, complete
+                );
             }
             client.draw(draw(RED, None))?;
             client.present()

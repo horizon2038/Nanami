@@ -10,6 +10,7 @@ pub struct Launch {
     pub graphics: bool,
     pub native_vulkan: bool,
     pub native_webgpu: bool,
+    pub webgpu_service: bool,
     pub compositor: bool,
     pub framebuffer_size: Option<FramebufferSize>,
     pub os: AlterOs,
@@ -47,6 +48,7 @@ pub fn parse_cli<'a>(argc: usize, arg: impl Fn(usize) -> Option<&'a [u8]>) -> Re
     let mut graphics = false;
     let mut native_vulkan = false;
     let mut native_webgpu = false;
+    let mut webgpu_service = false;
     let mut compositor = false;
     let mut framebuffer_size = None;
     let mut os = AlterOs::Linux;
@@ -56,7 +58,13 @@ pub fn parse_cli<'a>(argc: usize, arg: impl Fn(usize) -> Option<&'a [u8]>) -> Re
             b"-d" | b"--diagnostics" => diagnostics = true,
             b"-g" | b"--graphics" => graphics = true,
             b"--native-vulkan" => native_vulkan = true,
-            b"--native-webgpu" => native_webgpu = true,
+            flag @ (b"--native-webgpu" | b"--native-webgpu-service") => {
+                if native_webgpu {
+                    return Err(());
+                }
+                native_webgpu = true;
+                webgpu_service = flag == b"--native-webgpu-service";
+            }
             b"--honoka-compositor" => compositor = true,
             b"--mode" => {
                 if mode.is_some() {
@@ -114,6 +122,7 @@ pub fn parse_cli<'a>(argc: usize, arg: impl Fn(usize) -> Option<&'a [u8]>) -> Re
         graphics,
         native_vulkan,
         native_webgpu,
+        webgpu_service,
         compositor,
         framebuffer_size,
         os,

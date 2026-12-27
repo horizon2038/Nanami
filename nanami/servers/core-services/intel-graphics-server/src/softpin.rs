@@ -4,11 +4,10 @@
 extern crate alloc;
 use crate::{gen9::PAGE_BYTES as PAGE, ppgtt};
 use alloc::{
-    collections::BTreeMap,
     rc::{Rc, Weak},
     vec::Vec,
 };
-use core::cell::{Cell, RefCell};
+use core::cell::Cell;
 use nanami_runtime::{RequestError, Word};
 
 const VA_SIZE: Word = 1 << 48;
@@ -23,63 +22,10 @@ pub const PINNED: u64 = 1 << 4;
 const ASYNC: u64 = 1 << 6;
 const CAPTURE: u64 = 1 << 7;
 
-// Alpha grants contiguous DMA extents. Releasing a private mapping
-// defers its owned frame capabilities, so repeated close/create must
-// reuse the grant inside the VM. Budget includes idle and mapped BOs.
-pub struct BufferPool {
-    remaining: Cell<Word>,
-    // An exact-size lookup never exposes invisible padding to a batch.
-    // Only the owning context keeps this cache alive.
-    free: RefCell<BTreeMap<(Word, Word), Word>>, // (bytes, local) -> physical
-}
-
-impl BufferPool {
-    pub fn new(budget: Word) -> Rc<Self> {
-        Rc::new(Self {
-            remaining: Cell::new(budget),
-            free: RefCell::new(BTreeMap::new()),
-        })
-    }
-
-    pub fn allocate(self: &Rc<Self>, bytes: Word) -> Result<Rc<GpuBuffer>, RequestError> {
-        let spare = {
-            let mut free = self.free.borrow_mut();
-            let key = free
-                .range((bytes, 0)..=(bytes, Word::MAX))
-                .next()
-                .map(|(&key, _)| key);
-            key.and_then(|key| free.remove_entry(&key))
-        };
-        let mut buffer = if let Some(((_, local), physical)) = spare {
-            // SAFETY: the last CPU reference and the handle are gone.
-            // The context only accepts new work after confirmed retirement.
-            unsafe {
-                core::ptr::write_bytes(local as *mut u8, 0, bytes);
-            }
-            crate::cache::flush(local, bytes);
-            GpuBuffer {
-                local,
-                physical,
-                bytes,
-                pool: Weak::new(),
-                valid: Cell::new((0, bytes)),
-                dirty: Cell::new((0, 0)),
-                shared: Cell::new(false),
-            }
-        } else {
-            let remaining = self
-                .remaining
-                .get()
-                .checked_sub(bytes)
-                .ok_or(RequestError::Unsupported)?;
-            let new = GpuBuffer::allocate(bytes)?;
-            self.remaining.set(remaining);
-            new
-        };
-        buffer.pool = Rc::downgrade(self);
-        Ok(Rc::new(buffer))
-    }
-}
+#[path = "softpin/pool.rs"]
+mod pool;
+pub use pool::BufferPool;
+use pool::Extent;
 
 pub struct GpuBuffer {
     pool: Weak<BufferPool>,
@@ -90,27 +36,31 @@ pub struct GpuBuffer {
     // A resident ICD alias can dirty any CPU cache line between submissions.
     // It excludes ordinary Rust slice views but does not pin other BOs.
     shared: Cell<bool>,
-    physical: Word,
-    local: Word,
-    bytes: Word,
+    run: Extent,
 }
 
 impl GpuBuffer {
+    pub fn len(&self) -> Word {
+        self.run.bytes
+    }
+
     pub fn allocate(bytes: Word) -> Result<Self, RequestError> {
         if bytes == 0 || bytes % PAGE != 0 {
             return Err(RequestError::InvalidArgument);
         }
         let (physical, local) = ppgtt::dma(bytes)?;
-        crate::cache::flush(local, bytes);
-        Ok(Self {
+        Ok(Self::cleared(Extent { local, physical, bytes, partition: None }))
+    }
+
+    fn cleared(run: Extent) -> Self {
+        crate::cache::flush(run.local, run.bytes);
+        Self {
             pool: Weak::new(),
-            valid: Cell::new((0, bytes)),
+            valid: Cell::new((0, run.bytes)),
             dirty: Cell::new((0, 0)),
             shared: Cell::new(false),
-            physical,
-            local,
-            bytes,
-        })
+            run,
+        }
     }
 
     // A mapping pins this particular allocation, even if its old handle
@@ -125,13 +75,14 @@ impl GpuBuffer {
         if self.shared.get()
             || !self.pool.ptr_eq(&Rc::downgrade(owner))
             || bytes == 0
-            || offset >= self.bytes
-            || bytes > self.bytes - offset
+            || offset >= self.run.bytes
+            || bytes > self.run.bytes - offset
             || bytes > isize::MAX as Word
         {
             return Err(RequestError::InvalidArgument);
         }
         let start = self
+            .run
             .local
             .checked_add(offset)
             .filter(|addr| addr.checked_add(bytes).is_some())
@@ -148,7 +99,7 @@ impl GpuBuffer {
             let (a, b) = self.dirty.get();
             if a == b || offset > b || end < a {
                 if a != b {
-                    crate::cache::flush(self.local + a, b - a);
+                    crate::cache::flush(self.run.local + a, b - a);
                 }
                 self.dirty.set((offset, end));
             } else {
@@ -159,7 +110,7 @@ impl GpuBuffer {
     }
 
     pub fn share(&self, owner: &Rc<BufferPool>) -> Result<(), RequestError> {
-        self.cpu_access(owner, 0, self.bytes, false)?;
+        self.cpu_access(owner, 0, self.run.bytes, false)?;
         self.shared.set(true);
         Ok(())
     }
@@ -168,25 +119,30 @@ impl GpuBuffer {
         if !self.shared.get() || !self.pool.ptr_eq(&Rc::downgrade(owner)) {
             return Err(RequestError::InvalidArgument);
         }
-        Ok(self.local as *mut u8)
+        Ok(self.run.local as *mut u8)
     }
 
     pub fn unshare(&self) {
         self.shared.set(false);
         // Preserve unsubmitted ICD writes even across the last unmap.
         // No CPU memory access here, including on uncertain retirement.
-        self.dirty.set((0, self.bytes));
+        self.dirty.set((0, self.run.bytes));
     }
 
-    fn publish(&self) {
+    fn publish(&self, snooped: bool) {
         let dirty = self.dirty.replace((0, 0));
+        // RCS reads this WB allocation through the shared LLC. Keep
+        // current CPU lines and order stores with the PPGTT edit fence.
+        if snooped {
+            return;
+        }
         let (a, b) = if self.shared.get() {
-            (0, self.bytes)
+            (0, self.run.bytes)
         } else {
             dirty
         };
         if a != b {
-            crate::cache::flush_lines(self.local + a, b - a);
+            crate::cache::flush_lines(self.run.local + a, b - a);
         }
         // The i915 write flag describes dependencies. A missing flag
         // does not prove that the engine cannot write a mapping.
@@ -195,7 +151,7 @@ impl GpuBuffer {
 
     #[cfg(test)]
     pub fn local(&self) -> Word {
-        self.local
+        self.run.local
     }
 }
 
@@ -204,9 +160,7 @@ impl Drop for GpuBuffer {
         if let Some(pool) = self.pool.upgrade() {
             // The pool dies with the VM, before its handle table. A
             // late unmap can never recycle into a replacement context.
-            pool.free
-                .borrow_mut()
-                .insert((self.bytes, self.local), self.physical);
+            pool.release(self.run);
         }
     }
 }
@@ -234,7 +188,7 @@ impl Object<'_> {
         }
         let start = self.address();
         let end = start
-            .checked_add(self.buffer.bytes)
+            .checked_add(self.buffer.run.bytes)
             .ok_or(RequestError::InvalidArgument)?;
         if self.offset != canonical(start)
             || start % PAGE != 0
@@ -267,8 +221,8 @@ impl<'a> Submission<'a> {
         let last = objects.last().ok_or(RequestError::InvalidArgument)?;
         // ANV sets length to zero when the batch may run to the BO end.
         if (batch_offset | batch_bytes) & 7 != 0
-            || batch_offset >= last.buffer.bytes
-            || batch_bytes > last.buffer.bytes - batch_offset
+            || batch_offset >= last.buffer.run.bytes
+            || batch_bytes > last.buffer.run.bytes - batch_offset
         {
             return Err(RequestError::InvalidArgument);
         }
@@ -280,26 +234,27 @@ impl<'a> Submission<'a> {
             object.validate()?;
             sorted.push(object);
         }
-        sorted.sort_unstable_by_key(|o| o.buffer.physical);
+        sorted.sort_unstable_by_key(|o| o.buffer.run.physical);
         if sorted
             .windows(2)
-            .any(|p| p[0].buffer.physical == p[1].buffer.physical)
+            .any(|p| p[0].buffer.run.physical == p[1].buffer.run.physical)
         {
             return Err(RequestError::InvalidArgument);
         }
         sorted.sort_unstable_by_key(|o| o.address());
         if sorted
             .windows(2)
-            .any(|p| p[0].address() + p[0].buffer.bytes > p[1].address())
+            .any(|p| p[0].address() + p[0].buffer.run.bytes > p[1].address())
         {
             return Err(RequestError::InvalidArgument);
         }
         let root = tables.root();
+        let snooped = tables.render_snoops_cpu();
         let mut edit = tables.edit();
         for (index, obj) in sorted.iter().enumerate() {
-            if let Err(e) = edit.map(obj.address(), obj.buffer.physical, obj.buffer.bytes) {
+            if let Err(e) = edit.map(obj.address(), obj.buffer.run.physical, obj.buffer.run.bytes) {
                 for prior in &sorted[..index] {
-                    edit.unmap(prior.address(), prior.buffer.bytes);
+                    edit.unmap(prior.address(), prior.buffer.run.bytes);
                 }
                 return Err(e);
             }
@@ -308,7 +263,7 @@ impl<'a> Submission<'a> {
         // barrier orders CPU writes to the BOs and page table updates
         // together before the descriptor can be posted.
         for obj in objects {
-            obj.buffer.publish();
+            obj.buffer.publish(snooped);
         }
         drop(edit);
         Ok(Self {
@@ -324,15 +279,19 @@ impl<'a> Submission<'a> {
         if tables.root() != self.root {
             return Err(RequestError::Protocol);
         }
+        let snooped = tables.render_snoops_cpu();
         let mut edit = tables.edit();
         for object in self.objects {
-            edit.unmap(object.address(), object.buffer.bytes);
+            edit.unmap(object.address(), object.buffer.run.bytes);
             // Persistent aliases do not call cpu_access on each read.
             // Invalidate only after definite retirement. The table edit's
             // final barrier also orders these lines before CPU handoff.
-            if object.buffer.shared.get() {
-                crate::cache::flush_lines(object.buffer.local, object.buffer.bytes);
-                object.buffer.valid.set((0, object.buffer.bytes));
+            // A snooped RCS write already invalidates CPU lines. Its
+            // PIPE_CONTROL flush, breadcrumb, context save and idle are
+            // all checked before unmapping or resuming the CPU alias.
+            if !snooped && object.buffer.shared.get() {
+                crate::cache::flush_lines(object.buffer.run.local, object.buffer.run.bytes);
+                object.buffer.valid.set((0, object.buffer.run.bytes));
             }
         }
         Ok(())

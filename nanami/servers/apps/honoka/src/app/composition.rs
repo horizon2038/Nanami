@@ -240,9 +240,10 @@ impl Compositor {
         // damage in place. Preserve the new live list across that call.
         let n = self.frame.count;
         self.dirty_rects[..n].swap_with_slice(&mut self.frame.damage[..n]);
-        self.present_frame(n, self.frame.before);
+        let presented = self.present_frame(n, self.frame.before);
         self.dirty_rects[..n].swap_with_slice(&mut self.frame.damage[..n]);
         self.frame.count = 0;
+        self.finish_cursor_setup(presented);
         if core::mem::take(&mut self.frame.deferred_streams) {
             self.acquire_deferred_streams();
         }

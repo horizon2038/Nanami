@@ -78,8 +78,12 @@ fn call_port(
         ))
     })
 }
-#[path = "../../../nanami/servers/libs/nanami-client/src/device.rs"]
-pub mod device;
+#[path = "../../../nanami/servers/libs/nanami-client/src/device/storage.rs"]
+mod storage_client;
+pub mod device {
+    pub use super::storage_client::{select_storage_root, select_storage_root_on_port};
+    pub use nanami_uapi::device::*;
+}
 #[path = "../../../nanami/servers/core-services/driver-manager/src/storage.rs"]
 mod selection;
 #[path = "../../../nanami/servers/core-services/usb-server/src/usb/mass_storage.rs"]

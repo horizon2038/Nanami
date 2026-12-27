@@ -29,6 +29,12 @@ PACKAGES = ["systemd-sysv", "xserver-xorg", "xinit", "xfce4", "xfce4-terminal",
             "dbus-x11", "xserver-xorg-input-evdev", "iputils-ping", "ca-certificates", "curl",
             "openssh-client", "inetutils-telnet", "iproute2", "bind9-dnsutils",
             "netcat-openbsd", "wget"]
+GRAPHICS_PACKAGES = ["mesa-vulkan-drivers", "libgl1-mesa-dri", "libegl-mesa0",
+                     "vulkan-tools", "mesa-utils", "x11-utils"]
+VENUS_ICD = "usr/share/vulkan/icd.d/virtio_icd.json"
+GPU_LAUNCHER = "usr/local/bin/nanami-gpu"
+PRIVATE_ICD = "usr/lib/nanami/venus/icd.json"
+PRIVATE_LIBRARY = "usr/lib/nanami/venus/libvulkan_virtio.so"
 MAX_UNPACKED = 3 * 1024 ** 3
 DOCKER_IMAGE = "debian:trixie-slim"
 DOCKER_SETUP = """\
@@ -44,14 +50,15 @@ exec "$@"
 """
 
 
-def bootstrap_command(archive, mirror, mode="auto"):
+def bootstrap_command(archive, mirror, mode="auto", graphics=False):
     # An explicit mirror suppresses mmdebstrap's automatic security source.
     # Keep custom mirrors (including snapshots) self-contained.
     sources = [mirror]
     if mirror.rstrip("/") == DEFAULT_MIRROR:
         sources.append(f"deb {DEFAULT_MIRROR}-security {SUITE}-security main")
+    packages = PACKAGES + GRAPHICS_PACKAGES if graphics else PACKAGES
     return ["mmdebstrap", f"--mode={mode}", "--architectures=amd64", "--variant=minbase",
-            "--aptopt=Apt::Install-Recommends=false", "--include=" + ",".join(PACKAGES),
+            "--aptopt=Apt::Install-Recommends=false", "--include=" + ",".join(packages),
             SUITE, str(archive), *sources]
 
 
@@ -61,7 +68,7 @@ def bootstrap_backend(backend):
     return backend
 
 
-def docker_bootstrap_command(mirror, mode="auto", image=DOCKER_IMAGE, name=None):
+def docker_bootstrap_command(mirror, mode="auto", image=DOCKER_IMAGE, name=None, graphics=False):
     if mode not in ("auto", "root"):
         raise ValueError("Docker bootstrap uses root mode; --mode unshare is native-only")
     command = ["docker", "run", "--rm", "--platform", "linux/amd64",
@@ -72,10 +79,10 @@ def docker_bootstrap_command(mirror, mode="auto", image=DOCKER_IMAGE, name=None)
     # Only the resulting tar is streamed back through stdout. Diagnostics stay
     # on stderr so apt output cannot corrupt the archive.
     return [*command, image, "/bin/sh", "-ec", DOCKER_SETUP, "nanami-debian",
-            *bootstrap_command("-", mirror, "root")]
+            *bootstrap_command("-", mirror, "root", graphics)]
 
 
-def bootstrap(archive, mirror, mode="auto", backend="auto", image=DOCKER_IMAGE):
+def bootstrap(archive, mirror, mode="auto", backend="auto", image=DOCKER_IMAGE, graphics=False):
     backend = bootstrap_backend(backend)
     if archive.exists() or archive.is_symlink():
         raise ValueError("refusing to overwrite an existing rootfs archive")
@@ -91,12 +98,12 @@ def bootstrap(archive, mirror, mode="auto", backend="auto", image=DOCKER_IMAGE):
     with tempfile.TemporaryDirectory(prefix=".bootstrap-", dir=archive.parent) as temporary:
         staging = Path(temporary) / "rootfs.tar"
         if backend == "native":
-            subprocess.run(bootstrap_command(staging, mirror, mode), check=True)
+            subprocess.run(bootstrap_command(staging, mirror, mode, graphics), check=True)
         else:
             name = "nanami-debian-" + uuid.uuid4().hex
             try:
                 with staging.open("xb") as output:
-                    subprocess.run(docker_bootstrap_command(mirror, mode, image, name),
+                    subprocess.run(docker_bootstrap_command(mirror, mode, image, name, graphics),
                                    stdin=subprocess.DEVNULL, stdout=output, check=True)
             finally:
                 # --rm handles normal completion. Explicit removal also covers
@@ -161,8 +168,8 @@ def archive_entries(source):
     return entries
 
 
-def configuration(desktop=False):
-    return {
+def configuration(desktop=False, graphics=False, private_icd=False):
+    config = {
         "ociVersion": "1.3.0",
         "root": {"path": "../debian/rootfs", "readonly": False},
         "process": {
@@ -172,9 +179,25 @@ def configuration(desktop=False):
                     "HOME=/root", "USER=root", "LOGNAME=root", "TERM=nanami-256color", "LANG=C.UTF-8"],
             "cwd": "/",
         },
-        "annotations": {"io.nanami.graphics": str(desktop).lower(),
+        "annotations": {"io.nanami.graphics": str(desktop or graphics).lower(),
                         "io.nanami.debian.suite": SUITE},
     }
+    if graphics:
+        # Bind before forking any children. Only the Alter graphics session
+        # leader can select the provider. Keep the stock profiles independent.
+        if not desktop:
+            config["annotations"]["io.nanami.graphics.render-only"] = "true"
+        config["process"]["args"].insert(0, "/" + GPU_LAUNCHER)
+        if private_icd:
+            config["process"]["args"][1:1] = ["--icd", "/" + PRIVATE_ICD]
+        config["process"]["env"] += ["MESA_LOADER_DRIVER_OVERRIDE=zink", "GALLIUM_DRIVER=zink"]
+        if desktop:
+            # The bundled modesetting DDX uses AccelMethod none. It has
+            # no DRI3 modifier negotiation. Load Kopper's X11 Vulkan WSI
+            # for both EGL and GLX. Keep the ordinary Xorg profile free
+            # of GLX provider discovery when it has no renderer.
+            config["process"]["env"] += ["LIBGL_KOPPER_DRI2=true", "NANAMI_XORG_GLX=1"]
+    return config
 
 
 XFDESKTOP_PROFILE = "etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml"
@@ -275,7 +298,56 @@ def seed_panel(source, entries):
     entries[config.name] = config
 
 
-def assemble(archive, output, shared_linux=None):
+def check_amd64(path):
+    with path.open("rb") as binary:
+        header = binary.read(20)
+    if header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\x3e\x00":
+        raise ValueError(f"expected an amd64 Linux ELF binary at {path}")
+
+
+def install_graphics(entries, root, venus_build):
+    for name in (VENUS_ICD, "usr/lib/x86_64-linux-gnu/libvulkan_virtio.so",
+                 "usr/lib/x86_64-linux-gnu/dri/zink_dri.so", "usr/bin/vulkaninfo"):
+        if name not in entries or entries[name].isdir():
+            raise ValueError(f"missing {name} in Debian archive, bootstrap with --with-graphics")
+    path = root / GPU_LAUNCHER
+    path.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run([*shlex.split(os.environ.get("CC", "cc")), "-std=c11", "-O2",
+                    "-Wall", "-Wextra", "-Werror", str(HERE.parent / "venus/gpu-run.c"),
+                    "-o", str(path)], check=True)
+    check_amd64(path)
+    path.chmod(0o755)
+    if venus_build is not None:
+        # Leave Debian's package-managed driver and default loader search
+        # path intact. Only the GPU bundles select this private ICD.
+        source = venus_build / "build/src/virtio/vulkan"
+        library = source / "libvulkan_virtio.so"
+        check_amd64(library)
+        metadata = json.loads((source / "virtio_icd.x86_64.json").read_text())
+        metadata["ICD"]["library_path"] = "/" + PRIVATE_LIBRARY
+        (root / PRIVATE_LIBRARY).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(library, root / PRIVATE_LIBRARY)
+        (root / PRIVATE_ICD).write_text(json.dumps(metadata, indent=2) + "\n")
+
+
+def install_graphics_checks(root):
+    """Install manual pixel checks without the destructive desktop test autostart."""
+    directory = root / "usr/local/bin"
+    with tempfile.TemporaryDirectory(prefix=".gpu-checks-", dir=root.parent) as temporary:
+        for script, binary in (("build.sh", "vk-check"), ("build-zink.sh", "gl-check")):
+            subprocess.run(["sh", str(REPO / "tests/graphics" / script), temporary], check=True)
+            path = Path(temporary) / binary
+            check_amd64(path)
+            shutil.copyfile(path, directory / binary)
+            (directory / binary).chmod(0o755)
+    check = directory / "nanami-gpu-check"
+    shutil.copyfile(HERE / check.name, check)
+    check.chmod(0o755)
+
+
+def assemble(archive, output, shared_linux=None, graphics=False, venus_build=None, graphics_checks=False):
+    if not graphics and (venus_build is not None or graphics_checks):
+        raise ValueError("installing GPU software requires --with-graphics")
     if output.exists() or output.is_symlink():
         raise ValueError("output already exists; choose a new build directory to preserve guest data")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -322,10 +394,21 @@ def assemble(archive, output, shared_linux=None):
             sys.modules[specification.name] = module
             specification.loader.exec_module(module)
             payload = module.install_shared_linux(root, shared_linux)
-        for name, desktop in [("debian", False), ("debian-desktop", True)]:
+        profiles = [("debian", False, False), ("debian-desktop", True, False)]
+        if graphics:
+            install_graphics(entries, root, venus_build)
+            profile_paths.add(GPU_LAUNCHER)
+            if graphics_checks:
+                install_graphics_checks(root)
+                profile_paths.update(("usr/local/bin/vk-check", "usr/local/bin/gl-check"))
+            if venus_build is not None:
+                profile_paths.update((PRIVATE_ICD, PRIVATE_LIBRARY))
+            profiles += [("debian-gpu", False, True), ("debian-desktop-gpu", True, True)]
+        for name, desktop, gpu in profiles:
             directory = overlay / name
             directory.mkdir(exist_ok=True)
-            (directory / "config.json").write_text(json.dumps(configuration(desktop), indent=2) + "\n")
+            config = configuration(desktop, gpu, venus_build is not None)
+            (directory / "config.json").write_text(json.dumps(config, indent=2) + "\n")
         # Keep Linux's case-sensitive namespace in tar, even on standard APFS.
         # Native ext2 import reads it directly; Thunar/thunar never collide on
         # the host, and no extra case-sensitive disk image or mount is needed.
@@ -349,8 +432,15 @@ def assemble(archive, output, shared_linux=None):
                 destination.add(path, arcname=path.relative_to(overlay).as_posix(), recursive=False)
         with archive.open("rb") as stream:
             checksum = hashlib.file_digest(stream, "sha256").hexdigest()
-        manifest = {"suite": SUITE, "architecture": "amd64", "bootstrap_include": PACKAGES,
+        manifest = {"suite": SUITE, "architecture": "amd64",
+                    "bootstrap_include": PACKAGES + GRAPHICS_PACKAGES if graphics else PACKAGES,
+                    "profiles": [name for name, _, _ in profiles],
                     "archive_sha256": checksum, "shared_linux": payload, "overlay_format": "tar"}
+        if venus_build is not None:
+            with (root / PRIVATE_LIBRARY).open("rb") as stream:
+                manifest["venus_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+        if graphics:
+            manifest["graphics_checks"] = graphics_checks
         (staging / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         staging.rename(output)
     return output
@@ -396,17 +486,30 @@ def main():
     parser.add_argument("--output", type=Path, default=HERE / "build")
     parser.add_argument("--image", action="store_true", help="also build a bootable Nanami disk")
     parser.add_argument("--with-tests", action="store_true", help="include the native negoto smoke helper (requires --image)")
+    parser.add_argument("--with-graphics", action="store_true",
+                        help="include Mesa Venus, Zink, Vulkan tools and two GPU-enabled profiles (CC targets Linux amd64)")
+    parser.add_argument("--with-graphics-checks", action="store_true",
+                        help="include vk-check and gl-check without enabling any automated tests")
+    parser.add_argument("--intel-observer", action="store_true",
+                        help="negative control only, bind Alter to a test service with no GPU execution")
+    parser.add_argument("--venus-build", type=Path,
+                        help="use the private ICD from thirdparty/venus/build-mesa.sh for the GPU profiles")
     parser.add_argument("--size-mib", type=int, default=2048)
     parser.add_argument("--offline", action="store_true", help="disable bootstrap and Cargo network access")
     parser.add_argument("--shared-linux-dir", type=Path, default=REPO / "shared-linux")
     parser.add_argument("--no-shared-linux", action="store_true")
     args = parser.parse_args()
+    if (args.venus_build is not None or args.with_graphics_checks) and not args.with_graphics:
+        parser.error("--venus-build and --with-graphics-checks require --with-graphics")
+    if args.intel_observer and not (args.with_tests and args.venus_build and os.environ.get("NANAMI_INTEL_MESA")):
+        parser.error("--intel-observer requires --with-tests, --venus-build and NANAMI_INTEL_MESA")
     if args.print_bootstrap_command:
         if bootstrap_backend(args.bootstrap_backend) == "docker":
-            command = docker_bootstrap_command(args.mirror, args.mode, args.docker_image)
+            command = docker_bootstrap_command(args.mirror, args.mode, args.docker_image,
+                                               graphics=args.with_graphics)
             print(shlex.join(command) + " > " + shlex.quote(str(args.rootfs_tar)))
         else:
-            print(shlex.join(bootstrap_command(args.rootfs_tar, args.mirror, args.mode)))
+            print(shlex.join(bootstrap_command(args.rootfs_tar, args.mirror, args.mode, args.with_graphics)))
         return
     if args.size_mib < 512:
         parser.error("--size-mib must be at least 512")
@@ -417,14 +520,18 @@ def main():
             parser.error("--bootstrap cannot be combined with --offline")
         if args.output.exists() or args.output.is_symlink():
             parser.error("output already exists; choose --output before bootstrapping")
-        bootstrap(args.rootfs_tar, args.mirror, args.mode, args.bootstrap_backend, args.docker_image)
+        bootstrap(args.rootfs_tar, args.mirror, args.mode, args.bootstrap_backend, args.docker_image,
+                  args.with_graphics)
     if not args.rootfs_tar.is_file():
         parser.error("rootfs archive is missing; use --bootstrap or --rootfs-tar")
     shared = None if args.no_shared_linux or not args.shared_linux_dir.exists() else args.shared_linux_dir
-    output = assemble(args.rootfs_tar, args.output.absolute(), shared)
+    output = assemble(args.rootfs_tar, args.output.absolute(), shared, args.with_graphics, args.venus_build,
+                      args.with_graphics_checks or (args.with_tests and args.with_graphics))
     if args.image:
         cargo = os.environ.get("CARGO", "cargo")
         payload = []
+        system = os.environ.copy()
+        system.pop("NANAMI_INTEL_TEST_OBSERVER", None)
         if args.with_tests:
             desktop_probe(args.rootfs_tar, output)
             target = REPO / "nanami/servers/targets/x86_64/x86_64-unknown-a9n.json"
@@ -433,16 +540,22 @@ def main():
             environment.pop("RUSTFLAGS", None)
             environment["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join([
                 "-C", f"link-arg=-T{target.parent / 'linker/nanami_user.ld'}"])
-            subprocess.run([cargo, "build", "--manifest-path", str(REPO / "tests/negoto/guest/Cargo.toml"),
-                            "--target", str(target), "-Zjson-target-spec",
-                            "-Zbuild-std=core,alloc,compiler_builtins",
-                            "-Zbuild-std-features=compiler-builtins-mem", "--release",
-                            *(["--offline"] if args.offline else [])], cwd=REPO, env=environment, check=True)
-            payload = ["--linux-bin", str(REPO / "nanami/servers/target/x86_64-unknown-a9n/release/negoto-smoke")]
+            def build_native(manifest, binary, *options):
+                subprocess.run([cargo, "build", "--manifest-path", str(REPO / manifest),
+                                "--bin", binary, *options, "--target", str(target), "-Zjson-target-spec",
+                                "-Zbuild-std=core,alloc,compiler_builtins",
+                                "-Zbuild-std-features=compiler-builtins-mem", "--release",
+                                *(["--offline"] if args.offline else [])], cwd=REPO, env=environment, check=True)
+                payload.extend(["--linux-bin", str(REPO / "nanami/servers/target/x86_64-unknown-a9n/release" / binary)])
+            build_native("tests/negoto/guest/Cargo.toml", "negoto-smoke")
+            if args.intel_observer:
+                build_native("nanami/servers/core-services/intel-graphics-server/Cargo.toml",
+                             "intel-icd-check", "--features", "guest-observer")
+                system["NANAMI_INTEL_TEST_OBSERVER"] = "1"
         subprocess.run([cargo, "xtask", "build", "--skip-cpp", "--no-linux-bins", "--no-freebsd-bins",
                         *payload, "--linux-rootfs-tar", str(output / "overlay.tar"), "--rootfs-block-size", "4096", "--size-mib", str(args.size_mib),
                         "--rootfs", str(output / "rootfs.img"), "--output-image", str(output / "nanami-debian.img"),
-                        *(["--offline"] if args.offline else [])], cwd=REPO, check=True)
+                        *(["--offline"] if args.offline else [])], cwd=REPO, env=system, check=True)
 
 
 if __name__ == "__main__":

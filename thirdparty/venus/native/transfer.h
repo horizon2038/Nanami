@@ -26,7 +26,7 @@ static bool choose_family(struct stream *s, VkPhysicalDevice physical, uint32_t 
 }
 
 static int with_device(struct stream *s, struct nn_venus_device *session,
-                       nn_venus_application app_fn, void *data) {
+                       struct staging_memory staging, nn_venus_application app_fn, void *data) {
     VkInstance instance = session->instance;
     VkPhysicalDevice physical = session->physical;
     if (!choose_family(s, physical, &session->family)) return 12;
@@ -57,10 +57,14 @@ static int with_device(struct stream *s, struct nn_venus_device *session,
 
     const VkPhysicalDeviceMemoryProperties *properties = session->memory;
     enum { PAGE_BYTES = 4096 };
+    const VkExternalMemoryBufferCreateInfo external = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+        .handleTypes = staging.handles,
+    };
     VkBufferCreateInfo buffer_info = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = session->capacity,
-        .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                 VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+        .pNext = staging.handles ? &external : NULL,
+        .usage = NN_STAGING_USAGE,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
     };
     HANDLE(VkBuffer, buffer);
@@ -74,10 +78,15 @@ static int with_device(struct stream *s, struct nn_venus_device *session,
         req.size > UINT64_MAX - (PAGE_BYTES - 1)) return 17;
     const VkMemoryPropertyFlags mask =
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const VkMemoryDedicatedAllocateInfo dedicated = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .buffer = buffer,
+    };
     VkMemoryAllocateInfo alloc = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = staging.dedicated ? &dedicated : NULL,
         .allocationSize = (req.size + PAGE_BYTES - 1) & ~(VkDeviceSize)(PAGE_BYTES - 1),
     };
+    if (staging.dedicated && req.size != alloc.allocationSize) return 17;
     while (alloc.memoryTypeIndex < properties->memoryTypeCount) {
         unsigned i = alloc.memoryTypeIndex;
         if ((req.memoryTypeBits & (1u << i)) &&

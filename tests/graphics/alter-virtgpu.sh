@@ -5,6 +5,11 @@ export PATH=/bin:/usr/bin HOME=/tmp XDG_RUNTIME_DIR=/tmp MESA_SHADER_CACHE_DISAB
 unset VN_DEBUG
 icds=/usr/share/vulkan/icd.d
 client=$icds/virtio_icd.json
+target=venus-lvp
+if [ "${1:-}" = service ]; then
+    target=venus-intel
+    shift
+fi
 # Stock Venus negotiates DRM swapchain images through DRI3. Keep
 # direct Lavapipe and the separate CPU WSI build on the packaged DDX.
 export NANAMI_XORG_DRI3=1
@@ -45,7 +50,7 @@ if [ "${1:-}" = profile ]; then
     shift
     export NANAMI_VENUS_PROFILE=1
     case "${1:-}" in
-        ''|webgpu|multi|recovery|timeline|external|external-sync|external-fence|sync|zink|zink-pbo|glx11|kms|atomic|gbm|swap|x11|xcb|xlib|wayland|wayland-vk|dri3|dri3-vk|dri3-cpu|xfce|info) ;;
+        ''|webgpu|multi|recovery|timeline|transfer|record|timestamp|future|external|external-sync|external-fence|sync|blob|zink|zink-pbo|glx11|kms|atomic|gbm|swap|x11|xcb|xlib|wayland|wayland-vk|dri3|dri3-vk|dri3-cpu|xfce|info) ;;
         *[!0-9]*) exit 2 ;;
         *) export LP_NUM_THREADS="$1"; shift ;;
     esac
@@ -54,24 +59,37 @@ case "${1:-}" in
     native) exec /bin/venus-server "$icds/lvp_icd.json" --native ;;
     info) set -- vulkaninfo --summary ;;
     sync) set -- sync-check venus ;;
-    multi|recovery|timeline|external|external-sync|external-fence) set -- vk-check venus-lvp "$1" ;;
+    blob) set -- sync-check blob ;;
+    multi|recovery|timeline|transfer|record|timestamp|future|external|external-sync|external-fence) set -- vk-check "$target" "$1" ;;
     native-webgpu)
+        if [ "$target" = venus-intel ]; then
+            export VK_DRIVER_FILES="$client"
+            exec /bin/webgpu-worker --gpu-service
+        fi
         export VK_DRIVER_FILES="$icds/lvp_icd.json"
         exec /bin/webgpu-worker ;;
-    webgpu) set -- webgpu-check venus-lvp ;;
+    webgpu) set -- webgpu-check "$target" ;;
     webgpu-lvp)
         export VK_DRIVER_FILES="$icds/lvp_icd.json"
         exec /bin/webgpu-check lvp ;;
     zink|zink-pbo)
-        export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink LIBGL_ALWAYS_SOFTWARE=1
-        if [ "$1" = zink-pbo ]; then
-            set -- gl-check venus-lvp pipeline
+        export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink
+        if [ "$target" = venus-intel ]; then
+            unset LIBGL_ALWAYS_SOFTWARE
         else
-            set -- gl-check venus-lvp
+            export LIBGL_ALWAYS_SOFTWARE=1
+        fi
+        if [ "$1" = zink-pbo ]; then
+            set -- gl-check "$target" pipeline
+        else
+            set -- gl-check "$target"
         fi ;;
     xfce) set -- /bin/busybox sh /bin/alter-xfce.sh ;;
-    x11|xcb|xlib|wayland|wayland-vk|dri3|dri3-vk|dri3-cpu|glx11) set -- /bin/busybox sh /bin/alter-xorg.sh venus-lvp "$1" ;;
-    kms|atomic|gbm|swap|'') set -- vk-check venus-lvp "$@" ;;
+    x11|xcb|xlib|wayland|wayland-vk|dri3|dri3-vk|dri3-cpu|glx11) set -- /bin/busybox sh /bin/alter-xorg.sh "$target" "$1" ;;
+    kms|atomic|gbm|swap|'') set -- vk-check "$target" "$@" ;;
     *) exit 2 ;;
 esac
+if [ "$target" = venus-intel ]; then
+    exec /bin/nanami-gpu --icd "$client" "$@"
+fi
 exec /bin/venus-server "$icds/lvp_icd.json" "$client" "$@"

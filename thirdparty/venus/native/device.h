@@ -38,10 +38,46 @@ static bool modifier_count(struct vn_cs_decoder *dec, VkFormatProperties2 *forma
     return !dec->failed;
 }
 
+// Some renderers cap the cached core version while Properties2
+// forwards the host ICD version. Expose only their common API level.
+static bool reconcile_properties(VkPhysicalDeviceProperties *props,
+                                 const VkPhysicalDeviceProperties *core) {
+    if (core->vendorID != props->vendorID || core->deviceID != props->deviceID ||
+        core->deviceType != props->deviceType || core->driverVersion != props->driverVersion ||
+        VK_API_VERSION_VARIANT(core->apiVersion) != VK_API_VERSION_VARIANT(props->apiVersion) ||
+        VK_API_VERSION_MAJOR(core->apiVersion) != VK_API_VERSION_MAJOR(props->apiVersion))
+        return false;
+    if (core->apiVersion < props->apiVersion) props->apiVersion = core->apiVersion;
+    return props->apiVersion >= VK_API_VERSION_1_2;
+}
+
+// Virgl can add an export on allocation of host-visible memory, or
+// import a GBM buffer. Do not infer the choice from the PCI vendor.
+// A local renderer may map ordinary memory without external handles.
+static struct staging_memory staging_memory_types(VkExternalMemoryProperties opaque,
+                                                   VkExternalMemoryProperties dma) {
+    const VkExternalMemoryHandleTypeFlags fd = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+    const VkExternalMemoryHandleTypeFlags buf = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    const VkExternalMemoryFeatureFlags exportable = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
+    const VkExternalMemoryFeatureFlags importable = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+    const VkExternalMemoryFeatureFlags dedicated = VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT;
+    bool can_fd = (opaque.compatibleHandleTypes & fd) && (opaque.externalMemoryFeatures & exportable);
+    bool can_buf = (dma.compatibleHandleTypes & buf) &&
+                   (dma.externalMemoryFeatures & (exportable | importable));
+    if (can_buf && can_fd && (dma.compatibleHandleTypes & fd) && (opaque.compatibleHandleTypes & buf))
+        return (struct staging_memory){fd | buf, (opaque.externalMemoryFeatures |
+                                                 dma.externalMemoryFeatures) & dedicated};
+    if (can_buf && ((dma.externalMemoryFeatures & exportable) || !can_fd))
+        return (struct staging_memory){buf, dma.externalMemoryFeatures & dedicated};
+    if (can_fd)
+        return (struct staging_memory){fd, opaque.externalMemoryFeatures & dedicated};
+    return (struct staging_memory){0};
+}
+
 static bool inspect_device(struct stream *s, VkPhysicalDevice physical,
                            VkPhysicalDeviceProperties2 *properties,
                            VkPhysicalDeviceMemoryProperties *memory,
-                           struct nn_venus_info *out) {
+                           struct nn_venus_info *out, struct staging_memory *staging) {
     VkPhysicalDeviceDriverProperties driver = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
     };
@@ -57,12 +93,16 @@ static bool inspect_device(struct stream *s, VkPhysicalDevice physical,
     };
     const VkPhysicalDeviceExternalBufferInfo buffer = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
-        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        .usage = NN_STAGING_USAGE,
         .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
     };
     VkExternalBufferProperties external = {
         .sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES,
     };
+    const bool dma_buf = nn_venus_protocol_extension(s->connection, NN_EXTERNAL_MEMORY_DMA_BUF);
+    VkPhysicalDeviceExternalBufferInfo dma = buffer;
+    dma.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    VkExternalBufferProperties dma_props = external;
     const VkPhysicalDeviceExternalSemaphoreInfo semaphore = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO,
         .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT,
@@ -83,15 +123,22 @@ static bool inspect_device(struct stream *s, VkPhysicalDevice physical,
     vn_encode_vkGetPhysicalDeviceProperties2(enc, REPLY, physical, properties);
     vn_encode_vkGetPhysicalDeviceFeatures2(enc, REPLY, physical, &features);
     vn_encode_vkGetPhysicalDeviceExternalBufferProperties(enc, REPLY, physical, &buffer, &external);
+    if (dma_buf)
+        vn_encode_vkGetPhysicalDeviceExternalBufferProperties(enc, REPLY, physical, &dma, &dma_props);
     vn_encode_vkGetPhysicalDeviceExternalSemaphoreProperties(enc, REPLY, physical, &semaphore, &sync);
     if (modifiers)
         vn_encode_vkGetPhysicalDeviceFormatProperties2(enc, REPLY, physical, bgra, &format);
+    VkPhysicalDeviceProperties core = {0};
+    vn_encode_vkGetPhysicalDeviceProperties(enc, REPLY, physical, &core);
     vn_encode_vkGetPhysicalDeviceMemoryProperties(enc, REPLY, physical, memory);
     size_t bytes = vn_sizeof_vkGetPhysicalDeviceProperties2_reply(physical, properties)
                  + vn_sizeof_vkGetPhysicalDeviceFeatures2_reply(physical, &features)
                  + vn_sizeof_vkGetPhysicalDeviceExternalBufferProperties_reply(physical, &buffer, &external)
                  + vn_sizeof_vkGetPhysicalDeviceExternalSemaphoreProperties_reply(physical, &semaphore, &sync)
+                 + vn_sizeof_vkGetPhysicalDeviceProperties_reply(physical, &core)
                  + vn_sizeof_vkGetPhysicalDeviceMemoryProperties_reply(physical, memory);
+    if (dma_buf)
+        bytes += vn_sizeof_vkGetPhysicalDeviceExternalBufferProperties_reply(physical, &dma, &dma_props);
     if (modifiers)
         bytes += vn_sizeof_vkGetPhysicalDeviceFormatProperties2_reply(physical, bgra, &format);
     if (!execute(s, VK_COMMAND_TYPE_vkGetPhysicalDeviceProperties2_EXT, bytes)) return false;
@@ -104,12 +151,22 @@ static bool inspect_device(struct stream *s, VkPhysicalDevice physical,
     if (!reply_shape(*dec, VK_COMMAND_TYPE_vkGetPhysicalDeviceExternalBufferProperties_EXT, &external))
         return false;
     vn_decode_vkGetPhysicalDeviceExternalBufferProperties_reply(dec, physical, &buffer, &external);
+    if (dma_buf) {
+        if (!reply_shape(*dec, VK_COMMAND_TYPE_vkGetPhysicalDeviceExternalBufferProperties_EXT, &dma_props))
+            return false;
+        vn_decode_vkGetPhysicalDeviceExternalBufferProperties_reply(dec, physical, &dma, &dma_props);
+    }
     if (!reply_shape(*dec, VK_COMMAND_TYPE_vkGetPhysicalDeviceExternalSemaphoreProperties_EXT, &sync))
         return false;
     vn_decode_vkGetPhysicalDeviceExternalSemaphoreProperties_reply(dec, physical, &semaphore, &sync);
     uint32_t count = 0;
     if (modifiers && !modifier_count(dec, &format, &count)) return false;
     VkCommandTypeEXT op = 0;
+    vn_decode_VkCommandTypeEXT(dec, &op);
+    if (dec->failed || op != VK_COMMAND_TYPE_vkGetPhysicalDeviceProperties_EXT ||
+        vn_decode_array_size_unchecked(dec) != 1) return false;
+    vn_decode_VkPhysicalDeviceProperties(dec, &core);
+    if (dec->failed || !reconcile_properties(&properties->properties, &core)) return false;
     vn_decode_VkCommandTypeEXT(dec, &op);
     if (dec->failed || op != VK_COMMAND_TYPE_vkGetPhysicalDeviceMemoryProperties_EXT ||
         vn_decode_array_size_unchecked(dec) != 1) return false;
@@ -130,6 +187,7 @@ static bool inspect_device(struct stream *s, VkPhysicalDevice physical,
         VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT | VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
     if ((external.externalMemoryProperties.externalMemoryFeatures & sharing) == sharing)
         bits |= NN_EXTERNAL_MEMORY;
+    *staging = staging_memory_types(external.externalMemoryProperties, dma_props.externalMemoryProperties);
     const VkExternalSemaphoreFeatureFlags signaling =
         VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT | VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT;
     if ((sync.externalSemaphoreFeatures & signaling) == signaling)

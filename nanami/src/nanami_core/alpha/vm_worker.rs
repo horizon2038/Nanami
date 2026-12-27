@@ -236,7 +236,7 @@ impl Alpha {
                 // Retire at most one confirmed, unmapped pool page, then
                 // repeat the complete absence proof, including other aliases.
                 let memory = &mut self.memory;
-                if !self.processes.retire_worker_candidate(pid, base, |frame| {
+                if !self.processes.retire_unmapped_pool_page(pid, base, |frame| {
                     memory.free_physical(frame * PAGE_SIZE, PAGE_SIZE)
                 })? || !self.fresh_memory_range(pid, base, base + PAGE_SIZE)?
                 {

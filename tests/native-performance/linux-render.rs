@@ -1,0 +1,98 @@
+//! Supervisor-side transport fixture. Use the production control codec
+//! and a page-aligned directory. KVM exercises both real endpoint halves.
+use super::{RequestError, Word};
+pub use nanami_uapi::gpu::*;
+#[path = "../../nanami/servers/libs/nanami-client/src/gpu/render.rs"]
+pub mod render;
+use std::cell::RefCell;
+
+#[repr(align(4096))]
+struct Page([u8; venus::render::CONTROL_BYTES]);
+
+#[derive(Default)]
+pub struct Trace {
+    pub calls: Vec<[Word;4]>,
+    pages: Vec<Box<Page>>,
+    pub submits: Vec<Vec<u8>>,
+    controls: Vec<Word>,
+    pub shared_blobs: bool,
+    pub timelines: bool,
+    pub notice: Option<Word>,
+    pub deferred: Word,
+    pub retired: (Word, Word),
+    pub usage: Option<(Word, Word)>,
+}
+
+impl Trace {
+    fn page(&mut self) -> Word {
+        let mut p = Box::new(Page([0;venus::render::CONTROL_BYTES]));
+        let address = p.0.as_mut_ptr() as Word;
+        self.pages.push(p);
+        address
+    }
+}
+
+thread_local! {
+    pub static TRACE: RefCell<Trace> = RefCell::new(Trace::default());
+}
+
+fn request(port: Word, code: Word, args: [Word;4], words: u8) -> Result<(Word,Word),RequestError> {
+    use venus::render as api;
+    assert_eq!((port, code, words), (39, venus::REQUEST, 5));
+    TRACE.with_borrow_mut(|state| {
+        state.calls.push(args);
+        let [op, id, value, len] = args;
+        if op == api::CAPS {
+            let page = state.page();
+            unsafe { (page as *mut u64).write(0x1948); }
+            return Ok((page,8));
+        }
+        if op == api::FEATURES {
+            assert_eq!([id, value, len], [0; 3]);
+            let mut flags = Word::from(state.shared_blobs);
+            if state.timelines { flags |= api::CONTEXT_FENCES; }
+            if state.notice.is_some() { flags |= api::FENCE_EVENTS; }
+            if state.usage.is_some() { flags |= api::CLIENT_USAGE; }
+            return Ok((flags, 0));
+        }
+        if op == api::OPEN {
+            let control = state.page();
+            let context = 93 + state.controls.len();
+            state.controls.push(control);
+            return Ok((context, control));
+        }
+        let control = state.controls[id - 93];
+        match op {
+            api::USAGE => {
+                assert_eq!((value, len), (0, 0));
+                Ok(state.usage.unwrap())
+            }
+            api::BLOB => {
+                let n = len/4096;
+                assert!(n <= 512);
+                for i in 0..n {
+                    let addr = state.page();
+                    unsafe { (control as *mut Word).add(i).write(addr); }
+                }
+                Ok((78,n))
+            }
+            api::WATCH if state.notice.is_some() => Ok((state.notice.unwrap(), 0)),
+            api::DEFER if state.timelines && value > 1 => {
+                let bit = 1 << state.deferred;
+                state.deferred += 1;
+                Ok((bit, 0))
+            }
+            api::POLL if state.timelines => Ok(std::mem::take(&mut state.retired)),
+            api::SUBMIT => {
+                assert!(len <= 4096);
+                let command = unsafe { core::slice::from_raw_parts(control as *const u8, len) };
+                state.submits.push(command.to_vec());
+                Ok((0,0))
+            }
+            api::UNREF if value == 78 => Ok((0,0)),
+            api::ATTACH if state.shared_blobs && (id, value, len) == (94, 93, 78) => Ok((0, 0)),
+            api::CLOSE => Ok((0,0)),
+            _ => Err(RequestError::Protocol)
+        }
+    })
+}

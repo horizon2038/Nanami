@@ -93,8 +93,22 @@ mod futex {
     }
     pub fn pump(_: &mut super::Runtime) {}
 }
+struct Timeline {
+    deadline: Word,
+}
+mod virtgpu {
+    pub mod driver {
+        pub fn poll_timelines(runtime: &mut crate::Runtime) {
+            // In this clock fixture every due completion is ready.
+            let now = runtime.monotonic_ticks;
+            runtime.poll_objects.render_timelines.retain(|t| t.deadline > now);
+        }
+    }
+}
 #[derive(Default)]
-struct PollObjects;
+struct PollObjects {
+    render_timelines: Vec<Timeline>,
+}
 impl PollObjects {
     fn timer_deadline(&self) -> Option<Word> {
         None
@@ -383,6 +397,25 @@ fn sleep(runtime: &mut Runtime, pid: Word, ns: Word) -> EmulationAction {
 fn notify(runtime: &mut Runtime, ticks: Word) {
     FAKE.with(|fake| fake.borrow_mut().ticks = ticks);
     handle_timer_notification(runtime, timer::TIMER_NOTIFICATION_IDENTIFIER_BIT);
+}
+
+#[test]
+fn render_poll_uses_earliest_alarm_and_keeps_unrelated_deadlines() {
+    let mut runtime = runtime(1000);
+    runtime.deferred_mmap.deadline = Some(20);
+    runtime.poll_objects.render_timelines = vec![
+        Timeline { deadline: 13 },
+        Timeline { deadline: 7 },
+        Timeline { deadline: 7 },
+    ];
+    arm_clock_timer(&mut runtime).unwrap();
+    notify(&mut runtime, 6);
+    assert_eq!(runtime.poll_objects.render_timelines.len(), 3);
+    notify(&mut runtime, 7);
+    assert_eq!(runtime.poll_objects.render_timelines.len(), 1);
+    notify(&mut runtime, 15);
+    assert!(runtime.poll_objects.render_timelines.is_empty());
+    FAKE.with_borrow(|fake| assert_eq!(fake.alarms, [Some(7), Some(13), Some(20)]));
 }
 
 #[test]

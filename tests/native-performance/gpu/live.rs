@@ -32,7 +32,7 @@ impl Engine for Observer {
         &mut self.tables
     }
 
-    fn post(&mut self, batch: Word) -> Retirement {
+    fn post(&mut self, batch: Word, _owner: &std::rc::Rc<()>) -> Retirement {
         let start = std::time::Instant::now();
         let snapshot = self.work.take().unwrap();
         let model = self.hardware.0.borrow();
@@ -77,6 +77,9 @@ struct Session {
 
 impl Session {
     fn new() -> Self {
+        if std::env::var_os("NANAMI_CACHE_BASELINE").is_none() {
+            crate::host_cache::initialize();
+        }
         cache::HOST_FLUSH.set(std::env::var_os("NANAMI_MESA_CLFLUSH").is_some());
         let hardware = reset();
         let work = Rc::new(RefCell::new(None));

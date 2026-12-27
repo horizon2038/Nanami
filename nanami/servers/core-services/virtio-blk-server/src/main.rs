@@ -52,7 +52,6 @@ const VIRTIO_STATUS_FEATURES_OK: u8 = 8;
 const VIRTIO_STATUS_FAILED: u8 = 128;
 
 const QUEUE_INDEX: u16 = 0;
-const VIRTIO_QUEUE_ALIGN: usize = 4096;
 const DESC_F_NEXT: u16 = 1;
 const DESC_F_WRITE: u16 = 2;
 
@@ -75,22 +74,6 @@ struct VirtioPciDevice {
     io_base: u16,
     irq_line: u8,
     irq_pin: u8,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct VirtqDesc {
-    addr: u64,
-    len: u32,
-    flags: u16,
-    next: u16,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct VirtqUsedElem {
-    id: u32,
-    len: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -119,6 +102,7 @@ struct BlockRuntime {
     irq_wait_enabled: bool,
     queue_size: u16,
     used_idx: u16,
+    layout: DmaLayout,
     queue_vaddr: usize,
     header_vaddr: usize,
     data_vaddr: usize,
@@ -155,24 +139,6 @@ fn read_device_status(io_desc: Word, io_base: Word) -> Result<u8, RequestError> 
 
 fn write_device_status(io_desc: Word, io_base: Word, status: u8) -> Result<(), RequestError> {
     vio_write(io_desc, io_base, REG_DEVICE_STATUS, 1, status as Word)
-}
-
-fn align_up(value: usize, align: usize) -> usize {
-    (value + align - 1) & !(align - 1)
-}
-
-fn used_offset(queue_size: u16) -> usize {
-    let q = queue_size as usize;
-    let avail_bytes = 2 + 2 + q * 2 + 2;
-    align_up(
-        q * core::mem::size_of::<VirtqDesc>() + avail_bytes,
-        VIRTIO_QUEUE_ALIGN,
-    )
-}
-
-fn total_queue_bytes(queue_size: u16) -> usize {
-    let q = queue_size as usize;
-    used_offset(queue_size) + (2 + 2 + q * core::mem::size_of::<VirtqUsedElem>() + 2)
 }
 
 unsafe fn desc_ptr(base: *mut u8) -> *mut VirtqDesc {
@@ -233,9 +199,9 @@ fn submit_blk_request_dma(
         return Err(RequestError::InvalidArgument);
     }
 
-    let header_paddr = dma_paddr_base + DMA_HEADER_OFFSET;
-    let data_paddr = dma_paddr_base + DMA_DATA_OFFSET;
-    let status_paddr = dma_paddr_base + DMA_STATUS_OFFSET;
+    let header_paddr = dma_paddr_base + runtime.layout.header;
+    let data_paddr = dma_paddr_base + runtime.layout.data;
+    let status_paddr = dma_paddr_base + runtime.layout.status;
 
     unsafe {
         ptr::write(
@@ -956,15 +922,16 @@ fn init_virtio_blk_with_dma_base(
 
     vio_write(io_desc, io_base, REG_QUEUE_SELECT, 2, QUEUE_INDEX as Word)?;
     let queue_size = vio_read(io_desc, io_base, REG_QUEUE_SIZE_MAX, 2)? as u16;
-    if capacity_sectors < 2 || queue_size < 3 || total_queue_bytes(queue_size) > QUEUE_MEM_BYTES {
+    if capacity_sectors < 2 {
         return Err(RequestError::Unsupported);
     }
 
-    let (dma_paddr, dma_vaddr) = nanami_runtime::request_dma(DMA_TOTAL_BYTES)?;
+    let layout = DmaLayout::new(queue_size).ok_or(RequestError::Unsupported)?;
+    let (dma_paddr, dma_vaddr) = nanami_runtime::request_dma(layout.bytes)?;
     let dma_paddr = dma_paddr as usize;
     let dma_vaddr = dma_vaddr as usize;
     unsafe {
-        ptr::write_bytes(dma_vaddr as *mut u8, 0, DMA_TOTAL_BYTES);
+        ptr::write_bytes(dma_vaddr as *mut u8, 0, layout.bytes);
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -973,11 +940,11 @@ fn init_virtio_blk_with_dma_base(
         io_base,
         REG_QUEUE_ADDRESS,
         4,
-        ((dma_paddr + DMA_QUEUE_OFFSET) >> 12) as Word,
+        (dma_paddr >> 12) as Word,
     )?;
     #[cfg(target_arch = "aarch64")]
     {
-        let desc_address = dma_paddr + DMA_QUEUE_OFFSET;
+        let desc_address = dma_paddr;
         let driver_address = desc_address + queue_size as usize * core::mem::size_of::<VirtqDesc>();
         let device_address = desc_address + used_offset(queue_size);
         if vio_read(io_desc, io_base, REG_QUEUE_READY, 4)? != 0 {
@@ -990,8 +957,8 @@ fn init_virtio_blk_with_dma_base(
         vio_write(io_desc, io_base, REG_QUEUE_READY, 4, 1)?;
     }
     unsafe {
-        *avail_flags_ptr((dma_vaddr + DMA_QUEUE_OFFSET) as *mut u8, queue_size) = 0;
-        *used_flags_ptr((dma_vaddr + DMA_QUEUE_OFFSET) as *mut u8, queue_size) = 0;
+        *avail_flags_ptr(dma_vaddr as *mut u8, queue_size) = 0;
+        *used_flags_ptr(dma_vaddr as *mut u8, queue_size) = 0;
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -1025,10 +992,11 @@ fn init_virtio_blk_with_dma_base(
             irq_wait_enabled,
             queue_size,
             used_idx: 0,
-            queue_vaddr: dma_vaddr + DMA_QUEUE_OFFSET,
-            header_vaddr: dma_vaddr + DMA_HEADER_OFFSET,
-            data_vaddr: dma_vaddr + DMA_DATA_OFFSET,
-            status_vaddr: dma_vaddr + DMA_STATUS_OFFSET,
+            queue_vaddr: dma_vaddr,
+            header_vaddr: dma_vaddr + layout.header,
+            data_vaddr: dma_vaddr + layout.data,
+            status_vaddr: dma_vaddr + layout.status,
+            layout,
             disk_capacity_sectors: capacity_sectors,
             partition_start_sector: 0,
             partition_sectors: capacity_sectors,

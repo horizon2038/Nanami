@@ -21,6 +21,15 @@ const COMPLETE: u32 = 0x4010_4e72;
 const TRANSFER_NEXT: u32 = 0xc030_4e73;
 const NATIVE_ALIVE: u32 = 0x4e74;
 const NATIVE_RECEIVE: u32 = 0x8030_4e75;
+const BIND_DRIVER: u32 = 0x4e76;
+// NNBL v1 maps supervised renderer storage. NNSB reports whether the
+// provider also accepts writable PRIME exports and context fences.
+// Completion notifications between the supervisor and the driver are
+// private to Nanami. Do not extend the guest ABI with transport flags.
+const PARAM_SUPERVISED_BLOBS: u64 = 0x4e4e_424c;
+const PARAM_SHARED_BLOBS: u64 = 0x4e4e_5342;
+#[path = "virtgpu/driver.rs"]
+pub(super) mod driver;
 #[path = "virtgpu/linear.rs"]
 mod linear;
 #[path = "virtgpu/submission.rs"]
@@ -47,7 +56,7 @@ pub(super) fn is_request(r: &Runtime, pid: Word, ctx: &LinuxSyscallContext) -> b
                 && card(r, file.resource).is_ok_and(|device| device.render.is_some())
         });
     }
-    matches!(request as u32, REGISTER | RECEIVE | COMPLETE | TRANSFER_NEXT | NATIVE_ALIVE | NATIVE_RECEIVE)
+    matches!(request as u32, REGISTER | webgpu::REGISTER_GPU | RECEIVE | COMPLETE | TRANSFER_NEXT | NATIVE_ALIVE | NATIVE_RECEIVE | BIND_DRIVER)
         || matches!(request & 0xffff, 0x6441..=0x644b)
 }
 
@@ -65,6 +74,22 @@ fn card(r: &Runtime, id: Word) -> Result<&Device, i32> {
     }
 }
 
+/// One client ID per open file description, including dup and inherited
+/// descriptors. Report DRM engine time only from a local hardware context.
+pub(super) fn write_fdinfo(r: &Runtime, id: Word, out: &mut impl core::fmt::Write) -> Result<(), i32> {
+    use nanami_uapi::gpu::venus::render::CLIENT_USAGE;
+    let render = card(r, id)?.render.as_ref();
+    let name = if render.is_some() { "virtio_gpu" } else { "nanami" };
+    writeln!(out, "drm-driver:\t{name}\ndrm-client-id:\t{id}").map_err(|_| EIO)?;
+    let Some(render) = render else { return Ok(()) };
+    let Some(driver) = render.driver.as_ref() else { return Ok(()) };
+    if render.lost.get() || !render.broker.upgrade().is_some_and(|b| b.features & CLIENT_USAGE != 0) {
+        return Ok(());
+    }
+    let usage = driver.usage()?;
+    writeln!(out, "drm-engine-render:\t{} ns", usage.engine_ns).map_err(|_| EIO)
+}
+
 pub(super) fn registered(r: &Runtime, session: Word) -> Option<Rc<Broker>> {
     r.poll_objects.iter().find_map(|(_, object)| match object {
         Object::Drm(device) if device.session == session => device.broker.clone(),
@@ -75,12 +100,19 @@ pub(super) fn registered(r: &Runtime, session: Word) -> Option<Rc<Broker>> {
 pub(super) fn open(r: &mut Runtime, pid: Word, flags: Word) -> Result<Word, i32> {
     let session = ensure_graphics_session(r, pid)?;
     let broker = registered(r, session).ok_or(ENODEV)?;
-    if broker.queue.borrow().native.is_some() {
-        return Err(ENODEV);
-    }
+    // A native command channel is private to the launcher. If WebGPU
+    // requested a GPU, open its separate service broker instead.
+    let provider = {
+        let queue = broker.queue.borrow();
+        match queue.native.as_ref() {
+            None => Rc::downgrade(&broker),
+            Some(native) => Rc::downgrade(native.provider.as_ref().ok_or(ENODEV)?),
+        }
+    };
     let mut device = Device::new(session, false);
     device.render = Some(Box::new(Render {
-        broker: Rc::downgrade(&broker),
+        broker: provider,
+        driver: None,
         context: 0,
         rings: 0,
         resources: Default::default(),
@@ -102,22 +134,31 @@ pub(super) fn ioctl(
     let command = ctx.args[1] as u32;
     let address = ctx.args[2];
     let device = card(r, id)?;
-    if matches!(command, REGISTER | RECEIVE | COMPLETE | TRANSFER_NEXT | NATIVE_ALIVE | NATIVE_RECEIVE) {
+    if matches!(command, REGISTER | webgpu::REGISTER_GPU | RECEIVE | COMPLETE | TRANSFER_NEXT | NATIVE_ALIVE | NATIVE_RECEIVE | BIND_DRIVER) {
         if device.render.is_some() {
             return Err(EACCES);
         }
-        if command == REGISTER {
+        if matches!(command, REGISTER | webgpu::REGISTER_GPU | BIND_DRIVER) {
             if !device.master
                 || graphics_session(r, device.session)?.root_pid != pid
                 || registered(r, device.session).is_some()
             {
                 return Err(EACCES);
             }
+            if command == BIND_DRIVER {
+                if address != 0 { return Err(EINVAL); }
+                let provider = driver::provider(r, device.session)?;
+                let device = r.poll_objects.drm_mut(id).ok_or(EBADF)?;
+                device.broker = Some(provider);
+                device.master = false;
+                return Ok(Some(0));
+            }
             let mut info = [0; 16];
             copyin_bytes(r, pid, address, &mut info)?;
             let size = word(&info, 8) as Word;
             let abi = word(&info, 0);
             let webgpu_worker = abi == webgpu::WORKER_ABI;
+            if command == webgpu::REGISTER_GPU && !webgpu_worker { return Err(EINVAL); }
             let caps = if webgpu_worker {
                 // A WebGPU worker is private to its launcher. It exports
                 // no VirtGPU capabilities and accepts no Venus commands.
@@ -146,24 +187,30 @@ pub(super) fn ioctl(
                 let mut fd = [0; 4];
                 copyin_bytes(r, pid, fd_at, &mut fd)?;
                 queue.next_resource = nanami_uapi::alter::venus::RESOURCE;
-                queue.native = Some(native::register(
+                let mut native = native::register(
                     r,
                     id,
                     pid,
                     u32::from_le_bytes(fd) as Word,
                     webgpu_worker,
-                )?);
+                )?;
+                if command == webgpu::REGISTER_GPU {
+                    native.provider = Some(driver::provider(r, native.session)?);
+                }
+                queue.native = Some(native);
             }
             let device = r.poll_objects.drm_mut(id).ok_or(EBADF)?;
             device.broker = Some(Rc::new(Broker {
                 caps,
                 abi,
                 version: word(&info, 4),
+                features: 0,
                 queue: core::cell::RefCell::new(queue),
             }));
             device.master = false;
         } else {
             let broker = device.broker.clone().ok_or(EACCES)?;
+            if broker.abi == DRIVER_ABI { return Err(EACCES); }
             if command == NATIVE_RECEIVE {
                 let queue = broker.queue.borrow();
                 let native = queue.native.as_ref().ok_or(EACCES)?;
@@ -223,6 +270,11 @@ pub(super) fn ioctl(
                 1..=4 | 6 => 1,
                 5 | 8 | 9 => 0,
                 7 => 1 << VENUS,
+                PARAM_SUPERVISED_BLOBS if broker.abi == DRIVER_ABI => 1,
+                PARAM_SHARED_BLOBS if broker.abi == DRIVER_ABI => {
+                    use nanami_uapi::gpu::venus::render::{CONTEXT_FENCES, SHARED_BLOBS};
+                    (broker.features & (SHARED_BLOBS | CONTEXT_FENCES)) as u32
+                }
                 _ => return Err(EINVAL),
             };
             copyout_owned(r, pid, wide(&data, 8) as Word, &value.to_le_bytes())?;
@@ -283,7 +335,7 @@ pub(super) fn ioctl(
             let token = u64::from(handle) * LINUX_PAGE_SIZE as u64;
             copyout_owned(r, pid, address, &token.to_le_bytes())?;
         }
-        0x44 | 0x46 | 0x47 if !matches!(broker.abi, LINEAR_ABI | EXCHANGE_ABI) => return Err(ENOTTY),
+        0x44 | 0x46 | 0x47 if !matches!(broker.abi, LINEAR_ABI | EXCHANGE_ABI | DRIVER_ABI) => return Err(ENOTTY),
         0x44 => {
             let header = linear::create(&broker, render, &data)?;
             return enqueue(r, pid, ctx, id, &broker, header, Vec::new(), Submission::default());
@@ -311,7 +363,7 @@ pub(super) fn ioctl(
             copyout_owned(r, pid, address, &data[..16])?;
         }
         0x2e => {
-            if broker.abi < IMPORT_ABI {
+            if !broker.imports() {
                 return Err(EACCES);
             }
             if word(&data, 4) != 0 {
@@ -431,6 +483,15 @@ fn enqueue(
     mut submission: Submission,
 ) -> Result<Option<Word>, i32> {
     let lost = card(r, id)?.render.as_ref().ok_or(ENODEV)?.lost.clone();
+    if broker.abi == DRIVER_ABI && matches!(header.op, OPEN | BLOB | LINEAR | IMPORT)
+        && !broker.queue.borrow().jobs.iter().any(|j| j.header.context == header.context) {
+        let pending = Pending {
+            broker: Rc::downgrade(broker), token: 0, pid, output: ctx.args[2], import: submission.import,
+            status: Cell::new(None),
+        };
+        driver::control(r, broker, header, &pending)?;
+        return Ok(Some(0));
+    }
     {
         let mut queue = broker.queue.borrow_mut();
         if !queue.has_capacity() {
@@ -516,10 +577,14 @@ fn enqueue(
     queue.jobs.push_back(Job {
         header,
         command,
+        pins: submission.pins,
         waits: submission.waits,
         completion: Some(completion),
     });
-    if idle && queue.ready_index().is_some() {
+    if broker.abi == DRIVER_ABI {
+        drop(queue);
+        driver::progress(r, broker);
+    } else if idle && queue.ready_index().is_some() {
         r.readiness_changes |= READY_OBJECT;
     }
     Ok(result)
@@ -611,7 +676,7 @@ fn complete(r: &mut Runtime, pid: Word, address: Word, broker: &Rc<Broker>) -> R
     } else if matches!(header.op, SUBMIT | TO_HOST | FROM_HOST) {
         Ok(())
     } else if let Some(pending) = completion.pending.as_ref().and_then(|p| p.upgrade()) {
-        install(r, pid, broker, header, word(&data, 12) as Word, &pending)
+        install(r, broker, header, Backing::Worker(pid, word(&data, 12) as Word), &pending)
     } else {
         Err(ESRCH)
     };
@@ -637,7 +702,8 @@ fn finish_job(r: &mut Runtime, completion: Completion, status: i32) {
     }
     if completion.pending.is_some()
         || (completion.fence.is_some()
-            && (!r.readiness_waiters.drm_sync.is_empty() || !r.poll_objects.drm_commits.is_empty()))
+            && (!r.readiness_waiters.drm_sync.is_empty() || !r.poll_objects.drm_commits.is_empty()
+                || !r.poll_objects.render_waiters.is_empty()))
     {
         r.readiness_changes |= READY_DRM_SYNC;
     }
@@ -687,12 +753,17 @@ fn transfer_next(r: &mut Runtime, pid: Word, address: Word, broker: &Broker) -> 
     Ok(1)
 }
 
+enum Backing {
+    Worker(Word, Word),
+    Driver(DmaBuf),
+    Attachment(Rc<dyn Lease>),
+}
+
 fn install(
     r: &mut Runtime,
-    pid: Word,
     broker: &Rc<Broker>,
     header: Header,
-    fd: Word,
+    backing: Backing,
     pending: &Pending,
 ) -> Result<(), i32> {
     let id = header.context as Word;
@@ -713,18 +784,28 @@ fn install(
         render.rings = header.flags;
         return Ok(());
     }
+    let mut attachment = None;
     let view = if header.op == IMPORT {
         let view = pending.import.ok_or(EINVAL)?;
         // Multiple callers can race an import on the same file description.
         if let Some(handle) = imported_handle(device, view) {
             copyout_owned(r, pending.pid, pending.output, &handle.to_le_bytes())?;
-            broker.queue.borrow_mut().retire(UNREF, header.context, header.resource);
-            r.readiness_changes |= READY_OBJECT;
+            if matches!(backing, Backing::Worker(..)) {
+                broker.queue.borrow_mut().retire(UNREF, header.context, header.resource);
+                r.readiness_changes |= READY_OBJECT;
+            }
             return Ok(());
+        }
+        if let Backing::Attachment(lease) = backing {
+            attachment = Some(lease);
         }
         view
     } else {
-        exported_view(r, pid, fd, header.bytes)?
+        match backing {
+            Backing::Worker(pid, fd) => exported_view(r, pid, fd, header.bytes)?,
+            Backing::Driver(view) => view,
+            Backing::Attachment(_) => return Err(EINVAL),
+        }
     };
     if render.resources.len() >= MAX_RESOURCES {
         return Err(ENOSPC);
@@ -752,7 +833,7 @@ fn install(
         pitch: header.ring,
         cpp: header.flags,
     });
-    render.resources.insert(handle, Resource { id: header.resource, linear });
+    render.resources.insert(handle, Resource { id: header.resource, linear, attachment });
     device.next_handle = next;
     device.buffers.insert(handle, Buffer { view, open: true });
     Ok(())

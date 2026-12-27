@@ -254,6 +254,26 @@ fn find_table(
     Ok(None)
 }
 
+/// Copy the variable-length entries of a checksum-validated ACPI DMAR.
+/// The PCI service interprets their scopes using its own bus inventory.
+pub fn dma_remapping_entries(rsdp: Word) -> Result<Vec<u8>, RequestError> {
+    const HEADER: usize = 48;
+    let mut mapper = AcpiMapper::new();
+    let Some(table) = find_table(&mut mapper, rsdp, b"DMAR")? else {
+        return Ok(Vec::new());
+    };
+    let bytes = mapper.sdt_length(table, b"DMAR")?
+        .checked_sub(HEADER).ok_or(RequestError::Protocol)?;
+    if bytes == 0 {
+        return Err(RequestError::Protocol);
+    }
+    let mut entries = Vec::new();
+    entries.try_reserve_exact(bytes).map_err(|_| RequestError::Unsupported)?;
+    entries.resize(bytes, 0);
+    mapper.read_bytes(table.checked_add(HEADER).ok_or(RequestError::Protocol)?, &mut entries)?;
+    Ok(entries)
+}
+
 pub fn find_hpet_mmio_base(rsdp: Word) -> Result<Option<Word>, RequestError> {
     let mut mapper = AcpiMapper::new();
     find_table(&mut mapper, rsdp, b"HPET")?

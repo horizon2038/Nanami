@@ -1,12 +1,116 @@
-//! The Venus worker can attach linear host storage to a resource ID.
-//! Non-blob GEM maps the separate guest backing. Transfer boxes move
-//! bytes between these two stores without a supervisor-side staging copy.
+//! Legacy VirtGPU linear resources. GEM maps independent guest backing.
+//! Transfer boxes move bytes directly between it and the attached Venus
+//! storage. Both stores can be non-contiguous.
 use super::*;
+use core::sync::atomic::{fence, Ordering};
 
 const PIPE_BUFFER: u32 = 0;
 const PIPE_TEXTURE_2D: u32 = 2;
 const R8_UNORM: u32 = 64;
 const Y_0_TOP: u32 = 1;
+
+struct Storage {
+    resource: Box<dyn Lease>,
+    host: Vec<Word>,
+    guest: Vec<Word>,
+    bytes: Word,
+}
+
+/// A zero blob ID requests fresh, mappable storage attached to this
+/// renderer context. Only the guest store is eligible for GEM mmap.
+pub(super) fn allocate(
+    r: &Runtime, driver: &dyn Renderer, bytes: Word,
+) -> Result<(Box<dyn Lease>, Vec<Word>), i32> {
+    if bytes == 0 || bytes > MAX_BYTES || bytes % LINUX_PAGE_SIZE != 0 {
+        return Err(EINVAL);
+    }
+    let count = bytes / LINUX_PAGE_SIZE;
+    let mut pages = Vec::new();
+    pages.try_reserve_exact(count).map_err(|_| ENOMEM)?;
+    let mut guest = Vec::new();
+    guest.try_reserve_exact(count).map_err(|_| ENOMEM)?;
+    let flags = nanami_uapi::gpu::venus::render::MAPPABLE as u32;
+    let (resource, host) = driver.blob(0, bytes, flags)?;
+    if host.len() != count || resource.resource() == 0 {
+        return Err(EIO);
+    }
+    let mut storage = Box::new(Storage { resource, host, guest, bytes });
+    // SHARE and partial munmap refer to exact Alpha allocations. Create
+    // independent page owners through the same batch factory as memfd.
+    let mut batch = [0; nanami_uapi::os::OS_MEMORY_PAGES_MAX];
+    while storage.guest.len() < count {
+        let n = (count - storage.guest.len()).min(batch.len());
+        if n > 1 && r.create_memfd_pages(&mut batch[..n]).map_err(map_request_error)? {
+            storage.guest.extend_from_slice(&batch[..n]);
+        } else {
+            for _ in 0..n {
+                let page = nanami_runtime::request_memory_create(LINUX_PAGE_SIZE)
+                    .map_err(map_request_error)?;
+                if page == 0 || page.checked_add(LINUX_PAGE_SIZE).is_none() {
+                    return Err(EIO);
+                }
+                storage.guest.push(page);
+            }
+        }
+    }
+    pages.extend_from_slice(&storage.guest);
+    Ok((storage, pages))
+}
+
+impl Drop for Storage {
+    fn drop(&mut self) {
+        // Poll objects and pending jobs retain the same lease. Only the
+        // driver owns the host pages. Never free them as memfd RAM.
+        for &page in &self.guest {
+            let _ = nanami_runtime::request_mapping_release(page, LINUX_PAGE_SIZE);
+        }
+    }
+}
+
+impl Lease for Storage {
+    fn resource(&self) -> u32 {
+        self.resource.resource()
+    }
+
+    fn transfer(&self, header: Header) -> Result<(), i32> {
+        let guest = header.blob as u32 as Word;
+        let host = (header.blob >> 32) as Word;
+        let pitch = header.ring as Word;
+        let line = header.bytes as u32 as Word;
+        let rows = (header.bytes >> 32) as Word;
+        let limit = self.bytes.checked_sub(guest.max(host)).ok_or(EINVAL)?;
+        if !matches!(header.op, TO_HOST | FROM_HOST) || header.resource != self.resource()
+            || line == 0 || line > pitch || rows == 0 || line > limit
+            || rows - 1 > (limit - line) / pitch
+        {
+            return Err(EINVAL);
+        }
+        fence(Ordering::Acquire);
+        let (rows, line) = if pitch == line { (1, rows * line) } else { (rows, line) };
+        for row in 0..rows {
+            let mut copied = 0;
+            while copied < line {
+                let offset = row * pitch + copied;
+                let local = (guest + offset) % LINUX_PAGE_SIZE;
+                let a = self.guest[(guest + offset) / LINUX_PAGE_SIZE] + local;
+                let index = (host + offset) / LINUX_PAGE_SIZE;
+                let within = (host + offset) % LINUX_PAGE_SIZE;
+                let b = self.host[index] + within;
+                let chunk = (line - copied).min(LINUX_PAGE_SIZE - within.max(local));
+                let (src, dst) = if header.op == TO_HOST { (a, b) } else { (b, a) };
+                // SAFETY: the service validates the returned page list.
+                // The independent guest allocation is retained in this
+                // lease and the checked row ranges bound both addresses.
+                unsafe { core::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, chunk) };
+                copied += chunk;
+            }
+        }
+        // Publish even writes to a write-combined aperture before the
+        // completion is made visible to other clients.
+        fence(Ordering::SeqCst);
+        Ok(())
+    }
+}
 
 pub(super) fn create(broker: &Broker, render: &Render, data: &[u8]) -> Result<Header, i32> {
     let target = word(data, 0);

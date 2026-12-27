@@ -120,11 +120,28 @@ VirtIO scanout nor the Venus driver ID establishes hardware acceleration.
 
 ## DRM synchronization
 
-Compile the Linux syncobj test before creating the root image.
+Compile the Linux syncobj test before creating the root image. Use
+headers with `drm_syncobj_handle.point` and the timeline import and
+export flags. With a libdrm 2.4.131 source tree, for example, pass
+`-I"$libdrm/include"` if the system headers are older.
 
 ```sh
 cc -std=c11 -Wall -Wextra -Werror -O2 tests/graphics/syncobj.c -o out/lvp-root/bin/sync-check
 ```
+
+Run `--venus-service --venus-drm blob` to measure the time to create,
+map, unmap and close a mappable HOST3D blob at five sizes from 4 KiB to
+8 MiB, three cycles each. The first word of every page is written and
+checked between mapping and unmapping. The timed intervals exclude
+these accesses. This exercises memory management without GPU work.
+
+Run `--venus-service --venus-drm record --venus-cpu-wsi` to submit
+a fill and data updates of up to 256 KiB with the patched guest ICD.
+Each pass checks every updated word and a trailing marker after a
+host barrier, queue submit and idle wait. The marker must survive
+promotion to shared storage. The same workload runs on Linux with
+`vk-check intel record` and `vk-check lvp record` using the
+corresponding driver. See the [measurements](../../docs/gpu-linux-kvm.md#recording-and-resetting-command-buffers).
 
 Run it with a 640×480 graphics session.
 
@@ -217,6 +234,25 @@ waiting for the fence or destroying Vulkan objects. The parent checks
 that exit, starts a replacement in the same session and runs all four
 passes against the surviving device. The guest harness checks four
 distinct process leaders and their expected statuses.
+
+## Comparing Zink window systems
+
+Build with `sh tests/graphics/build-zink.sh out/graphics` using the X11,
+GLX and EGL development headers. On Linux, `gl-check intel glx` needs
+GLX 1.3 and a direct GLX context supporting the OpenGL 3.3 core profile.
+The term direct here describes the GLX protocol. It says nothing about
+the physical location of the GPU. Compare with `gl-check intel x11` for
+an EGL window and `gl-check intel` for surfaceless EGL. Use `venus-intel`
+for the selected Venus ICD in Debian or `lvp` for CPU-only Mesa.
+
+Both window paths draw the same triangle, read the framebuffer and
+swap 64 times after warmup. Set `NANAMI_CHECK_X11=1` to require actual
+X11 window pixels. Keep the window visible. Check DRM progress separately
+with `NANAMI_CHECK_ENGINE=local` when using the same machine's GPU.
+For a Linux control without a DRI3 display, such as Xvfb, select
+`MESA_VK_WSI_DEBUG=sw` explicitly to measure GPU rendering with a
+CPU copy for presentation. Classify it as such. A renderer string
+alone can survive a failed swap.
 
 ## Comparing Zink readback paths
 
@@ -614,14 +650,33 @@ checks and unmapping.
 
 Use the optional native build described above and stage webgpu-worker
 from the same build as webgpu-check. The dedicated worker requires
-the direct Vulkan ICD, libgcc_s and glibc in the Alter/Linux root.
-The test explicitly selects Lavapipe.
+libgcc_s, glibc and a Vulkan ICD in the Alter/Linux root. The default
+uses Lavapipe.
 
 ```sh
 install -m755 thirdparty/webgpu/target/release/webgpu-worker "$root/bin/"
 for smp in 1 4; do
   python3 tests/alter-linux/qemu-smoke.py --image "$image" --accel kvm \
     --gpu virtio --expect-display-transactions --smp "$smp" --native-webgpu
+done
+```
+
+For hardware, use the [Intel KVM setup](../../docs/gpu-linux-kvm.md)
+with the guest VirtIO Vulkan ICD, the updated alter-virtgpu.sh, a
+Venus-capable QEMU and a hardware render node. Run both the Linux client
+and the native client on the same image. A software worker can be tested
+on this desktop by changing `intel` after `--expect-native-driver` to
+`lavapipe`. Honoka has its own independent GPU client.
+
+```sh
+for smp in 1 4; do
+  webgpu_test() {
+    python3 tests/alter-linux/qemu-smoke.py --image "$image" --accel kvm \
+      --gpu virtio --virtio-venus /dev/dri/renderD128 --smp "$smp" \
+      --expect-honoka-vulkan --expect-honoka-driver intel --network "$@"
+  }
+  webgpu_test --venus-drm webgpu --venus-service
+  webgpu_test --native-webgpu --expect-native-driver intel
 done
 ```
 
@@ -663,6 +718,51 @@ The harness checks pixels on Honoka and the status of the actual process.
 The fixture returns the C source line on assertion failure. Add
 --diagnostics to inspect the translated requests in serial.log.
 
+### FreeBSD Venus and Zink on an Intel host
+
+Use the same sysroot as above, including the clang resource headers and
+static libraries. The amd64 FreeBSD 14.4 base.txz used here has SHA-256
+`769f60a6eea2938ad6b7943cfbcc17dfaf7d1f7ba59a32b869a00349302df853`.
+Use the libdrm 2.4.131 and Mesa 26.0.3 .tar.xz archives. The builder
+checks both digests and applies the patches in thirdparty/venus. It needs
+Python 3.11+, Mesa's Python build dependencies, glslangValidator and
+the cross-build tools for the KMS case. Use a fresh build directory if
+the patches or sysroot change.
+
+```sh
+python3 tests/graphics/build-freebsd-venus.py "$sysroot" "$libdrm_archive" \
+  "$mesa_archive" out/freebsd-venus -j 3
+cargo xtask build --no-linux-bins --no-freebsd-bins \
+  --freebsd-bin out/freebsd-venus/thr-bsd \
+  --freebsd-bin out/freebsd-venus/vk-bsd \
+  --freebsd-bin out/freebsd-venus/gl-bsd \
+  --freebsd-bin out/freebsd-graphics/kms-bsd \
+  --rebuild-rootfs --output-image out/freebsd-venus.img
+export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/intel_icd.json
+export RENDER_SERVER_EXEC_PATH=/usr/libexec/virgl_render_server
+for smp in 1 4; do
+  for probe in vulkan zink zink-pbo; do
+    python3 tests/alter-linux/qemu-smoke.py --image out/freebsd-venus.img \
+      --accel kvm --gpu virtio --virtio-venus /dev/dri/renderD128 \
+      --smp "$smp" --timeout 85 --freebsd-venus "$probe"
+  done
+  python3 tests/alter-linux/qemu-smoke.py --image out/freebsd-venus.img \
+    --accel kvm --gpu virtio --smp "$smp" --freebsd-threads
+done
+```
+
+Adjust host paths to the Intel ICD, virgl renderer and render node.
+The tests need QEMU with Venus, host blobs, EGL headless and readable
+i915 fdinfo counters for its render processes. The Vulkan fixture uses
+FreeBSD libdrm discovery, the linked Venus ICD and the Intel triangle
+and compute verifier. The GL fixture uses the same ICD via static Zink
+and surfaceless EGL. No CPU driver is linked. The offscreen path requires
+no exported memory fd. These tests do not assert FreeBSD desktop WSI
+or direct Nanami ownership of the physical GPU. To measure Honoka
+separately, build the [native codec](../../thirdparty/venus/README.md#native-nanami-transport),
+set `NANAMI_HONOKA_VULKAN_DRIVER=gpu-service` at OS build time and
+add `--expect-honoka-vulkan --expect-honoka-driver intel` to the Venus runs.
+
 ## Timeline semaphore and transfer measurements
 
 Run `vk-check lvp timeline` on Linux. In a staged graphics guest
@@ -673,6 +773,33 @@ direction and checks all transferred bytes. Compare depths 1 and 4
 on the same backend. A slot is 256 KiB. There is one queue submit per
 slot and one completion wait per group. Lavapipe device-local memory
 resides in host RAM.
+
+Use `vk-check intel transfer`, `vk-check lvp transfer` or `--venus-drm transfer`
+to keep depth and the number of signals fixed at four per wait. Pass
+one or four submit records to each `vkQueueSubmit` call in the order
+1, 4, 4, 1. The `*-submit-ns` fields are the time spent inside these
+calls and are included in the direction totals. Subtract to estimate
+the remaining wait time. Both modes exclude command recording, warmup,
+host initialization and comparison. The rates describe checked Vulkan
+buffer copies, including synchronization. No PCIe traffic is implied.
+`Effective MiB/s` divides 16 MiB by each direction's total time in
+seconds. Invalid or unmeasurable intervals fail the test. On Linux use
+`NANAMI_CHECK_ENGINE=local` with `intel` or direct `venus-intel` to
+require a positive render engine delta on the same DRM client. The
+samples are taken after the first warmup and after the final pass,
+outside the copy timers. With a forwarded device use `forwarded` for
+the absence of local time and verify the host separately. The Debian
+`nanami-gpu-check --transfer` option runs both tests. Its `--timeline`
+option runs the independent future-signal test below.
+
+Use `vk-check intel future`, `vk-check lvp future` or `--venus-drm future`
+for a separate dependency check. Each of 65 submissions, including
+warmup, waits on a future timeline value above 2³³. Both an immediate
+fence query and a zero-timeout wait must find the fence pending.
+The submitting thread then advances the timeline. The test checks the
+fence, the exact 64-bit counter and the draw and compute pixels. Require
+`PASS wait before signal points=65 final=8589934657` and 64 measured
+frames. Submission time here includes the first two queries and signal.
 
 ## Intel topology interoperability
 
@@ -773,6 +900,38 @@ the received sync_file, import it temporarily and wait on it in their
 next reader submit. The reported pending count excludes descriptors
 already signaled at receipt.
 
+For queue and process-lifetime checks on the supervised render endpoint
+use `vk-check venus-intel external-queue`. It tests coherent CPU access
+through the shared DMA-BUF, a pending fence exported before a CPU signal,
+binary semaphore imports, payload reuse and the resetting of the source
+fence. This mode does not write the buffer on the GPU. Use
+`external-sync` and `external-fence` to verify synchronized GPU writes.
+The Debian command `nanami-gpu-check --sync` runs all three. On a
+renderer with context fences, `--interactive-sync` adds these checks to
+the interactive Negoto test. The two pairs doing GPU writes require
+four additional host render clients. The queue-only test does not count
+towards that requirement.
+
+The private Intel console observer also runs `external-abandon`. The
+importing child exits with a pending fence and no way to signal its
+timeline. The parent must see an error on that fence and retain a
+working queue. Run this case only with the synchronous resident provider.
+It requires cancellation of software dependencies on last close.
+
+Add `--venus-profile` to `--venus-service --venus-drm external`,
+`external-sync` or `external-fence` to time the two peers. For a direct
+invocation, use `NANAMI_VENUS_PROFILE=1 vk-check venus-intel external-sync`.
+The client reports means for 16 reads and 16 writes in each process.
+It prints the memory type and flags, command recording intervals and
+the CPU time spent checking every word after each read. Each interval
+uses elapsed time, including any time the process was descheduled.
+Acquisition includes blocking on the other process. For semaphores,
+publication measures the export call and send measures the descriptor
+transfer. For pending fences, publication includes the gated submit,
+export, transfer, peer acknowledgement and host signal. Avoid adding
+overlapping reader and writer times. Keep a second, unprofiled run to
+check the overall round trip.
+
 ## Reusing an Xorg pixmap across Vulkan frames
 
 Stage the DRI3 module and configuration as above. Use the stock Venus
@@ -817,8 +976,53 @@ via sync_file, poll and a zero-timeout Vulkan wait on a
 Only then can the writer signal the timeline. The reader requires
 poll wakeup, a completed sync_file and Vulkan fence and the expected
 contents of all 256 KiB. Each endpoint must report 16 pending imports.
-The upstream virglrenderer 1.2.0 and Lavapipe combination timed out
-without the pending fence reset patch.
+Both virglrenderer 1.2.0 with Lavapipe and 1.3.0 with host Intel ANV
+timed out without the [pending fence reset patch](../../thirdparty/venus/README.md#exporting-pending-vulkan-fences).
+
+### VirtIO GPU service with Intel host rendering
+
+Use QEMU with context fence dispatch (tested with 11.1.4), enable
+`NANAMI_VIRTIO_CONTEXT_FENCES=1` at image build time, and use a
+Venus-capable host with the pinned render server above. The server
+executable below runs on the Linux host. The guest image needs
+`nanami-gpu`, the graphics checks and a Venus ICD. For the Honoka
+checks also build with `NANAMI_HONOKA_VULKAN_DRIVER=gpu-service`.
+
+```sh
+export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/intel_icd.json
+export RENDER_SERVER_EXEC_PATH="$PWD/out/renderer/build/server/virgl_render_server"
+for cpu in 1 4; do
+  for test in external external-sync external-fence; do
+    python3 tests/alter-linux/qemu-smoke.py --image "$image" --accel kvm \
+      --gpu virtio --smp "$cpu" --storage virtio --network --timeout 150 \
+      --virtio-venus /dev/dri/renderD128 --venus-service --venus-drm "$test" \
+      --expect-virtio-msix --expect-display-transactions \
+      --expect-honoka-vulkan --expect-honoka-driver intel --host-resources
+  done
+done
+```
+
+Repeat with `--venus-cpu-wsi` to select the supervised ICD if installed.
+Use `--diagnostics` only for investigation. It traces system calls,
+queue submissions and fence responses and changes latency. The
+[results](../../docs/gpu-linux-kvm.md#pending-fence-completion-and-counterexample)
+include the unmodified host renderer comparison.
+
+For the [completion latency measurement](../../docs/gpu-linux-kvm.md#interrupts-for-exported-fences),
+set `NANAMI_RENDER_DIAG=timings` when building the Alter supervisor.
+The external-fence test generates 32 pending points per boot. Check
+`alter.gpu` for samples, queries, wakes, median-ns, p95-ns and max-ns.
+A wake triggers a request for exact retirement bits. The device does
+not release memory on a notification alone. With IRQs unavailable,
+the same interface uses timer checks. Do not enable context fences
+on a host without working per-ring completion.
+
+The independent `vk-check venus-intel external-map` checks both CPU
+mappings of a Vulkan DMA-BUF through SCM_RIGHTS. It checks the import
+again after the exporter frees its allocation. It performs no GPU
+writes and cannot establish hardware acceleration.
+
+### Inspecting i915 requests
 
 To check i915 request fields, sync objects and batch bytes, build the
 additional host observer in the trusted Mesa 26.0.3 tools build. Use
@@ -938,7 +1142,33 @@ python3 tests/alter-linux/qemu-smoke.py --image "$image" --accel kvm \
 Repeat with one vCPU. For the CPU compositor control, build without
 `NANAMI_HONOKA_VULKAN_ICD` and omit `--expect-honoka-vulkan`.
 
+### Independent cursor plane
+
+Run the Alter/Linux smoke test with `--gpu virtio --expect-display-transactions
+--expect-display-cursor`. Repeat with and without MSI-X and with the
+VirtIO Venus device. The harness inspects the separate VNC AlphaCursor
+rectangle and QEMU's cursor queue trace. A software pointer in the primary
+frame cannot satisfy those assertions. The optional cursor feature also
+has host tests under `gpu`, `honoka-motion`, `virtio-gpu` and `intel-graphics`.
+
+### Display service round trips
+
+Run `nanami-info display --bench` at a native prompt or pass
+`--display-bench 7` to `tests/alter-linux/qemu-smoke.py` with a current
+image. The harness waits for the shell between independent launches.
+Each `display.bench` record follows successful offscreen buffer release.
+It reports the clock source and nanoseconds per GET_INFO, 1 ms shared
+timer wait and 1 ms private timer wait. Each mean covers 16 operations
+following a warmup. Keep local clock results separate from timer RPCs.
+Compare the median of the means on an idle host with SMP 1 and 4.
+GET_INFO measures a minimal display RPC. A hardware latch check also
+needs device access and might require additional timer waits.
+
 ### Physical frame counter
+
+On Intel, `nanami-info display` reports measured refresh when the initial
+live pipe sample was consistent. Compare this with the display's own
+timing diagnostics. An omitted line indicates an unknown rate.
 
 On a machine using the native Intel driver, run `nanami-info display
 --vblank`. The command observes progress for one initial partial period
@@ -1011,3 +1241,74 @@ assignments. Follow with `--native-vulkan` in place of the resource
 options on both builds, reverse the order and repeat. The switch
 also affects other user processes and VM workers. Use it for diagnosis
 only and unset it when building the normal release.
+
+## Device timestamps and local engine time
+
+`vk-check intel timestamp` and `vk-check lvp timestamp` run the same
+offscreen triangle, copy and compute workload on separate ICDs.
+In Alter/Linux use `--venus-drm timestamp` with the appropriate
+provider. Both commands check pixels, the availability of two 64-bit
+timestamps and a positive delta every frame including warmup.
+The result contains the queue's valid bit count, period and 64
+measured intervals. Subtract modulo the valid bits. Reject ambiguous
+intervals of at least half the counter range. The interval starts at
+top of pipe and ends at bottom of pipe before the query copy.
+The device can be descheduled during this interval. The query results
+and pixels share one host-coherent readback and one fence.
+
+On Linux set `NANAMI_CHECK_ENGINE=local` to require positive render time
+on the same DRM client across measured frames. This works with both
+`vk-check intel` and `gl-check intel` on i915, and with
+`vk-check venus-intel` and `gl-check venus-intel` on Nanami's direct
+provider. `NANAMI_CHECK_ENGINE=forwarded` requires the DRM description
+to be present without local engine time. Verify host counters separately.
+Timestamp availability alone cannot distinguish software, forwarded and
+local GPU rendering.
+
+## Linux Vulkan validation
+
+With the Khronos validation layer installed or available via
+`VK_LAYER_PATH`, run the controls outside benchmark intervals.
+
+```sh
+tests/graphics/build.sh "$dir"
+tests/graphics/validate-linux.sh "$dir/vk-check" lvp /usr/share/vulkan/icd.d/lvp_icd.json
+tests/graphics/validate-linux.sh "$dir/vk-check" intel /usr/share/vulkan/icd.d/intel_icd.json
+```
+
+The script requires both loader insertion and the validation layer's
+startup report listing synchronization validation under Current Enables.
+It rejects warnings and errors even if the program exits successfully.
+The Intel tests require local i915
+render time, except CPU mapping and queue-only checks. For
+`external`, `external-sync` and `external-fence`, set
+`NANAMI_CHECK_ENGINE=local` or `forwarded` to check the exporter and
+importer independently. Both measurements exclude initialization and
+both samples are outside the round-trip interval. Do not request engine
+timing for `external-map`, `external-queue` or `external-abandon`.
+
+Native Intel can defer kernel submission until the wait point is
+available. The Linux Intel fence control therefore uses a
+[host event](https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdWaitEvents.html)
+before the transfer. A thread waits for peer acknowledgment and releases
+the event even on timeout. Failure to acknowledge within 250 ms fails
+the control. Venus tests retain the host-controlled timeline wait at
+queue submission. Both require an unsignaled sync file at the reader,
+then Vulkan and Linux completion. Only the Venus path tests export
+ahead of a pending timeline point and abandonment before submission.
+Keep timing results from these two fence protocols separate.
+
+### Host validation with a Venus guest
+
+Pass `--validate-venus` alongside `--virtio-venus /dev/dri/renderD128`
+to either the Alter/Linux or Negoto QEMU runner. Point `VK_LAYER_PATH`
+and the library search path at the host Khronos validation layer when
+using a private install. Each instance must report active synchronization
+validation. The check compares the count with Vulkan loader insertions
+in `qemu.log`, drains the child processes through one FIFO, and rejects
+errors or warnings in `validation.log`, including on a successful guest
+exit. Keep this opt-in run separate from performance measurements.
+
+The check covers the Vulkan calls made by the host renderer. It does
+not establish direct Intel execution by Nanami or validate unexecuted
+commands on the private ICDs.

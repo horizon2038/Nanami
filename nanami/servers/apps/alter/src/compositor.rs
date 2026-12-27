@@ -1,5 +1,5 @@
-//! Dedicated native Vulkan client spawned by Honoka. Its renderer is a
-//! private Linux graphics session. No window or display resources are opened.
+//! Dedicated native Vulkan client spawned by Honoka. Select either the
+//! GPU service or a private Linux session. No window or display is opened.
 use super::{connect_timer_service, AlterClient};
 use core::{ffi::c_void, sync::atomic::Ordering};
 use nanami_client::{
@@ -33,8 +33,46 @@ extern "C" {
     ) -> i32;
 }
 
+struct Setup<'a> {
+    timer: Word,
+    driver: Option<&'a nanami_venus::DriverSession>,
+    info: nanami_venus::device::DeviceInfo,
+}
+
+unsafe fn serve_device(connection: *mut c_void, resource: u32, mut options: Setup<'_>) -> i32 {
+    nn_venus_run(
+        connection,
+        resource,
+        wire::BYTES as u64,
+        setup,
+        (&raw mut options).cast(),
+    )
+}
+
+pub(super) fn run_driver() -> Result<(), RequestError> {
+    let timer = connect_timer_service().ok_or(RequestError::Transport)?;
+    unsafe {
+        nanami_venus::with_driver(
+            super::SLOT_ALTER_SERVICE,
+            timer,
+            |connection, resource, driver| {
+                serve_device(
+                    connection,
+                    resource,
+                    Setup {
+                        timer,
+                        driver: Some(driver),
+                        info: Default::default(),
+                    },
+                )
+            },
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn run(launcher: &AlterClient, pid: Word) -> Result<(), RequestError> {
-    let mut timer = connect_timer_service().ok_or(RequestError::Transport)?;
+    let timer = connect_timer_service().ok_or(RequestError::Transport)?;
     let control = nanami_venus::Launcher {
         port: launcher.port,
         shm: launcher.shm,
@@ -42,28 +80,30 @@ pub(super) fn run(launcher: &AlterClient, pid: Word) -> Result<(), RequestError>
     };
     unsafe {
         nanami_venus::with_worker(&control, pid, timer, 30_000, |connection, resource| {
-            nn_venus_run(
+            serve_device(
                 connection,
                 resource,
-                wire::BYTES as u64,
-                setup,
-                (&raw mut timer).cast(),
+                Setup {
+                    timer,
+                    driver: None,
+                    info: Default::default(),
+                },
             )
         })?;
     }
     Ok(())
 }
 
-unsafe extern "C" fn setup(device: *mut c_void, timer: *mut c_void) -> i32 {
+unsafe extern "C" fn setup(device: *mut c_void, options: *mut c_void) -> i32 {
     let Some(info) = nn_venus_device_info(device).as_ref() else {
         return 1;
     };
-    rt::println!("[honoka.venus] Vulkan {}", info);
-    nn_venus_with_compositor(device, serve, timer)
+    (*options.cast::<Setup<'_>>()).info = *info;
+    nn_venus_with_compositor(device, serve, options)
 }
 
-unsafe extern "C" fn serve(compositor: *mut c_void, timer: *mut c_void) -> i32 {
-    match attach(compositor, *timer.cast::<Word>()) {
+unsafe extern "C" fn serve(compositor: *mut c_void, options: *mut c_void) -> i32 {
+    match attach(compositor, &*options.cast::<Setup<'_>>()) {
         Ok(()) => 0,
         Err(error) => {
             rt::println!("[honoka.venus] service failed {}", error);
@@ -72,7 +112,7 @@ unsafe extern "C" fn serve(compositor: *mut c_void, timer: *mut c_void) -> i32 {
     }
 }
 
-fn attach(compositor: *mut c_void, timer: Word) -> Result<(), RequestError> {
+fn attach(compositor: *mut c_void, options: &Setup<'_>) -> Result<(), RequestError> {
     let owner = registry::connect_honoka_service_with_pid(HONOKA)?;
     rt::request_notification_port_create(
         wire::REQUEST_SLOT,
@@ -97,40 +137,59 @@ fn attach(compositor: *mut c_void, timer: Word) -> Result<(), RequestError> {
         return Err(RequestError::Protocol);
     }
     let result = unsafe {
-        register(compositor, owner, address)
-            .and_then(|()| process(compositor, timer, owner, address))
+        (&*(address as *const wire::Mailbox)).publish_renderer(options.info);
+        register(compositor, owner, address, options.driver).and_then(|()| {
+            process(
+                compositor,
+                options.timer,
+                owner,
+                address,
+                options.driver.is_none(),
+            )
+        })
     };
     let release = rt::request_mapping_release(address, size);
     result?;
     release
 }
 
-// Only the native launcher knows the Alpha aliases of the coherent
-// staging allocation. Publish addresses returned by Alpha, never data
-// from a guest mapping. A short registration lets Honoka release each
-// successful mapping before this process tears down its own aliases.
-unsafe fn register(compositor: *mut c_void, owner: Word, base: Word) -> Result<(), RequestError> {
-    let mailbox = &*(base as *const wire::Mailbox);
-    let mut count = 0;
-    for (index, slot) in mailbox.aliases.iter().enumerate() {
-        let local = nn_venus_compositor_page(compositor, index, wire::PIXEL_OFFSET) as Word;
-        match rt::request_mapping_share(owner, local, wire::PAGE) {
-            Ok(alias) => slot.store(alias as u64, Ordering::Release),
-            Err(error) => {
-                rt::println!("[honoka.venus] staging page={} failed {}", index, error);
-                break;
-            }
+// Linux workers share Alpha RAM aliases. GPU consumers import directly
+// from the driver after the producer has authenticated the named peer.
+unsafe fn register(
+    compositor: *mut c_void,
+    owner: Word,
+    base: Word,
+    driver: Option<&nanami_venus::DriverSession>,
+) -> Result<(), RequestError> {
+    let (count, handle) = if let Some(driver) = driver {
+        if nn_venus_compositor_page(compositor, wire::PAGES - 1, wire::PIXEL_OFFSET).is_null() {
+            return Err(RequestError::Protocol);
         }
-        count += 1;
-    }
+        (wire::PAGES, driver.grant(owner, wire::BYTES)?)
+    } else {
+        let mailbox = &*(base as *const wire::Mailbox);
+        let mut count = 0;
+        for (index, slot) in mailbox.aliases.iter().enumerate() {
+            let local = nn_venus_compositor_page(compositor, index, wire::PIXEL_OFFSET) as Word;
+            match rt::request_mapping_share(owner, local, wire::PAGE) {
+                Ok(alias) => slot.store(alias as u64, Ordering::Release),
+                Err(error) => {
+                    rt::println!("[honoka.venus] staging page={} failed {}", index, error);
+                    break;
+                }
+            }
+            count += 1;
+        }
+        (count, 0)
+    };
     let (status, pages, _) = rt::call_service_port(
         ipc::process_slot_descriptor(HONOKA),
         HONOKA_REQUEST_ATTACH_COMPOSITOR,
         wire::VERSION,
         wire::REGISTER,
         count,
-        0,
-        4,
+        handle,
+        5,
     )?;
     if status != rt::OS_RESPONSE_OK || count != wire::PAGES || pages != count {
         return Err(RequestError::Protocol);
@@ -158,6 +217,7 @@ unsafe fn process(
     timer: Word,
     owner: Word,
     base: Word,
+    worker: bool,
 ) -> Result<(), RequestError> {
     let header = &*(base as *const wire::Header);
     let mut last = 0u64;
@@ -168,7 +228,7 @@ unsafe fn process(
     // The owner check is independent of queue work. Keep it armed across
     // requests. Cancel a submission deadline only on the transition to idle.
     alarm(&mut clock, timer, wire::REQUEST_SLOT, 30)?;
-    let mut submitting = true;
+    let mut submitting = worker;
     let result = loop {
         if header.stop.load(Ordering::Acquire) != 0 {
             break Ok(());
@@ -199,8 +259,11 @@ unsafe fn process(
         {
             break Err(RequestError::Protocol);
         }
-        alarm(&mut clock, timer, venus::NOTIFICATION_SLOT, 5)?;
-        submitting = true;
+        // A direct session uses this slot for its own bounded ring waits.
+        if worker {
+            alarm(&mut clock, timer, venus::NOTIFICATION_SLOT, 5)?;
+            submitting = true;
+        }
         let mut stamps = [0; 4];
         let status = nn_venus_blend_mapped(
             compositor,
@@ -239,6 +302,8 @@ unsafe fn process(
         last = request;
     };
     let _ = timer::timer_service_set_alarm_ticks(timer, wire::REQUEST_SLOT, None);
-    alarm(&mut clock, timer, venus::NOTIFICATION_SLOT, 5)?;
+    if worker {
+        alarm(&mut clock, timer, venus::NOTIFICATION_SLOT, 5)?;
+    }
     result
 }

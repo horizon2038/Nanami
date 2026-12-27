@@ -30,6 +30,8 @@ pub const ALTER_CONTEXT_READONLY: Word = 1;
 pub const ALTER_CONTEXT_GRAPHICS: Word = 1 << 1;
 /// An additional packed FramebufferSize follows argc/envc in the launch block.
 pub const ALTER_CONTEXT_FB_SIZE: Word = 1 << 2;
+/// Access the supervised render device while keeping the caller's terminal.
+pub const ALTER_CONTEXT_RENDER_ONLY: Word = 1 << 5;
 /// Per-launch Linux execution policy. Zero is the legacy, isolated path.
 /// Both wire formats reserve bit 4. There is no guest argv or env override.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -73,8 +75,11 @@ impl ExecutionMode {
     }
 }
 
-const ALTER_CONTEXT_FLAGS: Word =
-    ALTER_CONTEXT_READONLY | ALTER_CONTEXT_GRAPHICS | ALTER_CONTEXT_FB_SIZE | ExecutionMode::UTD;
+const ALTER_CONTEXT_FLAGS: Word = ALTER_CONTEXT_READONLY
+    | ALTER_CONTEXT_GRAPHICS
+    | ALTER_CONTEXT_FB_SIZE
+    | ALTER_CONTEXT_RENDER_ONLY
+    | ExecutionMode::UTD;
 pub const ALTER_CONTEXT_ABI: Word = 1;
 pub const ALTER_CONTEXT_HEADER_BYTES: usize = 48;
 
@@ -157,6 +162,8 @@ impl<'a> ExecutionRequest<'a> {
 fn valid_flags(flags: Word) -> bool {
     flags & !ALTER_CONTEXT_FLAGS == 0
         && (flags & ALTER_CONTEXT_FB_SIZE == 0 || flags & ALTER_CONTEXT_GRAPHICS != 0)
+        && (flags & ALTER_CONTEXT_RENDER_ONLY == 0
+            || flags & (ALTER_CONTEXT_GRAPHICS | ALTER_CONTEXT_FB_SIZE) == ALTER_CONTEXT_GRAPHICS)
 }
 
 #[cfg(test)]
@@ -226,6 +233,16 @@ mod tests {
         assert!(ExecutionRequest::decode(&bytes[..len]).is_none());
         bytes[8] = (ALTER_CONTEXT_GRAPHICS | (1 << 3)) as u8;
         assert!(ExecutionRequest::decode(&bytes[..len]).is_none());
+        for flags in [ALTER_CONTEXT_RENDER_ONLY,
+            ALTER_CONTEXT_GRAPHICS | ALTER_CONTEXT_RENDER_ONLY | ALTER_CONTEXT_FB_SIZE] {
+            request.flags = flags;
+            assert!(request.encode(&mut bytes).is_none());
+            bytes[8] = flags as u8;
+            assert!(ExecutionRequest::decode(&bytes[..len]).is_none());
+        }
+        request.flags = ALTER_CONTEXT_GRAPHICS | ALTER_CONTEXT_RENDER_ONLY;
+        let len = request.encode(&mut bytes).unwrap();
+        assert_eq!(ExecutionRequest::decode(&bytes[..len]).unwrap().flags, request.flags);
     }
 }
 

@@ -66,12 +66,12 @@ static inline void vn_cs_handle_store_id(void **handle, uint64_t id, VkObjectTyp
 
 // Local codec whitelist. Callers must also check the negotiated renderer
 // mask before linking optional structures into a pNext chain.
-enum { NN_DRM_FORMAT_MODIFIER = 159 };
+enum { NN_EXTERNAL_MEMORY_DMA_BUF = 126, NN_DRM_FORMAT_MODIFIER = 159 };
 static inline bool vn_cs_renderer_protocol_has_api_version(uint32_t v) {
     return v <= VK_API_VERSION_1_2;
 }
 static inline bool vn_cs_renderer_protocol_has_extension(uint32_t number) {
-    return number == NN_DRM_FORMAT_MODIFIER;
+    return number == NN_DRM_FORMAT_MODIFIER || number == NN_EXTERNAL_MEMORY_DMA_BUF;
 }
 
 #endif

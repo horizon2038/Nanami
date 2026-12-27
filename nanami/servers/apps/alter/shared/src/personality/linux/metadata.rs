@@ -483,6 +483,7 @@ fn fixed_device(node: VirtualNode) -> Option<(Word, Word, Word)> {
         VirtualNode::DevMouse => (0, 13, 65),
         VirtualNode::DevDrm => (0, 226, 0),
         VirtualNode::DevRender => (0, 226, 128),
+        VirtualNode::DevPci => (0, 0, 1),
         _ => return None,
     })
 }

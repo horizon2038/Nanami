@@ -6,7 +6,15 @@ use alloc::vec::Vec;
 static PID_CHECKS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitQueue {
+    Address,
+    Mutex,
+    Condition,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FutexKey {
+    pub queue: WaitQueue,
     pub scope: Word,
     pub address: Word,
     pub shared: bool,
@@ -16,6 +24,7 @@ pub struct FutexKey {
 pub struct FutexWait {
     pub key: FutexKey,
     pub bitset: u32,
+    pub timeout_errno: i32,
     pub deadline: Option<Word>,
     pub result: Option<isize>,
 }
@@ -130,7 +139,8 @@ mod tests {
             task.robust_list = pid * 16;
             if pid % 3 != 0 {
                 task.wait = Some(FutexWait {
-                    key: FutexKey { scope: pid % 4, address: pid * 4096, shared: pid % 2 == 0 },
+                    timeout_errno: 110,
+                    key: FutexKey { queue: WaitQueue::Address, scope: pid % 4, address: pid * 4096, shared: pid % 2 == 0 },
                     bitset: 1u32 << (pid % 32), deadline: (pid % 2 == 0).then_some(pid * 100),
                     result: (pid % 5 == 0).then_some(0),
                 });

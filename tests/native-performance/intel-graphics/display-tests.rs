@@ -26,8 +26,13 @@ fn responses(replies: impl IntoIterator<Item = Reply>) {
         }
     });
 }
+fn sunrise_pin() -> connector::DdcPin {
+    connector::Pch::Sunrise.pin(1, 0).unwrap()
+}
+
 fn output() -> connector::Connector {
     connector::Connector {
+        ddc_pin: Some(sunrise_pin()),
         route: connector::Route {
             port: 1,
             kind: CONNECTOR_HDMI,
@@ -124,6 +129,99 @@ fn client_rejects_short_buffers_and_malformed_wire_records_before_further_ipc() 
     assert_eq!(client::connector_info(20, 0), Err(RequestError::Status(7)));
 }
 
+#[test]
+fn terminal_lists_advertised_timings_separately_from_driver_modes() {
+    use super::{display_client as client, monitor_info};
+    let output = output();
+    let (a, b) = output.info().words();
+    let mut replies = vec![Ok((0, a, b))];
+    for index in 0..2 {
+        for part in 0..2 {
+            let (a, b) = output.monitor_mode(index, part).unwrap();
+            replies.push(Ok((0, a, b)));
+        }
+    }
+    responses(replies);
+    let mut text = String::new();
+    let features = transaction::HARDWARE_CURSOR | transaction::QUEUED_SCANOUT;
+    monitor_info::scanout(&mut text, features, |_| panic!("no modeset")).unwrap();
+    let info = client::connector_info(20, 0).unwrap().unwrap();
+    monitor_info::monitor(&mut text, 0, info, 0, |i| client::monitor_mode(20, 0, i)).unwrap();
+    assert!(text.contains("cursor=true queued flip=true modeset=false"));
+    assert!(text.contains("Connector 0 HDMI id=2 pipe=0 active=true"));
+    assert!(text.contains("EDID 256 bytes advertises 2 timings"));
+    assert!(text.contains("1920x1080 60.000 Hz  148500 kHz preferred"));
+    assert!(text.contains("1280x720 60.000 Hz  74250 kHz"));
+    assert!(!text.contains("Selectable"));
+    assert_eq!(RPC.with_borrow(|rpc| rpc.calls.len()), 5);
+
+    let mut text = String::new();
+    monitor_info::scanout(&mut text, transaction::MODESET, |i| {
+        assert!((1..=2).contains(&i));
+        Ok((i == 1).then_some(transaction::Mode {
+            width: 1920,
+            height: 1080,
+            stride_bytes: 7680,
+            refresh_millihz: 50_000,
+        }))
+    })
+    .unwrap();
+    assert!(text.contains("Selectable 1920x1080 50.000 Hz"));
+    assert!(!text.contains("preferred"));
+}
+
+#[test]
+fn monitor_report_bounds_lookups_and_handles_missing_edid_and_partial_replies() {
+    use super::monitor_info::{index, monitor};
+    assert_eq!(index(None), Ok(0));
+    assert_eq!(index(Some(b"012")), Ok(12));
+    for arg in [&b""[..], b"-1", b"+1", b"1 2", b"18446744073709551616"] {
+        assert_eq!(index(Some(arg)), Err(RequestError::InvalidArgument));
+    }
+    let mut text = String::new();
+    let mut info = output().info();
+    info.flags = CONNECTOR_ACTIVE;
+    info.edid_bytes = 0;
+    info.mode_count = 0;
+    monitor(&mut text, 0, info, 0, |_| panic!("no EDID")).unwrap();
+    assert!(text.contains("EDID unavailable"));
+
+    info = output().info();
+    info.flags |= CONNECTOR_EDID_TRUNCATED;
+    info.mode_count = 11;
+    let edid = edid::Edid::parse(&cta_fixture(&[0x41, 1])).unwrap();
+    let mut queried = Vec::new();
+    monitor(&mut text, 3, info, 0, |i| {
+        queried.push(i);
+        Ok(Some(edid.timings[0]))
+    })
+    .unwrap();
+    assert_eq!(queried, (0..10).collect::<Vec<_>>());
+    assert!(text.contains("256 bytes (truncated)"));
+    assert!(text.contains("640x480 59.940 Hz"));
+    assert!(text.contains("nanami-info display --monitor 3 10"));
+    assert!(text.len() < 1024);
+    assert_eq!(
+        monitor(&mut text, 3, info, 10, |_| Ok(None)),
+        Err(RequestError::Protocol)
+    );
+    assert_eq!(
+        monitor(&mut text, 3, info, Word::MAX, |_| unreachable!()),
+        Err(RequestError::InvalidArgument)
+    );
+    assert_eq!(Timing::default().nominal_millihz(), None);
+    assert_eq!(
+        Timing {
+            clock_khz: u32::MAX,
+            htotal: 1,
+            vtotal: 1,
+            ..Timing::default()
+        }
+        .nominal_millihz(),
+        None
+    );
+}
+
 fn checksum(block: &mut [u8]) {
     block[127] = 0;
     block[127] = 0u8.wrapping_sub(block.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte)));
@@ -217,6 +315,128 @@ fn duplicate_cta_timings_are_deduplicated_and_missing_extensions_are_reported() 
     assert_ne!(edid.timings[0].flags & MODE_PREFERRED, 0);
 }
 
+fn cta_fixture(collection: &[u8]) -> [u8; 256] {
+    let mut bytes = fixture();
+    bytes[20] = 0x80;
+    bytes[54..126].fill(0);
+    bytes[130] = (4 + collection.len()) as u8;
+    bytes[132..].fill(0);
+    bytes[132..132 + collection.len()].copy_from_slice(collection);
+    checksum(&mut bytes[..128]);
+    checksum(&mut bytes[128..]);
+    bytes
+}
+
+#[test]
+fn video_blocks_follow_detailed_modes_and_preserve_the_preferred_flag() {
+    let mut bytes = fixture();
+    // Audio, video including native and aspect aliases, video, 420-only.
+    let blocks = [
+        0x23, 16, 31, 32, 0x44, 144, 4, 75, 31, 0x42, 1, 76, 0xe2, 14, 97,
+    ];
+    bytes[20] = 0x80;
+    bytes[130] += blocks.len() as u8;
+    bytes.copy_within(132..150, 132 + blocks.len());
+    bytes[132..132 + blocks.len()].copy_from_slice(&blocks);
+    checksum(&mut bytes[..128]);
+    checksum(&mut bytes[128..]);
+    let edid = edid::Edid::parse(&bytes).unwrap();
+    assert_eq!(edid.timing_count, 4);
+    let detailed = edid::Edid::parse(&fixture()).unwrap();
+    assert_eq!(edid.timings[..2], detailed.timings[..2]);
+    let hd = edid.timings[2];
+    assert_eq!((hd.clock_khz, hd.hactive, hd.vactive), (148500, 1920, 1080));
+    assert_eq!(
+        (hd.hsync_start, hd.hsync_end, hd.htotal),
+        (2448, 2492, 2640)
+    );
+    assert_eq!(
+        (hd.vsync_start, hd.vsync_end, hd.vtotal),
+        (1084, 1089, 1125)
+    );
+    assert_eq!(hd.flags, MODE_HSYNC_POSITIVE | MODE_VSYNC_POSITIVE);
+    let vga = edid.timings[3];
+    assert_eq!(
+        (vga.clock_khz, vga.hactive, vga.vactive, vga.flags),
+        (25175, 640, 480, 0)
+    );
+    assert_eq!(edid.progressive_rgb().count(), 4);
+}
+
+#[test]
+fn short_video_descriptors_decode_native_bits_and_all_progressive_vics() {
+    let mut supported = Vec::new();
+    for vic in 0..=255u8 {
+        let edid = edid::Edid::parse(&cta_fixture(&[0x41, vic])).unwrap();
+        if vic >= 193 || matches!(vic, 0 | 5 | 6 | 8 | 20 | 39 | 128) {
+            assert_eq!(edid.timing_count, 0, "descriptor {vic}");
+        }
+        if (129..=192).contains(&vic) {
+            let plain = edid::Edid::parse(&cta_fixture(&[0x41, vic - 128])).unwrap();
+            assert!(edid.progressive_rgb().eq(plain.progressive_rgb()));
+        }
+        if edid.timing_count == 0 {
+            continue;
+        }
+        let mode = edid.timings[0];
+        assert_eq!(mode.flags & MODE_PREFERRED, 0);
+        assert_eq!(Timing::from_words(mode.words()), Some(mode));
+        if vic < 128 {
+            supported.push(vic);
+        }
+    }
+    assert_eq!(supported.len(), 98);
+    let mut collection = Vec::new();
+    for vics in supported.chunks(31) {
+        collection.push(0x40 | vics.len() as u8);
+        collection.extend_from_slice(vics);
+    }
+    let mut bytes = cta_fixture(&collection);
+    bytes[54..72].copy_from_slice(&fixture()[54..72]);
+    bytes[62] += 1; // A distinct base DTD makes the last bit exceed 64.
+    checksum(&mut bytes[..128]);
+    let edid = edid::Edid::parse(&bytes).unwrap();
+    assert_eq!(edid.timing_count, 65);
+    assert_eq!(edid.progressive_rgb().count(), 65);
+    let last = edid.timings[64];
+    assert_eq!(
+        (last.clock_khz, last.hactive, last.vactive),
+        (1485000, 5120, 2160)
+    );
+}
+
+#[test]
+fn truncated_or_non_video_collections_do_not_supply_rgb_timings() {
+    for collection in [
+        &[0x41, 31, 0x42, 16][..],
+        &[0x41, 16, 0x21],
+        &[0xe3, 14, 31, 16],
+        &[0x41, 193],
+        &[0x40, 0, 0],
+    ] {
+        let bytes = cta_fixture(collection);
+        assert_eq!(edid::Edid::parse(&bytes).unwrap().timing_count, 0);
+    }
+    for (offset, value) in [(129, 2), (130, 0), (130, 4), (130, 5), (20, 0)] {
+        let mut bytes = cta_fixture(&[0x41, 16]);
+        bytes[offset] = value;
+        checksum(&mut bytes[..128]);
+        checksum(&mut bytes[128..]);
+        assert_eq!(
+            edid::Edid::parse(&bytes).unwrap().progressive_rgb().count(),
+            0
+        );
+    }
+
+    // A bad block must not make the valid DTD at the declared offset disappear.
+    let mut bytes = cta_fixture(&[0x44, 31]);
+    bytes[134..152].copy_from_slice(&fixture()[54..72]);
+    checksum(&mut bytes[128..]);
+    let edid = edid::Edid::parse(&bytes).unwrap();
+    assert_eq!(edid.timing_count, 1);
+    assert_eq!(edid.timings[0].htotal, 2200);
+}
+
 #[test]
 fn active_hdmi_dp_and_edp_routes_are_read_from_the_real_transcoder_registers() {
     let mut regs = super::registers();
@@ -262,11 +482,11 @@ fn pch_family_and_vbt_override_select_the_correct_ddc_pins() {
     assert_eq!(connector::Pch::from_id(0x8086, 0xa305), Some(Cannon));
     assert_eq!(connector::Pch::from_id(0x8086, 0x1234), None);
     assert_eq!(connector::Pch::from_id(0x1234, 0xa305), None);
-    assert_eq!(Sunrise.pin(1, 0).unwrap(), 5);
-    assert_eq!(Cannon.pin(1, 0).unwrap(), 1);
-    assert_eq!(Sunrise.pin(3, 0).unwrap(), 6);
-    assert_eq!(Cannon.pin(3, 0).unwrap(), 4);
-    assert_eq!(Cannon.pin(1, 2).unwrap(), 2);
+    assert_eq!(Sunrise.pin(1, 0).unwrap().number(), 5);
+    assert_eq!(Cannon.pin(1, 0).unwrap().number(), 1);
+    assert_eq!(Sunrise.pin(3, 0).unwrap().number(), 6);
+    assert_eq!(Cannon.pin(3, 0).unwrap().number(), 4);
+    assert_eq!(Cannon.pin(1, 2).unwrap().number(), 2);
     assert!(Sunrise.pin(4, 0).is_err());
     assert!(Cannon.pin(4, 0).is_err());
 }
@@ -384,6 +604,8 @@ struct LinkState {
     edid: [u8; 256],
     pointer: usize,
     gmbus_status: u32,
+    in_use: bool,
+    lost_clock_gate: bool,
     gmbus_remaining: usize,
     writes: Vec<(Word, u32)>,
     packets: Vec<Vec<u8>>,
@@ -407,6 +629,8 @@ impl Default for LinkState {
             edid: fixture(),
             pointer: 0,
             gmbus_status: 0,
+            in_use: false,
+            lost_clock_gate: false,
             gmbus_remaining: 0,
             writes: Vec::new(),
             packets: Vec::new(),
@@ -424,10 +648,14 @@ impl Registers for Link {
     fn read(&self, offset: Word) -> u32 {
         let mut state = self.0.borrow_mut();
         if offset == 0xc5108 {
+            // A read acquires the software semaphore and returns the
+            // previous state. STOP and SW_CLEAR do not release it.
+            let previous = u32::from(state.in_use) << 15;
+            state.in_use = true;
             if state.gmbus_status != 0 && state.nak {
-                return 1 << 10;
+                return previous | 1 << 10;
             }
-            return state.gmbus_status;
+            return previous | state.gmbus_status;
         }
         if offset == 0xc510c && state.gmbus_remaining != 0 {
             let value = u32::from_le_bytes(
@@ -447,7 +675,15 @@ impl Registers for Link {
     fn write(&mut self, offset: Word, value: u32) {
         let state = self.0.get_mut();
         state.writes.push((offset, value));
+        if offset == 0xc2020 && state.lost_clock_gate {
+            return;
+        }
         state.regs.insert(offset, value);
+        if offset == 0xc5108 {
+            assert_eq!(value, 1 << 15);
+            assert!(state.in_use);
+            state.in_use = false;
+        }
         if offset == 0xc5104 {
             if value & (1 << 30) != 0 && value & (4 << 25) != 0 {
                 state.gmbus_status = 0;
@@ -525,7 +761,7 @@ impl Registers for Link {
 fn gmbus_reads_two_blocks_and_restores_pin_index_irq_mask_and_clock_gate() {
     let mut link = Link::default();
     let before = link.0.borrow().regs.clone();
-    let edid = ddc::gmbus(&mut link, &mut Clock::default(), 5).unwrap();
+    let edid = ddc::gmbus(&mut link, &mut Clock::default(), sunrise_pin()).unwrap();
     assert_eq!(edid.bytes, fixture());
     assert_eq!(edid.timing_count, 2);
     let state = link.0.borrow();
@@ -543,18 +779,126 @@ fn gmbus_reads_two_blocks_and_restores_pin_index_irq_mask_and_clock_gate() {
 }
 
 #[test]
+fn gmbus_releases_after_probe_so_the_same_monitor_can_be_verified_before_modeset() {
+    let mut link = Link::default();
+    for expected in 1..=3 {
+        let edid = ddc::gmbus(&mut link, &mut Clock::default(), sunrise_pin()).unwrap();
+        assert_eq!(edid.bytes, fixture());
+        let state = link.0.borrow();
+        assert_eq!(state.writes.last(), Some(&(0xc5108, 1 << 15)));
+        assert_eq!(
+            state
+                .writes
+                .iter()
+                .filter(|&&(offset, _)| offset == 0xc5108)
+                .count(),
+            expected
+        );
+        assert!(!state.in_use);
+    }
+}
+
+#[test]
+fn gmbus_active_without_semaphore_releases_only_the_acquired_bit() {
+    let mut link = Link::default();
+    link.0.get_mut().gmbus_status = 1 << 9;
+    assert!(ddc::gmbus(&mut link, &mut Clock::default(), sunrise_pin()).is_err());
+    let state = link.0.borrow();
+    assert_eq!(state.writes, [(0xc5108, 1 << 15)]);
+    assert!(!state.in_use);
+}
+
+#[test]
+fn gen9_pch_wiring_covers_default_routes_overrides_and_clock_gate_scope() {
+    use connector::Pch::{self, *};
+    for (family, ids, defaults, overrides) in [
+        (
+            Sunrise,
+            &[0xa100, 0x9d00, 0xa280, 0xa380][..],
+            [5, 4, 6],
+            &[0, 0, 0, 0, 4, 5, 6][..],
+        ),
+        (
+            Cannon,
+            &[0xa300, 0x9d80, 0x0280, 0x0680],
+            [1, 2, 4],
+            &[0, 1, 2, 4, 3],
+        ),
+        (Tiger, &[0xa080, 0x4380], [2, 9, 10], &[0, 2, 9, 10]),
+    ] {
+        for &id in ids {
+            for low in 0..=0x7f {
+                assert_eq!(Pch::from_id(0x8086, id | low), Some(family));
+            }
+        }
+        for (port, number) in (1..=3).zip(defaults) {
+            let pin = family.pin(port, 0).unwrap();
+            assert_eq!(pin.number(), number);
+            for value in 1..=255u8 {
+                let actual = family.pin(port, value).ok().map(connector::DdcPin::number);
+                let expected = overrides
+                    .get(value as usize)
+                    .copied()
+                    .filter(|&pin| pin != 0);
+                assert_eq!(actual, expected, "{family:?} {port} override {value}");
+            }
+            let mut link = Link::default();
+            if family == Tiger {
+                link.0.get_mut().regs.insert(0xc2020, u32::MAX);
+            }
+            ddc::gmbus(&mut link, &mut Clock::default(), pin).unwrap();
+            let state = link.0.borrow();
+            assert!(state.writes.contains(&(0xc5100, u32::from(number))));
+            assert_eq!(
+                state.writes.iter().any(|&(reg, _)| reg == 0xc2020),
+                family != Tiger
+            );
+            assert!(!state.in_use);
+        }
+    }
+}
+
+#[test]
+fn gmbus_does_not_issue_data_requests_if_the_required_gate_write_was_lost() {
+    let mut link = Link::default();
+    link.0.get_mut().lost_clock_gate = true;
+    assert!(ddc::gmbus(&mut link, &mut Clock::default(), sunrise_pin()).is_err());
+    let state = link.0.borrow();
+    assert!(!state.in_use);
+    assert_eq!(state.regs[&0xc2020], 0x100);
+    assert!(state
+        .writes
+        .iter()
+        .all(|(offset, _)| matches!(offset, 0xc2020 | 0xc5108)));
+}
+
+#[test]
+fn gmbus_invalid_snapshot_is_never_programmed_or_left_reserved() {
+    for offset in [0xc5100, 0xc5110, 0xc5120, 0xc2020] {
+        let mut link = Link::default();
+        link.0.get_mut().regs.insert(offset, u32::MAX);
+        assert!(ddc::gmbus(&mut link, &mut Clock::default(), sunrise_pin()).is_err());
+        let state = link.0.borrow();
+        assert_eq!(state.writes, [(0xc5108, 1 << 15)]);
+        assert!(!state.in_use);
+    }
+}
+
+#[test]
 fn gmbus_does_not_touch_an_in_use_engine_and_nak_restores_the_idle_engine() {
     let mut link = Link::default();
-    link.0.get_mut().gmbus_status = (1 << 9) | (1 << 15);
-    assert!(ddc::gmbus(&mut link, &mut Clock::default(), 5).is_err());
+    link.0.get_mut().in_use = true;
+    assert!(ddc::gmbus(&mut link, &mut Clock::default(), sunrise_pin()).is_err());
     assert!(link.0.borrow().writes.is_empty());
+    assert!(link.0.borrow().in_use);
     let mut link = Link::default();
     link.0.get_mut().nak = true;
     // The NAK branch must go idle before clearing the error.
     // This model reports no ACTIVE with NAK, as hardware does after address NAK.
-    assert!(ddc::gmbus(&mut link, &mut Clock::default(), 5).is_err());
+    assert!(ddc::gmbus(&mut link, &mut Clock::default(), sunrise_pin()).is_err());
     assert_eq!(link.0.borrow().regs[&0xc5100], 0x104);
     assert_eq!(link.0.borrow().regs[&0xc2020], 0x100);
+    assert!(!link.0.borrow().in_use);
 }
 
 #[test]
@@ -625,9 +969,10 @@ fn gmbus_timeout_is_bounded_and_does_not_restore_configuration_while_active() {
     let mut link = Link::default();
     link.0.get_mut().stuck = true;
     let mut clock = Clock::default();
-    assert!(ddc::gmbus(&mut link, &mut clock, 5).is_err());
+    assert!(ddc::gmbus(&mut link, &mut clock, sunrise_pin()).is_err());
     assert_eq!(clock.ticks, 100);
     let state = link.0.borrow();
+    assert!(state.in_use);
     assert_ne!(state.gmbus_status & (1 << 9), 0);
     assert_eq!(state.regs[&0xc5100], 5); // No restore over an active owned engine.
     assert_eq!(state.regs[&0xc5110], 0);
@@ -651,6 +996,7 @@ fn corrupt_extension_retains_a_valid_base_and_reports_truncation() {
 #[test]
 fn metadata_packets_report_actual_edid_length_and_validate_query_offsets() {
     let connector = connector::Connector {
+        ddc_pin: Some(sunrise_pin()),
         route: connector::Route {
             port: 1,
             kind: CONNECTOR_HDMI,

@@ -1,0 +1,209 @@
+--- a/src/virtio/vulkan/vn_physical_device.h
++++ b/src/virtio/vulkan/vn_physical_device.h
+@@ -116,6 +116,7 @@
+    struct {
+       VkExternalMemoryHandleTypeFlagBits renderer_handle_type;
+       VkExternalMemoryHandleTypeFlags supported_handle_types;
++      VkExternalMemoryHandleTypeFlags blob_buffer_handles;
+    } external_memory;
+
+    struct {
+--- a/src/virtio/vulkan/vn_physical_device.c
++++ b/src/virtio/vulkan/vn_physical_device.c
+@@ -1011,10 +1011,61 @@
+    }
+ }
+
++/* Virgl uses the transfer-source properties to select a handle for
++ * host-visible allocations. Query once per renderer, independently of
++ * guest PRIME permissions. A supervised mapping need not permit export
++ * to another application. No handle here changes the advertised API.
++ */
++static VkExternalMemoryHandleTypeFlags
++vn_blob_buffer_handles(struct vn_physical_device *physical_dev)
++{
++   if (!physical_dev->instance->renderer->info.has_supervised_blobs)
++      return 0;
++
++   const VkExternalMemoryHandleTypeFlags dma =
++      VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++   const VkExternalMemoryHandleTypeFlags fd =
++      VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
++   VkExternalMemoryHandleTypeFlags import = 0;
++   VkPhysicalDeviceExternalBufferInfo info = {
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
++      .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
++   };
++   const VkExternalMemoryHandleTypeFlagBits types[] = {
++      physical_dev->renderer_extensions.EXT_external_memory_dma_buf ? dma : 0,
++      physical_dev->renderer_extensions.KHR_external_memory_fd ? fd : 0,
++   };
++   for (unsigned i = 0; i < ARRAY_SIZE(types); i++) {
++      if (!types[i])
++         continue;
++      info.handleType = types[i];
++      VkExternalBufferProperties props = {
++         .sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES,
++      };
++      vn_call_vkGetPhysicalDeviceExternalBufferProperties(
++         physical_dev->instance->ring.ring,
++         vn_physical_device_to_handle(physical_dev), &info, &props);
++      const VkExternalMemoryProperties mem = props.externalMemoryProperties;
++      if (!(mem.compatibleHandleTypes & types[i]))
++         continue;
++      if ((mem.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) &&
++          (mem.exportFromImportedHandleTypes & types[i]))
++         return types[i];
++      if (types[i] == dma &&
++          (mem.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT))
++         import = dma;
++   }
++   /* A GBM allocation imported by the renderer also requires DMA-BUF. */
++   return import;
++}
++
+ static void
+ vn_physical_device_init_external_memory(
+    struct vn_physical_device *physical_dev)
+ {
++   physical_dev->external_memory.blob_buffer_handles =
++      vn_blob_buffer_handles(physical_dev);
++
+    /* When a renderer VkDeviceMemory is exportable, we can create a
+     * vn_renderer_bo from it. The vn_renderer_bo can be freely exported as an
+     * opaque fd or a dma-buf.
+--- a/src/virtio/vulkan/vn_buffer.c
++++ b/src/virtio/vulkan/vn_buffer.c
+@@ -248,6 +248,19 @@
+    }
+ }
+
++struct vn_buffer_create_info {
++   VkBufferCreateInfo create;
++   VkExternalMemoryBufferCreateInfo external;
++   VkBufferOpaqueCaptureAddressCreateInfo capture;
++   VkBufferDeviceAddressCreateInfoEXT address;
++   VkBufferUsageFlags2CreateInfo usage2;
++};
++
++static const VkBufferCreateInfo *
++vn_buffer_renderer_info(struct vn_device *dev,
++                        const VkBufferCreateInfo *info,
++                        struct vn_buffer_create_info *local);
++
+ static VkResult
+ vn_buffer_init(struct vn_device *dev,
+                const VkBufferCreateInfo *create_info,
+@@ -262,6 +275,12 @@
+    struct vn_buffer_reqs_cache_entry *entry =
+       vn_buffer_get_cached_memory_requirements(cache, create_info,
+                                                &buf->requirements);
++
++   /* The selected blob handle type is constant across this device.
++    * Keep using the application cache key for both queries and creation.
++    */
++   struct vn_buffer_create_info local;
++   create_info = vn_buffer_renderer_info(dev, create_info, &local);
+
+    /* Check size instead of entry->valid to be lock free */
+    if (buf->requirements.memory.memoryRequirements.size) {
+@@ -327,13 +346,6 @@
+    return VK_SUCCESS;
+ }
+
+-struct vn_buffer_create_info {
+-   VkBufferCreateInfo create;
+-   VkExternalMemoryBufferCreateInfo external;
+-   VkBufferOpaqueCaptureAddressCreateInfo capture;
+-   VkBufferDeviceAddressCreateInfoEXT address;
+-};
+-
+ static const VkBufferCreateInfo *
+ vn_buffer_fix_create_info(
+    const VkBufferCreateInfo *create_info,
+@@ -355,6 +367,10 @@
+          memcpy(&local_info->capture, src, sizeof(local_info->capture));
+          next = &local_info->capture;
+          break;
++      case VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO:
++         memcpy(&local_info->usage2, src, sizeof(local_info->usage2));
++         next = &local_info->usage2;
++         break;
+       case VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_CREATE_INFO_EXT:
+          memcpy(&local_info->address, src, sizeof(local_info->address));
+          next = &local_info->address;
+@@ -372,6 +388,42 @@
+    cur->pNext = NULL;
+
+    return &local_info->create;
++}
++
++static const VkBufferCreateInfo *
++vn_buffer_renderer_info(struct vn_device *dev,
++                        const VkBufferCreateInfo *info,
++                        struct vn_buffer_create_info *local)
++{
++   const struct vn_physical_device *physical = dev->physical_device;
++   const VkExternalMemoryBufferCreateInfo *external =
++      vk_find_struct_const(info->pNext, EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
++   if (external && external->handleTypes) {
++      const VkExternalMemoryHandleTypeFlagBits type =
++         physical->external_memory.renderer_handle_type;
++      return external->handleTypes == type
++                ? info
++                : vn_buffer_fix_create_info(info, type, local);
++   }
++
++   const VkExternalMemoryHandleTypeFlags handles =
++      physical->external_memory.blob_buffer_handles;
++   if (!handles)
++      return info;
++   if (external)
++      return vn_buffer_fix_create_info(info, handles, local);
++
++   /* The application can bind a mapped allocation later. Preserve all
++    * application pNext data and do not modify caller-owned storage.
++    */
++   local->external = (VkExternalMemoryBufferCreateInfo) {
++      .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
++      .pNext = info->pNext,
++      .handleTypes = handles,
++   };
++   local->create = *info;
++   local->create.pNext = &local->external;
++   return &local->create;
+ }
+
+ VKAPI_ATTR VkResult VKAPI_CALL
+@@ -383,18 +435,6 @@
+    struct vn_device *dev = vn_device_from_handle(device);
+    const VkAllocationCallbacks *alloc =
+       pAllocator ? pAllocator : &dev->base.vk.alloc;
+-   const VkExternalMemoryHandleTypeFlagBits renderer_handle_type =
+-      dev->physical_device->external_memory.renderer_handle_type;
+-
+-   struct vn_buffer_create_info local_info;
+-   const VkExternalMemoryBufferCreateInfo *external_info =
+-      vk_find_struct_const(pCreateInfo->pNext,
+-                           EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
+-   if (external_info && external_info->handleTypes &&
+-       external_info->handleTypes != renderer_handle_type) {
+-      pCreateInfo = vn_buffer_fix_create_info(
+-         pCreateInfo, renderer_handle_type, &local_info);
+-   }
+
+    struct vn_buffer *buf;
+    VkResult result = vn_buffer_create(dev, pCreateInfo, alloc, &buf);
+@@ -544,8 +584,11 @@
+    }
+
+    /* Make the host call if not found in cache or not cacheable */
++   struct vn_buffer_create_info local;
++   VkDeviceBufferMemoryRequirements query = *pInfo;
++   query.pCreateInfo = vn_buffer_renderer_info(dev, pInfo->pCreateInfo, &local);
+    vn_call_vkGetDeviceBufferMemoryRequirements(dev->primary_ring, device,
+-                                               pInfo, pMemoryRequirements);
++                                               &query, pMemoryRequirements);
+
+    /* If cacheable, store mem requirements from the host call */
+    if (entry)

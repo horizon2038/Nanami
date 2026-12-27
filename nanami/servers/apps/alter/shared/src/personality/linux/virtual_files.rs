@@ -40,7 +40,8 @@ pub(crate) fn virtual_entries(
         let mut name = [0u8; 20];
         let entry = if matches!(
             directory,
-            VirtualNode::Proc | VirtualNode::ProcProcess | VirtualNode::ProcTask | VirtualNode::ProcFd
+            VirtualNode::Proc | VirtualNode::ProcProcess | VirtualNode::ProcTask
+                | VirtualNode::ProcFd | VirtualNode::ProcFdInfo
         ) {
             super::procfs::directory_entry(runtime, pid, file.resource, index, &mut name)?
         } else {
@@ -429,6 +430,7 @@ fn open_virtual_resource(
             )
         }
         VirtualNode::DevRender => return super::virtgpu::open(runtime, pid, linux_flags),
+        VirtualNode::DevPci if linux_flags & 3 != 0 => return Err(super::EACCES),
         VirtualNode::DevDrm => return super::drm::open(runtime, pid, linux_flags),
         VirtualNode::DevFramebuffer => {
             let session = ensure_graphics_session(runtime, pid)?;

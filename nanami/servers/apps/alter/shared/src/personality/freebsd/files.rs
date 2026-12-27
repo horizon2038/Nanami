@@ -11,7 +11,7 @@ const AT_SYMLINK_NOFOLLOW: Word = 0x0200;
 const AT_EMPTY_PATH: Word = 0x4000;
 const NAME_OFFSET: usize = 24;
 
-fn device(major: Word, minor: Word) -> u64 {
+pub(super) fn device(major: Word, minor: Word) -> u64 {
     let (major, minor) = (major as u64, minor as u64);
     ((major & 0xffffff00) << 32)
         | ((major & 0xff) << 8)

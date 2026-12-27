@@ -12,6 +12,49 @@ fn object(buffer: &GpuBuffer, offset: Word) -> Object<'_> {
 }
 
 #[test]
+fn only_core_render_vms_keep_snooped_aliases_cached_across_submissions() {
+    use nanami_uapi::intel_graphics::{Generation::*, Platform::*};
+
+    let hardware = reset();
+    let pool = crate::softpin::BufferPool::new(2 * PAGE);
+    let buffer = pool.allocate(2 * PAGE).unwrap();
+    buffer.share(&pool).unwrap();
+    let alias = buffer.shared_address(&pool).unwrap();
+    let objects = [object(&buffer, 0x4000_0000)];
+    let check = |mut vm: ppgtt::PageTables, explicit: bool| {
+        let before = hardware.0.borrow().table_barriers;
+        hardware.0.borrow_mut().flushes.clear();
+        // SAFETY: the worker owns this live mapping. A PPGTT walk in the
+        // host model checks the alias, without executing any instructions.
+        unsafe { alias.write_volatile(11) };
+        let work = Submission::bind(&mut vm, &objects, 0, 8).unwrap();
+        let mapped = hardware.0.borrow().ppgtt(vm.root(), work.batch) as *mut u8;
+        assert_eq!(mapped, alias);
+        assert_eq!(unsafe { mapped.read_volatile() }, 11);
+        unsafe { mapped.write_volatile(22) };
+        work.retire(&mut vm).unwrap();
+        assert!(vm.vacant());
+        assert_eq!(unsafe { alias.read_volatile() }, 22);
+        let model = hardware.0.borrow();
+        let data_flushes = model.flushes.iter()
+            .filter(|&&(at, _)| (alias as Word..alias as Word + 2 * PAGE).contains(&at))
+            .count();
+        assert_eq!(data_flushes, if explicit { 2 } else { 0 });
+        assert!(model.flushes.len() > data_flushes, "PTE writes must still be published");
+        assert_eq!(model.table_barriers - before, 2);
+    };
+    for platform in [Broadwell, Gen9(Skylake), Gen9(KabyLake), Gen9(CoffeeLake)] {
+        let vm = ppgtt::PageTables::for_render(8, platform).unwrap();
+        check(vm.sibling().unwrap(), false);
+        check(vm, false);
+    }
+    let vm = ppgtt::PageTables::new(8).unwrap();
+    check(vm.sibling().unwrap(), true);
+    check(vm, true);
+    buffer.unshare();
+}
+
+#[test]
 fn invalid_objects_and_batches_are_rejected_before_mapping() {
     let hardware = reset();
     let mut tables = ppgtt::PageTables::new(8).unwrap();
@@ -109,9 +152,18 @@ fn late_conflict_rolls_back_only_new_mappings_and_batch_order_is_preserved() {
 // before the start barrier. Report aggregate throughput over the wall
 // interval across workers, and individual bind+retire latency.
 #[cfg(target_arch = "x86_64")]
-fn measure(layout: &[(Word, Word)], offset: Word, len: Word, workers: usize) -> (u128, u128, u128) {
+fn measure(pci: &str, layout: &[(Word, Word)], offset: Word, len: Word, workers: usize) -> (u128, u128, u128) {
+    let (platform, _) = nanami_uapi::intel_graphics::inventory(u16::from_str_radix(pci, 16).unwrap()).unwrap();
+    let render = std::env::var_os("NANAMI_CACHE_RENDER_LLC").is_some();
+    if render {
+        crate::host_cache::initialize();
+    }
     measure_edits(workers, |timer| {
-        let mut table = ppgtt::PageTables::new(8).unwrap();
+        let mut table = if render {
+            ppgtt::PageTables::for_render(8, platform).unwrap()
+        } else {
+            ppgtt::PageTables::new(8).unwrap()
+        };
         let buffers: Vec<_> = layout
             .iter()
             .map(|(_, size)| GpuBuffer::allocate(*size).unwrap())
@@ -131,6 +183,104 @@ fn measure(layout: &[(Word, Word)], offset: Word, len: Word, workers: usize) -> 
 
 #[cfg(target_arch = "x86_64")]
 use std::{sync::Barrier, time::Instant};
+
+// The layout test above has no live CPU alias. A resident ICD may keep
+// an alias for the whole frame. Compare explicit cache maintenance to
+// the shared-LLC policy with identical allocation, mapping and barriers.
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "runs host cache instructions on independent CPU workers, no GPU"]
+fn resident_alias_latency() {
+    use nanami_uapi::intel_graphics::{Generation, Platform};
+    let snooped = std::env::var_os("NANAMI_CACHE_RENDER_LLC").is_some();
+    if std::env::var_os("NANAMI_CACHE_BASELINE").is_none() {
+        crate::host_cache::initialize();
+    }
+    for workers in [1, 4] {
+        for bytes in [64 * 1024, 4 * 1024 * 1024] {
+            for resident in [false, true] {
+                // Use the same count on both paths. A short 32-iteration
+                // window cannot measure the cached path reliably.
+                let samples = if bytes == 65536 { 16384 } else { 2048 };
+                let (median, p95, rate) = measure_edits(workers, |timer| {
+                    let mut tables = if snooped {
+                        ppgtt::PageTables::for_render(8, Platform::Gen9(Generation::CoffeeLake)).unwrap()
+                    } else {
+                        ppgtt::PageTables::new(8).unwrap()
+                    };
+                    let pool = crate::softpin::BufferPool::new(bytes);
+                    let buffer = pool.allocate(bytes).unwrap();
+                    let alias = resident.then(|| {
+                        buffer.share(&pool).unwrap();
+                        buffer.shared_address(&pool).unwrap()
+                    });
+                    let objects = [object(&buffer, 0x4000_0000)];
+                    let sample = timer.run_count(samples, || {
+                        if let Some(alias) = alias {
+                            // SAFETY: the worker owns the full live mapping.
+                            unsafe { alias.write_volatile(1) };
+                        }
+                        let work = Submission::bind(&mut tables, &objects, 0, 8).unwrap();
+                        std::hint::black_box(work.batch);
+                        work.retire(&mut tables).unwrap();
+                        if let Some(alias) = alias {
+                            // SAFETY: the same mapping is still pinned.
+                            assert_eq!(unsafe { alias.read_volatile() }, 1);
+                        }
+                    });
+                    if resident {
+                        buffer.unshare();
+                    }
+                    sample
+                });
+                std::println!(
+                    "alias={resident} workers={workers} bytes={bytes} samples={samples} ns p50={median} p95={p95} pairs/s={rate} snooped={snooped}"
+                );
+            }
+        }
+    }
+}
+
+// Measure page table maintenance on actual cache lines. Keep two data
+// allocations live on both paths. Changing the DMA backing must force
+// fresh translations even if all virtual addresses and sizes match.
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "optimized per-owner CPU measurements with no GPU execution"]
+fn render_binding_latency() {
+    use nanami_uapi::intel_graphics::{Generation, Platform};
+    crate::host_cache::initialize();
+    for workers in [1, 4] {
+        for pages in [1, 8, 16, 32, 64, 128, 256, 512, 1024] {
+            for changing in [false, true] {
+                let samples = if pages <= 128 { 16384 } else { 4096 };
+                let (median, p95, rate) = measure_edits(workers, |timer| {
+                    let mut vm = ppgtt::PageTables::for_render(
+                        8, Platform::Gen9(Generation::CoffeeLake),
+                    ).unwrap();
+                    let buffers = [
+                        GpuBuffer::allocate(pages * PAGE).unwrap(),
+                        GpuBuffer::allocate(pages * PAGE).unwrap(),
+                    ];
+                    let mut index = 0;
+                    let run = timer.run_count(samples, || {
+                        index ^= usize::from(changing);
+                        let objects = [object(&buffers[index], 0x4000_0000)];
+                        let work = Submission::bind(&mut vm, &objects, 0, 8).unwrap();
+                        std::hint::black_box(work.batch);
+                        work.retire(&mut vm).unwrap();
+                    });
+                    assert!(vm.vacant());
+                    run
+                });
+                std::println!(
+                    "bindings workers={workers} pages={pages} changing={changing} samples={samples} ns p50={median} p95={p95} pairs/s={rate}"
+                );
+            }
+        }
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 type Sample = (Instant, Instant, Vec<u128>);
 #[cfg(target_arch = "x86_64")]
@@ -251,7 +401,7 @@ fn mesa_execbuffer_layouts() {
                 found = true;
                 let layout: Vec<_> = buffers.iter().map(|(_, va, size)| (*va, *size)).collect();
                 for workers in [1, 4] {
-                    let (median, p95, rate) = measure(&layout, offset, len, workers);
+                    let (median, p95, rate) = measure(pci, &layout, offset, len, workers);
                     std::println!("PCI {pci} {} BOs {pages} pages workers={workers} ns p50={median} p95={p95} pairs/s={rate}",objects.len());
                 }
             }
@@ -276,7 +426,7 @@ pub(super) fn mesa_run(
     let driver = PathBuf::from(env::var_os("NANAMI_MESA_INTEL").unwrap()).join("src/intel");
     let shim = PathBuf::from(env::var_os("NANAMI_MESA_TOOLS").unwrap()).join(shim_path);
     assert!(shim.is_file());
-    for pci in ["1616", "1626", "1912", "193b", "5916", "5917", "3e92"] {
+    for pci in ["1616", "1626", "1912", "193b", "5916", "5917", "3e91", "3e92"] {
         let suffix = if pci.starts_with("16") { "_hasvk" } else { "" };
         let manifest = driver.join(format!(
             "vulkan{suffix}/intel{suffix}_devenv_icd.x86_64.json"

@@ -166,3 +166,22 @@ fn tx_shared_memory_bounds_are_validated_before_reserving_a_chain() {
         Ok(16)
     );
 }
+
+#[test]
+fn legacy_rings_keep_fixed_device_sizes_and_disjoint_page_frames() {
+    for rx in [2, 128, 256, 512, 1024, 32768] {
+        for tx in [2, 128, 256, 512, 1024, 32768] {
+            let (tx_start, data) = queue_offsets(rx, tx).unwrap();
+            assert_eq!(tx_start % 4096, 0);
+            assert_eq!(data % 4096, 0);
+            assert!((total_queue_bytes(rx)..total_queue_bytes(rx) + 4096).contains(&tx_start));
+            assert!(
+                (total_queue_bytes(tx)..total_queue_bytes(tx) + 4096).contains(&(data - tx_start))
+            );
+        }
+    }
+    for n in [0, 1, 3, 1023, u16::MAX] {
+        assert_eq!(queue_offsets(n, 256), None);
+        assert_eq!(queue_offsets(256, n), None);
+    }
+}

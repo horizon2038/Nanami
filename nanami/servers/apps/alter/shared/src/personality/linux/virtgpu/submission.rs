@@ -11,6 +11,7 @@ pub(super) struct Submission {
     pub import: Option<DmaBuf>,
     pub waits: Vec<Snapshot>,
     pub buffer_fence: Option<Fence>,
+    pub pins: Vec<Rc<dyn Lease>>,
     writes: Vec<Update>,
     resets: Vec<SyncObject>,
     outputs: Vec<(SyncObject, u64)>,
@@ -26,6 +27,9 @@ impl Submission {
     pub(super) fn transfer(r: &mut Runtime, view: DmaBuf) -> Result<Self, i32> {
         let reservations = &mut r.poll_objects.dma_reservations;
         let mut submission = Self::default();
+        if let Some(lease) = r.poll_objects.render_leases.get(&view.memory) {
+            submission.pins.push(Rc::clone(lease));
+        }
         let prior = reservations.snapshot(view, true);
         if prior.get().is_none() {
             submission.waits.push(prior);
@@ -138,20 +142,24 @@ impl Submission {
                 .get(&handle)
                 .filter(|b| b.open)
                 .ok_or(ENOENT)?;
-            if !render.resources.contains_key(&handle) {
-                return Err(ENOENT);
-            }
-            views.push(buffer.view);
+            let resource = render.resources.get(&handle).ok_or(ENOENT)?;
+            // An imported job must pin its own context attachment, even
+            // if GEM_CLOSE runs while it waits on an input fence.
+            views.push((buffer.view, resource.attachment.clone()));
         }
         let key = |view: &DmaBuf| (view.memory, view.offset, view.bytes);
-        views.sort_unstable_by_key(key);
-        views.dedup_by_key(|view| key(view));
+        views.sort_unstable_by_key(|(view, _)| key(view));
+        views.dedup_by_key(|(view, _)| key(view));
         self.writes
             .try_reserve_exact(views.len())
             .map_err(|_| ENOMEM)?;
         let fence = Fence::default();
         let snapshot = Snapshot::Single(fence.clone());
-        for view in views {
+        for (view, attachment) in views {
+            if let Some(lease) = attachment.or_else(|| r.poll_objects.render_leases.get(&view.memory).cloned()) {
+                self.pins.try_reserve(1).map_err(|_| ENOMEM)?;
+                self.pins.push(lease);
+            }
             let update = r
                 .poll_objects
                 .dma_reservations

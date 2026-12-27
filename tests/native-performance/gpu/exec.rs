@@ -314,7 +314,8 @@ fn buffer_view_benchmark() {
 #[ignore = "host DMA accounting for independently resizing triple-buffered render targets"]
 fn render_target_resize_budget() {
     use std::{sync::Barrier, thread, time::Instant};
-    for workers in [1, 4] {
+    let mut complete = true;
+    for (workers, grow_first) in [(1, false), (4, false), (1, true), (4, true)] {
         let start = Barrier::new(workers);
         let results = thread::scope(|scope| {
             let run = || {
@@ -325,18 +326,22 @@ fn render_target_resize_budget() {
                 let now = Instant::now();
                 let mut completed = 0;
                 let mut peak = 0;
-                // Three 32-bit linear attachments, from 1920x1080 down to
-                // 1280x720 in 80x45 increments, then back up to full HD.
-                for step in (16usize..=24).rev().chain(17..=24) {
+                // Three 32-bit attachments between 1280x720 and 1920x1080
+                // in 80x45 increments. Start a fresh pool at either end.
+                for i in 0usize..=16 {
+                    let delta = i.abs_diff(8);
+                    let step = if grow_first { 24 - delta } else { 16 + delta };
                     let pitch = (80 * step * 4).next_multiple_of(256);
                     let bytes = (pitch * 45 * step).next_multiple_of(PAGE);
                     if (1..=3).any(|id| ctx.allocate(id, bytes).is_err()) {
                         break;
                     }
+                    assert_eq!(ctx.buffer_memory().unwrap().live as usize * PAGE, bytes * 3);
                     peak = peak.max(bytes * 3);
                     for id in 1..=3 {
                         ctx.close(id).unwrap();
                     }
+                    assert_eq!(ctx.buffer_memory().unwrap().live, 0);
                     completed += 1;
                 }
                 let ns = now.elapsed().as_nanos();
@@ -350,12 +355,86 @@ fn render_target_resize_budget() {
         });
         for (completed, peak, retained, grants, ns) in results {
             std::println!(
-                "resize workers={workers} steps={completed} peak={peak} retained={retained} grants={grants} ns={ns}"
+                "resize workers={workers} grow_first={grow_first} steps={completed} peak={peak} retained={retained} grants={grants} ns={ns}"
             );
-            assert_eq!(completed, 17);
-            assert_eq!((retained, grants), (peak, 3));
+            complete &= completed == 17;
+            if !grow_first {
+                assert_eq!((retained, grants), (peak, 3));
+            }
         }
     }
+    assert!(complete, "the 128 MiB pool must support either direction of resize");
+}
+
+#[test]
+fn growing_render_targets_lend_only_requested_pages_and_rejoin_after_unmap() {
+    let hw = reset();
+    let mut ctx = limited(7, 256 * PAGE, |_, _| unreachable!());
+    ctx.allocate(1, 8 * PAGE).unwrap();
+    ctx.close(1).unwrap();
+    ctx.allocate(2, 9 * PAGE).unwrap();
+    let target = ctx.map(2).unwrap();
+    let base = target.local();
+    let usage = ctx.buffer_memory().unwrap();
+    assert_eq!((usage.live, usage.peak, usage.reserved), (9, 9, 24));
+    assert!(ctx.read(&target, 9 * PAGE - 1, 2, |_| ()).is_err());
+    ctx.write(&target, 0, 9 * PAGE, |b| b.fill(0x28)).unwrap();
+    ctx.allocate(3, 7 * PAGE).unwrap();
+    let tail = ctx.map(3).unwrap();
+    assert_eq!(tail.local(), base + 9 * PAGE);
+    ctx.write(&tail, 0, 7 * PAGE, |b| b.fill(0xdd)).unwrap();
+    ctx.close(2).unwrap();
+    ctx.close(3).unwrap();
+    drop(target);
+    assert_eq!(ctx.buffer_memory().unwrap().live, 7);
+    assert!(ctx.read(&tail, 0, 7 * PAGE, |b| b.iter().all(|v| *v == 0xdd)).unwrap());
+    drop(tail);
+    ctx.allocate(4, 16 * PAGE).unwrap();
+    let joined = ctx.map(4).unwrap();
+    assert_eq!(joined.local(), base);
+    assert!(ctx.read(&joined, 0, 16 * PAGE, |b| b.iter().all(|v| *v == 0)).unwrap());
+    assert_eq!(ctx.buffer_memory().unwrap().reserved, 24);
+    assert_eq!(hw.0.borrow().partitions, [(base, 16 * PAGE)]);
+}
+
+#[test]
+fn cold_unrelated_large_or_low_headroom_requests_keep_the_exact_dma_size() {
+    // Total pages, pinned pages, idle pages before the 9-page request.
+    for (budget, pinned, idle) in [(256, 0, 0), (256, 0, 4), (255, 0, 8), (256, 120, 8)] {
+        let hw = reset();
+        let mut ctx = limited(7, budget * PAGE, |_, _| unreachable!());
+        if pinned != 0 {
+            ctx.allocate(1, pinned * PAGE).unwrap();
+        }
+        if idle != 0 {
+            ctx.allocate(2, idle * PAGE).unwrap();
+            ctx.close(2).unwrap();
+        }
+        ctx.allocate(3, 9 * PAGE).unwrap();
+        let usage = ctx.buffer_memory().unwrap();
+        assert_eq!(usage.live as usize, pinned + 9);
+        assert_eq!(usage.reserved as usize, pinned + idle + 9);
+        assert!(hw.0.borrow().partitions.is_empty());
+    }
+}
+
+#[test]
+fn uncertain_fresh_dma_split_quarantines_the_entire_rounded_grant() {
+    let hw = reset();
+    let mut ctx = limited(7, 256 * PAGE, |_, _| unreachable!());
+    ctx.allocate(1, 8 * PAGE).unwrap();
+    let old = ctx.map(1).unwrap().local();
+    ctx.close(1).unwrap();
+    hw.0.borrow_mut().refuse_partition = true;
+    assert_eq!(ctx.allocate(2, 9 * PAGE), Err(RequestError::Transport));
+    hw.0.borrow_mut().refuse_partition = false;
+    let usage = ctx.buffer_memory().unwrap();
+    assert_eq!((usage.live, usage.peak, usage.reserved), (0, 8, 24));
+    ctx.allocate(2, 7 * PAGE).unwrap();
+    assert_eq!(ctx.map(2).unwrap().local(), old);
+    ctx.allocate(3, 16 * PAGE).unwrap();
+    assert_eq!(ctx.buffer_memory().unwrap().reserved, 40);
+    assert_ne!(ctx.map(3).unwrap().local(), hw.0.borrow().partitions[0].0);
 }
 
 #[test]

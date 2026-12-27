@@ -149,7 +149,16 @@ distinguishes a recoverable failure from a successful allocation.
 
 The Debian console [negative control](gpu-linux-kvm.md#private-intel-memory-sharing-on-debian)
 caps the resident Intel pool at 128 MiB and runs
-`vk-check venus-intel future --pressure`. The guest requests a quarter
+`vk-check venus-intel future --pressure`. Before applying pressure it
+creates and binds three linear BGRA images at each of 17 sizes, from
+1280×720 to 1920×1080 and back, releasing each set before the next.
+Both ANV and HasVK previously ran out of space at 1840×1035 on four
+KVM vCPUs. The 7,618,560-byte buffer failed twice even though ANV had
+only 4,221 live pages and HasVK had 4,251. Almost all the budget was
+reserved in smaller grants. The [allocation policy](gpu-linux-kvm.md#intel-render-allocation-pressure)
+now lets both drivers finish the resize sequence.
+
+The guest then requests a quarter
 of the advertised heap at a time until it gets
 `VK_ERROR_OUT_OF_DEVICE_MEMORY`. It then fills any remaining space
 with 1,921,024-byte allocations on the same memory type until that
@@ -165,12 +174,15 @@ same device. The observer must still fail the pixel check because it
 never executes GPU commands. Only the observer uses the 128 MiB cap.
 Desktop probes and physical boots keep the full calculated budget.
 
-With both one and four KVM vCPUs, ANV rejected the fifth 16 MiB
-request and HasVK rejected the fourth 32 MiB request. All four runs
+After resizing, with both one and four KVM vCPUs, ANV rejected the fifth
+16 MiB request and HasVK rejected the third 32 MiB request. All four runs
 then rejected the page-rounded Zink size twice, accepted the new image
 bind after the release and returned to zero live pages at teardown.
-The peak number of live 4 KiB pages was 16,885 for ANV and 32,142 for
-HasVK, against an observer budget of 32,768 pages.
+The peak number of live 4 KiB pages was 16,885 for ANV and 30,047 for
+HasVK, against an observer budget of 32,768 pages. Without resizing first,
+the earlier HasVK run reached the fourth 32 MiB request (32,142 peak
+pages). The number of large allocations still depends on the distribution
+of the idle extents.
 
 ## Repeated keys during successful allocations
 

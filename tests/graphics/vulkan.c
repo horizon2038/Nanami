@@ -66,21 +66,48 @@ static VkDeviceMemory allocate(VkMemoryRequirements req, VkMemoryPropertyFlags r
     return allocation;
 }
 
-// Fill the space left by the large requests with the page-rounded size
-// of a 1,920,000-byte Zink allocation. Releasing one large allocation
-// must allow a new image bind on the same device and memory type.
-static void image_under_pressure(uint32_t type, VkDeviceMemory release) {
-    enum { IMAGE_BYTES = (800 * 600 * 4 + 4095) & ~4095, LIMIT = (128 << 20) / IMAGE_BYTES + 1 };
+static VkImage linear_target(uint32_t width, uint32_t height) {
     VkImage image;
     VkImageCreateInfo image_info = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_B8G8R8A8_UNORM,
-        .extent = {800, 600, 1}, .mipLevels = 1, .arrayLayers = 1,
+        .extent = {width, height, 1}, .mipLevels = 1, .arrayLayers = 1,
         .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_LINEAR,
         .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
     };
     VK(vkCreateImage(device, &image_info, NULL, &image));
+    return image;
+}
+
+// Start small before the pressure test leaves any large idle allocations.
+// Retire all three images at each size before requesting the next set.
+static void resize_targets(void) {
+    for (unsigned i = 0; i <= 16; ++i) {
+        unsigned step = i <= 8 ? 16 + i : 32 - i;
+        VkImage images[3];
+        VkDeviceMemory storage[3];
+        for (unsigned j = 0; j < 3; ++j) {
+            images[j] = linear_target(80 * step, 45 * step);
+            VkMemoryRequirements req;
+            vkGetImageMemoryRequirements(device, images[j], &req);
+            storage[j] = allocate(req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+            VK(vkBindImageMemory(device, images[j], storage[j], 0));
+        }
+        for (unsigned j = 0; j < 3; ++j) {
+            vkDestroyImage(device, images[j], NULL);
+            vkFreeMemory(device, storage[j], NULL);
+        }
+    }
+    puts("Observer resized three images from 1280x720 to 1920x1080 and back");
+}
+
+// Fill the space left by the large requests with the page-rounded size
+// of a 1,920,000-byte Zink allocation. Releasing one large allocation
+// must allow a new image bind on the same device and memory type.
+static void image_under_pressure(uint32_t type, VkDeviceMemory release) {
+    enum { IMAGE_BYTES = (800 * 600 * 4 + 4095) & ~4095, LIMIT = (128 << 20) / IMAGE_BYTES + 1 };
+    VkImage image = linear_target(800, 600);
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(device, image, &req);
     if (req.size > IMAGE_BYTES || !(req.memoryTypeBits & (1u << type))) {
@@ -124,6 +151,7 @@ static void allocation_pressure(void) {
         fprintf(stderr, "Expected a bounded observer heap, got %" PRIu64 " bytes\n", heap);
         exit(EXIT_FAILURE);
     }
+    resize_targets();
     VkMemoryAllocateInfo info = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .allocationSize = heap / 4, .memoryTypeIndex = type,

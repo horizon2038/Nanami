@@ -1162,6 +1162,23 @@ The Alpha suite passed 487 tests (five optional tests skipped), including
 split refusal under alias, simultaneous supervised and private subrange
 loans, incorrect revocation and independent exclusivity checks.
 
+The same test also starts at 1280×720, grows to 1920×1080 and returns.
+With splitting alone each VM finished just seven steps, retaining
+127,619,072 bytes across 23 grants. At 1840×1035 the idle ranges belonged
+to separate grants, so joining neighbours could not satisfy the request.
+On a miss, if the largest idle range covers at least three quarters of
+the requested size, the pool can now take the entire power-of-two block
+that Alpha already searches for. This applies only if the rounded grant
+fits in one sixteenth of the budget and leaves at least half the budget
+unreserved. Splitting the new grant requires the same acknowledgement
+from Alpha. The unused tail immediately becomes available for reuse.
+
+All five VMs in the one- and four-worker runs completed all 17 steps
+with six grants, 36,225,024 retained bytes and 24,883,200 peak live bytes.
+Starting at full HD still required only three grants. The Debian
+[Vulkan pressure test](gpu-surf.md#persistent-memory-pressure) exercises
+the growing case through the guest ICD and the Intel observer.
+
 ### Per-producer Intel address spaces
 
 Select the live producer by the private ownership token before binding

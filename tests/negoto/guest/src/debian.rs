@@ -48,6 +48,7 @@ pub fn negative(console: &Console, timer: Word, broadwell: bool) {
     let output = console.collect_until(b"END-OBSERVER\r\n", timer);
     let text = String::from_utf8_lossy(&output);
     nanami_runtime::println!("[debian.observer] {}", text);
+    assert!(text.contains("Observer resized three images from 1280x720 to 1920x1080 and back"));
     assert!(text.contains("Observer device OOM after "));
     assert!(text.contains("Observer bound image with 1921024 bytes after device OOM"));
     assert!(text.contains("fence pending before host signal"));

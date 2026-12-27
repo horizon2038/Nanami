@@ -98,39 +98,58 @@ impl BufferPool {
         })
     }
 
+    /// Called on a miss. Repeated small increases would strand every old
+    /// grant. If a slightly smaller target is already idle, keep the rest
+    /// of the buddy block Alpha searches for anyway. Use at most 1/16 of
+    /// the budget per rounded grant, and keep the second half exact.
+    fn grant_size(&self, bytes: Word) -> Word {
+        let Some(rounded) = bytes.checked_next_power_of_two() else { return bytes; };
+        if rounded != bytes && rounded <= self.budget / 16
+            && self.remaining.get() >= self.budget / 2 + rounded
+            && self.idle.borrow().sizes.last().is_some_and(|&(last, _)| last >= bytes - bytes / 4)
+        {
+            rounded
+        } else {
+            bytes
+        }
+    }
+
     pub fn allocate(self: &Rc<Self>, bytes: Word) -> Result<Rc<GpuBuffer>, RequestError> {
         if bytes == 0 || bytes % PAGE != 0 {
             return Err(RequestError::InvalidArgument);
         }
         let spare = self.idle.borrow_mut().take(bytes);
-        let mut buffer = if let Some(mut run) = spare {
-            if run.bytes > bytes {
-                if run.partition.is_none() {
-                    // No mutable borrow spans the IPC. If Alpha cannot
-                    // confirm uniqueness, keep the entire grant charged
-                    // and out of circulation without touching its data.
-                    nanami_runtime::prepare_render_dma_pages(run.local, run.bytes)?;
-                    run.partition = Some(run.local);
-                }
-                self.idle.borrow_mut().insert(Extent {
-                    local: run.local + bytes,
-                    physical: run.physical + bytes,
-                    bytes: run.bytes - bytes,
-                    partition: run.partition,
-                });
-                run.bytes = bytes;
-            }
-            // Only idle pages can reach here. The final CPU mapping,
-            // external loan and submission must all have retired.
-            unsafe { core::ptr::write_bytes(run.local as *mut u8, 0, bytes) };
-            GpuBuffer::cleared(run)
+        let mut run = if let Some(run) = spare {
+            run
         } else {
-            let remaining = self.remaining.get().checked_sub(bytes)
+            let grant = self.grant_size(bytes);
+            let remaining = self.remaining.get().checked_sub(grant)
                 .ok_or(RequestError::Unsupported)?;
-            let new = GpuBuffer::allocate(bytes)?;
+            let new = GpuBuffer::fresh_extent(grant)?;
             self.remaining.set(remaining);
             new
         };
+        if run.bytes > bytes {
+            if run.partition.is_none() {
+                // No mutable borrow spans the IPC. If Alpha cannot confirm
+                // uniqueness the entire grant stays charged and unavailable.
+                nanami_runtime::prepare_render_dma_pages(run.local, run.bytes)?;
+                run.partition = Some(run.local);
+            }
+            self.idle.borrow_mut().insert(Extent {
+                local: run.local + bytes,
+                physical: run.physical + bytes,
+                bytes: run.bytes - bytes,
+                partition: run.partition,
+            });
+            run.bytes = bytes;
+        }
+        if spare.is_some() {
+            // The last CPU mapping, external loan and submission have
+            // retired. Fresh DMA has already been cleared by ppgtt::dma.
+            unsafe { core::ptr::write_bytes(run.local as *mut u8, 0, bytes) };
+        }
+        let mut buffer = GpuBuffer::cleared(run);
         // Count each distinct physical extent once. Mapping, sharing and
         // importing keep it live through the GpuBuffer reference count.
         let live = self.live.get() + bytes;

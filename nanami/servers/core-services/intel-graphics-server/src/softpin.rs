@@ -44,12 +44,17 @@ impl GpuBuffer {
         self.run.bytes
     }
 
-    pub fn allocate(bytes: Word) -> Result<Self, RequestError> {
+    fn fresh_extent(bytes: Word) -> Result<Extent, RequestError> {
         if bytes == 0 || bytes % PAGE != 0 {
             return Err(RequestError::InvalidArgument);
         }
         let (physical, local) = ppgtt::dma(bytes)?;
-        Ok(Self::cleared(Extent { local, physical, bytes, partition: None }))
+        Ok(Extent { local, physical, bytes, partition: None })
+    }
+
+    #[cfg(test)]
+    pub fn allocate(bytes: Word) -> Result<Self, RequestError> {
+        Self::fresh_extent(bytes).map(Self::cleared)
     }
 
     fn cleared(run: Extent) -> Self {

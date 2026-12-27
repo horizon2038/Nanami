@@ -7,7 +7,7 @@ use nanami_runtime::Word;
 
 #[path = "cursor.rs"]
 mod cursor;
-pub(crate) use cursor::CursorPlane;
+pub(crate) use cursor::{CursorImage, CursorPlane};
 #[path = "scanout.rs"]
 mod scanout;
 #[path = "damage.rs"]

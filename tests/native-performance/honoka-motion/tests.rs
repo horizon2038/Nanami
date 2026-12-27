@@ -2,6 +2,9 @@ use super::*;
 use compositor::Compositor;
 use input::InputEvent;
 
+#[path = "window_cursor.rs"]
+mod window_cursor;
+
 #[test]
 fn rgb24_rows_match_pixel_oracle_across_formats_padding_and_truncation() {
     let source: Vec<u8> = (0..51).map(|i| (i * 97 + 13) as u8).collect();

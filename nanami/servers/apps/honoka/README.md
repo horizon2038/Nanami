@@ -55,6 +55,25 @@ draws content, and submits damage or a present notification.
 Reference clients include the shell, performance monitor, image viewer,
 `honoka-client`, and `eg-test`.
 
+### Window cursors
+
+The window owner can use `honoka_attach_window_cursor` once to obtain
+a 16 KiB staging area. Write a 64×64 premultiplied ARGB8888 image with
+transparent padding, then call `honoka_set_window_cursor` with a hotspot
+inside that image. The caller can reuse the staging area after the
+reply. Both peers release their respective mappings on window teardown.
+An empty image or a `None` hotspot restores the native arrow.
+
+Honoka selects the topmost window under the pointer and uses its private
+image snapshot only over visible content. Native decorations, drags and
+windows without a shape retain the arrow. Ownership checks use the full
+window id and sender identity. The client never supplies screen
+coordinates. Repeating the same shape and hotspot avoids a display
+upload. Pointer motion still uses one coordinate message per batch on
+a hardware plane. Without a plane the compositor restores and repaints
+the old and new bounds. A legacy plane without hotspot support keeps
+its native arrow.
+
 ## Build
 
 From the repository root:

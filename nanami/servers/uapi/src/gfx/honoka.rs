@@ -68,6 +68,15 @@ pub const HONOKA_REQUEST_ATTACH_IMAGE_STREAM: Word = 0x701a;
 /// before attaching fbdev or registered images. Returns width and height
 /// constrained by the display, independent of the decorated viewport.
 pub const HONOKA_REQUEST_SET_FRAMEBUFFER_MODE: Word = 0x701b;
+
+/// Window owner only. ATTACH returns a staging address and byte count
+/// for one row-major premultiplied ARGB8888 cursor. SET takes [window,
+/// 1, hot_x, hot_y] and snapshots the staging area before replying.
+/// [window, 0, 0, 0] restores the native arrow. Only Honoka positions it.
+pub const HONOKA_REQUEST_ATTACH_WINDOW_CURSOR: Word = 0x701c;
+pub const HONOKA_REQUEST_SET_WINDOW_CURSOR: Word = 0x701d;
+pub const HONOKA_CURSOR_SIDE: Word = 64;
+pub const HONOKA_CURSOR_BYTES: Word = HONOKA_CURSOR_SIDE * HONOKA_CURSOR_SIDE * 4;
 #[path = "honoka_mailbox.rs"]
 pub mod mailbox;
 

@@ -162,6 +162,15 @@ pub fn handle_request(request: ServiceRequest, compositor: &mut Compositor) -> (
                 Err(e) => (map_request_error_to_status(e), 0, 0),
             }
         }
+        nanami_client::gfx::honoka::HONOKA_REQUEST_ATTACH_WINDOW_CURSOR
+        | nanami_client::gfx::honoka::HONOKA_REQUEST_SET_WINDOW_CURSOR => {
+            match compositor.cursor_request(request.identifier, request.code, [
+                request.arg0, request.arg1, request.arg2, request.arg3,
+            ]) {
+                Ok((a, b)) => (nanami_runtime::OS_RESPONSE_OK, a, b),
+                Err(e) => (map_request_error_to_status(e), 0, 0),
+            }
+        }
         nanami_client::gfx::honoka::HONOKA_REQUEST_ATTACH_INPUT_QUEUE => {
             match compositor.attach_input_queue(request.identifier, request.arg0) {
                 Ok((peer_vaddr, size_bytes)) => (nanami_runtime::OS_RESPONSE_OK, peer_vaddr, size_bytes),

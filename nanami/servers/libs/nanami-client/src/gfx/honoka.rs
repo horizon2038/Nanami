@@ -317,6 +317,38 @@ pub fn honoka_attach_input_queue(
     Ok((queue_vaddr, queue_bytes))
 }
 
+/// The owner releases its mapping when the window closes. The compositor
+/// never reads this area outside a synchronous SET request.
+pub fn honoka_attach_window_cursor(port: Word, window: Word) -> Result<Word, RequestError> {
+    let (status, address, bytes) = call_port(
+        port, HONOKA_REQUEST_ATTACH_WINDOW_CURSOR, window, 0, 0, 0, 2,
+    )?;
+    if status != OS_RESPONSE_OK {
+        return Err(RequestError::Status(status));
+    }
+    if address == 0 || address % 4 != 0 || bytes != HONOKA_CURSOR_BYTES {
+        return Err(RequestError::Protocol);
+    }
+    Ok(address)
+}
+
+pub fn honoka_set_window_cursor(
+    port: Word, window: Word, hotspot: Option<[Word; 2]>,
+) -> Result<(), RequestError> {
+    let [x, y] = hotspot.unwrap_or_default();
+    if x >= HONOKA_CURSOR_SIDE || y >= HONOKA_CURSOR_SIDE {
+        return Err(RequestError::InvalidArgument);
+    }
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+    let (status, _, _) = call_port(
+        port, HONOKA_REQUEST_SET_WINDOW_CURSOR, window, hotspot.is_some() as Word, x, y, 5,
+    )?;
+    if status != OS_RESPONSE_OK {
+        return Err(RequestError::Status(status));
+    }
+    Ok(())
+}
+
 pub fn honoka_attach_input_notification(
     honoka_port: CapabilityDescriptor,
     window_id: Word,

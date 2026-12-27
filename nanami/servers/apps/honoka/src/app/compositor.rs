@@ -21,6 +21,8 @@ mod surface;
 use surface::{Surface, ImageView};
 #[path = "images.rs"]
 mod images;
+#[path = "window_cursor.rs"]
+mod window_cursor;
 #[path = "present_windows.rs"]
 mod present_windows;
 #[path = "resize.rs"]
@@ -192,6 +194,7 @@ pub struct Compositor {
     cursor_x: i32,
     cursor_y: i32,
     cursor_plane: CursorPlane,
+    cursors: window_cursor::Cursors,
     dragging_window: Option<usize>,
     fbdev_poll_available: bool,
     drag_origin_x: i32,
@@ -254,6 +257,7 @@ impl Compositor {
         };
         let mut this = Self {
             cursor_plane: CursorPlane::new(&framebuffer),
+            cursors: window_cursor::Cursors::default(),
             framebuffer,
             #[cfg(honoka_vulkan)]
             frame: composition::Frame::new(),
@@ -406,13 +410,7 @@ impl Compositor {
                 self.mark_dirty(self.screen_rect());
                 return;
             }
-            self.cursor_plane.show(
-                &self.framebuffer,
-                self.cursor_x,
-                self.cursor_y,
-                self.theme.cursor,
-                self.theme.cursor_shadow,
-            );
+            self.show_cursor();
             if matches!(self.cursor_plane, CursorPlane::Composited) {
                 self.mark_dirty(self.cursor_rect());
             }
@@ -972,12 +970,34 @@ impl Compositor {
         self.flush_cursor_motion();
     }
 
+    fn show_cursor(&mut self) {
+        self.cursor_plane.show(
+            &self.framebuffer,
+            self.cursor_x,
+            self.cursor_y,
+            self.theme.cursor,
+            self.theme.cursor_shadow,
+            self.cursors.current(),
+        );
+    }
+
     fn flush_cursor_motion(&mut self) {
-        let Some((before, after)) = self.cursor_damage.take() else {
+        let motion = self.cursor_damage.take();
+        if motion.is_none() && self.dirty_count == 0 {
             return;
-        };
+        }
+        // A restack, close or fullscreen transition can change the shape
+        // even when there was no pointer motion.
+        let before = motion.map_or_else(|| self.cursor_rect(), |(rect, _)| rect);
+        let changed = self.select_cursor();
+        if !changed && motion.is_none() {
+            return;
+        }
+        let after = self.cursor_rect();
         if matches!(self.cursor_plane, CursorPlane::Composited) {
             self.mark_dirty(before);
+        } else if changed && matches!(self.cursor_plane, CursorPlane::Active(_)) {
+            self.show_cursor();
         } else if before.x != after.x || before.y != after.y {
             self.cursor_plane.move_to(self.cursor_x, self.cursor_y);
         }
@@ -1317,6 +1337,10 @@ impl Compositor {
         }
 
         if matches!(self.cursor_plane, CursorPlane::Composited) && intersects(self.cursor_rect(), dirty) {
+            if let Some(image) = self.cursors.current() {
+                image.draw(&self.framebuffer, self.cursor_x, self.cursor_y, dirty);
+                return;
+            }
             self.framebuffer.draw_cursor(
                 self.cursor_x,
                 self.cursor_y,
@@ -1435,6 +1459,9 @@ impl Compositor {
     }
 
     fn cursor_rect(&self) -> Rect {
+        if let Some(image) = self.cursors.current() {
+            return image.bounds(self.cursor_x, self.cursor_y);
+        }
         Rect::new(self.cursor_x, self.cursor_y, CURSOR_WIDTH, CURSOR_HEIGHT).inflate(1)
     }
 
@@ -1726,6 +1753,7 @@ impl Compositor {
         }
 
         self.windows[index] = Window::EMPTY;
+        self.remove_cursor(window.id);
         if let Some((base, bytes)) = window.retired_fb {
             let _ = nanami_runtime::request_mapping_release(base, bytes);
         }

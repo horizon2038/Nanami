@@ -1,8 +1,10 @@
-//! Conventional arrow with a fixed tip/hotspot and antialiased one-pixel outline.
-//! Coverage is evaluated at compile time, never in the pointer motion hot path.
+//! Native arrow and window-provided cursor images. The pointer always
+//! follows Honoka input, including while the window owner is blocked.
 use super::{Framebuffer, Rect};
 use crate::constants::{CURSOR_HEIGHT, CURSOR_WIDTH};
+use alloc::vec::Vec;
 use nanami_client::gpu::display;
+use display::CURSOR_SIDE as SIDE;
 
 const OUTER: [(i32, i32); 7] = [
     (0, 0),
@@ -99,6 +101,69 @@ fn sprite(x: usize, y: usize, fill: u32, outline: u32) -> u32 {
     (u32::from(alpha) << 24) | mix(color, 0, alpha)
 }
 
+/// Private snapshot. All fields, including bounds, come from the same
+/// copy and remain stable if the client immediately reuses its mapping.
+#[derive(PartialEq, Eq)]
+pub(crate) struct CursorImage {
+    hotspot: [usize; 2],
+    pixels: Vec<u32>,
+    ink: Rect,
+}
+
+impl CursorImage {
+    pub fn new(mut pixels: Vec<u32>, hotspot: [usize; 2]) -> Option<Self> {
+        if pixels.len() != SIDE * SIDE || hotspot.iter().any(|&v| v >= SIDE) {
+            return None;
+        }
+        let (mut left, mut top, mut right, mut bottom) = (SIDE, SIDE, 0, 0);
+        for (index, p) in pixels.iter_mut().enumerate() {
+            let [b, g, r, a] = p.to_le_bytes();
+            // A client cannot send color through a transparent texel.
+            *p = u32::from_le_bytes([b.min(a), g.min(a), r.min(a), a]);
+            if a != 0 {
+                let (x, y) = (index % SIDE, index / SIDE);
+                left = left.min(x);
+                top = top.min(y);
+                right = right.max(x + 1);
+                bottom = bottom.max(y + 1);
+            }
+        }
+        if left >= right {
+            return None;
+        }
+        let ink = Rect::new(
+            left as i32 - hotspot[0] as i32,
+            top as i32 - hotspot[1] as i32,
+            (right - left) as i32,
+            (bottom - top) as i32,
+        );
+        Some(Self { hotspot, pixels, ink })
+    }
+
+    pub fn bounds(&self, x: i32, y: i32) -> Rect {
+        Rect::new(x + self.ink.x, y + self.ink.y, self.ink.width, self.ink.height)
+    }
+
+    pub fn draw(&self, fb: &Framebuffer, x: i32, y: i32, clip: Rect) {
+        let Some(area) = super::intersect_rect(self.bounds(x, y), clip) else {
+            return;
+        };
+        let x0 = x - self.hotspot[0] as i32;
+        let y0 = y - self.hotspot[1] as i32;
+        for py in area.y..area.y + area.height {
+            for px in area.x..area.x + area.width {
+                let pixel = self.pixels[(py - y0) as usize * SIDE + (px - x0) as usize];
+                let [b, g, r, a] = pixel.to_le_bytes();
+                if a != 0 {
+                    // blend_pixel takes straight color in the framebuffer's format.
+                    let channel = |v: u8| ((v as u32 * 255 + a as u32 / 2) / a as u32) as u8;
+                    fb.blend_pixel(px, py, fb.color(channel(r), channel(g), channel(b)), a);
+                }
+            }
+        }
+    }
+}
+
 pub(crate) enum CursorPlane {
     Composited,
     Pending,
@@ -114,12 +179,36 @@ impl CursorPlane {
         }
     }
 
-    pub fn show(&mut self, fb: &Framebuffer, x: i32, y: i32, fill: u32, outline: u32) {
-        match display::Cursor::show(fb.display_port, x as u32, y as u32, |col, row| {
-            sprite(col, row, fill, outline)
-        }) {
+    pub fn accepts_window_images(&self, fb: &Framebuffer) -> bool {
+        matches!(self, Self::Composited)
+            || fb.image.as_ref().is_some_and(|i| i.features & display::CURSOR_HOTSPOT != 0)
+    }
+
+    pub fn show(
+        &mut self, fb: &Framebuffer, x: i32, y: i32, fill: u32, outline: u32,
+        image: Option<&CursorImage>,
+    ) {
+        let initial = matches!(self, Self::Pending);
+        if let Self::Active(cursor) = core::mem::replace(self, Self::Composited) {
+            if let Err(error) = cursor.hide() {
+                nanami_runtime::println!("[honoka] cursor retirement failed: {:?}", error);
+                return;
+            }
+        }
+        let result = match image {
+            Some(image) => display::Cursor::show_with_hotspot(
+                fb.display_port, x as u32, y as u32, image.hotspot,
+                |col, row| image.pixels[row * SIDE + col],
+            ),
+            None => display::Cursor::show(fb.display_port, x as u32, y as u32, |col, row| {
+                sprite(col, row, fill, outline)
+            }),
+        };
+        match result {
             Ok(cursor) => {
-                nanami_runtime::println!("[honoka] display cursor enabled x={} y={}", x, y);
+                if initial {
+                    nanami_runtime::println!("[honoka] display cursor enabled x={} y={}", x, y);
+                }
                 *self = Self::Active(cursor);
             }
             Err(error) => {

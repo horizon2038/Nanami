@@ -422,6 +422,37 @@ fn device_run(count: usize) -> (Alpha, OsRequestEvent) {
 }
 
 #[test]
+fn consecutive_grants_reuse_only_confirmed_ram_holes_and_stop_at_new_backing() {
+    use nanami_uapi::os::*;
+    let count = OS_DEVICE_PAGE_LEASES_MAX;
+    let (mut alpha, grant) = device_run(count);
+    let peer = grant.arg0;
+    let first = alpha.processes.next_device_view_address(peer).unwrap();
+    alpha.processes.register_pool_page_run(peer, 0x800000, 2048, 8192, 1024).unwrap();
+    alpha.processes.register_physical_allocation(peer, 0xd00000, 4096, 16384, 2).unwrap();
+    alpha.processes.take_physical_page_range_visits();
+    assert_eq!(alpha.handle_device_page_leases(grant), Ok((first, count, Ok(()))));
+    assert_eq!(alpha.processes.take_physical_page_range_visits(), 1025);
+    let revoke = OsRequestEvent { arg2: first, ..grant };
+    assert_eq!(alpha.handle_device_page_leases(revoke), Ok((first, count, Ok(()))));
+
+    // A deferred RAM alias has no PTE, yet it still owns the destination.
+    let prefix = count / 2;
+    let occupied = first + prefix * PAGE_SIZE;
+    alpha.processes.register_physical_allocation(peer, occupied, 5000, 32768, 1).unwrap();
+    alpha.processes.defer_active_physical_allocation(peer, occupied, 1).unwrap();
+    assert_eq!(alpha.handle_device_page_leases(grant),
+        Ok((first, prefix, Err(CapabilityError::IllegalOperation))));
+    let vm = alpha.processes.vm_space(peer).unwrap();
+    assert!(vm.device_page(occupied - PAGE_SIZE).is_some());
+    assert!(vm.device_page(occupied).is_none());
+    assert!(alpha.processes.physical_ownership_overlaps(peer, occupied, occupied + PAGE_SIZE));
+    assert_eq!(alpha.handle_device_page_leases(OsRequestEvent {
+        arg3: OS_DEVICE_PAGE_LEASES_SUPERVISED | prefix, ..revoke
+    }), Ok((first, prefix, Ok(()))));
+}
+
+#[test]
 fn lease_run_query_and_invalid_ranges_do_not_install_or_remove_pages() {
     use nanami_uapi::os::*;
     let (mut alpha, grant) = device_run(OS_DEVICE_PAGE_LEASES_MAX);

@@ -18,6 +18,10 @@ pub(super) struct PhysicalAllocations {
     lookup: core::cell::RefCell<AllocationLookup>,
     // A hint for when to build the optional index, never a cached result.
     page_miss_work: core::cell::Cell<(usize, usize)>,
+    // One hole proved by a full walk of BOTH active and deferred backing.
+    // Splitting extents, swapping backing at the same VA, deferring or
+    // deleting records cannot fill it. Insertion and rebinding can.
+    vacant: core::cell::Cell<Option<VacantRange>>,
     nodes: Nodes,
     free: Option<usize>,
     #[cfg(test)]
@@ -26,6 +30,13 @@ pub(super) struct PhysicalAllocations {
     point_visits: core::cell::Cell<usize>,
     #[cfg(test)]
     unlink_visits: core::cell::Cell<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct VacantRange {
+    owner: usize,
+    start: usize,
+    end: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -699,6 +710,7 @@ impl PhysicalAllocations {
         mut allocations: impl Iterator<Item = ProcessPhysicalAllocation>,
     ) {
         let Some(first) = allocations.next() else { return; };
+        self.invalidate_vacancy(pid);
         let heads = match state {
             AllocationState::Active => &mut self.active,
             AllocationState::Deferred => &mut self.deferred,
@@ -761,20 +773,32 @@ impl PhysicalAllocations {
 
     /// Complete ownership, not just page-table records. Small page-grid queries
     /// reuse the optional exact-key index without allocating a copied snapshot.
-    /// Extents, unaligned records and unavailable indexes keep the full walk.
+    /// Extents and unaligned records require a full walk. Remember the
+    /// surrounding gap only after both lists have been checked to the end.
+    /// This lets consecutive device-page grants share one RAM absence check.
     pub(super) fn ownership_overlaps(&self, pid: usize, start: usize, end: usize) -> bool {
+        if start < end && self.vacant.get().is_some_and(|gap|
+            gap.owner == pid && gap.start <= start && end <= gap.end)
+        {
+            return false;
+        }
         if let Some(overlaps) = self.indexed_ownership_overlap(pid, start, end) {
             return overlaps;
         }
         let mut inspected = 0;
+        let mut gap = VacantRange { owner: pid, start: 0, end: usize::MAX };
         for state in [AllocationState::Active, AllocationState::Deferred] {
             for allocation in self.for_pid(state, pid) {
                 #[cfg(test)]
                 self.range_visits.set(self.range_visits.get() + 1);
-                if allocation.page_count.checked_mul(super::USER_PAGE_SIZE)
+                let Some(stop) = allocation.page_count.checked_mul(super::USER_PAGE_SIZE)
                     .and_then(|bytes| allocation.base_va.checked_add(bytes))
-                    .is_none_or(|stop| allocation.base_va < end && start < stop)
-                {
+                else { return true; };
+                if stop <= start {
+                    gap.start = gap.start.max(stop);
+                } else if allocation.base_va >= end {
+                    gap.end = gap.end.min(allocation.base_va);
+                } else {
                     return true;
                 }
                 inspected += 1;
@@ -785,7 +809,16 @@ impl PhysicalAllocations {
                 }
             }
         }
+        if start < end && inspected >= LOOKUP_SCAN_THRESHOLD {
+            self.vacant.set(Some(gap));
+        }
         false
+    }
+
+    fn invalidate_vacancy(&mut self, pid: usize) {
+        if self.vacant.get().is_some_and(|gap| gap.owner == pid) {
+            self.vacant.set(None);
+        }
     }
 
     fn indexed_ownership_overlap(&self, pid: usize, start: usize, end: usize) -> Option<bool> {
@@ -1174,6 +1207,7 @@ impl PhysicalAllocations {
             next = node.next.get();
         }
         if self.active.get(pid).is_none() { self.active.try_reserve(1).ok()?; }
+        self.invalidate_vacancy(pid);
         // Move the nodes to the active list in the same order as a fresh
         // insertion. Physical references stay live throughout the transfer.
         // Only the optional VA index needs rekeying. It can drop its own
@@ -3418,6 +3452,62 @@ mod tests {
         assert!(allocations.take(AllocationState::Deferred, 1, base + 4096, 1).is_some());
         assert!(!allocations.ownership_overlaps(1, base, base + 8 * 4096));
         assert_lookup_integrity(&allocations, &[1]);
+    }
+
+    #[test]
+    fn ownership_hole_between_active_and_deferred_extents_spans_consecutive_device_pages() {
+        use AllocationState::Deferred;
+        const PAGE: usize = 4096;
+        let start = 0x8000000;
+        let end = start + 469 * PAGE;
+        let mut a = PhysicalAllocations::default();
+        a.insert_many(Active, 1, (0..LOOKUP_SCAN_THRESHOLD).map(|i|
+            sample((i + 1) * PAGE, 10000 + i, 1)));
+        a.insert(Active, 1, sample(start - 3 * PAGE, 20000, 3));
+        a.insert(Deferred, 1, sample(end + 1, 30000, 2));
+        assert!(!a.ownership_overlaps(1, start, start + PAGE));
+        assert_eq!(a.take_range_visits(), LOOKUP_SCAN_THRESHOLD + 2);
+        for va in (start..end).step_by(PAGE) {
+            assert!(!a.ownership_overlaps(1, va, va + PAGE));
+        }
+        assert_eq!(a.take_range_visits(), 0);
+        assert!(a.ownership_overlaps(1, start - 1, start + PAGE));
+        assert!(!a.ownership_overlaps(1, end - PAGE, end + 1));
+        assert!(a.ownership_overlaps(1, end - PAGE, end + 2));
+        a.insert(Active, 2, sample(start, 40000, 1));
+        assert!(a.ownership_overlaps(2, start, start + PAGE));
+        assert!(!a.ownership_overlaps(1, start, start + PAGE));
+        a.insert_many(Deferred, 1, [sample(end + 4 * PAGE, 50000, 1),
+            sample(start + 1, 60000, 1)].into_iter());
+        assert!(a.ownership_overlaps(1, start, start + PAGE));
+        assert!(!a.ownership_overlaps(1, end - PAGE, end));
+        a.insert(Active, 1, sample(end - PAGE, 70000, 1));
+        assert!(a.ownership_overlaps(1, end - PAGE, end));
+        assert!(!a.ownership_overlaps(1, start + 2 * PAGE, start + 3 * PAGE));
+        a.insert(Deferred, 1, sample(usize::MAX - PAGE, 80000, 2));
+        assert!(a.ownership_overlaps(1, start + 2 * PAGE, start + 3 * PAGE));
+    }
+
+    #[test]
+    fn rebinding_pool_pages_invalidates_previous_ownership_absence() {
+        let mut a = PhysicalAllocations::default();
+        let base = 0x8000000;
+        a.insert(Active, 1, sample(0, 100, 2));
+        a.insert_many(Active, 1, (0..LOOKUP_SCAN_THRESHOLD).map(|i|
+            sample((i + 2) * 4096, 10000 + i, 1)));
+        let old = 0x4000000;
+        let pages = (0..64).map(|i| ProcessPhysicalAllocation {
+            owns_frame_cap: false, ..sample(old + i * 4096, 65536 + i, 1)
+        });
+        a.insert_many(Active, 1, pages);
+        for i in (0..64).rev() {
+            a.defer(1, old + i * 4096, 1).unwrap();
+        }
+        assert!(!a.ownership_overlaps(1, base, base + 4096));
+        assert!(a.vacant.get().is_some());
+        assert!(a.rebind_unmapped_pool_run(1, 64, base, 2048, Some).is_some());
+        assert!(a.ownership_overlaps(1, base, base + 4096));
+        assert!(!a.ownership_overlaps(1, old, old + 4096));
     }
 
     #[test]

@@ -86,10 +86,11 @@ fn data_charge(mapping: ProcessMapping) -> u128 {
 // One-page anonymous RW mappings often alternate between untouched
 // reservations and bursts of immediate use. This is a placement hint only.
 #[derive(Clone, Copy, Default)]
-struct SinglePageFaults {
+pub(super) struct SinglePageFaults {
     pending: Option<Word>,
     interval: u8,
     remaining: u8,
+    edits: u8,
 }
 
 struct Storage {
@@ -128,8 +129,8 @@ struct Storage {
 impl Storage {
     fn changed_layout(&mut self) {
         self.anonymous_writes.set(AnonymousWrites::default());
-        // A pending sample which did not fault before the next VMA edit
-        // ends the burst. Never attribute a reused address to an old VMA.
+        // Drop the outstanding sample by default. Only a completed edit
+        // confined to a disjoint range can restore it.
         if self.single_page_faults.get().pending.is_some() {
             self.single_page_faults.set(SinglePageFaults::default());
         }
@@ -380,7 +381,31 @@ impl MappingTable {
 
     pub fn remember_single_page(&self, base: Word) {
         if let Some(cell) = self.single_page_history() {
-            cell.set(SinglePageFaults { pending: Some(base), ..cell.get() });
+            let history = cell.get();
+            if history.pending.is_none() {
+                cell.set(SinglePageFaults { pending: Some(base), edits: 0, ..history });
+            }
+        }
+    }
+
+    /// Peers can insert and remove unrelated ranges before the sampling
+    /// thread gets to run. Bound the delay so an idle reservation cannot
+    /// prevent sampling new bursts indefinitely. This carries no PTE proof.
+    pub(super) fn disjoint_sample(&self, base: Word, end: Word) -> Option<SinglePageFaults> {
+        let mut sample = self.single_page_history()?.get();
+        let page = sample.pending?;
+        if sample.edits >= 16 || (base < page.saturating_add(4096) && page < end) {
+            return None;
+        }
+        sample.edits += 1;
+        Some(sample)
+    }
+
+    pub(super) fn restore_sample(&self, pending: Option<SinglePageFaults>) {
+        if let Some(sample) = pending {
+            if let Some(cell) = self.single_page_history() {
+                cell.set(sample);
+            }
         }
     }
 

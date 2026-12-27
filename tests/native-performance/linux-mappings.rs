@@ -644,6 +644,54 @@ pub fn request_process_mapping_protect(pid: Word, base: Word, bytes: Word, prot:
 }
 
 #[test]
+fn peer_mappings_and_adjacent_coalescing_keep_the_inflight_fault_sample() {
+    let mut r = Runtime::new();
+    let base = 0x20_000;
+    assert!(r.add_anonymous_mapping(1, base, 4096, 3));
+    r.child.mappings = r.process.mappings;
+    r.child.vm_group = 1;
+    let table = r.process.mappings;
+    table.remember_single_page(base);
+    // Another thread makes an adjacent allocation before the first fault.
+    assert!(r.add_anonymous_mapping(2, base + 4096, 4096, 3));
+    r.child.mappings.remember_single_page(base + 4096);
+    assert!(r.add_anonymous_mapping(2, base + 0x10000, 4096, 3));
+    assert!(r.remove_mapping(2, base + 0x10000, 4096));
+    assert!(r.remove_mapping(2, base + 4096, 4096));
+    table.record_single_page_fault(base + 4096);
+    assert!(!table.take_single_page_prefault());
+    table.record_single_page_fault(base);
+    assert!(table.take_single_page_prefault());
+    assert!(!table.take_single_page_prefault());
+}
+
+#[test]
+fn reused_addresses_and_idle_samples_do_not_prefault_a_new_burst() {
+    let mut r = Runtime::new();
+    let base = 0x20_000;
+    assert!(r.add_anonymous_mapping(1, base, 4096, 3));
+    let table = r.process.mappings;
+    table.remember_single_page(base);
+    assert!(r.remove_mapping(1, base, 4096));
+    assert!(r.add_anonymous_mapping(1, base, 4096, 3));
+    table.record_single_page_fault(base);
+    assert!(!table.take_single_page_prefault());
+
+    table.remember_single_page(base);
+    for _ in 0..10 {
+        assert!(r.add_anonymous_mapping(1, base + 8192, 4096, 3));
+        assert!(r.remove_mapping(1, base + 8192, 4096));
+    }
+    table.record_single_page_fault(base);
+    assert!(!table.take_single_page_prefault());
+    table.remember_single_page(base);
+    assert!(r.protect_mapping(1, base, 4096, 1));
+    assert!(r.protect_mapping(1, base, 4096, 3));
+    table.record_single_page_fault(base);
+    assert!(!table.take_single_page_prefault());
+}
+
+#[test]
 fn single_page_prefaults_resample_across_unmaps_and_stop_on_a_cold_reservation() {
     let mut table = MappingTable::EMPTY;
     let page = ProcessMapping { base: 0x10000, size: 4096, prot: 3, anonymous: true, data_exempt: false };

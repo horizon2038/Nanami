@@ -92,6 +92,7 @@ impl Runtime {
         };
         let old_layout = process.mappings.layout_generation();
         let edit_end = new_end;
+        let sample = process.mappings.disjoint_sample(base, edit_end);
         if process.mappings.indexed_merge_needed(base, new_end, entry) == Some(false) {
             // No original same-kind range can start a merge, so retain would
             // remove nothing and cannot expand this extent. Preserve push's
@@ -99,6 +100,7 @@ impl Runtime {
             if !process.mappings.push(entry) {
                 return false;
             }
+            process.mappings.restore_sample(sample);
             let new_layout = process.mappings.layout_generation();
             self.file_io_mapping_changed(old_layout, new_layout, base, edit_end);
             return true;
@@ -139,6 +141,7 @@ impl Runtime {
             return false;
         }
         // Coalescing an adjacent VMA does not replace its backing.
+        process.mappings.restore_sample(sample);
         let new_layout = process.mappings.layout_generation();
         self.file_io_mapping_changed(old_layout, new_layout, base, edit_end);
         true
@@ -156,9 +159,11 @@ impl Runtime {
         let Some(process) = self.managed_process_mut(pid) else {
             return false;
         };
+        let sample = process.mappings.disjoint_sample(base, end);
         if let Some(slot) = whole_mapping_slot(&process.mappings, base, end) {
             let old_layout = process.mappings.layout_generation();
             process.mappings.remove(slot);
+            process.mappings.restore_sample(sample);
             process.mappings.set_page_lock(base, end, false);
             let new_layout = process.mappings.layout_generation();
             self.file_io_mapping_changed(old_layout, new_layout, base, end);
@@ -171,6 +176,7 @@ impl Runtime {
         // Only a real unmap retires locks. Protection edits also use the
         // internal fragment remover, and must preserve them.
         if let Some(process) = self.managed_process_mut(pid) {
+            process.mappings.restore_sample(sample);
             process.mappings.set_page_lock(base, end, false);
         }
         true

@@ -354,12 +354,13 @@ VMAs, including unbacked reservations. Fork copies the virtual intervals but
 only snapshots actual backing; CLONE_VM uses the same table.
 
 On x86-64 an ordinary private anonymous read/write mapping of 1 to 4096
-bytes starts with the same demand policy. When that page faults before
-the next VMA edit, a successful repair lets the VM populate subsequent
-one-page allocations immediately. The interval between samples doubles
-up to 32 allocations. An untouched sample at the next layout change
-returns the VM to demand allocation. CLONE_VM peers share the history
-and fork starts a fresh history. The hint affects placement only.
+bytes starts with the same demand policy. A successful fault repair lets
+the VM populate subsequent one-page allocations immediately. The interval
+between samples doubles up to 32 allocations. CLONE_VM peers share one
+outstanding sample. Up to 16 intervening insertions or removals outside
+its page can preserve it, including coalescing with an adjacent VMA.
+Replacing or removing the sampled page drops an untouched sample.
+Fork starts a fresh history. The hint affects placement only.
 Explicit MAP_NORESERVE, MAP_POPULATE and MAP_FIXED requests keep their
 own policies.
 

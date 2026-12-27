@@ -20,7 +20,7 @@ pub(super) fn allocate_inode(
         })
         .ok_or(RequestError::Status(VFS_RESPONSE_FILE_TOO_LARGE))?;
     let grow = flags & VFS_ALLOCATE_KEEP_SIZE == 0 && end > inode.size as usize;
-    if grow && runtime.mapped_pages.pins(inode_no) {
+    if grow && runtime.mapped_pages.pins_tail(inode_no, inode.size as usize) {
         return Err(RequestError::Status(VFS_RESPONSE_MAPPING_BUSY));
     }
     if inode.block[EXT2_DOUBLE_INDIRECT_INDEX + 1] != 0 {
@@ -54,10 +54,14 @@ pub(super) fn resize_inode(
     if length == inode.size as usize {
         return Ok(());
     }
-    // A9N is unchanged: VFS cannot revoke VMAs supervised by Alter. Until
-    // resize invalidation is added, reject it explicitly rather than leave
-    // accessible stale pages (or silently change MAP_SHARED into snapshots).
-    if runtime.mapped_pages.pins(inode_no) {
+    // Shrinking can invalidate resident and deferred pages. Growing a
+    // mapped file preserves all leases unless it exposes EOF padding.
+    let blocked = if length < inode.size as usize {
+        runtime.mapped_pages.pins(inode_no)
+    } else {
+        runtime.mapped_pages.pins_tail(inode_no, inode.size as usize)
+    };
+    if blocked {
         return Err(RequestError::Status(
             nanami_client::vfs::VFS_RESPONSE_MAPPING_BUSY,
         ));

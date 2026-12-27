@@ -1156,10 +1156,17 @@ alias管理に既存memfd機構を使用する。guestのwrite permissionは付�
 peerであるmapper自身のaliasはAlphaの通常RAM共有でありR/Wである。read-onlyは
 下流application mappingの契約であり、任意のclientへreadonly capabilityを配るAPIではない。
 
-page lease中のfile size変更は専用status `VFS_RESPONSE_MAPPING_BUSY=0x91180001`
-で拒否し、Alterは`EBUSY`へ変換する。VMA invalidationを実装したという意味ではない。
-上限はVFS全体で1024 backing pages / 4096 leases。writable file共有、EOF以降の
-初期mapping、lease中のresizeはこの契約に含まれない。
+ext2 の page lease が残っていても、既存のページに影響しないファイル拡張は許可する。
+旧 EOF がページ途中にあり、そのページに lease がある場合は、EOF 以降に書かれた
+パディングを公開しないよう、最後の alias が解放されるまで拡張を拒否する。
+縮小は引き続き inode の全 lease が解放されるまで拒否する。
+いずれも専用 status `VFS_RESPONSE_MAPPING_BUSY=0x91180001` を Alter が
+`EBUSY` に変換する。既存 VMA の長さは自動で変わらない。
+
+書き込み可能な `MAP_SHARED` は `VFS_REQUEST_MAP_WRITE_PAGE=0x9138` を使う。
+arg3 はマッピング時に観測したファイルサイズである。遅延ページフォルトの時点で
+ファイルが拡張されていても、offset が観測したサイズ未満であり、現在のサイズが
+観測値以上ならページを共有できる。各ページの書き戻しはファイル内の範囲に限る。
 
 ### POSIX接続のidentity取得
 

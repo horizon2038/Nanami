@@ -268,6 +268,13 @@ impl Pages {
         self.pages.iter().any(|page| page.inode == inode)
     }
 
+    /// An alias may have dirty padding past EOF. Only growth into that
+    /// specific page could expose those bytes or require invalidating it.
+    pub(super) fn pins_tail(&self, inode: u32, size: usize) -> bool {
+        let tail = size % PAGE_BYTES;
+        tail != 0 && self.find_page(inode, size - tail).is_some()
+    }
+
     pub(super) fn has_writers(&self) -> bool {
         !self.scratch.is_empty()
     }
@@ -369,8 +376,8 @@ fn submit_page(runtime: &mut Ext2Runtime, index: usize) -> Result<(), RequestErr
     let page = &runtime.mapped_pages.pages[index];
     let (id, offset, address) = (page.inode, page.offset as usize, page.address);
     let mut inode = read_inode(runtime, id)?;
-    // The live lease pins this inode and its size even across unlink or
-    // replacement by rename. Only file bytes may reach the block cache.
+    // The live lease prevents shrink and growth into this page's EOF
+    // padding, including across unlink or replacement by rename.
     if offset >= inode.size as usize {
         return Err(RequestError::Protocol);
     }
@@ -443,9 +450,11 @@ fn operate(request: ServiceRequest, runtime: &mut Ext2Runtime) -> Result<Word, R
     let scratch = request.code == nanami_client::vfs::VFS_REQUEST_MAP_SCRATCH_PAGE;
     let writable = scratch || request.code == nanami_client::vfs::VFS_REQUEST_MAP_WRITE_PAGE;
     if writable {
-        // A legacy scratch grant cannot authorize named files. For the
-        // new request, close the fstat-to-first-lease size race here.
-        if (scratch && inode.links_count != 0) || (!scratch && request.arg3 != inode.size as Word)
+        // A legacy scratch grant cannot authorize named files. A lazy
+        // fault may arrive after growth. The requested page must still
+        // start inside the original extent and that extent must still fit.
+        if (scratch && inode.links_count != 0)
+            || (!scratch && (offset >= request.arg3 || request.arg3 > inode.size as Word))
         {
             return Err(RequestError::Unsupported);
         }

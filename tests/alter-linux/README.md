@@ -1176,7 +1176,7 @@ mistaken for evidence that native capability access was actually removed.
 `file-mapping.c` exercises ordinary-file read-only `MAP_SHARED` through the real
 VFS/Alpha path: two aliases, native backing coherence via pwrite, fork, FD close,
 unlink, partial unmap, final-page zero fill, mprotect write rejection, and final
-lease reclamation. Resizing a pinned file returns `EBUSY`, then succeeds after
+lease reclamation. Shrinking a pinned file returns `EBUSY`, then succeeds after
 unmap. The Tiny Core `--desktop --with-tests` recipe includes this fixture and
 the desktop probe executes it before starting Xfbdev/wbar.
 
@@ -1673,9 +1673,13 @@ browser=$!
 ```
 
 Debian Chromium 156.0.8078.159 passed this check on four KVM vCPUs at
-1920×1080 with VirtIO Venus. The browser still logged missing udev,
-cache and GL sync facilities. A passing page test does not establish
-sandbox support, profile persistence or GPU acceleration for every layer.
+1920×1080 with VirtIO Venus. Check for `Gpu Cache Creation failed` in
+the log as well. The block cache keeps an 8 KiB header mapped while
+extending the file, as exercised by `shared-file-resize.c`. With ext2
+growth enabled this error disappeared in a fresh profile. Missing system
+D-Bus, udev, OOM score adjustment and GLX sync support still produced
+warnings. This page test does not establish sandbox support, profile
+persistence or GPU acceleration for every layer.
 
 ## time(2), clock_nanosleep and ncurses regression (2026-10-15)
 
@@ -2304,6 +2308,14 @@ second page read-only, extends the file with pwrite before touching the
 mapping and closes the descriptor. After mremap it checks the last byte of
 the file and the zero padding in the same page. Exit status 77 identifies
 an unexpected SIGBUS. Require status zero and `SHARED-GROW-PASS`.
+
+Build `shared-file-resize.c` with the same flags. Run on Alter/Linux with
+ext2 and require `SHARED-RESIZE-PASS`. The probe holds an 8 KiB writable
+header across a second descriptor's extension to 264 KiB, then checks a
+deferred fault, alias coherence, fallocate, pwrite, unlink and writeback.
+It explicitly checks Alter's EBUSY limits on shrinking leased files and
+exposing a leased page's EOF padding. After final release the test grows
+the file and verifies that padding written by the former alias stays hidden.
 
 ## Anonymous mapping, first access and release
 

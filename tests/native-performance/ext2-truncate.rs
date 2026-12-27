@@ -49,6 +49,9 @@ impl MappedPages {
     fn pins(&self, _: u32) -> bool {
         self.0
     }
+    fn pins_tail(&self, _: u32, size: usize) -> bool {
+        self.0 && size % 4096 != 0
+    }
 }
 #[path = "../../nanami/servers/core-services/ext2-server/src/truncate.rs"]
 mod production;
@@ -218,7 +221,7 @@ fn fixture(blocks: usize) -> (Ext2Runtime, Ext2Inode) {
 }
 
 #[test]
-fn pinned_read_pages_reject_resize_before_metadata_or_block_mutation() {
+fn pinned_read_pages_reject_shrink_and_partial_tail_growth_before_mutation() {
     let (mut runtime, mut inode) = fixture(3);
     let before = inode;
     runtime.mapped_pages.0 = true;
@@ -230,9 +233,29 @@ fn pinned_read_pages_reject_resize_before_metadata_or_block_mutation() {
     assert_eq!(runtime.inode_writes, 0);
     assert!(runtime.freed.is_empty());
     assert_eq!(
+        production::resize_inode(&mut runtime, 7, &mut inode, before.size as usize + 1),
+        Err(RequestError::Status(vfs::VFS_RESPONSE_MAPPING_BUSY))
+    );
+    assert_eq!(runtime.inode_writes, 0);
+    assert_eq!(
         production::resize_inode(&mut runtime, 7, &mut inode, before.size as usize),
         Ok(())
     );
+}
+
+#[test]
+fn pinned_full_pages_allow_sparse_and_preallocated_extension() {
+    let (mut r, mut inode) = fixture(4096 / BLOCK_SIZE);
+    let prefix = r.disk.clone();
+    r.mapped_pages.0 = true;
+    production::resize_inode(&mut r, 7, &mut inode, 8192).unwrap();
+    assert_eq!(inode.size, 8192);
+    assert_eq!(r.disk, prefix);
+    production::allocate_inode(&mut r, 7, &mut inode, 8192, 43, 0).unwrap();
+    assert_eq!(inode.size, 8192 + 43);
+    assert_eq!(r.committed, inode);
+    assert!(r.freed.is_empty());
+    assert_eq!(r.disk[1], prefix[1]);
 }
 
 #[test]

@@ -633,3 +633,50 @@ fn writable_lease_retires_only_the_mapped_inode_version_even_after_final_unmap()
     assert_eq!(r.file_versions.get(8), other);
     assert_eq!(r.data[0], 42);
 }
+
+#[test]
+fn only_the_last_partial_page_blocks_growth_until_its_last_alias_is_gone() {
+    let mut r = runtime();
+    let first = request(0, 20, 0, false);
+    let end = request(0, 20, 4096, false);
+    let alias = request(1, 21, 4096, false);
+    assert_eq!(mapped_pages::handle(first, &mut r).0, OS_RESPONSE_OK);
+    assert!(r.mapped_pages.pins(7));
+    assert!(!r.mapped_pages.pins_tail(7, 5000));
+    assert_eq!(mapped_pages::handle(end, &mut r).0, OS_RESPONSE_OK);
+    assert_eq!(mapped_pages::handle(alias, &mut r).0, OS_RESPONSE_OK);
+    assert!(r.mapped_pages.pins_tail(7, 5000));
+    assert!(!r.mapped_pages.pins_tail(8, 5000));
+    assert!(!r.mapped_pages.pins_tail(7, 8192));
+    assert_eq!(mapped_pages::handle(request(0, 20, 4096, true), &mut r).0, OS_RESPONSE_OK);
+    assert!(r.mapped_pages.pins_tail(7, 5000));
+    assert_eq!(mapped_pages::handle(request(1, 21, 4096, true), &mut r).0, OS_RESPONSE_OK);
+    assert!(!r.mapped_pages.pins_tail(7, 5000));
+    assert_eq!(mapped_pages::handle(request(0, 20, 0, true), &mut r).0, OS_RESPONSE_OK);
+    r.mapped_pages.assert_consistent();
+}
+
+#[test]
+fn deferred_writer_accepts_growth_only_for_offsets_inside_the_original_file() {
+    let mut r = runtime();
+    r.data.resize(8192, 0);
+    let mut req = request(0, 20, 0, false);
+    req.code = vfs::VFS_REQUEST_MAP_WRITE_PAGE;
+    req.arg3 = r.data.len();
+    let (status, first, _) = mapped_pages::handle(req, &mut r);
+    assert_eq!(status, OS_RESPONSE_OK);
+    unsafe { *(first as *mut u8) = 41; }
+    r.data.resize(16384, 0);
+    req.arg1 = 8192;
+    assert_ne!(mapped_pages::handle(req, &mut r).0, OS_RESPONSE_OK);
+    req.arg1 = 4096;
+    let (status, second, _) = mapped_pages::handle(req, &mut r);
+    assert_eq!(status, OS_RESPONSE_OK);
+    unsafe { *(second as *mut u8) = 42; }
+    for offset in [0, 4096] {
+        assert_eq!(mapped_pages::handle(request(0, 20, offset, true), &mut r).0, OS_RESPONSE_OK);
+    }
+    assert_eq!((r.data[0], r.data[4096], r.data[8192]), (41, 42, 0));
+    assert_eq!(r.data.len(), 16384);
+    r.mapped_pages.assert_consistent();
+}

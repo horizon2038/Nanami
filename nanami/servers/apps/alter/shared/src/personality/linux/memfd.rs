@@ -771,7 +771,7 @@ pub(super) fn map_shared_file(
     };
     if writable {
         // No VM peer is suspended across provider I/O. The first lease
-        // pins the inode size. Do not downgrade failed writes to snapshots.
+        // prevents shrink. Do not downgrade failed writes to snapshots.
         let initial = if eager_file_pages(bytes) { bytes } else { LINUX_PAGE_SIZE };
         for delta in (0..initial).step_by(LINUX_PAGE_SIZE) {
             if let Err(error) = page(runtime, id, (offset + delta) / LINUX_PAGE_SIZE) {
@@ -913,7 +913,7 @@ pub(super) fn remap(
         resource: id,
         ..LinuxFile::EMPTY
     };
-    // A lazy MAP_SHARED view can grow with the file before its first
+    // A MAP_SHARED view can grow with the file, including after its first
     // page lease. Check the retained FD before replacing either mapping.
     // Keep the actual EOF for SIGBUS, even if the new VMA extends past it.
     if new_size > old_size {

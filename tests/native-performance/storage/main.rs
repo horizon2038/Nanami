@@ -73,7 +73,7 @@ mod mapped_pages {
 }
 impl MappedPages {
     fn has_writers(&self) -> bool { self.pinned }
-    fn pins(&self, _: u32) -> bool { self.pinned }
+    fn pins_tail(&self, _: u32, size: usize) -> bool { self.pinned && size % 4096 != 0 }
     unsafe fn update(&self, inode: u32, offset: usize, source: Word, bytes: usize) {
         self.updates.borrow_mut().push((inode, offset,
             std::slice::from_raw_parts(source as *const u8, bytes).to_vec()));

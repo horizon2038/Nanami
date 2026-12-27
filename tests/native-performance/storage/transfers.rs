@@ -585,7 +585,7 @@ fn cached_payload_does_not_bypass_device_or_output_bounds() {
 }
 
 #[test]
-fn pinned_read_pages_receive_each_successful_write_and_growth_is_rejected() {
+fn pinned_read_pages_receive_each_write_and_guard_partial_eof_padding() {
     let mut runtime = runtime(vec![100, 101]);
     runtime.mapped_pages.pinned = true;
     let mut inode = Ext2Inode { size: (2 * BLOCK_SIZE) as u32 };
@@ -600,6 +600,18 @@ fn pinned_read_pages_receive_each_successful_write_and_growth_is_rejected() {
     assert_eq!(write(&mut runtime, &mut inode, 3 * BLOCK_SIZE, &[]), Ok(0));
     assert_eq!(inode.size, (2 * BLOCK_SIZE) as u32);
     assert_eq!(runtime.mapped_pages.updates.borrow().len(), 2);
+}
+
+#[test]
+fn appending_after_a_full_mapped_page_preserves_existing_blocks() {
+    let mut runtime = runtime(vec![100, 101, 102, 103, 104]);
+    runtime.mapped_pages.pinned = true;
+    let mut inode = Ext2Inode { size: 4096 };
+    assert_eq!(write(&mut runtime, &mut inode, 4096, &[0x55; 16]), Ok(16));
+    assert_eq!(inode.size, 4112);
+    let updates = runtime.mapped_pages.updates.borrow();
+    assert_eq!(updates.len(), 1);
+    assert_eq!((updates[0].1, updates[0].2.as_slice()), (4096, &[0x55; 16][..]));
 }
 
 #[test]

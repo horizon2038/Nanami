@@ -28,9 +28,7 @@ impl ImageView {
 
 #[derive(Clone, Copy)]
 pub(super) enum Surface {
-    Detached {
-        mode: Option<(usize, usize)>,
-    },
+    Detached,
     Queue {
         base: Word,
         image: ImageView,
@@ -45,7 +43,7 @@ pub(super) enum Surface {
 }
 
 impl Surface {
-    pub const EMPTY: Self = Self::Detached { mode: None };
+    pub const EMPTY: Self = Self::Detached;
 
     pub fn queue(base: Word, width: usize, height: usize) -> Self {
         Self::Queue {
@@ -56,7 +54,7 @@ impl Surface {
 
     pub fn image(self) -> Option<ImageView> {
         match self {
-            Self::Detached { .. } => None,
+            Self::Detached => None,
             Self::Queue { image, .. } => Some(image),
             Self::Fbdev { live, capture, .. } => Some(ImageView {
                 address: capture.unwrap_or(live.address),
@@ -75,10 +73,8 @@ impl Surface {
             return Err(RequestError::InvalidArgument);
         };
         // A failed release may have consumed its mapping. Never sample
-        // or retry uncertain addresses. Preserve the mode for reattach.
-        *self = Self::Detached {
-            mode: Some((live.width, live.height)),
-        };
+        // or retry uncertain addresses. The window retains the mode.
+        *self = Self::Detached;
         let result = capture.map_or(Ok(()), |base| {
             nanami_runtime::request_mapping_release(base, live.bytes)
         });
@@ -99,7 +95,7 @@ impl Surface {
             Self::Fbdev { .. } => {
                 let _ = self.detach_fbdev();
             }
-            Self::Detached { .. } | Self::Registered(_) => {}
+            Self::Detached | Self::Registered(_) => {}
         }
     }
 }

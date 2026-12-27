@@ -45,7 +45,7 @@ impl Compositor {
     fn propose_content_size(&mut self, index: usize, width: Word, height: Word) {
         let w = self.windows[index];
         if w.input_queue == 0 {
-            if matches!(w.surface, Surface::Detached { .. }) {
+            if matches!(w.surface, Surface::Detached) {
                 let _ = self.resize_viewport(w.owner_pid, w.id, width, height);
             }
             return;
@@ -95,6 +95,9 @@ impl Compositor {
         let index = self.find_owned_window(owner, id)?;
         self.validate_resize(index, width, height)?;
         let old = self.windows[index];
+        if old.framebuffer_mode.is_some() {
+            return Err(RequestError::InvalidArgument);
+        }
         let Surface::Queue { base: old_queue, image } = old.surface else {
             return Err(RequestError::InvalidArgument);
         };
@@ -133,7 +136,9 @@ impl Compositor {
         self.validate_resize(index, width, height)?;
         // Linux fbdev mmaps retain their resolution/stride until a mode change.
         // Resize the viewport without invalidating those guest mappings.
-        if matches!(self.windows[index].surface, Surface::Queue { .. }) {
+        if self.windows[index].framebuffer_mode.is_none()
+            && matches!(self.windows[index].surface, Surface::Queue { .. })
+        {
             return Err(RequestError::InvalidArgument);
         }
         self.commit_size(index, width, height);

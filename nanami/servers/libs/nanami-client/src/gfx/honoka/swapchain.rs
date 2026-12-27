@@ -98,11 +98,8 @@ impl<'a> ImageSwapchain<'a> {
         height: Word,
         stream: bool,
     ) -> Result<Self, RequestError> {
-        let target = ImageTarget::open(port, window)?;
+        let target = ImageTarget::open_sized(port, window, width, height)?;
         let desc = target.descriptor();
-        if (desc.width as Word, desc.height as Word) != (width, height) {
-            return Err(RequestError::Unsupported);
-        }
         let size = desc.packed_bytes().ok_or(RequestError::Protocol)?;
         let mut pair = Self {
             target,

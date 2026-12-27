@@ -256,13 +256,16 @@ impl Compositor {
         let window = self.windows[index];
         if !matches!(
             window.surface,
-            Surface::Detached { .. } | Surface::Registered(_)
+            Surface::Detached | Surface::Registered(_)
         ) {
             return Err(INVALID);
         }
         let content = window.content_rect();
         match code {
-            HONOKA_REQUEST_IMAGE_SESSION if [a, b, c] == [0; 3] => {
+            HONOKA_REQUEST_IMAGE_SESSION if c == 0 => {
+                if (a, b) != (0, 0) && (a, b) != window.surface_extent() {
+                    return Err(INVALID);
+                }
                 if self.images.session.is_none() {
                     self.images.session = Some(Session::open(self.framebuffer.display_port())?);
                 }
@@ -275,7 +278,7 @@ impl Compositor {
                 let reply = self.images.attach(
                     owner,
                     id,
-                    (content.width as Word, content.height as Word),
+                    window.surface_extent(),
                     Transfer {
                         source: a,
                         token: b,
@@ -283,7 +286,7 @@ impl Compositor {
                     c,
                     code == HONOKA_REQUEST_ATTACH_IMAGE_STREAM,
                 )?;
-                if matches!(window.surface, Surface::Detached { .. }) {
+                if matches!(window.surface, Surface::Detached) {
                     self.windows[index].surface = Surface::Registered(None);
                 }
                 Ok(reply)

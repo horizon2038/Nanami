@@ -26,10 +26,14 @@ mapping; a cleanup failure retains that mapping and must be resolved before
 another replacement can be allocated. The frame may temporarily be blank until
 the client repaints; this is not a double-buffered presentation protocol.
 
-Alter/Linux fbdev uses `honoka_resize_viewport` instead: existing `/dev/fb0`
-mmaps, resolution, and stride remain valid. A smaller window clips and a larger
-window pads the fixed-resolution canvas; neither silently stretches it nor
-changes the guest's display mode. Select the guest mode with `--fb-size`.
+Alter/Linux selects a mode with `honoka_set_framebuffer_mode` before
+attaching fbdev, a damage queue or a KMS image stream. The returned size is
+limited by the physical display. The decorated content rectangle can be
+smaller. Honoka validates the swapchain's requested dimensions when opening
+the image session and checks each imported layout again on attachment.
+`honoka_resize_viewport` keeps the original mapping and stride. A smaller
+window clips the canvas and a larger window pads it. Select the guest mode
+with `alter --fb-size` or `negoto run --resolution`.
 
 # Shell terminal
 

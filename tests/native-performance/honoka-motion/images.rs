@@ -319,6 +319,56 @@ fn producer_reuses_only_confirmed_releases_and_stops_on_lost_reply() {
 }
 
 #[test]
+fn full_display_stream_keeps_its_last_row_and_column_across_f11() {
+    gpu_mock::reset();
+    let (mut c, pixels) = setup();
+    let id = c.create_window(OWNER, 0, 0, 800, 600).unwrap();
+    assert_eq!(c.window_content_size(OWNER, id).unwrap(), (792, 566));
+    assert!(c.set_framebuffer_mode(DESKTOP, id, 800, 600).is_err());
+    assert!(c.set_framebuffer_mode(OWNER, id, 0, 600).is_err());
+    assert_eq!(c.set_framebuffer_mode(OWNER, id, 1920, 1080).unwrap(), (800, 600));
+    assert!(c.image_request(OWNER, OPEN, [id, 792, 566, 0]).is_err());
+    let (base, _) = c.attach_input_queue(OWNER, id).unwrap();
+    let mut events = honoka_api::WindowEventQueue::new(base);
+    IMAGE_SERVER.with_borrow_mut(|s| *s = Some((OWNER, DESKTOP, c)));
+    gpu_mock::caller(OWNER);
+    let mut stream = honoka_api::ImageSwapchain::open_stream(20, 21, id, 800, 600).unwrap();
+    let address = stream.buffers().unwrap().0.address();
+    unsafe {
+        let image = std::slice::from_raw_parts_mut(address as *mut u32, 800 * 600);
+        image.fill(0x123456);
+        image[599 * 800..].fill(0xfedcba);
+        image[100 * 800 + 799] = 0xabcdef;
+    }
+    assert!(stream.publish([&[]; 3]).unwrap());
+    IMAGE_SERVER.with_borrow_mut(|server| {
+        let c = &mut server.as_mut().unwrap().2;
+        c.invalidate_presented_framebuffers(id, false);
+        while c.render_if_needed() {}
+        assert!(c.set_framebuffer_mode(OWNER, id, 640, 400).is_err());
+        for (width, height) in [(800, 600), (792, 566), (800, 600)] {
+            c.process_input(InputEvent::Key { code: 0x57, pressed: true });
+            c.process_input(InputEvent::Key { code: 0x57, pressed: false });
+            c.resize_viewport(OWNER, id, width, height).unwrap();
+            assert_eq!(c.window_content_size(OWNER, id).unwrap(), (width, height));
+            while c.render_if_needed() {}
+            if width == 800 {
+                assert!(pixels[599 * 800..].iter().all(|p| p & 0xffffff == 0xfedcba));
+                assert_eq!(pixels[100 * 800 + 799] & 0xffffff, 0xabcdef);
+            }
+        }
+        while events.pop().is_some() {}
+        c.process_input(move_by(900, 900));
+        let (kind, _, x, y, _) = input::unpack_input_event(events.pop().unwrap());
+        assert_eq!((kind, x, y), (input::INPUT_EVENT_KIND_MOUSE_MOVE, 799, 599));
+    });
+    stream.close().unwrap();
+    gpu_mock::caller(DESKTOP);
+    IMAGE_SERVER.with_borrow_mut(|s| s.take().unwrap().2.destroy_window(OWNER, id).unwrap());
+    assert_eq!(gpu_mock::live(), 0);
+}
+
+#[test]
 fn stream_skips_unread_frames_without_modifying_the_displayed_slot() {
     gpu_mock::reset();
     let (mut c, pixels) = setup();

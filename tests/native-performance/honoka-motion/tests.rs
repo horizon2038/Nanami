@@ -1084,6 +1084,30 @@ fn guest_viewport_resize_preserves_mapping_and_source_stride() {
 }
 
 #[test]
+fn fixed_framebuffer_mode_applies_to_fbdev_and_the_legacy_damage_queue() {
+    for fbdev in [false, true] {
+        let (mut c, pixels) = setup();
+        assert_eq!(c.set_framebuffer_mode(18, 1, 800, 600).unwrap(), (800, 600));
+        let address = if fbdev {
+            let (base, size) = c.attach_logical_framebuffer_to_process(18, 1, 19).unwrap();
+            assert_eq!(size, 800 * 600 * 4);
+            base
+        } else {
+            let (base, size) = c.attach_logical_framebuffer(18, 1).unwrap();
+            assert_eq!(size, honoka_api::HONOKA_DAMAGE_QUEUE_BYTES + 800 * 600 * 4);
+            assert!(c.resize_surface(18, 1, 160, 100).is_err());
+            base + honoka_api::HONOKA_DAMAGE_QUEUE_BYTES
+        };
+        unsafe { (address as *mut u32).add(800 * 600 - 1).write(0x123456); }
+        c.process_input(InputEvent::Key { code: 0x57, pressed: true });
+        c.resize_viewport(18, 1, 800, 600).unwrap();
+        while c.render_if_needed() {}
+        assert_eq!(pixels[800 * 600 - 1] & 0xffffff, 0x123456);
+        c.destroy_window(18, 1).unwrap();
+    }
+}
+
+#[test]
 fn guest_remap_keeps_mode_after_viewport_resize() {
     let (mut compositor, _pixels) = setup();
     let (_, bytes) = compositor

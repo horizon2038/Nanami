@@ -120,6 +120,14 @@ pub fn handle_request(request: ServiceRequest, compositor: &mut Compositor) -> (
                 Err(e) => (map_request_error_to_status(e), 0, 0),
             }
         }
+        nanami_client::gfx::honoka::HONOKA_REQUEST_SET_FRAMEBUFFER_MODE => {
+            match compositor.set_framebuffer_mode(
+                request.identifier, request.arg0, request.arg1, request.arg2,
+            ) {
+                Ok((width, height)) => (nanami_runtime::OS_RESPONSE_OK, width, height),
+                Err(e) => (map_request_error_to_status(e), 0, 0),
+            }
+        }
         nanami_client::gfx::honoka::HONOKA_REQUEST_GET_WINDOW_CONTENT_SIZE => {
             match compositor.window_content_size(request.identifier, request.arg0) {
                 Ok((width, height)) => (

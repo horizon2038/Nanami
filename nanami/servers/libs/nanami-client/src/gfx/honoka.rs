@@ -203,6 +203,21 @@ pub fn honoka_detach_logical_framebuffer(
     Ok(())
 }
 
+pub fn honoka_set_framebuffer_mode(
+    port: CapabilityDescriptor,
+    window: Word,
+    width: Word,
+    height: Word,
+) -> Result<(Word, Word), RequestError> {
+    let (status, w, h) = call_port(
+        port, HONOKA_REQUEST_SET_FRAMEBUFFER_MODE, window, width, height, 0, 4,
+    )?;
+    if status != OS_RESPONSE_OK {
+        return Err(RequestError::Status(status));
+    }
+    Ok((w, h))
+}
+
 pub fn honoka_get_window_content_size(
     honoka_port: CapabilityDescriptor,
     window_id: Word,

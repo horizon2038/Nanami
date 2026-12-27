@@ -332,8 +332,10 @@ negoto run --bundle /alter/linux/debian-desktop --resolution 1280x720 debian-des
 
 Alternatively set `"io.nanami.graphics.resolution": "1280x720"` in the bundle's
 `annotations`. The CLI overrides that default; without either the size remains
-800x600. Honoka may clamp it to fit the native desktop. Changes take effect on
-recreation of the context, not by resizing an already running Xorg server.
+800x600. Honoka clamps the guest mode to the physical display. On a Full HD
+display, `--resolution 1920x1080` and **F11** use the full screen. The window
+frame clips the edges until fullscreen. Recreate the context to select a
+different Xorg mode.
 
 For the automated console check, build with `--image --with-tests` in a fresh
 output directory, then run:

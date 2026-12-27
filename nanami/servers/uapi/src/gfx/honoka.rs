@@ -40,6 +40,8 @@ pub const HONOKA_REQUEST_SET_WINDOW_OPACITY: Word = 0x700a;
 pub const HONOKA_REQUEST_INVALIDATE_LOGICAL_FRAMEBUFFER: Word = 0x7010;
 
 /// Owner-only session discovery for the window's XRGB8888 image pair.
+/// Optional width and height after the window ID must match the backing
+/// mode. Both can be zero for callers that only need the session ID.
 /// Returns a destination GPU session and the number of available slots.
 pub const HONOKA_REQUEST_IMAGE_SESSION: Word = 0x7013;
 /// Window, producer session, packed image offer, optional WAIT offer on
@@ -62,6 +64,10 @@ pub const HONOKA_IMAGE_DAMAGE_LIMIT: Word = 64;
 /// Add the third image of a mailbox before the first synchronous
 /// presentation. The reply carries the producer's shared control page.
 pub const HONOKA_REQUEST_ATTACH_IMAGE_STREAM: Word = 0x701a;
+/// Window id, requested width and height. Select a fixed backing mode
+/// before attaching fbdev or registered images. Returns width and height
+/// constrained by the display, independent of the decorated viewport.
+pub const HONOKA_REQUEST_SET_FRAMEBUFFER_MODE: Word = 0x701b;
 #[path = "honoka_mailbox.rs"]
 pub mod mailbox;
 

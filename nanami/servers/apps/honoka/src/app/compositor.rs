@@ -81,6 +81,9 @@ struct Window {
     visible: bool,
     opacity: u8,
     surface: Surface,
+    // A fixed framebuffer outlives individual fbdev mappings and image
+    // slots. Native clients without a mode follow the content rectangle.
+    framebuffer_mode: Option<(Word, Word)>,
     retired_fb: Option<(Word, Word)>,
     input_queue: Word,
     input_notify: Word,
@@ -133,6 +136,7 @@ impl Window {
         visible: false,
         opacity: nanami_client::gfx::honoka::HONOKA_WINDOW_OPACITY_OPAQUE,
         surface: Surface::EMPTY,
+        framebuffer_mode: None,
         retired_fb: None,
         input_queue: 0,
         input_notify: 0,
@@ -149,6 +153,13 @@ impl Window {
 
     fn is_normal(self) -> bool {
         self.restore_rect.is_none() && self.maximize_restore_rect.is_none()
+    }
+
+    fn surface_extent(self) -> (Word, Word) {
+        self.framebuffer_mode.unwrap_or_else(|| {
+            let content = self.content_rect();
+            (content.width.max(0) as Word, content.height.max(0) as Word)
+        })
     }
 
     fn content_rect(self) -> Rect {
@@ -579,6 +590,7 @@ impl Compositor {
             visible: true,
             opacity: nanami_client::gfx::honoka::HONOKA_WINDOW_OPACITY_OPAQUE,
             surface: Surface::EMPTY,
+            framebuffer_mode: None,
             retired_fb: None,
             input_queue: 0,
             input_notify: 0,
@@ -662,17 +674,17 @@ impl Compositor {
         window_id: Word,
     ) -> Result<(Word, Word), nanami_runtime::RequestError> {
         let index = self.find_owned_window(owner_pid, window_id)?;
-        if !matches!(self.windows[index].surface, Surface::Detached { .. }) {
+        if !matches!(self.windows[index].surface, Surface::Detached) {
             return Err(nanami_runtime::RequestError::InvalidArgument);
         }
-        let pixel_bytes = self.window_pixel_bytes(index)?;
-        let size =
-            nanami_client::gfx::honoka::HONOKA_DAMAGE_QUEUE_BYTES.saturating_add(pixel_bytes);
+        let (width, height) = self.windows[index].surface_extent();
+        let pixel_bytes = Self::pixel_bytes(width, height)?;
+        let size = nanami_client::gfx::honoka::HONOKA_DAMAGE_QUEUE_BYTES
+            .checked_add(pixel_bytes)
+            .ok_or(nanami_runtime::RequestError::InvalidArgument)?;
         let (local_vaddr, peer_vaddr) = nanami_runtime::request_shared_memory(owner_pid, size)?;
         self.init_damage_queue(local_vaddr);
-        let content = self.windows[index].content_rect();
-        self.windows[index].surface =
-            Surface::queue(local_vaddr, content.width as usize, content.height as usize);
+        self.windows[index].surface = Surface::queue(local_vaddr, width, height);
         self.clear_logical_framebuffer(
             local_vaddr + nanami_client::gfx::honoka::HONOKA_DAMAGE_QUEUE_BYTES,
             pixel_bytes,
@@ -698,24 +710,15 @@ impl Compositor {
         polled: bool,
     ) -> Result<(Word, Word), nanami_runtime::RequestError> {
         let index = self.find_owned_window(owner_pid, window_id)?;
-        if target_pid == 0 || !matches!(self.windows[index].surface, Surface::Detached { .. })
+        if target_pid == 0 || !matches!(self.windows[index].surface, Surface::Detached)
             || (polled && !self.fbdev_poll_available)
         {
             return Err(nanami_runtime::RequestError::InvalidArgument);
         }
         // Reattaching a Linux fbdev mapping preserves the display mode even
         // when its viewport was resized while that mapping was detached.
-        let content = self.windows[index].content_rect();
-        let window = self.windows[index];
-        let (width, height) = match window.surface {
-            Surface::Detached { mode: Some(mode) } => mode,
-            _ => (content.width as usize, content.height as usize),
-        };
-        let pixel_bytes = width
-            .checked_mul(height)
-            .and_then(|v| v.checked_mul(4))
-            .filter(|bytes| *bytes != 0)
-            .ok_or(nanami_runtime::RequestError::InvalidArgument)?;
+        let (width, height) = self.windows[index].surface_extent();
+        let pixel_bytes = Self::pixel_bytes(width, height)?;
         let (local_vaddr, peer_vaddr) =
             nanami_runtime::request_shared_memory(target_pid, pixel_bytes)?;
         self.clear_logical_framebuffer(local_vaddr, pixel_bytes);
@@ -725,6 +728,7 @@ impl Compositor {
         if captured != 0 {
             self.clear_logical_framebuffer(captured, pixel_bytes);
         }
+        self.windows[index].framebuffer_mode = Some((width, height));
         self.windows[index].surface = Surface::Fbdev {
             live: ImageView::packed(local_vaddr, width, height),
             capture: (captured != 0).then_some(captured),
@@ -749,18 +753,29 @@ impl Compositor {
         result
     }
 
-    fn window_pixel_bytes(&self, index: usize) -> Result<Word, nanami_runtime::RequestError> {
-        let content = self.windows[index].content_rect();
-        let bytes = content
-            .width
-            .max(0)
-            .saturating_mul(content.height.max(0))
-            .saturating_mul(4) as Word;
-        if bytes == 0 {
-            Err(nanami_runtime::RequestError::InvalidArgument)
-        } else {
-            Ok(bytes)
+    fn pixel_bytes(width: Word, height: Word) -> Result<Word, nanami_runtime::RequestError> {
+        width.checked_mul(height)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .filter(|bytes| *bytes != 0)
+            .ok_or(nanami_runtime::RequestError::InvalidArgument)
+    }
+
+    pub fn set_framebuffer_mode(
+        &mut self,
+        owner: Word,
+        id: Word,
+        width: Word,
+        height: Word,
+    ) -> Result<(Word, Word), nanami_runtime::RequestError> {
+        let index = self.find_owned_window(owner, id)?;
+        let window = &mut self.windows[index];
+        if !matches!(window.surface, Surface::Detached) || width == 0 || height == 0 {
+            return Err(nanami_runtime::RequestError::InvalidArgument);
         }
+        let screen = self.framebuffer.screen();
+        let mode = (width.min(screen.width as Word), height.min(screen.height as Word));
+        window.framebuffer_mode = Some(mode);
+        Ok(mode)
     }
 
     pub fn window_content_size(
@@ -1539,7 +1554,7 @@ impl Compositor {
             if w.used
                 && w.visible
                 && contains_rect(w.content_rect(), x, y)
-                && contains_rounded_rect(w.rect(), x, y)
+                && (w.restore_rect.is_some() || contains_rounded_rect(w.rect(), x, y))
             {
                 return Some(i);
             }

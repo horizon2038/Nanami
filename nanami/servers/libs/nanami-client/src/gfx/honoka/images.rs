@@ -40,8 +40,16 @@ fn request(
 impl ImageTarget {
     pub fn open(port: Word, window: Word) -> Result<Self, RequestError> {
         let (width, height) = honoka_get_window_content_size(port, window)?;
+        Self::open_sized(port, window, width, height)
+    }
+
+    // A swapchain already knows the requested image size. Ask Honoka to
+    // validate it when opening the session, before allocating any slots.
+    fn open_sized(port: Word, window: Word, width: Word, height: Word) -> Result<Self, RequestError> {
         let layout = gpu::Layout::new(width, height, 0).ok_or(RequestError::Unsupported)?;
-        let (session, slots) = request(port, HONOKA_REQUEST_IMAGE_SESSION, [window, 0, 0, 0], 2)?;
+        let (session, slots) = request(
+            port, HONOKA_REQUEST_IMAGE_SESSION, [window, width, height, 0], 4,
+        )?;
         if session == 0 || slots != HONOKA_IMAGE_SLOTS {
             return Err(RequestError::Protocol);
         }

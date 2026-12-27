@@ -107,7 +107,9 @@ pub(super) fn ensure_graphics_session(runtime: &mut Runtime, pid: Word) -> Resul
         b"Alter/Linux fb0",
     )
     .map_err(map_request_error)?;
-    let size = match honoka::honoka_get_window_content_size(port, window)
+    let size = match honoka::honoka_set_framebuffer_mode(
+        port, window, requested.width, requested.height,
+    )
         .map_err(map_request_error)
         .and_then(|(width, height)| FramebufferSize::new(width, height).ok_or(EIO))
     {

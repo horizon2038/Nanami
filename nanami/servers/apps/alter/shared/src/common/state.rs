@@ -48,6 +48,7 @@ mod readonly_mapping;
 pub use readonly_mapping::{ReadonlyMapping, ReadonlyOrigins};
 #[path = "state/poll_objects.rs"]
 pub mod poll_objects;
+pub use poll_objects::drm::CursorMode;
 #[path = "state/process_index.rs"]
 mod process_index;
 #[path = "state/fault_route.rs"]
@@ -372,6 +373,7 @@ pub struct ManagedProcess {
     pub diagnostics_enabled: bool,
     pub graphics_enabled: bool,
     pub render_only: bool,
+    pub window_cursor: bool,
     pub framebuffer_size: FramebufferSize,
     pub graphics_session: Word,
     pub exited: bool,
@@ -472,6 +474,7 @@ impl ManagedProcess {
         diagnostics_enabled: false,
         graphics_enabled: false,
         render_only: false,
+        window_cursor: false,
         framebuffer_size: FramebufferSize::DEFAULT,
         graphics_session: 0,
         exited: false,
@@ -540,6 +543,7 @@ pub struct GraphicsSession {
     pub framebuffer: Word,
     pub framebuffer_bytes: Word,
     pub input_queue: Word,
+    pub cursor: CursorMode,
     pub input_keys: [u8; ALTER_EVDEV_KEY_BYTES],
     pub keyboard_events: [Word; ALTER_EVDEV_QUEUE_CAPACITY],
     pub keyboard_head: usize,
@@ -571,6 +575,7 @@ impl GraphicsSession {
         framebuffer: 0,
         framebuffer_bytes: 0,
         input_queue: 0,
+        cursor: CursorMode::Framebuffer,
         input_keys: [0; ALTER_EVDEV_KEY_BYTES],
         keyboard_events: [0; ALTER_EVDEV_QUEUE_CAPACITY],
         keyboard_head: 0,

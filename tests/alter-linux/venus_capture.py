@@ -6,6 +6,24 @@ import struct
 
 
 def capture(path, *, cursor=False):
+    if not cursor:
+        return _capture(path, cursor=False)
+    x, y, pixels = capture_window_cursor(path)
+    if (x, y) != (0, 0):
+        raise RuntimeError("Expected the native arrow's top-left hotspot")
+    alpha = pixels[3::4]
+    if (not alpha[0] or not any(0 < a < 255 for a in alpha)
+            or not 60 < alpha.count(255) < 300
+            or any(a and (i % 64 >= 18 or i // 64 >= 24) for i, a in enumerate(alpha))):
+        raise RuntimeError("Unexpected arrow coverage or alpha in the VNC cursor")
+
+
+def capture_window_cursor(path):
+    """Read the separate 64×64 pointer plane and return hot x, hot y and BGRA bytes."""
+    return _capture(path, cursor=True)
+
+
+def _capture(path, *, cursor):
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(3)
         client.connect(os.path.relpath(path.parent / "vnc.sock"))
@@ -41,17 +59,15 @@ def capture(path, *, cursor=False):
             client.sendall(struct.pack(">BBHHHH", 3, 0, 0, 0, 1, 1))
             if struct.unpack(">BxH", read(4)) != (0, 1):
                 raise RuntimeError("Expected a single VNC cursor update")
-            if struct.unpack(">HHHHii", read(16)) != (0, 0, 64, 64, -314, 0):
-                raise RuntimeError("Missing 64×64 pointer plane at the top-left hotspot")
+            x, y, w, h, encoding, subencoding = struct.unpack(">HHHHii", read(16))
+            if (w, h, encoding, subencoding) != (64, 64, -314, 0) or x >= w or y >= h:
+                raise RuntimeError("Missing 64×64 pointer plane with a valid hotspot")
             pixels = read(64 * 64 * 4)
             path.write_bytes(pixels)
             alpha = pixels[3::4]
-            if (not alpha[0] or not any(0 < a < 255 for a in alpha)
-                    or not 60 < alpha.count(255) < 300
-                    or any(a and (i % 64 >= 18 or i // 64 >= 24) for i, a in enumerate(alpha))
-                    or any(max(pixels[i*4:i*4+3]) > a for i, a in enumerate(alpha))):
-                raise RuntimeError("Unexpected arrow coverage or alpha in the VNC cursor")
-            return
+            if any(max(pixels[i*4:i*4+3]) > a for i, a in enumerate(alpha)):
+                raise RuntimeError("Expected premultiplied BGRA in the VNC cursor")
+            return x, y, pixels
         client.sendall(struct.pack(">BBHi", 2, 0, 1, 0))
         client.sendall(struct.pack(">BBHHHH", 3, 0, 0, 0, width, height))
         kind, count = struct.unpack(">BxH", read(4))

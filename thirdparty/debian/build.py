@@ -186,6 +186,8 @@ def configuration(desktop=False, graphics=False, private_icd=False):
         "annotations": {"io.nanami.graphics": str(desktop or graphics).lower(),
                         "io.nanami.debian.suite": SUITE},
     }
+    if desktop:
+        config["process"]["env"].append("NANAMI_WINDOW_CURSOR=1")
     if graphics:
         if not desktop:
             config["annotations"]["io.nanami.graphics.render-only"] = "true"

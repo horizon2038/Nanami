@@ -38,10 +38,14 @@ if [ "${1:-}" = "--desktop" ]; then
             config=/etc/X11/xorg-nanami-dri3.conf
         fi
     fi
-    # Honoka draws the pointer independently of the nested X server. Avoid
-    # baking a second, lagging cursor into each KMS framebuffer.
+    # The desktop launch opts into CURSOR2 shape uploads. When the
+    # option is absent, suppress the second framebuffer pointer.
+    set -- -nocursor
+    if [ "${NANAMI_WINDOW_CURSOR:-}" = 1 ]; then
+        set --
+    fi
     exec /usr/bin/xinit /usr/bin/dbus-run-session /usr/bin/xfce4-session -- \
-        /usr/bin/Xorg :0 -nolisten tcp -noreset -keeptty -dumbSched -nocursor \
+        /usr/bin/Xorg :0 -nolisten tcp -noreset -keeptty -dumbSched "$@" \
         -config "$config" -configdir "$modules" -logfile /tmp/Xorg.0.log
 fi
 printf '\nDebian trixie on Alter/Linux. Type exit to return to Nanami.\n'

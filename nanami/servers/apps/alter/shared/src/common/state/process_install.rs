@@ -125,6 +125,7 @@ impl Runtime {
                     diagnostics_enabled: false,
                     graphics_enabled: false,
                     render_only: false,
+                    window_cursor: false,
                     framebuffer_size: FramebufferSize::DEFAULT,
                     graphics_session: 0,
                     exited: false,

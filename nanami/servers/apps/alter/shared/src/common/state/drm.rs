@@ -133,6 +133,16 @@ pub struct PropertyBlobs {
     pub damage: Option<(u32, alloc::rc::Rc<[u8]>)>,
 }
 
+#[derive(Clone, Copy)]
+pub enum CursorMode {
+    /// KMS position and pixels both belong to the guest.
+    Framebuffer,
+    /// Honoka owns the pointer but has no image staging area.
+    Native,
+    /// Honoka accepts shape uploads at this supervisor-only address.
+    Window(Word),
+}
+
 // Legacy Linux cursor state is local to a display master. Positions
 // survive hide/show. Only a visible image needs pixel storage.
 #[derive(Default)]

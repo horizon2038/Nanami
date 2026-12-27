@@ -1700,6 +1700,37 @@ native cursor and X11 agreed at each stop, including the final move.
 The top and bottom rows each retained all 1,920 test pixels. The worker
 page completed and the browser passed the visible tile checks.
 
+### Xfce pointer shapes
+
+Run this in a disposable desktop with `NANAMI_WINDOW_CURSOR=1` in the
+launch environment. Keep the pointer near the middle of the window.
+The test covers the X11 screen with a solid color for about 11 seconds.
+It switches among text, crosshair, link, horizontal resize, arrow and
+move cursors, then returns to text. It never injects motion.
+
+```sh
+cc -O2 -Wall -Wextra -Werror xfce-cursor-shapes.c -o xfce-cursor-shapes -lXfixes -lX11
+./xfce-cursor-shapes new-reference.bgra
+```
+
+Each line starting with `frame=` identifies a record in the new file.
+Record N begins at N × 16,384 bytes and contains a transparent-padded
+64×64 BGRA image from XFixes. During the 1.2 seconds after each line,
+on the host call `venus_capture.capture_window_cursor(path)` with a
+fresh path next to the running test's private `vnc.sock`. The result
+is a tuple of hotspot x, hotspot y and the raw BGRA bytes. Compare
+both coordinates with `hot=` and every byte with that record. Verify
+the last visible cursor resource in the QEMU trace is at `pos=`.
+Use `venus_capture.capture` to check that the corresponding 64×64
+primary rectangle, starting at position minus hotspot, remains solid
+RGB (7, 55, 80). This catches a second cursor embedded in the desktop.
+
+On four KVM vCPUs at 1920×1080 the display-only VirtIO and Venus
+profiles both matched all seven records, hotspots and positions. All
+14 primary regions retained their background color. The text cursor
+had hotspot (11, 12) and the link cursor (7, 5). The exact shapes
+depend on the guest cursor theme.
+
 ## Large thread groups
 
 Build `thread-burst.c` with `cc -O2 -Wall -Wextra -Werror -pthread` and run

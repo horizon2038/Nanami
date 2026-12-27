@@ -1,12 +1,14 @@
-//! Legacy KMS cursor on the supervisor's XRGB canvas. The hotspot is
-//! metadata. Linux CURSOR and CURSOR2 both position the top left.
+//! Legacy KMS positions the top left on the XRGB canvas. A nested
+//! desktop may instead delegate its cursor image to the native pointer.
 use super::*;
 use crate::state::poll_objects::drm::Cursor;
+use crate::state::CursorMode;
 
 pub(super) const SIDE: Word = 64;
 const BO: u32 = 1;
 const MOVE: u32 = 2;
 const BYTES: Word = SIDE * SIDE * 4;
+const _: () = assert!(SIDE == honoka::HONOKA_CURSOR_SIDE);
 
 pub(super) fn validate(packet: &[u8]) -> Result<u32, i32> {
     let flags = get32(packet, 0);
@@ -39,8 +41,10 @@ pub(super) fn view(d: &Device, packet: &[u8]) -> Result<DmaBuf, i32> {
 
 // Acquire the entire premultiplied ARGB8888 image before touching the
 // visible cursor. Moves need no GEM handle, page lookups or new storage.
-fn snapshot(r: &mut Runtime, view: DmaBuf) -> Result<Vec<u32>, i32> {
-    let mut pixels = alloc::vec![0u32; SIDE * SIDE];
+fn snapshot(r: &mut Runtime, view: DmaBuf, pixels: &mut [u32]) -> Result<(), i32> {
+    if pixels.len() != SIDE * SIDE {
+        return Err(EINVAL);
+    }
     let mut done = 0;
     while done < BYTES {
         let offset = view.offset + done;
@@ -56,7 +60,7 @@ fn snapshot(r: &mut Runtime, view: DmaBuf) -> Result<Vec<u32>, i32> {
         }
         done += bytes;
     }
-    Ok(pixels)
+    Ok(())
 }
 
 // Xorg pads small images to the advertised size. Find the nonzero
@@ -151,6 +155,10 @@ fn restore(c: &Cursor, base: Word, stride: Word, clip: [Word; 4]) -> Option<[Wor
 
 pub(super) fn erase(r: &mut Runtime, session: Word, c: &Cursor) -> Result<(), i32> {
     let surface = graphics_session(r, session)?;
+    if let CursorMode::Window(_) = surface.cursor {
+        let _ = honoka::honoka_set_window_cursor(surface.honoka_port, surface.window_id, None);
+        return Ok(());
+    }
     let clip = [0, 0, surface.width, surface.height];
     let base = super::super::drm_surface::ensure(r, session, core::iter::empty())?;
     if let Some(rect) = restore(c, base, surface.width, clip) {
@@ -188,11 +196,59 @@ fn damage(old: Option<[Word; 4]>, new: Option<[Word; 4]>) -> [Option<[Word; 4]>;
     [old, new]
 }
 
+// The guest can be arbitrarily far behind during a long repaint. It
+// never supplies a position in this mode. A legacy BO has no hotspot,
+// so retain the native arrow rather than guessing a click target.
+fn window_image(
+    r: &mut Runtime, id: Word, packet: &[u8], address: Word, port: Word, window: Word,
+) -> Result<(), i32> {
+    if get32(packet, 0) & BO == 0 {
+        return Ok(());
+    }
+    let d = device(r, id)?;
+    if d.current == 0 {
+        return Ok(());
+    }
+    let hotspot = if get32(packet, 24) != 0 && packet.len() >= 36 {
+        let hot = [get32(packet, 28) as Word, get32(packet, 32) as Word];
+        hot.iter().all(|&v| v < SIDE).then_some(hot)
+    } else {
+        None
+    };
+    if hotspot.is_some() {
+        let source = view(d, packet)?;
+        // SAFETY: the window owns a validated four-page mapping. Honoka
+        // only reads it during SET and never retains a reference to it.
+        let pixels = unsafe { core::slice::from_raw_parts_mut(address as *mut u32, SIDE * SIDE) };
+        snapshot(r, source, pixels)?;
+        // An empty canvas cursor records the master responsible for
+        // resetting the shape on close, drop-master or mode disable.
+        device_mut(r, id)?.cursor.get_or_insert_with(Default::default);
+    } else if device_mut(r, id)?.cursor.take().is_none() {
+        return Ok(());
+    }
+    // Optional shape delivery must not trigger an Xorg software cursor
+    // in the framebuffer, even if the compositor cannot accept the image.
+    let _ = honoka::honoka_set_window_cursor(port, window, hotspot);
+    Ok(())
+}
+
 pub(super) fn update(r: &mut Runtime, id: Word, packet: &[u8]) -> Result<(), i32> {
     let flags = get32(packet, 0);
     let d = device(r, id)?;
     let session = d.session;
     let active = d.current != 0;
+    // Borrow only the cursor metadata. A position update needs neither
+    // the canvas nor a copy of the session's input queues.
+    let surface = r.graphics.get(session.checked_sub(1).ok_or(ENODEV)?)
+        .filter(|surface| surface.active).ok_or(ENODEV)?;
+    match surface.cursor {
+        CursorMode::Window(address) => {
+            return window_image(r, id, packet, address, surface.honoka_port, surface.window_id);
+        }
+        CursorMode::Native => return Ok(()),
+        CursorMode::Framebuffer => {}
+    }
     if flags == MOVE
         && d.cursor
             .as_ref()
@@ -206,7 +262,9 @@ pub(super) fn update(r: &mut Runtime, id: Word, packet: &[u8]) -> Result<(), i32
         Some(Vec::new())
     } else {
         let view = view(d, packet)?;
-        Some(snapshot(r, view)?)
+        let mut pixels = alloc::vec![0u32; SIDE * SIDE];
+        snapshot(r, view, &mut pixels)?;
+        Some(pixels)
     };
     let surface = graphics_session(r, session)?;
     let clip = [0, 0, surface.width, surface.height];

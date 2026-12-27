@@ -33,6 +33,7 @@ pub struct LaunchInfo {
     mode: ExecutionMode,
     graphics: bool,
     render_only: bool,
+    window_cursor: bool,
     framebuffer_size: FramebufferSize,
     argc: usize,
     envc: usize,
@@ -50,6 +51,7 @@ impl LaunchInfo {
         mode: ExecutionMode::Isolated,
         graphics: false,
         render_only: false,
+        window_cursor: false,
         framebuffer_size: FramebufferSize::DEFAULT,
         argc: 0,
         envc: 0,
@@ -257,7 +259,7 @@ pub fn handle_spawn_linux(runtime: &mut Runtime, request: ServiceRequest) -> Rep
             let _ = runtime.set_trace_enabled(pid, trace_enabled);
             let _ = runtime.set_diagnostics_enabled(pid, diagnostics);
             let _ = runtime.configure_graphics(
-                pid, info.graphics, info.framebuffer_size, info.render_only,
+                pid, info.graphics, info.framebuffer_size, info.render_only, info.window_cursor,
             );
             let _ = runtime.set_personality(pid, personality);
             runtime.note_guest_cpu(pid, cpu);
@@ -418,7 +420,7 @@ fn spawn_rootfs_linux_image(
             let _ = runtime.set_trace_enabled(pid, trace_enabled);
             let _ = runtime.set_diagnostics_enabled(pid, diagnostics);
             let _ = runtime.configure_graphics(
-                pid, info.graphics, info.framebuffer_size, info.render_only,
+                pid, info.graphics, info.framebuffer_size, info.render_only, info.window_cursor,
             );
             let _ = runtime.set_personality(pid, personality);
             runtime.note_guest_cpu(pid, cpu);
@@ -602,6 +604,14 @@ fn parse_launch_arguments(
         }
         info.env_offsets[index] = start;
         info.env_lens[index] = string_len;
+        // Only a launcher can opt the window into native pointer placement.
+        // Later guest execs cannot change the convention for a shared CRTC.
+        const WINDOW_CURSOR: &[u8] = b"NANAMI_WINDOW_CURSOR=1";
+        if info.graphics && !info.render_only && string_len == WINDOW_CURSOR.len()
+            && WINDOW_CURSOR.iter().enumerate().all(|(i, &b)| read_client_byte(runtime, start + i) == b)
+        {
+            info.window_cursor = true;
+        }
         cursor = next;
         index += 1;
     }

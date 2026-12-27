@@ -3,6 +3,7 @@ use super::{
     SLOT_HONOKA_PRESENT_NOTIFICATION_BASE, SLOT_HONOKA_SERVICE, SLOT_INPUT_SERVICE,
 };
 use crate::common::framebuffer_size::FramebufferSize;
+use crate::state::CursorMode;
 
 pub(super) fn graphics_enabled(runtime: &Runtime, pid: Word) -> bool {
     runtime
@@ -97,7 +98,9 @@ pub(super) fn ensure_graphics_session(runtime: &mut Runtime, pid: Word) -> Resul
     }
     let honoka_pid = runtime.honoka_pid;
     let port = runtime.honoka_port;
-    let requested = runtime.managed_process(pid).ok_or(ESRCH)?.framebuffer_size;
+    let process = runtime.managed_process(pid).ok_or(ESRCH)?;
+    let requested = process.framebuffer_size;
+    let window_cursor = process.window_cursor;
     let window = honoka::honoka_create_window_with_title(
         port,
         80 + (index as Word * 32),
@@ -145,6 +148,13 @@ pub(super) fn ensure_graphics_session(runtime: &mut Runtime, pid: Word) -> Resul
     }
     let session = &mut runtime.graphics[index];
     session.honoka_port = port;
+    if window_cursor {
+        // Older compositors still move the native arrow. Never draw a
+        // second pointer into the guest framebuffer in this mode.
+        session.cursor = honoka::honoka_attach_window_cursor(port, window)
+            .map(CursorMode::Window)
+            .unwrap_or(CursorMode::Native);
+    }
     session.present_notification = present_notification;
     session.window_id = window;
     session.width = size.width;
@@ -219,6 +229,9 @@ pub(super) fn cleanup_graphics_for_process(runtime: &mut Runtime, pid: Word) {
             session.input_queue,
             input::INPUT_EVENT_QUEUE_BYTES,
         );
+    }
+    if let CursorMode::Window(address) = session.cursor {
+        let _ = nanami_runtime::request_mapping_release(address, honoka::HONOKA_CURSOR_BYTES);
     }
     runtime.graphics[index] = crate::state::GraphicsSession::EMPTY;
 }

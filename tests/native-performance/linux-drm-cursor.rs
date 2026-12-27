@@ -41,6 +41,103 @@ fn pixel(r: &Runtime, x: Word, y: Word) -> u32 {
 }
 
 #[test]
+fn native_window_forwards_only_shape_and_hotspot_and_never_moves_or_damages_the_canvas() {
+    let mut r = runtime();
+    let (file, _, handle, _, image) = setup(&mut r);
+    let mut staging = vec![0u32; 4096];
+    r.graphics[0].cursor = state::CursorMode::Window(staging.as_mut_ptr() as Word);
+    let before = r.framebuffer.clone();
+    honoka::SHAPES.with_borrow_mut(Vec::clear);
+    ioctl(&mut r, file, 0xbb, &mut cursor(handle, 3, -5, -6)).unwrap();
+    assert!(staging.iter().all(|&p| p == 0x80800000));
+    unsafe { core::ptr::write_bytes(image as *mut u8, 0x3f, 16384) };
+    let calls = r.page_calls;
+    for x in -10..110 {
+        ioctl(&mut r, file, 0xa3, &mut cursor(0, 2, x, 4)[..28]).unwrap();
+    }
+    assert_eq!(r.page_calls, calls);
+    assert!(staging.iter().all(|&p| p == 0x80800000));
+    // A fault half-way through the upload cannot publish a partial image.
+    r.page_fail_at = Some(r.page_calls + 3);
+    assert_eq!(
+        ioctl(&mut r, file, 0xbb, &mut cursor(handle, 1, 0, 0)),
+        Err(EIO)
+    );
+    honoka::SHAPES.with_borrow(|items| assert_eq!(items.as_slice(), [Some([5, 6])]));
+    r.page_fail_at = None;
+    let mut packet = cursor(handle, 1, 0, 0);
+    put(&mut packet, 28, 11);
+    put(&mut packet, 32, 12);
+    ioctl(&mut r, file, 0xbb, &mut packet).unwrap();
+    assert!(staging.iter().all(|&p| p == 0x3f3f3f3f));
+    ioctl(&mut r, file, 0xa3, &mut cursor(0, 1, 0, 0)[..28]).unwrap();
+    honoka::SHAPES.with_borrow(|items| {
+        assert_eq!(items.as_slice(), [Some([5, 6]), Some([11, 12]), None]);
+    });
+    assert_eq!(r.framebuffer, before);
+    assert!(r.damage.borrow().is_empty());
+}
+
+#[test]
+fn native_window_resets_the_image_on_master_loss_invalid_hotspots_and_legacy_uploads() {
+    for action in 0..6 {
+        let mut r = runtime();
+        let (file, _, handle, _, _) = setup(&mut r);
+        let mut staging = vec![0u32; 4096];
+        r.graphics[0].cursor = state::CursorMode::Window(staging.as_mut_ptr() as Word);
+        honoka::SHAPES.with_borrow_mut(Vec::clear);
+        ioctl(&mut r, file, 0xbb, &mut cursor(handle, 3, 0, 0)).unwrap();
+        match action {
+            0 => {
+                drm::release(&mut r, file);
+                honoka::SHAPES.with_borrow(|items| assert_eq!(items.len(), 1));
+                r.files[0] = LinuxFile::EMPTY;
+                drm::release(&mut r, file);
+            }
+            1 => {
+                ioctl(&mut r, file, 0x1f, &mut []).unwrap();
+            }
+            2 => {
+                let mut packet = [0; 104];
+                put(&mut packet, 12, 1);
+                ioctl(&mut r, file, 0xa2, &mut packet).unwrap();
+            }
+            3 => {
+                ioctl(&mut r, file, 0xa3, &mut cursor(handle, 1, 0, 0)[..28]).unwrap();
+            }
+            _ => {
+                let mut packet = cursor(handle, 1, 0, 0);
+                if action == 4 {
+                    put(&mut packet, 28, 64);
+                } else {
+                    put(&mut packet, 32, u32::MAX);
+                }
+                ioctl(&mut r, file, 0xbb, &mut packet).unwrap();
+            }
+        }
+        honoka::SHAPES.with_borrow(|items| {
+            assert_eq!(items.as_slice(), [Some([5, 6]), None], "action={action}");
+        });
+        assert_eq!(pixel(&r, 0, 0), 0x40404040);
+        assert!(r.damage.borrow().is_empty());
+    }
+}
+
+#[test]
+fn unavailable_window_cursor_attachment_preserves_a_single_native_pointer() {
+    let mut r = runtime();
+    let (file, _, handle, _, _) = setup(&mut r);
+    r.graphics[0].cursor = state::CursorMode::Native;
+    honoka::SHAPES.with_borrow_mut(Vec::clear);
+    ioctl(&mut r, file, 0xbb, &mut cursor(handle, 3, 0, 0)).unwrap();
+    ioctl(&mut r, file, 0xa3, &mut cursor(0, 2, 10, 10)[..28]).unwrap();
+    assert_eq!(pixel(&r, 0, 0), 0x40404040);
+    assert_eq!(pixel(&r, 10, 10), 0x40404040);
+    assert!(r.damage.borrow().is_empty());
+    honoka::SHAPES.with_borrow(|items| assert!(items.is_empty()));
+}
+
+#[test]
 fn moves_use_the_snapshot_clip_signed_coordinates_and_do_not_touch_gem() {
     let mut r = runtime();
     let (file, _, handle, _, image) = setup(&mut r);

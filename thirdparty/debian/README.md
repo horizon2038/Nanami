@@ -366,11 +366,20 @@ render node, `/init` clears Venus, Zink and Kopper overrides and uses
 Debian's packaged modesetting driver. Only a session with a render node
 can select the optional DRI3 module. The basic image keeps GLX disabled.
 Both configurations disable Xfwm compositing. Honoka supplies absolute
-pointer positions in framebuffer pixels. Xorg runs with `-nocursor` so
-that only the responsive native pointer is visible if Xfce stalls. This
-also hides X11-specific pointer shapes such as resize arrows. To use
-Xorg's own cursor as well, remove that option from the guest's `/init`.
-Pointer acceleration is left to Nanami. `/init` creates a
+pointer positions in framebuffer pixels and handles acceleration.
+The desktop bundle sets `NANAMI_WINDOW_CURSOR=1` at launch. Alter sends
+Xorg's CURSOR2 image and hotspot to Honoka. Mouse movement continues
+to position the single native pointer even while Xorg is stopped.
+The shape can lag until Xorg processes the input. The client cannot
+move the native pointer with an X11 warp or KMS cursor request.
+
+The native arrow remains available if a plane lacks hotspot support
+or an image is missing, transparent or has no usable hotspot. Removing
+the setting from the launch environment makes `/init` use `-nocursor`
+and keeps the native arrow throughout. Other graphics sessions retain
+guest-positioned KMS cursors. See the [X11 and scanout tests](../../tests/alter-linux/README.md#xfce-pointer-shapes).
+
+`/init` creates a
 missing/empty D-Bus machine ID, then runs `xfce4-session` inside a session bus.
 It does not start systemd or a system bus, or invoke the optional
 `startxfce4`/GCC preprocessing wrapper.

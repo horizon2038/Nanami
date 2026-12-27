@@ -67,19 +67,40 @@ impl LinuxFile {
 pub mod poll_objects;
 mod state {
     pub use super::poll_objects;
+    pub use poll_objects::drm::CursorMode;
     pub const LINUX_FD_MAX: usize = super::LINUX_FD_MAX;
     pub mod readiness {
         pub const READY_OBJECT: usize = 1;
         pub const READY_DRM_SYNC: usize = 32768;
     }
 }
+mod honoka {
+    use super::Word;
+    pub use nanami_uapi::gfx::honoka::HONOKA_CURSOR_SIDE;
+    thread_local! {
+        pub static SHAPES: std::cell::RefCell<Vec<Option<[Word; 2]>>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    pub fn honoka_set_window_cursor(
+        port: Word, window: Word, hotspot: Option<[Word; 2]>,
+    ) -> Result<(), ()> {
+        assert_eq!((port, window), (77, 42));
+        SHAPES.with_borrow_mut(|items| items.push(hotspot));
+        Ok(())
+    }
+}
 #[derive(Clone, Copy)]
 struct Session {
+    active: bool,
+    cursor: state::CursorMode,
+    honoka_port: Word,
+    window_id: Word,
     width: Word,
     height: Word,
     framebuffer_bytes: Word,
 }
 struct Runtime {
+    graphics: [Session; 1],
     #[cfg(feature = "syscall-scope")]
     syscall_scope: scope_controller::Controller,
     #[cfg(feature = "syscall-scope")]
@@ -100,6 +121,10 @@ struct Runtime {
 }
 fn runtime() -> Runtime {
     Runtime {
+        graphics: [Session {
+            active: true, cursor: state::CursorMode::Framebuffer, honoka_port: 77, window_id: 42,
+            width: 64, height: 48, framebuffer_bytes: 64 * 48 * 4,
+        }],
         #[cfg(feature = "syscall-scope")]
         syscall_scope: scope_controller::Controller::monotonic(),
         #[cfg(feature = "syscall-scope")]
@@ -130,6 +155,7 @@ fn graphics_session(runtime: &Runtime, id: Word) -> Result<Session, i32> {
         width: if runtime.framebuffer.is_empty() { 0 } else { 64 },
         height: if runtime.framebuffer.is_empty() { 0 } else { 48 },
         framebuffer_bytes: runtime.framebuffer.len(),
+        ..runtime.graphics[0]
     })
 }
 fn ensure_framebuffer_mapping(

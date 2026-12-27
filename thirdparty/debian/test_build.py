@@ -99,6 +99,13 @@ class DebianBuild(unittest.TestCase):
                 build.assemble(path, output, graphics=True)
             self.assertFalse(output.exists())
 
+    def test_only_desktop_launchers_opt_into_native_pointer_placement(self):
+        for desktop in (False, True):
+            for graphics in (False, True):
+                config = build.configuration(desktop=desktop, graphics=graphics)
+                choices = [v for v in config["process"]["env"] if v.startswith("NANAMI_WINDOW_CURSOR=")]
+                self.assertEqual(choices, ["NANAMI_WINDOW_CURSOR=1"] if desktop else [])
+
     def test_graphics_settings_follow_the_render_node_for_the_console_and_xfce(self):
         init = (build.HERE / "profile/init").read_text()
         selection = init[init.index('if [ "${GALLIUM_DRIVER:-}"'):init.index("cd /")]
@@ -538,6 +545,7 @@ class DebianBuild(unittest.TestCase):
             self.assertEqual(config["root"]["path"], "../debian/rootfs")
             self.assertEqual(config["annotations"]["io.nanami.graphics"], "true")
             self.assertIn("--desktop", config["process"]["args"])
+            self.assertIn("NANAMI_WINDOW_CURSOR=1", config["process"]["env"])
             xorg = (guest / "etc/X11/xorg-nanami.conf").read_text()
             self.assertIn('/dev/dri/card0', xorg)
             modules = guest / "etc/X11"
@@ -564,7 +572,13 @@ class DebianBuild(unittest.TestCase):
             # setup and Xorg startup to the guest.
             desktop = init.split('if [ "${1:-}" = "--desktop" ]', 1)[1]
             settings, launch = desktop.split('exec /usr/bin/xinit ', 1)
-            self.assertIn('/usr/bin/Xorg :0 -nolisten tcp -noreset -keeptty -dumbSched -nocursor', launch)
+            self.assertIn('/usr/bin/Xorg :0 -nolisten tcp -noreset -keeptty -dumbSched "$@"', launch)
+            for env, expected in [({}, "-nocursor"), ({"NANAMI_WINDOW_CURSOR": "0"}, "-nocursor"),
+                                  ({"NANAMI_WINDOW_CURSOR": "1"}, "")]:
+                options = subprocess.check_output(
+                    ["/bin/sh", "-eu", "-c", select + 'printf %s "$@"', "init", "--desktop"],
+                    env=env, text=True)
+                self.assertEqual(options, expected)
             variable = 'MESA_DISK_CACHE_DATABASE_NUM_PARTS'
             setting, = [line for line in settings.splitlines()
                         if line.strip().startswith('export ' + variable + '=')]

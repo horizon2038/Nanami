@@ -45,14 +45,14 @@ pub(super) fn sys_fork(
     let (parent_pcb, parent_fs_base, parent_owner_pid, parent_terminal_id,
         parent_image_name, parent_image_name_len, parent_program_break, parent_mapped_break,
         parent_trace_enabled, parent_diagnostics_enabled, parent_graphics_enabled, parent_render_only,
-        parent_framebuffer_size, parent_graphics_session, parent_personality,
+        parent_window_cursor, parent_framebuffer_size, parent_graphics_session, parent_personality,
         parent_terminal_canonical, parent_terminal_echo, parent_terminal_termios, parent_tgid,
         parent_has_tracked_image) = {
         let parent = runtime.managed_process(parent_pid).ok_or(ESRCH)?;
         (parent.pcb, parent.fs_base, parent.owner_pid, parent.terminal_id,
          parent.image_name, parent.image_name_len, parent.program_break, parent.mapped_break,
          parent.trace_enabled, parent.diagnostics_enabled, parent.graphics_enabled, parent.render_only,
-         parent.framebuffer_size, parent.graphics_session, parent.personality,
+         parent.window_cursor, parent.framebuffer_size, parent.graphics_session, parent.personality,
          parent.terminal_canonical, parent.terminal_echo, parent.terminal_termios, parent.tgid,
          parent.rootfs.root_len != 0)
     };
@@ -223,6 +223,7 @@ pub(super) fn sys_fork(
         child.diagnostics_enabled = parent_diagnostics_enabled;
         child.graphics_enabled = parent_graphics_enabled;
         child.render_only = parent_render_only;
+        child.window_cursor = parent_window_cursor;
         child.framebuffer_size = parent_framebuffer_size;
         child.graphics_session = parent_graphics_session;
         child.personality = parent_personality;

@@ -543,6 +543,7 @@ struct Runtime {
     child: ManagedProcess,
     read_window: read_window::ReadWindow,
     zero_tail_support: Cell<Option<bool>>,
+    zero_prefix_support: Cell<Option<bool>>,
     fresh_page_support: Cell<Option<bool>>,
     anonymous_writes: write_streams::WriteStreams,
 }
@@ -561,6 +562,7 @@ impl Runtime {
             },
             read_window: read_window::ReadWindow::new(),
             zero_tail_support: Cell::new(None),
+            zero_prefix_support: Cell::new(None),
             fresh_page_support: Cell::new(None),
             anonymous_writes: write_streams::WriteStreams::new(),
         }
@@ -616,6 +618,9 @@ mod guest_views {
         assert!(super::STACK_QUIESCED.get());
         if size == 4096 {
             assert_eq!(base, super::EXPECTED_PAGE.get());
+        } else if let Some(start) = super::PREFIX_BASE.get() {
+            assert_eq!(base, start);
+            assert_eq!(base + size, super::EXPECTED_PAGE.get() + 4096);
         } else {
             assert_eq!((base + size) % (1 << 21), 0);
         }
@@ -2040,6 +2045,8 @@ thread_local! {
     static EXPECTED_PAGE: Cell<Word> = const { Cell::new(0) };
     static SINGLE_CALLS: Cell<usize> = const { Cell::new(0) };
     static SINGLE_PROBES: Cell<usize> = const { Cell::new(0) };
+    static PREFIX_BASE: Cell<Option<Word>> = const { Cell::new(None) };
+    static PREFIX_PROBES: Cell<usize> = const { Cell::new(0) };
 }
 pub fn request_process_fresh_anonymous_fault_supported() -> Result<bool, ()> {
     assert!(!STACK_QUIESCED.get());
@@ -2053,6 +2060,17 @@ pub fn request_process_try_fresh_anonymous_fault(pid: Word, page: Word) -> Resul
     LARGE_REPLY.get()
 }
 pub fn request_process_zero_tail_supported() -> Result<bool, ()> { Ok(true) }
+pub fn request_process_zero_prefix_supported() -> Result<bool, ()> {
+    assert!(!STACK_QUIESCED.get());
+    PREFIX_PROBES.set(PREFIX_PROBES.get() + 1);
+    Ok(true)
+}
+pub fn request_process_zero_prefix(pid: Word, page: Word) -> Result<bool, ()> {
+    assert!(STACK_QUIESCED.get());
+    assert_eq!((pid, page), (1, EXPECTED_PAGE.get()));
+    LARGE_CALLS.set(LARGE_CALLS.get() + 1);
+    LARGE_REPLY.get()
+}
 pub fn request_process_zero_tail(pid: Word, page: Word) -> Result<bool, ()> {
     assert!(STACK_QUIESCED.get());
     assert_eq!(pid, 1);
@@ -2104,17 +2122,79 @@ fn read_ahead_requires_adjacent_faults_and_expires_with_the_mapping() {
     assert!(r.add_anonymous_mapping(1, n, 2 * n, 3));
     let table = r.process.mappings;
     table.remember_first_touch(n, 3*n);
-    assert_eq!(table.take_read_extent(n, n), Some(4096));
-    assert_eq!(table.take_read_extent(n+8192, n), Some(4096));
+    assert_eq!(table.take_read_extent(n, n), Some(n..n + 4096));
+    assert_eq!(table.take_read_extent(n+8192, n), Some(n + 8192..n + 12288));
     assert_eq!(table.take_read_extent(n+4096, n), None);
-    assert_eq!(table.take_read_extent(n+12288, n), Some(n-12288));
-    assert_eq!(table.take_read_extent(2*n, n), Some(n));
+    assert_eq!(table.take_read_extent(n+12288, n), Some(n + 12288..2 * n));
+    assert_eq!(table.take_read_extent(2*n, n), Some(2 * n..3 * n));
     assert_eq!(table.take_read_extent(3*n, n), None);
     table.remember_first_touch(n, 3*n);
-    assert_eq!(table.take_read_extent(n, n), Some(4096));
+    assert_eq!(table.take_read_extent(n, n), Some(n..n + 4096));
     assert!(r.remove_mapping(1, 2*n, n));
     assert_eq!(table.take_read_extent(n+4096, n), None);
     r.process.mappings.release();
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn a_descending_pair_invalidates_only_the_prefix_and_does_not_replay_a_lost_reply() {
+    use large_fault::{try_large_fault, LARGE_PAGE as N};
+    for (reply, expected) in [(Ok(true), Some(true)), (Ok(false), None), (Err(()), Some(false))] {
+        let mut r = Runtime::new();
+        assert!(r.add_anonymous_mapping(1, N, N, 3));
+        let table = r.process.mappings;
+        LARGE_CALLS.set(0);
+        PREFIX_PROBES.set(0);
+        for round in 0..3 {
+            if round == 2 { r.zero_prefix_support.set(Some(false)); }
+            table.remember_first_touch(N, 2 * N);
+            LARGE_REPLY.set(Ok(true));
+            EXPECTED_PAGE.set(2 * N - 4096);
+            EXPECTED_INVALIDATION.set(4096);
+            assert_eq!(try_large_fault(&r, 1, 2 * N - 1, 4), Some(true));
+            assert_eq!(PREFIX_PROBES.get(), usize::from(round > 0));
+            LARGE_REPLY.set(reply);
+            EXPECTED_PAGE.set(2 * N - 8192);
+            EXPECTED_INVALIDATION.set(N - 4096);
+            PREFIX_BASE.set(Some(N));
+            let result = try_large_fault(&r, 1, 2 * N - 4097, 4);
+            assert_eq!(result, if round == 2 { None } else { expected });
+            assert_eq!(try_large_fault(&r, 1, 2 * N - 4097, 4), None);
+            assert_eq!(LARGE_CALLS.get(), (round + 1).min(2));
+            assert!(!STACK_QUIESCED.get());
+        }
+        PREFIX_BASE.set(None);
+        EXPECTED_INVALIDATION.set(N);
+    }
+}
+
+#[test]
+fn first_touch_tracks_four_interleaved_readers_in_either_direction() {
+    let mut r = Runtime::new();
+    let n = large_fault::LARGE_PAGE;
+    assert!(r.add_anonymous_mapping(1, n, 4 * n, 3));
+    let table = r.process.mappings;
+    for mask in 0..16 {
+        table.remember_first_touch(n, 5 * n);
+        let mut used = vec![false; 4 * n / 4096];
+        let mut proposals = 0;
+        for offset in (0..n).step_by(4096) {
+            for i in [2, 0, 3, 1] {
+                let low = (i + 1) * n;
+                let high = low + n;
+                let page = if mask & (1 << i) == 0 { low + offset } else { high - 4096 - offset };
+                if used[(page - n) / 4096] { continue; }
+                let range = table.take_read_extent(page, n).unwrap();
+                assert!(low <= range.start && range.contains(&page) && range.end <= high);
+                let offered = &mut used[(range.start - n) / 4096..(range.end - n) / 4096];
+                assert!(!offered.contains(&true));
+                offered.fill(true);
+                proposals += 1;
+            }
+        }
+        assert!(used.iter().all(|&bit| bit));
+        assert!(proposals <= 8, "directions {mask:b}");
+    }
 }
 
 #[test]
@@ -2126,17 +2206,17 @@ fn interleaved_readers_consume_disjoint_tails_once() {
     let peer = table;
     table.remember_first_touch(n, 5 * n);
     for i in [3, 1, 4, 2] {
-        assert_eq!(table.take_read_extent(i * n, n), Some(4096));
+        assert_eq!(table.take_read_extent(i * n, n), Some(i * n..i * n + 4096));
         assert!(!peer.take_first_touch(i * n, n));
     }
     for i in [2, 4, 1, 3] {
-        assert_eq!(peer.take_read_extent(i * n + 4096, n), Some(n - 4096));
+        assert_eq!(peer.take_read_extent(i * n + 4096, n), Some(i * n + 4096..(i + 1) * n));
         assert_eq!(table.take_read_extent(i * n + 8192, n), None);
         assert!(!table.take_first_touch(i * n, n));
     }
     table.remember_first_touch(n, 5 * n);
     assert!(peer.take_first_touch(3 * n, n));
-    assert_eq!(table.take_read_extent(n, n), Some(4096));
+    assert_eq!(table.take_read_extent(n, n), Some(n..n + 4096));
     assert!(r.remove_mapping(1, 2 * n, n));
     assert_eq!(peer.take_read_extent(n + 4096, n), None);
     assert_eq!(peer.take_read_extent(4 * n, n), None);
@@ -2152,11 +2232,11 @@ fn adjacent_large_reservations_keep_distinct_read_positions_across_peer_edits() 
     r.child.mappings = table;
     r.child.vm_group = 1;
     table.remember_first_touch(n, 2 * n);
-    assert_eq!(table.take_read_extent(n, n), Some(4096));
+    assert_eq!(table.take_read_extent(n, n), Some(n..n + 4096));
     for i in [3, 4, 2] {
         assert!(r.add_anonymous_mapping(2, i * n, n, 3));
         r.child.mappings.remember_first_touch(i * n, (i + 1) * n);
-        assert_eq!(table.take_read_extent(i * n, n), Some(4096));
+        assert_eq!(table.take_read_extent(i * n, n), Some(i * n..i * n + 4096));
     }
     assert_eq!(table.len(), 1);
     let mut fork = MappingTable::EMPTY;
@@ -2170,7 +2250,7 @@ fn adjacent_large_reservations_keep_distinct_read_positions_across_peer_edits() 
     assert!(r.add_anonymous_mapping(2, 3 * n, 4096, 3));
     assert_eq!(table.take_read_extent(3 * n + 4096, n), None);
     for i in [2, 1, 4] {
-        assert_eq!(r.child.mappings.take_read_extent(i * n + 4096, n), Some(n - 4096));
+        assert_eq!(r.child.mappings.take_read_extent(i * n + 4096, n), Some(i * n + 4096..(i + 1) * n));
         assert_eq!(table.take_read_extent(i * n + 4096, n), None);
     }
 }
@@ -2182,7 +2262,7 @@ fn protection_changes_retire_old_read_positions_before_a_new_reservation() {
     assert!(r.add_anonymous_mapping(1, n, 3 * n, 3));
     let table = r.process.mappings;
     table.remember_first_touch(n, 4 * n);
-    assert_eq!(table.take_read_extent(3 * n, n), Some(4096));
+    assert_eq!(table.take_read_extent(3 * n, n), Some(3 * n..3 * n + 4096));
     assert!(r.protect_mapping(1, n, n, 1));
     assert!(r.protect_mapping(1, n, n, 3));
     assert!(!table.take_first_touch(n, n));
@@ -2225,15 +2305,15 @@ fn first_touch_slot_pressure_discards_prefixes_without_replaying_them() {
     }
     assert_eq!(table.take_read_extent(7 * n, n), None);
     for i in [1, 3, 5, 9] {
-        assert_eq!(table.take_read_extent(i * n, n), Some(4096));
+        assert_eq!(table.take_read_extent(i * n, n), Some(i * n..i * n + 4096));
     }
     for i in 1..=9 { assert!(!table.take_first_touch(i * n, n)); }
     table.remember_first_touch(6 * n, 6 * n + 8192);
     assert_eq!(table.take_read_extent(n + 4096, n), None);
     assert_eq!(table.take_read_extent(6 * n + 1, n), None);
     assert!(!table.take_first_touch(6 * n, n));
-    assert_eq!(table.take_read_extent(6 * n, n), Some(4096));
-    assert_eq!(table.take_read_extent(6 * n + 4096, n), Some(4096));
+    assert_eq!(table.take_read_extent(6 * n, n), Some(6 * n..6 * n + 4096));
+    assert_eq!(table.take_read_extent(6 * n + 4096, n), Some(6 * n + 4096..6 * n + 8192));
     assert_eq!(table.take_read_extent(6 * n + 8192, n), None);
     r.process.mappings.release();
 }
@@ -2259,9 +2339,11 @@ fn a_first_touch_hint_never_offers_the_same_page_twice() {
                 if !table.take_first_touch(base, n) { continue; }
                 (base, n)
             } else {
-                let Some(bytes) = table.take_read_extent(page, n) else { continue; };
-                assert!(bytes == 4096 || page + bytes == base + n);
-                (page, bytes)
+                let Some(range) = table.take_read_extent(page, n) else { continue; };
+                assert!(range.contains(&page) && base <= range.start && range.end <= base + n);
+                assert!((range.start == page && (range.len() == 4096 || range.end == base + n))
+                    || (range.start == base && range.end == page + 4096));
+                (range.start, range.len())
             };
             let from = (start - n) / 4096;
             let to = from + bytes / 4096;

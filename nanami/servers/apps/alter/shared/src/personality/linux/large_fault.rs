@@ -19,17 +19,18 @@ pub(crate) fn try_large_fault(
         supported
     });
     let aligned = page & !(LARGE_PAGE - 1);
-    let (base, bytes) = if read_hint {
+    let range = if read_hint {
         if aligned == 0 { return None; }
-        (page, table.take_read_extent(page, LARGE_PAGE)?)
+        table.take_read_extent(page, LARGE_PAGE)?
     } else {
         if !table.take_first_touch(aligned, LARGE_PAGE) { return None; }
-        (aligned, LARGE_PAGE)
+        aligned..aligned.checked_add(LARGE_PAGE)?
     };
+    let base = range.start;
+    let bytes = range.len();
     let mapping = runtime.mapping_at(pid, base)?;
-    let end = base.checked_add(bytes)?;
     if !mapping.anonymous || mapping.prot != 3
-        || end > mapping.base.checked_add(mapping.size)?
+        || range.end > mapping.base.checked_add(mapping.size)?
         || !runtime.memory_access_allowed(pid, base, bytes, 3)
     { return None; }
     // A fresh RW page has the same final rights on a read as on a write.
@@ -40,6 +41,12 @@ pub(crate) fn try_large_fault(
         runtime.fresh_page_support.set(Some(supported));
         supported
     }) { return None; }
+    let prefix = read_hint && base < page;
+    if prefix && !runtime.zero_prefix_support.get().unwrap_or_else(|| {
+        let supported = nanami_runtime::request_process_zero_prefix_supported() == Ok(true);
+        runtime.zero_prefix_support.set(Some(supported));
+        supported
+    }) { return None; }
     let result = private_memory::with_vm_quiescence(runtime, pid, || {
         guest_views::invalidate_range(runtime, pid, base, bytes);
         table.invalidate_views();
@@ -47,6 +54,8 @@ pub(crate) fn try_large_fault(
         // Never replay a possibly committed construction after a lost reply.
         let reply = if single {
             nanami_runtime::request_process_try_fresh_anonymous_fault(pid, page)
+        } else if prefix {
+            nanami_runtime::request_process_zero_prefix(pid, page)
         } else if read_hint {
             nanami_runtime::request_process_zero_tail(pid, page)
         } else {

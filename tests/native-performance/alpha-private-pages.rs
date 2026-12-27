@@ -6113,6 +6113,70 @@ fn zero_read_request(page: Word) -> OsRequestEvent {
     OsRequestEvent { arg3: nanami_uapi::os::OS_PRIVATE_WRITE_ZERO_TAIL, ..large_fault_request(page, 1) }
 }
 
+fn zero_prefix_request(page: Word) -> OsRequestEvent {
+    OsRequestEvent { arg3: nanami_uapi::os::OS_PRIVATE_WRITE_ZERO_PREFIX, ..large_fault_request(page, 1) }
+}
+
+#[test]
+fn descending_reads_stop_at_the_fault_and_keep_the_next_page_private() {
+    for count in [1, 17, 63, 64, 65, 127, 511, 512] {
+        let mut a = fresh_range_fixture();
+        let base = 0x400000;
+        let next = base + count * PAGE_SIZE;
+        let page = next - PAGE_SIZE;
+        let q = zero_prefix_request(page);
+        assert_eq!(a.handle_process_private_write(OsRequestEvent { arg0: 0, arg1: 0, arg2: 0, ..q }),
+                   Ok(nanami_uapi::os::OS_PRIVATE_WRITE_ZERO_PREFIX_MAGIC));
+        assert_eq!(a.handle_process_private_write(OsRequestEvent { arg2: 2, ..q }),
+                   Err(CapabilityError::InvalidArgument));
+        a.map_process_initialized_pages_protected(2, Some(next), 1, None, 1).unwrap();
+        let old = a.processes.find_active_physical_allocation_reference(2, next, 1).unwrap();
+        a.memory.pages.get_mut(&old.base_page).unwrap().fill(0x4d);
+        assert_eq!(a.handle_process_private_write(q), Ok(1));
+        let pages = a.processes.physical_pages_in_range(2, base, next);
+        assert_eq!(pages.len(), count);
+        assert_eq!(a.processes.physical_reference_count(pages[0]), count);
+        let vm = a.processes.vm_space(2).unwrap();
+        for p in &pages {
+            assert_eq!(p.base_page, pages[0].base_page);
+            assert_eq!(vm.permissions(p.base_va), 3);
+            assert!(vm.private_page_cow_write(p.base_va));
+        }
+        assert!(!vm.mapping_deferred(page));
+        assert_eq!(vm.hardware_permissions(page), 1);
+        assert_eq!(vm.mapping_deferred(base), count > 64);
+        assert!(!vm.private_page_cow_write(next));
+        assert_eq!(vm.permissions(next), 1);
+        assert!(vm.find_frame(base - PAGE_SIZE).is_none());
+        assert_eq!(a.handle_process_private_write(q), Ok(0));
+        assert_eq!(a.handle_process_private_write(fused_fault(2, page)), Ok(1));
+        let written = a.processes.find_active_physical_allocation_reference(2, page, 1).unwrap();
+        a.memory.pages.get_mut(&written.base_page).unwrap().fill(0x79);
+        if count > 1 {
+            assert_eq!(transfer_bytes(&a, 2, page - PAGE_SIZE, PAGE_SIZE), vec![0; PAGE_SIZE]);
+        }
+        assert_eq!(transfer_bytes(&a, 2, next, PAGE_SIZE), vec![0x4d; PAGE_SIZE]);
+    }
+}
+
+#[test]
+fn zero_prefix_declines_existing_backing_and_excludes_the_suffix_from_rollback() {
+    for fail in [None, Some(false), Some(true)] {
+        let mut a = fresh_range_fixture();
+        let page = 0x43e000;
+        let addr = if fail.is_some() { page + PAGE_SIZE } else { page - PAGE_SIZE };
+        a.map_process_initialized_pages_protected(2, Some(addr), 1, None, 3).unwrap();
+        let old = a.processes.find_active_physical_allocation_reference(2, addr, 1).unwrap();
+        a.memory.pages.get_mut(&old.base_page).unwrap().fill(0x5c);
+        if let Some(after) = fail {
+            KERNEL.with_borrow_mut(|k| k.fail_map_once = Some((k.map_attempts + 3, after)));
+        }
+        let result = a.handle_process_private_write(zero_prefix_request(page));
+        if fail.is_some() { assert!(result.is_err()); } else { assert_eq!(result, Ok(0)); }
+        assert_eq!(transfer_bytes(&a, 2, addr, PAGE_SIZE), vec![0x5c; PAGE_SIZE]);
+    }
+}
+
 #[test]
 fn sequential_read_limits_zero_aliases_and_writable_cow_to_the_tail() {
     let mut a = fresh_range_fixture();

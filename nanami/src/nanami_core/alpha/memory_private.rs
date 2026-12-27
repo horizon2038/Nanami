@@ -456,13 +456,17 @@ impl Alpha {
         &mut self,
         request: OsRequestEvent,
     ) -> Result<usize, CapabilityError> {
-        use nanami_uapi::os::{OS_PRIVATE_WRITE_LARGE_FAULT, OS_PRIVATE_WRITE_ZERO_TAIL};
-        if matches!(request.arg3, OS_PRIVATE_WRITE_LARGE_FAULT | OS_PRIVATE_WRITE_ZERO_TAIL) {
+        use nanami_uapi::os;
+        let version = match request.arg3 {
+            os::OS_PRIVATE_WRITE_LARGE_FAULT => Some(os::OS_PRIVATE_WRITE_LARGE_FAULT_MAGIC),
+            os::OS_PRIVATE_WRITE_ZERO_TAIL => Some(os::OS_PRIVATE_WRITE_ZERO_TAIL_MAGIC),
+            os::OS_PRIVATE_WRITE_ZERO_PREFIX => Some(os::OS_PRIVATE_WRITE_ZERO_PREFIX_MAGIC),
+            _ => None,
+        };
+        if let Some(version) = version {
             if request.arg0 == 0 && request.arg1 == 0 && request.arg2 == 0 {
                 self.authorize_private_fault_support_query(request.identifier)?;
-                return Ok(if request.arg3 == OS_PRIVATE_WRITE_ZERO_TAIL {
-                    nanami_uapi::os::OS_PRIVATE_WRITE_ZERO_TAIL_MAGIC
-                } else { nanami_uapi::os::OS_PRIVATE_WRITE_LARGE_FAULT_MAGIC });
+                return Ok(version);
             }
             return self.try_large_anonymous_fault(request).map(usize::from);
         }

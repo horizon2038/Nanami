@@ -26,6 +26,7 @@ mod memory_fresh;
 mod vm_worker;
 pub use vm_worker::{bind_vm_worker, vm_worker_bound};
 mod anonymous_fault;
+pub use anonymous_fault::{request_process_zero_prefix, request_process_zero_prefix_supported};
 pub use anonymous_fault::{request_process_zero_tail, request_process_zero_tail_supported};
 pub use anonymous_fault::{request_process_large_fault, request_process_large_fault_supported};
 pub use anonymous_fault::{request_process_anonymous_fault, request_process_anonymous_fault_supported};

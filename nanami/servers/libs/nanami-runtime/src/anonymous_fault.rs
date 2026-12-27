@@ -13,6 +13,11 @@ pub fn request_process_zero_tail_supported() -> Result<bool, RequestError> {
     fault_supported(OS_PRIVATE_WRITE_ZERO_TAIL, OS_PRIVATE_WRITE_ZERO_TAIL_MAGIC)
 }
 
+pub fn request_process_zero_prefix_supported() -> Result<bool, RequestError> {
+    use nanami_uapi::os::{OS_PRIVATE_WRITE_ZERO_PREFIX, OS_PRIVATE_WRITE_ZERO_PREFIX_MAGIC};
+    fault_supported(OS_PRIVATE_WRITE_ZERO_PREFIX, OS_PRIVATE_WRITE_ZERO_PREFIX_MAGIC)
+}
+
 fn fault_supported(operation: Word, expected: Word) -> Result<bool, RequestError> {
     let (status, magic, reserved) = call_os_port(OS_REQUEST_PROCESS_PRIVATE_WRITE,
         0, 0, 0, operation, 5)?;
@@ -34,6 +39,12 @@ pub fn request_process_large_fault(pid: Word, page: Word, write: bool) -> Result
 pub fn request_process_zero_tail(pid: Word, page: Word) -> Result<bool, RequestError> {
     first_touch(pid, page, 1,
         nanami_uapi::os::OS_PRIVATE_WRITE_ZERO_TAIL)
+}
+
+/// The checked range starts at the 2 MiB boundary and includes the faulting
+/// page. The same VM barrier and invalidation rules apply as for a zero tail.
+pub fn request_process_zero_prefix(pid: Word, page: Word) -> Result<bool, RequestError> {
+    first_touch(pid, page, 1, nanami_uapi::os::OS_PRIVATE_WRITE_ZERO_PREFIX)
 }
 
 fn first_touch(pid: Word, page: Word, rights: Word, operation: Word) -> Result<bool, RequestError> {

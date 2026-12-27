@@ -105,6 +105,7 @@ struct FirstTouch {
     next: Word,
     end: Word,
     after_read: bool,
+    before_read: bool,
 }
 
 impl FirstTouch {
@@ -469,7 +470,9 @@ impl MappingTable {
             let valid = storage.first_touch_layout.replace(layout) == layout;
             // Prefer the new reservation under pressure. Discard any old
             // overlapping hint even if an earlier slot was already empty.
-            let mut carry = Some(FirstTouch { reservation: [base, end], next: base, end, after_read: false });
+            let mut carry = Some(FirstTouch {
+                reservation: [base, end], next: base, end, after_read: false, before_read: false,
+            });
             for slot in &storage.first_touch {
                 if !valid || slot.get().is_some_and(|hint| !hint.disjoint(base, end)) {
                     slot.set(None);
@@ -483,13 +486,13 @@ impl MappingTable {
         self.take_extent(base, leaf_size, false).is_some()
     }
 
-    /// An isolated read proposes one page. An adjacent read may propose
-    /// the rest of the leaf. Alpha still checks for backing added by a peer.
-    pub fn take_read_extent(&self, page: Word, leaf_size: Word) -> Option<Word> {
+    /// An isolated read proposes one page. Adjacent reads can propose the
+    /// rest of the leaf in either direction. Alpha still checks for backing.
+    pub fn take_read_extent(&self, page: Word, leaf_size: Word) -> Option<core::ops::Range<Word>> {
         self.take_extent(page, leaf_size, true)
     }
 
-    fn take_extent(&self, page: Word, leaf_size: Word, read: bool) -> Option<Word> {
+    fn take_extent(&self, page: Word, leaf_size: Word, read: bool) -> Option<core::ops::Range<Word>> {
         if self.address == 0 || leaf_size < 4096 || !leaf_size.is_power_of_two()
             || page & 4095 != 0 { return None; }
         let leaf = page & !(leaf_size - 1);
@@ -504,21 +507,26 @@ impl MappingTable {
             (hint.next <= page && page < hint.end).then_some((slot, hint))
         })?;
         let tail = leaf_size - (page - leaf);
-        let adjacent = hint.after_read && page == hint.next && tail <= hint.end - page;
-        let len = if read && !adjacent { 4096 } else { tail };
+        let forward = hint.after_read && page == hint.next && tail <= hint.end - page;
+        let reverse = read && hint.before_read && hint.end - page == 4096 && hint.next <= leaf;
+        let start = if reverse { leaf } else { page };
+        let len = if read && (reverse || !forward) { 4096 } else { tail };
         if len > hint.end - page { return None; }
 
         // Consume before requesting backing, including on a lost reply.
-        // Never revisit a skipped page in this leaf. Earlier leaves can
-        // still be used by another thread if a spare cursor is available.
         let next = page + len;
         slot.set((next < hint.end).then_some(FirstTouch { next, after_read: read, ..hint }));
-        if hint.next < leaf {
+        // A first read at the high edge leaves a candidate immediately
+        // below it. A second descending read consumes only that prefix.
+        // A random interior access still skips the rest of its lower leaf.
+        let before_read = reverse || (read && tail == 4096 && hint.next <= leaf);
+        let end = if before_read { start } else { leaf };
+        if hint.next < end {
             if let Some(free) = slots.iter().find(|slot| slot.get().is_none()) {
-                free.set(Some(FirstTouch { end: leaf, ..hint }));
+                free.set(Some(FirstTouch { end, before_read, ..hint }));
             }
         }
-        Some(len)
+        Some(start..next)
     }
 
     /// Optional acceleration only; callers keep their existing unordered

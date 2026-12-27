@@ -11,17 +11,19 @@ impl Alpha {
         let pid = request.arg0;
         let page = request.arg1;
         let tail = request.arg3 == nanami_uapi::os::OS_PRIVATE_WRITE_ZERO_TAIL;
+        let prefix = request.arg3 == nanami_uapi::os::OS_PRIVATE_WRITE_ZERO_PREFIX;
         let large = LARGE_PAGE_COUNT * PAGE_SIZE;
         let aligned = page & !(large - 1);
+        let limit = aligned.checked_add(large).ok_or(CapabilityError::InvalidArgument)?;
         if aligned == 0 || page & (PAGE_SIZE - 1) != 0 || !matches!(request.arg2, 1 | 2)
-            || (tail && request.arg2 != 1) || aligned.checked_add(large).is_none()
+            || ((tail || prefix) && request.arg2 != 1)
         { return Err(CapabilityError::InvalidArgument); }
         let base = if tail { page } else { aligned };
-        let bytes = large - (base - aligned);
+        let end = if prefix { page + PAGE_SIZE } else { limit };
+        let bytes = end - base;
         let pages = bytes / PAGE_SIZE;
         self.processes.authorize_memory_inspection(request.identifier, pid, true)?;
         if !self.processes.vm_users_sealed(pid) { return Ok(false); }
-        let end = base + bytes;
         if request.arg2 == 2 {
             // Avoid touching 2 MiB of cold physical RAM on a one-byte write.
             // Only speculate on a whole leaf when a recently unmapped one
@@ -39,10 +41,12 @@ impl Alpha {
         }
         if !self.fresh_memory_range(pid, base, end)? { return Ok(false); }
         // Restrict the PTE walk too, even on builds with wide snapshot population.
-        let window = if tail {
+        let window = if tail || prefix {
             let width = nanami_uapi::os::OS_PRIVATE_WRITE_POPULATE_WINDOW;
-            let limit = (page & !(width - 1)).checked_add(width).ok_or(CapabilityError::InvalidArgument)?;
-            nanami_uapi::os::snapshot_window(page, page, limit.min(end)).ok_or(CapabilityError::InvalidArgument)?
+            let low = page & !(width - 1);
+            let high = low.checked_add(width).ok_or(CapabilityError::InvalidArgument)?;
+            nanami_uapi::os::snapshot_window(page, low.max(base), high.min(end))
+                .ok_or(CapabilityError::InvalidArgument)?
         } else { 0 };
         // A cold read needs one zero Frame. Record logical write access
         // under COW before any read-only PTE can be installed. The normal
@@ -56,12 +60,16 @@ impl Alpha {
                 pool: true, deferred_from: Some(base),
             })?;
             let vm = self.processes.vm_space_mut(pid).ok_or(CapabilityError::Fatal)?;
-            for va in (base..end).step_by(PAGE_SIZE) { vm.mark_private_page_cow_write(va, true); }
-            // The tail can start inside a permission word. Keep the
-            // earlier pages, including the first private read, untouched.
-            let words = base.next_multiple_of(crate::nanami_core::vm_space::FRAME_WORD_BYTES);
-            for va in (base..words).step_by(PAGE_SIZE) { vm.set_permissions(va, 3); }
-            vm.set_permission_words(words, end, 3);
+            // Either edge can be inside a permission word. Never include
+            // the preceding or following private page in a bulk update.
+            let width = crate::nanami_core::vm_space::FRAME_WORD_BYTES;
+            let first = base.next_multiple_of(width);
+            let last = end & !(width - 1);
+            for va in (base..end).step_by(PAGE_SIZE) {
+                vm.mark_private_page_cow_write(va, true);
+                if va < first || va >= last { vm.set_permissions(va, 3); }
+            }
+            if first < last { vm.set_permission_words(first, last, 3); }
             if self.handle_populate_snapshot(OsRequestEvent { arg3: window, ..request })? != 1 {
                 return Err(CapabilityError::Fatal);
             }

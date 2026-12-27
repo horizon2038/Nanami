@@ -367,8 +367,15 @@ own policies.
 
 For an ordinary private anonymous RW reservation of at least 2 MiB,
 the x86-64 fault handler can propose shared zero pages after a pair of
-adjacent reads. The proposal stops at the next 2 MiB boundary. Up to
-four positions can track different parts of one reservation or several
+adjacent reads. Forward reads can cover the remainder up to the next
+2 MiB boundary. Two descending reads from the high end can cover the
+prefix from the preceding boundary through the faulting page. This
+leaves the first page read untouched. Alpha checks for existing backing
+and installs read-only mappings with copy-on-write. The prefix request
+has a separate version probe. If unsupported, the fault uses the ordinary
+handler. An ambiguous reply to an actual request cannot be replayed.
+
+Up to four positions can track different parts of one reservation or several
 independent reservations. An insertion or unmap outside the original
 reservation preserves its positions even if adjacent VMAs coalesce.
 An edit that overlaps the reservation retires all its positions.

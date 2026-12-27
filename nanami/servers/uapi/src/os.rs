@@ -488,6 +488,13 @@ pub const OS_PRIVATE_WRITE_LARGE_FAULT_MAGIC: Word = 0x4c46_0001;
 pub const OS_PRIVATE_WRITE_ZERO_TAIL: Word = 8;
 pub const OS_PRIVATE_WRITE_ZERO_TAIL_MAGIC: Word = 0x5a54_0001;
 
+/// Descending read in a fresh anonymous RW range. With VM users stopped,
+/// the supervisor checks and invalidates [start of the aligned 2 MiB
+/// interval, arg1 + 4096). The faulting page is arg1 and arg2 must be READ.
+/// Probe separately from ZERO_TAIL because the affected ranges differ.
+pub const OS_PRIVATE_WRITE_ZERO_PREFIX: Word = 9;
+pub const OS_PRIVATE_WRITE_ZERO_PREFIX_MAGIC: Word = 0x5a50_0001;
+
 pub fn anonymous_fault_run(page: Word, last: Word) -> Option<(Word, Word)> {
     let base = page.min(last);
     let high = page.max(last);

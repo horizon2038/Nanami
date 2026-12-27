@@ -1,5 +1,15 @@
 # Nanami Releases
 
+## v0.12.0
+
+- Add GPU sessions, shared buffers, timelines and display transactions. Keep the firmware framebuffer available when native display setup is unavailable.
+- Add Vulkan rendering through Mesa Venus, native swapchains and GPU composition in Honoka. Support OpenGL over Zink and a Vulkan-backed WebGPU integration.
+- Expose virtual DRM and KMS devices to Alter/Linux and Alter/FreeBSD. Add Debian trixie profiles and tests for Xfce, EGL, GLX, buffer sharing and synchronization.
+- Add an experimental Intel Core Gen8 and Gen9 graphics driver, with platform detection, per-client address spaces, Execlists and private Mesa ANV and HasVK builds. Add display handoff, page flips and monitor diagnostics on supported Gen9 configurations.
+- Verify Intel hardware rendering through VirtIO Venus on Linux KVM with one and four vCPUs. Direct execution on the Core i3-8100 and other physical Intel systems remains unverified.
+
+The standard release images include native Nanami services and Alter. Debian, Mesa and the experimental Intel Vulkan renderer require a custom build. The kernel remains A9N v0.6.1.
+
 ## v0.11.2
 
 - Deliver synchronous CPU faults directly to Alter/Linux signal handlers without consuming unrelated pending signals. Include the x86_64 trap number and page fault details or the AArch64 fault address in the signal frame.
@@ -95,8 +105,8 @@ Build jobs have read-only repository permissions; only the publication job gets
 For example, after committing the version and release changes:
 
 ```sh
-git tag -a v0.11.2 -F /path/to/release-notes.txt
-git push origin v0.11.2
+git tag -a v0.12.0 -F /path/to/release-notes.txt
+git push origin v0.12.0
 ```
 
 Use an English bullet list for `release-notes.txt`. Do not create a lightweight
@@ -119,7 +129,7 @@ checksums afterwards:
 
 ```sh
 sha256sum --check SHA256SUMS
-tar -xzf nanami-v0.11.2-x86_64-pc99.tar.gz -C /path/to/empty-directory
+tar -xzf nanami-v0.12.0-x86_64-pc99.tar.gz -C /path/to/empty-directory
 cd /path/to/empty-directory
 sha256sum --check SHA256SUMS
 ```

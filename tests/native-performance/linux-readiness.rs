@@ -2298,8 +2298,8 @@ fn readiness_wake_preserves_live_slot_order_when_a_query_installs_a_waiter() {
 }
 
 #[test]
-fn readiness_walk_completes_a_waiter_after_slot_127() {
-  for slot in [131, WaiterSlots::PREFIX, WaiterSlots::PREFIX + 17] {
+fn readiness_walk_completes_waiters_in_root_directory_and_unindexed_slots() {
+  for slot in [131, 192, 255, 256, 447, WaiterSlots::PREFIX, WaiterSlots::PREFIX + 17] {
     let mut r = runtime();
     r.managed.resize_with(slot + 1, Process::default);
     r.managed[slot] = Process { pid: 2, pcb: 102, ..Process::default() };
@@ -2319,10 +2319,10 @@ fn readiness_sparse_slots_match_prefix_bits_and_keep_the_unindexed_tail() {
     let mut slots = WaiterSlots::new();
     let word = Word::BITS as usize;
     let prefix = WaiterSlots::PREFIX;
-    let indices = [0, word - 1, word, 2 * word - 1, 2 * word, 3 * word,
+    let indices = [0, word - 1, word, 2 * word - 1, 2 * word, 3 * word, 4 * word, 6 * word,
         prefix - 1, prefix, prefix + 17];
     for index in indices { slots.insert(index); }
-    for limit in [0, 1, word, word + 1, 2 * word, prefix - 1, prefix, prefix + 20] {
+    for limit in [0, 1, word, word + 1, 2 * word, 256, 257, 385, prefix - 1, prefix, prefix + 20] {
         for from in 0..=limit + 1 {
             let expected = (from..limit).find(|index| {
                 option_env!("NANAMI_SPARSE_READINESS") == Some("0")

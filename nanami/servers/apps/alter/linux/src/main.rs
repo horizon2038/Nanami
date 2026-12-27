@@ -115,6 +115,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
     let mut previous_event = common::scope_events::Endpoint::EMPTY;
 
     loop {
+        runtime.finish_task_changes();
         #[cfg(feature = "syscall-scope")]
         let receive_scope = common::scope_events::sample(&mut runtime);
         #[cfg(feature = "syscall-scope")]

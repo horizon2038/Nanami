@@ -95,6 +95,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
     let mut pending = ReplyAction::DropReply;
 
     loop {
+        runtime.finish_task_changes();
         let event = match pending {
             ReplyAction::Reply(status, detail0, detail1) => {
                 nanami_runtime::ipc::service_reply_receive_event(

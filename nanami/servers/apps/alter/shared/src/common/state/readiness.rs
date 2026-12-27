@@ -56,6 +56,8 @@ pub fn counter_writable(id: Word) -> Word {
     counter_readable(id) << COUNTER_BUCKETS
 }
 
+const WAITER_WORDS: usize = 7;
+
 /// Sparse hints for the common task-slot prefix. The unindexed tail is always
 /// scanned, so this is neither a task limit nor an allocation requirement.
 /// Cancellation may leave a bit set; the wake walker prunes stale records.
@@ -64,16 +66,16 @@ pub struct WaiterSlots {
     pub retired_imports: Vec<Word>,
     pub gpu: alloc::collections::BTreeMap<usize, alloc::rc::Rc<super::poll_objects::virtgpu::Pending>>,
     pub drm_sync: alloc::collections::BTreeMap<usize, super::poll_objects::drm::SyncWait>,
-    words: [Word; 4],
+    words: [Word; WAITER_WORDS],
     // Large poll snapshots live only for the duration of a parked wait.
     // ManagedProcess copies never own or retain pointers to these buffers.
     wide: Vec<Vec<PollFd>>,
 }
 
 impl WaiterSlots {
-    pub const PREFIX: usize = 4 * Word::BITS as usize;
+    pub const PREFIX: usize = WAITER_WORDS * Word::BITS as usize;
 
-    pub const fn new() -> Self { Self { retired_imports: Vec::new(), words: [0; 4], wide: Vec::new(), drm_sync: alloc::collections::BTreeMap::new(), gpu: alloc::collections::BTreeMap::new() } }
+    pub const fn new() -> Self { Self { retired_imports: Vec::new(), words: [0; WAITER_WORDS], wide: Vec::new(), drm_sync: alloc::collections::BTreeMap::new(), gpu: alloc::collections::BTreeMap::new() } }
 
     pub fn store_entries(&mut self, slot: usize, entries: Vec<PollFd>) -> bool {
         if entries.is_empty() { return true; }

@@ -58,6 +58,7 @@ mod vm_members;
 #[path = "state/task_slots.rs"]
 mod task_slots;
 const _: () = assert!(crate::abi::ALTER_MANAGED_PROCESS_MAX <= VmMembers::CAPACITY);
+const _: () = assert!(crate::abi::ALTER_MANAGED_PROCESS_MAX <= readiness::WaiterSlots::PREFIX);
 #[path = "state/processes.rs"]
 mod processes;
 #[path = "state/image_name.rs"]
@@ -690,6 +691,7 @@ pub struct Runtime {
     pub loader_placement: bool,
     pub syscall_filters: syscall_filters::Filters,
     pub signals_pending: bool,
+    trim_task_slots: bool,
     pub managed: alloc::vec::Vec<ManagedProcess>,
     // Stable PCB slots. VM quiescence can detach a peer while holding
     // only a shared reference to the supervisor.
@@ -820,6 +822,7 @@ impl Runtime {
             loader_placement: nanami_runtime::request_nanami_info_smp().is_ok_and(|info| info.enabled),
             syscall_filters: syscall_filters::Filters::new(),
             signals_pending: false,
+            trim_task_slots: false,
             managed: task_slots::new(),
             fault_routes: [const { core::cell::Cell::new(FaultRoute::Central) }; crate::abi::ALTER_MANAGED_PROCESS_MAX],
             process_index: process_index::ProcessIndex::new(),

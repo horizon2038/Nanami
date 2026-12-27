@@ -9,7 +9,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-enum { COUNT = 272 };
+#ifndef THREAD_COUNT
+#define THREAD_COUNT 272
+#endif
+enum { COUNT = THREAD_COUNT };
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
 static int released;

@@ -242,6 +242,48 @@ fn desktop_worker_bursts_extend_in_place_and_reuse_root_and_directory_slots() {
 }
 
 #[test]
+fn after_a_worker_burst_only_the_empty_tail_leaves_the_active_table() {
+    let mut runtime = Runtime::new(0);
+    runtime.managed = task_slots::new();
+    let table = runtime.managed.as_ptr();
+    let limit = abi::ALTER_MANAGED_PROCESS_MAX;
+    let next = |r: &mut Runtime| {
+        task_slots::available(&mut r.managed, Process::EMPTY, |p| p.pid == 0)
+    };
+    let trim = |r: &mut Runtime| task_slots::trim(&mut r.managed, |p| p.pid == 0);
+    for i in 0..limit {
+        assert_eq!(next(&mut runtime), Some(i));
+        runtime.install(i, 100 + i);
+    }
+    runtime.share_vm_members(0, 256);
+    // Warm the index at a high slot, then remove the task. Its stale
+    // lookup must miss both after shrinking and after slot reuse.
+    assert!(runtime.managed_process(99 + limit).is_some());
+    for i in (1..limit).filter(|&i| i != 256) { runtime.remove(i); }
+    trim(&mut runtime);
+    assert_eq!(runtime.managed.len(), 257);
+    assert!(runtime.managed_process(99 + limit).is_none());
+    check(&runtime);
+    runtime.remove(256);
+    trim(&mut runtime);
+    assert_eq!(runtime.managed.len(), 1);
+    check(&runtime);
+    assert_eq!(next(&mut runtime), Some(1));
+    trim(&mut runtime); // launch failed before installation
+    assert_eq!(runtime.managed.len(), 1);
+    runtime.remove(0);
+    trim(&mut runtime);
+    assert!(runtime.managed.is_empty());
+    for i in 0..limit {
+        assert_eq!(next(&mut runtime), Some(i));
+        runtime.install(i, 5000 + i);
+    }
+    assert_eq!(runtime.managed.as_ptr(), table);
+    assert!(runtime.managed_process(99 + limit).is_none());
+    assert_eq!(runtime.managed_process(4999 + limit).unwrap().pid, 4999 + limit);
+}
+
+#[test]
 fn pcb_slots_do_not_wrap_into_service_or_sibling_capabilities() {
     use nanami_uapi::os::{TaskPcbSlot, OS_FORK_SHARE_READONLY, OS_TASK_PCB_DIRECTORY};
     let mut descriptors = std::collections::HashSet::new();

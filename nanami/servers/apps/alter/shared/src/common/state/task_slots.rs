@@ -21,6 +21,14 @@ pub(super) fn new<T>() -> Vec<T> {
     Vec::with_capacity(ALTER_MANAGED_PROCESS_MAX)
 }
 
+/// Run between dispatches. A traversal inside an exit handler may still
+/// hold indices into rows it just cleared. Never move a live task, change
+/// a PCB number or release the storage reserved for a later burst.
+pub(super) fn trim<T>(slots: &mut Vec<T>, free: impl Fn(&T) -> bool) {
+    let len = slots.iter().rposition(|row| !free(row)).map_or(0, |i| i + 1);
+    slots.truncate(len);
+}
+
 pub(super) fn available<T: Copy>(
     slots: &mut Vec<T>, empty: T, free: impl Fn(&T) -> bool,
 ) -> Option<usize> {

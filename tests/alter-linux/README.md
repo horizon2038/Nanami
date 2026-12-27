@@ -1663,6 +1663,13 @@ the executable in a Debian console with one and four vCPUs. Expect
 and joins the group. This crosses both the 192-entry flat PCB range and
 the 256th task, checks distinct thread IDs and reuses the freed slots.
 
+For a nearly full table build the same program with `-DTHREAD_COUNT=440`
+and use a fresh console with no desktop or extra services. The 448 slots
+include the shell, test program and fork child. After each burst Alter
+drops only trailing empty rows from subsequent scans. Live tasks keep
+their PCB numbers and the reserved storage is reused for the next round.
+The readiness bitmap covers all 448 slots.
+
 ## Thread CPU clock
 
 Build `thread-clock.c` with `cc -O2 -Wall -Wextra -Werror -pthread`.

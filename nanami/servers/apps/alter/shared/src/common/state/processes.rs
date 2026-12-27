@@ -61,6 +61,9 @@ impl Runtime {
                 self.forget_vm_member(i);
                 self.fault_routes[i].set(FaultRoute::Central);
                 self.managed[i] = ManagedProcess::EMPTY;
+                if i + 1 == self.managed.len() {
+                    self.trim_task_slots = true;
+                }
                 return true;
             }
             i += 1;
@@ -229,8 +232,21 @@ impl Runtime {
     }
 
     pub fn next_child_pcb_slot(&mut self) -> Option<nanami_uapi::os::TaskPcbSlot> {
-        task_slots::available(&mut self.managed, ManagedProcess::EMPTY, |p| p.pid == 0)
-            .and_then(task_slots::pcb_slot)
+        let slot = task_slots::available(&mut self.managed, ManagedProcess::EMPTY, |p| p.pid == 0)?;
+        // Failed launches may leave the reserved tail empty without ever
+        // calling remove_process. Installation finishes in this dispatch.
+        if slot + 1 == self.managed.len() {
+            self.trim_task_slots = true;
+        }
+        task_slots::pcb_slot(slot)
+    }
+
+    #[inline]
+    pub fn finish_task_changes(&mut self) {
+        if self.trim_task_slots {
+            task_slots::trim(&mut self.managed, |p| p.pid == 0);
+            self.trim_task_slots = false;
+        }
     }
 
     pub(crate) fn managed_slot(&self, pid: Word) -> Option<usize> {

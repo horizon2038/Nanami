@@ -1656,6 +1656,20 @@ by (−24, −14) and release. Check for mask `0x100` during the drag and
 mask `0x0` at (906, 854) after release. The probe reads X11's position
 and button state. It never injects motion or draws a second cursor.
 
+On a VirtIO display with a cursor plane, add
+`-trace enable=virtio_gpu_update_cursor` to QEMU and save its stderr.
+Check the final `scanout 0` coordinates after each motion burst against
+`X11-POINTER`. A screenshot can omit the hardware cursor. If a sequence
+of relative USB motions crosses an edge and immediately reverses, check
+where the native pointer actually stopped before issuing the next move.
+The nominal sum of clamped deltas is unreliable under load.
+
+In a four-vCPU fullscreen run the native trace and X11 agreed at
+(1919, 1079), (621, 511) after F11, (919, 855) after the stall,
+(930, 868) at press, (906, 854) at release and (305, 563) after the
+next move. During the stall the native plane reached (919, 855) before
+the X server could report it.
+
 ## Large thread groups
 
 Build `thread-burst.c` with `cc -O2 -Wall -Wextra -Werror -pthread` and run

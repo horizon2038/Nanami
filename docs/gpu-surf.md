@@ -97,6 +97,20 @@ passed both checks with the 56 MiB cap and three rejected allocations.
 The latter still produces Zink's allocation diagnostics. The important
 result is that the same client recovers and continues drawing.
 
+To isolate the reported size, run the same fullscreen test with a
+diagnostic virglrenderer. In its Venus device memory allocation handler,
+after validating the memory type and before creating the object, return
+`VK_ERROR_OUT_OF_DEVICE_MEMORY` for the first `alter` request whose
+`allocationSize` is 1,921,024 bytes. This is 1,920,000 rounded up to
+4 KiB. Leave all other requests and the heap limit unchanged. Record
+the context, object and size at rejection and on subsequent successes.
+
+With four vCPUs this produced `heap=5 size=1920000` in Zink. The renderer
+rejected ID 168, then accepted ID 208 and four more objects of that size
+on the same context. Both X11 pixel checks passed and Surf exited with
+status 0. This exercises recovery after a transient failure. It does
+not establish that the physical failure was transient.
+
 The Debian console [negative control](gpu-linux-kvm.md#private-intel-memory-sharing-on-debian)
 caps the resident Intel pool at 128 MiB and runs
 `vk-check venus-intel future --pressure`. The guest checks for a

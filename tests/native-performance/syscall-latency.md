@@ -149,6 +149,24 @@ uses the median of the per-boot medians. Values
 above one in `utd_over_linux` indicate higher latency on UtD. Inspect
 individual boots and the timer floor before interpreting small differences.
 
+## Parallel computation after a syscall burst
+
+Build the x86-64 transition check with
+`gcc -O2 -Wall -Wextra -Werror -static -no-pie -pthread tests/alter-linux/smp-transition.c -o smp-transition`.
+Run it on each fresh boot with the topology described below. It uses four
+workers even in the single-CPU control. Require exit zero and
+`TRANSITION-PASS`. Each row reports the APIC ID of every worker at the start
+of a burst, immediately before a dependent integer loop and immediately
+after the loop. The only timing calls are outside that entire interval.
+
+Each worker does 48 socket write/read pairs, 48 untouched 4 KiB map/unmap
+pairs, 48 raw gettid calls or just the loop. The case order rotates. The
+reported time runs from the earliest worker start to the last worker
+finish. Discard trial 0 for each case and compare the median of trials
+1–5 with the compute control. Inspect the middle APIC IDs to detect
+workers left on the same CPU after a burst, even when aggregate syscall
+throughput improves.
+
 ## Concurrent throughput
 
 Run on x86-64 guests with synchronized TSCs, one socket, no SMT and APIC

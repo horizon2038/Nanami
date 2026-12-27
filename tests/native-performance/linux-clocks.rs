@@ -47,6 +47,7 @@ enum EmulationAction {
 }
 #[derive(Default, Clone, Copy)]
 struct Process {
+    cpu_time: cpu_time::ThreadTime,
     pid: Word,
     pcb: Word,
     personality: Word,
@@ -130,6 +131,7 @@ struct Graphics {
 }
 #[derive(Default)]
 struct Runtime {
+    cpu_accounting: cpu_time::Accounting,
     deferred_mmap: deferred_mmap::Controller,
     poll_objects: PollObjects,
     posix_shm: Word,
@@ -143,7 +145,17 @@ struct Runtime {
     managed: [Process; 4],
     graphics: [Graphics; 4],
 }
+pub type CapabilityResult = Result<(), ()>;
+struct SmpInfo { online_cores: Word }
+fn request_nanami_info_smp() -> Result<SmpInfo, ()> {
+    FAKE.with_borrow(|f| Ok(SmpInfo { online_cores: f.cores }))
+}
+#[path = "../../nanami/servers/apps/alter/shared/src/common/state/cpu_time.rs"]
+mod cpu_time;
 impl Runtime {
+    fn managed_slot(&self, pid: Word) -> Option<usize> {
+        self.managed.iter().position(|p| p.pid == pid)
+    }
     fn is_signal_stopped(&self, pid: Word) -> bool {
         STOPPED_QUERIES.with(|count| count.set(count.get() + 1));
         self.managed_process(pid)
@@ -158,6 +170,8 @@ impl Runtime {
 }
 #[derive(Default)]
 struct Fake {
+    cores: Word,
+    resume_error: bool,
     ticks: Word,
     hz: Word,
     clock_reads: usize,
@@ -292,6 +306,7 @@ mod process {
 pub mod arch {
     pub mod process_control_block {
         pub fn resume(pcb: usize) -> Result<(), ()> {
+            if super::super::FAKE.with_borrow(|f| f.resume_error) { return Err(()); }
             super::super::FAKE.with(|fake| fake.borrow_mut().resumed.push(pcb));
             Ok(())
         }
@@ -678,9 +693,57 @@ fn clock_sleep_validates_requests_and_rolls_back_failed_alarm() {
 }
 
 #[test]
-fn unavailable_cpu_and_tai_clocks_fail_without_timer_ipc() {
+fn thread_cpu_clock_shares_only_runnable_intervals_and_does_not_double_resume() {
+    let mut r = runtime(1000);
+    let mut scratch = [0u64; 2];
+    r.posix_shm = scratch.as_mut_ptr() as Word;
+    let mut ts = [0u64; 2];
+    let out = ts.as_mut_ptr() as Word;
+    FAKE.with_borrow_mut(|f| { f.ticks = 5000; f.cores = 2; });
+    r.resume_guest(1, 1).unwrap();
+    FAKE.with_borrow_mut(|f| f.ticks += 100);
+    r.resume_guest(2, 2).unwrap();
+    r.resume_guest(3, 3).unwrap();
+    r.resume_guest(3, 3).unwrap();
+    FAKE.with_borrow_mut(|f| f.ticks += 300);
+    r.pause_guest(1);
+    r.pause_guest(1);
+    FAKE.with_borrow_mut(|f| f.ticks += 1100);
+    assert_eq!(sys_clock_gettime(&mut r, 2, 3, out), Ok(0));
+    assert_eq!(scratch, [1, 300_000_000]);
+    assert_eq!(sys_clock_gettime(&mut r, 1, 3, out), Ok(0));
+    assert_eq!(scratch, [0, 300_000_000]);
+    r.resume_guest(1, 1).unwrap();
+    FAKE.with_borrow_mut(|f| f.ticks += 30);
+    assert_eq!(sys_clock_gettime(&mut r, 1, 3, out), Ok(0));
+    assert_eq!(scratch, [0, 320_000_000]);
+    assert_eq!(sys_clock_getres(&mut r, 2, 3, out), Ok(0));
+    assert_eq!(scratch, [0, 1_000_000]);
+    assert_eq!(sys_clock_getres(&mut r, 1, 3, 0), Ok(0));
+    assert_eq!(sys_clock_gettime(&mut r, 99, 3, out), Err(ESRCH));
+    assert_eq!(sys_clock_gettime(&mut r, 1, 3, 0), Err(EFAULT));
+}
+
+#[test]
+fn cpu_accounting_excludes_failed_resume_and_lost_timer_boundaries() {
+    let mut r = runtime(1_000_000_000);
+    r.resume_guest(1, 1).unwrap();
+    FAKE.with_borrow_mut(|f| { f.ticks = 50; f.resume_error = true; });
+    assert!(r.resume_guest(2, 2).is_err());
+    assert_eq!(r.thread_cpu_ns(1, 50, 1_000_000_000), Some(50));
+    assert_eq!(r.thread_cpu_ns(2, 50, 1_000_000_000), Some(0));
+    FAKE.with_borrow_mut(|f| f.clock_error = true);
+    r.pause_guest(1);
+    assert_eq!(sys_clock_gettime(&mut r, 1, 3, 8), Err(EIO));
+    FAKE.with_borrow_mut(|f| { f.ticks = 2000; f.clock_error = false; f.resume_error = false; });
+    r.resume_guest(1, 1).unwrap();
+    assert_eq!(r.thread_cpu_ns(1, 2010, 1_000_000_000), Some(60));
+}
+
+#[test]
+fn unavailable_process_and_tai_clocks_fail_without_timer_ipc() {
     let mut runtime = runtime(1_000_000_000);
-    for id in [2, 3, 10, 11, Word::MAX] {
+    for id in [2, 10, 11, Word::MAX] {
         assert_eq!(sys_clock_gettime(&mut runtime, 1, id, 1), Err(EINVAL));
     }
     FAKE.with(|fake| assert_eq!(fake.borrow().clock_reads, 0));

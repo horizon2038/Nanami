@@ -195,6 +195,10 @@ struct Runtime {
     terminal_controls: Vec<TerminalControl>,
 }
 impl Runtime {
+    fn resume_guest(&mut self, _: usize, pcb: usize) -> Result<(), ()> {
+        a9n_abi::arch::process_control_block::resume(pcb).map_err(|_| ())
+    }
+    fn pause_guest(&mut self, _: usize) {}
     fn cancel_signal_wait(&mut self, pid: Word) {
         if let Some(process) = self.managed_process_mut(pid) {
             process.cancel_signal_wait();

@@ -558,14 +558,14 @@ pub fn pump(runtime: &mut Runtime, excluded: Word) {
         let delivery = deliver(runtime, pid, &mut registers, interrupted);
         match delivery {
             Delivery::Terminate(signal) => terminate(runtime, pid, signal),
-            Delivery::Stopped => {}
+            Delivery::Stopped => runtime.pause_guest(pid),
             Delivery::Handler | Delivery::Unchanged
                 if suspended || saved.is_some() || matches!(delivery, Delivery::Handler) =>
             {
                 runtime.managed[index].signals_mut().stopped_context = None;
                 let changed = saved.is_some() || matches!(delivery, Delivery::Handler);
                 if (changed && write_hardware_context(pcb, &registers).is_err())
-                    || a9n_abi::arch::process_control_block::resume(pcb).is_err()
+                    || runtime.resume_guest(pid, pcb).is_err()
                 {
                     terminate(runtime, pid, 11);
                 }
@@ -711,7 +711,7 @@ pub fn notify_child(runtime: &mut Runtime, child: Word, code: i32, status: Word)
                     runtime.managed[index].signal_waiting = false;
                     runtime.managed[index].signal_context = LinuxSyscallContext::EMPTY;
                     if write_syscall_return(waiter.pcb, context, value).is_ok() {
-                        let _ = a9n_abi::arch::process_control_block::resume(waiter.pcb);
+                        let _ = runtime.resume_guest(waiter.pid, waiter.pcb);
                     }
                 }
             }

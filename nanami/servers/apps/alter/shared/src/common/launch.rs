@@ -256,7 +256,7 @@ pub fn handle_spawn_linux(runtime: &mut Runtime, request: ServiceRequest) -> Rep
                 pid, info.graphics, info.framebuffer_size, info.render_only,
             );
             let _ = runtime.set_personality(pid, personality);
-            if a9n_abi::arch::process_control_block::resume(pcb).is_err() {
+            if runtime.resume_guest(pid, pcb).is_err() {
                 nanami_runtime::println!(
                     "[alter] spawn failed stage=resume image={} pid={} pcb={:#x}",
                     image_name,
@@ -436,7 +436,7 @@ fn spawn_rootfs_linux_image(
                 );
                 return ReplyAction::Reply(nanami_runtime::OS_RESPONSE_OK, pid, pcb);
             }
-            if a9n_abi::arch::process_control_block::resume(pcb).is_err() {
+            if runtime.resume_guest(pid, pcb).is_err() {
                 nanami_runtime::println!(
                     "[alter] spawn failed stage=rootfs-resume image={} pid={} pcb={:#x}",
                     image_name,

@@ -1,5 +1,7 @@
 #[path = "state/clients.rs"]
 mod clients;
+#[path = "state/cpu_time.rs"]
+mod cpu_time;
 #[path = "state/descriptors.rs"]
 mod descriptors;
 #[path = "state/pipe.rs"]
@@ -347,6 +349,7 @@ pub struct ManagedProcess {
     pub argument_count: Word,
     // Linux USER_HZ (100), measured from the timer service's monotonic epoch.
     pub started_at: Word,
+    cpu_time: cpu_time::ThreadTime,
     pub job: ProcessJobControl,
     pub owner_pid: Word,
     pub rootfs: super::context::RootfsContext,
@@ -446,6 +449,7 @@ impl ManagedProcess {
         argument_vector: 0,
         argument_count: 0,
         started_at: 0,
+        cpu_time: cpu_time::ThreadTime::EMPTY,
         job: ProcessJobControl::EMPTY,
         owner_pid: 0,
         rootfs: super::context::RootfsContext::DEFAULT,
@@ -611,6 +615,7 @@ pub struct Runtime {
     pub terminal_input_notification_id: Word,
     pub timer_port: Word,
     pub clock_reader: nanami_client::timer::MonotonicReader,
+    cpu_accounting: cpu_time::Accounting,
     pub vdso_supported: Option<bool>,
     pub mapping_share_pages_supported: core::cell::Cell<Option<bool>>,
     pub mapping_release_pages_supported: core::cell::Cell<Option<bool>>,
@@ -747,6 +752,7 @@ impl Runtime {
             terminal_input_notification_id: 0,
             timer_port: 0,
             clock_reader: nanami_client::timer::MonotonicReader::new(),
+            cpu_accounting: cpu_time::Accounting::new(),
             vdso_supported: None,
             mapping_share_pages_supported: core::cell::Cell::new(None),
             mapping_release_pages_supported: core::cell::Cell::new(None),

@@ -496,7 +496,7 @@ fn wake_readiness_targets(runtime: &mut Runtime, sources: Word, targets: UnixWak
                     let _ = nanami_runtime::request_process_prefer_supervisor(pid);
                 }
             }
-            let _ = a9n_abi::arch::process_control_block::resume(pcb);
+            let _ = runtime.resume_guest(pid, pcb);
         }
     }
     if deadline_changed && !timer {

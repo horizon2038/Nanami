@@ -545,6 +545,9 @@ struct Runtime {
     unix_collections: usize,
 }
 impl Runtime {
+    fn resume_guest(&mut self, _: usize, pcb: usize) -> Result<(), ()> {
+        a9n_abi::arch::process_control_block::resume(pcb).map_err(|_| ())
+    }
     fn file_io_mapping_changed(&mut self, _: Word, _: Word, _: Word, _: Word) {}
 
     fn create_memfd_pages(&self, pages: &mut [Word]) -> Result<bool, RequestError> {

@@ -128,7 +128,7 @@ pub fn handle_timer_notification(runtime: &mut Runtime, identifier: Word) {
         if crate::process::write_personality_syscall_return(pcb, context, value, personality)
             .is_ok()
         {
-            let _ = a9n_abi::arch::process_control_block::resume(pcb);
+            let _ = runtime.resume_guest(pid, pcb);
         }
     }
     let mut sources = crate::state::readiness::READY_TIMER;

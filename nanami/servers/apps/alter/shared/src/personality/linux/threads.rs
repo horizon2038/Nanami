@@ -201,7 +201,7 @@ fn create(
         if flags & CLONE_CHILD_CLEARTID != 0 {
             runtime.tasks.ensure(pid).ok_or(ENOMEM)?.clear_tid = options.child_tid;
         }
-        a9n_abi::arch::process_control_block::resume(pcb).map_err(|_| EIO)?;
+        runtime.resume_guest(pid, pcb).map_err(|_| EIO)?;
         runtime
             .managed_process_mut(pid)
             .ok_or(ESRCH)?

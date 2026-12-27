@@ -221,7 +221,7 @@ fn wake_child(runtime: &mut Runtime, child_pid: Word, vfork_only: bool) {
                         task.burst.after_vfork_exec();
                     }
                 }
-                let _ = a9n_abi::arch::process_control_block::resume(pcb);
+                let _ = runtime.resume_guest(pid, pcb);
             }
         }
     }

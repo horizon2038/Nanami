@@ -44,10 +44,11 @@ entries use `LINUX_2.6`. The three time readers `__vdso_clock_gettime`,
 The image needs neither relocations nor TLS.
 
 `__vdso_clock_getres` uses the timebase checked at installation. IDs
-0, 1, 4, 5, 6, 7, 8 and 9 accept a null result or store {0, 1} without
+0, 1, 3, 4, 5, 6, 7, 8 and 9 accept a null result or store {0, 1} without
 reading HPET or consulting the RTC. This preserves the resolution reported
 by syscall 229 for a nanosecond backend. The physical HPET increment can
-be larger. All other IDs, including both CPU clocks, take syscall 229.
+be larger. All other IDs, including the process CPU clock, take syscall 229.
+Reading a thread CPU clock always enters Alter through syscall 228.
 An unverified or non-nanosecond clock keeps the normal syscall interface.
 
 The source page is separately mapped with the typed **readonly UC device**

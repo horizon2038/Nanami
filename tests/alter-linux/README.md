@@ -1600,6 +1600,16 @@ guest data. QEMU uses snapshot disks. For the complete host suite, use
 `cargo test --manifest-path tests/native-performance/Cargo.toml -- --test-threads=1`;
 the heap fixtures share mock allocation state between tests.
 
+## Thread CPU clock
+
+Build `thread-clock.c` with `cc -O2 -Wall -Wextra -Werror -pthread`.
+Run it on an otherwise idle desktop or console with one and multiple
+vCPUs. Expect `THREAD-CLOCK-PASS`. A worker spins for about 300 ms while
+its parent waits in pthread_join. The check distinguishes the active
+thread from the parked one. It does not require an exact scheduler
+counter. The native `linux-clocks` tests also exercise oversubscription,
+failed resumes, duplicate transitions and timer failure.
+
 ## time(2), clock_nanosleep and ncurses regression (2026-10-15)
 
 The x86_64 `time` syscall (201) returns Unix seconds and optionally stores the

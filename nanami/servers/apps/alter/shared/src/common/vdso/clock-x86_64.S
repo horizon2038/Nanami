@@ -137,7 +137,7 @@
     // before BT, which masks its bit index on register operands.
     cmp edi, 9
     ja 45f
-    mov eax, 0x3f3
+    mov eax, 0x3fb
     bt eax, edi
     jnc 45f
     // This image requires a continuous source in nanosecond units.

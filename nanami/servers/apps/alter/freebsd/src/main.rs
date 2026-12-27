@@ -164,7 +164,10 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
                         hardware_context,
                         hardware_context_count,
                     },
-                    FaultAction::Park => ReplyAction::DropReply,
+                    FaultAction::Park => {
+                        runtime.pause_guest(runtime.current_fault_pid);
+                        ReplyAction::DropReply
+                    }
                     FaultAction::Terminate { pid, status } => {
                         if let Some(task) = runtime.managed_process(pid) {
                             if status != 0 || task.trace_enabled || task.diagnostics_enabled {

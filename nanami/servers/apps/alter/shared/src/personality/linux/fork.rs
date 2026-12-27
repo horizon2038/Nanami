@@ -262,7 +262,7 @@ pub(super) fn sys_fork(
     let mapped = stamp();
     if let Err(error) = fork_step(
         "resume child",
-        a9n_abi::arch::process_control_block::resume(child_pcb).map_err(|_| EIO),
+        runtime.resume_guest(child_pid, child_pcb).map_err(|_| EIO),
     ) {
         let _ = a9n_abi::arch::process_control_block::suspend(child_pcb);
         super::close_process_files(runtime, child_pid);

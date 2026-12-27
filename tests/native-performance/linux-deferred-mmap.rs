@@ -85,6 +85,9 @@ impl RootedChannel {
     fn endpoint(&mut self, _: Word) -> Option<(Word, Word)> { Some((32, 503)) }
 }
 impl Runtime {
+    fn resume_guest(&mut self, _: usize, pcb: usize) -> Result<(), ()> {
+        a9n_abi::arch::process_control_block::resume(pcb).map_err(|_| ())
+    }
     fn posix_image_read_buffer_size(&self) -> Word { 64 * 1024 }
     fn linux_file(&self, _: Word, _: Word) -> Option<LinuxFile> {
         Some(LinuxFile { kind: LinuxFileKind::Posix, resource: 0, posix_fd: 10 })

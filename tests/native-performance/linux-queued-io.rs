@@ -229,6 +229,9 @@ struct Runtime {
     timer_port: Word,
 }
 impl Runtime {
+    fn resume_guest(&mut self, _: usize, pcb: usize) -> Result<(), ()> {
+        a9n_abi::arch::process_control_block::resume(pcb).map_err(|_| ())
+    }
     fn managed_process(&self, pid: Word) -> Option<&Task> {
         self.tasks.get(pid - 1)
     }

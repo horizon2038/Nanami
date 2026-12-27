@@ -19,7 +19,7 @@ pub fn handle(runtime: &mut Runtime, request: ServiceRequest) -> ReplyAction {
             if process.exited || !process.rootfs.prepared {
                 return reply(nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0);
             }
-            if a9n_abi::arch::process_control_block::resume(process.pcb).is_err() {
+            if runtime.resume_guest(process.pid, process.pcb).is_err() {
                 return reply(nanami_runtime::OS_RESPONSE_FATAL, 0);
             }
             runtime

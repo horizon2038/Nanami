@@ -506,7 +506,7 @@ pub fn wake_terminal_readers(runtime: &mut Runtime) {
             index += 1;
             continue;
         }
-        if let Err(error) = a9n_abi::arch::process_control_block::resume(pcb) {
+        if let Err(error) = runtime.resume_guest(pid, pcb) {
             nanami_runtime::println!(
                 "[alter/linux] terminal wake resume failed pid={} pcb={:#x} err={:?}",
                 pid,

@@ -22,6 +22,7 @@ impl Runtime {
     }
 
     pub fn remove_process(&mut self, pid: Word) -> bool {
+        self.pause_guest(pid);
         let mut i = 0usize;
         while i < self.managed.len() {
             if self.managed[i].pid == pid {
@@ -238,6 +239,7 @@ impl Runtime {
     }
 
     pub fn mark_process_exited(&mut self, pid: Word, status: Word) {
+        self.pause_guest(pid);
         self.clear_readiness_wait(pid);
         #[cfg(feature = "syscall-scope")]
         if self.syscall_scope.retire(pid) {

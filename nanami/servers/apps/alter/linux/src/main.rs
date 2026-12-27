@@ -241,7 +241,10 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
                         hardware_context,
                         hardware_context_count,
                     },
-                    FaultAction::Park => ReplyAction::DropReply,
+                    FaultAction::Park => {
+                        runtime.pause_guest(fault_pid);
+                        ReplyAction::DropReply
+                    }
                     FaultAction::Terminate { pid, status } => {
                         let task = runtime.managed_process(pid);
                         let signal = task.and_then(|task| task.signals())

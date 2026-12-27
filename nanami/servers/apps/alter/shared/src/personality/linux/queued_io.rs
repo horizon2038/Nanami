@@ -761,16 +761,16 @@ impl Job {
             .unwrap()
             .file_io_waiting = false;
         if matches!(state, Delivery::Handler) {
-            self.resume_registers(&registers);
+            self.resume_registers(runtime, &registers);
         } else if let Delivery::Terminate(signal) = state {
             super::signals_runtime::terminate(runtime, self.pid, signal);
         }
         true
     }
 
-    fn resume_registers(&self, registers: &crate::process::HardwareContext) {
+    fn resume_registers(&self, runtime: &mut Runtime, registers: &crate::process::HardwareContext) {
         if crate::process::write_hardware_context(self.pcb, registers).is_err()
-            || a9n_abi::arch::process_control_block::resume(self.pcb).is_err()
+            || runtime.resume_guest(self.pid, self.pcb).is_err()
         {
             let _ = nanami_runtime::request_process_kill(self.pid, 11);
         }
@@ -802,7 +802,7 @@ impl Job {
         let delivery = deliver(runtime, self.pid, &mut registers, None);
         runtime.managed_process_mut(self.pid).unwrap().file_io_waiting = false;
         match delivery {
-            Delivery::Handler | Delivery::Unchanged => self.resume_registers(&registers),
+            Delivery::Handler | Delivery::Unchanged => self.resume_registers(runtime, &registers),
             Delivery::Stopped => {
                 if let Some(task) = runtime.managed_process_mut(self.pid) {
                     task.signals_mut().stopped_context = Some(registers);

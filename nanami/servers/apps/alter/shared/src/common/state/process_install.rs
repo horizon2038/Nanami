@@ -109,6 +109,7 @@ impl Runtime {
                     argument_vector,
                     argument_count,
                     started_at,
+                    cpu_time: cpu_time::ThreadTime::EMPTY,
                     job: ProcessJobControl::EMPTY,
                     owner_pid,
                     rootfs,

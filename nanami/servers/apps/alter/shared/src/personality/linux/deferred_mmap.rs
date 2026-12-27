@@ -349,7 +349,7 @@ fn finish_with_pin(runtime: &mut Runtime, mut job: Job, result: Result<Word, i32
         trace_syscall_action(runtime, job.pid, job.context, EmulationAction::Return(value));
         if crate::process::write_personality_syscall_return(
             job.pcb, job.context, value, crate::state::OsPersonality::Linux).is_err()
-            || a9n_abi::arch::process_control_block::resume(job.pcb).is_err()
+            || runtime.resume_guest(job.pid, job.pcb).is_err()
         {
             let _ = nanami_runtime::request_process_kill(job.pid, 11);
         }

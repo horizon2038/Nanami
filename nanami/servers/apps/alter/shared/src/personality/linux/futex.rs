@@ -159,7 +159,7 @@ fn complete(runtime: &mut Runtime, pid: Word, value: isize, task_index: usize) {
     }
     record_syscall_result(runtime, pid, context.number, value);
     if crate::process::write_personality_syscall_return(pcb, context, value, personality).is_ok() {
-        let _ = a9n_abi::arch::process_control_block::resume(pcb);
+        let _ = runtime.resume_guest(pid, pcb);
     }
 }
 

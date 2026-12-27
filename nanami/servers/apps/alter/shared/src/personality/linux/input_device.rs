@@ -553,7 +553,7 @@ pub fn wake_device_readers(runtime: &mut Runtime) {
         )
         .is_ok()
         {
-            let _ = a9n_abi::arch::process_control_block::resume(pcb);
+            let _ = runtime.resume_guest(pid, pcb);
         }
         index += 1;
     }

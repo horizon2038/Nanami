@@ -204,6 +204,9 @@ struct Runtime {
     posix_shm_size: Word,
 }
 impl Runtime {
+    fn resume_guest(&mut self, _: usize, pcb: usize) -> Result<(), ()> {
+        a9n_abi::arch::process_control_block::resume(pcb).map_err(|_| ())
+    }
     fn new() -> Self {
         Self {
             input_keys: [0; 96],

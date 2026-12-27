@@ -100,8 +100,13 @@ pub(super) fn sys_clock_gettime(
             refresh_clock_for(runtime, true)?;
             split_ticks(runtime.monotonic_ticks, runtime.monotonic_tick_hz)
         }
-        // No per-process CPU accounting or TAI offset is available. Do not
-        // misrepresent system uptime as process/thread CPU time or TAI.
+        3 => {
+            refresh_clock_for(runtime, true)?;
+            let ns = runtime.thread_cpu_ns(pid, runtime.monotonic_ticks, runtime.monotonic_tick_hz)
+                .ok_or(ESRCH)?;
+            split_ticks(ns, 1_000_000_000)
+        }
+        // No thread-group total or TAI offset is available.
         _ => return Err(EINVAL),
     };
     write_guest_words(runtime, pid, timespec, [seconds, nanoseconds])?;
@@ -115,7 +120,7 @@ pub(super) fn sys_clock_getres(
     timespec: Word,
 ) -> Result<Word, i32> {
     match clock_id {
-        0 | 1 | 4 | 5 | 6 | 7 | 8 | 9 => {}
+        0 | 1 | 3 | 4 | 5 | 6 | 7 | 8 | 9 => {}
         _ => return Err(EINVAL),
     }
     if timespec != 0 {

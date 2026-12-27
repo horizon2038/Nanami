@@ -104,6 +104,34 @@ The one-worker increase was 33% and the four-worker increase was 18%.
 Changes were smaller and mixed for the identity and mapping controls.
 The four-worker compute control took 35.50 and 36.19 ms.
 
+## UNIX streams with unrelated epoll registrations
+
+On the same host with four pinned vCPUs, one calling thread wrote and
+read a byte on a private stream socket pair. Each boot started with
+32 empty epoll sets. The caller then added the same 24 unrelated UNIX
+stream endpoints to each set and parked once in poll. The old disk
+used the `7846ee59` runtime. The new one included the UNIX notification
+change in `b80758c0`. Boot order was old, new, new, old, old, new.
+
+| Watches | Old boot medians, ns/pair | New boot medians, ns/pair | Median before → after |
+| --- | --- | --- | --- |
+| 0 | 5,809 / 5,748 / 5,788 | 6,035 / 5,693 / 5,672 | 5,788 → 5,693 |
+| 768 | 9,203 / 9,402 / 9,320 | 5,974 / 5,712 / 5,655 | 9,320 → 5,712 |
+
+With populated sets this reduced time per pair by 39%. The empty-set
+measurements overlap. A cached mask can rule out a watch list for a
+pure read or write edge. Unknown masks, possible matches, hash collisions
+and close events still take the exact registration path. The test
+isolates the cost of unrelated subscriptions. Browser workloads have
+different numbers of sets, watches and actual matches.
+
+Build [epoll-unix-notify.c](../alter-linux/epoll-unix-notify.c) with
+`gcc -O2 -Wall -Wextra -Werror -static -no-pie epoll-unix-notify.c -o notify`.
+Run `./notify` in a fresh Debian console. For each series, divide the
+printed nanoseconds by 2,048 and take the median of the seven samples
+after two unreported warmups. Require `EPOLL-UNIX-NOTIFY-PASS` for
+delivery, one-shot rearming and hangup checks.
+
 ## Reproduction
 
 The host was a four-core Intel N150 without SMT running Linux

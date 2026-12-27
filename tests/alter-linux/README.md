@@ -1739,6 +1739,19 @@ Each case runs two warmups and prints seven timed trials including the
 two barriers. Divide `ns` by the printed `calls` or `pairs` and compare
 per-boot medians. Thread creation and join run outside those intervals.
 
+For a separate diagnostic run on four CPUs, add `-DCHECK_PLACEMENT`.
+Each handoff thread records its starting and ending CPU, successful
+waits (`blocked`) and waits that saw an already changed word (`raced`).
+Every trial checks that the wake count from each thread equals the
+other thread's successful wait count. A round trip can complete without
+either thread entering a wait.
+
+With 64 sleepers the test also pins both threads to each CPU in turn,
+then tries all six pairs of different CPUs. The barriers keep the CPU
+queries and affinity changes outside the measured interval. Require
+91 paired samples, 13 `last-cpu` lines and `FUTEX-WAKE-PASS`. The
+diagnostic counters add work inside the loop. Compare like builds.
+
 ## Thread CPU clock
 
 Build `thread-clock.c` with `cc -O2 -Wall -Wextra -Werror -pthread`.

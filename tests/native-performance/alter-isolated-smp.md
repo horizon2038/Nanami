@@ -276,6 +276,38 @@ than in any A boot. This also occurred with B alone. The same workload
 improved on one vCPU. The number of round trips is fixed, but the number
 of calls that actually block depends on when the other thread runs.
 
+### Placement during the 64-sleeper handoff
+
+Six more four-vCPU boots used `-DCHECK_PLACEMENT` in the order C A,
+A C, C A. The observer sampled the guest CPUs before and after each
+group of trials and counted successful waits and EAGAIN returns inside
+the loop. The first row leaves guest placement to the scheduler. The
+other rows use `sched_setaffinity` for the two participants. Times are
+the median of three boot medians in µs per round trip.
+
+| Guest CPUs | A | C |
+| --- | ---: | ---: |
+| Automatic (2, 3) | 10.343 | 13.140 |
+| 0, 0 | 10.268 | 5.890 |
+| 1, 1 | 9.479 | 11.928 |
+| 2, 2 | 9.797 | 12.928 |
+| 3, 3 | 9.631 | 11.909 |
+| 0, 1 | 10.541 | 7.245 |
+| 1, 2 | 10.028 | 13.055 |
+| 2, 3 | 10.434 | 13.058 |
+| 3, 0 | 11.139 | 7.657 |
+| 0, 2 | 11.067 | 8.164 |
+| 1, 3 | 10.047 | 13.051 |
+
+Every pair including CPU 0, where Alter/Linux started, was faster
+on C. The remaining pairs were slower. With automatic placement the
+median number of successful waits and the median number of EAGAIN
+returns were both one per 256 round trips on both builds. Across all
+placements each of those medians was between zero and two. Each trial
+still issued 512 wake calls. The workload mostly measures the cost of
+alternating stores and wakes. It says little about waking a task that
+actually slept on every turn.
+
 ## Reproduction
 
 The host was a four-core Intel N150 without SMT running Linux
@@ -289,7 +321,8 @@ Before the first workload, read the vCPU thread IDs from QEMU's
 `info cpus` and verify ownership with [host_affinity.py](../negoto/host_affinity.py).
 Set each vCPU thread's host affinity to the core of the same number.
 Check the masks before and after the run. Leave QEMU helper threads
-at their defaults. The guest uses ordinary scheduler placement. Record
+at their defaults. The guest uses ordinary scheduler placement except
+for the explicit CPU pairs in the placement check. Record
 APIC IDs for each worker and check the middle IDs of the transition test
 for workers left together on a single CPU.
 

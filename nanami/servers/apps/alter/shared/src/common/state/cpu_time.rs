@@ -112,8 +112,26 @@ fn nanoseconds(ticks: Word, hz: Word) -> Option<Word> {
     }
 }
 
+// Only the central Alter PCB records transitions. It has fixed affinity,
+// even when Alpha moves one of the guest threads. Local stamps are weights
+// between two measured boundaries on that PCB, never a system clock.
+const MAX_CHANGES: usize = 16;
+// A sparse transition takes a fresh sample even if there is still room.
+// The limit controls sampling frequency, never conversion to nanoseconds.
+const MAX_LOCAL_TICKS: u64 = 1 << 20;
+
+#[derive(Clone, Copy)]
+struct Change {
+    stamp: u64,
+    index: usize,
+    runnable: bool,
+}
+
 pub(super) struct Accounting {
     cores: [CoreClock; MAX_CPUS + 1],
+    anchor: Option<(u64, Word)>,
+    changes: [Change; MAX_CHANGES],
+    len: usize,
 }
 
 impl Default for Accounting {
@@ -126,17 +144,84 @@ impl Accounting {
     pub(super) const fn new() -> Self {
         Self {
             cores: [CoreClock::EMPTY; MAX_CPUS + 1],
+            anchor: None,
+            changes: [Change { stamp: 0, index: 0, runnable: false }; MAX_CHANGES],
+            len: 0,
         }
+    }
+
+    fn pending(&self, index: usize) -> Option<bool> {
+        self.changes[..self.len]
+            .iter()
+            .rev()
+            .find(|c| c.index == index)
+            .map(|c| c.runnable)
+    }
+
+    fn defer(&mut self, change: Change) -> bool {
+        let Some((start, _)) = self.anchor else {
+            return false;
+        };
+        let last = self.changes[..self.len].last().map_or(start, |c| c.stamp);
+        if self.len == MAX_CHANGES
+            || change.stamp <= last
+            || change.stamp - start > MAX_LOCAL_TICKS
+        {
+            return false;
+        }
+        self.changes[self.len] = change;
+        self.len += 1;
+        true
     }
 }
 
 impl Runtime {
+    fn cpu_stamp(&self) -> Option<u64> {
+        #[cfg(target_arch = "x86_64")]
+        if self.clock_reader.continuous_tick_hz(self.timer_port).is_some() {
+            return nanami_runtime::diagnostics::local_stamp();
+        }
+        None
+    }
+
     fn cpu_sample(&mut self) -> Option<Word> {
+        let now = self.read_cpu_sample();
+        self.settle_cpu_time(now);
+        now
+    }
+
+    fn read_cpu_sample(&mut self) -> Option<Word> {
         if self.timer_port == 0 {
             return None;
         }
         let (ticks, hz) = self.clock_reader.sample_query(self.timer_port).ok()?;
         nanoseconds(ticks, hz)
+    }
+
+    // Replay in service order before any clock observation or change to a
+    // referenced slot, CPU or priority. A missing boundary invalidates all
+    // pending intervals. Still apply membership changes exactly once.
+    fn settle_cpu_time(&mut self, now: Option<Word>) {
+        let end = self.cpu_stamp().zip(now);
+        let accounting = &mut self.cpu_accounting;
+        let start = core::mem::replace(&mut accounting.anchor, end);
+        let len = core::mem::take(&mut accounting.len);
+        if len == 0 {
+            return;
+        }
+        let last = accounting.changes[len - 1].stamp;
+        let window = start
+            .zip(end)
+            .filter(|&((_, from), (stop, to))| stop >= last && to >= from);
+        for i in 0..len {
+            let change = self.cpu_accounting.changes[i];
+            let at = window.map(|((start, from), (stop, to))| {
+                // defer() requires start < change.stamp <= last <= stop.
+                let elapsed = (to - from) as u128 * (change.stamp - start) as u128;
+                from + (elapsed / (stop - start) as u128) as Word
+            });
+            self.apply_runnable(change.index, change.runnable, at);
+        }
     }
 
     pub fn guest_cpu(&self, pid: Word) -> Option<Word> {
@@ -157,15 +242,15 @@ impl Runtime {
         if cpu == UNKNOWN || self.managed[index].cpu_mask & (1 << cpu) == 0 {
             self.managed[index].cpu_mask = 0;
         }
-        let task = &mut self.managed[index].cpu_time;
+        let task = self.managed[index].cpu_time;
         if task.cpu == cpu {
             return;
         }
-        if task.since.is_none() {
-            task.cpu = cpu;
+        let sample = self.before_cpu_change(index);
+        if self.managed[index].cpu_time.since.is_none() {
+            self.managed[index].cpu_time.cpu = cpu;
             return;
         }
-        let sample = self.cpu_sample();
         let nice = self.managed[index].job.nice;
         let task = &mut self.managed[index].cpu_time;
         let cores = &mut self.cpu_accounting.cores;
@@ -176,6 +261,15 @@ impl Runtime {
         task.join(&mut cores[cpu], nice);
     }
 
+    fn before_cpu_change(&mut self, index: usize) -> Option<Word> {
+        if self.managed[index].cpu_time.since.is_some()
+            || self.cpu_accounting.pending(index).is_some()
+        {
+            return self.cpu_sample();
+        }
+        None
+    }
+
     /// Commit the nice value only after the PCB update has succeeded.
     pub(crate) fn note_guest_nice(&mut self, pid: Word, nice: i32) {
         let Some(index) = self.managed_slot(pid) else {
@@ -184,13 +278,15 @@ impl Runtime {
         let process = &self.managed[index];
         let old = process.job.nice;
         let task = process.cpu_time;
-        if task.since.is_some() && task.class(old) != task.class(nice) {
-            let sample = self.cpu_sample();
-            let clock = &mut self.cpu_accounting.cores[task.cpu];
-            clock.advance(sample);
+        if task.class(old) != task.class(nice) {
+            let sample = self.before_cpu_change(index);
             let task = &mut self.managed[index].cpu_time;
-            task.leave(clock, old);
-            task.join(clock, nice);
+            if task.since.is_some() {
+                let clock = &mut self.cpu_accounting.cores[task.cpu];
+                clock.advance(sample);
+                task.leave(clock, old);
+                task.join(clock, nice);
+            }
         }
         self.managed[index].job.nice = nice;
     }
@@ -202,11 +298,21 @@ impl Runtime {
             return;
         };
         let process = &self.managed[index];
-        if process.cpu_time.since.is_some() == runnable || (runnable && process.exited) {
+        let current = self.cpu_accounting.pending(index).unwrap_or(process.cpu_time.since.is_some());
+        if current == runnable || (runnable && process.exited) {
             return;
         }
-        let nice = process.job.nice;
+        if let Some(stamp) = self.cpu_stamp() {
+            if self.cpu_accounting.defer(Change { stamp, index, runnable }) {
+                return;
+            }
+        }
         let sample = self.cpu_sample();
+        self.apply_runnable(index, runnable, sample);
+    }
+
+    fn apply_runnable(&mut self, index: usize, runnable: bool, sample: Option<Word>) {
+        let nice = self.managed[index].job.nice;
         let task = &mut self.managed[index].cpu_time;
         let clock = &mut self.cpu_accounting.cores[task.cpu];
         clock.advance(sample);
@@ -231,16 +337,21 @@ impl Runtime {
 
     /// The caller supplies a fresh validated monotonic sample.
     pub fn thread_cpu_ns(&mut self, pid: Word, ticks: Word, hz: Word) -> Option<Word> {
+        let now = nanoseconds(ticks, hz);
+        self.settle_cpu_time(now);
         let process = &self.managed[self.managed_slot(pid)?];
         let task = process.cpu_time;
         let clock = &mut self.cpu_accounting.cores[task.cpu];
-        clock.sample(nanoseconds(ticks, hz));
+        clock.sample(now);
         Some(task.total(clock, process.job.nice))
     }
 
     /// Called after the last pause and immediately before clearing a slot.
     /// A reaped thread's work belongs to its process, never to wait's parent.
     pub(super) fn retire_cpu_time(&mut self, index: usize) {
+        if self.cpu_accounting.pending(index).is_some() {
+            self.cpu_sample();
+        }
         let retiring = &self.managed[index];
         let total = retiring
             .cpu_time
@@ -269,6 +380,7 @@ impl Runtime {
     pub fn process_cpu_ns(&mut self, pid: Word, ticks: Word, hz: Word) -> Option<Word> {
         let group = self.managed[self.managed_slot(pid)?].tgid;
         let now = nanoseconds(ticks, hz);
+        self.settle_cpu_time(now);
         let mut total: Word = 0;
         for index in self.vm_member_indices(pid) {
             let member = &self.managed[index];

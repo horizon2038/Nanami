@@ -792,6 +792,17 @@ or class change closes the old interval and opens the new one at the
 same timestamp. For a legacy Alpha with no CPU assignment, all tasks
 of unknown placement share a single estimate regardless of priority.
 
+On x86-64 with a validated continuous HPET, the fixed-affinity supervisor
+records up to 16 nearby stops and resumes between timer reads. A local
+counter supplies the relative position of each transition between two
+measured times. It never supplies a clock frequency or a timestamp to the
+guest. A full buffer or a gap of more than 1,048,576 local ticks forces a
+fresh sample. Alter settles pending transitions before changing a live
+thread's placement or priority, reusing its slot or reporting CPU time.
+Every CPU clock query still samples the timer. If an endpoint is lost,
+Alter applies the changes without charging the unmeasured intervals.
+Other timer sources retain the per-transition reads.
+
 The estimate covers tasks managed by the same Alter supervisor.
 It cannot observe individual native scheduler switches, short-lived
 preemption or time spent in other services. Do not use it for resource

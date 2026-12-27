@@ -189,6 +189,7 @@ struct Fake {
     hz: Word,
     clock_reads: usize,
     continuous_hz: Option<Word>,
+    local_stamp: Option<u64>,
     clock_error: bool,
     alarm_error: bool,
     alarms: Vec<Option<Word>>,
@@ -202,6 +203,11 @@ struct Fake {
     read_error: bool,
     timer_available: bool,
     timer_connects: usize,
+}
+pub mod diagnostics {
+    pub fn local_stamp() -> Option<u64> {
+        super::FAKE.with_borrow(|f| f.local_stamp)
+    }
 }
 pub mod abi {
     pub const SLOT_RTC_SERVICE: usize = 32;
@@ -906,6 +912,149 @@ fn cpu_accounting_excludes_failed_resume_and_lost_timer_boundaries() {
     FAKE.with_borrow_mut(|f| { f.ticks = 2000; f.clock_error = false; f.resume_error = false; });
     r.resume_guest(1, 1).unwrap();
     assert_eq!(r.thread_cpu_ns(1, 2010, 1_000_000_000), Some(60));
+}
+
+#[cfg(target_arch = "x86_64")]
+mod cpu_transitions {
+    use super::*;
+
+    const HZ: usize = 1_000_000_000;
+
+    fn at(ns: usize) {
+        FAKE.with_borrow_mut(|f| {
+            f.ticks = ns;
+            // Deliberately different offset and scale from the timer.
+            f.local_stamp = Some(53 + 7 * ns as u64);
+        });
+    }
+
+    fn start() -> Runtime {
+        let r = runtime(HZ);
+        FAKE.with_borrow_mut(|f| f.continuous_hz = Some(HZ));
+        at(0);
+        r
+    }
+
+    fn reads() -> usize {
+        FAKE.with_borrow(|f| f.clock_reads)
+    }
+
+    #[test]
+    fn bursts_of_short_sleeps_use_bounded_storage_and_only_one_fresh_query() {
+        let mut r = start();
+        r.resume_guest(1, 1).unwrap();
+        for i in 1..=8 {
+            at(i * 100 - 25);
+            r.pause_guest(1);
+            r.pause_guest(1);
+            at(i * 100);
+            r.resume_guest(1, 1).unwrap();
+            r.resume_guest(1, 1).unwrap();
+        }
+        assert_eq!(reads(), 1);
+        at(850);
+        r.pause_guest(1);
+        assert_eq!(reads(), 2);
+        at(880);
+        r.resume_guest(1, 1).unwrap();
+        at(900);
+        let mut ts = [0usize; 2];
+        r.posix_shm = ts.as_mut_ptr() as Word;
+        assert_eq!(sys_clock_gettime(&mut r, 1, 3, 1), Ok(0));
+        assert_eq!(ts, [0, 670]);
+        assert_eq!(reads(), 3);
+        at(1_000_000_000);
+        r.pause_guest(1);
+        assert_eq!(reads(), 4);
+        assert_eq!(r.thread_cpu_ns(1, 1_000_000_000, HZ), Some(999_999_770));
+    }
+
+    #[test]
+    fn pending_pause_is_charged_to_the_old_group_before_slot_reuse() {
+        let mut r = start();
+        r.managed[1].tgid = 1;
+        r.resume_guest(2, 2).unwrap();
+        at(75);
+        r.pause_guest(2);
+        assert_eq!(reads(), 1);
+        at(98);
+        r.retire_cpu_time(1);
+        r.managed[1] = Process { pid: 9, tgid: 9, ..Process::default() };
+        at(123);
+        r.resume_guest(9, 2).unwrap();
+        at(163);
+        assert_eq!(r.process_cpu_ns(1, 163, HZ), Some(75));
+        assert_eq!(r.thread_cpu_ns(9, 163, HZ), Some(40));
+    }
+
+    #[test]
+    fn lost_sources_do_not_bridge_sleep_or_corrupt_the_runnable_count() {
+        for fault in 0..4 {
+            let mut r = start();
+            r.resume_guest(1, 1).unwrap();
+            at(60);
+            assert_eq!(r.thread_cpu_ns(1, 60, HZ), Some(60));
+            at(85);
+            r.pause_guest(1);
+            at(100_000);
+            FAKE.with_borrow_mut(|f| match fault {
+                0 => f.local_stamp = None,
+                1 => f.local_stamp = Some(1),
+                2 => f.continuous_hz = None,
+                _ => {}
+            });
+            assert_eq!(r.thread_cpu_ns(1, 100_000, if fault == 3 { 0 } else { HZ }), Some(60));
+            at(200_000);
+            r.resume_guest(1, 1).unwrap();
+            at(200_030);
+            assert_eq!(r.thread_cpu_ns(1, 200_030, HZ), Some(90));
+        }
+    }
+
+    #[test]
+    fn replay_matches_sampling_each_change_across_cpu_and_priority_changes() {
+        fn run(batch: bool) -> (Vec<[Word; 5]>, usize) {
+            let mut r = start();
+            if !batch {
+                FAKE.with_borrow_mut(|f| f.continuous_hz = None);
+            }
+            for pid in 1..=4 {
+                r.managed[pid - 1].tgid = 1;
+                r.note_guest_cpu(pid, Some(pid % 2));
+            }
+            let mut observed = Vec::new();
+            let mut now = 0;
+            let mut rng = 7u32;
+            for step in 1..=4096 {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                let pid = 1 + (rng >> 30) as Word;
+                now += (1 + rng % 200) as Word;
+                if step % 119 == 0 {
+                    now += 10_000_000;
+                }
+                at(now);
+                match (rng >> 21) % 32 {
+                    0 => r.note_guest_cpu(pid, Some((rng % 3) as Word)),
+                    1 => r.note_guest_nice(pid, (rng % 20) as i32),
+                    2..=16 => r.pause_guest(pid),
+                    _ => r.resume_guest(pid, pid).unwrap(),
+                }
+                if step % 64 == 0 {
+                    let mut row = [0; 5];
+                    row[0] = r.process_cpu_ns(1, now, HZ).unwrap();
+                    for (tid, ns) in row.iter_mut().enumerate().skip(1) {
+                        *ns = r.thread_cpu_ns(tid, now, HZ).unwrap();
+                    }
+                    observed.push(row);
+                }
+            }
+            (observed, reads())
+        }
+        let (direct, full_reads) = run(false);
+        let (replayed, batch_reads) = run(true);
+        assert_eq!(direct, replayed);
+        assert!(batch_reads * 4 < full_reads);
+    }
 }
 
 #[test]

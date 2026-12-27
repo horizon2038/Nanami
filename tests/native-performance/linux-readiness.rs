@@ -6800,7 +6800,85 @@ fn untimed_futex_registration_and_noop_or_untimed_wake_preserve_other_deadlines(
     let wake = LinuxSyscallContext { args: [wake.args[0], 129, 1, 0, 0, 0], ..wake };
     assert_eq!(futex::dispatch(&mut r, 2, wake), EmulationAction::Return(1));
     assert!(!r.managed[0].signal_waiting);
-    assert!(r.arms.iter().all(|deadline| *deadline == Some(250)));
+    assert_eq!(r.arms, [Some(250)]);
+    assert_eq!(r.clock_deadline, Some(250));
+}
+
+#[test]
+fn unrelated_untimed_futex_wakes_skip_task_lookups_but_drain_stopped_results() {
+    let mut r = runtime();
+    let wait = LinuxSyscallContext { number: SYS_FUTEX, args: [0; 6] };
+    r.managed = (1..=65).map(|pid| Process {
+        pid, pcb: 100 + pid, vm_group: 1, signal_waiting: pid != 65,
+        signal_context: wait, ..Process::default()
+    }).collect();
+    for pid in 1..=64 {
+        r.tasks.ensure(pid).unwrap().wait = Some(task_sync::FutexWait {
+            key: task_sync::FutexKey {
+                queue: task_sync::WaitQueue::Address, scope: 1, address: pid * 4096, shared: false,
+            },
+            bitset: 1, timeout_errno: ETIMEDOUT, deadline: None, result: None,
+        });
+    }
+    let wake = LinuxSyscallContext { number: SYS_FUTEX, args: [4096, 10 | 128, 1, 0, 0, 2] };
+    FUTEX_DEADLINE_PROCESS_LOOKUPS.with(|count| count.set(0));
+    assert_eq!(futex::dispatch(&mut r, 65, wake), EmulationAction::Return(0));
+    // The caller's VM group is the only required process lookup.
+    assert_eq!(FUTEX_DEADLINE_PROCESS_LOOKUPS.with(|count| count.get()), 1);
+    assert!(r.arms.is_empty());
+    assert_eq!(r.tasks.waiters().count(), 64);
+
+    // A wake on another key must still deliver pending results on resume.
+    r.tasks.ensure(57).unwrap().wait.as_mut().unwrap().result = Some(0);
+    assert_eq!(futex::dispatch(&mut r, 65, wake), EmulationAction::Return(0));
+    assert_eq!(r.tasks.waiters().count(), 63);
+    RETURNS.with(|returns| assert_eq!(*returns.borrow(), [(157, 0)]));
+    let matching = LinuxSyscallContext { args: [4096, 10 | 128, 1, 0, 0, 1], ..wake };
+    assert_eq!(futex::dispatch(&mut r, 65, matching), EmulationAction::Return(1));
+    assert_eq!(r.tasks.waiters().count(), 62);
+    // A hit at the end should not look up every earlier sleeping task.
+    let last = LinuxSyscallContext { args: [64 * 4096, 10 | 128, 1, 0, 0, 1], ..wake };
+    FUTEX_DEADLINE_PROCESS_LOOKUPS.with(|count| count.set(0));
+    assert_eq!(futex::dispatch(&mut r, 65, last), EmulationAction::Return(1));
+    assert!(FUTEX_DEADLINE_PROCESS_LOOKUPS.with(|count| count.get()) <= 5);
+    assert_eq!(r.tasks.waiters().count(), 61);
+    RETURNS.with(|returns| assert_eq!(*returns.borrow(), [(157, 0), (101, 0), (164, 0)]));
+    assert!(r.arms.is_empty());
+
+    // A deadline before the matching row must still be delivered in slot order.
+    r.tasks.ensure(3).unwrap().wait.as_mut().unwrap().deadline = Some(r.monotonic_ticks);
+    let later = LinuxSyscallContext { args: [63 * 4096, 10 | 128, 1, 0, 0, 1], ..wake };
+    assert_eq!(futex::dispatch(&mut r, 65, later), EmulationAction::Return(1));
+    assert_eq!(r.tasks.waiters().count(), 59);
+    RETURNS.with(|returns| assert_eq!(&returns.borrow()[3..], &[(103, -(ETIMEDOUT as isize)), (163, 0)]));
+    assert_eq!(r.arms, [None]);
+}
+
+#[test]
+fn futex_rechecks_the_alarm_when_discarding_a_stale_timed_wait() {
+    for replace in [false, true] {
+        let mut r = runtime();
+        r.managed[1].pid = 2;
+        r.managed[1].vm_group = 1;
+        let word = 42u32;
+        let timeout = [0usize, 1_000_000];
+        let wait = LinuxSyscallContext { number: SYS_FUTEX,
+            args: [&word as *const _ as Word, 128, 42, timeout.as_ptr() as Word, 0, 0] };
+        assert_eq!(futex::dispatch(&mut r, 1, wait), EmulationAction::Park);
+        // A signal interrupted the old wait, but the task row still holds it.
+        r.managed[0].signal_waiting = false;
+        if replace {
+            let next = LinuxSyscallContext { args: [wait.args[0], 128, 42, 0, 0, 0], ..wait };
+            assert_eq!(futex::dispatch(&mut r, 1, next), EmulationAction::Park);
+            assert!(r.managed[0].signal_waiting);
+        } else {
+            let other = LinuxSyscallContext { args: [wait.args[0] + 4, 129, 1, 0, 0, 0], ..wait };
+            assert_eq!(futex::dispatch(&mut r, 2, other), EmulationAction::Return(0));
+            assert!(r.tasks.get(1).unwrap().wait.is_none());
+        }
+        assert_eq!(r.arms, [Some(101), None]);
+        assert_eq!(r.clock_deadline, None);
+    }
 }
 
 #[test]
@@ -6818,7 +6896,7 @@ fn timed_futex_wake_cancels_deadlines_including_stopped_and_expired_other_keys()
         let wake = LinuxSyscallContext { number: SYS_FUTEX,
             args: [wait.args[0], 129, 0, 0, 0, 0] };
         assert_eq!(futex::dispatch(&mut r, 2, wake), EmulationAction::Return(0));
-        assert_eq!(r.arms.last(), Some(&Some(101)));
+        assert_eq!(r.arms, [Some(101)]);
         if mode == 1 { r.managed[0].signals_mut().stopped = true; }
         let count = if mode == 2 {
             r.monotonic_ticks = 101;
@@ -6826,7 +6904,7 @@ fn timed_futex_wake_cancels_deadlines_including_stopped_and_expired_other_keys()
         } else { 1 };
         let wake = LinuxSyscallContext { args: [wait.args[0], 129, count, 0, 0, 0], ..wake };
         assert_eq!(futex::dispatch(&mut r, 2, wake), EmulationAction::Return(count as isize));
-        assert_eq!(r.arms.last(), Some(&None));
+        assert_eq!(r.arms, [Some(101), None]);
         assert_eq!(futex::next_deadline(&r), None);
         if mode == 1 {
             assert!(r.managed[0].signal_waiting);

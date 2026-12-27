@@ -1716,6 +1716,29 @@ drops only trailing empty rows from subsequent scans. Live tasks keep
 their PCB numbers and the reserved storage is reused for the next round.
 The readiness bitmap covers all 448 slots.
 
+## Private futex wakeups
+
+Use a fresh console with one or four vCPUs. Build the test on x86-64
+and copy the executable into the guest.
+
+```sh
+cc -O2 -std=gnu11 -Wall -Wextra -Werror -pthread -static -no-pie \
+    futex-wake.c -o futex-wake
+./futex-wake
+```
+
+Expect `FUTEX-WAKE-PASS`. With 0, 64 and 256 threads waiting on one
+private word, each of one or four callers issues 1,024 wakes on its own
+unrelated word. Every call must report zero. A second workload passes
+a turn between two threads for 256 round trips. Each side waits only
+while the other owns the turn, so it can observe the change before
+entering the kernel. The final wake on the original word must release
+exactly 256 sleepers. All of them check the word and exit before success.
+
+Each case runs two warmups and prints seven timed trials including the
+two barriers. Divide `ns` by the printed `calls` or `pairs` and compare
+per-boot medians. Thread creation and join run outside those intervals.
+
 ## Thread CPU clock
 
 Build `thread-clock.c` with `cc -O2 -Wall -Wextra -Werror -pthread`.
@@ -2063,8 +2086,9 @@ That disassembly observation was specific to the inspected local Release
 artifact, not proof that all previously used Nanami kernels lacked these
 instructions. The user reported a different observation on their working
 kernel; the artifacts have not been matched. The glibc timeout's cause was not
-established by these finite tests. Alter's pre-existing futex handler is still
-a success-returning stub, not a complete synchronization API.
+established by these finite tests. At the time, Alter's futex handler
+returned success without blocking. See [private futex wakeups](#private-futex-wakeups)
+for current coverage of Linux wait and wake operations.
 
 ## IPC fastpath follow-up (2026-09-08)
 

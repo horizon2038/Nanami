@@ -97,7 +97,7 @@ fn abandon_lock(runtime: &mut Runtime, pid: Word, node: Word, offset: isize) {
         if previous == observed {
             if observed & WAITERS != 0 {
                 if let Ok(key) = key(runtime, pid, address, false) {
-                    wake(runtime, key, 1, u32::MAX);
+                    let _ = wake(runtime, key, 1, u32::MAX);
                 }
             }
             return;
@@ -164,12 +164,19 @@ fn complete(runtime: &mut Runtime, pid: Word, value: isize, task_index: usize) {
 }
 
 pub(super) fn pump(runtime: &mut Runtime) {
+    pump_from(runtime, 0);
+}
+
+/// Report removal or completion of timed waits, including a timeout
+/// unrelated to the address that triggered this pass.
+fn pump_from(runtime: &mut Runtime, mut cursor: usize) -> bool {
     let now = runtime.monotonic_ticks;
+    let mut deadlines_changed = false;
     // This walk only updates existing Task.wait fields. No helper inserts or
     // removes task rows, so slot order stays stable without a snapshot Vec.
-    let mut cursor = 0;
     while let Some((pid, wait)) = runtime.tasks.next_waiter(&mut cursor) {
         if !waiting(runtime, pid) {
+            deadlines_changed |= wait.deadline.is_some();
             if let Some(task) = runtime.tasks.ensure_at(cursor - 1, pid) {
                 task.wait = None;
             }
@@ -181,6 +188,7 @@ pub(super) fn pump(runtime: &mut Runtime) {
                 .map(|_| -(wait.timeout_errno as isize))
         });
         if let Some(value) = value {
+            deadlines_changed |= wait.deadline.is_some();
             // A condition variable exposes the presence of kernel waiters
             // in its first word. Signals clear it on wake. A timeout also
             // removes a waiter, even if its thread is currently stopped.
@@ -205,20 +213,28 @@ pub(super) fn pump(runtime: &mut Runtime) {
             }
         }
     }
+    deadlines_changed
 }
 
-fn wake(runtime: &mut Runtime, key: FutexKey, count: Word, bitset: u32) -> Word {
+fn wake(runtime: &mut Runtime, key: FutexKey, count: Word, bitset: u32) -> Result<Word, i32> {
     wake_matching(runtime, count, |wait| wait.key == key && wait.bitset & bitset != 0)
 }
 
 fn wake_matching(
     runtime: &mut Runtime, count: Word, matches: impl Fn(&FutexWait) -> bool,
-) -> Word {
+) -> Result<Word, i32> {
     let mut cursor = 0;
     let mut woken = 0;
+    let mut first = None;
     while woken < count {
         let Some((pid, wait)) = runtime.tasks.next_waiter(&mut cursor) else { break; };
-        if wait.result.is_some() || !matches(&wait) || !waiting(runtime, pid) { continue; }
+        let matched = wait.result.is_none() && matches(&wait);
+        // Skip a prefix of unrelated untimed sleepers in the completion
+        // pass. An interrupted wait fails waiting() and is replaced when
+        // the task parks again, or cleared on task removal.
+        if !matched && wait.result.is_none() && wait.deadline.is_none() { continue; }
+        first.get_or_insert(cursor - 1);
+        if !matched || !waiting(runtime, pid) { continue; }
         // Mark every selected result before pumping completions, as before.
         // Updating this row does not change another row's eligibility/order.
         if let Some(wait) = runtime
@@ -230,8 +246,12 @@ fn wake_matching(
         }
         woken += 1;
     }
-    pump(runtime);
-    woken
+    // On a complete miss the cursor is at the end. For a zero-count wake
+    // it stays at zero so timeouts and pending results still get delivered.
+    if pump_from(runtime, first.unwrap_or(cursor)) {
+        arm_clock_timer(runtime)?;
+    }
+    Ok(woken)
 }
 
 /// Both personalities serialize the value check and queue insertion
@@ -240,10 +260,14 @@ pub(crate) fn park(
     runtime: &mut Runtime, pid: Word, mut context: LinuxSyscallContext, wait: FutexWait,
 ) -> Result<(), i32> {
     context.number = SYS_FUTEX;
-    runtime.tasks.ensure(pid).ok_or(ENOMEM)?.wait = Some(wait);
+    let previous = runtime.tasks.ensure(pid).ok_or(ENOMEM)?.wait.replace(wait);
     if !runtime.park_signal_waiter(pid, Word::MAX, context) {
         runtime.tasks.ensure(pid).unwrap().wait = None;
         return Err(ESRCH);
+    }
+    // An interrupted timed wait can leave a stale entry until the next pump.
+    if wait.deadline.is_none() && previous.and_then(|old| old.deadline).is_none() {
+        return Ok(());
     }
     if let Err(errno) = arm_clock_timer(runtime) {
         runtime.tasks.ensure(pid).unwrap().wait = None;
@@ -254,8 +278,7 @@ pub(crate) fn park(
 }
 
 pub(crate) fn wake_waiters(runtime: &mut Runtime, key: FutexKey, count: Word) -> Result<(), i32> {
-    wake(runtime, key, count, u32::MAX);
-    arm_clock_timer(runtime)
+    wake(runtime, key, count, u32::MAX).map(drop)
 }
 
 /// One task walk, completion pump and timer rearm for a libthr deferred wake.
@@ -267,8 +290,7 @@ pub(crate) fn wake_private_batch(
         wait.key.queue == WaitQueue::Address && !wait.key.shared && wait.key.scope == scope
             && addresses.chunks_exact(size_of::<Word>())
                 .any(|bytes| bytes == wait.key.address.to_ne_bytes())
-    });
-    arm_clock_timer(runtime)
+    }).map(drop)
 }
 
 pub(crate) fn waiter_count(runtime: &Runtime, key: FutexKey) -> usize {
@@ -324,9 +346,7 @@ pub(super) fn dispatch(
             if (value as i32) < 0 {
                 return Err(EINVAL);
             }
-            let count = wake(runtime, key, value, bitset);
-            arm_clock_timer(runtime)?;
-            return Ok(Some(count));
+            return wake(runtime, key, value, bitset).map(Some);
         }
         // The server accepts no wake syscall between this read and queue insertion.
         // A concurrent waker blocks in Alter IPC until registration is complete.
@@ -369,7 +389,7 @@ pub(super) fn exit(runtime: &mut Runtime, pid: Word) {
     if address != 0 && write_guest_u32(runtime, pid, address, 0).is_ok() {
         for private in [false, true] {
             if let Ok(key) = key(runtime, pid, address, private) {
-                wake(runtime, key, 1, u32::MAX);
+                let _ = wake(runtime, key, 1, u32::MAX);
             }
         }
     }

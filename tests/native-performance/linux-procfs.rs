@@ -216,6 +216,8 @@ pub struct Process {
     comm: [u8; 16],
     mappings: Vec<Mapping>,
     job: Job,
+    cpu: Option<Word>,
+    cpu_mask: Word,
     started_at: usize,
     exit_status: usize,
     open_fds: Vec<Word>,
@@ -310,6 +312,9 @@ impl Runtime {
     fn managed_process(&self, pid: usize) -> Option<&Process> {
         PROCESS_QUERIES.with(|count| count.set(count.get() + 1));
         self.managed.iter().find(|process| process.pid == pid)
+    }
+    fn guest_cpu(&self, pid: usize) -> Option<Word> {
+        self.managed_process(pid)?.cpu
     }
     fn thread_group(&self, pid: usize) -> usize {
         self.managed_process(pid)
@@ -630,6 +635,30 @@ fn statm_reads_only_the_requested_bytes_and_tracks_live_mapping_sizes() {
     }
     runtime.managed[0].mappings[0].size = 4096;
     assert_eq!(read(&mut runtime, value), "1 0 0 0 0 0 0\n");
+}
+
+#[test]
+fn proc_cpu_sets_track_the_subject_and_cover_sparse_and_full_word_ranges() {
+    let mut r = Runtime::new();
+    let status = entry(&r, 9, b"/proc/3/task/8/status");
+    let stat = entry(&r, 9, b"/proc/3/task/8/stat");
+    assert!(!read(&mut r, status).contains("Cpus_allowed"));
+    r.managed[1].cpu_mask = 1;
+    for (mask, hex, list) in [
+        (2, "00000000,00000002", "1"),
+        (0b10110111, "00000000,000000b7", "0-2,4-5,7"),
+        (0x8000000180000000, "80000001,80000000", "31-32,63"),
+        (Word::MAX, "ffffffff,ffffffff", "0-63"),
+    ] {
+        let cpu = mask.trailing_zeros() as Word;
+        r.managed[2].cpu_mask = mask;
+        r.managed[2].cpu = Some(cpu);
+        let text = read(&mut r, status);
+        assert!(text.ends_with(&format!("Cpus_allowed:\t{hex}\nCpus_allowed_list:\t{list}\n")));
+        let text = read(&mut r, stat);
+        let mut fields = text.rsplit_once(") ").unwrap().1.split_whitespace();
+        assert_eq!(fields.nth(39 - 3).unwrap().parse::<Word>(), Ok(cpu));
+    }
 }
 
 #[test]

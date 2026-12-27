@@ -111,6 +111,11 @@ pub struct ProcessStatistics {
 }
 
 impl ProcessEntry {
+    /// A nonzero mask is also inherited by new supervised tasks.
+    pub(crate) fn guest_cpu_mask(&self) -> Word {
+        self.guest_cpus
+    }
+
     /// The first VM peer can take over the CPU being vacated by its
     /// parent. Later peers follow the regular allocation sequence.
     pub fn pending_fork_home(&self) -> Option<Word> {

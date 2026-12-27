@@ -130,10 +130,12 @@ pub const OS_REQUEST_PROCESS_FORK: Word = 0x102d;
 pub const OS_REQUEST_PROCESS_MEMORY_READ_VECTOR: Word = 0x102e;
 pub const OS_REQUEST_PROCESS_MEMORY_WRITE_VECTOR: Word = 0x102f;
 /// Replace a supervised task's native capability namespace with an empty root.
-/// (target PID, zero, zero, zero) -> (). Only its reaper may request this;
-/// the first successful call leaves the task suspended; repeats are no-ops.
-/// Alpha retains its management
-/// capabilities. The restriction survives exec and is inherited by fork/thread.
+/// (target PID, zero, zero, zero) -> (CPU mask or zero, TaskPlacement).
+/// Only its reaper may request this. The first successful call leaves the
+/// task suspended. Repeats return the current placement without stopping it.
+/// Alpha retains its management capabilities. The restriction survives exec
+/// and is inherited by fork/thread.
+/// Legacy supervisors can continue to ignore both reply details.
 pub const OS_REQUEST_PROCESS_SEAL_CAPABILITIES: Word = 0x1030;
 /// Query/detach private fork aliases: (PID, VA, bytes, mode) -> needs-detach.
 /// DETACH requires the reaper to have quiesced every task sharing the VM.

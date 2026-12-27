@@ -134,6 +134,12 @@ impl Runtime {
             return;
         };
         let cpu = cpu.filter(|&id| id < MAX_CPUS).unwrap_or(UNKNOWN);
+        // Alpha inherits the calling task's mask across fork and clone.
+        // Discard an inherited hint if a legacy or fixed placement cannot
+        // confirm it. The first sched_getaffinity will query Alpha again.
+        if cpu == UNKNOWN || self.managed[index].cpu_mask & (1 << cpu) == 0 {
+            self.managed[index].cpu_mask = 0;
+        }
         let task = &mut self.managed[index].cpu_time;
         if task.cpu == cpu {
             return;

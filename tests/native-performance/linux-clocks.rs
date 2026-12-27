@@ -1192,6 +1192,28 @@ fn scheduler_intersects_requested_cpus_with_the_guest_mask() {
 }
 
 #[test]
+fn confirmed_initial_mask_skips_alpha_and_unexpected_placement_invalidates_it() {
+    let mut r = runtime(1_000_000);
+    FAKE.with_borrow_mut(|f| f.cores = 4);
+    let mut mask = [0usize; 2];
+    r.posix_shm = mask.as_mut_ptr() as Word;
+    r.managed[0].cpu_mask = 0b1010;
+    for cpu in [1, 3] {
+        r.note_guest_cpu(1, Some(cpu));
+        assert_eq!(sys_sched_getaffinity(&mut r, 1, 0, 8, 15), Ok(8));
+        assert_eq!(mask[0], 0b1010);
+    }
+    FAKE.with_borrow(|f| assert!(f.mask_requests.is_empty()));
+    r.note_guest_cpu(1, Some(0));
+    assert_eq!(r.managed[0].cpu_mask, 0);
+    assert_eq!(sys_sched_getaffinity(&mut r, 1, 0, 8, 15), Ok(8));
+    assert_eq!(mask[0], 15);
+    FAKE.with_borrow(|f| assert_eq!(f.mask_requests, [(1, None)]));
+    r.note_guest_cpu(1, None);
+    assert_eq!(r.managed[0].cpu_mask, 0);
+}
+
+#[test]
 fn raw_affinity_returns_a_word_caches_queries_and_does_not_wake_parked_targets() {
     let mut r = runtime(1_000_000);
     FAKE.with_borrow_mut(|f| f.cores = 4);

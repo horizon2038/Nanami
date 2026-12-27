@@ -13,6 +13,29 @@ pub(super) fn take_stat_numeric_formats() -> usize {
     STAT_NUMERIC_FORMATS.swap(0, core::sync::atomic::Ordering::Relaxed)
 }
 
+fn write_cpu_set(text: &mut Text<'_>, mut mask: Word) -> fmt::Result {
+    // A legacy placement may have no confirmed mask. procfs can be
+    // formatting directly into SHM, so never issue an IPC to discover it.
+    if mask == 0 {
+        return Ok(());
+    }
+    writeln!(text, "Cpus_allowed:\t{:08x},{:08x}", mask >> 32, mask as u32)?;
+    text.write_str("Cpus_allowed_list:\t")?;
+    while mask != 0 {
+        let start = mask.trailing_zeros();
+        let end = start + (mask >> start).trailing_ones() - 1;
+        write!(text, "{start}")?;
+        if end != start {
+            write!(text, "-{end}")?;
+        }
+        mask &= Word::MAX.checked_shl(end + 1).unwrap_or(0);
+        if mask != 0 {
+            text.write_str(",")?;
+        }
+    }
+    text.write_str("\n")
+}
+
 fn write_stat_field(text: &mut Text<'_>, field: isize) -> fmt::Result {
     // Most Linux stat accounting fields are currently zero. Their complete
     // representation is fixed; keep general signed formatting for other values.
@@ -531,6 +554,7 @@ pub(super) fn read(
                 fields[22 - 4] = process.started_at as isize;
                 fields[23 - 4] = virtual_bytes as isize;
                 fields[38 - 4] = LINUX_SIGCHLD as isize;
+                fields[39 - 4] = runtime.guest_cpu(process.pid).unwrap_or(0) as isize;
                 fields[52 - 4] = process.exit_status as isize;
                 write!(
                     text,
@@ -559,7 +583,7 @@ pub(super) fn read(
                 runtime.fd_table_len(process.pid),
                 threads,
                 virtual_bytes / 1024
-            ),
+            ).and_then(|()| write_cpu_set(&mut text, process.cpu_mask)),
             _ => return Err(EINVAL),
         }
         .map_err(|_| EIO)?;

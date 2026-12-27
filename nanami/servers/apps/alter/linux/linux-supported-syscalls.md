@@ -734,9 +734,17 @@ first instruction and exec preserves it. Targets must be live tasks
 in the same rootfs session.
 
 The raw `sched_getaffinity` syscall accepts a whole number of 64-bit
-words. It returns 8 and writes only the first word. The local receiver
-can reuse a confirmed mask for self. Updating a sibling revokes its
-receiver before changing the mask. A blocked sibling stays blocked.
+words. It returns 8 and writes only the first word. Alpha supplies a
+supervised mask at launch and the creating thread passes it to its
+children. Both the controller and the local receiver can reuse a confirmed
+mask. Updating a sibling revokes its receiver before changing the mask.
+A blocked sibling stays blocked. If the mask is unknown, the next
+affinity query asks Alpha.
+
+Process and task `status` files show confirmed masks in `Cpus_allowed`
+and `Cpus_allowed_list`. They omit these lines while the mask is unknown.
+Field 39 in `stat` reports the CPU last assigned to the task, or zero
+when an older Alpha supplies no placement.
 
 `getcpu` returns the calling task's current Nanami CPU and NUMA node 0.
 Both 32-bit outputs are optional. Alpha reports the selected CPU when

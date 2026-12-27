@@ -154,6 +154,16 @@ fn setup() -> (Alpha, OsRequestEvent) {
 }
 
 #[test]
+fn sealing_reports_the_initial_supervised_mask_without_a_separate_lookup() {
+    let (mut a, mut request) = setup();
+    a.processes.initialize_guest_cpus(1, None).unwrap();
+    assert_eq!(a.handle_process_seal_capabilities(request), Ok(0b1111));
+    assert_eq!(a.handle_process_seal_capabilities(request), Ok(0b1111));
+    request.arg0 = 2;
+    assert_eq!(a.handle_process_seal_capabilities(request), Ok(0));
+}
+
+#[test]
 fn sealing_keeps_private_management_objects_and_shares_only_an_empty_execution_root() {
     let (mut a, mut request) = setup();
     let old = a.processes.find_entry_by_pid(1).unwrap();

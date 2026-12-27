@@ -13,8 +13,14 @@ fn request(code: Word, args: [Word; 4], words: u8) -> Result<(Word, TaskPlacemen
 }
 
 pub fn seal(pid: Word) -> Result<Option<Word>, RequestError> {
+    seal_with_affinity(pid).map(|(_, cpu)| cpu)
+}
+
+/// The CPU set is optional. A legacy reply leaves its discovery to
+/// the first affinity query. Never repeat the seal to fill this cache.
+pub fn seal_with_affinity(pid: Word) -> Result<(Word, Option<Word>), RequestError> {
     request(OS_REQUEST_PROCESS_SEAL_CAPABILITIES, [pid, 0, 0, 0], 2)
-        .map(|(_, placement)| placement.cpu)
+        .map(|(mask, placement)| (mask, placement.cpu))
 }
 
 pub fn prefer_supervisor(pid: Word) -> Result<Option<Word>, RequestError> {

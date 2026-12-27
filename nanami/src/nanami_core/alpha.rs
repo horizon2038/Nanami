@@ -848,7 +848,7 @@ impl Alpha {
             }
             nanami_uapi::os::OS_REQUEST_PROCESS_SEAL_CAPABILITIES => {
                 response_from_details_result(self.handle_process_seal_capabilities(request)
-                    .map(|()| (0, self.placement_word(request.arg0, None))))
+                    .map(|mask| (mask, self.placement_word(request.arg0, None))))
             }
             nanami_uapi::os::OS_REQUEST_PROCESS_PRIVATE_WRITE => {
                 response_from_detail_result(self.handle_process_private_write(request))

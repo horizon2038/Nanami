@@ -192,8 +192,8 @@ pub fn handle_spawn_linux(runtime: &mut Runtime, request: ServiceRequest) -> Rep
 
     match nanami_runtime::request_process_spawn_fault_handler_suspended(image_name, pcb_slot) {
         Ok(pid) => {
-            let cpu = match seal_guest_capabilities(pid) {
-                Ok(cpu) => cpu,
+            let (cpu_mask, cpu) = match seal_guest_capabilities(pid) {
+                Ok(placement) => placement,
                 Err(status) => {
                     discard_spawned_process(pid);
                     return ReplyAction::Reply(status, 0, 0);
@@ -239,6 +239,7 @@ pub fn handle_spawn_linux(runtime: &mut Runtime, request: ServiceRequest) -> Rep
             }
             if let Some(process) = runtime.managed_process_mut(pid) {
                 process.mode = info.mode;
+                process.cpu_mask = cpu_mask;
                 process.argument_vector = stack_pointer + 8;
                 process.argument_count = info.argc;
             }
@@ -332,8 +333,8 @@ fn spawn_rootfs_linux_image(
         pcb_slot,
     ) {
         Ok((pid, initial_permissions)) => {
-            let cpu = match seal_guest_capabilities(pid) {
-                Ok(cpu) => cpu,
+            let (cpu_mask, cpu) = match seal_guest_capabilities(pid) {
+                Ok(placement) => placement,
                 Err(status) => {
                     discard_spawned_process(pid);
                     return ReplyAction::Reply(status, 0, 0);
@@ -390,6 +391,7 @@ fn spawn_rootfs_linux_image(
             }
             if let Some(process) = runtime.managed_process_mut(pid) {
                 process.mode = info.mode;
+                process.cpu_mask = cpu_mask;
                 process.argument_vector = stack_pointer + 8;
                 process.argument_count = info.argc;
             }
@@ -488,8 +490,8 @@ fn discard_spawned_process(pid: Word) {
 
 // Both personalities execute unprivileged guest code, including
 // anonymous COW mappings that require a sealed, supervised process.
-fn seal_guest_capabilities(pid: Word) -> Result<Option<Word>, Word> {
-    nanami_runtime::supervised::seal(pid)
+fn seal_guest_capabilities(pid: Word) -> Result<(Word, Option<Word>), Word> {
+    nanami_runtime::supervised::seal_with_affinity(pid)
         .map_err(map_request_error_to_status)
 }
 

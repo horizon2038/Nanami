@@ -354,6 +354,22 @@ fn parent(r: &mut Runtime) {
 }
 
 #[test]
+fn installed_children_copy_the_creating_threads_cpu_set_independently_of_shared_files() {
+    let mut r = Runtime::new();
+    parent(&mut r);
+    r.managed_process_mut(1).unwrap().cpu_mask = 0b1101;
+    assert!(r.install_managed_child_process(2, 1, 9, 12, 7, b"child"));
+    assert_eq!(r.managed_process(2).unwrap().cpu_mask, 0b1101);
+    r.managed_process_mut(2).unwrap().tgid = 1;
+    r.managed_process_mut(2).unwrap().cpu_mask = 0b0100;
+    assert!(r.install_managed_child_task(3, 2, 9, 13, 7, b"thread", true));
+    r.managed_process_mut(2).unwrap().cpu_mask = 1;
+    assert_eq!(r.managed_process(3).unwrap().cpu_mask, 0b0100);
+    assert!(r.install_managed_process(4, 9, 14, 7, b"new"));
+    assert_eq!(r.managed_process(4).unwrap().cpu_mask, 0);
+}
+
+#[test]
 fn installed_children_inherit_the_callers_filter_even_with_shared_descriptors() {
     use syscall_filters::{Instruction, ALLOW, ERRNO};
     let mut r = Runtime::new();

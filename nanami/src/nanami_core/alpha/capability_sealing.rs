@@ -28,7 +28,7 @@ impl Alpha {
     pub(super) fn handle_process_seal_capabilities(
         &mut self,
         request: OsRequestEvent,
-    ) -> Result<(), CapabilityError> {
+    ) -> Result<Word, CapabilityError> {
         if request.arg1 != 0 || request.arg2 != 0 || request.arg3 != 0 {
             return Err(CapabilityError::InvalidArgument);
         }
@@ -43,7 +43,7 @@ impl Alpha {
             })
             .ok_or(CapabilityError::PermissionDenied)?;
         if target.capabilities_sealed {
-            return Ok(());
+            return Ok(target.guest_cpu_mask());
         }
         // The ordinary SMP-safe suspend waits for a running remote CPU to stop.
         // Do not resume here: the supervisor still has to finish preparation.
@@ -55,6 +55,7 @@ impl Alpha {
         arch::process_control_block::configure(
             target.pcb, config, 0, root, 0, 0, 0, 0, 0, 0, 0, 0, false,
         )?;
-        self.processes.seal_capabilities(target.pid)
+        self.processes.seal_capabilities(target.pid)?;
+        Ok(target.guest_cpu_mask())
     }
 }

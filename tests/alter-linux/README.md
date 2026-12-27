@@ -1715,12 +1715,21 @@ third launch could fail with `execve load failed` even with over 1 GiB
 free. A 129,673,080-byte library had evicted the 331,463,512-byte main
 executable, and another contiguous allocation of that size failed.
 
-The immutable image cache now prefers to keep the most recently used
-main ELF larger than 64 MiB when a smaller source fits alongside it.
-The 512 MiB retention budget and the synchronous mapping limit stay
-unchanged. A new version of the file, a competing large executable or
-insufficient room can still force a reload. This does not guarantee that
-a cold launch will succeed under memory pressure.
+The immutable image cache prefers to keep the most recently used main
+ELF larger than 64 MiB when a smaller source fits alongside it. For
+fills of up to 64 MiB it also favors the largest streamed library that
+fits with both images. The 512 MiB retention budget and the synchronous
+mapping limit stay unchanged. A new version of the file, a competing
+large source or insufficient room can still force a reload. A cold
+launch can still fail under memory pressure.
+
+Run the worker test below as a sixth launch in the same session. A
+visible window alone can miss a GPU process failure. With only the main
+ELF retained, reloading the library could fail to allocate contiguous
+memory and ANGLE reported `glXQueryExtensionsString returned NULL`.
+With both sources retained the six launches completed without that
+error. In a diagnostic build with `NANAMI_MAPPING_CACHE_DIAG=1`, the
+129,673,080-byte source was reused across all five relaunches.
 
 Check for `Gpu Cache Creation failed` in
 the log as well. The block cache keeps an 8 KiB header mapped while

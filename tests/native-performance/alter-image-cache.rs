@@ -1182,6 +1182,36 @@ fn a_completed_large_library_can_coexist_with_a_larger_main_elf() {
 }
 
 #[test]
+fn small_fills_preserve_one_streamed_library_only_while_it_fits_next_to_the_main_elf() {
+    use image_cache::{ImageCache, IMMUTABLE_STORAGE, MAX_MAPPING_BYTES, MAX_RETAINED_BYTES};
+    let unit = MAX_MAPPING_BYTES;
+    if !IMMUTABLE_STORAGE || MAX_RETAINED_BYTES < 6 * unit { return; }
+    let key = (1 << 32) | 88;
+    let size = MAX_RETAINED_BYTES - 3 * unit;
+    let base = 0x1000000;
+    let mut cache = ImageCache::new();
+    cache.insert(0, key, base, size, size, None);
+    cache.note_executable(key, size, base);
+    cache.insert(1, key + 1, base + size, 2 * unit, 2 * unit, None);
+    cache.insert(2, key + 2, base + size + 2 * unit, unit, unit, None);
+    let victims = |cache: &ImageCache, bytes, id| {
+        cache.completed_mapping_replacement(bytes, id).unwrap().victims.indices().collect::<Vec<_>>()
+    };
+    assert_eq!(victims(&cache, unit, key + 3), [1]);
+    cache.mark_source_only(1);
+    assert_eq!(victims(&cache, unit, key + 3), [2]);
+    assert_eq!(cache.replacement(4096, None, key + 3), Some(2));
+    assert_eq!(cache.retained_bytes(), MAX_RETAINED_BYTES);
+    // Two large sources competing for the same space, a new generation
+    // or a stale owner must all allow the library to be retired.
+    assert_eq!(victims(&cache, unit + 1, key + 3), [1]);
+    assert_eq!(victims(&cache, unit, key + 1 + (1 << 32)), [1]);
+    assert_eq!(victims(&cache, unit, key + (1 << 32)), [0]);
+    cache.invalidate(1);
+    assert_eq!(victims(&cache, unit, key + 3), [1]);
+}
+
+#[test]
 fn mapping_plan_retires_multiple_cold_owners_instead_of_the_hot_large_library() {
     if !image_cache::IMMUTABLE_STORAGE { return; }
     let mut cache = image_cache::ImageCache::new();

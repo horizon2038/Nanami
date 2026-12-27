@@ -151,6 +151,10 @@ enum Retirement { Live, Retry, Uncertain }
 impl CachedImage {
     pub fn retiring(&self) -> bool { self.retirement != Retirement::Live }
     pub fn can_retire(&self) -> bool { self.retirement != Retirement::Uncertain }
+    fn superseded_by(&self, identity: Word) -> bool {
+        identity >> 32 != 0 && self.identity >> 32 != 0
+            && self.identity != identity && self.identity as u32 == identity as u32
+    }
 }
 
 #[cfg(test)]
@@ -750,6 +754,24 @@ impl ImageCache {
         }
     }
 
+    // A streamed library needs one contiguous allocation even when it is
+    // populated in pieces. For small fills prefer to retain the largest
+    // such source that fits alongside the current main ELF. Never reserve
+    // space for it or carry a slot hint across replacement.
+    fn large_library(&self, main: Option<usize>, capacity: Word, identity: Word) -> Option<usize> {
+        if capacity > MAX_MAPPING_BYTES { return None; }
+        let executable = self.entries[main?].as_ref()?;
+        if executable.retiring() || executable.superseded_by(identity) { return None; }
+        let room = (MAX_RETAINED_BYTES - capacity).checked_sub(executable.capacity)?;
+        if room <= MAX_MAPPING_BYTES { return None; }
+        self.entries.iter().enumerate().filter_map(|(index, entry)| {
+            let image = entry.as_ref()?;
+            (image.source_only && image.size > MAX_MAPPING_BYTES && image.capacity <= room
+                && image.identity >> 32 != 0 && !image.retiring() && !image.superseded_by(identity))
+                .then_some((image.capacity, image.used, index))
+        }).max().map(|(_, _, index)| index)
+    }
+
     fn readonly_replacement(&self, size: Word, identity: Word, limit: Word) -> Option<MappingReplacement> {
         #[cfg(test)]
         QUERY_COUNTS.with(|counts| { let (lookups, selections) = counts.get(); counts.set((lookups, selections + 1)); });
@@ -757,14 +779,16 @@ impl ImageCache {
         let capacity = size.checked_add(PAGE_BYTES - 1)? & !(PAGE_BYTES - 1);
         let mut retained = self.retained_bytes();
         if retained > MAX_RETAINED_BYTES { return None; }
-        let superseded = |image: &CachedImage| identity >> 32 != 0 && image.identity >> 32 != 0
-            && image.identity != identity && image.identity as u32 == identity as u32;
+        let superseded = |image: &CachedImage| image.superseded_by(identity);
         let generation = self.entries.iter().flatten().any(superseded);
         let preferred = self.large_executable.filter(|&index| {
             self.entries[index].as_ref().is_some_and(|image| size < image.size
                 && !superseded(image) && image.capacity <= MAX_RETAINED_BYTES - capacity)
         });
         let mut slot = self.entries.iter().position(Option::is_none);
+        let library = if slot.is_none() || retained > MAX_RETAINED_BYTES - capacity {
+            self.large_library(preferred, capacity, identity)
+        } else { None };
         let mut victims = Slots::EMPTY;
         loop {
             if retained.checked_add(capacity)? <= MAX_RETAINED_BYTES {
@@ -775,6 +799,7 @@ impl ImageCache {
                 .filter_map(|(index, entry)| entry.as_ref().filter(|image| image.can_retire()).map(|image| (index, image)))
                 .min_by_key(|(index, image)| (
                     Some(*index) == preferred,
+                    Some(*index) == library,
                     if generation && (superseded(image) || image.identity == 0) { 0 } else { 1 },
                     image.used, *index,
                 ))?;
@@ -793,10 +818,8 @@ impl ImageCache {
             return None;
         }
         let retained = self.retained_bytes();
-        let superseded = |image: &CachedImage| {
-            identity >> 32 != 0 && image.identity >> 32 != 0
-                && image.identity != identity && image.identity as u32 == identity as u32
-        };
+        let superseded = |image: &CachedImage| image.superseded_by(identity);
+        let library = self.large_library(self.large_executable, size.next_multiple_of(PAGE_BYTES), identity);
         let mut oldest: Option<(u64, usize)> = None;
         let mut generation: Option<(u64, usize)> = None;
         let mut failed: Option<(u64, usize)> = None;
@@ -805,7 +828,9 @@ impl ImageCache {
             if image.is_some_and(|image| !image.can_retire() || Some(image.address) == protected_address) { continue; }
             // A small exec with no other single victim can use its ordinary
             // reusable buffer. An obsolete generation has no preference.
-            if self.large_executable == Some(index) && image.is_some_and(|image| !superseded(image)) {
+            if library == Some(index)
+                || (self.large_executable == Some(index) && image.is_some_and(|image| !superseded(image)))
+            {
                 continue;
             }
             let previous = image.map_or(0, |image| image.capacity);

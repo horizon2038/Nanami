@@ -6,14 +6,14 @@ from graphics_pixels import has_triangle, read_ppm
 from venus_capture import capture
 
 
-def check_gpu_exits(serial, expect_no_local=False, final=False):
-    """Allow only the designated Vulkan negative control from engine.h."""
+def check_gpu_exits(serial, expect_no_local=False):
+    """Cross-check optional exit diagnostics against the guest-side status test."""
     errors = re.findall(
         r'alter/linux\] exit pid=\d+ syscall=\d+ status=([1-9]\d*) [^\n]*image="(vk|gl)-check"',
         serial,
     )
     expected = [("79", "vk")] if expect_no_local else []
-    if (errors or final) and errors != expected:
+    if errors and errors != expected:
         raise RuntimeError(f"Unexpected GPU test exits {errors}, expected {expected}")
 
 

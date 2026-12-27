@@ -1107,9 +1107,9 @@ fn handle_network_request(
                 if !bind_port(&mut runtime.sessions[index].udp_ports, port) {
                     return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
                 }
-                nanami_runtime::print!("[net-server] udp bind port=");
-                nanami_runtime::print!("{}", port as usize);
-                nanami_runtime::print!("\n");
+                if option_env!("NANAMI_NET_BIND_TRACE") == Some("1") {
+                    nanami_runtime::println!("[net-server] udp bind port={}", port);
+                }
                 (nanami_runtime::OS_RESPONSE_OK, port as Word, 0)
             }
             nanami_client::net::NET_SERVICE_CONTROL_TCP_BIND => {
@@ -1128,9 +1128,9 @@ fn handle_network_request(
                 if !bind_port(&mut runtime.sessions[index].tcp_ports, port) {
                     return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
                 }
-                nanami_runtime::print!("[net-server] tcp bind port=");
-                nanami_runtime::print!("{}", port as usize);
-                nanami_runtime::print!("\n");
+                if option_env!("NANAMI_NET_BIND_TRACE") == Some("1") {
+                    nanami_runtime::println!("[net-server] tcp bind port={}", port);
+                }
                 (nanami_runtime::OS_RESPONSE_OK, port as Word, 0)
             }
             nanami_client::net::NET_SERVICE_CONTROL_UDP_UNBIND => {

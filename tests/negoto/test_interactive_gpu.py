@@ -13,13 +13,13 @@ class GraphicsExitTests(unittest.TestCase):
     def test_only_the_selected_control_can_lack_local_gpu_time(self):
         expected = '[alter/linux] exit pid=20 syscall=231 status=79 tgid=20 image="vk-check"\n'
         check_gpu_exits("", True)
-        check_gpu_exits(expected, True, final=True)
+        check_gpu_exits(expected, True)
         with self.assertRaises(RuntimeError):
             check_gpu_exits(expected)
-        for serial in ("", expected + expected, expected.replace("vk-", "gl-"),
+        for serial in (expected + expected, expected.replace("vk-", "gl-"),
                        expected.replace("79", "1"), expected + expected.replace("79", "2")):
             with self.assertRaises(RuntimeError):
-                check_gpu_exits(serial, True, final=True)
+                check_gpu_exits(serial, True)
 
 
 class ApplicationTests(unittest.TestCase):

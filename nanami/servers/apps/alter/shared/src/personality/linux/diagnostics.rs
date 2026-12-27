@@ -3,6 +3,11 @@ use super::{Word, SYS_EXIT, SYS_EXIT_GROUP};
 use crate::abi::A9N_FAULT_INVALID_KERNEL_CALL;
 use crate::state::ManagedProcess;
 
+#[inline]
+fn exit_enabled(task: &ManagedProcess) -> bool {
+    task.trace_enabled || verbose(task)
+}
+
 pub(crate) fn fault_exit(
     task: &ManagedProcess,
     status: Word,
@@ -12,6 +17,9 @@ pub(crate) fn fault_exit(
     fault_word: Word,
     code: Word,
 ) {
+    if !exit_enabled(task) {
+        return;
+    }
     if reason != A9N_FAULT_INVALID_KERNEL_CALL {
         let address = if matches!(reason, 1 | 2) {
             fault_word
@@ -38,7 +46,7 @@ pub(crate) fn fault_exit(
             task.pid, fault_word, status, task.last_syscall as isize, task.last_syscall_return,
             task.tgid, image(task)
         );
-    } else if status != 0 || verbose(task) {
+    } else {
         nanami_runtime::println!(
             "[alter/linux] exit pid={} syscall={} status={} last_syscall={} tgid={} image={:?}",
             task.pid,
@@ -52,6 +60,9 @@ pub(crate) fn fault_exit(
 }
 
 pub(super) fn signal_exit(task: &ManagedProcess, signal: Word) {
+    if !exit_enabled(task) {
+        return;
+    }
     nanami_runtime::println!(
         "[alter/linux] fatal signal={} pid={} tgid={} image={:?} origin=async last_syscall={}",
         signal,
@@ -63,7 +74,7 @@ pub(super) fn signal_exit(task: &ManagedProcess, signal: Word) {
 }
 
 pub(crate) fn native_exit(task: &ManagedProcess, status: Word) {
-    if status != 0 || verbose(task) {
+    if exit_enabled(task) {
         nanami_runtime::println!(
             "[alter/linux] exit pid={} tgid={} image={:?} origin=native status={} last_syscall={}",
             task.pid,

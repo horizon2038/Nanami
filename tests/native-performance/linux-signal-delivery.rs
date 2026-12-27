@@ -763,17 +763,21 @@ fn exit_diagnostics_distinguish_faults_signals_and_explicit_status() {
     task.image_name_len = 16;
     let syscall = abi::A9N_FAULT_INVALID_KERNEL_CALL;
     diagnostics::fault_exit(task, 0, 0, syscall, 0, SYS_EXIT, 0);
+    diagnostics::fault_exit(task, 1, 0, syscall, 0, SYS_EXIT_GROUP, 0);
+    diagnostics::fault_exit(task, 139, 11, 1, 0x18058da20, 0x57c, 4);
+    diagnostics::signal_exit(task, 6);
     EXIT_LOG.with_borrow_mut(|log| {
-        assert_eq!(log.len(), usize::from(diagnostics::verbose(task)));
+        assert_eq!(log.len(), 4 * usize::from(diagnostics::verbose(task)));
         log.clear();
     });
+    task.diagnostics_enabled = true;
     diagnostics::fault_exit(task, 139, 0, syscall, 0, SYS_EXIT_GROUP, 0);
     task.last_syscall = 0;
     diagnostics::fault_exit(task, 139, 11, 1, 0x18058da20, 0x57c, 4);
     diagnostics::fault_exit(task, 132, 4, 3, 0xabc, 0, 0);
     diagnostics::fault_exit(task, 141, 13, syscall, 0xdef, SYS_WRITE, 0);
-    task.diagnostics_enabled = true;
     diagnostics::fault_exit(task, 0, 0, syscall, 0, SYS_EXIT_GROUP, 0);
+    task.diagnostics_enabled = false;
     task.trace_enabled = true;
     task.last_syscall_return = -32;
     diagnostics::fault_exit(task, 1, 0, syscall, 0, SYS_EXIT_GROUP, 0);
@@ -807,8 +811,14 @@ fn native_exit_reports_status_without_inventing_a_signal() {
         Some(names) => names.split(',').any(|name| name == "surf"),
         None => false,
     };
+    EXIT_LOG.with_borrow_mut(|log| {
+        assert_eq!(log.len(), 2 * usize::from(verbose));
+        log.clear();
+    });
+    task.diagnostics_enabled = true;
+    diagnostics::native_exit(task, 139);
     EXIT_LOG.with_borrow(|log| {
-        assert_eq!(log.len(), 1 + usize::from(verbose));
+        assert_eq!(log.len(), 1);
         let line = log.last().unwrap();
         assert!(line.contains("origin=native status=139"));
         assert!(!line.contains("signal="));

@@ -15,6 +15,9 @@ IPv4 `sendmsg`/`recvmsg` use the ordinary socket transport with scatter/gather;
 `MSG_DONTWAIT` is respected by receive waits. Unsupported ancillary transmit
 messages and message flags fail explicitly.
 
+Successful UDP and TCP port binds are silent by default. Build the network
+server with `NANAMI_NET_BIND_TRACE=1` to record them on the debug console.
+
 When `/etc/resolv.conf` is absent, Alter supplies the native DNS configuration
 to guest libc. A real guest resolver file takes precedence. Tiny Core's recipe
 removes its upstream empty placeholder so it cannot shadow DHCP DNS; nonempty

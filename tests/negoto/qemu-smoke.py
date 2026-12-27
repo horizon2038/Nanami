@@ -567,7 +567,7 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
 
         if interactive:
             from interactive_gpu import Desktop, run_framebuffer
-            keys.update({"$": "shift-4", "?": "shift-slash", ">": "shift-dot", "|": "shift-backslash",
+            keys.update({";": "semicolon", "$": "shift-4", "?": "shift-slash", ">": "shift-dot", "|": "shift-backslash",
                          "'": "apostrophe", ":": "shift-semicolon", "*": "shift-8", "_": "shift-minus", "=": "equal"})
             enter("nanami-info display --gpu")
             wait_for(prompt.ready)
@@ -634,7 +634,9 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
                 if not desktop:
                     # This Vulkan client must reach the host and render,
                     # yet fail the local time check inside the guest.
-                    command = "! nanami-gpu-check --local && " + command
+                    # Normal images omit exit diagnostics. Require the exact
+                    # engine.h status in the guest before the positive run.
+                    command = "nanami-gpu-check --local; test $? -eq 79 && " + command
                     minimum += 1
             if args.interactive_record:
                 minimum += 1
@@ -679,7 +681,7 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
             # foreground exit before sending any input to the next program.
             wait_for(prompt.ready)
             check_gpu_exits(re.sub(r"\x1b\[[0-9;]*m", "", checked_serial()),
-                            args.interactive_fdinfo and not desktop, final=True)
+                            args.interactive_fdinfo and not desktop)
             engine.require_progress("Debian interactive", minimum=minimum)
             screenshot_at(logs / "debian-checks.png")
             check_compositor()

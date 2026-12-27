@@ -582,8 +582,9 @@ CAP_SYS_NICE and is rejected rather than silently succeeding.
 
 ### Exit and local IPC diagnostics
 
-The Alter/Linux debug console reports fatal signals and nonzero exits without
-syscall tracing. `pid` identifies the initiating task (TID); match `tgid` to the
+Exit diagnostics are off by default, including nonzero exits, signals and
+native status observations. Use `alter -d` or syscall tracing (`-t`) to enable
+them. `pid` identifies the initiating task (TID). Match `tgid` to the
 guest process ID and `image` to the bounded executable label. Synchronous faults
 include the PC, fault reason, address (PC for non-memory faults) and architecture
 code. A termination at syscall return reports the syscall number instead of a
@@ -600,10 +601,11 @@ The socket and peer IDs identify endpoints, not processes. The FD is the
 original syscall argument even when a parked FD has since been reused.
 An error or EOF alone does not establish why the peer closed.
 
-For successful exits and peer EOF, use `alter -d` or, for a context launched
+For peer EOF, use `alter -d`. For a context launched
 by negoto, set `NANAMI_LINUX_EXIT_TRACE=surf,WebKitWebProcess` **at build time**.
-The filter matches exact image labels; `1` selects all images. The filter only
-adds events and does not suppress abnormal exits from other tasks.
+The filter enables exit and peer EOF diagnostics for exact image labels.
+`1` selects all images. Explicit debug and trace modes work independently
+of this filter.
 
 ### Task identity and control
 

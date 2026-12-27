@@ -116,6 +116,14 @@ pub(crate) fn record_trapped_syscall(
         return;
     }
     let task = &mut runtime.managed[slot];
+    // Resolve the optional image filter only on exit. Without an explicit
+    // debug mode or a build filter there is no reader of this field.
+    if !task.trace_enabled
+        && !task.diagnostics_enabled
+        && option_env!("NANAMI_LINUX_EXIT_TRACE").is_none()
+    {
+        return;
+    }
     task.last_syscall = syscall;
     if task.trace_enabled {
         task.last_syscall_return = action_result(action);

@@ -141,6 +141,32 @@ class DebianBuild(unittest.TestCase):
                         config = dri3 if installed and node == "/dev/null" else Path(tmp) / "xorg-nanami.conf"
                         self.assertEqual(selected, f"{tmp}/nanami-graphics.d {config}")
 
+    def test_only_affected_zink_builds_disable_unsupported_glx_sync(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for case, (version, gpu, expected) in enumerate([
+                ("25.0.7-2+deb13u1", True, True),
+                ("25.0.7-2+deb13u1", False, False),
+                ("25.0.70-1", True, False),
+                ("26.0.3-1", True, False),
+            ]):
+                with self.subTest(version=version, gpu=gpu):
+                    path, output = root / "debian.tar", root / str(case)
+                    archive(path, [(name, b"test", None) for name in [
+                        build.VENUS_ICD, "usr/lib/x86_64-linux-gnu/libvulkan_virtio.so",
+                        "usr/lib/x86_64-linux-gnu/dri/zink_dri.so", "usr/bin/vulkaninfo",
+                        f"usr/lib/x86_64-linux-gnu/libgallium-{version}.so"]])
+                    build.assemble(path, output, graphics=gpu)
+                    with tarfile.open(output / "overlay.tar") as overlay:
+                        name = "debian/rootfs/" + build.ZINK_GLX_PROFILE
+                        self.assertEqual(name in overlay.getnames(), expected)
+                        if expected:
+                            config = ET.parse(overlay.extractfile(name))
+                            self.assertEqual([d.attrib for d in config.findall("device")],
+                                             [{"driver": "zink"}])
+                            self.assertEqual([o.attrib for o in config.findall(".//option")], [
+                                {"name": "glx_extension_override", "value": "-GLX_OML_sync_control"}])
+
     def test_only_graphics_bundles_select_the_private_venus_icd(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

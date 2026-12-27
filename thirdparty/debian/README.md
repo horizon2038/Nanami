@@ -458,10 +458,12 @@ ownership checks still apply, and stealing another session's terminal remains
 unsupported. See [VTE's spawn path](https://github.com/GNOME/vte/blob/0.80.1/src/spawn.cc)
 and [Linux's TTY job control](https://github.com/torvalds/linux/blob/v6.12/drivers/tty/tty_jobctrl.c).
 
-The desktop profile uses GLib's persistent `keyfile` GSettings backend. Ordinary
-file-backed writable `MAP_SHARED` is not implemented by Alter; dconf's writer
-requires it and must not be run as if private snapshots provided shared writes.
-Settings are saved under `$HOME/.config/glib-2.0/settings/keyfile`.
+The desktop profile retains GLib's persistent `keyfile` GSettings backend.
+Settings are saved under `$HOME/.config/glib-2.0/settings/keyfile`. Ext2
+supports writable shared mappings of regular files with [restrictions on
+resizing](../../tests/alter-linux/README.md#growing-a-shared-file-mapping).
+Continuing to use the keyfile keeps existing settings and avoids depending
+on dconf's mapping behavior.
 
 The current profile has only UID/GID 0, not Linux multi-user access control.
 `etc/apt/apt.conf.d/99nanami` therefore sets `APT::Sandbox::User "root"` rather
@@ -616,6 +618,16 @@ sides of the triangle diagonal. The GPU desktop sets
 [`LIBGL_KOPPER_DRI2=true`](https://docs.mesa3d.org/envvars.html#envvar-LIBGL_KOPPER_DRI2)
 for the shipped Xorg modesetting configuration without explicit modifiers.
 Both ordinary profiles and the GPU console keep their previous environment.
+
+When the imported graphics archive contains Debian's `libgallium-25.0.7-*.so`,
+the builder installs `/usr/share/drirc.d/98-nanami-zink.conf`. Mesa 25.0.7
+advertises `GLX_OML_sync_control` on Zink but its drisw path lacks the
+callback for `glXGetSyncValuesOML`. The profile excludes that extension for
+Zink so Chromium can select its fallback. Other drivers keep their defaults.
+If upgrading Mesa in place, remove this file once the installed Zink driver
+provides working sync values. A fresh image with a different Mesa version
+does not install the workaround.
+
 Use `--record` for checked command recording and 512 repeated 8 KiB
 updates. The boot harness accepts `--interactive-record` with
 `--interactive-gpu`. Use `--timestamp` (`--interactive-timestamp` in the

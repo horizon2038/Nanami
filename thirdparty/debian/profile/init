@@ -23,8 +23,8 @@ if [ "${1:-}" = "--desktop" ]; then
         /usr/bin/dbus-uuidgen > /etc/machine-id
     fi
     export DESKTOP_SESSION=xfce XDG_CURRENT_DESKTOP=XFCE XDG_MENU_PREFIX=xfce- XDG_SESSION_TYPE=x11
-    # Ordinary file MAP_SHARED writes are not provided by Alter. Keep GSettings
-    # persistent without starting a dconf writer that requires that contract.
+    # Keep the existing keyfile settings. Ext2 still restricts resizing
+    # mapped files, so do not depend on dconf's shared memory behavior.
     export GSETTINGS_BACKEND=keyfile
     # Reduce the number of database files opened during GL initialization.
     # Keep Mesa's size-limited disk cache and respect explicit overrides.

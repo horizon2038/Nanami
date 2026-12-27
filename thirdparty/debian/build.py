@@ -33,6 +33,7 @@ VENUS_ICD = "usr/share/vulkan/icd.d/virtio_icd.json"
 PRIVATE_ICD = "usr/lib/nanami/venus/icd.json"
 PRIVATE_LIBRARY = "usr/lib/nanami/venus/libvulkan_virtio.so"
 DRI3_DRIVER = "usr/lib/nanami/dri3/drivers/modesetting_drv.so"
+ZINK_GLX_PROFILE = "usr/share/drirc.d/98-nanami-zink.conf"
 MAX_UNPACKED = 3 * 1024 ** 3
 DOCKER_IMAGE = "debian:trixie-slim"
 DOCKER_SETUP = """\
@@ -377,6 +378,15 @@ def assemble(archive, output, shared_linux=None, graphics=False, venus_build=Non
             relative = entry.relative_to(HERE / "profile")
             if relative.as_posix() == XFDESKTOP_PROFILE and not needs_wallpaper_default(entries):
                 continue
+            if relative.as_posix() == ZINK_GLX_PROFILE:
+                # Mesa 25.0.7 advertises OML for Zink's drisw path without
+                # a getDrawableMSC callback. Other builds keep their defaults.
+                if not graphics or not any(
+                    name.startswith("usr/lib/x86_64-linux-gnu/libgallium-25.0.7-")
+                    and name.endswith(".so") and member.isfile()
+                    for name, member in entries.items()
+                ):
+                    continue
             destination = root / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(entry, destination)

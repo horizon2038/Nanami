@@ -1678,14 +1678,16 @@ browser=$!
 ./chromium-interactive && wait "$browser"
 ```
 
-Debian Chromium 156.0.8078.159 passed this check on four KVM vCPUs at
-1920×1080 with VirtIO Venus. Check for `Gpu Cache Creation failed` in
+Debian Chromium 156.0.8078.159 passed this check twice in one session
+with the same profile on four KVM vCPUs at 1920×1080 with VirtIO Venus.
+Check for `Gpu Cache Creation failed` in
 the log as well. The block cache keeps an 8 KiB header mapped while
 extending the file, as exercised by `shared-file-resize.c`. With ext2
-growth enabled this error disappeared in a fresh profile. Missing system
-D-Bus, udev, OOM score adjustment and GLX sync support still produced
-warnings. This page test does not establish sandbox support, profile
-persistence or GPU acceleration for every layer.
+growth enabled this error disappeared in a fresh profile. On Mesa 25.0.7,
+also check that `glXGetSyncValuesOML failed` does not recur with the
+Zink profile. Missing system D-Bus, udev and OOM score adjustment still
+produced warnings. This page test does not establish sandbox support,
+profile persistence or GPU acceleration for every layer.
 
 ## time(2), clock_nanosleep and ncurses regression (2026-10-15)
 

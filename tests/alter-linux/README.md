@@ -1752,6 +1752,14 @@ queries and affinity changes outside the measured interval. Require
 91 paired samples, 13 `last-cpu` lines and `FUTEX-WAKE-PASS`. The
 diagnostic counters add work inside the loop. Compare like builds.
 
+Build `futex-wake-mask.c` with the same flags and run it separately on
+one and four CPUs. The test alternates private waits and shared waits
+through two virtual addresses of one memfd. It tries every bit of the
+32-bit mask, including a wake that found no waiter before registration.
+Wakes on the other scope, offset and disjoint masks must select zero
+waiters. The final wait must time out even during repeated unmatched
+wakes. Expect `FUTEX-WAKE-MASK-PASS` before the 20-second watchdog.
+
 ## Thread CPU clock
 
 Build `thread-clock.c` with `cc -O2 -Wall -Wextra -Werror -pthread`.

@@ -1788,27 +1788,44 @@ title and purple SVG. It then asks the window manager client to close.
 The display must be unobstructed and large enough for the whole window.
 Check both `CHROMIUM-INTERACTIVE-PASS` and the browser's exit status.
 
-The current Debian profile runs as root. Stock Chromium refuses a normal
-root launch. For the root-only compatibility test, use a fresh VM with
+The current Debian profile runs as root. To check Chromium's own
+startup policy, run the following in a fresh disposable guest.
+
+```sh
+id
+chromium --user-data-dir=/tmp/check-plain --no-first-run \
+    --disable-background-networking --host-resolver-rules='MAP * ~NOTFOUND' about:blank
+echo "$?"
+```
+
+On Debian 13, Chromium 156.0.8078.159 reported that running as root
+without `--no-sandbox` is unsupported and returned 1. This check stops
+before the window and navigation tests. The desktop launcher and the
+browser's default flags are unchanged.
+
+For the root-only compatibility test, use a fresh VM with
 network access restricted to the trusted local fixture and no personal
 data. The following test disables Chromium's sandbox for this invocation.
 Do not use it for general browsing or put these flags in a desktop launcher.
 
 ```sh
-chromium --user-data-dir=/tmp/chromium-test --no-first-run \
-    --disable-background-networking --disable-component-update --disable-sync \
-    --disable-default-apps --no-default-browser-check --no-sandbox \
+chromium --disable-background-networking --no-sandbox \
+    --host-resolver-rules='MAP * ~NOTFOUND, EXCLUDE 10.0.2.2' \
     http://10.0.2.2:18086/latency &
 browser=$!
 ./chromium-interactive && wait "$browser"
 ```
 
-Repeat the launch, observation and clean close five times without rebooting
-or removing the profile. Debian Chromium 156.0.8078.159 passed all five
+Start with an empty default profile in the disposable guest. Repeat the
+launch, observation and clean close five times without rebooting or
+removing the profile. Debian Chromium 156.0.8078.159 passed all five
 cycles on four KVM vCPUs at 1920×1080 with VirtIO Venus. Previously the
 third launch could fail with `execve load failed` even with over 1 GiB
 free. A 129,673,080-byte library had evicted the 331,463,512-byte main
 executable, and another contiguous allocation of that size failed.
+
+On a display-only VirtIO device the default profile passed two launch,
+navigation and close cycles after the root policy check.
 
 The immutable image cache prefers to keep the most recently used main
 ELF larger than 64 MiB when a smaller source fits alongside it. For

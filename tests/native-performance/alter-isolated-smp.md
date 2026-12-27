@@ -346,6 +346,63 @@ On four vCPUs with 64 unrelated sleepers, the alternating pair took
 that required two sleeps showed little change. Alter keeps all wake
 requests on the controller.
 
+## Timer reads during a blocked handoff
+
+On x86-64 the Alter supervisor can read the continuous HPET directly.
+The two device reads still cost time in KVM. An instrumented build on
+four vCPUs measured a median of 17,484 local counter ticks to sample the
+timer and 2,660 to resume the PCB. The respective figures were 15,104
+and 186 on one vCPU. These figures summarize blocks of 512 operations
+in a separate condition variable run. The local ticks are not nanoseconds.
+
+The production comparison uses fresh snapshots at `7fcec48a` and
+`ec86aff9`. Both have the aligned futex word loads. The second
+supervisor collects at most 16 runnable transitions between samples
+of a continuous HPET. It uses counter deltas from its own fixed CPU
+to locate each transition within the measured interval. Changes in
+placement or priority, task retirement and actual CPU clock requests
+close any affected interval. All other Linux clocks and alarm operations
+retain the same timer reads.
+
+For each CPU count use three fresh boots per revision. Alternate new,
+old, old, new, new, old on four vCPUs and old, new, new, old, old, new
+on one vCPU. Interleave the two configurations after each pair. Run
+`futex-wake`, `futex-sleep` and `cond-handoff` as in the preceding
+comparison with a one-second gap between programs. Then run
+[thread-clock-bursts.c](../alter-linux/thread-clock-bursts.c) seven times.
+Report microseconds per call, pair or worker reply as indicated.
+
+| Work | 1 vCPU before | 1 vCPU after | 4 vCPUs before | 4 vCPUs after |
+| --- | ---: | ---: | ---: | ---: |
+| One caller, independent wake, no sleepers | 2.189 | 2.363 | 2.433 | 2.337 |
+| Four callers, independent wake, no sleepers | 2.270 | 2.278 | 4.809 | 4.556 |
+| Alternating turns, no sleepers | 4.967 | 4.715 | 12.728 | 12.048 |
+| Alternating turns, 64 sleepers | 5.618 | 4.889 | 12.932 | 12.973 |
+| Alternating turns, 256 sleepers | 6.954 | 6.482 | 11.185 | 10.355 |
+| Two sleeps per round trip, no other sleepers | 122.399 | 24.227 | 139.146 | 64.364 |
+| Two sleeps per round trip, 64 other sleepers | 108.516 | 25.143 | 142.591 | 66.088 |
+| Two sleeps per round trip, 256 other sleepers | 111.542 | 29.318 | 147.028 | 68.547 |
+| Broadcast, 1 worker | 98.544 | 20.675 | 63.561 | 30.573 |
+| Broadcast, 4 workers | 102.325 | 17.398 | 62.334 | 25.027 |
+| Broadcast, 16 workers | 91.876 | 15.052 | 57.013 | 17.716 |
+
+On four vCPUs the two-sleep case without unrelated waiters took
+137.965–143.602 µs before and 63.866–66.025 µs after. All configurations
+still recorded 128 blocked waits for 64 pairs. The 16-worker broadcast
+took 55.573–57.200 µs per reply before and 17.484–17.983 µs after.
+Independent wakes have no runnable transition to combine. The one-caller
+case with no sleepers on one vCPU rose 8%, from 2.167–2.192 to
+2.226–2.579 µs across the three boots.
+
+The semaphore ring also checks how virtual CPU time is distributed.
+On one vCPU its process clock advanced 213.129 ms before and 205.797 ms
+after, with wall times of 213.071 and 205.737 ms respectively. The
+longest-running worker measured 105.335 and 103.387 ms inside its work
+loops. Its virtual thread clock advanced only 67.454 and 66.189 ms.
+The equal split applies while the previous sender is still runnable,
+even when the receiver has already taken its turn. A stable total does
+not imply precise per-thread timing.
+
 ## Reproduction
 
 The host was a four-core Intel N150 without SMT running Linux

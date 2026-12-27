@@ -818,13 +818,18 @@ park/resume path with `nanosleep`. Known clocks without a sleep backend return
 Successful waits leave `remain` untouched. Signal interruption and clock-setting
 semantics remain bounded by the existing signal/clock implementation.
 
-Futex `WAIT`, `WAKE`, `WAIT_BITSET` and `WAKE_BITSET` use real parked waiters,
-bitsets and deadlines. Private keys identify the address space, while shared
-memfd keys identify the backing object plus offset, not an alias VA. Exit clears
-child TIDs and wakes joiners. Robust-list cleanup atomically sets `OWNER_DIED`
-only for locks held by the exiting TID and wakes their waiters. PI/requeue
-operations remain unsupported; relative timed waits interrupted by a signal
-return `EINTR` (no `restart_syscall` restart block).
+Futex `WAIT`, `WAKE`, `WAIT_BITSET` and `WAKE_BITSET` use parked waiters,
+bitsets and deadlines. Private keys combine the address space and address.
+An unflagged wait on an anonymous page uses a separate queue even at the
+same address. Shared memfd keys identify the backing object and byte offset
+across aliases. The original `futex` syscall treats the wake count as a signed
+32-bit integer. A nonpositive count wakes one matching waiter if present.
+See the [wake tests](../../../../../tests/alter-linux/README.md#private-futex-wakeups).
+
+Exit clears child TIDs and wakes joiners. Robust-list cleanup atomically sets
+`OWNER_DIED` only for locks held by the exiting TID and wakes their waiters.
+PI and requeue operations remain unsupported. Relative timed waits interrupted
+by a signal return `EINTR` without a `restart_syscall` restart block.
 
 Thread groups share process-directed pending signals and interval timers.
 `tgkill` targets an individual task; signalfd can consume eligible thread-local

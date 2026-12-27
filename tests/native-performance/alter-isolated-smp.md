@@ -167,6 +167,65 @@ medians were 5.605 / 5.360 / 5.419 and 6.634 / 4.918 / 6.592 ms.
 The second group varied more and the median rose by 22%. The sparse
 test ran last, after all three dense patterns.
 
+## First reads and writes in the same reservation
+
+The reader at `ac6e50df` keeps positions in up to four disjoint regions
+of a new anonymous reservation. A thread reading the first page of a
+later 2 MiB leaf can leave earlier leaves available for its peers. The
+second adjacent read can then request the remaining zero pages in that
+leaf together. Alpha still checks for existing backing. Skipped pages
+within the same leaf use ordinary faults, which limits the benefit for
+backward traversal.
+
+This separate run used four pinned vCPUs. A is `dbf5df6d`, B is
+`e07b3f46` with the writer change, and C is `ac6e50df` with both changes.
+The nine fresh boots ran in order B C A, C A B, A B C. All times are
+group medians in milliseconds. Each worker used its own 2 MiB slice.
+
+| First access | A | B | C |
+| --- | ---: | ---: | ---: |
+| Four writers, every 16th page before any dense run | 4.163 | 4.151 | 4.098 |
+| One reader, sequential | 0.621 | 0.524 | 0.541 |
+| Four readers, sequential | 52.342 | 51.881 | 2.267 |
+| Four readers, two in reverse | 72.254 | 71.476 | 29.631 |
+| Four readers, every 16th page | 5.096 | 5.282 | 4.715 |
+| One writer, sequential | 1.308 | 1.224 | 1.257 |
+| Four writers, sequential | 53.544 | 5.624 | 5.660 |
+| Four writers, two in reverse | 50.808 | 5.602 | 5.537 |
+| Four writers, every 16th page after dense runs | 4.977 | 4.946 | 4.989 |
+
+For four sequential readers the boot medians were 52.342 / 52.087 /
+52.814 ms on A, 51.692 / 52.882 / 51.881 ms on B and 2.198 / 2.293 /
+2.267 ms on C. The 23.09× ratio from A to C applies to first reads of
+untouched pages. The mixed direction ratio was 2.44×. This series did
+not reproduce the 22% increase for sparse writes in the earlier run.
+Keep the two series separate because workload order changed.
+
+On the host, build both variants from the same source at `ac6e50df`.
+
+```sh
+flags="-O2 -std=gnu11 -Wall -Wextra -Werror -no-pie -pthread -static"
+gcc $flags anonymous-parallel.c -o writes
+gcc $flags -DREAD_FIRST anonymous-parallel.c -o reads
+```
+
+Copy the binaries to the guest and run them in this order in each fresh
+console.
+
+```sh
+set -e
+for round in 1 2 3; do ./writes --sparse; done
+sleep 1
+./reads
+sleep 1
+./writes
+```
+
+Require five `ANONYMOUS-PARALLEL-PASS` markers. Each case times the
+barriers and accesses for nine trials after a warmup. Mapping, checking
+the data and unmapping are outside the timer. For the first row use
+the median of the three sparse-only results within each boot.
+
 ## Reproduction
 
 The host was a four-core Intel N150 without SMT running Linux

@@ -250,6 +250,33 @@ The two modes use the same barriers, access order and page checks.
 The read variant checks that pages are initially zero and that the
 first write to a shared zero page stays private.
 
+The previous policy at `ead06833` kept read positions only for the
+latest reservation. At `32e4cc0a`, four positions can survive inserts
+and unmaps outside their original reservations. A change to any part
+of a reservation, even a page the reader has passed, retires all its
+positions. The table also expires on protection changes.
+
+Each row gives milliseconds for four workers together. Both series
+used three fresh boots per revision, in order A B B A B A
+on four vCPUs, then B A A B A B on one. A is the previous policy.
+The host CPU masks matched before and after each run.
+
+| First access | 1 vCPU before → after | 4 vCPUs before → after |
+| --- | ---: | ---: |
+| Separate, four readers forward | 20.506 → 1.720 | 52.793 → 2.079 |
+| Separate, two readers in reverse | 27.171 → 15.239 | 72.241 → 29.868 |
+| Separate, four readers every 16th page | 1.731 → 1.465 | 4.963 → 4.621 |
+| One mapping, four readers forward | 1.302 → 1.285 | 1.953 → 1.888 |
+| One mapping, two readers in reverse | 13.886 → 13.981 | 29.244 → 29.505 |
+| Separate, four writers forward | 3.845 → 3.946 | 5.527 → 5.449 |
+| Separate, two writers in reverse | 3.989 → 3.985 | 5.396 → 5.446 |
+| Separate, four writers every 16th page | 2.175 → 1.978 | 4.801 → 4.721 |
+
+On four vCPUs, four forward readers using separate reservations took
+52.127 / 52.793 / 53.556 ms before and 2.075 / 2.079 / 2.328 ms after.
+The 25.40× ratio measures the speedup for these first reads of untouched
+pages. Readers of the same mapping could already batch adjacent faults. Reverse readers still faulted on most pages.
+
 ## Futex wakes and two-thread handoffs
 
 [futex-wake.c](../alter-linux/futex-wake.c) leaves up to 256 threads

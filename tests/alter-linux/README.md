@@ -1794,6 +1794,22 @@ two operations with `EACCES` and allows a different wake count. Both
 peers must observe the new policy on the very next call. Require
 `RECEIVER-SYNC-PASS` on one and four CPUs.
 
+### Pthread broadcast and reply
+
+Build `cond-handoff.c` with the same flags as `futex-wake.c`.
+The producer broadcasts a new sequence number under a mutex. Each worker
+must acknowledge that number exactly once before the producer can advance.
+The last worker signals a second condition variable. Every participant
+checks its predicate again after waking.
+
+Run the test on one and four CPUs. For each of 1, 4 and 16 workers,
+it warms up twice and times seven trials with 512 replies apiece.
+Worker creation and teardown are outside the measured interval.
+Check for 21 sample lines and `COND-HANDOFF-PASS` within 60 seconds.
+Divide `ns` by `replies` for the amortized cost per reply. The time
+includes mutex contention and scheduling. The number of underlying
+futex calls can differ between runs.
+
 ### Aligned word access
 
 Build `futex-word.c` with the same flags. Run it on a single NUMA node

@@ -32,6 +32,17 @@ class BootRecords(unittest.TestCase):
         self.assertFalse(display_ready(mixed.replace("play", "[shell] play"), "virtual"))
         self.assertFalse(display_ready(mixed.replace("virtual", "virtual2"), "virtual"))
 
+    def test_io_quantum_suffix_inside_display_kind(self):
+        mixed = ("[               alter] file-window-bytes=2097152 io-quantum=65um=65536\n"
+                 "[              honoka] display transactions ready 5k3i6n\nd\n=virtual\n")
+        self.assertTrue(display_ready(mixed, "virtual"))
+        self.assertFalse(display_ready(mixed, "framebuffer"))
+        self.assertFalse(display_ready(mixed[:-1], "virtual"))
+        self.assertFalse(display_ready(mixed.replace("3i", "3"), "virtual"))
+        self.assertFalse(display_ready(mixed.replace("3i", "3i\n[other]"), "virtual"))
+        self.assertFalse(display_ready(mixed.replace("3i", "3i error "), "virtual"))
+        self.assertFalse(display_ready(mixed.replace("=virtual", "=framebuffer\n=virtual"), "virtual"))
+
     def test_registration_during_another_cpu_load(self):
         # AArch64 can interleave the two tags and the registration itself.
         mixed = "".join(a + b for a, b in zip_longest(

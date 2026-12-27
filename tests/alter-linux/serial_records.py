@@ -58,10 +58,17 @@ def boot_record(text, record, *, intact_tail=None):
 
 
 def display_ready(text, kind):
-    """Honoka can report its transaction backend while the shell logs font setup."""
+    """Recognize Honoka's selected backend during concurrent service startup."""
     for tag, verb in (("honoka", "ready"), ("honoka.perf", "presented")):
         tail = f" transactions {verb} kind={kind}"
         if boot_record(text, f"[{tag}] display{tail}", intact_tail=tail):
+            return True
+        # A preceding writer can finish its decimal value inside " kind=",
+        # leaving no second tag in this burst. Require the exact Honoka
+        # prefix and backend, including the newline after the value.
+        key = r"[0-9\r\n]{0,20}".join(" kind=")
+        prefix = rf"\[ *{re.escape(tag)}\] display transactions {verb}"
+        if re.search(prefix + key + re.escape(kind) + r"\r?\n", text):
             return True
     return False
 

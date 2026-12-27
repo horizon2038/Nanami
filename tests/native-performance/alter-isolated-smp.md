@@ -226,6 +226,56 @@ barriers and accesses for nine trials after a warmup. Mapping, checking
 the data and unmapping are outside the timer. For the first row use
 the median of the three sparse-only results within each boot.
 
+## Futex wakes and two-thread handoffs
+
+[futex-wake.c](../alter-linux/futex-wake.c) leaves up to 256 threads
+blocked on one private word. With one or four callers, each thread
+issues 1,024 wakes on another word and requires every return value to
+be zero. The handoff rows use two threads and time 256 round trips.
+Either thread can see the changed word before it tries to sleep. The
+program checks every call and finally releases exactly 256 sleepers.
+
+The table gives microseconds per wake across all callers or per round
+trip between the two threads. It includes both trial barriers. Each
+boot ran two warmups and seven measured trials for every row. The
+[build and run instructions](../alter-linux/README.md#private-futex-wakeups)
+use a fresh Debian console. All three images shared the same Debian
+manifest, Mesa driver and kernel.
+
+* A is `5b462ee0`.
+* B is an intermediate build with only the timer change. A park or
+  wake that leaves all deadlines unchanged skips the scan for the
+  next alarm. A timed wait can expire on a different key, even during
+  a zero-count wake.
+* C is `0897b1ae`. The completion pass also skips unrelated untimed
+  sleepers up to the first match, pending result or timed wait.
+
+The four-vCPU order was B C A, C A B, A B C. The one-vCPU order was
+C A, A C, A C.
+
+| Sleepers | Work per interval | 1 vCPU A | 1 vCPU C | 4 vCPUs A | 4 vCPUs B | 4 vCPUs C |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 0 | One caller | 2.697 | 2.237 | 2.743 | 2.367 | 2.512 |
+| 0 | Four callers | 2.729 | 2.313 | 4.534 | 4.672 | 4.638 |
+| 0 | Round trip | 5.688 | 4.982 | 13.092 | 12.695 | 13.000 |
+| 64 | One caller | 4.752 | 2.600 | 10.922 | 9.767 | 8.546 |
+| 64 | Four callers | 4.830 | 2.701 | 5.144 | 4.306 | 4.524 |
+| 64 | Round trip | 10.014 | 5.641 | 9.998 | 14.687 | 13.366 |
+| 256 | One caller | 10.387 | 3.782 | 16.927 | 14.463 | 9.834 |
+| 256 | Four callers | 10.466 | 3.794 | 8.684 | 6.311 | 5.013 |
+| 256 | Round trip | 21.839 | 7.946 | 17.931 | 12.644 | 10.013 |
+
+On four vCPUs with 256 sleepers and four callers, the three per-boot
+medians went from 11.526 / 8.684 / 8.652 to 5.050 / 5.013 / 4.990 µs
+per wake. Without sleepers the same test varied from 4.633 to 7.436 µs
+on C. A shorter completion pass helps most when many unrelated tasks
+are blocked. The selection pass still checks their keys.
+
+At 64 sleepers, four-vCPU round trips took longer in all three C boots
+than in any A boot. This also occurred with B alone. The same workload
+improved on one vCPU. The number of round trips is fixed, but the number
+of calls that actually block depends on when the other thread runs.
+
 ## Reproduction
 
 The host was a four-core Intel N150 without SMT running Linux

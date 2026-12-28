@@ -344,3 +344,59 @@ the KVM median falls by at least 5% and TCG stays flat or gets slower,
 the table flags that row for review using the unrounded medians. Check
 the size of the TCG change, other intervals, maxima and application
 output before accepting a change.
+
+### Measuring another process during input
+
+Use [wake-gaps.c](../alter-linux/wake-gaps.c) to time a separate
+process during the normal X11 checks. It runs the given command,
+samples the monotonic clock after a 3 ms sleep and checks for exit
+with `waitpid(WNOHANG)`. It prints a summary on standard error and
+preserves the command's exit code. There is no latency pass threshold.
+
+Build with the same Debian toolchain as the observer. Serve the local
+test page, then run the second command from the Xfce terminal.
+
+```sh
+cc -std=c11 -O2 -Wall -Wextra -Werror tests/alter-linux/wake-gaps.c -o wake-gaps
+./wake-gaps ./surf-interactive http://10.0.2.2:18086/interactive --repeat-input
+```
+
+The interval includes scheduling, the previous child status check and
+the sleep. The sum over 50 ms counts the entire duration of each such
+interval. The observer itself waits for X11 titles and colors. Its
+input column is the median time across twelve rounds of typing, in
+milliseconds, including the observer's own checks. Use nearest-rank
+p50 and p99 on the raw intervals within a boot.
+
+These six boots used 4 GiB of RAM and four KVM vCPUs, one per host
+core on an Intel N150, with Debian trixie, UID 1000, 1920×1080 Xfce,
+Surf 2.1+git20250419-1 and WebKitGTK 2.54.5. A used the synchronous
+VirtIO Venus service and client at `242523b3`. B used the release
+events and supervisor queues at `f0207737`. Both used Intel ANV on
+the same host, the same A9N kernel, observer and monitor binaries
+and the same local HTTP server. Use a fresh guest for each row.
+Verify the vCPU affinity masks before and after the run.
+
+All times are in ms. The two count columns are the number of samples
+and the number of intervals over 50 ms. Use the median of the three
+values in each column for each build.
+
+| Build | Elapsed | Samples | p50 | p99 | Max | Over 50 | Sum over 50 | First paint | Input | Navigation |
+| :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| B | 17878 | 3197 | 3.80 | 33.46 | 82.68 | 17 | 1038 | 4001 | 804 | 1186 |
+| A | 27833 | 3086 | 4.03 | 118.65 | 150.47 | 89 | 10272 | 4172 | 1559 | 1659 |
+| A | 27669 | 3048 | 4.04 | 119.45 | 153.51 | 88 | 10177 | 4420 | 1512 | 1585 |
+| B | 17730 | 3096 | 3.82 | 37.67 | 95.81 | 16 | 1021 | 4227 | 838 | 1283 |
+| A | 26424 | 2947 | 3.95 | 121.58 | 208.67 | 86 | 9907 | 3865 | 1442 | 1616 |
+| B | 17528 | 3144 | 3.77 | 36.56 | 95.90 | 23 | 1491 | 4168 | 799 | 1189 |
+| median A | 27669 | 3048 | 4.03 | 119.45 | 153.51 | 88 | 10177 | 4172 | 1512 | 1616 |
+| median B | 17730 | 3144 | 3.80 | 36.56 | 95.81 | 17 | 1038 | 4168 | 804 | 1189 |
+
+All six boots passed the 18 paint checks. The HTTP server recorded each
+of the twelve rounds once and in order on every boot. The median p99
+interval fell from 119.45 to 36.56 ms. The median duration of an input round
+fell from 1512 to 804 ms. This includes the six keystrokes and waiting for
+the page to acknowledge and paint that round. The monitor saw intervals
+over 50 ms on both builds. These results do not measure physical input
+or display latency. See the [GPU release comparison](../../docs/gpu-surf.md#keeping-linux-responsive-during-a-venus-unmap)
+for the separate page redraw test and the protocol used in B.

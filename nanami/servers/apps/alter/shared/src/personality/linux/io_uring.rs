@@ -1,7 +1,7 @@
 //! A bounded, enter-driven io_uring backend. SQ/CQ pages are real shared RAM;
 //! unsupported worker/resource-registration features are not advertised.
 use super::*;
-use crate::state::poll_objects::{IoUring, MemoryFile, Object};
+use crate::state::poll_objects::{IoUring, Object};
 use crate::state::readiness::{PollFd, ReadinessWait, READY_OBJECT};
 use alloc::{
     collections::VecDeque,
@@ -39,37 +39,6 @@ fn ring_id(runtime: &Runtime, pid: Word, fd: Word) -> Result<Word, i32> {
     }
     object(runtime, file.resource)?;
     Ok(file.resource)
-}
-
-fn allocate_memory(runtime: &mut Runtime, bytes: Word) -> Result<Word, i32> {
-    let id = runtime
-        .poll_objects
-        .insert(Object::Memory(MemoryFile {
-            sysv: None,
-            backing: None,
-            anonymous: true,
-            retirement_uncertain: false,
-            pages: Default::default(),
-            resident: Default::default(),
-            size: bytes,
-            offset: 0,
-            status_flags: 0,
-            seals: 0,
-            maps: Vec::new(),
-        }))
-        .ok_or(ENOMEM)?;
-    for index in 0..bytes.div_ceil(LINUX_PAGE_SIZE) {
-        match memfd::page(runtime, id, index) {
-            Ok(address) => unsafe {
-                core::ptr::write_bytes(address as *mut u8, 0, LINUX_PAGE_SIZE);
-            },
-            Err(errno) => {
-                memfd::collect(runtime, id);
-                return Err(errno);
-            }
-        }
-    }
-    Ok(id)
 }
 
 fn pointer(runtime: &mut Runtime, memory: Word, offset: Word) -> Result<Word, i32> {
@@ -118,8 +87,8 @@ pub(super) fn setup(
     let cq_offset = align_up_word(SQ_ARRAY + if array { entries as Word * 4 } else { 0 }, 64);
     let ring_bytes = align_up_word(cq_offset + cq_entries as Word * 16, LINUX_PAGE_SIZE);
     let sqe_bytes = align_up_word(entries as Word * 64, LINUX_PAGE_SIZE);
-    let memory = allocate_memory(runtime, ring_bytes)?;
-    let sqes = match allocate_memory(runtime, sqe_bytes) {
+    let memory = memfd::allocate_ring(runtime, ring_bytes)?;
+    let sqes = match memfd::allocate_ring(runtime, sqe_bytes) {
         Ok(id) => id,
         Err(errno) => {
             memfd::collect(runtime, memory);
@@ -210,21 +179,7 @@ pub(super) fn map(
     if bytes > limit {
         return Err(EINVAL);
     }
-    memfd::map(
-        runtime,
-        pid,
-        address,
-        bytes,
-        prot,
-        flags,
-        LinuxFile {
-            kind: LinuxFileKind::MemoryFile,
-            posix_fd: id,
-            resource: id,
-            ..LinuxFile::EMPTY
-        },
-        0,
-    )
+    memfd::map_ring(runtime, pid, address, bytes, prot, flags, id)
 }
 
 fn flush(runtime: &mut Runtime, id: Word) -> Result<(), i32> {

@@ -1565,6 +1565,65 @@ fn forget_vm(runtime: &mut Runtime, pid: Word, replaced: bool) {
     }
 }
 
+// Anonymous pages for kernel-style shared rings. The owner pins the
+// memory ID until teardown. VM aliases can outlive the owner.
+pub(super) fn allocate_ring(runtime: &mut Runtime, bytes: Word) -> Result<Word, i32> {
+    let id = runtime
+        .poll_objects
+        .insert(Object::Memory(MemoryFile {
+            sysv: None,
+            backing: None,
+            anonymous: true,
+            retirement_uncertain: false,
+            pages: Default::default(),
+            resident: Default::default(),
+            size: bytes,
+            offset: 0,
+            status_flags: 0,
+            seals: 0,
+            maps: Vec::new(),
+        }))
+        .ok_or(ENOMEM)?;
+    for index in 0..bytes.div_ceil(LINUX_PAGE_SIZE) {
+        match page(runtime, id, index) {
+            Ok(address) => unsafe {
+                core::ptr::write_bytes(address as *mut u8, 0, LINUX_PAGE_SIZE);
+            },
+            Err(errno) => {
+                collect(runtime, id);
+                return Err(errno);
+            }
+        }
+    }
+    Ok(id)
+}
+
+pub(super) fn map_ring(
+    runtime: &mut Runtime,
+    pid: Word,
+    address: Word,
+    bytes: Word,
+    prot: Word,
+    flags: Word,
+    id: Word,
+) -> Result<Word, i32> {
+    map(
+        runtime,
+        pid,
+        address,
+        bytes,
+        prot,
+        flags,
+        LinuxFile {
+            kind: LinuxFileKind::MemoryFile,
+            posix_fd: id,
+            resource: id,
+            ..LinuxFile::EMPTY
+        },
+        0,
+    )
+}
+
 pub(super) fn map_anonymous(
     runtime: &mut Runtime,
     pid: Word,

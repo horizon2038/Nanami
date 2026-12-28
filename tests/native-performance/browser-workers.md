@@ -68,6 +68,40 @@ within-browser speedup includes both effects. These percentages
 describe this computation on this host. They do not predict the time
 to load or render a website.
 
+## Immediately after launch
+
+Open `/parallel` with no fragment. This starts as soon as the page loads,
+runs two warmup pairs and adds a row after each measured pair. Layout
+and paint can overlap the next pair. Run the same CPU and display
+combinations as above. The A boots came first in the order A4, A1, A1,
+A4, A4, A1 per display mode, followed by three B4 boots per mode.
+The original version of the page omitted the `mode` field from the
+report. Both versions use the same diffusion and measurement functions.
+
+| Display | Browser | vCPUs | Alpha | 1 worker | 4 workers | Speedup | 4-worker median by boot |
+| --- | --- | ---: | :---: | ---: | ---: | ---: | --- |
+| VirtIO | Chromium | 1 | A | 187.4 | 180.8 | 1.04× | 177.4, 183.3, 180.8 |
+| VirtIO | Chromium | 4 | A | 155.8 | 92.8 | 1.68× | 95.2, 92.8, 88.6 |
+| VirtIO | Chromium | 4 | B | 140.8 | 59.2 | 2.38× | 66.3, 59.2, 56.7 |
+| VirtIO | Surf | 1 | A | 110.0 | 121.0 | 0.91× | 197.0, 121.0, 112.0 |
+| VirtIO | Surf | 4 | A | 85.0 | 51.0 | 1.67× | 53.0, 51.0, 48.0 |
+| VirtIO | Surf | 4 | B | 96.0 | 37.0 | 2.59× | 41.0, 37.0, 36.0 |
+| Venus | Chromium | 1 | A | 166.0 | 167.0 | 0.99× | 165.8, 171.9, 167.0 |
+| Venus | Chromium | 4 | A | 161.7 | 92.0 | 1.76× | 91.7, 92.2, 92.0 |
+| Venus | Chromium | 4 | B | 151.4 | 70.3 | 2.15× | 70.3, 75.7, 59.8 |
+| Venus | Surf | 1 | A | 215.0 | 130.0 | 1.65× | 145.0, 130.0, 97.0 |
+| Venus | Surf | 4 | A | 118.0 | 95.0 | 1.24× | 95.0, 119.0, 85.0 |
+| Venus | Surf | 4 | B | 109.0 | 43.0 | 2.53× | 172.0, 43.0, 35.0 |
+
+The first four-vCPU Venus boot on B took 172 ms for Surf with four
+workers. The other two took 43 and 35 ms. Even the one-vCPU control
+reports an apparent 1.65× speedup in Surf with Venus, where all four
+workers share one CPU. The one-worker medians in that control were
+111, 215 and 237 ms. These results show how much startup noise can
+affect the ratio. Use the warm measurements above to compare worker
+placement. With the display-only device, Surf's one-worker median
+rose from 85 to 96 ms at startup on four vCPUs.
+
 ## CPU placement
 
 Open `/parallel#inspect` to retain the workers for a minute, then

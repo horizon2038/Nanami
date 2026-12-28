@@ -480,7 +480,7 @@ impl Alpha {
             if self.try_anonymous_run(request.identifier, request.arg0, base, pages)? {
                 return Ok(pages);
             }
-            // The hint was declined before mutation. Only the original fault
+            // The hint installed no guest mapping. Only the original fault
             // needs repair and it may still be a deferred fork alias.
             return self.handle_anonymous_private_fault(OsRequestEvent {
                 arg2: PAGE_SIZE, arg3: nanami_uapi::os::OS_PRIVATE_WRITE_ANONYMOUS_POPULATE, ..request

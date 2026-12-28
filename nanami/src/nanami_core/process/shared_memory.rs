@@ -177,7 +177,17 @@ impl ProcessManager {
     }
 
     pub(crate) fn retire_unmapped_pool_page(
-        &mut self, pid: usize, base: usize, free: impl FnOnce(usize) -> Result<(), CapabilityError>,
+        &mut self, pid: usize, base: usize, free: impl FnMut(usize) -> Result<(), CapabilityError>,
+    ) -> Result<bool, CapabilityError> {
+        self.retire_unmapped_pool_pages(pid, core::iter::once(base), free)
+    }
+
+    /// Check the VM once for this synchronous walk. Each address can retire
+    /// one acknowledged unmap. A successful retirement says nothing about
+    /// other references at the same VA or the rest of the range.
+    pub(crate) fn retire_unmapped_pool_pages(
+        &mut self, pid: usize, addresses: impl Iterator<Item = usize>,
+        mut free: impl FnMut(usize) -> Result<(), CapabilityError>,
     ) -> Result<bool, CapabilityError> {
         let owner = self.memory_owner_pid(pid);
         if !self.vm_users_sealed(pid) || self.entries.iter().any(|entry|
@@ -185,10 +195,14 @@ impl ProcessManager {
         {
             return Ok(false);
         }
-        let Some(slot) = self.physical_allocations.retire_unmapped_page(owner, base, free)?
-            else { return Ok(false); };
-        self.recycle_private_frame_slots(pid, slot, 1);
-        Ok(true)
+        let mut retired = false;
+        for va in addresses {
+            if let Some(slot) = self.physical_allocations.retire_unmapped_page(owner, va, &mut free)? {
+                self.recycle_private_frame_slot(pid, slot);
+                retired = true;
+            }
+        }
+        Ok(retired)
     }
 
     /// Avoid walking the deferred list while the cursor or an existing

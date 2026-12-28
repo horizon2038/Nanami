@@ -6,12 +6,18 @@ impl Alpha {
     /// retained by failed constructions even if the VM has no recorded frame.
     pub(super) fn fresh_memory_range(&self, pid: Word, base: Word, end: Word)
         -> Result<bool, CapabilityError> {
+        Ok(self.unmapped_memory_range(pid, base, end)?
+            && !self.processes.physical_ownership_overlaps(pid, base, end))
+    }
+
+    /// No guest backing or plan. RAM ownership must still be checked separately.
+    pub(super) fn unmapped_memory_range(&self, pid: Word, base: Word, end: Word)
+        -> Result<bool, CapabilityError> {
         let vm = self.processes.vm_space(pid).ok_or(CapabilityError::InvalidArgument)?;
         if vm.has_uncertain_mappings(base, end) { return Err(CapabilityError::Fatal); }
         Ok(!vm.has_backed_pages(base, end) && !vm.has_device_pages(base, end)
             && self.processes.shared_memory_overlapping_range(pid, base, end - base).is_none()
-            && !self.processes.lazy_mapping_overlaps(pid, base, end)
-            && !self.processes.physical_ownership_overlaps(pid, base, end))
+            && !self.processes.lazy_mapping_overlaps(pid, base, end))
     }
 
     pub(super) fn handle_memory_residency_request(&self, request: OsRequestEvent)

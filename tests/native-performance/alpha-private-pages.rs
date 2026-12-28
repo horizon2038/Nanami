@@ -5814,6 +5814,94 @@ fn empty_runs_are_zero_before_rw_publication_and_stay_inside_the_admitted_interv
 }
 
 #[test]
+fn released_private_runs_can_be_zeroed_in_one_fault_in_both_directions() {
+    let base = 0x400000;
+    for reverse in [false, true] {
+        let mut a = fresh_range_fixture();
+        for generation in 0..3 {
+            let last = base + 7 * PAGE_SIZE;
+            let request = if reverse { run_fault(2, last, base) } else { run_fault(2, base, last) };
+            // Only the fault handler can reclaim the old unmapped backing.
+            assert_eq!(a.handle_memory_residency_request(fresh_range_query(base)),
+                Ok((usize::from(generation != 0), FRESH_RANGE_REPLY)));
+            a.memory.audit_initialization_maps = true;
+            a.memory.attempted_publications.clear();
+            assert_eq!(a.handle_process_private_write(request), Ok(8));
+            assert_eq!(a.memory.attempted_publications.len(), 8);
+            for (va, _, rights, bytes) in &a.memory.attempted_publications {
+                assert!((base..base + 8 * PAGE_SIZE).contains(va));
+                assert_eq!(*rights, 3);
+                assert!(bytes.iter().all(|&b| b == 0));
+            }
+            assert_eq!(a.memory.pages.len(), 8);
+            let pages = a.processes.physical_pages_in_range(2, base, base + 8 * PAGE_SIZE);
+            assert_eq!(pages.len(), 8);
+            for p in pages { a.memory.pages.get_mut(&p.base_page).unwrap().fill(0x9d); }
+            release_range(&mut a, base, 8 * PAGE_SIZE).unwrap();
+        }
+        retire_deferred_pool_pages(&mut a, 2).unwrap();
+        assert!(a.memory.pages.is_empty());
+    }
+}
+
+#[test]
+fn anonymous_runs_never_reclaim_unconfirmed_retirement_or_live_neighbors() {
+    let base = 0x400000;
+    for active in [true, false] {
+        let mut a = fresh_range_fixture();
+        let va = base + 4 * PAGE_SIZE;
+        let page = a.memory.allocate_physical_any(PAGE_SIZE).unwrap();
+        a.processes.register_pool_allocation(2, va, 60, page, 1).unwrap();
+        if !active {
+            // Failure cleanup retains ownership without a confirmed UNMAP.
+            a.processes.defer_all_active_physical_allocations_for_pid(2);
+        }
+        assert_eq!(a.handle_process_private_write(run_fault(2, base, base + 7 * PAGE_SIZE)), Ok(1));
+        assert!(a.processes.vm_space(2).unwrap().find_frame(va).is_none());
+        assert!(a.processes.physical_ownership_overlaps(2, va, va + PAGE_SIZE));
+        assert!(a.memory.pages.get_mut(&page).unwrap().iter().all(|&b| b == 0xcc));
+        assert_eq!(a.memory.freed_pages, 0);
+    }
+}
+
+#[test]
+fn anonymous_run_after_munmap_leaves_the_other_fork_owner_intact() {
+    // Small writable mappings are copied eagerly. Exercise the shared case.
+    let (mut a, original) = readonly_private_pair(64, 3);
+    a.processes.install_process(3, 0, 203, 103, 14, 24, 0, 3,
+        0, 0, 0x100000, 0x1000000).unwrap();
+    let base = 0x400000;
+    let held = a.processes.find_active_physical_allocation_reference(2, base, 1).unwrap();
+    assert_eq!(a.processes.physical_reference_count(held), 2);
+    release_range(&mut a, base, 8 * PAGE_SIZE).unwrap();
+    assert_eq!(a.handle_process_private_write(run_fault(2, base, base + 7 * PAGE_SIZE)), Ok(8));
+    assert_eq!(a.memory.freed_pages, 0);
+    assert_eq!(a.processes.physical_reference_count(held), 1);
+    assert_eq!(transfer_bytes(&a, 1, base, original.len()), original);
+    let mut expected = original;
+    expected[..8 * PAGE_SIZE].fill(0);
+    assert_eq!(transfer_bytes(&a, 2, base, expected.len()), expected);
+}
+
+#[test]
+fn failed_run_reclamation_keeps_the_owner_and_does_not_attempt_a_scalar_map() {
+    let base = 0x400000;
+    let mut a = fresh_range_fixture();
+    assert_eq!(a.handle_process_private_write(run_fault(2, base, base + 7 * PAGE_SIZE)), Ok(8));
+    release_range(&mut a, base, 8 * PAGE_SIZE).unwrap();
+    let before = a.processes.deferred_physical_allocations_for_pid(2).collect::<Vec<_>>();
+    assert_eq!(before.len(), 8);
+    a.memory.fail_free = true;
+    assert_eq!(a.handle_process_private_write(run_fault(2, base, base + 7 * PAGE_SIZE)),
+        Err(CapabilityError::Fatal));
+    assert!(a.processes.deferred_physical_allocations_for_pid(2).eq(before));
+    assert!(!a.processes.vm_space(2).unwrap().has_backed_pages(base, base + 8 * PAGE_SIZE));
+    a.memory.fail_free = false;
+    retire_deferred_pool_pages(&mut a, 2).unwrap();
+    assert!(a.memory.pages.is_empty());
+}
+
+#[test]
 fn occupied_or_uncertain_neighbors_and_low_memory_only_repair_the_faulting_page() {
     for case in 0..3 {
         let mut a = fresh_range_fixture();

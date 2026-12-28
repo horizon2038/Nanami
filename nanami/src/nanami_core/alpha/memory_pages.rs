@@ -605,12 +605,22 @@ impl Alpha {
         {
             return Ok(false);
         }
-        let (occupied, _) = self.handle_memory_residency_request(OsRequestEvent {
-            identifier: caller, code: nanami_uapi::os::OS_REQUEST_PROCESS_MEMORY_RESIDENCY,
-            arg0: pid, arg1: base, arg2: pages,
-            arg3: nanami_uapi::os::OS_MEMORY_RESIDENCY_FRESH_RANGE,
-        })?;
-        if occupied != 0 { return Ok(false); }
+        // anonymous_fault_run checked both ends and bounded the run to one
+        // cluster. A repeated mmap at the same VA can still have pool pages
+        // retained for reuse after a successful munmap. A scalar fault can
+        // consume one such record, but a multi-page allocation cannot.
+        let end = base + pages * PAGE_SIZE;
+        if !self.unmapped_memory_range(pid, base, end)? { return Ok(false); }
+        if self.processes.physical_ownership_overlaps(pid, base, end) {
+            // Retire at most one acknowledged pool unmap per address. Keep
+            // active, unconfirmed and quarantined references intact. Repeat
+            // the entire proof before publishing anything, including when
+            // another retained allocation covers the same address.
+            let memory = &mut self.memory;
+            let retired = self.processes.retire_unmapped_pool_pages(pid,
+                (base..end).step_by(PAGE_SIZE), |frame| memory.free_physical(frame * PAGE_SIZE, PAGE_SIZE))?;
+            if !retired || !self.fresh_memory_range(pid, base, end)? { return Ok(false); }
+        }
         self.invalidate_process_copy_mappings(pid)?;
         self.map_process_initialized_pages_with_stack_slot(pid, Some(base), pages, None, 3, None)?;
         Ok(true)

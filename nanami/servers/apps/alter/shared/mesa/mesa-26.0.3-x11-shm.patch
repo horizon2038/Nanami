@@ -62,7 +62,22 @@
     physical_dev->wsi_device.supports_modifiers =
 --- a/src/vulkan/wsi/wsi_common.c
 +++ b/src/vulkan/wsi/wsi_common.c
-@@ -2012,7 +2012,25 @@
+@@ -1776,8 +1776,12 @@
+       }
+
+       if (wsi->sw) {
+-         wsi->WaitForFences(vk_device_to_handle(dev),
+-                            1, &swapchain->fences[image_index], true, ~0ull);
++         /* CPU readers must never see a blit whose fence failed. */
++         results[i] = wsi->WaitForFences(vk_device_to_handle(dev), 1,
++                                         &swapchain->fences[image_index],
++                                         true, UINT64_MAX);
++         if (results[i] != VK_SUCCESS)
++            continue;
+       }
+
+       const VkPresentRegionKHR *region = NULL;
+@@ -2012,7 +2016,25 @@
 
     VkMemoryRequirements reqs;
     wsi->GetBufferMemoryRequirements(chain->device, image->blit.buffer, &reqs);
@@ -88,7 +103,7 @@
 
     struct wsi_memory_allocate_info memory_wsi_info = {
        .sType = VK_STRUCTURE_TYPE_WSI_MEMORY_ALLOCATE_INFO_MESA,
-@@ -2050,7 +2068,10 @@
+@@ -2050,7 +2072,10 @@
        };
        __vk_append_struct(&buf_mem_info, &host_ptr_info);
     } else if (handle_types != 0) {
@@ -100,7 +115,7 @@
        memory_export_info = (VkExportMemoryAllocateInfo) {
           .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
           .handleTypes = handle_types,
-@@ -2470,7 +2491,9 @@
+@@ -2470,7 +2495,9 @@
  {
     VkResult result;
 

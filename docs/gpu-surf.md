@@ -290,6 +290,26 @@ A failed readback stops further submissions. The model tests inject
 the timeout, check both MSI and polling, and exercise refusal paths.
 Actual reset behavior still needs validation on the affected GPU.
 
+### Device loss during presentation
+
+The [Venus presentation patch](../nanami/servers/apps/alter/shared/mesa/mesa-26.0.3-x11-shm.patch)
+checks the result of waiting for the transfer into the CPU-readable
+image. A failed wait leaves the image contents undefined. Mesa skips
+the window update for that swapchain and records the error in its
+present result. This applies to shared memory and socket uploads alike.
+With asynchronous presentation, Venus reports the error on a subsequent
+present call. Set `VN_PERF=no_async_present` to observe the result on
+the submitting call when diagnosing device loss.
+
+To reproduce the error path in a disposable test build, substitute
+`VK_ERROR_DEVICE_LOST` for a successful CPU blit wait in
+`wsi_common_queue_present` after the real fence has completed. Count
+calls to `x11_upload_image` while running `vk-check venus-intel x11`.
+The original build uploaded 65 frames and returned success under this
+injection. With the check, both presentation modes returned `-4` and
+uploaded zero frames. This exercise leaves the GPU running and does
+not test hardware reset.
+
 ## Repeated keys during successful allocations
 
 On four KVM vCPUs at 1920×1080 with VirtIO Venus, Surf sometimes read

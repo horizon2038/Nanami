@@ -54,6 +54,22 @@ class RecipeTest(unittest.TestCase):
                 mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
             build.arguments([*self.options, "--builder", "native"])
 
+    def test_audio_disk_caches_are_separate_with_and_without_browsers(self):
+        self.cache.mkdir()
+        for browsers in (False, True):
+            options = self.options + (["--with-browsers"] if browsers else [])
+            source = build.arguments(options).rootfs_tar
+            source.write_bytes(b"original")
+            options.append("--with-audio")
+            fresh = build.arguments(options)
+            self.assertTrue(fresh.bootstrap)
+            self.assertEqual(fresh.rootfs_tar, source.with_name(source.stem + "-audio.tar"))
+            with mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+                build.arguments([*options, "--offline"])
+            fresh.rootfs_tar.touch()
+            self.assertFalse(build.arguments([*options, "--offline"]).bootstrap)
+            self.assertEqual(source.read_bytes(), b"original")
+
     def test_browser_disk_has_a_separate_archive_and_offline_cache(self):
         self.cache.mkdir()
         original = self.cache / "trixie-amd64-graphics.tar"

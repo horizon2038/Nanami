@@ -35,6 +35,26 @@ def archive(path, extra=()):
 
 
 class DebianBuild(unittest.TestCase):
+    def test_audio_tools_are_optional_and_checked_in_reused_archives(self):
+        for audio in (False, True):
+            for browsers in (False, True):
+                for command in (build.bootstrap_command("-", build.DEFAULT_MIRROR, audio=audio, browsers=browsers),
+                                build.docker_bootstrap_command(build.DEFAULT_MIRROR, audio=audio, browsers=browsers)):
+                    packages, = [arg.removeprefix("--include=").split(",") for arg in command if arg.startswith("--include=")]
+                    self.assertEqual("alsa-utils" in packages, audio)
+                    self.assertEqual("chromium" in packages, browsers)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive(root / "base.tar")
+            with self.assertRaisesRegex(ValueError, "usr/bin/aplay"):
+                build.assemble(root / "base.tar", root / "missing", audio=True)
+            self.assertFalse((root / "missing").exists())
+            archive(root / "audio.tar", [("usr/bin/aplay", b"test", None)])
+            build.main(["--with-audio", "--offline", "--no-shared-linux",
+                        "--rootfs-tar", str(root / "audio.tar"), "--output", str(root / "result")])
+            manifest = json.loads((root / "result/manifest.json").read_text())
+            self.assertIn("alsa-utils", manifest["bootstrap_include"])
+
     def test_check_command_propagates_failure_through_the_report_pipe(self):
         # Exercise only the shell command's error handling and options.
         with tempfile.TemporaryDirectory() as tmp:

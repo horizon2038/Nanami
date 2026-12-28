@@ -100,6 +100,9 @@ impl AsRef<super::syncobj::Snapshot> for DisplayCommit {
 }
 
 pub enum SyncWait {
+    // A full queue has accepted no command or fence. Wait for the
+    // outstanding device unmap before asking a blocking caller to retry.
+    RenderQueueFull,
     // The dispatcher may be waiting before the launcher attaches.
     // Never let a reused file descriptor redirect the pending receive.
     NativeReceive {

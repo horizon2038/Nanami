@@ -325,6 +325,20 @@ mod memfd {
         runtime.backing.remove(&id);
     }
 }
+// The KMS fixture has no render service. Check the handoff from GEM_CLOSE
+// here. The shared service queue runs in linux-virtgpu.rs.
+mod virtgpu {
+    pub mod driver {
+        use super::super::{memfd, poll_objects::Object, Runtime, Word};
+
+        pub(in super::super) fn collect_buffer(runtime: &mut Runtime, id: Word, memory: Word) {
+            let Some(Object::Drm(node)) = runtime.poll_objects.get(id) else { panic!() };
+            assert!(node.render.is_some());
+            assert!(!node.buffers.values().any(|buffer| buffer.view.memory == memory));
+            memfd::collect(runtime, memory);
+        }
+    }
+}
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/drm.rs"]
 mod drm;
 fn ioctl(
@@ -393,6 +407,23 @@ fn headless_render_discovery_does_not_grant_display_access() {
     assert_eq!(&name, b"virtio_gpu");
     assert_eq!(ioctl(&mut r, render, 0xa0, &mut [0; 64]), Err(EACCES));
     assert_eq!(ioctl(&mut r, render, 0xa2, &mut [0; 104]), Err(EACCES));
+}
+#[test]
+fn gem_close_removes_the_handle_before_releasing_the_backing() {
+    let mut r = runtime();
+    let file = open(&mut r);
+    let (handle, _, _) = buffer(&mut r, file);
+    let node = r.poll_objects.drm_mut(file.resource).unwrap();
+    let memory = node.buffers[&handle].view.memory;
+    node.render = Some(Box::new(poll_objects::virtgpu::Render {
+        broker: Default::default(), driver: None, context: 0, rings: 0,
+        resources: Default::default(), lost: Default::default(),
+    }));
+    let mut close = [0; 8];
+    put(&mut close, 0, handle);
+    assert_eq!(ioctl(&mut r, file, 0x09, &mut close), Ok(0));
+    assert!(r.poll_objects.get(memory).is_none());
+    assert_eq!(ioctl(&mut r, file, 0x09, &mut close), Err(ENOENT));
 }
 fn buffer(runtime: &mut Runtime, file: LinuxFile) -> (u32, u32, usize) {
     let mut data = [0; 32];

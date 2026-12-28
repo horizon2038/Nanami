@@ -556,7 +556,7 @@ fn reached(point: &mut WaitPoint, available: bool) -> bool {
 // even if the corresponding handle is destroyed or reset before WAIT_ALL.
 fn completion(pending: &mut SyncWait) -> Option<Option<(Word, u32)>> {
     match pending {
-        SyncWait::NativeReceive { .. } | SyncWait::Commit(_) => None, // handled directly by retry
+        SyncWait::NativeReceive { .. } | SyncWait::Commit(_) | SyncWait::RenderQueueFull => None,
         SyncWait::Buffer(snapshot) => snapshot.target().get().map(|_| None),
         SyncWait::Points {
             points,
@@ -668,6 +668,15 @@ pub(super) fn receive_native(
     park(r, pid, context, pending, Some(deadline))
 }
 
+pub(super) fn wait_for_unmap(
+    r: &mut Runtime,
+    pid: Word,
+    context: LinuxSyscallContext,
+    deadline: Word,
+) -> Result<Option<Word>, i32> {
+    park(r, pid, context, SyncWait::RenderQueueFull, Some(deadline))
+}
+
 pub(super) fn native_receiver(r: &Runtime, slot: usize) -> bool {
     matches!(r.readiness_waiters.drm_sync.get(&slot), Some(SyncWait::NativeReceive { .. }))
 }
@@ -727,6 +736,13 @@ pub(super) fn retry(
         };
     }
     let pending = r.readiness_waiters.drm_sync.get_mut(&slot).ok_or(EINVAL)?;
+    // A notification may already have started another unmap. Do not
+    // extend this wait or replay the original ioctl on changed inputs.
+    if matches!(pending, SyncWait::RenderQueueFull)
+        && deadline != r.poll_objects.render_release_deadline
+    {
+        return Err(EAGAIN);
+    }
     if let SyncWait::NativeReceive { broker, output } = pending {
         let broker = broker.upgrade().ok_or(EIO)?;
         let output = *output;
@@ -750,6 +766,7 @@ pub(super) fn retry(
         return Err(match pending {
             SyncWait::Buffer(_) | SyncWait::Commit(_) => EBUSY,
             SyncWait::NativeReceive { .. } => ETIMEDOUT,
+            SyncWait::RenderQueueFull => EAGAIN,
             SyncWait::Points { .. } => ETIME,
         });
     }

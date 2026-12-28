@@ -1559,6 +1559,24 @@ fn fdinfo_queries_only_a_supported_live_hardware_context() {
     }
 }
 
+fn mapped_blob(r: &mut Runtime) -> (Word, u32) {
+    let fd = virtgpu::open(r, 1, 0).unwrap();
+    let params = [1u64, 4, 2, 64];
+    assert_eq!(call(r, fd, CONTEXT, &mut [2, params.as_ptr() as u64]), Ok(Some(0)));
+    let mut create = [2 | (1 << 32), 0, 8192, 0, 0, 0];
+    assert_eq!(call(r, fd, BLOB, &mut create), Ok(Some(0)));
+    (fd, create[1] as u32)
+}
+
+fn close_mapped_blob(r: &mut Runtime, fd: Word, handle: u32) -> Word {
+    let id = r.files[fd].resource;
+    let device = r.poll_objects.drm_mut(id).unwrap();
+    let memory = device.buffers.remove(&handle).unwrap().view.memory;
+    device.render.as_mut().unwrap().release(handle);
+    virtgpu::driver::collect_buffer(r, id, memory);
+    memory
+}
+
 #[test]
 fn mapped_unref_queues_the_next_submission_and_recovers_from_a_lost_event() {
     use nanami_uapi::gpu::venus::render as api;
@@ -1573,17 +1591,8 @@ fn mapped_unref_queues_the_next_submission_and_recovers_from_a_lost_event() {
         });
         let mut r = runtime();
         r.monotonic_tick_hz = 1000;
-        let client = virtgpu::open(&mut r, 1, 0).unwrap();
-        let params = [1u64, 4, 2, 64];
-        assert_eq!(call(&mut r, client, CONTEXT, &mut [2, params.as_ptr() as u64]), Ok(Some(0)));
-        let mut create = [2 | (1 << 32), 0, 8192, 0, 0, 0];
-        assert_eq!(call(&mut r, client, BLOB, &mut create), Ok(Some(0)));
-        let memory = *r.poll_objects.render_leases.keys().next().unwrap();
-        let handle = create[1] as u32;
-        let device = r.poll_objects.drm_mut(r.files[client].resource).unwrap();
-        device.buffers.remove(&handle).unwrap();
-        device.render.as_mut().unwrap().release(handle);
-        memfd::collect(&mut r, memory);
+        let (client, handle) = mapped_blob(&mut r);
+        close_mapped_blob(&mut r, client, handle);
         assert!(r.poll_objects.render_leases.is_empty());
         gpu::TRACE.with_borrow(|t| {
             assert_eq!(t.calls.last(), Some(&[api::UNREF, 93, 78, api::NOTIFY_UNREF]));
@@ -1626,6 +1635,135 @@ fn mapped_unref_queues_the_next_submission_and_recovers_from_a_lost_event() {
         handle_readiness_changes(&mut r);
         gpu::TRACE.with_borrow(|t| assert_eq!(t.submits, [0x1234u32.to_le_bytes()]));
         assert_eq!(command[0], 0xffff);
+    }
+}
+
+#[test]
+fn closing_a_second_mapped_buffer_keeps_the_supervisor_off_the_busy_port() {
+    use nanami_uapi::gpu::venus::render as api;
+    let badge = api::FIRST_EVENT;
+    for (close_device, expire, fail_timer) in [
+        (false, false, false), (true, false, false), (false, true, false), (false, false, true),
+    ] {
+        gpu::TRACE.with_borrow_mut(|t| {
+            *t = Default::default();
+            t.release = Some(badge);
+        });
+        let mut r = runtime();
+        r.monotonic_tick_hz = 1000;
+        let (client, handle) = mapped_blob(&mut r);
+        let id = r.files[client].resource;
+        // A previous mapped UNREF has revoked the pages but still needs the port.
+        r.poll_objects.render_adapter.get().unwrap().release_badge.as_ref().unwrap().set(badge);
+        r.alarm_error = fail_timer;
+        let memory = close_mapped_blob(&mut r, client, handle);
+        assert!(r.poll_objects.render_leases.is_empty());
+        assert!(r.poll_objects.get(memory).is_none());
+        let calls = |op| gpu::TRACE.with_borrow(|t| t.calls.iter().filter(|c| c[0] == op).count());
+        if !fail_timer {
+            assert_eq!(calls(api::UNREF), 0);
+            let deadline = r.poll_objects.render_release_deadline.unwrap();
+            if close_device {
+                r.poll_objects.remove(id);
+                assert_eq!(calls(api::CLOSE), 0);
+            }
+            handle_readiness_notification(&mut r, badge << 1);
+            handle_readiness_changes(&mut r);
+            assert_eq!(calls(api::UNREF), 0);
+            if expire {
+                r.monotonic_ticks = deadline;
+                virtgpu::driver::poll_timelines(&mut r);
+            } else {
+                handle_readiness_notification(&mut r, badge);
+            }
+            handle_readiness_changes(&mut r);
+        }
+        assert_eq!(calls(api::UNREF), 1);
+        assert_eq!(calls(api::CLOSE), usize::from(close_device));
+        assert!(r.poll_objects.render_waiters.is_empty());
+        assert_eq!(r.poll_objects.render_release_deadline, None);
+        handle_readiness_notification(&mut r, badge);
+        handle_readiness_changes(&mut r);
+        assert_eq!(calls(api::UNREF), 1);
+    }
+}
+
+#[test]
+fn consecutive_buffer_releases_preserve_the_order_of_submissions() {
+    use nanami_uapi::gpu::venus::render as api;
+    let badge = api::FIRST_EVENT;
+    gpu::TRACE.with_borrow_mut(|t| {
+        *t = Default::default();
+        t.release = Some(badge);
+    });
+    let mut r = runtime();
+    r.monotonic_tick_hz = 1000;
+    let handles = [mapped_blob(&mut r), mapped_blob(&mut r)];
+    let trace = || gpu::TRACE.with_borrow(|t| {
+        t.calls.iter().filter(|c| matches!(c[0], api::SUBMIT | api::UNREF))
+            .map(|c| (c[0], c[1])).collect::<Vec<_>>()
+    });
+    let target = handles[1].0;
+    for (client, handle) in handles {
+        close_mapped_blob(&mut r, client, handle);
+        let command = [0x1234u32];
+        let mut args = [4u64 << 32, command.as_ptr() as u64, 0, 0, 0, 0, 0, 0];
+        assert_eq!(call(&mut r, target, EXEC, &mut args), Ok(Some(0)));
+    }
+    let ordered = [(api::UNREF, 93), (api::SUBMIT, 94), (api::UNREF, 94), (api::SUBMIT, 94)];
+    assert_eq!(trace(), ordered[..1]);
+    for count in [3, 4] {
+        handle_readiness_notification(&mut r, badge);
+        handle_readiness_changes(&mut r);
+        assert_eq!(trace(), ordered[..count]);
+    }
+    assert!(r.poll_objects.render_waiters.is_empty());
+    assert_eq!(r.poll_objects.render_release_deadline, None);
+}
+
+#[test]
+fn a_full_service_queue_waits_for_the_current_unmap_before_returning_eagain() {
+    use nanami_uapi::gpu::venus::render as api;
+    use poll_objects::virtgpu::MAX_JOBS;
+    for timeout in [false, true] {
+        gpu::TRACE.with_borrow_mut(|t| {
+            *t = Default::default();
+            t.release = Some(api::FIRST_EVENT);
+        });
+        let mut r = runtime();
+        r.monotonic_tick_hz = 1000;
+        let fd = virtgpu::open(&mut r, 1, 0).unwrap();
+        let params = [1u64, 4];
+        assert_eq!(call(&mut r, fd, CONTEXT, &mut [1, params.as_ptr() as u64]), Ok(Some(0)));
+        let adapter = r.poll_objects.render_adapter.get().unwrap();
+        adapter.release_badge.as_ref().unwrap().set(api::FIRST_EVENT);
+        let command = [0x1234u32];
+        let mut args = [4u64 << 32, command.as_ptr() as u64, 0, 0, 0, 0, 0, 0];
+        for _ in 0..MAX_JOBS {
+            assert_eq!(call(&mut r, fd, EXEC, &mut args), Ok(Some(0)));
+        }
+        let end = r.poll_objects.render_release_deadline.unwrap();
+        args[0] |= 2; // FENCE_OUT
+        args[3] = u64::from(u32::MAX) << 32;
+        r.files[fd].flags |= LINUX_O_NONBLOCK;
+        assert_eq!(call(&mut r, fd, EXEC, &mut args), Err(EAGAIN));
+        r.files[fd].flags &= !LINUX_O_NONBLOCK;
+        assert_eq!(call(&mut r, fd, EXEC, &mut args), Ok(None));
+        assert_eq!(drm_sync::retry(&mut r, 1, Some(end)), Ok(None));
+        if timeout {
+            r.monotonic_ticks = end;
+            virtgpu::driver::poll_timelines(&mut r);
+        } else {
+            handle_readiness_notification(&mut r, api::FIRST_EVENT);
+        }
+        assert_eq!(drm_sync::retry(&mut r, 1, Some(end)), Err(EAGAIN));
+        handle_readiness_changes(&mut r);
+        assert!(r.readiness_waiters.drm_sync.is_empty());
+        assert_eq!(args[3] >> 32, u64::from(u32::MAX));
+        gpu::TRACE.with_borrow(|t| assert_eq!(t.submits.len(), MAX_JOBS));
+        assert_eq!(call(&mut r, fd, EXEC, &mut args), Ok(Some(0)));
+        assert_ne!(args[3] >> 32, u64::from(u32::MAX));
+        gpu::TRACE.with_borrow(|t| assert_eq!(t.submits.len(), MAX_JOBS + 1));
     }
 }
 

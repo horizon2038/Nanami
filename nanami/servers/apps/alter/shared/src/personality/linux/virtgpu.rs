@@ -507,6 +507,18 @@ fn enqueue(
     {
         let mut queue = broker.queue.borrow_mut();
         if !queue.has_capacity() {
+            drop(queue);
+            // libdrm retries EAGAIN immediately. While a teardown owns the
+            // service port, wait at most until its existing watchdog.
+            // No output descriptor or submission is published yet.
+            if header.op == SUBMIT
+                && broker.abi == DRIVER_ABI
+                && r.linux_file(pid, ctx.args[0]).is_some_and(|f| f.flags & LINUX_O_NONBLOCK == 0)
+            {
+                if let Some(end) = r.poll_objects.render_release_deadline {
+                    return drm_sync::wait_for_unmap(r, pid, ctx, end);
+                }
+            }
             return Err(EAGAIN);
         }
         queue.next_token = queue.next_token.checked_add(1).ok_or(ENOSPC)?;

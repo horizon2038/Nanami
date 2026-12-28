@@ -346,12 +346,34 @@ busy port as well. The release protocol covers both calls.
    response can retire a fence. If a notification goes missing, a
    128 ms watchdog on blocked work permits a synchronous retry of the
    pending dispatch. An idle adapter needs no polling.
+4. When another `GEM_CLOSE` releases the last reference to a mapped
+   buffer during this interval, a queue entry retains the lease.
+   Dropping that entry issues the next release in submission order.
+   Existing mappings, exports and in-flight jobs keep their usual
+   references. Closing the render fd cancels blocked submissions and
+   leaves queued releases intact.
+5. If the queue fills while waiting for the device, libdrm may retry
+   `VIRTGPU_EXECBUFFER` immediately on `EAGAIN`. For blocking fds Alter
+   delays that reply until the current unmap finishes or its watchdog
+   fires. It publishes no output fence and never replays the command.
+   A nonblocking fd gets `EAGAIN` immediately.
 
 A new supervisor checks the advertised feature before requesting any
 events. Older clients, native Vulkan sessions and the direct Intel
-renderer continue to use synchronous release. Repeated releases and
-closing a context can still wait for the service. A notification does
-not reduce the time the GPU spends processing an unmap.
+renderer continue to use synchronous release. Teardown can still
+block if there is no room for a lease or the last context closes.
+Every mapping remains charged until the provider retires it.
+
+The [render queue tests](../tests/native-performance/linux-virtgpu.rs)
+exercise lost notifications, timer failure, close during release,
+ordering across contexts and full queues. In a four-vCPU KVM test,
+six consecutive VP9 and H.264 runs used GStreamer GL upload and
+color conversion into a sink without display. With deferred releases
+alone, the busiest 1.49 s sample contained 27,426 execbuffer calls
+and 310 service submissions. With the bounded wait, the busiest sample
+contained 509 calls and 447 service submissions. These counts include
+queued work crossing sample boundaries. Use the browser tests to
+measure display and keyboard latency separately.
 
 For this diagnostic, run the [worker page](../tests/alter-linux/parallel-workers.html)
 with four phases in one worker pool. Allow 1.2 seconds between phases.

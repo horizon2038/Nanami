@@ -290,6 +290,10 @@ impl Queue {
     // Teardown commands have no reply. The resource and context limits
     // bound this reserve even when the renderer stops consuming requests.
     pub fn retire(&mut self, op: u32, context: u32, resource: u32) {
+        self.retire_with_pins(op, context, resource, Vec::new());
+    }
+
+    pub fn retire_with_pins(&mut self, op: u32, context: u32, resource: u32, pins: Vec<Rc<dyn Lease>>) {
         self.jobs.push_back(Job {
             header: Header {
                 op,
@@ -299,7 +303,7 @@ impl Queue {
             },
             command: Vec::new(),
             waits: Vec::new(),
-            pins: Vec::new(),
+            pins,
             completion: None,
         });
     }
@@ -413,7 +417,9 @@ impl Drop for Render {
                 // The driver's resources have independent mapping leases.
                 // No unrelated description may inherit these blocked jobs.
                 queue.jobs.retain(|job| {
-                    if job.header.context != self.context { return true; }
+                    // A retired lease keeps its own service context alive.
+                    // Let it leave the queue when the provider is available.
+                    if job.header.context != self.context || job.header.op == UNREF { return true; }
                     if let Some(c) = &job.completion { c.finish(EIO); }
                     false
                 });

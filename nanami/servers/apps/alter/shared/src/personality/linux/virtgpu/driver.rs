@@ -241,6 +241,27 @@ pub(super) fn control(r: &mut Runtime, broker: &Rc<Broker>, mut header: Header, 
     result
 }
 
+// A mapped UNREF replies once page grants have been revoked. The provider
+// still owns the port while the device acknowledges the unmap. Closing the
+// next GEM handle during that interval must not block unrelated Linux tasks.
+pub(in super::super) fn collect_buffer(r: &mut Runtime, id: Word, memory: Word) {
+    let hold = r.poll_objects.render_leases.get(&memory)
+        .filter(|lease| lease.mappable() && Rc::strong_count(lease) == 1 && releasing(r))
+        .cloned();
+    memfd::collect(r, memory);
+    // Maps, exports and queued jobs retain their ordinary lifetimes. Only
+    // a lease that would have been dropped by collect needs a queue entry.
+    let Some(lease) = hold.filter(|lease| Rc::strong_count(lease) == 1) else { return; };
+    let Some(render) = card(r, id).ok().and_then(|device| device.render.as_ref()) else { return; };
+    let Some(broker) = render.broker.upgrade().filter(|b| b.abi == DRIVER_ABI) else { return; };
+    {
+        let mut queue = broker.queue.borrow_mut();
+        if !queue.has_capacity() { return; }
+        queue.retire_with_pins(UNREF, render.context, lease.resource(), alloc::vec![lease]);
+    }
+    progress(r, &broker);
+}
+
 fn release_badge(r: &Runtime) -> Option<&Rc<Cell<Word>>> {
     r.poll_objects.render_adapter.get()?.release_badge.as_ref()
 }
@@ -293,6 +314,8 @@ pub(super) fn progress(r: &mut Runtime, broker: &Rc<Broker>) {
             };
             queue.jobs.remove(index).unwrap()
         };
+        // A queued UNREF has no reply. Dropping its pin here releases the
+        // backing before the next job checks the shared release badge.
         let Some(completion) = job.completion else { continue; };
         let h = job.header;
         let result = if job.waits.iter().any(|w| w.get() != Some(0)) {

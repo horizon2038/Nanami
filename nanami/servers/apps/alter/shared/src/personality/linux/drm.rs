@@ -778,8 +778,10 @@ fn collect_buffer(runtime: &mut Runtime, id: Word, handle: u32) {
             if let Some(render) = &mut device.render {
                 render.release(handle);
                 runtime.readiness_changes |= crate::state::readiness::READY_OBJECT;
+                super::virtgpu::driver::collect_buffer(runtime, id, buffer.view.memory);
+            } else {
+                super::memfd::collect(runtime, buffer.view.memory);
             }
-            super::memfd::collect(runtime, buffer.view.memory);
         }
     }
 }

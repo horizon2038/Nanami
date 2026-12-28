@@ -1,0 +1,26 @@
+--- a/src/gallium/drivers/zink/zink_batch.c
++++ b/src/gallium/drivers/zink/zink_batch.c
+@@ -1024,10 +1024,19 @@
+ check_oom_flush(struct zink_context *ctx)
+ {
+    const VkDeviceSize resource_size = ctx->bs->resource_size;
+-   if (resource_size >= zink_screen(ctx->base.screen)->clamp_video_mem) {
+-       ctx->oom_flush = true;
+-       ctx->oom_stall = true;
+-    }
++   struct zink_screen *screen = zink_screen(ctx->base.screen);
++   if (resource_size >= screen->clamp_video_mem) {
++      ctx->oom_flush = true;
++      ctx->oom_stall = true;
++   } else if (resource_size >= 64 * 1024 * 1024 && zink_driver_is_venus(screen)) {
++      /* Nanami caps shared resources at 128 MiB per Venus context,
++       * independently of the Vulkan heap. Submit at the next safe point
++       * so staging buffers can be reused while another batch is recorded.
++       * This estimate includes unmapped resources. Only the regular heap
++       * threshold above should force a synchronous wait.
++       */
++      ctx->oom_flush = true;
++   }
+ }
+
+ /* this adds a ref (batch tracking) */

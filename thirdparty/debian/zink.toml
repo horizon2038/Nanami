@@ -1,7 +1,7 @@
-# Surf on the GPU desktop uses this opt-in vendor for Zink's buffer cache.
+# The GPU desktop selects this vendor for Chromium and Surf.
 sources = ["mesa"]
 packages = [
-    "build-essential", "pkg-config", "xz-utils", "meson", "ninja-build", "python3-mako",
+    "build-essential", "pkg-config", "xz-utils", "patch", "meson", "ninja-build", "python3-mako",
     "python3-yaml", "python3-packaging", "python3-ply", "flex", "bison", "glslang-tools",
     "libvulkan-dev", "libdrm-dev", "libglvnd-dev", "libx11-dev", "libxext-dev",
     "libx11-xcb-dev", "libxrandr-dev", "libxxf86vm-dev", "libxcb-glx0-dev",
@@ -9,7 +9,7 @@ packages = [
     "libxcb-randr0-dev", "libxcb-shm0-dev", "libxcb-xfixes0-dev", "spirv-tools",
     "spirv-headers", "libelf-dev", "libexpat1-dev", "libudev-dev", "zlib1g-dev", "libzstd-dev",
 ]
-inputs = ["thirdparty/debian/build-zink.sh"]
+inputs = ["thirdparty/debian/build-zink.sh", "thirdparty/debian/mesa-26.0.3-zink-upload.patch"]
 commands = [
     ["sh", "thirdparty/debian/build-zink.sh", "{mesa}", "{work}/zink"],
 ]

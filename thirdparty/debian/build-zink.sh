@@ -7,6 +7,7 @@ out=${2:?pass a new output directory}
 mkdir "$out"
 mkdir "$out/source"
 tar --no-same-owner -xJf "$source_tar" --strip-components=1 -C "$out/source"
+patch --batch --fuzz=0 -d "$out/source" -p1 <"$(dirname "$0")/mesa-26.0.3-zink-upload.patch"
 
 # GLVND names the GLX and EGL entry points. Also give their Gallium
 # dependency a private SONAME so a distro update cannot replace it.

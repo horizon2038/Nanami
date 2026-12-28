@@ -2071,6 +2071,36 @@ dimensions, duration and changing pixels. Compare the rows for each browser.
 Check the actual video decoder and GPU activity separately. Verify visible
 frames and key-to-screen latency at the display before claiming 1080p60.
 
+### Isolating the OpenGL video upload
+
+Use the same 1080p60 server. In the GPU desktop terminal run this in a
+subshell to select the browser's private Zink vendor. The service address
+below is the QEMU user network host. Fetch the files first to exclude
+network delays.
+
+```sh
+(
+    set -e
+    . /etc/chromium.d/nanami-zink
+    glxinfo -B
+    cd "$(mktemp -d)"
+    curl -fsS -O http://10.0.2.2:18086/video/picture.webm
+    curl -fsS -O http://10.0.2.2:18086/video/pattern.mp4
+    upload() {
+        gst-launch-1.0 -v "$@" ! glupload ! glcolorconvert ! \
+            'video/x-raw(memory:GLMemory),format=RGBA' ! fakesink sync=false
+    }
+    upload filesrc location=picture.webm ! matroskademux ! vp9dec threads=1
+    upload filesrc location=pattern.mp4 ! qtdemux ! h264parse ! avdec_h264 max-threads=1
+)
+```
+
+Check that the renderer includes Zink, Venus and Intel. Both pipelines
+must negotiate 1920×1080 RGBA in GL memory at the sink, reach EOS and
+exit cleanly. Watch the serial log for a failed GPU context. The sink
+takes frames as fast as the pipeline supplies them. It omits presentation,
+audio and browser work, so use the browser checks above for playback.
+
 ## Chromium window and navigation
 
 Start `python3 tests/alter-linux/serve-surf-performance.py` on the KVM host.

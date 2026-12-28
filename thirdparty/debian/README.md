@@ -198,6 +198,14 @@ the Venus ICD and gives Gallium a separate library name. This version can
 reuse ordinary upload buffers even with Vulkan device address flags.
 Repeated creation and destruction of mapped buffers during video playback
 can otherwise stall unrelated rendering while the device unmaps them.
+
+The [Zink patch](mesa-26.0.3-zink-upload.patch) asks Venus to submit
+work when a batch references at least 64 MiB. This lets the GPU finish
+using upload buffers before the next batch needs them. The normal Vulkan
+heap threshold still controls when Zink waits for completion. The
+128 MiB limit on shared resources per context is unchanged.
+See the [video upload check](../../tests/alter-linux/README.md#isolating-the-opengl-video-upload).
+
 Debian's Chromium launcher sources `/etc/chromium.d/nanami-zink`. Surf's
 launcher sets the same variables. Both respect existing GLVND overrides,
 and other desktop clients retain Debian's GL vendor.

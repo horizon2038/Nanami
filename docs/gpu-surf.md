@@ -220,6 +220,24 @@ DMA memory. The sizes come from the VirtIO renderer and omit private
 Intel driver storage. The test covers fragmentation and reuse. It does
 not execute GPU commands or establish the free memory on Coffee Lake.
 
+## Shared memory during video uploads
+
+The [OpenGL video upload check](../tests/alter-linux/README.md#isolating-the-opengl-video-upload)
+can reproduce allocation failure before window presentation. On four
+KVM vCPUs with VirtIO Venus and an Intel N150, the VP9 pipeline retained
+60 shared resources totalling 127 MiB. The next 4 MiB request exceeded
+the [per-context limit](../nanami/servers/libs/nanami-gpu/src/render.rs).
+Zink's estimate of available Vulkan memory was several GiB. The private
+Intel heap on the UHD 630 has a separate budget.
+
+The browser's [Zink build](../thirdparty/debian/mesa-26.0.3-zink-upload.patch)
+requests an early batch submission without waiting for GPU completion.
+In a repeat with Mesa 26.0.3 and GStreamer 1.26.2, both 1080p pipelines
+delivered all 480 frames to the sink. With one decoder thread,
+`gst-launch-1.0` reported 6.78 s for VP9 and 7.81 s for H.264.
+Pipeline time excludes browser composition, screen presentation and
+teardown. Measure those separately on the target hardware.
+
 ## Render stalls after closing WebKit processes
 
 On a 1920×1080 Coffee Lake desktop a 42,840,132-byte allocation

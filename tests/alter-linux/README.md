@@ -19,6 +19,14 @@ an actual faulting load after each release. Build with
 with `reservation-lifetime` in both isolated and UtD launches on 1 and 4 vCPUs.
 Require status zero and `ANONYMOUS-HANDOFF-PASS`.
 
+Build `gcc -O2 -Wall -Wextra -Werror -pthread anonymous-peers.c -o anonymous-peers`.
+Run `./anonymous-peers` in the same four configurations. Four threads touch
+different bytes on the same first and last pages of a 2 MiB reservation.
+Each of the 96 rounds starts with stores, loads followed by stores, or
+a pipe read racing three stores. After both pages fault in, the test checks
+all bytes on both pages, including the untouched zeroes. Require status
+zero and `ANONYMOUS-PEERS-PASS`.
+
 `file-sync-progress.c` alternates fsync and fdatasync on a dirty file. A
 child repeatedly asks the Linux controller for its process group. Build with
 `cc -O2 file-sync-progress.c -o file-sync-progress` and run on a writable

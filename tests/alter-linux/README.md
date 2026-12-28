@@ -3106,6 +3106,28 @@ that their first reads return zero. After the timed interval the main
 thread checks the data, writes to two pages per slice and checks the
 new values. A write into one slice must leave later slices untouched.
 
+## Private memory after child exit
+
+Build [private-reuse.c](private-reuse.c) for a guest with 4 KiB pages.
+
+```sh
+cc -std=gnu11 -O2 -Wall -Wextra -Werror -static -no-pie private-reuse.c -o private-reuse
+./private-reuse
+```
+
+The parent waits for each child before starting the next. Batch -1
+maps one page in each of 64 children. Batches 0 through 3 use 6 MiB
+per child to cover at least two complete 2 MiB intervals regardless
+of the starting address. Each child uses `MAP_POPULATE`, checks every
+byte for zero, fills the mapping and verifies the first and last byte
+of each page. Every eighth child in the large batches also changes an
+interior page to read-only, restores write access and checks a store.
+Each child exits with its dirty mapping still present.
+
+Require five `PRIVATE-REUSE` rows and `PRIVATE-REUSE-PASS`. The
+[measurement guide](../native-performance/alter-isolated-smp.md#private-memory-after-child-exit)
+describes the memory and elapsed time comparisons.
+
 ## Debian desktop memory and socket timings
 
 Build `desktop-ipc.c` with `cc -O2 -Wall -Wextra -Werror -o desktop-ipc desktop-ipc.c`.

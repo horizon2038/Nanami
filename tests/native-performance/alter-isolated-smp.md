@@ -247,3 +247,24 @@ for continued memory loss after joining every group. The
 reserved for IPC source bits without reusing an identifier. Verify that
 a new shell can still fork, then try [both browsers after more than
 16,000 launches](browser-workers.md#after-more-than-16000-thread-launches).
+
+## Private memory after child exit
+
+Run [private-reuse](../alter-linux/README.md#private-memory-after-child-exit)
+in a fresh Debian console with 4 GiB of RAM. Compare isolated and UtD
+on one and four vCPUs. Keep the one-page fork and wait control separate.
+Sum the four `ns` fields for batches 0 through 3. This includes the
+creation and exit of 256 children, the page checks and the waits.
+For the drop in `MemFree`, subtract the last `after-kib` from each of
+the following readings.
+
+* Batch -1 `before-kib` covers the control and the large mappings.
+* Batch 0 `before-kib` covers only the large mappings.
+* Batch 0 `after-kib` covers the last 192 children after warmup.
+
+On x86-64 a private large mapping can use a 2 MiB Frame. Releasing
+its backing can make a whole pool of 512 small Frames available for a
+later large allocation. A resident page or temporary alias prevents
+reuse of that pool. Use the `physical-memory` host tests to verify the
+reuse of the actual RAM and node and the handling of failed revocations.
+The guest checks data and permissions without assuming a frame size.

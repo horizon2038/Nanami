@@ -889,8 +889,11 @@ out/xshm-layout
 Link `glibc-start-x86_64.S` and `xshm.c` with the guest's actual `libXext.so.6`,
 `libX11.so.6` and `libc.so.6`, using the compiler flags in the POSIX timer
 example above and `-Wl,--allow-shlib-undefined`. Run the resulting executable
-inside the disposable Xorg session with `DISPLAY` set. Require exit status
-zero, `XSHM-TRANSFER-PASS` and `XSHM-STATUS=0 errors=0`; require
+inside the disposable Xorg session with `DISPLAY` set. Run as the
+regular desktop user as well as root. On the user desktop expect
+`XSHM-OWNER client=1000:1000 owner=1000:1000 creator=1000:1000`.
+Xorg checks the peer credentials before attaching a private segment.
+Require exit status zero, `XSHM-TRANSFER-PASS` and `XSHM-STATUS=0 errors=0`. Require
 `XSHM-PIXMAP-PASS` only if shared ZPixmap pixmaps are advertised.
 
 ## Mesa rendering in the Debian desktop

@@ -26,6 +26,13 @@ struct probe_image_prefix {
 #include <X11/Xlib.h>
 #include <X11/extensions/XShm.h>
 #include <stddef.h>
+#ifdef __linux__
+#include <sys/shm.h>
+_Static_assert(sizeof(struct shmid_ds) == 112, "shmid_ds size");
+_Static_assert(offsetof(struct ipc_perm, uid) == 4 && offsetof(struct ipc_perm, gid) == 8 &&
+               offsetof(struct ipc_perm, cuid) == 12 && offsetof(struct ipc_perm, cgid) == 16,
+               "ipc_perm owner and creator");
+#endif
 _Static_assert(sizeof(struct probe_shm) == sizeof(XShmSegmentInfo), "SHM layout");
 _Static_assert(offsetof(struct probe_shm, id) == offsetof(XShmSegmentInfo, shmid), "SHM ID");
 _Static_assert(offsetof(struct probe_shm, address) == offsetof(XShmSegmentInfo, shmaddr), "SHM address");
@@ -116,6 +123,16 @@ int main(void) {
     ProbeGC gc = XDefaultGC(display, screen);
     shared.id = (int)syscall(29, 0L, (unsigned long)BYTES, 01000L | 0600L);
     if (shared.id < 0) { printf("XSHM-FAIL shmget errno=%d\n", *__errno_location()); goto cleanup; }
+    /* Xorg compares IPC_STAT with the credentials on the X11 socket. */
+    unsigned int info[28] = {0};
+    unsigned int uid = (unsigned int)syscall(107), gid = (unsigned int)syscall(108);
+    if (syscall(31, (long)shared.id, 2L, info)) {
+        printf("XSHM-FAIL IPC_STAT errno=%d\n", *__errno_location());
+        goto cleanup;
+    }
+    printf("XSHM-OWNER client=%u:%u owner=%u:%u creator=%u:%u\n",
+           uid, gid, info[1], info[2], info[3], info[4]);
+    int owner_ok = info[1] == uid && info[2] == gid && info[3] == uid && info[4] == gid;
     shared.address = (char *)syscall(30, (long)shared.id, 0L, 0L);
     if (shared.address == (char *)-1) {
         shared.address = 0;
@@ -164,6 +181,7 @@ int main(void) {
         }
         printf("XSHM-PIXMAP-PASS shared-server-write=1\n");
     } else { printf("XSHM-PIXMAP-NOT-ADVERTISED\n"); }
+    if (!owner_ok) { printf("XSHM-FAIL IPC_STAT credentials\n"); goto cleanup; }
     result = 0;
 cleanup:
     if (readback != 0) { XDestroyImage(readback); }

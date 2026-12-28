@@ -17,6 +17,14 @@ fn scope(runtime: &Runtime, pid: Word) -> Result<Word, i32> {
     Ok(runtime.managed_process(pid).ok_or(ESRCH)?.rootfs.leader)
 }
 
+fn visible_owner(runtime: &Runtime, pid: Word, info: &SysvSegment) -> Result<(u32, u32), i32> {
+    let root = &runtime.managed_process(pid).ok_or(ESRCH)?.rootfs;
+    Ok((
+        root.user_ids.user(root.credentials.uid, info.uid),
+        root.user_ids.group(root.credentials.gid, info.gid),
+    ))
+}
+
 fn segment(runtime: &Runtime, pid: Word, id: Word) -> Result<&MemoryFile, i32> {
     let scope = scope(runtime, pid)?;
     // Failed physical reclamation may retain this object after the final
@@ -51,7 +59,8 @@ pub(super) fn get(
     if flags & !(0o777 | IPC_CREAT | IPC_EXCL) != 0 {
         return Err(EOPNOTSUPP);
     }
-    let scope = scope(runtime, pid)?;
+    let root = &runtime.managed_process(pid).ok_or(ESRCH)?.rootfs;
+    let scope = root.leader;
     let key = key as u32;
     if key != 0 {
         if let Some((id, memory)) =
@@ -99,6 +108,7 @@ pub(super) fn get(
     if committed + align_up_word(size, LINUX_PAGE_SIZE) > CONTEXT_LIMIT {
         return Err(ENOSPC);
     }
+    let ids = root.credentials;
     let created = now(runtime);
     runtime
         .poll_objects
@@ -107,6 +117,8 @@ pub(super) fn get(
                 scope,
                 key,
                 mode: flags as u16 & 0o777,
+                uid: ids.uid,
+                gid: ids.gid,
                 creator: pid,
                 last_pid: 0,
                 created,
@@ -255,9 +267,10 @@ pub(super) fn control(
             memfd::collect(runtime, id);
         }
         1 => {
-            // IPC_SET: root-only credentials, but permission bits persist.
+            // Permit a mode change using the ownership returned by IPC_STAT.
+            let owner = visible_owner(runtime, pid, memory.sysv.as_ref().ok_or(EINVAL)?)?;
             read_target_memory(runtime, pid, output, 48)?;
-            if read_shm_u32(runtime, 4) != 0 || read_shm_u32(runtime, 8) != 0 {
+            if (read_shm_u32(runtime, 4), read_shm_u32(runtime, 8)) != owner {
                 return Err(EOPNOTSUPP);
             }
             let mode = read_shm_u32(runtime, 20) as u16 & 0o777;
@@ -275,6 +288,12 @@ pub(super) fn control(
             };
             output_bytes[..4]
                 .copy_from_slice(&if info.removed { 0 } else { info.key }.to_le_bytes());
+            // Xorg compares both pairs with the X client's peer credentials.
+            let (uid, gid) = visible_owner(runtime, pid, info)?;
+            output_bytes[4..8].copy_from_slice(&uid.to_le_bytes());
+            output_bytes[8..12].copy_from_slice(&gid.to_le_bytes());
+            output_bytes[12..16].copy_from_slice(&uid.to_le_bytes());
+            output_bytes[16..20].copy_from_slice(&gid.to_le_bytes());
             let mode = info.mode as u32 | if info.removed { 0o1000 } else { 0 };
             output_bytes[20..24].copy_from_slice(&mode.to_le_bytes());
             put(&mut output_bytes, 48, memory.size);

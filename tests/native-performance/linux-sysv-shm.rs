@@ -73,8 +73,18 @@ mod state {
     pub(crate) use super::poll_objects;
 }
 use poll_objects::{MemoryMapping, Object};
+#[path = "../../nanami/servers/apps/alter/shared/src/common/user_ids.rs"]
+mod user_ids;
+#[derive(Default, Clone, Copy)]
+struct Credentials {
+    uid: u32,
+    gid: u32,
+}
+#[derive(Default)]
 struct Root {
     leader: Word,
+    credentials: Credentials,
+    user_ids: user_ids::UserIds,
 }
 struct Process {
     pid: Word,
@@ -104,19 +114,19 @@ impl Runtime {
                 Process {
                     pid: 1,
                     vm: 1,
-                    rootfs: Root { leader: 1 },
+                    rootfs: Root { leader: 1, ..Default::default() },
                     exited: false,
                 },
                 Process {
                     pid: 2,
                     vm: 2,
-                    rootfs: Root { leader: 1 },
+                    rootfs: Root { leader: 1, ..Default::default() },
                     exited: false,
                 },
                 Process {
                     pid: 3,
                     vm: 3,
-                    rootfs: Root { leader: 3 },
+                    rootfs: Root { leader: 3, ..Default::default() },
                     exited: false,
                 },
             ],
@@ -442,6 +452,39 @@ fn segment_and_namespace_limits_count_removed_but_still_attached_pages() {
     );
     assert!(sysv_shm::get(&mut runtime, 3, 0, 4096, 0o600).is_ok());
 }
+
+#[test]
+fn owner_and_creator_survive_exit_and_use_the_readers_id_mapping() {
+    let mut r = Runtime::new();
+    let identity = Credentials {
+        uid: 70001,
+        gid: 70002,
+    };
+    r.managed[0].rootfs.credentials = identity;
+    r.managed[1].rootfs.credentials = identity;
+    let id = sysv_shm::get(&mut r, 1, 0, 4096, 0o600).unwrap();
+    r.managed[0].exited = true;
+    let mut data = [0u32; 28];
+    let ptr = data.as_mut_ptr() as Word;
+    sysv_shm::control(&mut r, 2, id, 2, ptr).unwrap();
+    assert_eq!(&data[1..6], &[70001, 70002, 70001, 70002, 0o600]);
+    data[5] = 0o640;
+    sysv_shm::control(&mut r, 2, id, 1, ptr).unwrap();
+    data[2] = 0;
+    assert_eq!(sysv_shm::control(&mut r, 2, id, 1, ptr), Err(EOPNOTSUPP));
+
+    let mut ns = user_ids::UserIds::INITIAL.child(1, identity.uid, identity.gid);
+    ns.uid = 0;
+    ns.gid = 17;
+    r.managed[1].rootfs.user_ids = ns;
+    sysv_shm::control(&mut r, 2, id, 2, ptr).unwrap();
+    assert_eq!(&data[1..6], &[0, 17, 0, 17, 0o640]);
+    sysv_shm::control(&mut r, 2, id, 1, ptr).unwrap();
+    r.managed[1].rootfs.user_ids = ns.child(2, identity.uid, identity.gid);
+    sysv_shm::control(&mut r, 2, id, 2, ptr).unwrap();
+    assert_eq!(&data[1..5], &[65534; 4]);
+}
+
 #[test]
 fn stat_reports_actual_size_attachments_and_removed_state_without_overwrite() {
     let mut runtime = Runtime::new();

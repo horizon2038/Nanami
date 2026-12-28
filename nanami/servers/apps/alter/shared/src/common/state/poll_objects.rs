@@ -101,6 +101,9 @@ pub struct SysvSegment {
     pub scope: Word,
     pub key: u32,
     pub mode: u16,
+    // Backing IDs outlive the creating task. IPC_SET only changes mode.
+    pub uid: u32,
+    pub gid: u32,
     pub creator: Word,
     pub last_pid: Word,
     pub created: Word,

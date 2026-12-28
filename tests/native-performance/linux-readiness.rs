@@ -6220,7 +6220,7 @@ fn memfd_collection_skips_global_ring_scan_for_retained_or_missing_memory() {
         if mode == 0 { memory.maps.push(lookup_mapping(1, 0x10000)); }
         if mode == 1 {
             memory.sysv = Some(poll_objects::SysvSegment {
-                scope: 1, key: 7, mode: 0o600, creator: 1, last_pid: 1,
+                scope: 1, key: 7, mode: 0o600, uid: 0, gid: 0, creator: 1, last_pid: 1,
                 created: 0, attached: 0, detached: 0, removed: false,
             });
         }
@@ -6252,7 +6252,7 @@ fn memfd_collection_keeps_ring_pins_after_mapping_and_sysv_guards_clear() {
         let memory = r.poll_objects.memory_mut(id).unwrap();
         memory.maps.push(lookup_mapping(1, 0x10000));
         memory.sysv = Some(poll_objects::SysvSegment {
-            scope: 1, key: 7, mode: 0o600, creator: 1, last_pid: 1,
+            scope: 1, key: 7, mode: 0o600, uid: 0, gid: 0, creator: 1, last_pid: 1,
             created: 0, attached: 0, detached: 0, removed: false,
         });
         let ring = r.poll_objects.insert(poll_objects::Object::Ring(poll_objects::IoUring {

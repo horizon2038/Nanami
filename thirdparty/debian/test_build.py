@@ -74,7 +74,7 @@ class DebianBuild(unittest.TestCase):
                 self.assertEqual("checks passed" in text, not fail)
 
     def test_browser_packages_are_optional_for_both_bootstrap_backends(self):
-        browsers = {"chromium", "chromium-sandbox", "surf", "suckless-tools"}
+        browsers = {"chromium", "chromium-sandbox", "surf", "suckless-tools", "fonts-droid-fallback"}
         for graphics in (False, True):
             for enabled in (False, True):
                 commands = [

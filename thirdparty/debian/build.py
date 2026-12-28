@@ -28,7 +28,8 @@ PACKAGES = ["systemd-sysv", "xserver-xorg", "xinit", "xfce4", "xfce4-terminal",
             "netcat-openbsd", "wget"]
 GRAPHICS_PACKAGES = ["mesa-vulkan-drivers", "libgl1-mesa-dri", "libegl-mesa0",
                      "vulkan-tools", "mesa-utils", "x11-utils"]
-BROWSER_PACKAGES = ["chromium", "chromium-sandbox", "surf", "suckless-tools", "x11-utils"]
+BROWSER_PACKAGES = ["chromium", "chromium-sandbox", "surf", "suckless-tools", "x11-utils",
+                    "fonts-droid-fallback"]
 BROWSER_PROGRAMS = ("usr/bin/chromium", "usr/lib/chromium/chromium", "usr/lib/chromium/chrome-sandbox",
                     "usr/bin/surf", "usr/bin/dmenu", "usr/bin/xprop")
 GPU_CHECK = REPO / "tests/graphics/nanami-gpu-check"

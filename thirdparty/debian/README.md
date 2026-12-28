@@ -141,8 +141,8 @@ does not install newly added packages. Existing guests can use
 
 ### Browsers in Xfce
 
-To include Chromium, Surf and the tools for Surf's URL prompt, run this
-command on the build host.
+To include Chromium, Surf, the tools for Surf's URL prompt and a fallback
+font for Japanese text, run this command on the build host.
 
 ```sh
 ./thirdparty/debian/build.py disk --with-browsers --output out/debian-browsers
@@ -156,6 +156,12 @@ Use the same flag with `--offline` to reuse that cache. A custom
 installed. Leave UID and GID 1000 available for the
 [regular account](#build-a-disk).
 
+Older browser archives can display a box for every Japanese character.
+Run `fc-list :lang=ja` in Xfce to check for a matching font. If the list
+is empty, install `fonts-droid-fallback` from the admin console below
+and restart the browsers. To build a fresh archive while keeping an old
+one, specify a new `--cache-dir` on the build host.
+
 To install the packages in a running Debian guest instead, use a
 [4 GiB or larger root](#choose-a-disk-size). Start
 `negoto run -b /alter/linux/debian admin` in Nanami Shell. In the
@@ -163,7 +169,7 @@ Debian console, install the packages and exit before launching Xfce.
 
 ```sh
 apt-get update
-apt-get install --no-install-recommends chromium chromium-sandbox surf suckless-tools x11-utils
+apt-get install --no-install-recommends chromium chromium-sandbox surf suckless-tools x11-utils fonts-droid-fallback
 exit
 ```
 

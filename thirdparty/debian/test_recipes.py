@@ -54,6 +54,26 @@ class RecipeTest(unittest.TestCase):
                 mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
             build.arguments([*self.options, "--builder", "native"])
 
+    def test_browser_disk_has_a_separate_archive_and_offline_cache(self):
+        self.cache.mkdir()
+        original = self.cache / "trixie-amd64-graphics.tar"
+        original.write_bytes(b"keep")
+        options = [*self.options, "--with-browsers"]
+        self.assertEqual(build.arguments(self.options).rootfs_tar, original)
+        fresh = build.arguments(options)
+        self.assertTrue(fresh.bootstrap)
+        self.assertEqual(fresh.size_mib, 4096)
+        self.assertEqual(build.arguments([*options, "--size-mib", "5100"]).size_mib, 5100)
+        self.assertEqual(fresh.rootfs_tar, self.cache / "trixie-amd64-graphics-browsers.tar")
+        with mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+            build.arguments([*options, "--offline"])
+        fresh.rootfs_tar.touch()
+        cached = build.arguments([*options, "--offline"])
+        self.assertEqual(cached.rootfs_tar, fresh.rootfs_tar)
+        self.assertFalse(cached.bootstrap)
+        self.assertEqual(original.read_bytes(), b"keep")
+        self.assertEqual(build.arguments([*options, "--rootfs-tar", str(original)]).rootfs_tar, original)
+
     def test_disk_leaves_server_dependencies_to_cargo(self):
         with mock.patch.dict(os.environ, {"NANAMI_INTEL_TEST_OBSERVER": "1"}, clear=True):
             args = build.arguments([*self.options, "--builder", "docker"])

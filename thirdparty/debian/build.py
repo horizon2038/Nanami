@@ -28,6 +28,9 @@ PACKAGES = ["systemd-sysv", "xserver-xorg", "xinit", "xfce4", "xfce4-terminal",
             "netcat-openbsd", "wget"]
 GRAPHICS_PACKAGES = ["mesa-vulkan-drivers", "libgl1-mesa-dri", "libegl-mesa0",
                      "vulkan-tools", "mesa-utils", "x11-utils"]
+BROWSER_PACKAGES = ["chromium", "chromium-sandbox", "surf", "suckless-tools", "x11-utils"]
+BROWSER_PROGRAMS = ("usr/bin/chromium", "usr/lib/chromium/chromium", "usr/lib/chromium/chrome-sandbox",
+                    "usr/bin/surf", "usr/bin/dmenu", "usr/bin/xprop")
 GPU_CHECK = REPO / "tests/graphics/nanami-gpu-check"
 VENUS_ICD = "usr/share/vulkan/icd.d/virtio_icd.json"
 PRIVATE_ICD = "usr/lib/nanami/venus/icd.json"
@@ -49,13 +52,19 @@ exec "$@"
 """
 
 
-def bootstrap_command(archive, mirror, mode="auto", graphics=False):
+def bootstrap_packages(graphics=False, browsers=False):
+    # Both the graphics tools and Surf's URL prompt use x11-utils.
+    packages = PACKAGES + (GRAPHICS_PACKAGES if graphics else []) + (BROWSER_PACKAGES if browsers else [])
+    return list(dict.fromkeys(packages))
+
+
+def bootstrap_command(archive, mirror, mode="auto", graphics=False, browsers=False):
     # An explicit mirror suppresses mmdebstrap's automatic security source.
     # Keep custom mirrors (including snapshots) self-contained.
     sources = [mirror]
     if mirror.rstrip("/") == DEFAULT_MIRROR:
         sources.append(f"deb {DEFAULT_MIRROR}-security {SUITE}-security main")
-    packages = PACKAGES + GRAPHICS_PACKAGES if graphics else PACKAGES
+    packages = bootstrap_packages(graphics, browsers)
     return ["mmdebstrap", f"--mode={mode}", "--architectures=amd64", "--variant=minbase",
             "--aptopt=Apt::Install-Recommends=false", "--include=" + ",".join(packages),
             SUITE, str(archive), *sources]
@@ -67,11 +76,11 @@ def bootstrap_backend(backend):
     return backend
 
 
-def docker_bootstrap_command(mirror, mode="auto", image=DOCKER_IMAGE, name=None, graphics=False):
+def docker_bootstrap_command(mirror, mode="auto", image=DOCKER_IMAGE, name=None, graphics=False, browsers=False):
     if mode not in ("auto", "root"):
         raise ValueError("Docker bootstrap uses root mode; --mode unshare is native-only")
     command = ["docker", "run", "--rm", "--platform", "linux/amd64"]
-    bootstrap = bootstrap_command("-", mirror, "root", graphics)
+    bootstrap = bootstrap_command("-", mirror, "root", graphics, browsers)
     if platform.system() == "Linux":
         # The package set needs no mounted /proc, /sys or /dev in the chroot.
         bootstrap.insert(1, "--skip=chroot/mount")
@@ -86,7 +95,7 @@ def docker_bootstrap_command(mirror, mode="auto", image=DOCKER_IMAGE, name=None,
     return [*command, image, "/bin/sh", "-ec", DOCKER_SETUP, "nanami-debian", *bootstrap]
 
 
-def bootstrap(archive, mirror, mode="auto", backend="auto", image=DOCKER_IMAGE, graphics=False):
+def bootstrap(archive, mirror, mode="auto", backend="auto", image=DOCKER_IMAGE, graphics=False, browsers=False):
     backend = bootstrap_backend(backend)
     if archive.exists() or archive.is_symlink():
         raise ValueError("refusing to overwrite an existing rootfs archive")
@@ -97,17 +106,17 @@ def bootstrap(archive, mirror, mode="auto", backend="auto", image=DOCKER_IMAGE, 
         raise ValueError("Docker bootstrap requires Docker; install and start Docker Desktop first")
     # Validate the mode before creating output directories or starting Docker.
     if backend == "docker":
-        docker_bootstrap_command(mirror, mode, image)
+        docker_bootstrap_command(mirror, mode, image, graphics=graphics, browsers=browsers)
     archive.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".bootstrap-", dir=archive.parent) as temporary:
         staging = Path(temporary) / "rootfs.tar"
         if backend == "native":
-            subprocess.run(bootstrap_command(staging, mirror, mode, graphics), check=True)
+            subprocess.run(bootstrap_command(staging, mirror, mode, graphics, browsers), check=True)
         else:
             name = "nanami-debian-" + uuid.uuid4().hex
             try:
                 with staging.open("xb") as output:
-                    subprocess.run(docker_bootstrap_command(mirror, mode, image, name, graphics),
+                    subprocess.run(docker_bootstrap_command(mirror, mode, image, name, graphics, browsers),
                                    stdin=subprocess.DEVNULL, stdout=output, check=True)
             finally:
                 # --rm handles normal completion. Explicit removal also covers
@@ -413,7 +422,7 @@ def guest_metadata(entry):
 
 
 def assemble(archive, output, shared_linux=None, graphics=False, venus_build=None, graphics_checks=False,
-             xorg_build=None, check_binaries=None, auto_graphics=False, user_profiles=False):
+             xorg_build=None, check_binaries=None, auto_graphics=False, user_profiles=False, browsers=False):
     if not graphics and (venus_build is not None or graphics_checks or xorg_build is not None):
         raise ValueError("installing GPU software requires --with-graphics")
     if output.exists() or output.is_symlink():
@@ -434,6 +443,13 @@ def assemble(archive, output, shared_linux=None, graphics=False, venus_build=Non
             header = stream.read(20)
         if header[:6] != bytes([127, 69, 76, 70, 2, 1]) or len(header) < 20 or int.from_bytes(header[18:20], "little") != 62:
             raise ValueError("Debian rootfs must use amd64 ELF64 binaries")
+        if browsers:
+            # Also check explicitly supplied archives and offline cache hits.
+            for path in BROWSER_PROGRAMS:
+                program = entries.get(path)
+                if not program or not program.isfile() or not program.size or not program.mode & 0o001:
+                    raise ValueError(f"--with-browsers requires an executable /{path} in the Debian rootfs")
+            user_profiles = True
         staging = Path(temporary)
         overlay = staging / "overlay"
         root = overlay / "debian/rootfs"
@@ -528,7 +544,7 @@ def assemble(archive, output, shared_linux=None, graphics=False, venus_build=Non
         with archive.open("rb") as stream:
             checksum = hashlib.file_digest(stream, "sha256").hexdigest()
         manifest = {"suite": SUITE, "architecture": "amd64",
-                    "bootstrap_include": PACKAGES + GRAPHICS_PACKAGES if graphics else PACKAGES,
+                    "bootstrap_include": bootstrap_packages(graphics, browsers),
                     "profiles": [name for name, _, _ in profiles],
                     "archive_sha256": checksum, "shared_linux": payload, "overlay_format": "tar"}
         if venus_build is not None:
@@ -589,6 +605,8 @@ def arguments(argv=None):
     parser.add_argument("--output", type=Path, help="new destination directory, never overwrite guest data")
     parser.add_argument("--image", action="store_true", help="also build a bootable Nanami disk")
     parser.add_argument("--with-tests", action="store_true", help="include the native negoto smoke helper (disk or --image)")
+    parser.add_argument("--with-browsers", action="store_true",
+                        help="include Chromium, Surf, the Surf URL prompt and non-root Debian profiles")
     parser.add_argument("--with-graphics", action="store_true",
                         help="include Mesa Venus, Zink, Vulkan tools and two GPU-enabled profiles (CC targets Linux amd64)")
     parser.add_argument("--with-graphics-checks", action="store_true",
@@ -599,13 +617,15 @@ def arguments(argv=None):
                         help="use the private ICD from nanami/servers/apps/alter/shared/mesa/build-mesa.sh for the GPU profiles")
     parser.add_argument("--xorg-build", type=Path,
                         help="use the DRI3 module from thirdparty/debian/xorg/build.sh for the GPU desktop")
-    parser.add_argument("--size-mib", type=int, default=2048,
-                        help="ext2 root filesystem size in MiB (default %(default)s). "
+    parser.add_argument("--size-mib", type=int,
+                        help="ext2 root filesystem size in MiB (default 2048, or 4096 with --with-browsers). "
                              "The disk also includes the EFI partition, alignment and GPT.")
     parser.add_argument("--offline", action="store_true", help="use existing rootfs, graphics and Cargo caches only")
     parser.add_argument("--shared-linux-dir", type=Path, help="explicitly import this host directory into a recipe")
     parser.add_argument("--no-shared-linux", action="store_true")
     args = parser.parse_args(argv)
+    if args.size_mib is None:
+        args.size_mib = 4096 if args.with_browsers else 2048
     if args.action == "disk":
         if args.venus_build or args.xorg_build:
             parser.error("custom drivers require the individual build options without disk")
@@ -622,11 +642,15 @@ def arguments(argv=None):
         if args.shared_linux_dir and not args.no_shared_linux and not args.shared_linux_dir.is_dir():
             parser.error("--shared-linux-dir must name an existing directory")
         if args.rootfs_tar is None:
-            args.rootfs_tar = args.cache_dir / "trixie-amd64-graphics.tar"
+            suffix = "-browsers" if args.with_browsers else ""
+            args.rootfs_tar = args.cache_dir / f"trixie-amd64-graphics{suffix}.tar"
             if not args.offline and not args.rootfs_tar.exists():
                 args.bootstrap = True
     else:
-        args.rootfs_tar = args.rootfs_tar or (args.cache_dir or HERE / "downloads") / "trixie-amd64.tar"
+        suffix = ""
+        if args.with_browsers:
+            suffix = "-graphics-browsers" if args.with_graphics else "-browsers"
+        args.rootfs_tar = args.rootfs_tar or (args.cache_dir or HERE / "downloads") / f"trixie-amd64{suffix}.tar"
         args.output = args.output or HERE / "build"
         args.shared_linux_dir = args.shared_linux_dir or REPO / "shared-linux"
     if (args.venus_build is not None or args.xorg_build is not None or args.with_graphics_checks) and not args.with_graphics:
@@ -666,7 +690,8 @@ def package(args, directory, graphics_dir=None):
         shared = None
     output = assemble(args.rootfs_tar, directory.absolute(), shared, args.with_graphics, graphics_dir or args.venus_build,
                       args.with_graphics_checks or (args.with_tests and args.with_graphics), args.xorg_build,
-                      graphics_dir, auto_graphics=args.action == "disk", user_profiles=args.action == "disk")
+                      graphics_dir, auto_graphics=args.action == "disk", user_profiles=args.action == "disk",
+                      browsers=args.with_browsers)
     if args.image:
         cargo = os.environ.get("CARGO", "cargo")
         payload = ["--graphics"] if args.action == "disk" else []
@@ -708,14 +733,15 @@ def main(argv=None):
     if args.print_bootstrap_command:
         if bootstrap_backend(args.bootstrap_backend) == "docker":
             command = docker_bootstrap_command(args.mirror, args.mode, args.docker_image,
-                                               graphics=args.with_graphics)
+                                               graphics=args.with_graphics, browsers=args.with_browsers)
             print(shlex.join(command) + " > " + shlex.quote(str(args.rootfs_tar)))
         else:
-            print(shlex.join(bootstrap_command(args.rootfs_tar, args.mirror, args.mode, args.with_graphics)))
+            print(shlex.join(bootstrap_command(args.rootfs_tar, args.mirror, args.mode,
+                                               args.with_graphics, args.with_browsers)))
         return
     if args.bootstrap:
         bootstrap(args.rootfs_tar, args.mirror, args.mode, args.bootstrap_backend, args.docker_image,
-                  args.with_graphics)
+                  args.with_graphics, args.with_browsers)
     if args.action != "disk":
         package(args, args.output)
         return

@@ -48,9 +48,13 @@ negoto run -b /alter/linux/debian d
 negoto run -b /alter/linux/debian-desktop --resolution 1280x720 x
 ```
 
-For [Chromium and Surf](thirdparty/debian/README.md#browsers-in-xfce), use
-the root console to install packages and `debian-desktop-user` to run Xfce
-as UID 1000. The original desktop still runs as root.
+For [Chromium and Surf](thirdparty/debian/README.md#browsers-in-xfce), build
+with `--with-browsers` for a 4 GiB root with both browsers installed.
+Run Xfce as UID 1000 from the Nanami shell.
+
+```text
+negoto run -b /alter/linux/debian-desktop-user --resolution 1920x1080 desktop
+```
 
 See the [build options](thirdparty/debian/README.md#build-a-disk) and
 [physical Intel test guide](docs/gpu-bare-metal.md). The experimental

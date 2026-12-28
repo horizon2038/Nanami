@@ -73,6 +73,51 @@ class DebianBuild(unittest.TestCase):
                                  expected[:index + 1])
                 self.assertEqual("checks passed" in text, not fail)
 
+    def test_browser_packages_are_optional_for_both_bootstrap_backends(self):
+        browsers = {"chromium", "chromium-sandbox", "surf", "suckless-tools"}
+        for graphics in (False, True):
+            for enabled in (False, True):
+                commands = [
+                    build.bootstrap_command("-", build.DEFAULT_MIRROR, graphics=graphics, browsers=enabled),
+                    build.docker_bootstrap_command(build.DEFAULT_MIRROR, graphics=graphics, browsers=enabled),
+                ]
+                for command in commands:
+                    include, = [arg for arg in command if arg.startswith("--include=")]
+                    packages = include.removeprefix("--include=").split(",")
+                    self.assertEqual(len(packages), len(set(packages)))
+                    self.assertEqual(browsers.intersection(packages), browsers if enabled else set())
+                    self.assertEqual("x11-utils" in packages, enabled or graphics)
+                    self.assertEqual("mesa-vulkan-drivers" in packages, graphics)
+
+    def test_browser_archive_has_a_regular_desktop_and_the_url_prompt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source.tar"
+            accounts = [("etc/passwd", b"root:x:0:0::/root:/bin/sh\n", None),
+                        ("etc/group", b"root:x:0:\n", None)]
+            programs = [("usr/bin/" + name, b"test", None)
+                        for name in ("chromium", "surf", "xprop", "dmenu")]
+            programs += [("usr/lib/chromium/" + name, b"test", None)
+                         for name in ("chromium", "chrome-sandbox")]
+            for omitted in programs:
+                archive(source, accounts + [p for p in programs if p != omitted])
+                with self.assertRaisesRegex(ValueError, omitted[0]):
+                    build.assemble(source, root / "missing", browsers=True)
+                self.assertFalse((root / "missing").exists())
+            archive(source, accounts + programs)
+            output = root / "result"
+            build.main(["--with-browsers", "--rootfs-tar", str(source), "--output", str(output),
+                        "--offline", "--no-shared-linux"])
+            manifest = json.loads((output / "manifest.json").read_text())
+            self.assertIn("debian-desktop-user", manifest["profiles"])
+            self.assertIn("suckless-tools", manifest["bootstrap_include"])
+            with tarfile.open(output / "overlay.tar") as image:
+                config = json.load(image.extractfile("debian-desktop-user/config.json"))
+                self.assertEqual(config["process"]["user"]["uid"], 1000)
+                for path, _, _ in programs:
+                    member = image.getmember("debian/rootfs/" + path)
+                    self.assertEqual(member.mode & 0o6001, 1)
+
     def test_user_profiles_get_private_directories_and_no_host_ownership(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

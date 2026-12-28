@@ -60,7 +60,8 @@ no-execution observer and test autostart unless built for testing.
 ### Choose a disk size
 
 `--size-mib` sets the ext2 root filesystem capacity. The default is
-2048 MiB. Choose a larger root for extra packages and home directories.
+2048 MiB or 4096 MiB with `--with-browsers`. Choose a larger root for
+extra packages and home directories.
 For example, a 4096 MiB root fits on an 8 GB drive.
 
 ```sh
@@ -140,13 +141,29 @@ does not install newly added packages. Existing guests can use
 
 ### Browsers in Xfce
 
-Use a [4 GiB or larger root](#choose-a-disk-size) for both browsers. Start
-`negoto run -b /alter/linux/debian admin` in Nanami Shell. Install the
-packages in the Debian console and exit it before launching Xfce.
+To include Chromium, Surf and the tools for Surf's URL prompt, run this
+command on the build host.
+
+```sh
+./thirdparty/debian/build.py disk --with-browsers --output out/debian-browsers
+```
+
+Boot `out/debian-browsers/nanami-debian.img` and start the regular desktop
+below. The browser build uses a 4 GiB root by default and caches
+`trixie-amd64-graphics-browsers.tar` separately from the standard archive.
+Use the same flag with `--offline` to reuse that cache. A custom
+`--rootfs-tar` needs the browser packages and their dependencies already
+installed. Leave UID and GID 1000 available for the
+[regular account](#build-a-disk).
+
+To install the packages in a running Debian guest instead, use a
+[4 GiB or larger root](#choose-a-disk-size). Start
+`negoto run -b /alter/linux/debian admin` in Nanami Shell. In the
+Debian console, install the packages and exit before launching Xfce.
 
 ```sh
 apt-get update
-apt-get install --no-install-recommends chromium surf
+apt-get install --no-install-recommends chromium chromium-sandbox surf suckless-tools x11-utils
 exit
 ```
 
@@ -169,10 +186,9 @@ These profiles keep Chromium's normal launch flags. Alter implements a
 It lacks network and mount namespaces. Treat this as experimental browser
 support and use trusted content. See the [local navigation check](../../tests/alter-linux/README.md#chromium-window-and-navigation).
 
-Starting
-`surf` without a URL opens a blank window. Its Ctrl+G URL prompt additionally
-needs `dmenu` and `xprop` (`apt install suckless-tools x11-utils`); these are
-optional and are not added to the default image.
+Starting `surf` without a URL opens a blank window. Press Ctrl+G, type
+a URL and press Enter. The prompt uses `dmenu` and `xprop` from
+`suckless-tools` and `x11-utils`.
 
 The default bootstrap includes Debian's `trixie-security` source. Run
 `apt-get update` before installing Surf so APT can select matching WebKitGTK
@@ -340,7 +356,8 @@ python3 thirdparty/debian/build.py --rootfs-tar /path/to/trixie-amd64.tar --imag
 ```
 
 The output is `thirdparty/debian/build/nanami-debian.img`. The default rootfs
-capacity is 2048 MiB, configurable with `--size-mib`. The Debian tree is imported
+capacity is 2048 MiB or 4096 MiB with `--with-browsers`. You can set it with
+`--size-mib`. The Debian tree is imported
 directly from `overlay.tar` into ext2, without extracting it onto the host.
 Case-distinct names such as `Thunar` and `thunar` are preserved on ordinary
 case-insensitive macOS volumes. Debian images use 4 KiB ext2 blocks so large

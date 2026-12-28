@@ -178,9 +178,12 @@ pub(super) fn control(r: &mut Runtime, broker: &Rc<Broker>, mut header: Header, 
         }
         // SAFETY: adapter discovery established the private service slot.
         let client = unsafe { service::Context::open_with_release(port, signal) }.map_err(|e| {
-            nanami_runtime::println!("[alter.gpu] context failed {}", e);
+            if let Some(count) = broker.queue.borrow_mut().record_open_error(e) {
+                nanami_runtime::println!("[alter.gpu] context failed {} consecutive={}", e, count);
+            }
             EIO
         })?;
+        broker.queue.borrow_mut().open_errors = None;
         let events = broker.features & nanami_uapi::gpu::venus::render::FENCE_EVENTS != 0;
         let drain = broker.features & nanami_uapi::gpu::venus::render::DRAIN_UNPOSTED != 0;
         render.driver = Some(Rc::new(Context {

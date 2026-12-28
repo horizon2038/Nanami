@@ -247,9 +247,21 @@ pub struct Queue {
     pub unfenced: Option<(Header, Completion)>,
     pub next_token: u64,
     pub next_resource: u32,
+    pub open_errors: Option<(nanami_uapi::RequestError, u32)>,
 }
 
 impl Queue {
+    // Browsers can probe a lost device once for every new render fd.
+    // Keep trying every OPEN, but bound serial output per session.
+    pub fn record_open_error(&mut self, error: nanami_uapi::RequestError) -> Option<u32> {
+        let count = match self.open_errors {
+            Some((last, n)) if last == error => n.saturating_add(1),
+            _ => 1,
+        };
+        self.open_errors = Some((error, count));
+        (count == 1 || (count >= 16 && count.is_power_of_two())).then_some(count)
+    }
+
     // Poll and RECEIVE must select the same work. Preserve ordering
     // within a context (including UNREF and CLOSE), while independent
     // contexts can dispatch past one awaiting an external fence.

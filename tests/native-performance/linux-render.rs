@@ -16,6 +16,7 @@ pub struct Trace {
     pub submits: Vec<Vec<u8>>,
     controls: Vec<Word>,
     pub unavailable: bool,
+    pub open_error: Option<RequestError>,
     pub shared_blobs: bool,
     pub timelines: bool,
     pub notice: Option<Word>,
@@ -60,6 +61,7 @@ fn request(port: Word, code: Word, args: [Word;4], words: u8) -> Result<(Word,Wo
             return Ok((flags, 0));
         }
         if op == api::OPEN {
+            if let Some(error) = state.open_error { return Err(error); }
             let control = state.page();
             let context = 93 + state.controls.len();
             state.controls.push(control);

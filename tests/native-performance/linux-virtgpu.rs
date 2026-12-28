@@ -1482,6 +1482,44 @@ fn native_gpu_session_uses_its_actual_resource_and_releases_on_last_memory_refer
 
 
 #[test]
+fn repeated_context_errors_have_bounded_diagnostics_per_session() {
+    let mut queue = poll_objects::virtgpu::Queue::default();
+    let reports: Vec<_> = (0..100)
+        .filter_map(|_| queue.record_open_error(RequestError::Status(5)))
+        .collect();
+    assert_eq!(reports, [1, 16, 32, 64]);
+    assert_eq!(queue.record_open_error(RequestError::Transport), Some(1));
+    assert_eq!(queue.record_open_error(RequestError::Status(5)), Some(1));
+}
+
+#[test]
+fn context_error_reporting_does_not_throttle_retries_or_hide_recovery() {
+    use nanami_uapi::gpu::venus::render as api;
+    gpu::TRACE.with_borrow_mut(|trace| {
+        *trace = Default::default();
+        trace.open_error = Some(RequestError::Status(5));
+    });
+    let mut r = runtime();
+    let client = virtgpu::open(&mut r, 1, 0).unwrap();
+    let broker = virtgpu::registered(&r, 1).unwrap();
+    let params = [1u64, 4, 2, 64];
+    let mut args = [2, params.as_ptr() as u64];
+    for count in 1..=33 {
+        assert_eq!(call(&mut r, client, CONTEXT, &mut args), Err(EIO));
+        assert_eq!(broker.queue.borrow().open_errors, Some((RequestError::Status(5), count)));
+    }
+    gpu::TRACE.with_borrow_mut(|trace| trace.open_error = Some(RequestError::Transport));
+    assert_eq!(call(&mut r, client, CONTEXT, &mut args), Err(EIO));
+    assert_eq!(broker.queue.borrow().open_errors, Some((RequestError::Transport, 1)));
+    gpu::TRACE.with_borrow_mut(|trace| trace.open_error = None);
+    assert_eq!(call(&mut r, client, CONTEXT, &mut args), Ok(Some(0)));
+    assert_eq!(broker.queue.borrow().open_errors, None);
+    gpu::TRACE.with_borrow(|trace| {
+        assert_eq!(trace.calls.iter().filter(|c| c[0] == api::OPEN).count(), 35);
+    });
+}
+
+#[test]
 fn fdinfo_queries_only_a_supported_live_hardware_context() {
     use nanami_uapi::gpu::{renderer::ClientUsage, venus::render as api};
     let valid = ClientUsage { completed: 17, samples: 16, engine_ns: 6_000_000_001 }.encode();

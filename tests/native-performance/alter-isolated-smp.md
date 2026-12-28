@@ -1070,6 +1070,42 @@ An additional boot of B for each configuration ran
 `./thread-burst --shared-exec` with 440 workers. All eight child execs
 kept the marker in the parent and started with zero in the new image.
 
+### Thread creation beyond the first IPC identifier boundary
+
+Repeat the test with `-DTHREAD_COUNT=440 -DTHREAD_ROUNDS=32`.
+At `ade494f5` the first four-vCPU UtD run stopped at native PID 8192
+during fault resolver setup with 816,422 pages free. The next shell
+fork failed at PID 8193. Both identifiers set a message source bit.
+The [PID allocator](../../nanami/src/nanami_core/process.rs)
+in `e8e5d158` skips these ranges without reusing a PID or changing A9N.
+
+Both builds in this comparison use `e8e5d158`. For A only, replace
+`nanami/src/nanami_core/alpha/threads.rs` with the file from `24466070`
+to use full arenas for shared threads. Keep the interpreter, userland,
+kernel and all other files in the boot archive identical. The order for
+four UtD vCPUs was BA, AB, BA. Interleave one isolated four-vCPU AB
+pair, one UtD single-vCPU BA pair and one isolated single-vCPU AB pair
+after the first BA pair. Keep the same pinning as above.
+
+Each cell gives the median time in milliseconds to create 440 threads
+over rounds 2–32, separately for each boot.
+
+| vCPUs | Mode | A | B |
+| ---: | --- | ---: | ---: |
+| 1 | Isolated | 99.20 | 99.58 |
+| 1 | UtD | 99.92 | 99.46 |
+| 4 | Isolated | 134.10 | 133.67 |
+| 4 | UtD | 134.17, 133.55, 134.06 | 134.43, 133.33, 134.32 |
+
+All 12 runs completed 14,080 thread creations and joins plus 32
+fork/exec/wait cycles each. In every boot, `MemFree` after joining
+dropped 68 KiB from the first to the second round and was then
+identical through round 32. In four-vCPU UtD the median of the three boot
+medians was 134.06 ms for A and 134.32 ms for B, a 0.2% increase.
+The difference seen in the short test's second round was smaller
+over the longer run. Individual loops could take longer in either
+build.
+
 ## Reproduction
 
 The host was a four-core Intel N150 without SMT running Linux

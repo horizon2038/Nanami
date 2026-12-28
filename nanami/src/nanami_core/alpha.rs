@@ -87,7 +87,7 @@ use crate::nanami_core::communication::{
 };
 use crate::nanami_core::cpio;
 use crate::nanami_core::elf_loader::{parse_elf64, page::fill_image_page};
-use crate::nanami_core::memory::MemoryManager;
+use crate::nanami_core::memory::{MemoryManager, PROCESS_ARENA_DIRECTORY_SLOTS};
 use crate::nanami_core::process::{ProcessLazyMappingKind, ProcessManager};
 use crate::nanami_core::vm_space::VmTracker;
 use crate::nanami_utils::descriptor::{make_child_slot_descriptor, make_root_slot_descriptor};
@@ -293,7 +293,9 @@ impl Alpha {
             alpha_address_space,
             environment.capabilities.process_control_block,
             os_port,
-            1usize << root.root_radix,
+            // Even the highest thread slot needs an arena directory entry
+            // if the thread later acquires a private address space.
+            (1usize << root.root_radix).min(PROCESS_ARENA_DIRECTORY_SLOTS),
             &PROCESS_ROOT_RESERVED_SLOTS,
             environment.platform.core_count,
         )?;

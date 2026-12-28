@@ -685,6 +685,7 @@ struct Fake {
     fail_depth_query: bool,
     parents: BTreeMap<usize, usize>,
     fail_revoke: bool,
+    fail_revoke_target: Option<usize>,
     fail_revoke_after: bool,
     huge_failure: Option<(usize, CapabilityError)>,
     huge_successes_before_failure: usize,
@@ -817,6 +818,9 @@ pub mod arch {
                     return Err(CapabilityError::IllegalOperation);
                 }
                 let target = make_child_slot_descriptor(node, fake.caps[&node].radix, index);
+                if fake.fail_revoke_target == Some(target) {
+                    return Err(CapabilityError::IllegalOperation);
+                }
                 assert_eq!(fake.caps[&target].kind, CapabilityType::Generic);
                 loop {
                     let children: Vec<_> = fake
@@ -1965,6 +1969,60 @@ fn large_process_frame_metadata_grows_lazily_and_reuses_its_backing_on_reap() {
         memory.reset_process_arena(10).unwrap();
     }
     assert!(memory.process_frame_arena(10, 0, usize::MAX).is_err());
+}
+
+#[test]
+fn large_frame_groups_follow_live_demand_across_different_root_slots() {
+    let (mut memory, _) = boot(33, true);
+    for root in 10..90 {
+        memory.ensure_process_arena(root).unwrap();
+    }
+    let mut expected = vec![];
+    let mut plateau = None;
+    for root in 10..90 {
+        for group in 0..12 {
+            let chunk = 16 + 32 * group;
+            let source = memory.process_frame_arena(root, chunk, 9).unwrap();
+            if root == 10 {
+                assert!(!expected.contains(&source));
+                expected.push(source);
+            } else {
+                assert_eq!(source, expected[group]);
+            }
+            assert_eq!(memory.process_frame_arena(root, chunk + 31, 9), Ok(source));
+        }
+        memory.reset_process_arena(root).unwrap();
+        let free = memory.physical_memory_info().unwrap().free_pages;
+        assert_eq!(*plateau.get_or_insert(free), free);
+    }
+}
+
+#[test]
+fn no_frame_group_is_reassigned_after_a_partial_revoke() {
+    let (mut memory, _) = boot(33, true);
+    for root in 10..13 {
+        memory.ensure_process_arena(root).unwrap();
+    }
+    let first = memory.process_frame_arena(10, 16, 9).unwrap();
+    let last = memory.process_frame_arena(10, 48, 9).unwrap();
+    assert_ne!(first, last);
+    FAKE.with_borrow_mut(|f| f.fail_revoke_target = Some(last));
+    assert!(memory.reset_process_arena(10).is_err());
+    let peer = memory.process_frame_arena(11, 16, 9).unwrap();
+    assert!(![first, last].contains(&peer));
+    FAKE.with_borrow_mut(|f| f.fail_revoke_target = None);
+    memory.reset_process_arena(10).unwrap();
+    assert_eq!(memory.process_frame_arena(12, 16, 9), Ok(first));
+    assert_eq!(memory.process_frame_arena(12, 48, 9), Ok(last));
+    // Retrying reset for the old root must not revoke a new owner's children.
+    arch::generic::convert(first, CapabilityType::Node, 9, 1, 0, 2000).unwrap();
+    let node = make_root_slot_descriptor(12, 2000);
+    memory.reset_process_arena(10).unwrap();
+    FAKE.with_borrow(|f| assert!(f.caps.contains_key(&node)));
+    assert_eq!(memory.process_frame_arena(11, 16, 9), Ok(peer));
+    assert!(![first, last, peer].contains(&memory.process_frame_arena(10, 16, 9).unwrap()));
+    memory.reset_process_arena(12).unwrap();
+    FAKE.with_borrow(|f| assert!(!f.caps.contains_key(&node)));
 }
 
 #[test]

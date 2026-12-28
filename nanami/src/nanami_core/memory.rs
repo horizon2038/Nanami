@@ -45,7 +45,7 @@ const PAGE_TABLE_POOL_SLOTS: usize = 1 << PAGE_TABLE_POOL_RADIX;
 pub(crate) const SUPERVISOR_POOLS: usize = 71;
 const KERNEL_OBJECT_POOL_RADIX: usize = 27;
 const PROCESS_ARENA_DIRECTORY_RADIX: usize = 12;
-const PROCESS_ARENA_DIRECTORY_SLOTS: usize = 1 << PROCESS_ARENA_DIRECTORY_RADIX;
+pub(super) const PROCESS_ARENA_DIRECTORY_SLOTS: usize = 1 << PROCESS_ARENA_DIRECTORY_RADIX;
 const PROCESS_ARENA_RADIX: usize = 21;
 // Sealed shared-VM threads need a management root and PCB and may have
 // one isolated receiver. They have no private frame or page-table nodes.
@@ -86,6 +86,9 @@ pub struct MemoryManager {
     process_arenas_ready: [bool; PROCESS_ARENA_DIRECTORY_SLOTS],
     thread_arenas: BTreeMap<usize, directory::Slot>,
     process_frame_arenas: BTreeMap<(usize, usize), directory::Slot>,
+    // Unlike the root and PCB, overflow frame nodes have no fixed slot in
+    // a process. Their Generic owners stay in Alpha's private directory.
+    spare_frame_arenas: Vec<directory::Slot>,
     physical_allocator: Option<PhysicalAllocator>,
     initial_generics: [MemoryResource; INITIAL_GENERIC_CAPACITY],
     initial_generic_count: usize,
@@ -229,6 +232,7 @@ impl MemoryManager {
             process_arenas_ready: [false; PROCESS_ARENA_DIRECTORY_SLOTS],
             thread_arenas: BTreeMap::new(),
             process_frame_arenas: BTreeMap::new(),
+            spare_frame_arenas: Vec::new(),
             physical_allocator: None,
             initial_generics: environment.resources,
             initial_generic_count: resources.len(),
@@ -525,13 +529,23 @@ impl MemoryManager {
             return Ok(());
         }
         arch::node::revoke(self.process_arena_directory, process_root_slot as Word)?;
-        for (_, slot) in self
-            .process_frame_arenas
-            .range((process_root_slot, 0)..=(process_root_slot, usize::MAX))
-        {
-            // The directory keeps the Generic owner; revoking resets its
-            // watermark and removes any surviving frame-node children.
+        let groups = (process_root_slot, 0)..=(process_root_slot, usize::MAX);
+        let mut count = 0;
+        for (_, slot) in self.process_frame_arenas.range(groups.clone()) {
+            // Leave the whole set assigned on a partial or uncertain
+            // revoke. A retry must never touch another process's nodes.
             arch::node::revoke(slot.node, slot.index as Word)?;
+            count += 1;
+        }
+        // Every Generic is empty again. If the spare list cannot grow,
+        // keep the old root's entries for its own next use.
+        if count != 0 && self.spare_frame_arenas.try_reserve(count).is_ok() {
+            let first = self.spare_frame_arenas.len();
+            for (_, slot) in self.process_frame_arenas.extract_if(groups, |_, _| true) {
+                self.spare_frame_arenas.push(slot);
+            }
+            // The next VM normally constructs frame groups in ascending order.
+            self.spare_frame_arenas[first..].reverse();
         }
         Ok(())
     }
@@ -563,7 +577,10 @@ impl MemoryManager {
         if let Some(slot) = self.process_frame_arenas.get(&(root_slot, group)) {
             return Ok(slot.descriptor());
         }
-        let slot = self.allocate_directory_arena(PROCESS_ARENA_RADIX)?;
+        let slot = match self.spare_frame_arenas.pop() {
+            Some(slot) => slot,
+            None => self.allocate_directory_arena(PROCESS_ARENA_RADIX)?,
+        };
         let source = slot.descriptor();
         self.process_frame_arenas.insert((root_slot, group), slot);
         Ok(source)

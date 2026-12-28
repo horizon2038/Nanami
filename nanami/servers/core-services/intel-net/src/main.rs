@@ -78,32 +78,12 @@ fn prepare(
     kind: Family,
     timer: Word,
 ) -> Result<Candidate, RequestError> {
+    pci::power_up(port, device.address, |ms| timer::timer_service_sleep_milliseconds(timer, ms))?;
     let bar = pci::probe_bar(port, device.address, 0)?;
     if bar.io || bar.bytes < MMIO_BYTES {
         return Err(RequestError::Unsupported);
     }
-    // D0 and memory decode first; keep INTx and bus mastering disabled until
-    // reset has stopped any firmware queues. Never write PCI status RW1C bits.
-    if pci::read(port, device.address, 6, 2)? & (1 << 4) != 0 {
-        let mut cap = pci::read(port, device.address, 0x34, 1)? as usize & !3;
-        let mut seen = [false; 64];
-        for _ in 0..48 {
-            if cap == 0 {
-                break;
-            }
-            if cap < 0x40 || seen[cap / 4] {
-                return Err(RequestError::Protocol);
-            }
-            seen[cap / 4] = true;
-            let header = pci::read(port, device.address, cap, 4)?;
-            if header as u8 == 1 {
-                let pm = pci::read(port, device.address, cap + 4, 2)?;
-                pci::write(port, device.address, cap + 4, 2, pm & !0x8003)?;
-                timer::timer_service_sleep_milliseconds(timer, 10)?;
-            }
-            cap = ((header >> 8) as u8 & !3) as usize;
-        }
-    }
+    // Keep INTx and bus mastering disabled until reset has stopped firmware queues.
     pci::disable_message_interrupts(port, device.address)?;
     let command = pci::read(port, device.address, 4, 2)?;
     pci::write(port, device.address, 4, 2, (command | 2 | (1 << 10)) & !4)?;

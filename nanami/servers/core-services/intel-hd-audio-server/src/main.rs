@@ -72,6 +72,9 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 
 fn probe(port: Word, timer: Word, device: pci::Device) -> Result<Controller<Mmio>, RequestError> {
     let address = device.address;
+    pci::power_up(port, address, |ms| {
+        timer::timer_service_sleep_milliseconds(timer, ms)
+    })?;
     let bar = pci::probe_bar(port, address, 0)?;
     if bar.io || bar.bytes < MMIO_BYTES {
         return Err(RequestError::Unsupported);

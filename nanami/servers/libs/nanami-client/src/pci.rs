@@ -138,6 +138,46 @@ pub fn probe_bar(port: Word, address: Address, index: Word) -> Result<Bar, Reque
     })
 }
 
+/// Bring an owned type-0 PCI function to D0 before probing its BARs.
+/// The power state can be D3hot after firmware initialization. Preserve
+/// unrelated PMCSR bits and never acknowledge PME status (write-one-clear).
+pub fn power_up(
+    port: Word, address: Address, delay_ms: impl FnOnce(Word) -> Result<(), RequestError>,
+) -> Result<(), RequestError> {
+    if read(port, address, 6, 2)? & (1 << 4) == 0 {
+        return Ok(());
+    }
+    let mut cap = read(port, address, 0x34, 1)? as u8 & !3;
+    let mut seen = 0u64;
+    let mut pmcsr = None;
+    while cap != 0 {
+        let bit = 1u64 << (cap / 4);
+        if cap < 0x40 || seen & bit != 0 {
+            return Err(RequestError::Protocol);
+        }
+        seen |= bit;
+        let header = read(port, address, cap as Word, 4)?;
+        if header as u8 == 1 {
+            if cap > 0xf8 || pmcsr.is_some() {
+                return Err(RequestError::Protocol);
+            }
+            pmcsr = Some(cap as Word + 4);
+        }
+        cap = (header >> 8) as u8 & !3;
+    }
+    if let Some(offset) = pmcsr {
+        let old = read(port, address, offset, 2)?;
+        if old & 3 != 0 {
+            write(port, address, offset, 2, old & !0x8003)?;
+            delay_ms(10)?;
+            if read(port, address, offset, 2)? & 3 != 0 {
+                return Err(RequestError::Protocol);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Preserve unrelated capability controls and never write PCI status RW1C bits.
 pub fn disable_message_interrupts(port: Word, address: Address) -> Result<(), RequestError> {
     prepare_message_interrupts(port, address).map(|_| ())

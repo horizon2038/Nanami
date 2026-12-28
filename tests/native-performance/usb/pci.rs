@@ -318,6 +318,41 @@ fn invalid_interrupt_pin_never_enables_irq() {
 }
 
 #[test]
+fn d0_transition_is_bounded_and_never_acknowledges_pme_status() {
+    let address = pci::Address::new(0, 6, 0);
+    for power in 0..=3 {
+        PCI.with_borrow_mut(|state| {
+            *state = FakePci::default();
+            state.config[0x34 / 4] = 0x48;
+            state.config[0x48 / 4] = 0x6005;
+            state.config[0x60 / 4] = 1;
+            state.config[0x64 / 4] = 0xbeef_8100 | power;
+        });
+        let mut delay = 0;
+        pci_client::power_up(16, address, |ms| { delay += ms; Ok(()) }).unwrap();
+        PCI.with_borrow(|state| {
+            if power == 0 {
+                assert_eq!(delay, 0);
+                assert!(state.writes.is_empty());
+            } else {
+                assert_eq!(delay, 10);
+                assert_eq!(state.writes, [(0x64, 2, 0x100)]);
+            }
+        });
+    }
+    for (at, header) in [(0xfc, 1), (0x40, 0x4001), (0x40, 0x5001)] {
+        PCI.with_borrow_mut(|state| {
+            *state = FakePci::default();
+            state.config[0x34 / 4] = at;
+            state.config[at as usize / 4] = header;
+            state.config[0x50 / 4] = 1;
+        });
+        assert_eq!(pci_client::power_up(16, address, |_| unreachable!()), Err(RequestError::Protocol));
+        PCI.with_borrow(|state| assert!(state.writes.is_empty()));
+    }
+}
+
+#[test]
 fn single_msi_uses_the_declared_width_and_preserves_unrelated_bits() {
     for wide in [false, true] {
         for mask in [false, true] {

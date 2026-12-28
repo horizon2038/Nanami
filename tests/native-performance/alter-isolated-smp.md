@@ -201,6 +201,17 @@ shared child later needs a private VM on exec, Alpha acquires a full
 arena before detaching it. The original root and PCB stay in the small
 arena until reap. Both arenas are reset for reuse by that slot.
 
+Alpha selects the lowest free root slot for a process and the highest
+free slot for a sealed thread that shares a VM. This keeps full arenas
+in use for private address spaces when many threads start and stop.
+Both searches use the same bitmap and can take the last free slot.
+When a large VM exits, Alpha can reuse its additional frame node
+arenas across root slots after [revoking their contents](../../docs/architecture.md).
+To check reuse under a changing process mix, start a browser, navigate
+between two local pages and close it. Repeat in the same desktop and
+record `MemFree` and the remaining browser processes after each exit.
+Compare later cycles separately from the initial library and image loads.
+
 Run `./thread-burst --measure` once per fresh boot with 4 GiB of memory.
 The [large thread group test](../alter-linux/README.md#large-thread-groups)
 runs twice in one process. Compare both rounds in isolated and UtD mode

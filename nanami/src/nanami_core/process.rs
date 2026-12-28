@@ -159,6 +159,8 @@ pub struct ProcessManager {
     // pointer or ownership/authorization state; every hit checks exact PID/used.
     entries: Vec<ProcessEntry>,
     entry_hints: [usize; PROCESS_ENTRY_HINTS],
+    // One bit per candidate starting at PROCESS_ROOT_SLOT_BASE. Permanently
+    // reserved and out-of-range bits remain set. Alpha starts before its heap.
     used_root_slots: Vec<usize>,
     vm_spaces: Vec<ProcessVmSpace>,
     vm_hints: [usize; PROCESS_VM_HINTS],
@@ -1395,6 +1397,14 @@ impl ProcessManager {
     }
 
     pub fn alloc_process_slot(&mut self) -> Result<(usize, usize), CapabilityError> {
+        self.alloc_root_slot(false)
+    }
+
+    pub fn alloc_thread_slot(&mut self) -> Result<(usize, usize), CapabilityError> {
+        self.alloc_root_slot(true)
+    }
+
+    fn alloc_root_slot(&mut self, thread: bool) -> Result<(usize, usize), CapabilityError> {
         // A9N checks the message source even for IPC_PORT_IDENTIFY, where
         // that register holds the badge. PIDs are also the badges on fault
         // and service ports. Carry past the source bits when incrementing
@@ -1404,19 +1414,43 @@ impl ProcessManager {
         if pid & nanami_uapi::service::SESSION_IDENTIFIER_BIT != 0 {
             return Err(CapabilityError::InvalidArgument);
         }
-        let mut slot = PROCESS_ROOT_SLOT_BASE;
-        while slot < self.root_slot_limit {
-            if !self.is_root_slot_reserved(slot) && !self.used_root_slots.contains(&slot) {
-                self.next_pid = (pid | SOURCE_BITS)
-                    .checked_add(1)
-                    .ok_or(CapabilityError::InvalidArgument)?
-                    & !SOURCE_BITS;
-                self.used_root_slots.push(slot);
-                return Ok((pid, slot));
+        const BITS: usize = usize::BITS as usize;
+        if self.used_root_slots.is_empty() {
+            let count = self.root_slot_limit.saturating_sub(PROCESS_ROOT_SLOT_BASE);
+            let words = count.div_ceil(BITS);
+            self.used_root_slots.try_reserve_exact(words)
+                .map_err(|_| CapabilityError::InvalidArgument)?;
+            self.used_root_slots.resize(words, 0);
+            if count % BITS != 0 {
+                self.used_root_slots[words - 1] = usize::MAX << (count % BITS);
             }
-            slot += 1;
+            for &slot in self.reserved_root_slots {
+                if (PROCESS_ROOT_SLOT_BASE..self.root_slot_limit).contains(&slot) {
+                    let bit = slot - PROCESS_ROOT_SLOT_BASE;
+                    self.used_root_slots[bit / BITS] |= 1 << (bit % BITS);
+                }
+            }
         }
-        Err(CapabilityError::InvalidArgument)
+        // Keep small, sealed shared-VM arenas at the high end and private
+        // process arenas at the low end. Either can use the last free slot.
+        let mut words = self.used_root_slots.iter();
+        let index = if thread {
+            words.rposition(|&used| used != usize::MAX)
+        } else {
+            words.position(|&used| used != usize::MAX)
+        }.ok_or(CapabilityError::InvalidArgument)?;
+        let used = &mut self.used_root_slots[index];
+        let bit = if thread {
+            BITS - 1 - used.leading_ones() as usize
+        } else {
+            used.trailing_ones() as usize
+        };
+        self.next_pid = (pid | SOURCE_BITS)
+            .checked_add(1)
+            .ok_or(CapabilityError::InvalidArgument)?
+            & !SOURCE_BITS;
+        *used |= 1 << bit;
+        Ok((pid, PROCESS_ROOT_SLOT_BASE + index * BITS + bit))
     }
 
     pub fn set_platform_information_access(
@@ -1432,12 +1466,15 @@ impl ProcessManager {
     }
 
     pub fn release_process_slot_reservation(&mut self, root_slot: usize) {
-        if let Some(slot_index) = self
-            .used_root_slots
-            .iter()
-            .position(|slot| *slot == root_slot)
+        if !(PROCESS_ROOT_SLOT_BASE..self.root_slot_limit).contains(&root_slot)
+            || self.reserved_root_slots.contains(&root_slot)
         {
-            self.used_root_slots.swap_remove(slot_index);
+            return;
+        }
+        let bit = root_slot - PROCESS_ROOT_SLOT_BASE;
+        let bits = usize::BITS as usize;
+        if let Some(word) = self.used_root_slots.get_mut(bit / bits) {
+            *word &= !(1 << (bit % bits));
         }
     }
 
@@ -1484,12 +1521,6 @@ impl ProcessManager {
         self.lazy_mappings.retain(|mapping| mapping.pid != pid);
         self.rebuild_lazy_mapping_buckets();
         self.drop_physical_allocations_for_pid(pid);
-    }
-
-    fn is_root_slot_reserved(&self, slot: usize) -> bool {
-        self.reserved_root_slots
-            .iter()
-            .any(|reserved| *reserved == slot)
     }
 
     pub fn find_entry_by_pid(&self, pid: usize) -> Option<ProcessEntry> {
@@ -1712,13 +1743,7 @@ impl ProcessManager {
         }
 
         if release_root_slot {
-            if let Some(slot_index) = self
-                .used_root_slots
-                .iter()
-                .position(|slot| *slot == root_slot)
-            {
-                self.used_root_slots.swap_remove(slot_index);
-            }
+            self.release_process_slot_reservation(root_slot);
         }
         self.remove_vm_space(pid);
         self.frame_chunks.retain(|chunk| chunk.pid != pid);

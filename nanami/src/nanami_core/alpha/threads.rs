@@ -117,7 +117,11 @@ impl Alpha {
                 }
             }
         }
-        let (pid, root_slot) = self.processes.alloc_process_slot()?;
+        let (pid, root_slot) = if shared_vm && source.capabilities_sealed {
+            self.processes.alloc_thread_slot()?
+        } else {
+            self.processes.alloc_process_slot()?
+        };
         let mut stage = "process-arena";
         let result = self.create_raw_task(
             pid,

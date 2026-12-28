@@ -164,6 +164,91 @@ fn process_ids_cross_ipc_source_boundaries_with_unique_normal_badges() {
 }
 
 #[test]
+fn process_and_thread_slots_share_the_full_range_and_skip_reserved_bits() {
+    use nanami_core::process::PROCESS_ROOT_SLOT_BASE as BASE;
+    const RESERVED: &[usize] = &[0, BASE - 1, BASE, BASE + 63, BASE + 64, BASE + 132, 1025, usize::MAX];
+    for limit in [0, BASE - 1, BASE, BASE + 1, BASE + 2, BASE + 64, BASE + 65,
+                  BASE + 127, BASE + 128, BASE + 133, 4096] {
+        let mut m = ProcessManager::new_alpha(1, 2, 99, 3, limit, RESERVED, 4).unwrap();
+        let mut free = (BASE..limit).filter(|s| !RESERVED.contains(s));
+        let mut assigned = vec![];
+        let mut next_pid = 1;
+        loop {
+            let thread = next_pid % 3 != 0;
+            let Some(slot) = (if thread { free.next_back() } else { free.next() }) else { break; };
+            let result = if thread { m.alloc_thread_slot() } else { m.alloc_process_slot() };
+            assert_eq!(result, Ok((next_pid, slot)));
+            next_pid += 1;
+            assigned.push(slot);
+        }
+        for &invalid in RESERVED.iter().chain([limit, limit + 1].iter()) {
+            m.release_process_slot_reservation(invalid);
+        }
+        assert_eq!(m.alloc_thread_slot(), Err(CapabilityError::InvalidArgument));
+        assert_eq!(m.alloc_process_slot(), Err(CapabilityError::InvalidArgument));
+        assigned.sort_unstable();
+        for &slot in assigned.iter().step_by(3) {
+            m.release_process_slot_reservation(slot);
+            m.release_process_slot_reservation(slot);
+        }
+        for &slot in assigned.iter().step_by(3) {
+            assert_eq!(m.alloc_process_slot(), Ok((next_pid, slot)));
+            next_pid += 1;
+        }
+        assert!(m.alloc_thread_slot().is_err());
+    }
+}
+
+#[test]
+fn failing_to_allocate_the_slot_bitmap_preserves_the_first_pid_and_both_ends() {
+    use nanami_core::process::PROCESS_ROOT_SLOT_BASE as BASE;
+    let mut m = manager();
+    let words = (4096 - BASE).div_ceil(usize::BITS as usize);
+    FAIL_LOOKUP_BYTES.with(|fail| fail.set(words * size_of::<usize>()));
+    assert_eq!(m.alloc_thread_slot(), Err(CapabilityError::InvalidArgument));
+    assert_eq!(FAIL_LOOKUP_BYTES.with(|fail| fail.replace(0)), 0);
+    assert_eq!(m.alloc_thread_slot(), Ok((1, 4095)));
+    assert_eq!(m.alloc_process_slot(), Ok((2, BASE)));
+}
+
+#[test]
+fn task_slot_reuse_respects_reap_and_rollback_and_needs_no_warm_allocations() {
+    let mut m = ProcessManager::new_alpha(1, 2, 99, 3, 201, &[], 4).unwrap();
+    let (pid, slot) = m.alloc_thread_slot().unwrap();
+    install(&mut m, pid, slot);
+    assert!(m.reap_process(pid, true).is_err());
+    assert!(m.alloc_process_slot().is_err());
+    m.mark_exited(pid, 1, 0).unwrap();
+    m.reap_process(pid, false).unwrap();
+    assert!(m.alloc_process_slot().is_err());
+    m.release_process_slot_reservation(slot);
+    let (pid, reused) = m.alloc_process_slot().unwrap();
+    assert_eq!(reused, slot);
+    install(&mut m, pid, reused);
+    m.mark_exited(pid, 1, 0).unwrap();
+    m.reap_process(pid, true).unwrap();
+    let (pid, reused) = m.alloc_thread_slot().unwrap();
+    assert_eq!(reused, slot);
+    m.discard_process_artifacts(pid, reused);
+    assert_eq!(m.alloc_process_slot().unwrap().1, slot);
+
+    let mut m = manager();
+    let first = m.alloc_process_slot().unwrap().1;
+    PROTECT_ALLOCATIONS.with(|count| count.set(Some(0)));
+    for _ in 0..16 {
+        for i in 0..440 {
+            assert_eq!(m.alloc_thread_slot().unwrap().1, 4095 - i);
+        }
+        for i in 0..440 {
+            m.release_process_slot_reservation(4095 - i);
+        }
+    }
+    let allocations = PROTECT_ALLOCATIONS.with(|count| count.replace(None)).unwrap();
+    assert_eq!(allocations, 0);
+    assert_eq!(m.alloc_process_slot().unwrap().1, first + 1);
+}
+
+#[test]
 fn prepared_snapshot_deferral_moves_existing_records_without_allocating_or_recounting_ram() {
     let mut m = manager();
     install(&mut m, 1, 201);

@@ -114,7 +114,11 @@ pub(super) fn can_try_cold_write_view(runtime: &Runtime, pid: Word) -> bool {
         || runtime.current_fault_pid != pid { return false; }
     let Some(process) = runtime.managed_process(pid).filter(|process|
         !process.exited && process.vm_group != 0) else { return false; };
-    !runtime.vm_member_indices(pid).any(|index| active_vm_user(runtime, index, process.vm_group))
+    !has_active_peer(runtime, pid, process.vm_group)
+}
+
+pub(super) fn has_active_peer(runtime: &Runtime, pid: Word, group: Word) -> bool {
+    runtime.vm_member_indices(pid).any(|index| active_vm_user(runtime, index, group))
 }
 
 pub(super) fn invalidate_write_origin(runtime: &Runtime, pid: Word) {

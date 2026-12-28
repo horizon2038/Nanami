@@ -615,7 +615,7 @@ pub fn request_process_memory_residency(_: Word, _: Word, _: usize) -> Result<Wo
 }
 mod guest_views {
     pub(super) fn invalidate_range(_: &super::Runtime, _: super::Word, base: usize, size: usize) {
-        assert!(super::STACK_QUIESCED.get());
+        assert_eq!(super::STACK_QUIESCED.get(), size != 4096);
         if size == 4096 {
             assert_eq!(base, super::EXPECTED_PAGE.get());
         } else if let Some(start) = super::PREFIX_BASE.get() {
@@ -632,6 +632,10 @@ mod guest_views {
 }
 mod private_memory {
     use super::*;
+    pub fn has_active_peer(runtime: &Runtime, pid: Word, group: Word) -> bool {
+        assert_eq!(runtime.vm_group(pid), group);
+        pid == 1 && group == runtime.child.vm_group
+    }
     pub fn with_vm_quiescence<T>(_: &Runtime, _: Word, operation: impl FnOnce() -> Result<T, i32>)
         -> Result<T, i32>
     {
@@ -2054,7 +2058,7 @@ pub fn request_process_fresh_anonymous_fault_supported() -> Result<bool, ()> {
     Ok(true)
 }
 pub fn request_process_try_fresh_anonymous_fault(pid: Word, page: Word) -> Result<bool, ()> {
-    assert!(STACK_QUIESCED.get());
+    assert!(!STACK_QUIESCED.get());
     assert_eq!((pid, page), (1, EXPECTED_PAGE.get()));
     SINGLE_CALLS.set(SINGLE_CALLS.get() + 1);
     LARGE_REPLY.get()
@@ -2382,9 +2386,13 @@ fn isolated_reads_only_request_fresh_pages_with_current_rw_access_and_a_live_hin
     assert_eq!(SINGLE_CALLS.get(), 3);
     assert_eq!(r.anonymous_writes.get(1, 1).map(|tip| tip.page), None);
 
+    // A single fresh page does not require a successful VM stop.
+    // A second adjacent read covers a whole tail and still does.
     table.remember_first_touch(N, 2*N);
+    EXPECTED_PAGE.set(N);
     STACK_QUIESCE_FAIL.set(true);
-    assert_eq!(try_large_fault(&r, 1, N, 4), Some(false));
+    assert_eq!(try_large_fault(&r, 1, N, 4), Some(true));
+    assert_eq!(try_large_fault(&r, 1, N + 4096, 4), Some(false));
     STACK_QUIESCE_FAIL.set(false);
     table.remember_first_touch(N, 2*N);
     r.fresh_page_support.set(Some(false));
@@ -2394,9 +2402,60 @@ fn isolated_reads_only_request_fresh_pages_with_current_rw_access_and_a_live_hin
     assert!(r.add_anonymous_mapping(1, N, N, 1));
     table.remember_first_touch(N, 2*N);
     assert_eq!(try_large_fault(&r, 1, N, 4), None);
-    assert_eq!(SINGLE_CALLS.get(), 3);
+    assert_eq!(SINGLE_CALLS.get(), 4);
     assert_eq!(SINGLE_PROBES.get(), 1);
     EXPECTED_INVALIDATION.set(N);
+    r.process.mappings.release();
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn shared_vm_first_write_preserves_the_rest_of_the_leaf_for_a_read() {
+    use large_fault::{try_large_fault, LARGE_PAGE as N};
+    for (reply, expected) in [(Ok(true), Some(true)), (Ok(false), None), (Err(()), Some(false))] {
+        let mut r = Runtime::new();
+        assert!(r.add_anonymous_mapping(1, N, N, 3));
+        r.child.vm_group = r.process.vm_group;
+        let table = r.process.mappings;
+        table.remember_first_touch(N, 2 * N);
+        LARGE_REPLY.set(reply);
+        SINGLE_CALLS.set(0);
+        LARGE_CALLS.set(0);
+        EXPECTED_PAGE.set(N);
+        EXPECTED_INVALIDATION.set(4096);
+        STACK_QUIESCE_FAIL.set(true);
+        assert_eq!(try_large_fault(&r, 1, N + 3, 6), expected);
+        assert_eq!(r.anonymous_writes.get(1, 1).map(|tip| tip.page),
+            (reply == Ok(true)).then_some(N));
+        assert_eq!(try_large_fault(&r, 1, N + 3, 6), None);
+        assert_eq!(try_large_fault(&r, 1, N + 3, 4), None);
+        assert_eq!(try_large_fault(&r, 1, N + 4096, 6), None);
+        assert_eq!(SINGLE_CALLS.get(), 1);
+        EXPECTED_PAGE.set(2 * N - 4096);
+        assert_eq!(try_large_fault(&r, 1, 2 * N - 1, 4), expected);
+        assert_eq!(SINGLE_CALLS.get(), 2);
+        assert_eq!(LARGE_CALLS.get(), 0);
+        STACK_QUIESCE_FAIL.set(false);
+        EXPECTED_INVALIDATION.set(N);
+        r.process.mappings.release();
+    }
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn shared_vm_large_fault_still_stops_peers_when_the_point_protocol_is_unavailable() {
+    use large_fault::{try_large_fault, LARGE_PAGE as N};
+    let mut r = Runtime::new();
+    assert!(r.add_anonymous_mapping(1, N, N, 3));
+    r.child.vm_group = r.process.vm_group;
+    r.fresh_page_support.set(Some(false));
+    r.process.mappings.remember_first_touch(N, 2 * N);
+    SINGLE_CALLS.set(0);
+    STACK_QUIESCE_FAIL.set(true);
+    assert_eq!(try_large_fault(&r, 1, N, 6), Some(false));
+    STACK_QUIESCE_FAIL.set(false);
+    assert_eq!(SINGLE_CALLS.get(), 0);
+    assert_eq!(try_large_fault(&r, 1, N, 6), None);
     r.process.mappings.release();
 }
 

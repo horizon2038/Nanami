@@ -4,13 +4,22 @@ use super::{guest_views, private_memory, Runtime, Word, EFAULT};
 
 pub(super) const LARGE_PAGE: Word = 2 << 20;
 
+fn fresh_page_supported(runtime: &Runtime) -> bool {
+    runtime.fresh_page_support.get().unwrap_or_else(|| {
+        let supported = nanami_runtime::request_process_fresh_anonymous_fault_supported() == Ok(true);
+        runtime.fresh_page_support.set(Some(supported));
+        supported
+    })
+}
+
 pub(crate) fn try_large_fault(
     runtime: &Runtime, pid: Word, address: Word, code: Word,
 ) -> Option<bool> {
     // Only ordinary not-present data faults. A stale fault may follow a
     // completed copyout, another thread's first touch, or a layout change.
     if !cfg!(target_arch = "x86_64") || code & !6 != 0 { return None; }
-    let table = runtime.managed_process(pid)?.mappings;
+    let process = runtime.managed_process(pid)?;
+    let table = process.mappings;
     let write = code & 2 != 0;
     let page = address & !4095;
     let read_hint = !write && runtime.zero_tail_support.get().unwrap_or_else(|| {
@@ -22,6 +31,15 @@ pub(crate) fn try_large_fault(
     let range = if read_hint {
         if aligned == 0 { return None; }
         table.take_read_extent(page, LARGE_PAGE)?
+    } else if write && page == aligned && aligned != 0
+        && private_memory::has_active_peer(runtime, pid, process.vm_group)
+        && fresh_page_supported(runtime)
+    {
+        // Consume only the leading page. A later sparse read in this
+        // reservation can still use a fresh page. Subsequent writes use
+        // the ordinary directional run detector.
+        if !table.take_first_touch(page, 4096) { return None; }
+        page..page.checked_add(4096)?
     } else {
         if !table.take_first_touch(aligned, LARGE_PAGE) { return None; }
         aligned..aligned.checked_add(LARGE_PAGE)?
@@ -36,18 +54,14 @@ pub(crate) fn try_large_fault(
     // A fresh RW page has the same final rights on a read as on a write.
     // Alpha proves absence even for a queued fault racing a peer or copyout.
     let single = bytes == 4096;
-    if single && !runtime.fresh_page_support.get().unwrap_or_else(|| {
-        let supported = nanami_runtime::request_process_fresh_anonymous_fault_supported() == Ok(true);
-        runtime.fresh_page_support.set(Some(supported));
-        supported
-    }) { return None; }
+    if single && !fresh_page_supported(runtime) { return None; }
     let prefix = read_hint && base < page;
     if prefix && !runtime.zero_prefix_support.get().unwrap_or_else(|| {
         let supported = nanami_runtime::request_process_zero_prefix_supported() == Ok(true);
         runtime.zero_prefix_support.set(Some(supported));
         supported
     }) { return None; }
-    let result = private_memory::with_vm_quiescence(runtime, pid, || {
+    let publish = || {
         guest_views::invalidate_range(runtime, pid, base, bytes);
         table.invalidate_views();
         // Only an explicit pre-mutation decline permits the normal handler.
@@ -62,7 +76,16 @@ pub(crate) fn try_large_fault(
             nanami_runtime::request_process_large_fault(pid, page, write)
         };
         reply.map(|accepted| accepted.then_some(true)).map_err(|_| EFAULT)
-    }).unwrap_or(Some(false));
+    };
+    // Only FRESH_ANONYMOUS can run with live VM peers. It verifies that
+    // all users are sealed and the page is absent, then retains every
+    // possible publication, including a peer's store after a map error.
+    // Every range constructor still runs inside the VM barrier.
+    let result = if single {
+        publish()
+    } else {
+        private_memory::with_vm_quiescence(runtime, pid, publish)
+    }.unwrap_or(Some(false));
     if write && result == Some(true) {
         runtime.anonymous_writes.record(pid, runtime.vm_group(pid), page, false);
     }

@@ -419,3 +419,38 @@ clock. Keep intervals ending during the run and compute p99 with the
 exclusive percentile. Count gaps between `requestAnimationFrame`
 callbacks after the first warmup pair. Callbacks measure main-thread
 activity. They cannot establish physical scanout timing.
+
+## Coalescing Venus ring notifications
+
+On an idle Venus ring Mesa publishes the new tail before asking the
+renderer to read it. This can happen repeatedly while the GPU service
+is waiting for the current display transfer. Each synchronous round trip
+then blocks the Alter supervisor, including unrelated keyboard requests.
+
+When the GPU service advertises `RING_NOTIFICATIONS` and Alter can
+obtain its wake capability, `OPEN_QUEUED` adds one private control page
+per context. It is shared between the supervisor and the service. Guest
+mappings never include this page. Only an unfenced, dependency-free
+`vkNotifyRingMESA` without buffer references is eligible. A later hint
+for the same ring may update the last unclaimed entry. The consumer
+claims the hint before reading the ring, so a racing producer must
+publish another hint if that claim succeeds first. The renderer still
+reads and validates the actual command stream.
+
+A coalesced badge prompts a bounded scan. Each authenticated control
+request for that context also drains its earlier hints, including on
+close. A full queue uses the synchronous path. If a wake fails after
+publication, `FLUSH_QUEUED` synchronizes without replay. A provider
+error seals the queue. Pending GPU fences still need independent proof of
+completion. See the [queue tests](../tests/native-performance/gpu/render.rs)
+and [Alter tests](../tests/native-performance/linux-virtgpu.rs).
+
+On a four-vCPU KVM desktop with QEMU 11.1.4, virglrenderer 1.3.0,
+Mesa 26.0.3 and an Intel N150, a 240-frame EGL test uploaded NV12
+textures and drew a 1920×1080 image. An experimental FIFO with one
+wake per notification produced 43.29–46.19 swaps/s. Coalescing
+consecutive hints produced 80.88 and 86.83 swaps/s at the same 1 ms
+ring idle timeout. In one sample the virtual display still completed
+only about 45 updates/s. These rates describe different stages.
+Check the video dimensions, playback time, dropped frames and display
+updates separately when measuring a browser.

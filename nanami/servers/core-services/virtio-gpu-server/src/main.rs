@@ -101,6 +101,10 @@ fn serve(display: &mut gpu::Display<pci::Pci>) -> Result<(), RequestError> {
         && display.queue.bind_fence_events(nanami_runtime::ipc::bind_current_thread_notification).is_ok()
     {
         nanami_runtime::println!("[virtio-gpu] context completion interrupts enabled");
+    } else {
+        // A context interrupt binding replaces the ordinary notification
+        // port. The dedicated MSI receiver cannot also be used for rings.
+        renderer.enable_ring_notifications();
     }
     let mut reply = None;
     loop {
@@ -148,6 +152,9 @@ fn serve(display: &mut gpu::Display<pci::Pci>) -> Result<(), RequestError> {
             }
         } else if let ServiceEvent::Notification { identifier, .. } = event {
             badges = identifier;
+            if identifier & nanami_gpu::venus::render::RING_EVENT != 0 {
+                renderer.dispatch_notifications(display);
+            }
         }
         // A display request can consume a used entry for a render fence
         // while waiting for its own response. Publish those events too.

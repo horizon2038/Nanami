@@ -1991,3 +1991,44 @@ fn worker_exit_never_redirects_its_session_to_another_renderer() {
     close_linux_fd(&mut r, 1, client).unwrap();
     gpu::TRACE.with_borrow(|t| assert!(t.calls.is_empty()));
 }
+
+#[test]
+fn posted_ring_kicks_fall_back_on_saturation_and_never_replay_after_a_wake_error() {
+    use nanami_uapi::gpu::{ring_notifications::CAPACITY, venus::render as api};
+    for (rings, deny, fail) in [(false, false, false), (true, true, false), (true, false, true), (true, false, false)] {
+        gpu::TRACE.with_borrow_mut(|trace| {
+            *trace = Default::default();
+            trace.rings = rings;
+            trace.deny_rings = deny;
+            trace.fail_wake = fail;
+        });
+        let mut r = runtime();
+        let client = virtgpu::open(&mut r, 1, 0).unwrap();
+        let params = [1u64, 4, 2, 64];
+        let mut args = [2, params.as_ptr() as u64];
+        assert_eq!(call(&mut r, client, CONTEXT, &mut args), Ok(Some(0)));
+        let mut expected = Vec::new();
+        let mut send = |seq: u32, ring: u64, flags: u64| {
+            let bytes = [190, 0, seq + 7, 9, seq, 0];
+            expected.push(bytes.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+            let mut exec = [flags | (24u64 << 32), bytes.as_ptr() as u64, 0, 0, ring, 0, 0, 0];
+            assert_eq!(call(&mut r, client, EXEC, &mut exec), Ok(Some(0)));
+        };
+        for seq in 0..=CAPACITY {
+            send(seq, 0, 4);
+        }
+        send(20, 2, 4);
+        send(21, 0, 6);
+        send(22, 0, 4);
+        close_linux_fd(&mut r, 1, client).unwrap();
+        gpu::TRACE.with_borrow(|trace| {
+            assert_eq!(trace.submits, expected);
+            let issued = CAPACITY as usize + 2;
+            let count = |op| trace.calls.iter().filter(|m| m[0] == op).count();
+            let wakes = if !rings || deny { 0 } else if fail { issued } else { issued - 1 };
+            assert_eq!(trace.wakes, wakes);
+            assert_eq!(count(api::FLUSH_QUEUED), if fail { issued } else { 0 });
+            assert_eq!(count(api::SUBMIT), expected.len() - wakes);
+        });
+    }
+}

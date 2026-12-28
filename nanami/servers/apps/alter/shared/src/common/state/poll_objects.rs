@@ -227,7 +227,8 @@ pub struct Objects {
     pub sync_events: Vec<syncobj::Event>,
     pub drm_commits: VecDeque<Word>,
     pub dma_reservations: dma_resv::Reservations,
-    pub render_port: core::cell::Cell<Word>,
+    // (service port descriptor, provider PID) from a single registry lookup.
+    pub render_port: core::cell::Cell<(Word, Word)>,
     pub render_adapter: core::cell::OnceCell<virtgpu::Adapter>,
     pub render_release_deadline: Option<Word>,
     pub render_providers: BTreeMap<Word, virtgpu::Provider>,
@@ -258,7 +259,7 @@ impl Objects {
             sync_events: Vec::new(),
             drm_commits: VecDeque::new(),
             dma_reservations: dma_resv::Reservations::new(),
-            render_port: core::cell::Cell::new(0),
+            render_port: core::cell::Cell::new((0, 0)),
             render_adapter: core::cell::OnceCell::new(),
             render_release_deadline: None,
             render_providers: BTreeMap::new(),

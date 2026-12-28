@@ -143,6 +143,9 @@ pub mod resource;
 #[path = "gpu/channel.rs"]
 pub mod channel;
 
+#[path = "gpu/ring_notifications.rs"]
+pub mod ring_notifications;
+
 /// Native render service. The stream and control mappings belong to
 /// the authenticated opener. Only staging can be granted to a peer.
 /// Handles identify sessions but confer no authority on their own.
@@ -217,6 +220,11 @@ pub mod venus {
         pub const DRAIN: Word = BASE | 11;
         /// Read-only totals for this DRM context. See renderer::ClientUsage.
         pub const USAGE: Word = BASE | 12;
+        /// Open with an extra page for reply-free CPU ring notifications.
+        /// Only valid after the provider advertises RING_NOTIFICATIONS.
+        pub const OPEN_QUEUED: Word = BASE | 13;
+        /// Consume published notifications after a failed wake. Never resend.
+        pub const FLUSH_QUEUED: Word = BASE | 14;
         pub const SHARED_BLOBS: Word = 1;
         pub const CONTEXT_FENCES: Word = 2;
         pub const FENCE_EVENTS: Word = 4;
@@ -228,6 +236,9 @@ pub mod venus {
         /// before accepting more work and signals that bit when ready.
         /// The signal is a scheduling hint, never proof of DMA completion.
         pub const UNREF_EVENTS: Word = 32;
+        pub const RING_NOTIFICATIONS: Word = 64;
+        /// Hint on the GPU provider's bound notification port.
+        pub const RING_EVENT: Word = 1 << 15;
         pub const NOTIFY_UNREF: Word = 1;
         // Each active render context has a distinct bit below the IRQ
         // badge range. Multiple simultaneous completions may coalesce.
@@ -261,7 +272,8 @@ pub mod venus {
         const _: () = assert!(CONTROL_BYTES >= MAX_COMMAND);
         pub const MAX_RINGS: Word = 64;
         pub fn accepts(op: Word) -> bool {
-            matches!(op, CAPS | OPEN | BLOB | SUBMIT | UNREF | CLOSE | FEATURES | ATTACH | DEFER | POLL | WATCH | DRAIN | USAGE)
+            matches!(op, CAPS | OPEN | BLOB | SUBMIT | UNREF | CLOSE | FEATURES | ATTACH |
+                DEFER | POLL | WATCH | DRAIN | USAGE | OPEN_QUEUED | FLUSH_QUEUED)
         }
     }
 }

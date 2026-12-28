@@ -71,24 +71,30 @@ pub fn run(
             if let Some(screen) = display.as_deref_mut() {
                 screen.render_service = true;
             }
-            if let Err(error) = crate::serve(display, |owner, args| {
-                if owner != 0 {
-                    if let Some(reply) = counters.query(args) {
-                        return Ok(reply);
+            server.enable_ring_notifications();
+            if let Err(error) = crate::serve(display, |request| {
+                let reply = if let Some((owner, args)) = request {
+                    if owner != 0 {
+                        if let Some(reply) = counters.query(args) {
+                            return Ok(reply);
+                        }
                     }
-                }
-                if owner != 0 && args == [venus::BUFFER_MEMORY, 0, 0, 0] {
-                    return device.vm.buffer_memory().map(|m| m.encode()).ok_or(RequestError::Unsupported);
-                }
-                if owner != 0 && args == [venus::STATUS, 0, 0, 0] {
-                    let mut current = *diagnostic;
-                    if device.vm.lost() {
-                        current.state = State::Lost;
-                        current.checked_pixels = 0;
+                    if owner != 0 && args == [venus::BUFFER_MEMORY, 0, 0, 0] {
+                        return device.vm.buffer_memory().map(|m| m.encode()).ok_or(RequestError::Unsupported);
                     }
-                    return Ok(current.encode());
-                }
-                let reply = server.request(&mut device, owner, args);
+                    if owner != 0 && args == [venus::STATUS, 0, 0, 0] {
+                        let mut current = *diagnostic;
+                        if device.vm.lost() {
+                            current.state = State::Lost;
+                            current.checked_pixels = 0;
+                        }
+                        return Ok(current.encode());
+                    }
+                    server.request(&mut device, owner, args)
+                } else {
+                    server.dispatch_notifications(&mut device);
+                    Ok((0, 0))
+                };
                 let recovered = counters.recheck(device.vm, |vm| {
                     let (result, report, _) = crate::linked::check(vm, driver)?;
                     if !report.verified(result, id.device) {

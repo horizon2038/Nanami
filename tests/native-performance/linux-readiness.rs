@@ -7182,6 +7182,13 @@ fn request_notification_port_copy(
     to: Word,
     badge: Word,
 ) -> Result<(), RequestError> {
+    if pid == 43 {
+        assert_eq!((from, to, badge), (21, 14, nanami_uapi::gpu::venus::render::RING_EVENT));
+        return gpu::TRACE.with_borrow(|trace| {
+            assert!(trace.rings);
+            if trace.deny_rings { Err(RequestError::Unsupported) } else { Ok(()) }
+        });
+    }
     assert_eq!((pid, from, to, badge), (42, 31, 16, 1));
     Ok(())
 }
@@ -7190,6 +7197,13 @@ mod ipc {
         slot
     }
     pub fn notification_notify(slot: usize) -> Result<(), super::RequestError> {
+        if slot == 14 {
+            return super::gpu::TRACE.with_borrow_mut(|trace| {
+                assert!(trace.rings && !trace.deny_rings);
+                trace.wakes += 1;
+                if trace.fail_wake { Err(super::RequestError::Transport) } else { Ok(()) }
+            });
+        }
         assert_eq!(slot, 16);
         Ok(())
     }
@@ -7237,7 +7251,8 @@ fn blocking_vblank_only_resumes_on_its_deadline_and_reports_clock_at_wake() {
 
 #[path = "linux-render.rs"]
 mod gpu;
-fn connect_service_by_name(name: &str, slot: Word) -> Result<(), RequestError> {
+const PROCESS_SLOT_NOTIFICATION: Word = 21;
+fn connect_service_by_name_with_pid(name: &str, slot: Word) -> Result<Word, RequestError> {
     assert_eq!((name, slot), (gpu::GPU_SERVICE, 39));
-    Ok(())
+    Ok(43)
 }

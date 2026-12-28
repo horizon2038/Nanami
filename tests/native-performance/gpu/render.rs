@@ -613,3 +613,194 @@ fn queue_loss_wakes_each_pending_supervisor_once_without_retiring_tickets() {
     assert!(server.idle());
     release_controls(&[control_a, control_b, control_idle]);
 }
+
+use nanami_uapi::gpu::ring_notifications as rings;
+use rings::Post;
+
+fn kick(seq: u32) -> Vec<u8> {
+    kick_on(1, seq)
+}
+
+fn kick_on(id: u32, seq: u32) -> Vec<u8> {
+    [190, 0, id, 9, seq, 0].into_iter().flat_map(u32::to_le_bytes).collect()
+}
+
+#[test]
+fn ring_fifo_handles_wrap_full_reentrant_posts_and_non_notification_commands() {
+    let (_, va) = mock::shared(11, rings::BYTES).unwrap();
+    let q = unsafe { rings::Queue::at(va) };
+    // Start near wrap by seeding both cursors in the private test allocation.
+    let counters = (va + CONTROL_BYTES) as *const std::sync::atomic::AtomicU32;
+    let mut head = u32::MAX - 1;
+    let mut tail = head;
+    unsafe {
+        (*counters).store(tail, std::sync::atomic::Ordering::Relaxed);
+        (*counters.add(1)).store(head, std::sync::atomic::Ordering::Relaxed);
+    }
+    assert_eq!(q.post(&mut tail, &[]), Ok(Post::Inline));
+    for i in [0, 4, 20] {
+        let mut other = kick(5);
+        other[i] ^= 1;
+        assert_eq!(q.post(&mut tail, &other), Ok(Post::Inline));
+    }
+    assert_eq!(tail, head);
+    for seq in 0..rings::CAPACITY {
+        assert_eq!(q.post(&mut tail, &kick_on(seq + 2, seq)), Ok(Post::Wake));
+    }
+    assert_eq!(q.post(&mut tail, &kick(99)), Ok(Post::Inline));
+    let mut seen = Vec::new();
+    q.drain(&mut head, |words| {
+        let seq = seen.len() as u32;
+        assert_eq!(words, [190, 0, seq + 2, 9, seq, 0]);
+        if seq == 1 {
+            assert_eq!(q.post(&mut tail, &kick(99)), Ok(Post::Wake));
+        }
+        seen.push(seq);
+        Ok(())
+    }).unwrap();
+    assert_eq!(seen.len(), rings::CAPACITY as usize);
+    assert_eq!(head.wrapping_add(1), tail);
+    q.drain(&mut head, |words| { assert_eq!(words[4], 99); Ok(()) }).unwrap();
+    assert_eq!(head, tail);
+    unsafe { (*counters).store(tail.wrapping_sub(1), std::sync::atomic::Ordering::Release); }
+    assert_eq!(q.drain(&mut head, |_| panic!()), Err(RequestError::Protocol));
+    assert_eq!(q.post(&mut tail, &kick(100)), Err(RequestError::Transport));
+    for _ in 0..2 {
+        assert!(mock::release_if_owned(va, rings::BYTES));
+    }
+}
+
+#[test]
+fn ring_notifications_drain_before_commands_and_close_even_if_wakes_coalesce() {
+    let (mut s, mut d, old, ctrl) = setup();
+    assert!(s.request(&mut d, 11, [OPEN_QUEUED, 0, 0, 0]).is_err());
+    s.enable_ring_notifications();
+    let caps = s.request(&mut d, 11, [FEATURES, 0, 0, 0]).unwrap().0;
+    assert_ne!(caps & RING_NOTIFICATIONS, 0);
+    assert!(s.request(&mut d, 11, [FLUSH_QUEUED, old, 0, 0]).is_err());
+    let (id, va) = s.request(&mut d, 11, [OPEN_QUEUED, 0, 0, 0]).unwrap();
+    let q = unsafe { rings::Queue::at(va) };
+    let mut tail = 0;
+    assert_eq!(q.post(&mut tail, &kick(1)), Ok(Post::Wake));
+    assert_eq!(q.post(&mut tail, &kick(2)), Ok(Post::Pending));
+    assert!(s.request(&mut d, 12, [FLUSH_QUEUED, id, 0, 0]).is_err());
+    assert!(d.submissions.is_empty());
+    s.request(&mut d, 11, [SUBMIT, id, 1, 0]).unwrap();
+    s.dispatch_notifications(&mut d);
+    assert_eq!(q.post(&mut tail, &kick(3)), Ok(Post::Wake));
+    s.dispatch_notifications(&mut d);
+    assert_eq!(q.post(&mut tail, &kick(4)), Ok(Post::Wake));
+    s.request(&mut d, 11, [CLOSE, id, 0, 0]).unwrap();
+    let post = |seq| (id as u32, vec![190, 0, 1, 9, seq, 0], None);
+    assert_eq!(d.submissions, [post(2), (id as u32, vec![], Some(0)), post(3), post(4)]);
+    assert!(mock::release_if_owned(va, rings::BYTES));
+    s.request(&mut d, 11, [CLOSE, old, 0, 0]).unwrap();
+    release_controls(&[ctrl]);
+}
+
+#[test]
+fn rejected_ring_notification_is_terminal_for_just_its_context() {
+    let (mut s, mut d, old, ctrl) = setup();
+    s.enable_ring_notifications();
+    let (id, va) = s.request(&mut d, 11, [OPEN_QUEUED, 0, 0, 0]).unwrap();
+    let q = unsafe { rings::Queue::at(va) };
+    let mut tail = 0;
+    assert_eq!(q.post(&mut tail, &kick(1)), Ok(Post::Wake));
+    assert_eq!(q.post(&mut tail, &kick_on(2, 2)), Ok(Post::Wake));
+    d.fail_submit = true;
+    s.dispatch_notifications(&mut d);
+    d.fail_submit = false;
+    s.dispatch_notifications(&mut d);
+    assert!(q.post(&mut tail, &kick(3)).is_err());
+    assert!(s.request(&mut d, 11, [FLUSH_QUEUED, id, 0, 0]).is_err());
+    assert!(s.request(&mut d, 11, [SUBMIT, id, 1, 0]).is_err());
+    assert_eq!(d.submissions.len(), 1);
+    s.request(&mut d, 11, [SUBMIT, old, 1, 0]).unwrap();
+    s.request(&mut d, 11, [CLOSE, id, 0, 0]).unwrap();
+    assert!(mock::release_if_owned(va, rings::BYTES));
+    s.request(&mut d, 11, [CLOSE, old, 0, 0]).unwrap();
+    release_controls(&[ctrl]);
+}
+
+#[test]
+fn ring_coalescing_stops_at_another_ring_or_a_claimed_entry() {
+    let (_, va) = mock::shared(11, rings::BYTES).unwrap();
+    let q = unsafe { rings::Queue::at(va) };
+    let (mut head, mut tail) = (0, 0);
+    q.initialize();
+    assert_eq!(q.post(&mut tail, &kick(u32::MAX)), Ok(Post::Wake));
+    assert_eq!(q.post(&mut tail, &kick(0)), Ok(Post::Pending));
+    let mut other = kick(1);
+    other[12] ^= 1;
+    assert_eq!(q.post(&mut tail, &other), Ok(Post::Wake));
+    assert_eq!(q.post(&mut tail, &kick(2)), Ok(Post::Wake));
+    assert_eq!(q.post(&mut tail, &kick(3)), Ok(Post::Pending));
+    let mut seen = Vec::new();
+    q.drain(&mut head, |words| {
+        seen.push((words[3], words[4]));
+        if words[4] == 3 {
+            // Publication after the consumer's acquire needs a new wake,
+            // even while it is still reading the original command.
+            assert_eq!(q.post(&mut tail, &kick(4)), Ok(Post::Wake));
+            assert_eq!(q.post(&mut tail, &kick(5)), Ok(Post::Pending));
+        }
+        Ok(())
+    }).unwrap();
+    assert_eq!(seen, [(9, 0), (8, 1), (9, 3)]);
+    q.drain(&mut head, |words| { assert_eq!(words[4], 5); Ok(()) }).unwrap();
+    assert_eq!(head, tail);
+    for _ in 0..2 {
+        assert!(mock::release_if_owned(va, rings::BYTES));
+    }
+}
+
+#[test]
+fn racing_ring_publications_cover_every_tail_before_switching_rings() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (_, va) = mock::shared(11, rings::BYTES).unwrap();
+    let q = unsafe { rings::Queue::at(va) };
+    q.initialize();
+    let done = AtomicBool::new(false);
+    const BURST: u32 = 8;
+    const COUNT: u32 = 2048;
+    let (tail, seen) = std::thread::scope(|threads| {
+        let consumer = threads.spawn(|| {
+            let mut head = 0;
+            let mut seen = Vec::new();
+            loop {
+                let last = done.load(Ordering::Acquire);
+                q.drain(&mut head, |words| {
+                    seen.push((words[2], words[4]));
+                    Ok(())
+                }).unwrap();
+                if last { break; }
+                std::thread::yield_now();
+            }
+            (head, seen)
+        });
+        let mut tail = 0;
+        for seq in 0..COUNT {
+            let cmd = kick_on(1 + seq / BURST, seq);
+            while q.post(&mut tail, &cmd).unwrap() == Post::Inline {
+                assert!(!consumer.is_finished());
+                std::thread::yield_now();
+            }
+        }
+        done.store(true, Ordering::Release);
+        let (head, seen) = consumer.join().unwrap();
+        assert_eq!(head, tail);
+        (tail, seen)
+    });
+    assert_eq!(seen.len(), tail as usize);
+    let mut next = 0;
+    for (id, seq) in seen {
+        assert!(seq >= next);
+        assert_eq!(id, 1 + next / BURST);
+        assert_eq!(id, 1 + seq / BURST);
+        next = seq + 1;
+    }
+    assert_eq!(next, COUNT);
+    for _ in 0..2 {
+        assert!(mock::release_if_owned(va, rings::BYTES));
+    }
+}

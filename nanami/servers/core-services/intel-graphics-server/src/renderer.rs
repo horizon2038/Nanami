@@ -101,6 +101,23 @@ impl Service {
         self.native.idle() && self.render.idle()
     }
 
+    pub(super) fn enable_ring_notifications(&mut self) {
+        self.render.enable_ring_notifications();
+    }
+
+    pub(super) fn dispatch_notifications<E: Engine>(&mut self, device: &mut Device<'_, E>) {
+        let lost = device.vm.lost();
+        self.render.dispatch_notifications(&mut render::Device {
+            vm: device.vm,
+            driver: device.driver,
+            streams: &self.streams,
+            grants: &mut self.grants,
+        });
+        if !lost && device.vm.lost() {
+            self.wake_pending();
+        }
+    }
+
     pub(super) fn wake_pending(&mut self) {
         self.render.wake_pending(render::Context::notify);
     }

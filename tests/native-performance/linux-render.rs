@@ -7,7 +7,7 @@ pub mod render;
 use std::cell::RefCell;
 
 #[repr(align(4096))]
-struct Page([u8; venus::render::CONTROL_BYTES]);
+struct Page([u8; ring_notifications::BYTES]);
 
 #[derive(Default)]
 pub struct Trace {
@@ -15,6 +15,11 @@ pub struct Trace {
     pages: Vec<Box<Page>>,
     pub submits: Vec<Vec<u8>>,
     controls: Vec<Word>,
+    heads: Vec<u32>,
+    pub rings: bool,
+    pub deny_rings: bool,
+    pub fail_wake: bool,
+    pub wakes: usize,
     pub unavailable: bool,
     pub open_error: Option<RequestError>,
     pub shared_blobs: bool,
@@ -28,7 +33,7 @@ pub struct Trace {
 
 impl Trace {
     fn page(&mut self) -> Word {
-        let mut p = Box::new(Page([0;venus::render::CONTROL_BYTES]));
+        let mut p = Box::new(Page([0;ring_notifications::BYTES]));
         let address = p.0.as_mut_ptr() as Word;
         self.pages.push(p);
         address
@@ -54,21 +59,32 @@ fn request(port: Word, code: Word, args: [Word;4], words: u8) -> Result<(Word,Wo
         if op == api::FEATURES {
             assert_eq!([id, value, len], [0; 3]);
             let mut flags = Word::from(state.shared_blobs);
+            if state.rings { flags |= api::RING_NOTIFICATIONS; }
             if state.timelines { flags |= api::CONTEXT_FENCES; }
             if state.notice.is_some() { flags |= api::FENCE_EVENTS; }
             if state.release.is_some() { flags |= api::UNREF_EVENTS; }
             if state.usage.is_some() { flags |= api::CLIENT_USAGE; }
             return Ok((flags, 0));
         }
-        if op == api::OPEN {
+        if op == api::OPEN || op == api::OPEN_QUEUED {
+            assert_eq!(op == api::OPEN_QUEUED, state.rings && !state.deny_rings);
             if let Some(error) = state.open_error { return Err(error); }
             let control = state.page();
             let context = 93 + state.controls.len();
             state.controls.push(control);
+            state.heads.push(0);
             return Ok((context, control));
         }
         let control = state.controls[id - 93];
+        if state.rings && !state.deny_rings {
+            let queue = unsafe { ring_notifications::Queue::at(control) };
+            queue.drain(&mut state.heads[id - 93], |words| {
+                state.submits.push(words.iter().flat_map(|w| w.to_le_bytes()).collect());
+                Ok(())
+            })?;
+        }
         match op {
+            api::FLUSH_QUEUED => Ok((0, 0)),
             api::USAGE => {
                 assert_eq!((value, len), (0, 0));
                 Ok(state.usage.unwrap())

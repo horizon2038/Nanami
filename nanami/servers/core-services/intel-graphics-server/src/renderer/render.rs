@@ -272,6 +272,9 @@ impl<E: Engine> nanami_gpu::render::Driver for Device<'_, E> {
         words: &[u32],
         fence: Option<u32>,
     ) -> Result<(), RequestError> {
+        if self.vm.lost() {
+            return Err(RequestError::Transport);
+        }
         self.send(c, words, fence.map_or(Completion::None, Completion::Immediate)).map(drop)
     }
 

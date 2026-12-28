@@ -9,14 +9,7 @@ use std::hint::black_box;
 pub use std::println;
 
 pub type Word = usize;
-#[derive(Debug)]
-pub enum RequestError {
-    InvalidArgument,
-    Unsupported,
-    Protocol,
-    Transport,
-    Status(Word),
-}
+pub use nanami_uapi::RequestError;
 pub const OS_RESPONSE_OK: Word = 0;
 #[path = "../../nanami/servers/libs/nanami-client/src/gpu.rs"]
 pub mod gpu;

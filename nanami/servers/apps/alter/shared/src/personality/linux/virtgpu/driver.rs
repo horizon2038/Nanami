@@ -6,7 +6,9 @@ use core::cell::RefCell;
 use crate::state::poll_objects::MemoryFile;
 use nanami_client::gpu::{render as service, GPU_SERVICE};
 
-// The VM worker uses slot 38. Managed guest PCBs start at slot 40.
+// Slot 38 is the display, slot 15 is audio and 16..19 are native
+// graphics worker aliases. Managed guest PCBs start at slot 40.
+const RING_WAKE: Word = 14;
 const SLOT: Word = 39;
 
 pub(super) fn adapter(r: &Runtime) -> Result<&Adapter, i32> {
@@ -16,23 +18,31 @@ pub(super) fn adapter(r: &Runtime) -> Result<&Adapter, i32> {
     }
     // The registry may become ready after Alter. Cache only a successful
     // discovery. A display endpoint alone does not imply Venus support.
-    if objects.render_port.get() == 0 {
+    if objects.render_port.get().0 == 0 {
         let name = if option_env!("NANAMI_INTEL_TEST_OBSERVER") == Some("1") {
             "intel-icd-test"
         } else {
             GPU_SERVICE
         };
-        nanami_runtime::connect_service_by_name(name, SLOT).map_err(|_| ENODEV)?;
-        objects.render_port.set(nanami_runtime::ipc::process_slot_descriptor(SLOT));
+        let owner = nanami_runtime::connect_service_by_name_with_pid(name, SLOT).map_err(|_| ENODEV)?;
+        objects.render_port.set((nanami_runtime::ipc::process_slot_descriptor(SLOT), owner));
     }
-    let port = objects.render_port.get();
+    let (port, owner) = objects.render_port.get();
     // SAFETY: the registry supplies the trusted port. Only this supervisor
     // reads the temporary grant. No guest can provide an address or capset.
     let caps = unsafe { service::caps(port) }.map_err(|_| ENODEV)?;
     if caps.is_empty() || caps.len() > MAX_CAPS {
         return Err(ENODEV);
     }
-    let features = service::features(port);
+    use nanami_uapi::gpu::venus::render::{RING_EVENT, RING_NOTIFICATIONS};
+    let mut features = service::features(port);
+    if features & RING_NOTIFICATIONS != 0 && (owner == 0 ||
+        nanami_runtime::request_notification_port_copy(
+            owner, nanami_runtime::PROCESS_SLOT_NOTIFICATION, RING_WAKE, RING_EVENT,
+        ).is_err())
+    {
+        features &= !RING_NOTIFICATIONS;
+    }
     Ok(objects.render_adapter.get_or_init(|| Adapter {
         caps: caps.into(),
         features,
@@ -107,6 +117,16 @@ impl Renderer for Context {
         })
     }
 
+    fn submit_unfenced(&self, control: &[u8]) -> Result<(), i32> {
+        use nanami_runtime::ipc;
+        self.client.submit_unfenced(control, || {
+            ipc::notification_notify(ipc::process_slot_descriptor(RING_WAKE))
+        }).map_err(|e| {
+            nanami_runtime::println!("[alter.gpu] submit bytes={} ring=None error={}", control.len(), e);
+            EIO
+        })
+    }
+
     fn defer(&self, control: &[u8], ring: u32) -> Result<u32, i32> {
         self.client.defer(control, ring).map_err(|e| {
             nanami_runtime::println!("[alter.gpu] defer bytes={} ring={} error={}", control.len(), ring, e);
@@ -169,15 +189,17 @@ fn renderer(r: &Runtime, header: Header, broker: &Rc<Broker>) -> Result<Rc<dyn R
 pub(super) fn control(r: &mut Runtime, broker: &Rc<Broker>, mut header: Header, pending: &Pending)
     -> Result<(), i32> {
     if header.op == OPEN {
-        let port = r.poll_objects.render_port.get();
+        let port = r.poll_objects.render_port.get().0;
         let signal = release_badge(r).cloned();
         let render = r.poll_objects.drm_mut(header.context as Word).ok_or(EBADF)?
             .render.as_mut().ok_or(ENODEV)?;
         if render.driver.is_some() || !render.broker.ptr_eq(&Rc::downgrade(broker)) || port == 0 {
             return Err(EACCES);
         }
-        // SAFETY: adapter discovery established the private service slot.
-        let client = unsafe { service::Context::open_with_release(port, signal) }.map_err(|e| {
+        let queued = broker.features & nanami_uapi::gpu::venus::render::RING_NOTIFICATIONS != 0;
+        // SAFETY: adapter discovery established the service port, optional
+        // notification alias and supported features for this supervisor.
+        let client = unsafe { service::Context::open_supervised(port, signal, queued) }.map_err(|e| {
             if let Some(count) = broker.queue.borrow_mut().record_open_error(e) {
                 nanami_runtime::println!("[alter.gpu] context failed {} consecutive={}", e, count);
             }
@@ -329,6 +351,11 @@ pub(super) fn progress(r: &mut Runtime, broker: &Rc<Broker>) {
                     defer(r, c, &job.command, h.ring, completion, job.pins);
                     continue;
                 }
+                // Only reply-free CPU kicks may leave this queue before
+                // the provider accepts the command. No implicit BO fence,
+                // reservation, input dependency or lease can retire early.
+                Ok(c) if h.ring == 0 && ring.is_none() && completion.fence.is_none()
+                    && job.pins.is_empty() && job.waits.is_empty() => c.submit_unfenced(&job.command),
                 Ok(c) => c.submit(&job.command, ring),
             }
         } else if matches!(h.op, TO_HOST | FROM_HOST) {

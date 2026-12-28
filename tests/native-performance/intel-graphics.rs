@@ -42,19 +42,7 @@ mod rcs;
 #[path = "../../nanami/servers/core-services/intel-graphics-server/src/softpin.rs"]
 mod softpin;
 use nanami_uapi::gfx::*;
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RequestError {
-    InvalidArgument,
-    Unsupported,
-    Protocol,
-    Transport,
-    Status(Word),
-}
-impl std::fmt::Display for RequestError {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(out, "{self:?}")
-    }
-}
+pub use nanami_uapi::RequestError;
 #[path = "../../nanami/servers/core-services/intel-graphics-server/src/connector.rs"]
 mod connector;
 #[path = "../../nanami/servers/core-services/intel-graphics-server/src/ddc.rs"]

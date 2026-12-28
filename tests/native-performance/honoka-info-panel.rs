@@ -9,14 +9,7 @@ pub struct NanamiError;
 impl NanamiError {
     pub const INVALID_ARGUMENT: Self = Self;
 }
-#[derive(Debug)]
-pub enum RequestError {
-    InvalidArgument,
-    Unsupported,
-    Protocol,
-    Transport,
-    Status(Word),
-}
+pub use nanami_uapi::RequestError;
 pub const OS_RESPONSE_OK: Word = 0;
 #[path = "../../nanami/servers/libs/nanami-client/src/gpu.rs"]
 pub mod gpu;

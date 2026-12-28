@@ -134,6 +134,19 @@ impl Renderer {
         }
     }
 
+    pub fn enable_ring_notifications(&mut self) {
+        self.render.enable_ring_notifications();
+    }
+
+    pub fn dispatch_notifications(&mut self, display: &mut Display) {
+        self.render.dispatch_notifications(&mut render::Device {
+            display,
+            aperture: &mut self.aperture,
+            // Dispatch can only submit a ring notification. No UNREF.
+            revoked: &mut |_| unreachable!(),
+        });
+    }
+
     pub fn request(
         &mut self,
         display: &mut Display,

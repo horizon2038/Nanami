@@ -7,7 +7,7 @@ use alloc::{collections::BTreeMap, vec::Vec};
 use api::{CONTROL_BYTES, PAGE};
 use core::sync::atomic::{AtomicU32, Ordering};
 use nanami_runtime::{self as rt, RequestError, Word};
-use nanami_uapi::gpu::venus::render as api;
+use nanami_uapi::gpu::{ring_notifications as rings, venus::render as api};
 
 const MAX_CONTEXTS: usize = nanami_uapi::gpu::venus::RENDER_CONTEXTS;
 const MAX_RESIDENT: usize = 2 * api::MAX_BLOB;
@@ -79,6 +79,7 @@ struct Slot<C> {
     driver: C,
     owner: Word,
     control: Word,
+    ring_head: Option<u32>,
     resident: Word,
     resources: BTreeMap<u32, Resource>,
     // Each attachment pins an original resource. No imports of imports.
@@ -92,6 +93,27 @@ struct Slot<C> {
 }
 
 impl<C> Slot<C> {
+    fn control_bytes(&self) -> usize {
+        if self.ring_head.is_some() { rings::BYTES } else { CONTROL_BYTES }
+    }
+
+    fn dispatch_notifications(&mut self, driver: &mut impl Driver<Context = C>) {
+        let Some(head) = self.ring_head.as_mut() else { return; };
+        if self.control == 0 || self.closing {
+            return;
+        }
+        // SAFETY: only OPEN_QUEUED creates a cursor. The provider retains
+        // the entire allocation until close has finished using the device.
+        let queue = unsafe { rings::Queue::at(self.control) };
+        if self.failed || self.draining {
+            queue.fail();
+            return;
+        }
+        if queue.drain(head, |words| driver.submit(&mut self.driver, words, None)).is_err() {
+            self.failed = true;
+        }
+    }
+
     fn poll(&mut self, driver: &mut impl Driver<Context = C>) -> Result<(Word, Word), RequestError> {
         if self.pending == 0 {
             return Ok((0, 0));
@@ -118,6 +140,7 @@ impl<C> Slot<C> {
 
 pub struct Server<C> {
     slots: BTreeMap<u32, Slot<C>>,
+    ring_notifications: bool,
     next: u32,
     caps: Vec<u8>,
     // Only one call at a time can borrow a given hardware queue. The
@@ -129,6 +152,7 @@ impl<C: Default> Server<C> {
     pub fn new(caps: &[u8]) -> Self {
         Self {
             slots: BTreeMap::new(),
+            ring_notifications: false,
             next: FIRST_CONTEXT,
             caps: if caps.len() <= PAGE && compatible(caps) {
                 caps.to_vec()
@@ -141,6 +165,20 @@ impl<C: Default> Server<C> {
 
     pub fn idle(&self) -> bool {
         self.slots.is_empty()
+    }
+
+    /// Opt in only from a service loop that handles RING_EVENT on its
+    /// native notification port for the lifetime of the provider.
+    pub fn enable_ring_notifications(&mut self) {
+        self.ring_notifications = true;
+    }
+
+    /// One bounded snapshot per context. No notification carries authority,
+    /// an address, a ring command or evidence of completion.
+    pub fn dispatch_notifications(&mut self, driver: &mut impl Driver<Context = C>) {
+        for slot in self.slots.values_mut() {
+            slot.dispatch_notifications(driver);
+        }
     }
 
     /// A provider-wide failure may come from another supervisor or a
@@ -232,7 +270,7 @@ impl<C: Default> Server<C> {
         }
         driver.close(&mut slot.driver)?;
         if slot.control != 0 {
-            rt::request_mapping_release(slot.control, CONTROL_BYTES)?;
+            rt::request_mapping_release(slot.control, slot.control_bytes())?;
         }
         self.slots.remove(&id);
         Ok(())
@@ -242,6 +280,7 @@ impl<C: Default> Server<C> {
         &mut self,
         driver: &mut impl Driver<Context = C>,
         peer: Word,
+        queued: bool,
     ) -> Result<(Word, Word), RequestError> {
         // No process-manager traffic on command submission or buffer use.
         let mut stale = [0; MAX_CONTEXTS];
@@ -267,8 +306,13 @@ impl<C: Default> Server<C> {
         slot.owner = peer;
         let result = (|| {
             driver.create(&mut slot.driver, id)?;
-            let (local, remote) = rt::request_shared_memory(peer, CONTROL_BYTES)?;
+            slot.ring_head = queued.then_some(0);
+            let (local, remote) = rt::request_shared_memory(peer, slot.control_bytes())?;
             slot.control = local;
+            if queued {
+                // SAFETY: this is a fresh rings::BYTES allocation.
+                unsafe { rings::Queue::at(local) }.initialize();
+            }
             Ok((id as Word, remote))
         })();
         if result.is_err() {
@@ -286,17 +330,22 @@ impl<C: Default> Server<C> {
         if peer == 0 || self.caps.is_empty() {
             return Err(RequestError::Unsupported);
         }
-        if matches!(op, api::OPEN | api::CAPS | api::FEATURES) {
+        if matches!(op, api::OPEN | api::OPEN_QUEUED | api::CAPS | api::FEATURES) {
             if [handle, value, size] != [0; 3] {
                 return Err(RequestError::InvalidArgument);
             }
-            if op == api::OPEN {
-                return self.open(driver, peer);
+            if matches!(op, api::OPEN | api::OPEN_QUEUED) {
+                let queued = op == api::OPEN_QUEUED;
+                if queued && !self.ring_notifications {
+                    return Err(RequestError::Unsupported);
+                }
+                return self.open(driver, peer, queued);
             }
             if op == api::FEATURES {
                 let mut bits = if D::SHARED_BLOBS { api::SHARED_BLOBS } else { 0 };
                 if D::CLIENT_USAGE { bits |= api::CLIENT_USAGE; }
                 if driver.unref_events() { bits |= api::UNREF_EVENTS; }
+                if self.ring_notifications { bits |= api::RING_NOTIFICATIONS; }
                 if driver.context_fences() {
                     bits |= api::CONTEXT_FENCES;
                     if driver.fence_events() { bits |= api::FENCE_EVENTS; }
@@ -321,6 +370,9 @@ impl<C: Default> Server<C> {
         if slot.owner != peer {
             return Err(RequestError::Status(rt::OS_RESPONSE_PERMISSION_DENIED));
         }
+        // The synchronous request can overtake the wake. Process older
+        // notifications before any command using or releasing this slot.
+        slot.dispatch_notifications(driver);
         if op == api::CLOSE && value == 0 && size == 0 {
             self.close(driver, id)?;
             return Ok((0, 0));
@@ -339,6 +391,7 @@ impl<C: Default> Server<C> {
             return Err(RequestError::Transport);
         }
         match op {
+            api::FLUSH_QUEUED if slot.ring_head.is_some() && value == 0 && size == 0 => {}
             api::USAGE if value == 0 && size == 0 && D::CLIENT_USAGE => {
                 return driver.usage(&slot.driver).map(|stats| stats.encode())
                     .ok_or(RequestError::Unsupported);

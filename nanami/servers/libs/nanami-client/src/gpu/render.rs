@@ -1,8 +1,9 @@
-//! A supervisor's synchronous control transport. Cloned blob leases
+//! A supervisor's control transport. Cloned blob leases
 //! retain the context even when a DRM description closes before munmap.
 extern crate alloc;
 use super::{
     request,
+    ring_notifications as rings,
     venus::{self, render as api},
     RequestError, Word,
 };
@@ -21,7 +22,7 @@ fn call(port: Word, args: [Word; 4]) -> Result<(Word, Word), RequestError> {
 pub fn features(port: Word) -> Word {
     match call(port, [api::FEATURES, 0, 0, 0]) {
         Ok((bits, 0)) => bits & (api::SHARED_BLOBS | api::CONTEXT_FENCES | api::FENCE_EVENTS
-            | api::DRAIN_UNPOSTED | api::CLIENT_USAGE | api::UNREF_EVENTS),
+            | api::DRAIN_UNPOSTED | api::CLIENT_USAGE | api::UNREF_EVENTS | api::RING_NOTIFICATIONS),
         _ => 0,
     }
 }
@@ -54,6 +55,7 @@ pub struct Context {
     id: Word,
     control: Word,
     release: Option<Rc<Cell<Word>>>,
+    ring_tail: Option<Cell<u32>>,
 }
 
 pub struct Blob {
@@ -104,14 +106,58 @@ impl Context {
     /// # Safety
     /// As for open. Supply a cell only after negotiating UNREF_EVENTS.
     pub unsafe fn open_with_release(port: Word, release: Option<Rc<Cell<Word>>>) -> Result<Rc<Self>, RequestError> {
-        let (id, control) = call(port, [api::OPEN, 0, 0, 0])?;
-        if id == 0 || !valid(control, api::CONTROL_BYTES) {
+        unsafe { Self::open_supervised(port, release, false) }
+    }
+
+    /// # Safety
+    /// As for open_with_release. Request a queue only after negotiating
+    /// RING_NOTIFICATIONS and obtaining the provider's wake capability.
+    pub unsafe fn open_supervised(
+        port: Word,
+        release: Option<Rc<Cell<Word>>>,
+        queued: bool,
+    ) -> Result<Rc<Self>, RequestError> {
+        let op = if queued { api::OPEN_QUEUED } else { api::OPEN };
+        let (id, control) = call(port, [op, 0, 0, 0])?;
+        let bytes = if queued { rings::BYTES } else { api::CONTROL_BYTES };
+        if id == 0 || !valid(control, bytes) {
             if id != 0 {
                 let _ = call(port, [api::CLOSE, id, 0, 0]);
             }
             return Err(RequestError::Protocol);
         }
-        Ok(Rc::new(Self { port, id, control, release }))
+        Ok(Rc::new(Self { port, id, control, release, ring_tail: queued.then(Cell::default) }))
+    }
+
+    fn control_bytes(&self) -> usize {
+        if self.ring_tail.is_some() { rings::BYTES } else { api::CONTROL_BYTES }
+    }
+
+    /// Submit a reply-free command without any fence or resource references.
+    /// Full queues, other commands and legacy contexts use ordinary SUBMIT.
+    pub fn submit_unfenced(
+        &self, command: &[u8], wake: impl FnOnce() -> Result<(), RequestError>,
+    ) -> Result<(), RequestError> {
+        if let Some(cursor) = self.ring_tail.as_ref() {
+            let mut tail = cursor.get();
+            // SAFETY: OPEN_QUEUED returned a checked, dedicated mapping
+            // held by this context until the last reference is dropped.
+            let queue = unsafe { rings::Queue::at(self.control) };
+            match queue.post(&mut tail, command)? {
+                rings::Post::Inline => {}
+                rings::Post::Pending => return Ok(()),
+                rings::Post::Wake => {
+                    cursor.set(tail);
+                    if wake().is_err() {
+                        // The provider may already have seen the new tail.
+                        // Synchronize without posting the same entry twice.
+                        call(self.port, [api::FLUSH_QUEUED, self.id, 0, 0])?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        self.submit(command, None)
     }
 
     pub fn submit(&self, command: &[u8], ring: Option<u32>) -> Result<(), RequestError> {
@@ -221,7 +267,7 @@ impl Context {
             let src = unsafe { &*(self.control as *const AtomicU64).add(i) };
             let address = src.load(Ordering::Acquire) as Word;
             if !valid(address, api::PAGE)
-                || (self.control..self.control + api::CONTROL_BYTES).contains(&address)
+                || (self.control..self.control + self.control_bytes()).contains(&address)
             {
                 return Err(RequestError::Protocol);
             }
@@ -249,6 +295,6 @@ impl Drop for Blob {
 impl Drop for Context {
     fn drop(&mut self) {
         let _ = call(self.port, [api::CLOSE, self.id, 0, 0]);
-        let _ = nanami_runtime::request_mapping_release(self.control, api::CONTROL_BYTES);
+        let _ = nanami_runtime::request_mapping_release(self.control, self.control_bytes());
     }
 }

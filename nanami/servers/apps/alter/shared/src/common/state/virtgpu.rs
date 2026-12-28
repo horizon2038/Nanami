@@ -49,6 +49,9 @@ pub trait Renderer {
     fn blob(&self, blob: u64, bytes: Word, flags: u32)
         -> Result<(alloc::boxed::Box<dyn Lease>, Vec<Word>), i32>;
     fn submit(&self, control: &[u8], ring: Option<u32>) -> Result<(), i32>;
+    fn submit_unfenced(&self, control: &[u8]) -> Result<(), i32> {
+        self.submit(control, None)
+    }
     fn defer(&self, control: &[u8], ring: u32) -> Result<u32, i32>;
     fn notification(&self) -> Word { 0 }
     fn poll(&self) -> Result<(u32, u32), i32>;

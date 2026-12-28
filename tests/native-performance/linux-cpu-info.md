@@ -15,12 +15,21 @@ name. AVX/XSAVE are deliberately not claimed from hardware bits alone; OS
 extended-register context support is a separate prerequisite. There is no
 feature fabrication, Chromium patch, Kernel or ABI change.
 
-The file enumerates Nanami's online CPU count and uses the existing procfs
-window writer for short reads, offsets and EOF without a whole-file allocation
-or fixed output-length ceiling. AArch64 keeps its previous baseline `fp asimd`
-features while using the same CPU enumeration. CPUID is sampled once per read,
-not once per emitted processor. Normal syscalls and rendering gain no new
-probe, persistent cache or state.
+Alpha fixes the number of online CPUs at boot. On x86-64 the runtime
+already queries this count to decide whether to request CPU placement.
+Alter reuses that result for both `/proc/cpuinfo` and `/proc/stat`.
+If no valid count is available, a read requests it again. The active
+CPU mask, thread affinity and runnable task count can change. Each
+keeps its own update path.
+
+On the first `/proc/cpuinfo` read the runtime formats the CPU records
+once, sampling CPUID on x86-64. AArch64 reports the same baseline
+`fp asimd` features as before. Subsequent reads, including seeks and
+EOF, use the requested range of those bytes. The optional buffer has
+512 bytes of space per online CPU, up to 32 KiB per runtime. If the
+allocation fails or the text grows beyond that space, the window
+writer streams the full result. The buffer size never limits the
+length of the file.
 
 ## Verification
 

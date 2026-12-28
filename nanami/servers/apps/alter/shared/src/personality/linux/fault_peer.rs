@@ -436,14 +436,14 @@ pub fn place(
     let short = match *action {
         // Keep file setup, path lookups, seeks and small reads together.
         // Parked I/O, process creation and long gaps still end the burst.
-        EmulationAction::Return(value) if runtime.loader_placement
+        EmulationAction::Return(value) if runtime.online_cores > 1
             && (file_burst::setup_reply(number, value, args[3] & LINUX_MAP_ANONYMOUS != 0)
                 || file_burst::short_file_reply(number, value, || task.files.get(args[0])
                     .is_some_and(|f| f.kind == LinuxFileKind::Posix))) => true,
         // Path walks often probe several components in succession. A missing
         // entry or readlink on a non-link is still a completed lookup. Use
         // only the reply to guide placement. Never reuse a pathname result.
-        EmulationAction::Return(value) if runtime.loader_placement && matches!(number,
+        EmulationAction::Return(value) if runtime.online_cores > 1 && matches!(number,
             SYS_READLINK | SYS_READLINKAT | SYS_ACCESS | SYS_FACCESSAT | SYS_FACCESSAT2
             | SYS_STAT | SYS_LSTAT | SYS_NEWFSTATAT | SYS_STATX) =>
                 value >= 0 || value == -(super::ENOENT as isize)
@@ -474,7 +474,7 @@ pub fn place(
         },
         _ => false,
     };
-    if !short && runtime.loader_placement && task.burst.retain_local(|| {
+    if !short && runtime.online_cores > 1 && task.burst.retain_local(|| {
         // This only defers an affinity request. Do not change admission
         // for a shared VM, a new image or a task handing off execution.
         if !matches!(action, EmulationAction::Return(_))
@@ -492,7 +492,7 @@ pub fn place(
     // Only a completed lookup or segment setup can shorten an existing
     // sample. Keep the usual delay for shared VMs, local identity replies,
     // anonymous reservations, blocking calls and cursor traffic.
-    let private_setup = runtime.loader_placement && stamp.is_some()
+    let private_setup = runtime.online_cores > 1 && stamp.is_some()
         && matches!(number, SYS_OPEN | SYS_OPENAT | SYS_FSTAT | SYS_STAT | SYS_LSTAT
             | SYS_STATX | SYS_NEWFSTATAT | SYS_READLINK | SYS_READLINKAT | SYS_MPROTECT
             | SYS_ACCESS | SYS_FACCESSAT | SYS_FACCESSAT2 | SYS_MMAP)

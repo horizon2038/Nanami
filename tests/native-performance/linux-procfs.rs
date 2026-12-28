@@ -13,11 +13,17 @@ mod syscall_filters;
 use std::cell::RefCell;
 thread_local! {
     static PROCESS_QUERIES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    static SMP_QUERIES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    static SMP_ERROR: core::cell::Cell<Option<i32>> = const { core::cell::Cell::new(None) };
 }
 type Word = usize;
 struct SmpInfo { online_cores: Word }
 fn map_request_error(error: i32) -> i32 { error }
-fn request_nanami_info_smp() -> Result<SmpInfo, i32> { Ok(SmpInfo { online_cores: 4 }) }
+fn request_nanami_info_smp() -> Result<SmpInfo, i32> {
+    SMP_QUERIES.set(SMP_QUERIES.get() + 1);
+    if let Some(error) = SMP_ERROR.take() { return Err(error); }
+    Ok(SmpInfo { online_cores: 4 })
+}
 const EACCES: i32 = 13;
 const ENOENT: i32 = 2;
 const EBADF: i32 = 9;
@@ -76,6 +82,7 @@ mod procfs;
 
 #[test]
 fn cpuinfo_streams_all_native_cpus_with_short_reads_eof_and_seek_offsets() {
+    SMP_QUERIES.set(0);
     let mut runtime = Runtime::new();
     let value = virtual_fs::lookup(b"/proc/cpuinfo", false).unwrap().id();
     assert!(virtual_fs::static_file(VirtualNode::ProcCpuInfo).is_none());
@@ -109,6 +116,47 @@ fn cpuinfo_streams_all_native_cpus_with_short_reads_eof_and_seek_offsets() {
         assert_eq!(procfs::read(&mut runtime, 9, value, offset, &mut [0; 8]), Ok(0));
     }
     assert_eq!(procfs::read(&mut runtime, 9, value, 0, &mut []), Ok(0));
+    assert_eq!(SMP_QUERIES.get(), 1);
+    assert_eq!(runtime.proc_cpu_info, full);
+}
+
+#[test]
+fn cpuinfo_streams_on_allocation_failure_and_retries_after_a_short_cache() {
+    let mut runtime = Runtime::new();
+    runtime.online_cores = 2;
+    SMP_QUERIES.set(0);
+    let mut full = String::new();
+    arch::write_cpu_info(&mut full, 2).unwrap();
+    let mut data = [0; 1024];
+    for size in [usize::MAX, 8, 512] {
+        let len = procfs::cpu_info(&mut runtime, size, 17, &mut data).unwrap();
+        assert_eq!(&data[..len], &full.as_bytes()[17..]);
+        assert_eq!(runtime.proc_cpu_info.is_empty(), size != 512);
+    }
+    assert_eq!(runtime.proc_cpu_info, full.as_bytes());
+    assert_eq!(SMP_QUERIES.get(), 0);
+}
+
+#[test]
+fn proc_retries_failed_cpu_count_then_shares_it_across_files_and_refreshes_tasks() {
+    let mut runtime = Runtime::new();
+    let info = virtual_fs::lookup(b"/proc/cpuinfo", false).unwrap().id();
+    let stat = virtual_fs::lookup(b"/proc/stat", false).unwrap().id();
+    let mut data = [0; 2048];
+    SMP_QUERIES.set(0);
+    SMP_ERROR.set(Some(EIO));
+    assert_eq!(procfs::read(&mut runtime, 9, info, 0, &mut data), Err(EIO));
+    assert_eq!(runtime.online_cores, 0);
+    assert!(runtime.proc_cpu_info.is_empty());
+    for running in [3, 2] {
+        let len = procfs::read(&mut runtime, 9, stat, 0, &mut data).unwrap();
+        let text = core::str::from_utf8(&data[..len]).unwrap();
+        assert!(text.contains(&format!("procs_running {running}\n")));
+        runtime.managed[1].stopped = true;
+    }
+    assert_eq!(runtime.online_cores, 4);
+    assert!(procfs::read(&mut runtime, 9, info, 0, &mut data).unwrap() > 0);
+    assert_eq!(SMP_QUERIES.get(), 2);
 }
 
 #[test]
@@ -278,6 +326,8 @@ struct Terminal {
     foreground: usize,
 }
 struct Runtime {
+    online_cores: Word,
+    proc_cpu_info: Vec<u8>,
     syscall_filters: syscall_filters::Filters,
     managed: Vec<Process>,
     tasks: Tasks,
@@ -294,6 +344,8 @@ impl Runtime {
     fn new() -> Self {
         let mut shm = Box::new([0u8; 4096]);
         Self {
+            online_cores: 0,
+            proc_cpu_info: Vec::new(),
             syscall_filters: syscall_filters::Filters::new(),
             managed: vec![
                 Process::new(9, 9, 9),

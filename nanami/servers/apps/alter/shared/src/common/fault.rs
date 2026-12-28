@@ -65,7 +65,7 @@ pub fn handle_fault(runtime: &mut Runtime, fault: FaultEvent) -> FaultAction {
                 syscall_profile::record_other(process.pid, syscall_profile::Other::MemoryFault, before);
                 if repaired {
                     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-                    if runtime.loader_placement
+                    if runtime.online_cores > 1
                         && process.mode == nanami_uapi::alter::ExecutionMode::UnderTheDesk
                         && process.personality == crate::state::OsPersonality::Linux
                     {

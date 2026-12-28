@@ -694,10 +694,10 @@ pub struct Runtime {
     // False for the normal non-strace case. Once enabled it remains true so
     // hot syscall paths can skip all trace-related process-table scans.
     pub trace_ever_enabled: bool,
-    // Alpha may move a blocked loader only if there is a second CPU.
-    // Sample once during startup so a single-core vfork adds no placement IPC.
-    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-    pub loader_placement: bool,
+    // Alpha fixes this count at boot. Zero means we have no valid sample yet.
+    // A task's affinity and the set of active CPUs can still change.
+    pub online_cores: Word,
+    pub proc_cpu_info: alloc::vec::Vec<u8>,
     pub syscall_filters: syscall_filters::Filters,
     pub signals_pending: bool,
     trim_task_slots: bool,
@@ -827,8 +827,12 @@ impl Runtime {
             anonymous_write_history: [const { core::cell::Cell::new((0, 0, 0)) }; 64],
             trapped_faults: 0,
             trace_ever_enabled: false,
+            // Reuse the placement query for procfs. Keep other builds lazy.
             #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-            loader_placement: nanami_runtime::request_nanami_info_smp().is_ok_and(|info| info.enabled),
+            online_cores: nanami_runtime::request_nanami_info_smp().map_or(0, |info| info.online_cores),
+            #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+            online_cores: 0,
+            proc_cpu_info: alloc::vec::Vec::new(),
             syscall_filters: syscall_filters::Filters::new(),
             signals_pending: false,
             trim_task_slots: false,

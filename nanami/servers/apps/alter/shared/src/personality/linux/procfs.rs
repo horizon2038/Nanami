@@ -524,6 +524,55 @@ fn virtual_size(process: &ManagedProcess) -> Word {
         .sum()
 }
 
+fn online_cores(runtime: &mut Runtime) -> Result<Word, i32> {
+    if runtime.online_cores == 0 {
+        // An initial placement query may have failed. Retry until the first
+        // successful sample. Never reuse Alpha's changing active-core mask.
+        runtime.online_cores = nanami_runtime::request_nanami_info_smp()
+            .map_err(map_request_error)?.online_cores;
+    }
+    Ok(runtime.online_cores)
+}
+
+fn read_bytes(bytes: &[u8], offset: Word, out: &mut [u8]) -> usize {
+    let suffix = &bytes[offset.min(bytes.len())..];
+    let count = suffix.len().min(out.len());
+    out[..count].copy_from_slice(&suffix[..count]);
+    count
+}
+
+pub(super) fn cpu_info(
+    runtime: &mut Runtime,
+    bytes_per_cpu: usize,
+    offset: Word,
+    out: &mut [u8],
+) -> Result<usize, i32> {
+    let cores = online_cores(runtime)?;
+    let cache = &mut runtime.proc_cpu_info;
+    if cache.is_empty() {
+        // The architecture prints the same boot CPU features on every read.
+        // Avoid repeating CPUID and formatting the whole file for each byte.
+        let size = cores.saturating_mul(bytes_per_cpu);
+        if cache.try_reserve_exact(size).is_ok() {
+            cache.resize(size, 0);
+            let mut text = Text::new(cache);
+            let used = match crate::arch::write_cpu_info(&mut text, cores) {
+                Ok(()) => text.used,
+                Err(_) => 0,
+            };
+            cache.truncate(used);
+        }
+        if cache.is_empty() {
+            // Memory pressure or a longer architecture record must not
+            // truncate the file. The original streaming path needs no heap.
+            let mut window = Window { bytes: out, skip: offset, used: 0 };
+            crate::arch::write_cpu_info(&mut window, cores).map_err(|_| EIO)?;
+            return Ok(window.used);
+        }
+    }
+    Ok(read_bytes(cache, offset, out))
+}
+
 pub(super) fn read(
     runtime: &mut Runtime,
     caller: Word,
@@ -543,11 +592,7 @@ pub(super) fn read(
         let root = &visible(runtime, caller, subject).ok_or(ENOENT)?.rootfs;
         let ns = root.user_ids;
         if ns.serial == 0 {
-            let bytes = initial_id_map(node);
-            let suffix = &bytes[offset.min(bytes.len())..];
-            let count = suffix.len().min(out.len());
-            out[..count].copy_from_slice(&suffix[..count]);
-            return Ok(count);
+            return Ok(read_bytes(initial_id_map(node), offset, out));
         }
         let mut text = Window { bytes: out, skip: offset, used: 0 };
         if node == VirtualNode::ProcSetgroups {
@@ -571,10 +616,8 @@ pub(super) fn read(
         return Ok(text.used);
     }
     if node == VirtualNode::ProcCpuInfo {
-        let cores = nanami_runtime::request_nanami_info_smp().map_err(map_request_error)?.online_cores;
-        let mut text = Window { bytes: out, skip: offset, used: 0 };
-        crate::arch::write_cpu_info(&mut text, cores).map_err(|_| EIO)?;
-        return Ok(text.used);
+        // At most 32 KiB with Alpha's 64-CPU limit.
+        return cpu_info(runtime, 512, offset, out);
     }
     // The current single-user guest shares native watches and poll slots
     // with other clients. Report the ceilings even as free counts change.
@@ -622,7 +665,7 @@ pub(super) fn read(
     let mut buffer = [0u8; 2048];
     let mut text = Text::new(&mut buffer);
     if node == VirtualNode::ProcSystemStat {
-        let cores = nanami_runtime::request_nanami_info_smp().map_err(map_request_error)?.online_cores;
+        let cores = online_cores(runtime)?;
         // Native CPU-time counters are unavailable. Keep them zero, as for
         // per-process stat; elapsed wall time must not become CPU/idle time.
         writeln!(text, "cpu  0 0 0 0 0 0 0 0 0 0").map_err(|_| EIO)?;
@@ -756,11 +799,7 @@ pub(super) fn read(
         }
         .map_err(|_| EIO)?;
     }
-    let used = text.used;
-    let bytes = &buffer[offset.min(used)..used];
-    let count = bytes.len().min(out.len());
-    out[..count].copy_from_slice(&bytes[..count]);
-    Ok(count)
+    Ok(read_bytes(&text.bytes[..text.used], offset, out))
 }
 
 // Describe logical VMAs, including nonresident reservations, not just pages

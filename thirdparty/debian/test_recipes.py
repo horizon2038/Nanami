@@ -262,6 +262,33 @@ class RecipeTest(unittest.TestCase):
                 self.assertTrue(manifest["test_autostart"])
                 self.assertEqual(manifest["graphics"], "intel-observer" if observe else "auto")
 
+    def test_surf_selects_the_private_vendor_only_with_zink(self):
+        script = (build.HERE / "surf-zink").read_text()
+        probe = script.replace("exec /usr/lib/nanami/surf/libexec/surf",
+                               """printf '%s\\n' "${__GLX_VENDOR_LIBRARY_NAME:-}" "${__EGL_VENDOR_LIBRARY_FILENAMES:-}" """)
+        for env, expected in (
+                ({}, ["", ""]),
+                ({"GALLIUM_DRIVER": "zink"}, ["nanami", "/usr/lib/nanami/venus/zink.json"]),
+                ({"GALLIUM_DRIVER": "zink", "__GLX_VENDOR_LIBRARY_NAME": "mesa",
+                  "__EGL_VENDOR_LIBRARY_FILENAMES": "/override"}, ["mesa", "/override"])):
+            args = ["-F", "file:///a b"]
+            output = subprocess.check_output(["/bin/sh", "-c", probe, "surf", *args], env=env, text=True)
+            self.assertEqual(output.splitlines(), expected + args)
+
+    def test_private_zink_refuses_replacements(self):
+        vendor = self.cache / "zink"
+        vendor.mkdir(parents=True)
+        root = self.cache / "root"
+        first = build.ZINK_LIBRARIES[0]
+        for name in build.ZINK_LIBRARIES:
+            (vendor / name).write_bytes(b"\x7fELF\x02\x01" + bytes(12) + b"\x3e\x00")
+        (vendor / "zink.json").write_text('{"ICD":{"library_path":"libEGL_mesa.so.0"}}')
+        with self.assertRaisesRegex(ValueError, "conflicts with packaged"):
+            build.install_zink({"usr/lib/x86_64-linux-gnu/" + first: None}, root, vendor, set())
+        with self.assertRaisesRegex(ValueError, "unexpected private EGL vendor"):
+            build.install_zink({}, root, vendor, set())
+        self.assertFalse((root / build.SURF_DIR / "bin/surf").exists())
+
     def test_gpu_browser_disk_builds_private_surf_without_replacing_debian(self):
         graphics = self.cached_graphics()
         recipe = build.HERE / "surf.toml"
@@ -271,6 +298,16 @@ class RecipeTest(unittest.TestCase):
         for name in ("surf", "webext-surf.so"):
             (surf / name).write_bytes(binary)
         (surf / "LICENSE").write_text("license")
+        zink = self.cache / "zink"
+        zink.mkdir()
+        checksums = {}
+        for name in build.ZINK_LIBRARIES:
+            (zink / name).write_bytes(binary)
+            checksums[name] = hashlib.sha256(binary).hexdigest()
+        (zink / "zink.json").write_text('{"ICD":{"library_path":"libEGL_nanami.so.0"}}')
+        checksums["zink.json"] = hashlib.sha256((zink / "zink.json").read_bytes()).hexdigest()
+        (zink / "checksums.json").write_text(json.dumps(checksums))
+        vendor = build.HERE / "zink.toml"
         source = self.cache / "trixie-amd64-graphics-browsers-media.tar"
         programs = list(build.BROWSER_PROGRAMS) + [
             build.VENUS_ICD, "usr/lib/x86_64-linux-gnu/libvulkan_virtio.so",
@@ -285,19 +322,32 @@ class RecipeTest(unittest.TestCase):
             self.assertEqual(kwargs["env"]["NANAMI_BUILD_BACKEND"], "docker")
             self.assertEqual(kwargs["env"]["CARGO_NET_OFFLINE"], "true")
             calls.append(command[-1])
-            return str({GUEST: graphics, recipe: surf}[command[-1]])
+            return str({GUEST: graphics, recipe: surf, vendor: zink}[command[-1]])
 
         def xtask(command, **kwargs):
             with tarfile.open(command[command.index("--linux-rootfs-tar") + 1]) as overlay:
                 base = "debian/rootfs/"
                 private = base + "usr/lib/nanami/surf/"
                 self.assertEqual(overlay.extractfile(base + "usr/bin/surf").read(), b"packaged")
-                for name in ("bin/surf", "extensions/webext-surf.so"):
+                for name in ("libexec/surf", "extensions/webext-surf.so"):
                     member = overlay.getmember(private + name)
                     self.assertEqual(overlay.extractfile(member).read(), binary)
                     self.assertEqual((member.uid, member.gid), (0, 0))
                     self.assertFalse(member.mode & 0o022)
-                self.assertTrue(overlay.getmember(private + "bin/surf").mode & 1)
+                for name in ("bin/surf", "libexec/surf"):
+                    self.assertTrue(overlay.getmember(private + name).mode & 1)
+                launcher = overlay.extractfile(private + "bin/surf").read()
+                self.assertIn(b'__GLX_VENDOR_LIBRARY_NAME', launcher)
+                self.assertIn(b'exec /usr/lib/nanami/surf/libexec/surf "$@"', launcher)
+                for lib in build.ZINK_LIBRARIES:
+                    member = overlay.getmember(base + "usr/lib/x86_64-linux-gnu/" + lib)
+                    self.assertEqual(overlay.extractfile(member).read(), binary)
+                    self.assertFalse(member.mode & 0o022)
+                egl = overlay.extractfile(base + "usr/lib/nanami/venus/zink.json")
+                self.assertEqual(hashlib.sha256(egl.read()).hexdigest(), checksums["zink.json"])
+                self.assertNotIn(base + "usr/share/glvnd/egl_vendor.d/50_nanami.json", overlay.getnames())
+                env = json.load(overlay.extractfile("debian-desktop-user/config.json"))["process"]["env"]
+                self.assertFalse(any(var.startswith(("__GLX_", "__EGL_")) for var in env))
                 self.assertEqual(overlay.extractfile(private + "LICENSE").read(), b"license")
             Path(command[command.index("--output-image") + 1]).write_bytes(b"disk")
 
@@ -305,8 +355,10 @@ class RecipeTest(unittest.TestCase):
         with mock.patch.object(build.subprocess, "check_output", side_effect=prepare), \
                 mock.patch.object(build.subprocess, "run", side_effect=xtask), mock.patch("sys.stdout", io.StringIO()):
             build.main(args)
-        self.assertEqual(calls, [GUEST, recipe])
+        self.assertEqual(calls, [GUEST, recipe, vendor])
+        self.assertEqual(set(foreign.tomllib.loads(vendor.read_text())["outputs"]), set(checksums))
         manifest = json.loads((self.output / "manifest.json").read_text())
+        self.assertEqual(manifest["zink_sha256"], checksums)
         self.assertEqual(manifest["surf_webgl_sha256"], hashlib.sha256(binary).hexdigest())
         pins = foreign.tomllib.loads(foreign.REGISTRY.read_text())
         spec = foreign.tomllib.loads(recipe.read_text())

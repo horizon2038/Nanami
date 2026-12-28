@@ -1,0 +1,7 @@
+#!/bin/sh
+# Keep the private GLVND vendor local to this instance of Surf and WebKit.
+if [ "${GALLIUM_DRIVER:-}" = zink ]; then
+    export __EGL_VENDOR_LIBRARY_FILENAMES="${__EGL_VENDOR_LIBRARY_FILENAMES:-/usr/lib/nanami/venus/zink.json}"
+    export __GLX_VENDOR_LIBRARY_NAME="${__GLX_VENDOR_LIBRARY_NAME:-nanami}"
+fi
+exec /usr/lib/nanami/surf/libexec/surf "$@"

@@ -43,6 +43,7 @@ VENUS_ICD = "usr/share/vulkan/icd.d/virtio_icd.json"
 PRIVATE_ICD = "usr/lib/nanami/venus/icd.json"
 PRIVATE_LIBRARY = "usr/lib/nanami/venus/libvulkan_virtio.so"
 SURF_DIR = "usr/lib/nanami/surf"
+ZINK_LIBRARIES = ("libGLX_nanami.so.0", "libEGL_nanami.so.0", "libgallium_nanami.so")
 DRI3_DRIVER = "usr/lib/nanami/dri3/drivers/modesetting_drv.so"
 ZINK_GLX_PROFILE = "usr/share/drirc.d/98-nanami-zink.conf"
 MAX_UNPACKED = 3 * 1024 ** 3
@@ -356,9 +357,35 @@ def install_graphics(entries, root, venus_build):
         (root / PRIVATE_ICD).write_text(json.dumps(metadata, indent=2) + "\n")
 
 
-def install_surf(root, binaries, profile_paths):
+def install_zink(entries, root, binaries, profile_paths):
+    libraries = {name: f"usr/lib/x86_64-linux-gnu/{name}" for name in ZINK_LIBRARIES}
+    descriptor = "usr/lib/nanami/venus/zink.json"
+    for relative in (*libraries.values(), descriptor):
+        if relative in entries:
+            raise ValueError(f"private GLVND vendor conflicts with packaged /{relative}")
+    for name in libraries:
+        check_amd64(binaries / name)
+    metadata = json.loads((binaries / "zink.json").read_text())
+    icd = metadata.get("ICD") if isinstance(metadata, dict) else None
+    if not isinstance(icd, dict) or icd.get("library_path") != "libEGL_nanami.so.0":
+        raise ValueError("unexpected private EGL vendor")
+
+    for name, relative in (*libraries.items(), ("zink.json", descriptor)):
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(binaries / name, path)
+        path.chmod(0o644)
+        profile_paths.add(relative)
+    launcher = root / SURF_DIR / "bin/surf"
+    launcher.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(HERE / "surf-zink", launcher)
+    launcher.chmod(0o755)
+    profile_paths.add(launcher.relative_to(root).as_posix())
+
+
+def install_surf(root, binaries, profile_paths, executable):
     # Keep Debian's package-owned /usr/bin/surf and its extension intact.
-    for name, target, mode in (("surf", "bin/surf", 0o755),
+    for name, target, mode in (("surf", executable, 0o755),
                                ("webext-surf.so", "extensions/webext-surf.so", 0o644),
                                ("LICENSE", "LICENSE", 0o644)):
         if name != "LICENSE":
@@ -451,7 +478,9 @@ def guest_metadata(entry):
 
 def assemble(archive, output, shared_linux=None, graphics=False, venus_build=None, graphics_checks=False,
              xorg_build=None, check_binaries=None, auto_graphics=False, user_profiles=False, browsers=False, audio=False,
-             surf_build=None):
+             surf_build=None, zink_build=None):
+    if zink_build is not None and (surf_build is None or venus_build is None):
+        raise ValueError("private Zink requires the WebGL build of Surf and the private Venus ICD")
     if surf_build is not None and not (browsers and graphics):
         raise ValueError("installing the WebGL build of Surf requires --with-graphics and --with-browsers")
     if not graphics and (venus_build is not None or graphics_checks or xorg_build is not None):
@@ -537,7 +566,10 @@ def assemble(archive, output, shared_linux=None, graphics=False, venus_build=Non
         if graphics:
             install_graphics(entries, root, venus_build)
             if surf_build is not None:
-                install_surf(root, surf_build, profile_paths)
+                executable = "libexec/surf" if zink_build is not None else "bin/surf"
+                install_surf(root, surf_build, profile_paths, executable)
+                if zink_build is not None:
+                    install_zink(entries, root, zink_build, profile_paths)
             if xorg_build is not None:
                 # Resolve the module against the guest's libraries at runtime.
                 check_amd64(xorg_build / "build/hw/xfree86/drivers/modesetting/modesetting_drv.so")
@@ -599,7 +631,7 @@ def assemble(archive, output, shared_linux=None, graphics=False, venus_build=Non
             with (root / PRIVATE_LIBRARY).open("rb") as stream:
                 manifest["venus_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
         if surf_build is not None:
-            with (root / SURF_DIR / "bin/surf").open("rb") as stream:
+            with (root / SURF_DIR / executable).open("rb") as stream:
                 manifest["surf_webgl_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
         if graphics:
             manifest["graphics_checks"] = graphics_checks
@@ -741,14 +773,15 @@ def build_environment(args):
     return system
 
 
-def package(args, directory, graphics_dir=None, surf_dir=None):
+def package(args, directory, graphics_dir=None, surf_dir=None, zink_dir=None):
     shared = args.shared_linux_dir
     if args.no_shared_linux or (shared and not shared.exists()):
         shared = None
     output = assemble(args.rootfs_tar, directory.absolute(), shared, args.with_graphics, graphics_dir or args.venus_build,
                       args.with_graphics_checks or (args.with_tests and args.with_graphics), args.xorg_build,
                       graphics_dir, auto_graphics=args.action == "disk", user_profiles=args.action == "disk",
-                      browsers=args.with_browsers, audio=args.with_audio, surf_build=surf_dir)
+                      browsers=args.with_browsers, audio=args.with_audio, surf_build=surf_dir,
+                      zink_build=zink_dir)
     if args.image:
         cargo = os.environ.get("CARGO", "cargo")
         payload = ["--graphics"] if args.action == "disk" else []
@@ -811,11 +844,12 @@ def main(argv=None):
 
     graphics_dir = prepare("graphics.toml")
     surf_dir = prepare("surf.toml") if args.with_browsers else None
+    zink_dir = prepare("zink.toml") if args.with_browsers else None
     # Only publish a complete disk. The overlay and the second copy of the
     # root filesystem can be discarded as soon as xtask finishes.
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".debian-", dir=args.output.parent) as tmp:
-        work = package(args, Path(tmp) / "work", graphics_dir, surf_dir)
+        work = package(args, Path(tmp) / "work", graphics_dir, surf_dir, zink_dir)
         result = Path(tmp) / "result"
         result.mkdir()
         disk = result / "nanami-debian.img"
@@ -830,6 +864,8 @@ def main(argv=None):
         if args.with_tests:
             manifest["test_autostart"] = True
         manifest["guest_graphics_sha256"] = json.loads((graphics_dir / "checksums.json").read_text())
+        if zink_dir is not None:
+            manifest["zink_sha256"] = json.loads((zink_dir / "checksums.json").read_text())
         (result / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         result.rename(args.output)
     if args.intel_observer:

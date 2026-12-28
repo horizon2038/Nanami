@@ -1,0 +1,21 @@
+# Surf on the GPU desktop uses this opt-in vendor for Zink's buffer cache.
+sources = ["mesa"]
+packages = [
+    "build-essential", "pkg-config", "xz-utils", "meson", "ninja-build", "python3-mako",
+    "python3-yaml", "python3-packaging", "python3-ply", "flex", "bison", "glslang-tools",
+    "libvulkan-dev", "libdrm-dev", "libglvnd-dev", "libx11-dev", "libxext-dev",
+    "libx11-xcb-dev", "libxrandr-dev", "libxxf86vm-dev", "libxcb-glx0-dev",
+    "libxcb-dri3-dev", "libxcb-present-dev", "libxcb-sync-dev", "libxshmfence-dev",
+    "libxcb-randr0-dev", "libxcb-shm0-dev", "libxcb-xfixes0-dev", "spirv-tools",
+    "spirv-headers", "libelf-dev", "libexpat1-dev", "libudev-dev", "zlib1g-dev", "libzstd-dev",
+]
+inputs = ["thirdparty/debian/build-zink.sh"]
+commands = [
+    ["sh", "thirdparty/debian/build-zink.sh", "{mesa}", "{work}/zink"],
+]
+
+[outputs]
+"libGLX_nanami.so.0" = "zink/stage/usr/lib/x86_64-linux-gnu/libGLX_nanami.so.0"
+"libEGL_nanami.so.0" = "zink/stage/usr/lib/x86_64-linux-gnu/libEGL_nanami.so.0"
+"libgallium_nanami.so" = "zink/stage/usr/lib/x86_64-linux-gnu/libgallium_nanami.so"
+"zink.json" = "zink/stage/usr/share/glvnd/egl_vendor.d/50_nanami.json"

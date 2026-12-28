@@ -192,6 +192,15 @@ an updated Surf with APT updates that copy. Rebuild the image when
 changing the [private source pins](../../nanami/servers/vendor/graphics.toml).
 See the [WebGL check](../../tests/alter-linux/README.md#browser-gpu-rendering).
 
+The GPU launcher selects a private GLVND vendor for Surf and its WebKit
+processes. The [Zink recipe](zink.toml) uses the same Mesa source as the
+Venus ICD and gives Gallium a separate library name. Chromium and other
+desktop clients still use Debian's GL vendor. The launcher respects
+existing GLVND overrides. To compare the two drivers on the same GPU,
+start `/usr/lib/nanami/surf/libexec/surf` directly from a fresh terminal
+for the distro driver. The image manifest records checksums of the three
+private libraries and the EGL descriptor under `zink_sha256`.
+
 The WebKitGTK media pipeline uses GStreamer. The browser archive includes
 the OpenGL plugin for video presentation, WebM and MP4 demuxers,
 parsers and decoders. The GL library alone lacks the GL elements. Video

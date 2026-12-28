@@ -250,6 +250,7 @@ fn virtio_net_follows_the_network_service_without_moving_other_drivers() {
         assert_eq!((cpu, slots), (expected, 1));
         for path in [
             "./bin/intel-net",
+            "./bin/intel-hd-audio-server",
             "./bin/ahci-server",
             "./bin/virtio-blk-server",
         ] {

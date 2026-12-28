@@ -1,5 +1,5 @@
 //! PCI identity policy, independent of spawning, MMIO and firmware access.
-use nanami_client::uapi::{intel_graphics, intel_net};
+use nanami_client::uapi::{intel_graphics, intel_net, pci};
 
 #[derive(Default)]
 pub struct Peripherals {
@@ -7,6 +7,7 @@ pub struct Peripherals {
     virtio_graphics: bool,
     intel_network: bool,
     virtio_network: bool,
+    intel_audio: bool,
 }
 
 impl Peripherals {
@@ -16,6 +17,7 @@ impl Peripherals {
         self.intel_graphics |= intel_graphics::platform(vendor, device, class).is_some();
         self.virtio_graphics |= vendor == 0x1af4 && device == 0x1050 && class >> 16 == 3;
         self.intel_network |= intel_net::family(vendor, device, class).is_some();
+        self.intel_audio |= pci::is_intel_hda(vendor, class);
         self.virtio_network |=
             vendor == 0x1af4 && matches!(device, 0x1000 | 0x1041) && class == 0x020000;
     }
@@ -30,6 +32,11 @@ impl Peripherals {
             return Some("intel-graphics-server");
         }
         None
+    }
+
+    pub fn audio(&self) -> Option<&'static str> {
+        // As for Intel graphics, use the unique basename in the spawn request.
+        self.intel_audio.then_some("intel-hd-audio-server")
     }
 
     pub fn network(&self) -> Option<&'static str> {

@@ -1,0 +1,17 @@
+[package]
+name = "intel_hd_audio_server"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+nanami-audio = { path = "../../libs/nanami-audio" }
+nanami-runtime = { path = "../../libs/nanami-runtime" }
+nanami-client = { path = "../../libs/nanami-client" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+
+[workspace]

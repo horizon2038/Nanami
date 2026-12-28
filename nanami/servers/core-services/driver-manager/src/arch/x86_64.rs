@@ -96,6 +96,9 @@ pub fn start_peripherals() -> Result<Option<&'static str>, RequestError> {
     if let Some(image) = found.network() {
         super::super::start_optional(image);
     }
+    if let Some(image) = found.audio() {
+        super::super::start_optional(image);
+    }
     Ok(found.display())
 }
 

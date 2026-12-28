@@ -2,6 +2,13 @@
 use crate::Word;
 
 pub const PCI_SERVICE: &str = "pci-service";
+
+/// Intel controllers exposing the HDA register interface. AC'97 and DSP
+/// functions require different drivers, even if an HD codec is attached.
+pub fn is_intel_hda(vendor: u16, class: u32) -> bool {
+    vendor == 0x8086 && class == 0x040300
+}
+
 pub const PCI_REQUEST_READ: Word = 0xd101;
 pub const PCI_REQUEST_WRITE: Word = 0xd102;
 pub const PCI_REQUEST_ENUMERATE: Word = 0xd103;

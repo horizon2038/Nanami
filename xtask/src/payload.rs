@@ -90,6 +90,7 @@ fn discover_at(
                     | "ps2-server"
                     | "virtio-net"
                     | "intel-net"
+                    | "intel-hd-audio-server"
             )
         {
             continue;

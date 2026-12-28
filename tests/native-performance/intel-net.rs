@@ -40,7 +40,7 @@ pub mod device {
     pub struct UsbControllerResource;
 }
 pub mod uapi {
-    pub use nanami_uapi::{intel_graphics, intel_net};
+    pub use nanami_uapi::{intel_graphics, intel_net, pci};
 }
 pub mod net {
     pub use nanami_uapi::net::*;
@@ -436,6 +436,11 @@ fn pci_inventory_selects_only_present_drivers_and_spawn_name_fits_the_wire() {
     let mut inventory = peripherals::Peripherals::default();
     assert_eq!(inventory.network(), None);
     assert_eq!(inventory.display(), None);
+    inventory.observe(0x8086, 0x2415, 0x040100);
+    assert_eq!(inventory.audio(), None);
+    inventory.observe(0x8086, 0x2668, 0x040300);
+    assert_eq!(inventory.audio(), Some("intel-hd-audio-server"));
+    assert!(inventory.audio().unwrap().len() <= 24);
     inventory.observe(0x8086, 0x3e91, 0x030000);
     inventory.observe(0x8086, 0x15bb, 0x020000);
     inventory.observe(0x8086, 0x1539, 0x020000);

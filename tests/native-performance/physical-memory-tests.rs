@@ -1770,8 +1770,61 @@ fn shared_task_promotion_keeps_the_root_alive_and_resets_both_arenas() {
             assert_eq!(cap.end - cap.cursor, 1 << cap.radix);
         }
     });
-    assert_eq!(memory.ensure_thread_arena(200), Ok(private));
+    assert_eq!(memory.ensure_thread_arena(200), Ok(small));
+    assert!(memory.process_frame_arena(200, 0, 9).is_err());
     assert_eq!(memory.ensure_process_arena(200), Ok(private));
+}
+
+#[test]
+fn private_exec_reuses_the_same_backing_across_440_shared_task_slots() {
+    let (mut memory, _) = boot(33, true);
+    let slots = 3600..4040;
+    let small: Vec<_> = slots.clone().map(|slot| memory.ensure_thread_arena(slot).unwrap()).collect();
+    let mut used = vec![];
+    for (slot, &small) in slots.clone().zip(&small) {
+        let private = memory.ensure_process_arena(slot).unwrap();
+        let extra = memory.process_frame_arena(slot, 16, 9).unwrap();
+        assert_ne!(private, small);
+        assert_ne!(private, extra);
+        assert_eq!(memory.ensure_process_arena(slot), Ok(private));
+        assert_eq!(memory.process_frame_arena(slot, 0, 9), Ok(private));
+        memory.reset_process_arena(slot).unwrap();
+        used.push((private, extra, memory.physical_memory_info().unwrap().free_pages));
+    }
+    assert_eq!(used[0].2, used.last().unwrap().2, "free pages after first and last exec");
+    assert!(used.iter().all(|entry| *entry == used[0]));
+    for (slot, original) in slots.zip(small) {
+        assert_eq!(memory.ensure_thread_arena(slot), Ok(original));
+    }
+}
+
+#[test]
+fn a_failed_reset_keeps_both_private_exec_arenas_out_of_the_shared_pool() {
+    let (mut memory, _) = boot(33, true);
+    let small = memory.ensure_thread_arena(201).unwrap();
+    memory.ensure_process_arena(205).unwrap();
+    let private = memory.ensure_process_arena(201).unwrap();
+    let extra = memory.process_frame_arena(201, 16, 9).unwrap();
+    for (i, target) in [small, private, extra].into_iter().enumerate() {
+        FAKE.with_borrow_mut(|f| f.fail_revoke_target = Some(target));
+        assert!(memory.reset_process_arena(201).is_err());
+        assert_eq!(memory.process_arena_descriptor(201), Ok(private));
+        memory.ensure_thread_arena(202 + i).unwrap();
+        assert!(![private, extra].contains(&memory.ensure_process_arena(202 + i).unwrap()));
+        assert!(![private, extra].contains(&memory.process_frame_arena(205, 16 + 32 * i, 9).unwrap()));
+    }
+    FAKE.with_borrow_mut(|f| f.fail_revoke_target = None);
+    memory.reset_process_arena(201).unwrap();
+    assert_eq!(memory.process_arena_descriptor(201), Ok(small));
+    assert_eq!(memory.process_frame_arena(205, 112, 9), Ok(private));
+    assert_eq!(memory.process_frame_arena(205, 144, 9), Ok(extra));
+    // A later reset of the shared task must leave the new owner's children intact.
+    arch::generic::convert(private, CapabilityType::Node, 9, 1, 0, 2000).unwrap();
+    let node = make_root_slot_descriptor(12, 2000);
+    memory.reset_process_arena(201).unwrap();
+    FAKE.with_borrow(|f| assert!(f.caps.contains_key(&node)));
+    memory.reset_process_arena(205).unwrap();
+    FAKE.with_borrow(|f| assert!(!f.caps.contains_key(&node)));
 }
 
 #[test]

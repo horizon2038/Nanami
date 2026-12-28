@@ -199,7 +199,8 @@ even for these threads. It now reserves 256 KiB for a new slot
 of this kind. A slot with a full arena keeps using that arena. If a
 shared child later needs a private VM on exec, Alpha acquires a full
 arena before detaching it. The original root and PCB stay in the small
-arena until reap. Both arenas are reset for reuse by that slot.
+arena until reap. The slot retains the small arena. The full arena
+then becomes available to other slots for private VMs or frame nodes.
 
 Alpha selects the lowest free root slot for a process and the highest
 free slot for a sealed thread that shares a VM. This keeps full arenas
@@ -227,6 +228,15 @@ on one and four vCPUs.
 In another fresh boot, use `./thread-burst --shared-exec` to verify
 that a child can acquire a private address space and execute while the
 parent's threads remain alive.
+
+Use `./thread-burst --exec-each` on a fresh boot to vary the child's
+slot. This adds one shared child after each worker starts. The parent
+checks that exec replaced the shared mapping and waits for the child
+before starting the next worker. Compare the drop in `MemFree` after
+joining 440 threads with the drop in `--measure`. Only one child needs
+a private VM at a time. The first round should avoid retaining 440
+private arenas, and the second should reuse the thread slots. Include
+the execs and waits when reporting the time for this loop.
 
 ### Thread creation beyond the first IPC identifier boundary
 

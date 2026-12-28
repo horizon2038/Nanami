@@ -209,12 +209,16 @@ Per-process capability arenas use the refillable capability-metadata pool,
 not the fixed bootstrap kernel-object pool. Alpha reserves still-untyped RAM
 with its buddy allocator before converting a new pool; device, delegated and
 materialized-frame ranges remain excluded. Large arena alignment leaves enough
-metadata capacity to create the next pool's capability-directory spine. Reaping
-revokes an arena's contents. Each root slot retains the arena containing its
-root and PCB. Alpha keeps the Generic capabilities for additional frame nodes
-in its own directory. Once all revokes for a process succeed, another root
-slot can reuse these empty arenas. If any revoke fails, the complete set
-stays assigned to the old root so a retry cannot affect another process.
+metadata capacity to create the next pool's capability-directory spine.
+Each root slot retains its original arena, 2 MiB for a process or 256 KiB
+for a shared thread. When a shared child acquires a private VM on exec,
+its live root and PCB stay in the small arena. Alpha borrows a 2 MiB arena
+for the VM from the same pool it uses for additional frame nodes. Alpha
+keeps the Generic capabilities for both in its own directory. Reaping
+revokes the contents of every arena assigned to that slot. Only after all
+revokes succeed can another slot reuse the borrowed arenas. If any revoke
+fails, the complete set stays assigned to the old root so a retry cannot
+affect another process.
 
 The launcher records whole Generic reservation units before converting their
 contents. Image/BSS, private IPC/TLS, stack, archive, configuration, page tables,

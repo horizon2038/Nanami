@@ -60,6 +60,12 @@ const PAGE_TABLE_GENERIC_SLOT_CANDIDATES: [usize; 4] = [1204, 1205, 1206, 1207];
 const PROCESS_ARENA_DIRECTORY_SLOT_CANDIDATES: [usize; 4] = [1210, 1211, 1212, 1213];
 const INITIAL_GENERIC_CAPACITY: usize = ALPHA_RESOURCE_CAPACITY;
 
+struct ThreadArenas {
+    shared: directory::Slot,
+    // Exec can acquire a private VM while the root and PCB stay live.
+    private: Option<directory::Slot>,
+}
+
 pub struct MemoryManager {
     pub root_descriptor: CapabilityDescriptor,
     pub root_radix: usize,
@@ -84,10 +90,10 @@ pub struct MemoryManager {
     page_tables: PageTables,
     process_arena_directory: CapabilityDescriptor,
     process_arenas_ready: [bool; PROCESS_ARENA_DIRECTORY_SLOTS],
-    thread_arenas: BTreeMap<usize, directory::Slot>,
+    thread_arenas: BTreeMap<usize, ThreadArenas>,
     process_frame_arenas: BTreeMap<(usize, usize), directory::Slot>,
-    // Unlike the root and PCB, overflow frame nodes have no fixed slot in
-    // a process. Their Generic owners stay in Alpha's private directory.
+    // Additional frame nodes and private VMs acquired at exec use the same
+    // size. Their Generic owners stay in Alpha's private directory.
     spare_frame_arenas: Vec<directory::Slot>,
     physical_allocator: Option<PhysicalAllocator>,
     initial_generics: [MemoryResource; INITIAL_GENERIC_CAPACITY],
@@ -460,6 +466,13 @@ impl MemoryManager {
         Ok(slot)
     }
 
+    fn acquire_frame_arena(&mut self) -> Result<directory::Slot, CapabilityError> {
+        match self.spare_frame_arenas.pop() {
+            Some(slot) => Ok(slot),
+            None => self.allocate_directory_arena(PROCESS_ARENA_RADIX),
+        }
+    }
+
     pub fn ensure_thread_arena(
         &mut self,
         root_slot: usize,
@@ -467,14 +480,12 @@ impl MemoryManager {
         if root_slot >= PROCESS_ARENA_DIRECTORY_SLOTS {
             return Err(CapabilityError::InvalidArgument);
         }
-        // Reuse the existing process arena if this root slot has ever
-        // needed one. A thread can acquire one later without revoking its
-        // live PCB or the root containing its shared address-space alias.
+        // A fixed process arena also has room for the smaller thread root.
         if self.process_arenas_ready[root_slot] || self.thread_arenas.contains_key(&root_slot) {
             return self.process_arena_descriptor(root_slot);
         }
         let slot = self.allocate_directory_arena(THREAD_ARENA_RADIX)?;
-        self.thread_arenas.insert(root_slot, slot);
+        self.thread_arenas.insert(root_slot, ThreadArenas { shared: slot, private: None });
         Ok(slot.descriptor())
     }
 
@@ -486,6 +497,16 @@ impl MemoryManager {
             return Err(CapabilityError::InvalidArgument);
         }
         if !self.process_arenas_ready[process_root_slot] {
+            if let Some(thread) = self.thread_arenas.get(&process_root_slot) {
+                if let Some(slot) = thread.private {
+                    return Ok(slot.descriptor());
+                }
+                // A vfork child may exec at a different thread slot on each
+                // launch. Borrow a full arena only until this child is reaped.
+                let slot = self.acquire_frame_arena()?;
+                self.thread_arenas.get_mut(&process_root_slot).unwrap().private = Some(slot);
+                return Ok(slot.descriptor());
+            }
             // Arenas are long-lived but reusable by root slot. Do not consume
             // the fixed bootstrap pool for every concurrent process: refill
             // from buddy-reserved, still-untyped RAM using the existing pool.
@@ -508,7 +529,8 @@ impl MemoryManager {
     ) -> Result<CapabilityDescriptor, CapabilityError> {
         if self.process_arenas_ready.get(process_root_slot) != Some(&true) {
             return self.thread_arenas.get(&process_root_slot)
-                .map(|slot| slot.descriptor()).ok_or(CapabilityError::InvalidArgument);
+                .map(|a| a.private.unwrap_or(a.shared).descriptor())
+                .ok_or(CapabilityError::InvalidArgument);
         }
         Ok(make_child_slot_descriptor(
             self.process_arena_directory,
@@ -520,17 +542,20 @@ impl MemoryManager {
     pub fn reset_process_arena(&mut self, process_root_slot: usize) -> Result<(), CapabilityError> {
         // After a shared task execs, its original root and PCB still
         // belong to the small arena. Reset both owners before slot reuse.
-        if let Some(slot) = self.thread_arenas.get(&process_root_slot) {
+        let private = if let Some(thread) = self.thread_arenas.get(&process_root_slot) {
+            arch::node::revoke(thread.shared.node, thread.shared.index as Word)?;
+            let Some(slot) = thread.private else { return Ok(()); };
             arch::node::revoke(slot.node, slot.index as Word)?;
-        }
-        if process_root_slot >= PROCESS_ARENA_DIRECTORY_SLOTS
-            || !self.process_arenas_ready[process_root_slot]
-        {
-            return Ok(());
-        }
-        arch::node::revoke(self.process_arena_directory, process_root_slot as Word)?;
+            Some(slot)
+        } else {
+            if self.process_arenas_ready.get(process_root_slot) != Some(&true) {
+                return Ok(());
+            }
+            arch::node::revoke(self.process_arena_directory, process_root_slot as Word)?;
+            None
+        };
         let groups = (process_root_slot, 0)..=(process_root_slot, usize::MAX);
-        let mut count = 0;
+        let mut count = usize::from(private.is_some());
         for (_, slot) in self.process_frame_arenas.range(groups.clone()) {
             // Leave the whole set assigned on a partial or uncertain
             // revoke. A retry must never touch another process's nodes.
@@ -546,6 +571,10 @@ impl MemoryManager {
             }
             // The next VM normally constructs frame groups in ascending order.
             self.spare_frame_arenas[first..].reverse();
+            if let Some(slot) = private {
+                self.thread_arenas.get_mut(&process_root_slot).unwrap().private = None;
+                self.spare_frame_arenas.push(slot);
+            }
         }
         Ok(())
     }
@@ -556,10 +585,12 @@ impl MemoryManager {
         chunk: usize,
         node_radix: usize,
     ) -> Result<CapabilityDescriptor, CapabilityError> {
-        if self.process_arenas_ready.get(root_slot) != Some(&true) {
-            return Err(CapabilityError::InvalidArgument);
-        }
-        let primary = self.process_arena_descriptor(root_slot)?;
+        let primary = if self.process_arenas_ready.get(root_slot) == Some(&true) {
+            self.process_arena_descriptor(root_slot)?
+        } else {
+            self.thread_arenas.get(&root_slot).and_then(|a| a.private)
+                .ok_or(CapabilityError::InvalidArgument)?.descriptor()
+        };
         if node_radix >= PROCESS_ARENA_RADIX {
             return Err(CapabilityError::InvalidArgument);
         }
@@ -577,10 +608,7 @@ impl MemoryManager {
         if let Some(slot) = self.process_frame_arenas.get(&(root_slot, group)) {
             return Ok(slot.descriptor());
         }
-        let slot = match self.spare_frame_arenas.pop() {
-            Some(slot) => slot,
-            None => self.allocate_directory_arena(PROCESS_ARENA_RADIX)?,
-        };
+        let slot = self.acquire_frame_arena()?;
         let source = slot.descriptor();
         self.process_frame_arenas.insert((root_slot, group), slot);
         Ok(source)

@@ -65,7 +65,11 @@ pub(crate) fn handle(runtime: &mut Runtime, message: ServiceRequest) -> (Word, W
     } else { None };
     let cursor_open = message.code == POSIX_REQUEST_OPEN_ROOTED_CURSOR_GRANTED;
     let granted = cursor_open || message.code == POSIX_REQUEST_OPEN_ROOTED_GRANTED;
-    if (message.code == POSIX_REQUEST_OPEN_ROOTED || granted) != (original.operation == VFS_PATH_OPEN_READONLY) {
+    let file_open = PathCreate::opens_file(original.operation);
+    if (message.code == POSIX_REQUEST_OPEN_ROOTED || granted)
+        != (original.operation == VFS_PATH_OPEN_READONLY || file_open)
+        || (file_open && granted)
+    {
         // The legacy PATH entry must not silently acquire/return raw VFS handles.
         return (VFS_PATH_RESPONSE_ERROR, VFS_PATH_ERROR_UNSUPPORTED, 0);
     }
@@ -99,7 +103,7 @@ pub(crate) fn handle(runtime: &mut Runtime, message: ServiceRequest) -> (Word, W
     let handle_name = original.operation == VFS_PATH_HANDLE_NAME;
     if handle_name && (absolute || original.directory == VFS_PATH_DIRECTORY_ROOT
         || original.path_bytes != 1 || unsafe { *((runtime.vfs_shm + PATH_OFFSET) as *const u8) } != b'.'
-        || original.flags != 0 || original.target_bytes != 0)
+        || original.flags & !VFS_PATH_WITH_CREDENTIALS != 0 || original.target_bytes != 0)
     {
         return invalid;
     }
@@ -134,6 +138,30 @@ pub(crate) fn handle(runtime: &mut Runtime, message: ServiceRequest) -> (Word, W
     };
     let client_output = session.shm_local + original.output_offset;
     let open_prefix = core::mem::size_of::<PathOpenResult>();
+    let mut file_status = if file_open {
+        if original.target_bytes != core::mem::size_of::<Word>()
+            || original.output_bytes != 0
+        {
+            return invalid;
+        }
+        let bits = unsafe {
+            core::ptr::read_unaligned((runtime.vfs_shm + TARGET_OFFSET) as *const Word)
+        };
+        let Some(options) = PathCreate::from_request(original.operation, original.flags, Word::from_le(bits)) else {
+            return invalid;
+        };
+        // Unavailable descriptor space must not leave a new file behind.
+        // This dispatch owns both tables until the provider replies.
+        if !can_allocate_open_file_and_fd(runtime, index) {
+            return (VFS_PATH_RESPONSE_ERROR, VFS_PATH_ERROR_FD_LIMIT, 0);
+        }
+        let mut flags = 0;
+        if options.writable { flags |= POSIX_O_WRITABLE; }
+        if options.append { flags |= POSIX_O_APPEND; }
+        if options.nonblocking { flags |= POSIX_O_NONBLOCK; }
+        if options.sync { flags |= POSIX_O_SYNC; }
+        flags
+    } else { 0 };
     let requested_open = request.operation == VFS_PATH_OPEN_READONLY;
     let output_limit = request.output_bytes;
     let resolve_only = requested_open && !can_allocate_open_file_and_fd(runtime, index);
@@ -146,8 +174,16 @@ pub(crate) fn handle(runtime: &mut Runtime, message: ServiceRequest) -> (Word, W
         let options = unsafe {
             core::ptr::read_unaligned((runtime.vfs_shm + TARGET_OFFSET) as *const Word)
         };
-        if Word::from_le(options) & !VFS_OPEN_DIRECTORY != 0 {
+        let options = Word::from_le(options);
+        if options & !(POSIX_O_DIRECTORY | POSIX_ROOTED_READ_STATUS) != 0 {
             return invalid;
+        }
+        file_status = options & POSIX_ROOTED_READ_STATUS;
+        // The two protocols use overlapping bits, e.g. POSIX_O_APPEND
+        // must never become VFS_OPEN_WRITABLE. Translate our private copy.
+        let vfs = if options & POSIX_O_DIRECTORY != 0 { VFS_OPEN_DIRECTORY } else { 0 };
+        unsafe {
+            core::ptr::write_unaligned((runtime.vfs_shm + TARGET_OFFSET) as *mut Word, vfs.to_le());
         }
         // A malformed reply must not expose an old descriptor left in SHM.
         unsafe {
@@ -194,6 +230,18 @@ pub(crate) fn handle(runtime: &mut Runtime, message: ServiceRequest) -> (Word, W
         }
     } else { vfs_path_request(runtime.vfs_port, 0) };
     match result {
+        Ok((handle, kind)) if file_open => {
+            if handle == VFS_PATH_OPEN_NONE || kind != VFS_FILE_TYPE_REGULAR {
+                if handle != VFS_PATH_OPEN_NONE {
+                    let _ = vfs_close(runtime.vfs_port, handle);
+                }
+                return invalid;
+            }
+            let (status, fd, _) = alloc_open_file_and_fd(
+                runtime, index, FdKind::Regular, handle, file_status,
+            );
+            (status, fd, kind)
+        }
         Ok((mut detail0, wire_type)) => {
             let cursor = cursor_open && wire_type & VFS_OPEN_CURSOR_TYPE_FLAG != 0;
             let detail1 = if granted { wire_type & VFS_OPEN_GRANT_TYPE_MASK } else { wire_type };
@@ -229,7 +277,7 @@ pub(crate) fn handle(runtime: &mut Runtime, message: ServiceRequest) -> (Word, W
                         FdKind::Regular
                     };
                     let (status, fd, _) = alloc_open_file_and_fd(
-                        runtime, index, kind, opened.descriptor, 0,
+                        runtime, index, kind, opened.descriptor, file_status,
                     );
                     if status != nanami_runtime::OS_RESPONSE_OK {
                         // The allocator closes the VFS handle on either failure.
@@ -285,12 +333,29 @@ pub(crate) fn handle_setattr(runtime: &mut Runtime, request: ServiceRequest) -> 
     if !matches!(file.kind, FdKind::Regular | FdKind::Directory) {
         return (VFS_PATH_RESPONSE_ERROR, VFS_PATH_ERROR_UNSUPPORTED, 0);
     }
-    let update = match request.code {
-        POSIX_REQUEST_FCHMOD => vfs_fchmod,
-        POSIX_REQUEST_FCHOWN => vfs_fchown,
-        _ => return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0),
+    let invalid = (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+    let (op, value, mut caller) = match request.code {
+        POSIX_REQUEST_FCHMOD => (VFS_PATH_CHMOD, request.arg1, PathCredentials::default()),
+        POSIX_REQUEST_FCHOWN => (VFS_PATH_CHOWN, request.arg1, PathCredentials::default()),
+        POSIX_REQUEST_FSETATTR_AS if matches!(request.arg1, VFS_PATH_CHMOD | VFS_PATH_CHOWN) =>
+            (request.arg1, request.arg2, PathCredentials::unpack(request.arg3)),
+        _ => return invalid,
     };
-    match update(runtime.vfs_port, file.vfs_handle, request.arg1) {
+    let owner = &runtime.sessions[session];
+    if owner.euid != 0 {
+        let (Ok(uid), Ok(gid)) = (u32::try_from(owner.euid), u32::try_from(owner.egid)) else {
+            return invalid;
+        };
+        caller = PathCredentials { uid, gid };
+    }
+    let result = if request.code == POSIX_REQUEST_FSETATTR_AS || caller.uid != 0 {
+        vfs_fsetattr_as(runtime.vfs_port, file.vfs_handle, op, value, caller)
+    } else if op == VFS_PATH_CHMOD {
+        vfs_fchmod(runtime.vfs_port, file.vfs_handle, value)
+    } else {
+        vfs_fchown(runtime.vfs_port, file.vfs_handle, value)
+    };
+    match result {
         Ok(()) => (nanami_runtime::OS_RESPONSE_OK, 0, 0),
         Err(PathError::Filesystem(error)) => (VFS_PATH_RESPONSE_ERROR, error, 0),
         Err(PathError::Transport(error)) => (map_request_error_to_status(error), 0, 0),

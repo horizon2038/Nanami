@@ -8,6 +8,12 @@ pub const OS_RESPONSE_OK: Word = 0;
 pub enum RequestError { Status(Word), Transport, Unsupported, Protocol }
 mod constants { pub use nanami_uapi::vfs::*; pub use nanami_uapi::posix::*; }
 use constants::*;
+#[test]
+fn descriptor_owner_requests_do_not_select_file_sync() {
+    assert!(!matches!(VFS_REQUEST_FSETATTR_AS, VFS_REQUEST_FILE_SYNC_NOTIFY
+        | VFS_REQUEST_FILE_SYNC_SUBMIT | VFS_REQUEST_FILE_SYNC_COLLECT));
+}
+
 thread_local! {
     static REPLY: std::cell::Cell<Result<(Word,Word,Word),RequestError>> = const { std::cell::Cell::new(Ok((0,16,1))) };
     static CALL: std::cell::Cell<(Word,Word,Word)> = const { std::cell::Cell::new((0,0,0)) };
@@ -108,4 +114,20 @@ fn transport_and_filesystem_errors_are_not_fallback_signals() {
     assert!(matches!(namespace::posix_rooted_open_request(1,64),Err(namespace::PathError::Transport(RequestError::Transport))));
     REPLY.with(|reply| reply.set(Ok((VFS_PATH_RESPONSE_ERROR,VFS_PATH_ERROR_IO,0))));
     assert!(matches!(namespace::posix_rooted_open_request(1,64),Err(namespace::PathError::Filesystem(VFS_PATH_ERROR_IO))));
+}
+
+#[test]
+fn descriptor_attributes_distinguish_caller_from_requested_owner() {
+    let caller = PathCredentials { uid: 70001, gid: 0x8765_4321 };
+    let value = PathCredentials { uid: u32::MAX, gid: 0x1234_5678 }.pack();
+    assert_eq!(PathCredentials::unpack(caller.pack()), caller);
+    REPLY.with(|r| r.set(Ok((OS_RESPONSE_OK,0,0))));
+    namespace::posix_fsetattr_as(1, 5, VFS_PATH_CHOWN, value, caller).unwrap();
+    CALL.with(|c| assert_eq!(c.get(), (POSIX_REQUEST_FSETATTR_AS, 5, 5)));
+    ARGS.with(|a| assert_eq!(a.get(), [5, VFS_PATH_CHOWN, value, caller.pack()]));
+    REPLY.with(|r| r.set(Ok((VFS_PATH_RESPONSE_ERROR,VFS_PATH_ERROR_PERMISSION,0))));
+    assert!(matches!(namespace::vfs_fsetattr_as(2, 13, VFS_PATH_CHMOD, 0o777, caller),
+        Err(namespace::PathError::Filesystem(VFS_PATH_ERROR_PERMISSION))));
+    CALL.with(|c| assert_eq!(c.get(), (VFS_REQUEST_FSETATTR_AS, 13, 5)));
+    ARGS.with(|a| assert_eq!(a.get(), [13, VFS_PATH_CHMOD, 0o777, caller.pack()]));
 }

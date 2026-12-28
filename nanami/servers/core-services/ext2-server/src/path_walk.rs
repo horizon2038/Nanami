@@ -80,6 +80,7 @@ pub enum Error {
     Invalid,
     Missing,
     NotDirectory,
+    IsDirectory,
     Loop,
     TooLong,
     Exists,
@@ -88,6 +89,8 @@ pub enum Error {
     ReadOnly,
     Unsupported,
     Access,
+    NotEmpty,
+    Permission,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {

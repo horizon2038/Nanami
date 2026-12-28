@@ -508,8 +508,8 @@ def assemble(archive, output, shared_linux=None, graphics=False, venus_build=Non
             if relative.as_posix() == XFDESKTOP_PROFILE and not needs_wallpaper_default(entries):
                 continue
             if relative.as_posix() == ZINK_GLX_PROFILE:
-                # Mesa 25.0.7 advertises OML for Zink's drisw path without
-                # a getDrawableMSC callback. Other builds keep their defaults.
+                # Mesa 25.0.7 has a missing drisw getDrawableMSC callback
+                # and a Zink MSAA expansion failure in WebKitWebProcess.
                 if not graphics or not any(
                     name.startswith("usr/lib/x86_64-linux-gnu/libgallium-25.0.7-")
                     and name.endswith(".so") and member.isfile()

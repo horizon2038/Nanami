@@ -750,10 +750,15 @@ When the imported graphics archive contains Debian's `libgallium-25.0.7-*.so`,
 the builder installs `/usr/share/drirc.d/98-nanami-zink.conf`. Mesa 25.0.7
 advertises `GLX_OML_sync_control` on Zink but its drisw path lacks the
 callback for `glXGetSyncValuesOML`. The profile excludes that extension for
-Zink so Chromium can select its fallback. Other drivers keep their defaults.
-If upgrading Mesa in place, remove this file once the installed Zink driver
-provides working sync values. A fresh image with a different Mesa version
-does not install the workaround.
+Zink so Chromium can select its fallback.
+
+For `WebKitWebProcess` alone the same profile hides
+`GL_EXT_multisampled_render_to_texture`. Both variants of the extension
+share one Mesa capability. Surf on Misskey.io triggered a fault in
+`zink_render_msaa_expand` while using this path. GPU compositing, WebGL
+and Vulkan stay enabled. Other applications keep their own MSAA settings.
+After an in-place Mesa upgrade, check both browsers before removing the file.
+Fresh images with other Mesa versions keep the driver defaults.
 
 Use `--record` for checked command recording and 512 repeated 8 KiB
 updates. The boot harness accepts `--interactive-record` with

@@ -289,7 +289,7 @@ class DebianBuild(unittest.TestCase):
                         config = dri3 if installed and node == "/dev/null" else Path(tmp) / "xorg-nanami.conf"
                         self.assertEqual(selected, f"{tmp}/nanami-graphics.d {config}")
 
-    def test_only_affected_zink_builds_disable_unsupported_glx_sync(self):
+    def test_only_affected_zink_builds_get_the_scoped_extension_overrides(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for case, (version, gpu, expected) in enumerate([
@@ -312,8 +312,15 @@ class DebianBuild(unittest.TestCase):
                             config = ET.parse(overlay.extractfile(name))
                             self.assertEqual([d.attrib for d in config.findall("device")],
                                              [{"driver": "zink"}])
-                            self.assertEqual([o.attrib for o in config.findall(".//option")], [
-                                {"name": "glx_extension_override", "value": "-GLX_OML_sync_control"}])
+                            apps = config.findall("device/application")
+                            self.assertEqual([app.attrib for app in apps], [
+                                {"name": "Nanami X11"},
+                                {"name": "WebKitGTK", "executable": "WebKitWebProcess"},
+                            ])
+                            self.assertEqual([[o.attrib for o in app.findall("option")] for app in apps], [
+                                [{"name": "glx_extension_override", "value": "-GLX_OML_sync_control"}],
+                                [{"name": "mesa_extension_override", "value": "-GL_EXT_multisampled_render_to_texture"}],
+                            ])
 
     def test_only_graphics_bundles_select_the_private_venus_icd(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -117,6 +117,9 @@ pub struct Common {
     /// Tar tree for /alter/linux; imported directly, preserving case-sensitive names.
     #[arg(long)]
     pub linux_rootfs_tar: Option<PathBuf>,
+    /// Keep numeric guest UID/GID values from a Linux rootfs tar archive.
+    #[arg(long, requires = "linux_rootfs_tar")]
+    pub linux_rootfs_tar_owners: bool,
     /// Select rootfs apps by their installed name; repeatable.
     #[arg(long)]
     pub rootfs_app: Vec<String>,

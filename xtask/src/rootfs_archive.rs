@@ -23,7 +23,11 @@ fn guest_path(prefix: &str, path: &Path) -> Result<String> {
     Ok(result)
 }
 
-fn parents(builder: &mut ImageBuilder, path: &str) -> Result<()> {
+fn parents(
+    builder: &mut ImageBuilder,
+    path: &str,
+    implicit: &mut std::collections::BTreeSet<String>,
+) -> Result<()> {
     for (index, byte) in path.bytes().enumerate().skip(1) {
         if byte != b'/' {
             continue;
@@ -31,6 +35,7 @@ fn parents(builder: &mut ImageBuilder, path: &str) -> Result<()> {
         let parent = &path[..index];
         if !builder.contains(parent) {
             builder.add_directory(parent, 0o755)?;
+            implicit.insert(parent.to_owned());
         }
         ensure!(
             builder.is_directory(parent),
@@ -94,6 +99,57 @@ mod tests {
     }
 
     #[test]
+    fn numeric_owner_import_is_explicit_and_confined_to_new_inodes() {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = temporary.path().join("owners.tar");
+        let mut archive = tar::Builder::new(File::create(&source).unwrap());
+        for (name, kind) in [
+            ("home/f", tar::EntryType::Regular),
+            ("home", tar::EntryType::Directory),
+            ("shared", tar::EntryType::Directory),
+            ("link", tar::EntryType::Symlink),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(kind);
+            header.set_uid(70001);
+            header.set_gid(80002);
+            header.set_mode(if kind.is_dir() { 0o700 } else { 0o755 });
+            header.set_size(0);
+            if kind.is_symlink() {
+                header.set_link_name("home/f").unwrap();
+            }
+            archive.append_data(&mut header, name, &[][..]).unwrap();
+        }
+        archive.finish().unwrap();
+        let new_image = || {
+            let mut image = ImageBuilder::new(1024 * 1024).unwrap();
+            image.add_directory("/guest", 0o755).unwrap();
+            image.add_directory("/guest/shared", 0o755).unwrap();
+            image
+        };
+        for keep in [false, true] {
+            let mut options = args();
+            options.linux_rootfs_tar_owners = keep;
+            let mut actual = new_image();
+            overlay(&mut actual, &source, "/guest", &options).unwrap();
+            let mut expected = new_image();
+            expected
+                .add_directory("/guest/home", if keep { 0o700 } else { 0o755 })
+                .unwrap();
+            expected
+                .add_file("/guest/home/f", 0o755, Vec::new())
+                .unwrap();
+            expected.add_symlink("/guest/link", "home/f").unwrap();
+            if keep {
+                for name in ["/guest/home", "/guest/home/f", "/guest/link"] {
+                    expected.set_owner(name, 70001, 80002).unwrap();
+                }
+            }
+            assert!(expected.build().unwrap() == actual.build().unwrap());
+        }
+    }
+
+    #[test]
     fn escaping_paths_and_link_cycles_are_rejected() {
         for path in ["../escape", "/absolute", "bin/../../escape"] {
             assert!(guest_path("/guest", Path::new(path)).is_err());
@@ -134,6 +190,7 @@ pub(super) fn overlay(
     let mut archive = tar::Archive::new(File::open(source)?);
     let mut symlinks = Vec::new();
     let mut hardlinks = Vec::new();
+    let mut implicit = std::collections::BTreeSet::new();
     for entry in archive.entries()? {
         let mut entry = entry?;
         let name = entry.path()?.into_owned();
@@ -141,12 +198,26 @@ pub(super) fn overlay(
         if path == prefix {
             continue;
         }
-        parents(builder, &path)?;
+        parents(builder, &path, &mut implicit)?;
+        let (uid, gid) = if args.linux_rootfs_tar_owners {
+            (
+                u32::try_from(entry.header().uid()?).context("tar uid exceeds 32 bits")?,
+                u32::try_from(entry.header().gid()?).context("tar gid exceeds 32 bits")?,
+            )
+        } else {
+            (0, 0)
+        };
         let kind = entry.header().entry_type();
         let mode = (entry.header().mode()? & 0o7777) as u16;
         if kind.is_dir() {
             if !builder.contains(&path) {
                 builder.add_directory(&path, mode)?;
+                builder.set_owner(&path, uid, gid)?;
+            } else if args.linux_rootfs_tar_owners && implicit.remove(&path) {
+                // A directory header may follow its children. An existing
+                // directory outside this overlay keeps its original owner.
+                builder.set_directory_mode(&path, mode)?;
+                builder.set_owner(&path, uid, gid)?;
             }
             ensure!(
                 builder.is_directory(&path),
@@ -161,12 +232,13 @@ pub(super) fn overlay(
             entry.read_to_end(&mut data)?;
             payload::validate_elf(&data, args.arch, &name)?;
             builder.add_file(&path, mode, data)?;
+            builder.set_owner(&path, uid, gid)?;
         } else if kind.is_symlink() {
             let target = entry
                 .link_name()?
                 .context("tar symlink has no target")?
                 .into_owned();
-            symlinks.push((path, target));
+            symlinks.push((path, target, uid, gid));
         } else if kind.is_hard_link() {
             let target = entry
                 .link_name()?
@@ -194,11 +266,12 @@ pub(super) fn overlay(
         );
         hardlinks = pending;
     }
-    for (path, target) in symlinks {
+    for (path, target, uid, gid) in symlinks {
         builder.add_symlink(
             &path,
             target.to_str().context("non-UTF8 tar symlink target")?,
         )?;
+        builder.set_owner(&path, uid, gid)?;
     }
     Ok(())
 }

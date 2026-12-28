@@ -26,6 +26,8 @@ struct Node {
     inode: u32,
     parent: usize,
     mode: u16,
+    uid: u32,
+    gid: u32,
     links: u16,
     contents: Contents,
     entries: Vec<(String, usize)>,
@@ -78,6 +80,8 @@ impl ImageBuilder {
                 inode: 2,
                 parent: 0,
                 mode: DIR | 0o755,
+                uid: 0,
+                gid: 0,
                 links: 2,
                 contents: Contents::Directory,
                 entries: Vec::new(),
@@ -93,6 +97,33 @@ impl ImageBuilder {
         }
         self.label = [0; 16];
         self.label[..label.len()].copy_from_slice(label.as_bytes());
+        Ok(())
+    }
+
+    /// Set the guest owner of an existing inode without following symlinks.
+    /// A hard link refers to the same inode as its target.
+    pub fn set_owner(&mut self, path: &str, uid: u32, gid: u32) -> io::Result<()> {
+        if uid == u32::MAX || gid == u32::MAX {
+            return Err(invalid("invalid Linux owner"));
+        }
+        let &index = self
+            .paths
+            .get(path)
+            .ok_or_else(|| invalid(format!("missing inode: {path}")))?;
+        let node = &mut self.nodes[index];
+        node.uid = uid;
+        node.gid = gid;
+        Ok(())
+    }
+
+    /// Apply a directory header encountered after its first child.
+    pub fn set_directory_mode(&mut self, path: &str, mode: u16) -> io::Result<()> {
+        let &index = self
+            .paths
+            .get(path)
+            .filter(|&&i| matches!(self.nodes[i].contents, Contents::Directory))
+            .ok_or_else(|| invalid(format!("not a directory: {path}")))?;
+        self.nodes[index].mode = DIR | (mode & 0o7777);
         Ok(())
     }
 
@@ -219,6 +250,8 @@ impl ImageBuilder {
             inode,
             parent,
             mode,
+            uid: 0,
+            gid: 0,
             links,
             contents,
             entries: Vec::new(),
@@ -467,6 +500,11 @@ impl Disk {
         let group = &self.groups[index / inodes_per_group];
         let offset = group.inode_table * self.block_size + index % inodes_per_group * INODE_SIZE;
         put16(&mut self.bytes, offset, node.mode);
+        // Linux stores the upper halves in the OS-specific inode tail.
+        put16(&mut self.bytes, offset + 2, node.uid as u16);
+        put16(&mut self.bytes, offset + 24, node.gid as u16);
+        put16(&mut self.bytes, offset + 120, (node.uid >> 16) as u16);
+        put16(&mut self.bytes, offset + 122, (node.gid >> 16) as u16);
         put32(&mut self.bytes, offset + 4, data.len() as u32);
         put16(&mut self.bytes, offset + 26, node.links);
         put32(
@@ -705,6 +743,31 @@ mod tests {
         }
         assert_eq!(links, 3);
     }
+    #[test]
+    fn guest_owners_use_both_halves_and_keep_hard_links_together() {
+        let mut image = ImageBuilder::new(1024 * 1024).unwrap();
+        image.add_directory("/home", 0o700).unwrap();
+        image.add_file("/home/f", 0o600, Vec::new()).unwrap();
+        image.add_hard_link("/home/h", "/home/f").unwrap();
+        image.add_symlink("/home/l", "f").unwrap();
+        assert!(image.set_owner("/home/l", u32::MAX, 0).is_err());
+        assert!(image.set_owner("/missing", 0, 0).is_err());
+        assert!(image.set_directory_mode("/home/f", 0o700).is_err());
+        image.set_owner("/home", 1000, 2000).unwrap();
+        image.set_owner("/home/h", 70001, 140002).unwrap();
+        image.set_owner("/home/l", 110, 220).unwrap();
+        let bytes = image.build().unwrap();
+        let owner = |number| {
+            let entry = inode(&bytes, number);
+            let read = |at| u16::from_le_bytes([entry[at], entry[at + 1]]) as u32;
+            (read(2) | read(120) << 16, read(24) | read(122) << 16)
+        };
+        assert_eq!(owner(2), (0, 0));
+        assert_eq!(owner(11), (1000, 2000));
+        assert_eq!(owner(12), (70001, 140002));
+        assert_eq!(owner(13), (110, 220));
+    }
+
     #[test]
     fn directories_may_span_multiple_blocks() {
         let mut builder = ImageBuilder::new(2 * 1024 * 1024).unwrap();

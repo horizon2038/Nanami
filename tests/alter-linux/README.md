@@ -2040,6 +2040,37 @@ delivery before the handler and display scanout. Compare runs with the
 same window size, display resolution, CPU count and load. A pass alone
 does not establish smooth playback or responsive typing.
 
+### Full HD playback and typing
+
+To measure a 60 fps source, start a fresh server with
+
+```sh
+python3 tests/alter-linux/serve-surf-performance.py --video 1080p60
+```
+
+Open the same page on a 1920×1080 desktop. Use the browser's fullscreen
+mode first if it refuses fullscreen requests from the page. Start playback
+and keep typing during each clip. Each source has 480 frames and eight
+seconds of audio. WebM uses VP9 Profile 0, the fragmented MP4 uses
+H.264 High at level 4.2, and both target 6 Mbit/s for video.
+
+`Nanami-Video-Results` means that all three clips ended with the expected
+dimensions, duration and changing pixels. Compare the rows for each browser.
+
+* **Video area** estimates the displayed picture in device pixels, excluding
+  letterboxing. Check for 1920×1080 throughout. Repeat a resized run.
+* **Dropped / total** comes from the browser. A partial or inconsistent
+  counter cannot establish a drop rate. **Sent/s** uses the change in
+  `presentedFrames` between the first and last video callbacks, including
+  the first observed frame. Elapsed time includes stalls after playback
+  starts. Callbacks may miss frames at either end of a clip.
+* **Key p95** is the 95th percentile of completed key timings for that clip.
+  The counts show completed samples and keydowns during playback.
+  A missing callback at the end can hide a slow response.
+
+Check the actual video decoder and GPU activity separately. Verify visible
+frames and key-to-screen latency at the display before claiming 1080p60.
+
 ## Chromium window and navigation
 
 Start `python3 tests/alter-linux/serve-surf-performance.py` on the KVM host.

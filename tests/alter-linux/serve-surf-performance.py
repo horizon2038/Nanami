@@ -14,8 +14,8 @@ MEDIA = {
 }
 
 
-def clips():
-    """Make four seconds of moving test patterns and a quiet test tone in each format."""
+def clips(profile="360p24"):
+    """Encode the same moving pattern and test tone for progressive playback and MSE."""
     import subprocess
     import tempfile
 
@@ -23,12 +23,21 @@ def clips():
         def encode(*args):
             subprocess.run(["ffmpeg", "-nostdin", "-v", "error", *args], cwd=tmp, check=True)
 
-        source = ["-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=4",
-                  "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=4",
-                  "-threads", "1", "-g", "24", "-ac", "2", "-pix_fmt", "yuv420p"]
-        encode(*source, "-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "5",
-               "-b:v", "800k", "-c:a", "libopus", "pattern.webm")
-        encode(*source, "-c:v", "libx264", "-profile:v", "baseline", "-level", "3.0",
+        fhd = profile == "1080p60"
+        size, fps, seconds = ("1920x1080", "60", 8) if fhd else ("640x360", "24", 4)
+        source = ["-f", "lavfi", "-i", f"testsrc2=size={size}:rate={fps}:duration={seconds}",
+                  "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=48000:duration={seconds}",
+                  "-threads", "2" if fhd else "1", "-g", fps, "-ac", "2", "-pix_fmt", "yuv420p"]
+        vp9 = ["-cpu-used", "7", "-row-mt", "1", "-tile-columns", "1", "-b:v", "6M"] if fhd else [
+            "-cpu-used", "5", "-b:v", "800k"]
+        avc = ["-profile:v", "high", "-level", "4.2", "-b:v", "6M", "-maxrate", "9M",
+               "-bufsize", "12M"] if fhd else ["-profile:v", "baseline", "-level", "3.0"]
+        # Keep the index before the first cluster so a progressive player
+        # can discover all the keyframes without seeking to the end.
+        cues = ["-cues_to_front", "1"] if fhd else []
+        encode(*source, "-c:v", "libvpx-vp9", "-deadline", "realtime", *vp9,
+               "-c:a", "libopus", *cues, "pattern.webm")
+        encode(*source, "-c:v", "libx264", *avc,
                "-preset", "veryfast", "-c:a", "aac",
                "-movflags", "+frag_keyframe+empty_moov+default_base_moof", "pattern.mp4")
         for track, name in [("v", "picture"), ("a", "signal")]:
@@ -95,6 +104,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if self.path in MEDIA:
                 return self.media(media[self.path])
             body = pathlib.Path(__file__).with_name("browser-video.html").read_bytes()
+            if getattr(self.server, "video_profile", None) == "1080p60":
+                body = body.replace(b'data-video="360p24"', b'data-video="1080p60"', 1)
         elif self.path == "/page":
             body = pathlib.Path(__file__).with_name("surf-performance.html").read_bytes()
         elif self.path == "/webgl":
@@ -145,13 +156,14 @@ def main():
     parser.add_argument("--port", type=int, default=18086)
     parser.add_argument("--tls", metavar=("CERT", "KEY"), nargs=2, type=pathlib.Path,
                         help="Serve HTTPS with this test certificate chain and private key")
-    parser.add_argument("--video", action="store_true",
-                        help="Generate local video fixtures with FFmpeg and enable /video")
+    parser.add_argument("--video", nargs="?", choices=("360p24", "1080p60"), const="360p24",
+                        help="Generate local video fixtures with FFmpeg and enable /video (default 360p24)")
     args = parser.parse_args()
     with http.server.ThreadingHTTPServer((args.bind, args.port), Handler) as server:
         if args.video:
             try:
-                server.media = clips()
+                server.video_profile = args.video
+                server.media = clips(args.video)
             except FileNotFoundError:
                 parser.error("--video needs ffmpeg on the test host")
         if args.tls:

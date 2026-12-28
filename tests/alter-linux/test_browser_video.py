@@ -5,6 +5,7 @@ import importlib.util
 import pathlib
 import threading
 import unittest
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location(
     "browser_test", pathlib.Path(__file__).with_name("serve-surf-performance.py"))
@@ -15,6 +16,29 @@ spec.loader.exec_module(browser)
 class Handler(browser.Handler):
     def log_message(self, *args):
         pass
+
+
+class VideoClips(unittest.TestCase):
+    def test_encoding_profiles(self):
+        def encode(cmd, *, cwd, check):
+            self.assertTrue(check)
+            (pathlib.Path(cwd) / cmd[-1]).write_bytes(b"test")
+
+        for profile, pattern, level in [
+            ("360p24", "640x360:rate=24:duration=4", "3.0"),
+            ("1080p60", "1920x1080:rate=60:duration=8", "4.2"),
+        ]:
+            with self.subTest(profile=profile), mock.patch("subprocess.run", side_effect=encode) as run:
+                self.assertEqual(browser.clips(profile), dict.fromkeys(browser.MEDIA, b"test"))
+                outputs = {call.args[0][-1]: call.args[0] for call in run.call_args_list}
+                for name in ("pattern.mp4", "pattern.webm"):
+                    self.assertIn("testsrc2=size=" + pattern, outputs[name])
+                avc = outputs["pattern.mp4"]
+                self.assertEqual(avc[avc.index("-level") + 1], level)
+                for track, name in [("v", "picture"), ("a", "signal")]:
+                    args = outputs[name + ".webm"]
+                    self.assertEqual(args[args.index("-map") + 1], "0:" + track)
+                    self.assertIn("copy", args)
 
 
 class BrowserVideo(unittest.TestCase):
@@ -48,6 +72,15 @@ class BrowserVideo(unittest.TestCase):
             self.assertEqual((response.status, data), (200, b"0123456789"))
             self.assertEqual(response.headers["Content-Type"], mime)
             self.assertEqual(response.headers["Accept-Ranges"], "bytes")
+
+    def test_video_profile_is_selected_by_the_server(self):
+        self.server.media = {path: b"video" for path in browser.MEDIA}
+        self.assertIn(b'data-video="360p24"', self.get("/video")[1])
+        self.server.video_profile = "1080p60"
+        _, page = self.get("/video")
+        self.assertIn(b'data-video="1080p60"', page)
+        self.assertNotIn(b'data-video="360p24"', page)
+        self.assertEqual(self.get("/video/pattern.webm", "bytes=1-2")[1], b"id")
 
     def test_range_requests(self):
         path = "/video/pattern.mp4"

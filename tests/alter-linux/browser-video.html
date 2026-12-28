@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-video="360p24">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Nanami video test</title>
@@ -20,6 +20,15 @@
   small { color: #bed5e8 }
   [data-pass="true"] { color: #65edbf }
   [data-pass="false"] { color: #ffb594 }
+  [data-video="1080p60"] body { max-width: 75rem }
+  .playing { overflow: hidden }
+  .playing video {
+    position: fixed; inset: 0; width: 100%; height: 100%; max-height: none;
+    margin: 0; object-fit: contain; z-index: 1
+  }
+  .playing input, .playing #status { position: fixed; top: .5rem; margin: 0; z-index: 2 }
+  .playing input { left: 1rem }
+  .playing #status { right: 1rem; padding: .5rem; background: #10273c }
   @media (max-height: 680px) {
     body { padding: .5rem; font-size: .875rem }
     h1 { font-size: 1.1rem }
@@ -36,7 +45,7 @@
 <input aria-label="Typing check" placeholder="Type here" autocomplete="off" spellcheck="false">
 <p id="keys">Key timing starts with the first key press.</p>
 <table>
-  <thead><tr><th>Stream</th><th>Result</th><th>Dropped / total</th><th>Callbacks</th><th>Longest gap</th></tr></thead>
+  <thead><tr><th>Stream</th><th>Playback</th><th>Dropped / total</th><th>Callbacks</th><th>Longest gap</th></tr></thead>
   <tbody></tbody>
 </table>
 <p><small>MSE means Media Source Extensions. Callbacks can miss frames. The test checks pixel changes and playback, including software decoding. Check GPU use separately.</small></p>
@@ -47,6 +56,21 @@ const button = document.querySelector("button");
 const input = document.querySelector("input");
 const statusLine = document.querySelector("#status");
 const rows = document.querySelector("tbody");
+const fhd = document.documentElement.dataset.video === "1080p60";
+const [width, height, duration] = fhd ? [1920, 1080, 8] : [640, 360, 4];
+if (fhd) {
+    document.querySelector("h1").textContent = "1080p60 playback and typing";
+    statusLine.textContent = "Play three 8-second patterns at 60 fps. Type while they play.";
+    const headings = document.querySelector("thead tr");
+    for (const title of ["Video area", "Elapsed", "Sent/s", "Key p95"]) {
+        const cell = document.createElement("th");
+        cell.textContent = title;
+        headings.append(cell);
+    }
+    document.querySelector("small").textContent =
+        "Sent/s estimates frames submitted to the compositor per second of playback, including stalls. " +
+        "Key p95 measures the wait from keydown to two animation callbacks. Neither measures scanout.";
+}
 const pixel = document.createElement("canvas");
 pixel.width = 32;
 pixel.height = 18;
@@ -55,15 +79,19 @@ const modes = [
     ["WebM", "/video/pattern.webm"],
     ["VP9 + Opus MSE", [['video/webm; codecs="vp9"', "/video/picture.webm"],
                         ['audio/webm; codecs="opus"', "/video/signal.webm"]]],
-    ["H.264 + AAC MSE", [['video/mp4; codecs="avc1.42c01e, mp4a.40.2"', "/video/pattern.mp4"]]],
+    ["H.264 + AAC MSE", [[`video/mp4; codecs="${fhd ? "avc1.64002a" : "avc1.42c01e"}, mp4a.40.2"`, "/video/pattern.mp4"]]],
 ];
 let round = 0, keyCount = 0, worst = 0;
+let delays;
 input.addEventListener("keydown", () => {
-    const start = performance.now(), trial = round;
+    const start = performance.now(), trial = round, clip = delays;
+    const index = clip?.push(null);
     ++keyCount;
     requestAnimationFrame(() => requestAnimationFrame(() => {
         if (trial !== round) return;
-        worst = Math.max(worst, Math.round(performance.now() - start));
+        const elapsed = Math.round(performance.now() - start);
+        if (clip && clip === delays) clip[index - 1] = elapsed;
+        worst = Math.max(worst, elapsed);
         document.querySelector("#keys").textContent =
             keyCount + " key events · longest wait for two animation callbacks " + worst + " ms";
     }));
@@ -98,19 +126,38 @@ function append(media, mime, url) {
 
 async function play(name, source) {
     const samples = new Set();
+    let started, firstFrame, submitted, area, resized = false;
+    function measure() {
+        const rect = video.getBoundingClientRect();
+        const scale = devicePixelRatio * Math.min(rect.width / width, rect.height / height);
+        const size = Math.round(width * scale) + "×" + Math.round(height * scale);
+        if (area && area !== size) resized = true;
+        area = size;
+    }
+    video.onplaying = () => {
+        if (started !== undefined) return;
+        started = performance.now() - 1000 * video.currentTime;
+        delays = [];
+        measure();
+        window.addEventListener("resize", measure);
+    };
     let objectURL, callback, last = 0, gap = 0, count = 0, next = .3, finish;
     const result = new Promise(resolve => { finish = resolve; });
-    const timer = setTimeout(() => finish("Timeout"), 20000);
-    const frame = now => {
+    const timer = setTimeout(() => finish("Timeout"), fhd ? 60000 : 20000);
+    const frame = (now, metadata) => {
         if (count++) gap = Math.max(gap, now - last);
         last = now;
+        if (Number.isFinite(metadata?.presentedFrames)) {
+            firstFrame ??= metadata.presentedFrames;
+            submitted = metadata.presentedFrames - firstFrame + 1;
+        }
         callback = video.requestVideoFrameCallback(frame);
     };
     video.onended = () => finish("");
     video.onerror = () => finish("Media error " + video.error.code);
     video.ontimeupdate = () => {
         if (video.readyState < 2 || video.currentTime < next) return;
-        next = video.currentTime + .65;
+        next = video.currentTime + (fhd ? 2 : .65);
         try {
             const value = sample();
             if (value !== null) samples.add(value);
@@ -138,17 +185,39 @@ async function play(name, source) {
         error = await result;
     } catch (e) { error = e.message; }
     clearTimeout(timer);
+    const seconds = (performance.now() - started) / 1000;
+    window.removeEventListener("resize", measure);
     if (callback !== undefined) video.cancelVideoFrameCallback(callback);
-    video.onended = video.onerror = video.ontimeupdate = null;
+    video.onplaying = video.onended = video.onerror = video.ontimeupdate = null;
     const quality = video.getVideoPlaybackQuality?.();
-    if (!error && (video.videoWidth !== 640 || video.videoHeight !== 360 || video.currentTime < 3.9))
+    if (!error && (video.videoWidth !== width || video.videoHeight !== height || video.currentTime < duration - .1))
         error = "Incomplete video";
     if (!error && samples.size < 2) error = "No pixel change";
     const row = rows.insertRow();
-    const drops = quality?.totalVideoFrames ? quality.droppedVideoFrames + " / " + quality.totalVideoFrames : "n/a";
-    for (const value of [name, error || "Passed", drops, count || "n/a", gap ? Math.round(gap) + " ms" : "n/a"])
+    // Some WebKit streams report more drops than total frames, or only
+    // count a fraction of the source. Avoid interpreting those as a rate.
+    let drops = "n/a";
+    if (quality?.totalVideoFrames) {
+        const {droppedVideoFrames: lost, totalVideoFrames: total} = quality;
+        if (lost > total || total < count) drops = "Inconsistent";
+        else if (fhd && !error && total !== 480) drops = "Partial (" + total + ")";
+        else drops = lost + " / " + total;
+    }
+    for (const value of [name, error || (fhd ? "Ended" : "Passed"), drops, count || "n/a", gap ? Math.round(gap) + " ms" : "n/a"])
         row.insertCell().textContent = value;
-    row.cells[1].dataset.pass = !error;
+    if (fhd) {
+        const completed = (delays || []).filter(Number.isFinite).sort((a, b) => a - b);
+        const p95 = completed[Math.ceil(.95 * completed.length) - 1];
+        let latency = completed.length ? p95 + " ms" : "n/a";
+        if (delays?.length) latency += " (" + completed.length + "/" + delays.length + ")";
+        const rate = submitted >= count && count && submitted <= 480 && seconds > 0 && !error
+            ? (submitted / seconds).toFixed(1) : "n/a";
+        for (const value of [resized ? "Resized" : area || "n/a", seconds > 0 ? seconds.toFixed(2) + " s" : "n/a",
+                             rate, latency])
+            row.insertCell().textContent = value;
+    }
+    delays = undefined;
+    if (error || !fhd) row.cells[1].dataset.pass = !error;
     video.pause();
     video.removeAttribute("src");
     video.load();
@@ -161,6 +230,11 @@ button.addEventListener("click", async () => {
     ++round;
     worst = keyCount = 0;
     rows.replaceChildren();
+    if (fhd) {
+        document.body.classList.add("playing");
+        if (!document.fullscreenElement && document.documentElement.requestFullscreen)
+            await document.documentElement.requestFullscreen().catch(() => {});
+    }
     input.value = "";
     input.focus();
     document.querySelector("#keys").textContent = "Type here during playback.";
@@ -171,8 +245,9 @@ button.addEventListener("click", async () => {
         if (await play(name, source)) ++passed;
     }
     const ok = passed === modes.length;
-    statusLine.textContent = passed + " of " + modes.length + " playback checks passed.";
-    document.title = ok ? "Nanami-Video-Passed" : "Nanami-Video-Failed";
+    document.body.classList.remove("playing");
+    statusLine.textContent = passed + " of " + modes.length + " playback checks completed.";
+    document.title = ok ? (fhd ? "Nanami-Video-Results" : "Nanami-Video-Passed") : "Nanami-Video-Failed";
     button.disabled = false;
 });
 </script>

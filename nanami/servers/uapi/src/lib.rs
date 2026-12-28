@@ -8,6 +8,7 @@ mod error;
 pub use error::{NanamiError, NanamiResult, RequestError};
 pub mod alpha;
 pub mod alter;
+pub mod audio;
 pub mod block;
 pub mod device;
 pub mod exec;

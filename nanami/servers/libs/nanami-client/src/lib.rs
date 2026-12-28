@@ -1,5 +1,6 @@
 #![no_std]
 
+pub mod audio;
 pub mod block;
 pub mod device;
 pub mod exec;

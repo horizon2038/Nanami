@@ -1,0 +1,10 @@
+[package]
+name = "nanami-audio"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+nanami-runtime = { path = "../nanami-runtime" }
+nanami-client = { path = "../nanami-client" }
+
+[workspace]

@@ -20,6 +20,8 @@ fn fix(data: &mut [u8], param: usize, value: u32) {
     let offset = 260 + (param - 8) * 12;
     put(data, offset, value);
     put(data, offset + 4, value);
+    // Fixing a value closes both endpoints of a previous open interval.
+    put(data, offset + 8, 4);
 }
 
 const A: Profile = Profile {
@@ -172,4 +174,53 @@ fn bounded_negotiation_handles_small_and_extreme_backend_limits() {
             }
         }
     }
+}
+
+#[test]
+fn fractional_microseconds_remain_open_across_refine_and_hw_params() {
+    let mut data = any();
+    fix(&mut data, 13, 2048);
+    fix(&mut data, 15, 4);
+    let at = |i: usize| 260 + (i - 8) * 12;
+    for select in [false, false, true, true] {
+        let c = refine(&mut data, &[A], select).unwrap();
+        assert_eq!((c.period, c.buffer), (2048, 8192));
+        for (index, lo) in [(12, 42666), (16, 170666)] {
+            let p = at(index);
+            assert_eq!(
+                (get(&data, p), get(&data, p + 4), get(&data, p + 8)),
+                (lo, lo + 1, 3)
+            );
+        }
+    }
+    put(&mut data, at(12) + 8, 4);
+    assert!(refine(&mut data, &[A], true).is_none());
+}
+
+#[test]
+fn integral_times_and_open_endpoints_can_restrict_the_frame_step() {
+    let p = 260 + 4 * 12;
+    let b = 260 + 8 * 12;
+    let mut data = any();
+    fix(&mut data, 15, 4);
+    put(&mut data, p + 8, 4);
+    let c = refine(&mut data, &[A], true).unwrap();
+    assert_eq!((c.period, c.buffer), (2046, 8184));
+    assert_eq!(get(&data, p), 42625);
+    let mut data = any();
+    fix(&mut data, 15, 4);
+    put(&mut data, b + 8, 4);
+    let c = refine(&mut data, &[A], true).unwrap();
+    assert_eq!((c.period, c.buffer), (2046, 8184));
+    let mut data = any();
+    fix(&mut data, 13, 480);
+    put(&mut data, p, 10000);
+    put(&mut data, p + 8, 1);
+    assert!(refine(&mut data, &[A], false).is_none());
+    put(&mut data, p, 9999);
+    put(&mut data, p + 4, 10000);
+    put(&mut data, p + 8, 3);
+    assert!(refine(&mut data, &[A], false).is_none());
+    put(&mut data, p + 8, 1);
+    assert!(refine(&mut data, &[A], false).is_some());
 }

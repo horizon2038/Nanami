@@ -5,6 +5,11 @@ use nanami_uapi::audio::{Format, Profile, Sample};
 
 pub(super) const BYTES: usize = 608;
 const INTERVALS: usize = 260;
+const PERIOD_TIME: usize = 4;
+const BUFFER_TIME: usize = 8;
+const OPEN_MIN: u32 = 1;
+const OPEN_MAX: u32 = 2;
+const INTEGER: u32 = 4;
 const MMAP_INTERLEAVED: usize = 0;
 const RW_INTERLEAVED: usize = 3;
 const PARAMS: usize = 12;
@@ -46,20 +51,38 @@ fn allows(data: &[u8], index: usize, bit: usize) -> bool {
 struct Range {
     lo: u32,
     hi: u32,
+    flags: u32,
 }
 
 impl Range {
     const EMPTY: Self = Self {
         lo: u32::MAX,
         hi: 0,
+        flags: INTEGER,
     };
 
     fn read(data: &[u8], index: usize) -> Option<Self> {
         let offset = INTERVALS + index * 12;
         let flags = get(data, offset + 8);
-        let lo = get(data, offset).checked_add(flags & 1)?;
-        let hi = get(data, offset + 4).checked_sub((flags >> 1) & 1)?;
-        (flags & 8 == 0 && lo <= hi).then_some(Self { lo, hi })
+        let lo = get(data, offset);
+        let hi = get(data, offset + 4);
+        if flags & 8 != 0 || lo > hi || (lo == hi && flags & 3 != 0) {
+            return None;
+        }
+        if matches!(index, PERIOD_TIME | BUFFER_TIME) && flags & INTEGER == 0 {
+            return Some(Self {
+                lo,
+                hi,
+                flags: flags & 3,
+            });
+        }
+        let lo = lo.checked_add(flags & OPEN_MIN)?;
+        let hi = hi.checked_sub((flags & OPEN_MAX) >> 1)?;
+        (lo <= hi).then_some(Self {
+            lo,
+            hi,
+            flags: INTEGER,
+        })
     }
 
     fn contains(self, value: u32) -> bool {
@@ -71,16 +94,43 @@ impl Range {
         self.hi = self.hi.max(value);
     }
 
-    // ALSA times are approximate integer microseconds. Invert the same
-    // floor(n * scale / denominator) used below. Keep calculations wide at
-    // the largest legal u32 rate and open interval endpoints.
+    // An exact frame count can span a fractional microsecond. ALSA
+    // represents 2048 frames at 48 kHz by the open interval (42666,42667).
+    // On ties a closed endpoint includes the neighbouring integral value.
+    fn include_time(&mut self, frames: u32, rate: u32) {
+        let numerator = u64::from(frames) * 1_000_000;
+        let lo = (numerator / u64::from(rate)) as u32;
+        let hi = numerator.div_ceil(u64::from(rate)) as u32;
+        let fractional = lo != hi;
+        if lo < self.lo || (lo == self.lo && !fractional) {
+            self.lo = lo;
+            self.flags = (self.flags & !OPEN_MIN) | u32::from(fractional);
+        }
+        if hi > self.hi || (hi == self.hi && !fractional) {
+            self.hi = hi;
+            self.flags = (self.flags & !OPEN_MAX) | (u32::from(fractional) << 1);
+        }
+    }
+
+    // Invert the constraint on n * scale / denominator with exact
+    // cross-products. Only open endpoints exclude equality.
     fn constrain(self, n: &mut Range, scale: u64, denominator: u64) -> Option<()> {
-        let lo = (self.lo as u64 * denominator).div_ceil(scale);
-        let hi = ((self.hi as u64 + 1) * denominator - 1) / scale;
+        let lo =
+            (self.lo as u64 * denominator + u64::from(self.flags & OPEN_MIN != 0)).div_ceil(scale);
+        let hi = (self.hi as u64 * denominator)
+            .checked_sub(u64::from(self.flags & OPEN_MAX != 0))?
+            / scale;
         n.lo = n.lo.max(u32::try_from(lo).ok()?);
         n.hi = n.hi.min(hi.min(u32::MAX as u64) as u32);
         (n.lo <= n.hi).then_some(())
     }
+}
+
+fn gcd(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
 }
 
 type Values = [Range; PARAMS];
@@ -93,36 +143,53 @@ fn period_range(profile: Profile, count: u32, limits: &Values) -> Option<Range> 
     let mut period = Range {
         lo: 1,
         hi: (capacity / count as usize) as u32,
+        flags: INTEGER,
     };
-    limits[4].constrain(&mut period, 1_000_000, rate)?;
+    limits[PERIOD_TIME].constrain(&mut period, 1_000_000, rate)?;
     limits[5].constrain(&mut period, 1, 1)?;
     limits[6].constrain(&mut period, bytes, 1)?;
-    limits[8].constrain(&mut period, 1_000_000 * count, rate)?;
+    limits[BUFFER_TIME].constrain(&mut period, 1_000_000 * count, rate)?;
     limits[9].constrain(&mut period, count, 1)?;
     limits[10].constrain(&mut period, bytes * count, 1)?;
-    Some(period)
+    // If the application explicitly requires integral times, intersect
+    // the endpoints with the corresponding frame step. The buffer step
+    // divides the period step because buffer = period * count.
+    let whole = profile.format.rate / gcd(profile.format.rate, 1_000_000);
+    let step = if limits[PERIOD_TIME].flags & INTEGER != 0 {
+        whole
+    } else if limits[BUFFER_TIME].flags & INTEGER != 0 {
+        whole / gcd(whole, count as u32)
+    } else {
+        1
+    };
+    period.lo = period.lo.div_ceil(step).checked_mul(step)?;
+    period.hi -= period.hi % step;
+    (period.lo <= period.hi).then_some(period)
 }
 
 fn include(output: &mut Values, format: Format, period: u32, count: u32) {
     let bytes = format.frame_bytes() as u32;
-    let micros = |frames: u32| (frames as u64 * 1_000_000 / format.rate as u64) as u32;
     let buffer = period * count;
     let values = [
         (format.sample.bytes() * 8) as u32,
         bytes * 8,
         format.channels as u32,
         format.rate,
-        micros(period),
+        0,
         period,
         period * bytes,
         count,
-        micros(buffer),
+        0,
         buffer,
         buffer * bytes,
         0,
     ];
-    for (slot, value) in output.iter_mut().zip(values) {
-        slot.include(value);
+    for (index, value) in values.into_iter().enumerate() {
+        match index {
+            PERIOD_TIME => output[index].include_time(period, format.rate),
+            BUFFER_TIME => output[index].include_time(buffer, format.rate),
+            _ => output[index].include(value),
+        }
     }
 }
 
@@ -208,14 +275,19 @@ pub(super) fn refine(data: &mut [u8; BYTES], profiles: &[Profile], select: bool)
     }
     for (index, bounds) in output.iter().enumerate() {
         let offset = INTERVALS + index * 12;
+        let flags = if matches!(index, PERIOD_TIME | BUFFER_TIME) && bounds.lo != bounds.hi {
+            (bounds.flags & 3) | (limits[index].flags & INTEGER)
+        } else {
+            INTEGER
+        };
         if get(data, offset) != bounds.lo
             || get(data, offset + 4) != bounds.hi
-            || get(data, offset + 8) != 4
+            || get(data, offset + 8) != flags
         {
             changed |= 1 << (8 + index);
             put(data, offset, bounds.lo);
             put(data, offset + 4, bounds.hi);
-            put(data, offset + 8, 4); // integer, closed
+            put(data, offset + 8, flags);
         }
     }
     put(data, 512, 0);

@@ -2,7 +2,14 @@
 # A userspace session, not Linux PID 1: systemd/udev do not own Nanami's devices.
 set -eu
 export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/nanami:/opt/nanami/bin
-export HOME=/root USER=root LOGNAME=root LANG=C.UTF-8
+export LANG=C.UTF-8
+if [ "${2:-}" = "--user" ]; then
+    # The OCI process already has this identity when the shell starts.
+    [ "$(id -u)" = 1000 ] && [ "$(id -g)" = 1000 ] || exit 1
+    export HOME=/home/nanami USER=nanami LOGNAME=nanami
+else
+    export HOME=/root USER=root LOGNAME=root
+fi
 export TERM="${TERM:-nanami-256color}"
 umask 022
 
@@ -14,12 +21,17 @@ if [ "${GALLIUM_DRIVER:-}" = zink ] && [ ! -c /dev/dri/renderD128 ]; then
     printf '%s\n' 'No DRM render node. Using software rendering.'
 fi
 cd /
-mkdir -p /tmp /run /root /run/user/0
-chmod 1777 /tmp
-chmod 700 /run/user/0
-export XDG_RUNTIME_DIR=/run/user/0
+if [ "$USER" = nanami ]; then
+    export XDG_RUNTIME_DIR=/run/user/1000
+    cd "$HOME"
+else
+    mkdir -p /tmp /run /root /run/user/0
+    chmod 1777 /tmp
+    chmod 700 /run/user/0
+    export XDG_RUNTIME_DIR=/run/user/0
+fi
 if [ "${1:-}" = "--desktop" ]; then
-    if [ ! -s /etc/machine-id ]; then
+    if [ "$USER" = root ] && [ ! -s /etc/machine-id ]; then
         /usr/bin/dbus-uuidgen > /etc/machine-id
     fi
     export DESKTOP_SESSION=xfce XDG_CURRENT_DESKTOP=XFCE XDG_MENU_PREFIX=xfce- XDG_SESSION_TYPE=x11
@@ -44,9 +56,15 @@ if [ "${1:-}" = "--desktop" ]; then
     if [ "${NANAMI_WINDOW_CURSOR:-}" = 1 ]; then
         set --
     fi
+    if [ "${USER:-root}" = nanami ]; then
+        # Unprivileged Xorg resolves relative configuration names under
+        # /etc/X11 and writes its own log under the user's data directory.
+        set -- "$@" -config "${config##*/}" -configdir "${modules##*/}"
+    else
+        set -- "$@" -config "$config" -configdir "$modules" -logfile /tmp/Xorg.0.log
+    fi
     exec /usr/bin/xinit /usr/bin/dbus-run-session /usr/bin/xfce4-session -- \
-        /usr/bin/Xorg :0 -nolisten tcp -noreset -keeptty -dumbSched "$@" \
-        -config "$config" -configdir "$modules" -logfile /tmp/Xorg.0.log
+        /usr/bin/Xorg :0 -nolisten tcp -noreset -keeptty -dumbSched "$@"
 fi
 printf '\nDebian trixie on Alter/Linux. Type exit to return to Nanami.\n'
 exec /bin/bash --noprofile --norc -i

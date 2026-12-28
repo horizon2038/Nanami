@@ -1944,7 +1944,25 @@ X11 coordinates and the hover color. Confirm the same position in the
 native trace and send one `mouse_button 1` followed by `mouse_button 0`.
 Check for a single request to `/latency/second` and the usual pass marker.
 
-The current Debian profile runs as root. To check Chromium's own
+For normal startup use the [regular-user Debian desktop](../../thirdparty/debian/README.md#browsers-in-xfce)
+and the local fixture. Test without extra command-line flags or a wrapper.
+
+```sh
+test "$(id -u)" = 1000 || exit 1
+chromium http://10.0.2.2:18086/latency &
+browser=$!
+./chromium-interactive && wait "$browser"
+```
+
+Use the address of the test server if using a different network. Both
+display-only VirtIO and VirtIO Venus on four KVM vCPUs at 1920×1080
+passed this check with `--external-pointer` on the observer and Debian
+Chromium 156.0.8078.159. The X11 and native cursors reached (330, 329).
+The browser fetched the second page once and exited with status 0.
+This checks launch and navigation. Alter supports only a subset of Linux
+namespaces and filters, so it does not establish Linux-equivalent isolation.
+
+The original Debian profile runs as root. To check Chromium's own
 startup policy, run the following in a fresh disposable guest.
 
 ```sh

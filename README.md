@@ -48,6 +48,10 @@ negoto run -b /alter/linux/debian d
 negoto run -b /alter/linux/debian-desktop --resolution 1280x720 x
 ```
 
+For [Chromium and Surf](thirdparty/debian/README.md#browsers-in-xfce), use
+the root console to install packages and `debian-desktop-user` to run Xfce
+as UID 1000. The original desktop still runs as root.
+
 See the [build options](thirdparty/debian/README.md#build-a-disk) and
 [physical Intel test guide](docs/gpu-bare-metal.md). The experimental
 Intel driver passed [draw and compute checks on an i3-8100T](docs/gpu-surf.md).

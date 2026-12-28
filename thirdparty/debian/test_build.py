@@ -73,6 +73,60 @@ class DebianBuild(unittest.TestCase):
                                  expected[:index + 1])
                 self.assertEqual("checks passed" in text, not fail)
 
+    def test_user_profiles_get_private_directories_and_no_host_ownership(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "source.tar"
+            archive(base, [("etc/passwd", b"root:x:0:0::/root:/bin/sh\n", None),
+                           ("etc/group", b"root:x:0:\n", None), ("etc/machine-id", b"", None)])
+            output = build.assemble(base, root / "result", user_profiles=True)
+            with tarfile.open(output / "overlay.tar") as image:
+                def read(path):
+                    return image.extractfile("debian/rootfs/" + path).read()
+                for desktop in [False, True]:
+                    name = "debian-desktop" if desktop else "debian"
+                    config = json.loads(image.extractfile(name + "-user/config.json").read())
+                    self.assertEqual(config["root"], build.configuration(desktop)["root"])
+                    process = config["process"]
+                    self.assertEqual(process["user"], {"uid": 1000, "gid": 1000})
+                    self.assertEqual(process["args"][-1], "--user")
+                    self.assertIn("HOME=/home/nanami", process["env"])
+                    self.assertNotIn("HOME=/root", process["env"])
+                    self.assertNotIn("--no-sandbox", str(config))
+                    admin = json.loads(image.extractfile(name + "/config.json").read())
+                    self.assertEqual(admin, build.configuration(desktop))
+                self.assertIn(b"nanami:!:1000:1000:Nanami:/home/nanami:/bin/bash\n", read("etc/passwd"))
+                self.assertIn(b"nanami:!:1000:\n", read("etc/group"))
+                self.assertRegex(read("etc/machine-id"), b"^[0-9a-f]{32}\\n$")
+                self.assertEqual(image.getmember("debian/rootfs/tmp").mode, 0o1777)
+                for name in ("home/nanami", "run/user/1000"):
+                    directory = image.getmember("debian/rootfs/" + name)
+                    self.assertTrue(directory.isdir())
+                    self.assertEqual((directory.uid, directory.gid, directory.mode), (1000, 1000, 0o700))
+                for name in ("debian/rootfs/init", "debian/rootfs/etc/passwd", "debian-user/config.json"):
+                    entry = image.getmember(name)
+                    self.assertEqual((entry.uid, entry.gid), (0, 0))
+
+    def test_user_profiles_leave_existing_accounts_and_directories_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for index, (account, extra) in enumerate([
+                (b"alice:x:1000:2000::/home/alice:/bin/bash\n", []),
+                (b"alice:x:2000:1000::/home/alice:/bin/bash\n", []),
+                (b"alice:x:001000:2000::/home/alice:/bin/bash\n", []),
+                (b"", [("home/nanami/.profile", b"existing", None)]),
+                (b"", [("run/user/1000/cache", b"existing", None)]),
+                (b"nanami:x:1234:1234::/srv:/bin/bash\n", []),
+                (b"", [("home", b"", (tarfile.SYMTYPE, "etc"))]),
+                (b"", [("run/user/1000", b"", (tarfile.DIRTYPE, ""))]),
+            ]):
+                source = root / f"source{index}.tar"
+                archive(source, [("etc/passwd", account, None), ("etc/group", b"root:x:0:\n", None), *extra])
+                output = build.assemble(source, root / f"out{index}", user_profiles=True)
+                with tarfile.open(output / "overlay.tar") as image:
+                    self.assertNotIn("debian-desktop-user/config.json", image.getnames())
+                    self.assertEqual(image.extractfile("debian/rootfs/etc/passwd").read(), account)
+
     def test_gpu_accounting_modes_are_exclusive(self):
         command = ["bash", build.GPU_CHECK, "--forwarded", "--local"]
         result = subprocess.run(command, capture_output=True, text=True)
@@ -575,10 +629,15 @@ class DebianBuild(unittest.TestCase):
             self.assertIn('/usr/bin/Xorg :0 -nolisten tcp -noreset -keeptty -dumbSched "$@"', launch)
             for env, expected in [({}, "-nocursor"), ({"NANAMI_WINDOW_CURSOR": "0"}, "-nocursor"),
                                   ({"NANAMI_WINDOW_CURSOR": "1"}, "")]:
-                options = subprocess.check_output(
-                    ["/bin/sh", "-eu", "-c", select + 'printf %s "$@"', "init", "--desktop"],
-                    env=env, text=True)
-                self.assertEqual(options, expected)
+                for user, server_args in [
+                    ("root", ["-config", "/etc/X11/xorg-nanami.conf", "-configdir", "/etc/X11/nanami-kms.d",
+                              "-logfile", "/tmp/Xorg.0.log"]),
+                    ("nanami", ["-config", "xorg-nanami.conf", "-configdir", "nanami-kms.d"]),
+                ]:
+                    options = subprocess.check_output(
+                        ["/bin/sh", "-eu", "-c", select + 'printf "%s\\n" "$@"', "init", "--desktop"],
+                        env={**env, "USER": user}, text=True)
+                    self.assertEqual(options.splitlines(), expected.split() + server_args)
             variable = 'MESA_DISK_CACHE_DATABASE_NUM_PARTS'
             setting, = [line for line in settings.splitlines()
                         if line.strip().startswith('export ' + variable + '=')]

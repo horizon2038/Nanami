@@ -13,14 +13,28 @@ needs no GPU. On macOS start Docker Desktop and enable x86_64 emulation.
 ```
 
 On Linux, `sha256sum -c SHA256SUMS` also works. Boot the whole
-`out/debian/nanami-debian.img` as an x86_64 UEFI disk. Choose either
+`out/debian/nanami-debian.img` as an x86_64 UEFI disk. Choose one
 session in the Nanami shell. Exit the console or log out of Xfce
 before starting another session on the same writable root filesystem.
 
 ```text
 negoto run -b /alter/linux/debian d
 negoto run -b /alter/linux/debian-desktop --resolution 1280x720 x
+negoto run -b /alter/linux/debian-user u
+negoto run -b /alter/linux/debian-desktop-user --resolution 1920x1080 desktop
 ```
+
+The first two sessions run as root. The `-user` sessions start as the
+locked `nanami` account with UID and primary GID 1000, a private home in
+`/home/nanami` and a private runtime directory in `/run/user/1000`. No
+password login or privilege change is needed. All four use the same
+installed packages. See [Browsers in Xfce](#browsers-in-xfce).
+
+The `disk` builder creates the account for a fresh Debian archive. When
+reusing an archive it skips the two user profiles and prints a warning
+if the account files are unavailable or the name, IDs or directories
+conflict. Check `profiles` in the generated manifest. Rebuild into a new
+output directory to add these profiles to a new disk.
 
 The same image handles all three configurations.
 
@@ -124,16 +138,41 @@ The include list applies when bootstrapping a new archive; reusing an older tar
 does not install newly added packages. Existing guests can use
 `apt install openssh-client inetutils-telnet iproute2 bind9-dnsutils netcat-openbsd wget`.
 
-Surf can load a website directly with `surf https://example.com`. Starting
+### Browsers in Xfce
+
+Use a [4 GiB or larger root](#choose-a-disk-size) for both browsers. Start
+`negoto run -b /alter/linux/debian admin` in Nanami Shell. Install the
+packages in the Debian console and exit it before launching Xfce.
+
+```sh
+apt-get update
+apt-get install --no-install-recommends chromium surf
+exit
+```
+
+In Nanami Shell, start the desktop as the regular user.
+
+```text
+negoto run -b /alter/linux/debian-desktop-user --resolution 1920x1080 desktop
+```
+
+In an Xfce terminal, `id -u` should print `1000`. Start either browser
+with a URL. Chromium rejects the root account in the original desktop.
+
+```sh
+chromium https://example.com
+surf https://example.com
+```
+
+These profiles keep Chromium's normal launch flags. Alter implements a
+[subset of Linux namespaces and filters](../../nanami/servers/apps/alter/linux/linux-supported-syscalls.md#task-identity-and-control).
+It lacks network and mount namespaces. Treat this as experimental browser
+support and use trusted content. See the [local navigation check](../../tests/alter-linux/README.md#chromium-window-and-navigation).
+
+Starting
 `surf` without a URL opens a blank window. Its Ctrl+G URL prompt additionally
 needs `dmenu` and `xprop` (`apt install suckless-tools x11-utils`); these are
 optional and are not added to the default image.
-
-Chromium's child processes need working executable links, thread counts,
-route dumps and a thread CPU clock. Use an updated Alter binary for those
-interfaces. The Debian desktop runs as root, which Chromium rejects by
-default. The [isolated local-page test](../../tests/alter-linux/README.md#chromium-window-and-navigation)
-documents the current limits. The image does not disable Chromium's sandbox.
 
 The default bootstrap includes Debian's `trixie-security` source. Run
 `apt-get update` before installing Surf so APT can select matching WebKitGTK

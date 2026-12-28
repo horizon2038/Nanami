@@ -172,20 +172,23 @@ def archive_entries(source):
     return entries
 
 
-def configuration(desktop=False, graphics=False, private_icd=False):
+def configuration(desktop=False, graphics=False, private_icd=False, user=False):
+    account, home, uid = ("nanami", "/home/nanami", 1000) if user else ("root", "/root", 0)
     config = {
         "ociVersion": "1.3.0",
         "root": {"path": "../debian/rootfs", "readonly": False},
         "process": {
-            "terminal": False, "user": {"uid": 0, "gid": 0},
+            "terminal": False, "user": {"uid": uid, "gid": uid},
             "args": ["/bin/sh", "/init", "--desktop" if desktop else "--console"],
             "env": ["PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/nanami:/opt/nanami/bin",
-                    "HOME=/root", "USER=root", "LOGNAME=root", "TERM=nanami-256color", "LANG=C.UTF-8"],
+                    f"HOME={home}", f"USER={account}", f"LOGNAME={account}", "TERM=nanami-256color", "LANG=C.UTF-8"],
             "cwd": "/",
         },
         "annotations": {"io.nanami.graphics": str(desktop or graphics).lower(),
                         "io.nanami.debian.suite": SUITE},
     }
+    if user:
+        config["process"]["args"].append("--user")
     if desktop:
         config["process"]["env"].append("NANAMI_WINDOW_CURSOR=1")
     if graphics:
@@ -347,8 +350,70 @@ def install_graphics_checks(root, binaries=None):
     check.chmod(0o755)
 
 
+USER_DIRECTORIES = ("home/nanami", "run/user/1000")
+
+
+def install_session_user(source, entries, root, profile_paths):
+    """Add a fixed, locked desktop account to a fresh Debian filesystem."""
+    # Leave custom archives alone when they already assign the identity or
+    # contain an existing home. Never write below an archive symlink.
+    for name in ("etc", "home", "run", "run/user", "tmp"):
+        if name in entries and not entries[name].isdir():
+            return False
+    # A tar archive can omit a parent directory header.
+    beneath = tuple(name + "/" for name in USER_DIRECTORIES)
+    if any(name in USER_DIRECTORIES or name.startswith(beneath) for name in entries):
+        return False
+    if any(member.uid == 1000 or member.gid == 1000 for member in entries.values()):
+        return False
+    values = {}
+    for name, line in (("etc/passwd", b"nanami:!:1000:1000:Nanami:/home/nanami:/bin/bash"),
+                       ("etc/group", b"nanami:!:1000:")):
+        member = entries.get(name)
+        if member is None or not member.isfile() or member.size > 1024 * 1024:
+            return False
+        with source.extractfile(member) as stream:
+            original = stream.read()
+        for record in original.splitlines():
+            fields = record.split(b":")
+            ids = fields[2:4] if name == "etc/passwd" else fields[2:3]
+            if fields[0] == b"nanami" or any(value.lstrip(b"0") == b"1000" for value in ids):
+                return False
+            if name == "etc/group" and len(fields) >= 4 and b"nanami" in fields[3].split(b","):
+                return False
+        values[name] = original.rstrip(b"\n") + b"\n" + line + b"\n"
+    machine = entries.get("etc/machine-id")
+    if machine is not None and not machine.isfile():
+        return False
+    if machine is None or not machine.size:
+        # Xfce can be the first session. A regular user cannot initialize
+        # /etc/machine-id on first launch.
+        values["etc/machine-id"] = uuid.uuid4().hex.encode() + b"\n"
+    for name, data in values.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        path.chmod(0o644)
+        profile_paths.add(name)
+    if "tmp" not in entries:
+        (root / "tmp").mkdir(exist_ok=True)
+        (root / "tmp").chmod(0o1777)
+    for name in USER_DIRECTORIES:
+        path = root / name
+        path.mkdir(parents=True)
+        path.chmod(0o700)
+    return True
+
+
+def guest_metadata(entry):
+    # The build host's numeric IDs must never own generated guest files.
+    entry.uid = entry.gid = 0
+    entry.uname = entry.gname = ""
+    return entry
+
+
 def assemble(archive, output, shared_linux=None, graphics=False, venus_build=None, graphics_checks=False,
-             xorg_build=None, check_binaries=None, auto_graphics=False):
+             xorg_build=None, check_binaries=None, auto_graphics=False, user_profiles=False):
     if not graphics and (venus_build is not None or graphics_checks or xorg_build is not None):
         raise ValueError("installing GPU software requires --with-graphics")
     if output.exists() or output.is_symlink():
@@ -424,10 +489,15 @@ def assemble(archive, output, shared_linux=None, graphics=False, venus_build=Non
             # Old bundle names remain usable. On a complete disk they have
             # exactly the same configuration as the ordinary entry points.
             profiles += [("debian-gpu", False, True), ("debian-desktop-gpu", True, True)]
+        provisioned = user_profiles and install_session_user(source, entries, root, profile_paths)
+        if provisioned:
+            profiles += [("debian-user", False, auto_graphics), ("debian-desktop-user", True, auto_graphics)]
+        elif user_profiles:
+            print("Skipping user profiles. Check the account files, UID/GID 1000 and home directories.", file=sys.stderr)
         for name, desktop, gpu in profiles:
             directory = overlay / name
             directory.mkdir(exist_ok=True)
-            config = configuration(desktop, gpu, venus_build is not None)
+            config = configuration(desktop, gpu, venus_build is not None, user=name.endswith("-user"))
             (directory / "config.json").write_text(json.dumps(config, indent=2) + "\n")
         # Keep Linux's case-sensitive namespace in tar, even on standard APFS.
         # Native ext2 import reads it directly; Thunar/thunar never collide on
@@ -448,8 +518,13 @@ def assemble(archive, output, shared_linux=None, graphics=False, venus_build=Non
                         destination.addfile(target, data)
                 else:
                     destination.addfile(target)
+            def metadata(entry):
+                guest_metadata(entry)
+                if provisioned and entry.name.removeprefix("debian/rootfs/") in USER_DIRECTORIES:
+                    entry.uid = entry.gid = 1000
+                return entry
             for path in sorted(overlay.rglob("*")):
-                destination.add(path, arcname=path.relative_to(overlay).as_posix(), recursive=False)
+                destination.add(path, arcname=path.relative_to(overlay).as_posix(), recursive=False, filter=metadata)
         with archive.open("rb") as stream:
             checksum = hashlib.file_digest(stream, "sha256").hexdigest()
         manifest = {"suite": SUITE, "architecture": "amd64",
@@ -490,11 +565,11 @@ def desktop_probe(archive, output):
                         str(HERE.parent / "tinycore/tools/start-x86_64.S"), *libraries, "-o", str(probe)], check=True)
         probe.chmod(0o755)
         with tarfile.open(output / "overlay.tar", "a") as overlay:
-            overlay.add(probe, "debian/rootfs/usr/local/bin/nanami-desktop-probe")
+            overlay.add(probe, "debian/rootfs/usr/local/bin/nanami-desktop-probe", filter=guest_metadata)
             overlay.add(REPO / "tests/alter-linux/debian-desktop.desktop",
-                        "debian/rootfs/etc/xdg/autostart/nanami-desktop-test.desktop")
+                        "debian/rootfs/etc/xdg/autostart/nanami-desktop-test.desktop", filter=guest_metadata)
             overlay.add(REPO / "tests/alter-linux/debian-tools.sh",
-                        "debian/rootfs/usr/local/bin/nanami-debian-tools")
+                        "debian/rootfs/usr/local/bin/nanami-debian-tools", filter=guest_metadata)
 
 
 def arguments(argv=None):
@@ -591,10 +666,12 @@ def package(args, directory, graphics_dir=None):
         shared = None
     output = assemble(args.rootfs_tar, directory.absolute(), shared, args.with_graphics, graphics_dir or args.venus_build,
                       args.with_graphics_checks or (args.with_tests and args.with_graphics), args.xorg_build,
-                      graphics_dir, auto_graphics=args.action == "disk")
+                      graphics_dir, auto_graphics=args.action == "disk", user_profiles=args.action == "disk")
     if args.image:
         cargo = os.environ.get("CARGO", "cargo")
         payload = ["--graphics"] if args.action == "disk" else []
+        if (output / "overlay/debian-desktop-user/config.json").is_file():
+            payload.append("--linux-rootfs-tar-owners")
         system = build_environment(args)
         if args.with_tests:
             desktop_probe(args.rootfs_tar, output)

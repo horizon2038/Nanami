@@ -179,7 +179,14 @@ pub fn net_service_arp_snapshot(
 pub fn net_service_mac_address(
     service_port: CapabilityDescriptor,
 ) -> Result<[u8; 6], RequestError> {
-    let (status, mac, _) = net_service_control_ex(
+    net_service_link(service_port).map(|(address, _)| address)
+}
+
+/// Snapshot the MAC and virtual link state in the same service call.
+pub fn net_service_link(
+    service_port: CapabilityDescriptor,
+) -> Result<([u8; 6], bool), RequestError> {
+    let (status, mac, flags) = net_service_control_ex(
         service_port,
         super::constants::NET_SERVICE_CONTROL_GET_MAC,
         0,
@@ -188,14 +195,15 @@ pub fn net_service_mac_address(
     if status != OS_RESPONSE_OK {
         return Err(RequestError::Status(status));
     }
-    Ok([
+    let address = [
         ((mac >> 40) & 0xff) as u8,
         ((mac >> 32) & 0xff) as u8,
         ((mac >> 24) & 0xff) as u8,
         ((mac >> 16) & 0xff) as u8,
         ((mac >> 8) & 0xff) as u8,
         (mac & 0xff) as u8,
-    ])
+    ];
+    Ok((address, flags & super::constants::NET_SERVICE_MAC_LINK_DOWN == 0))
 }
 
 fn unpack_ipv4(value: u32) -> [u8; 4] {

@@ -129,6 +129,10 @@ impl Queue {
         // Never erase uncertain transport state, even on configuration reload.
         self.state.set(state);
     }
+    pub fn online(&self) -> bool {
+        let state = self.state.get();
+        state.online && state.failure.is_none()
+    }
     pub fn set_online(&self, online: bool) {
         if !online {
             self.clear();

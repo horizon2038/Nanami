@@ -2,7 +2,7 @@
 use super::{
     map_network_error, net, read_target_memory, write_target_memory, Runtime, Word, EFAULT, EINVAL,
     ENODEV, ENOTTY, LINUX_AF_INET, LINUX_ARPHRD_ETHER, LINUX_ARPHRD_LOOPBACK, LINUX_IFF_BROADCAST,
-    LINUX_IFF_LOOPBACK, LINUX_IFF_MULTICAST, LINUX_IFF_RUNNING, LINUX_IFF_UP,
+    LINUX_IFF_LOOPBACK, LINUX_IFF_LOWER_UP, LINUX_IFF_MULTICAST, LINUX_IFF_RUNNING, LINUX_IFF_UP,
 };
 
 const IFREQ_BYTES: usize = 40;
@@ -17,6 +17,17 @@ const SIOCGIFMTU: Word = 0x8921;
 const SIOCGIFHWADDR: Word = 0x8927;
 const SIOCGIFINDEX: Word = 0x8933;
 const SIOCGIFTXQLEN: Word = 0x8942;
+
+/// RTM_NEWLINK publishes all 32 bits, SIOCGIFFLAGS exposes the low 16.
+/// The virtual NIC follows the service link, independent of TX queue space.
+pub(super) fn link_flags(index: u32, online: bool) -> u32 {
+    let running = LINUX_IFF_UP | LINUX_IFF_RUNNING | LINUX_IFF_LOWER_UP;
+    if index == 1 {
+        running | LINUX_IFF_LOOPBACK
+    } else {
+        LINUX_IFF_BROADCAST | LINUX_IFF_MULTICAST | if online { running } else { 0 }
+    }
+}
 
 pub(super) fn sys_socket_ioctl(
     runtime: &mut Runtime,
@@ -75,13 +86,9 @@ pub(super) fn sys_socket_ioctl(
         }
         SIOCGIFINDEX => data[16..20].copy_from_slice(&index.to_le_bytes()),
         SIOCGIFFLAGS => {
-            let flags = LINUX_IFF_UP
-                | LINUX_IFF_RUNNING
-                | if index == 1 {
-                    LINUX_IFF_LOOPBACK
-                } else {
-                    LINUX_IFF_BROADCAST | LINUX_IFF_MULTICAST
-                };
+            let online = index == 1 || net::net_service_link(runtime.network_port)
+                .map_err(map_network_error)?.1;
+            let flags = link_flags(index, online);
             data[16..18].copy_from_slice(&(flags as u16).to_le_bytes());
         }
         SIOCGIFMTU => {

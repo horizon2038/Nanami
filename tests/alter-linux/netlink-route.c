@@ -1,6 +1,7 @@
 // Exercise route dumps on a blocking socket, including per-call nonblocking IO.
 #define _GNU_SOURCE
 #include <errno.h>
+#include <linux/if.h>
 #include <linux/rtnetlink.h>
 #include <poll.h>
 #include <stdio.h>
@@ -20,7 +21,8 @@ static void check_empty(int fd) {
     CHECK(poll(&p, 1, 0) == 0);
 }
 
-static void dump(int fd, unsigned type, unsigned seq) {
+static int dump(int fd, unsigned type, unsigned seq) {
+    int online = 0;
     struct {
         struct nlmsghdr hdr;
         struct rtgenmsg body;
@@ -58,18 +60,28 @@ static void dump(int fd, unsigned type, unsigned seq) {
         CHECK(got > 0);
         for (struct nlmsghdr *h = (void *)bytes; NLMSG_OK(h, got); h = NLMSG_NEXT(h, got)) {
             CHECK(h->nlmsg_seq == seq && h->nlmsg_type != NLMSG_ERROR);
-            if (h->nlmsg_type == NLMSG_DONE) return;
+            if (h->nlmsg_type == NLMSG_DONE) return online;
+            if (h->nlmsg_type == RTM_NEWLINK) {
+                CHECK(h->nlmsg_len >= NLMSG_LENGTH(sizeof(struct ifinfomsg)));
+                const struct ifinfomsg *link = NLMSG_DATA(h);
+                unsigned int required = IFF_UP | IFF_RUNNING | IFF_LOWER_UP;
+                if (!(link->ifi_flags & IFF_LOOPBACK) &&
+                    (link->ifi_flags & required) == required)
+                    online = 1;
+            }
         }
         got = recv(fd, bytes, sizeof(bytes), 0);
     }
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    CHECK(argc == 1 || (argc == 2 && !strcmp(argv[1], "--require-carrier")));
     alarm(15);
     int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
     CHECK(fd >= 0);
     check_empty(fd);
-    dump(fd, RTM_GETLINK, 41);
+    int online = dump(fd, RTM_GETLINK, 41);
+    if (argc == 2) CHECK(online);
     check_empty(fd);
     dump(fd, RTM_GETADDR, 42);
     check_empty(fd);

@@ -1013,7 +1013,12 @@ fn handle_network_request(
                 )
             }
             nanami_client::net::NET_SERVICE_CONTROL_GET_MAC => {
-                (nanami_runtime::OS_RESPONSE_OK, pack_mac(runtime.mac), 0)
+                let flags = if runtime.backend_tx.online() {
+                    0
+                } else {
+                    nanami_client::net::NET_SERVICE_MAC_LINK_DOWN
+                };
+                (nanami_runtime::OS_RESPONSE_OK, pack_mac(runtime.mac), flags)
             }
             nanami_client::net::NET_SERVICE_CONTROL_GET_IPV4_NETMASK => (
                 nanami_runtime::OS_RESPONSE_OK,

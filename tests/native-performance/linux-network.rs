@@ -231,6 +231,10 @@ mod net {
     pub fn net_service_ipv4_config(_: Word) -> Result<([u8; 4], [u8; 4], [u8; 4]), RequestError> {
         Ok(([192, 168, 1, 26], [192, 168, 1, 1], [192, 168, 1, 1]))
     }
+    thread_local! { pub static ONLINE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) }; }
+    pub fn net_service_link(port: Word) -> Result<([u8; 6], bool), RequestError> {
+        Ok((net_service_mac_address(port)?, ONLINE.get()))
+    }
     pub fn net_service_mac_address(_: Word) -> Result<[u8; 6], RequestError> {
         Ok([2, 3, 4, 5, 6, 7])
     }
@@ -325,6 +329,22 @@ fn message_io_rejects_bad_vectors_and_unsupported_flags_before_sending() {
     assert_eq!(message_io::send_many(&mut runtime, 1, 3, usize::MAX, 1, 0), Err(EFAULT));
     assert!(runtime.sent.is_empty());
 }
+#[test]
+fn link_flags_report_carrier_on_the_full_width_route_interface() {
+    let (_memory, mut runtime) = setup();
+    let loopback = socket_ioctl::link_flags(1, false);
+    assert_eq!(loopback, 0x1_0049);
+    for (online, expected) in [(true, 0x1_1043), (false, 0x1002), (true, 0x1_1043)] {
+        net::ONLINE.set(online);
+        assert_eq!(socket_ioctl::link_flags(2, online), expected);
+        let mut data = [0u8; 40];
+        data[..4].copy_from_slice(b"eth0");
+        socket_ioctl::sys_socket_ioctl(&mut runtime, 1, 0x8913, data.as_mut_ptr() as Word).unwrap();
+        assert_eq!(&data[16..18], &(expected as u16).to_le_bytes());
+        assert_eq!(&data[18..20], &[0, 0]);
+    }
+}
+
 #[test]
 fn interface_queries_follow_linux_ifreq_layout() {
     let (_memory, mut runtime) = setup();

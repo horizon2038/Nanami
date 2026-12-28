@@ -4,7 +4,6 @@ use super::{
     Runtime, Word, EAFNOSUPPORT, EBADF, EFAULT, EINVAL, EMSGSIZE, ENOTSOCK, EOPNOTSUPP,
     LINUX_AF_INET, LINUX_AF_NETLINK, LINUX_ARPHRD_ETHER, LINUX_ARPHRD_LOOPBACK,
     LINUX_IFADDRMSG_LEN, LINUX_IFA_ADDRESS, LINUX_IFA_BROADCAST, LINUX_IFA_LABEL, LINUX_IFA_LOCAL,
-    LINUX_IFF_BROADCAST, LINUX_IFF_LOOPBACK, LINUX_IFF_MULTICAST, LINUX_IFF_RUNNING, LINUX_IFF_UP,
     LINUX_IFINFOMSG_LEN, LINUX_IFLA_ADDRESS, LINUX_IFLA_BROADCAST, LINUX_IFLA_IFNAME,
     LINUX_IFLA_MTU, LINUX_NLMSG_DONE, LINUX_NLMSG_HEADER_LEN, LINUX_NLM_F_MULTI, LINUX_RTM_GETADDR,
     LINUX_RTM_GETLINK, LINUX_RTM_NEWADDR, LINUX_RTM_NEWLINK, LINUX_RT_SCOPE_HOST,
@@ -109,7 +108,8 @@ pub(super) fn build_netlink_dump(
     let mut offset = 0usize;
     match request_type {
         LINUX_RTM_GETLINK => {
-            let mac = net::net_service_mac_address(runtime.network_port).map_err(map_network_error)?;
+            let (mac, online) = net::net_service_link(runtime.network_port)
+                .map_err(map_network_error)?;
             offset = append_netlink_link(
                 runtime.posix_shm,
                 runtime.posix_shm_size as usize,
@@ -118,7 +118,7 @@ pub(super) fn build_netlink_dump(
                 pid as u32,
                 1,
                 LINUX_ARPHRD_LOOPBACK,
-                LINUX_IFF_UP | LINUX_IFF_LOOPBACK | LINUX_IFF_RUNNING,
+                super::socket_ioctl::link_flags(1, online),
                 b"lo\0",
                 &[0; 6],
             )?;
@@ -130,7 +130,7 @@ pub(super) fn build_netlink_dump(
                 pid as u32,
                 2,
                 LINUX_ARPHRD_ETHER,
-                LINUX_IFF_UP | LINUX_IFF_BROADCAST | LINUX_IFF_RUNNING | LINUX_IFF_MULTICAST,
+                super::socket_ioctl::link_flags(2, online),
                 b"eth0\0",
                 &mac,
             )?;

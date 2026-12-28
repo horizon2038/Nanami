@@ -148,7 +148,10 @@ pub const NET_SERVICE_CONTROL_LINK_DOWN: Word = 2;
 pub const NET_SERVICE_CONTROL_POLL: Word = 3;
 pub const NET_SERVICE_CONTROL_ATTACH_SHARED_MEMORY: Word = 16;
 pub const NET_SERVICE_CONTROL_GET_IPV4_CONFIG: Word = 17;
+/// GET_MAC returns (packed MAC, service link flags). Older servers leave
+/// the second word zero for their always-up virtual interface.
 pub const NET_SERVICE_CONTROL_GET_MAC: Word = 18;
+pub const NET_SERVICE_MAC_LINK_DOWN: Word = 1;
 pub const NET_SERVICE_CONTROL_GET_IPV4_NETMASK: Word = 19;
 pub const NET_SERVICE_CONTROL_UDP_BIND: Word = 32;
 pub const NET_SERVICE_CONTROL_TCP_BIND: Word = 33;

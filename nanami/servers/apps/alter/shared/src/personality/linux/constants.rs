@@ -238,6 +238,8 @@ pub(super) const LINUX_IFF_RUNNING: u32 = 0x40;
 
 pub(super) const LINUX_IFF_MULTICAST: u32 = 0x1000;
 
+pub(super) const LINUX_IFF_LOWER_UP: u32 = 1 << 16;
+
 pub(super) const LINUX_RT_SCOPE_UNIVERSE: u8 = 0;
 
 pub(super) const LINUX_RT_SCOPE_HOST: u8 = 254;

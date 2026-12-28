@@ -2898,6 +2898,14 @@ An empty queue must return EAGAIN with MSG_DONTWAIT and stop reporting
 POLLIN. Success prints `NETLINK-ROUTE-PASS`. This test covers solicited
 dumps on one descriptor. It does not exercise multicast notifications.
 
+On a networked guest, add `--require-carrier` to require a non-loopback
+link with `IFF_UP`, `IFF_RUNNING` and `IFF_LOWER_UP`. Chromium checks
+[all three flags](https://github.com/chromium/chromium/blob/main/net/base/address_tracker_linux.cc#L548-L549)
+when building its set of online links. The last flag lives above the
+16-bit field returned by `SIOCGIFFLAGS`. Alter reports the state of the
+virtual interface to the network service. This check does not test
+reachability of a remote site.
+
 ## Process inspection
 
 `procfs.c` exercises numeric `/proc` directories, PID-relative `openat`, correct

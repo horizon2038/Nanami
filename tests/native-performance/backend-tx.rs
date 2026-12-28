@@ -285,13 +285,16 @@ fn administrative_link_down_discards_queued_frames_without_poison_or_replay() {
     io.replies
         .push_back(Ok((0, NET_DEVICE_RESPONSE_WOULD_BLOCK)));
     q.finish(&mut io);
+    assert!(q.online());
     q.set_online(false);
+    assert!(!q.online());
     assert!(!q.pending());
     assert_eq!(io.enqueue(&q, 2), Err(RequestError::Unsupported));
     q.flush(&mut io);
     assert!(q.failure().is_none());
     assert_eq!(io.batches.len(), 1);
     q.set_online(true);
+    assert!(q.online());
     assert_eq!(io.enqueue(&q, 3), Ok(64));
     assert_eq!(io.accepted, [vec![3; 64]]);
 }

@@ -1,9 +1,11 @@
-# Alter/Linux on one and four KVM CPUs
+# Alter/Linux on one, two and four KVM CPUs
 
-These measurements use the default isolated mode on x86-64. They cover
+These x86-64 measurements use the default isolated mode unless marked
+Under the Desk (UtD). They cover
 syscall throughput, parallel computation immediately after a syscall burst,
 and the time spent creating and reaping processes. They describe one host.
-Each figure is the median of the per-boot medians from three fresh boots.
+Unless stated otherwise, each figure is the median of the per-boot
+medians from three fresh boots.
 
 ## Before and after the isolated-mode changes
 
@@ -873,11 +875,74 @@ the earlier ext2 provider. The regular and root profiles each ran the full
 record and offset checks twice on four vCPUs. Both followed the older
 request sequence. Those boots are excluded from the table.
 
+## Computation after UtD socket and mapping calls
+
+Compare `c4855fbb` (A) and `26bf79a1` (B) on the same four-vCPU Debian
+system. Both use the updated Alpha worker placement. The only binary
+changed between runs was Alter/Linux. Use
+`negoto run --mode utd -b /alter/linux/debian-user d` and the
+[programs below](#reproduction). Boot in order B A A B B A. In each
+boot run these commands as UID 1000 from the home directory.
+
+```sh
+./transition > creator
+./transition --pool > pool
+for workers in 1 4
+do
+    ./syscall-throughput "$workers" --track-placement > "base-$workers"
+    ./large "$workers" --track-placement > "large-$workers"
+done
+```
+
+The [transition test](syscall-latency.md#parallel-computation-after-a-syscall-burst)
+times 48 operations followed immediately by a dependent integer loop.
+The compute control omits the operations. The initial thread participates
+in the creator run. In the pool run it waits for four new workers.
+Each time below is the median of three boot medians in milliseconds,
+excluding trial zero of each case in each boot.
+
+| Work | Creator A | Creator B | Pool A | Pool B |
+| --- | ---: | ---: | ---: | ---: |
+| Compute | 36.813 | 37.028 | 37.071 | 37.538 |
+| UNIX socket pairs then compute | 115.474 | 38.151 | 114.731 | 38.715 |
+| Map and unmap then compute | 114.985 | 38.913 | 115.622 | 39.306 |
+| gettid then compute | 37.085 | 36.891 | 37.551 | 37.022 |
+
+With both layouts combined, all four workers were on distinct CPUs
+immediately after the socket calls in 0 of 30 measured trials on A
+and 30 of 30 on B. After the mapping calls the counts were 1 of 30
+and 29 of 30. B still put workers together during all six socket
+warmups. The [placement rule](../../docs/architecture.md#temporary-placement-for-synchronous-linux-requests)
+needs a gap on the supervisor CPU before it changes later decisions.
+The strict `--require-spread` check includes warmups and fails here.
+
+The throughput control below measures sustained operations per second.
+A trial that declined every move while VM peers were active cut the
+four-worker 2 MiB map and unmap rate from 82,231 to 36,985 in one
+pair of boots. B retains temporary placement for dense runs. In the
+three-boot medians the largest drop in this table was 1.8% for written
+2 MiB mappings with four workers.
+
+| Work | 1 worker A | 1 worker B | 4 workers A | 4 workers B |
+| --- | ---: | ---: | ---: | ---: |
+| getpid | 2,463,971 | 2,581,071 | 1,760,747 | 1,846,662 |
+| UNIX socket pairs | 170,327 | 181,165 | 140,289 | 141,593 |
+| Untouched 4 KiB mappings | 143,442 | 145,844 | 101,069 | 100,484 |
+| Written 4 KiB mappings | 70,046 | 73,976 | 61,504 | 60,981 |
+| Untouched 2 MiB mappings | 192,343 | 197,464 | 87,157 | 87,336 |
+| Written 2 MiB mappings | 26,103 | 26,346 | 13,922 | 13,675 |
+
+For a two-vCPU check, run the transition tests once on B and once on
+A. Pool times after socket calls were 113.50 ms on A and 62.22 ms on
+B. After mapping calls they were 113.50 ms and 62.43 ms. Both CPUs
+were in use immediately after the burst in 14 of 24 pool trials on A
+and 23 of 24 on B, including controls and warmups.
+
 ## Reproduction
 
 The host was a four-core Intel N150 without SMT running Linux
 `6.12.116+deb13-amd64`, QEMU 10.0.13 and KVM. Guests used `-cpu host`,
-4 GiB of RAM, one or four vCPUs, HPET, an AHCI snapshot disk, VirtIO
+4 GiB of RAM, one, two or four vCPUs, HPET, an AHCI snapshot disk, VirtIO
 networking and a 1920×1080 VirtIO display. The A9N revision was
 `7b53bfc4cf768b2dee84297bbf1e40a7947e4925` throughout. No other build
 or VM ran during the timed workloads.
@@ -930,8 +995,10 @@ Each mapping operation includes munmap. The write variant checks the
 first and last bytes. Keep 4 KiB and 2 MiB runs separate.
 
 For [the transition test](syscall-latency.md#parallel-computation-after-a-syscall-burst)
-use [smp_transition.py](smp_transition.py) with `--cpus 1` or `--cpus 4`
-and `--require-spread`. It checks the APIC IDs immediately after each
-burst and takes the median of trials 1–5 for each case, discarding trial zero.
+use [smp_transition.py](smp_transition.py) with the matching `--cpus`
+value. It reports APIC IDs immediately after each burst and takes the
+median of trials 1–5 for each case, discarding trial zero. Add
+`--require-spread` to reject any trial, including warmups, in which the
+workers leave a CPU unused.
 The process test runs three trials per boot. Its elapsed times include
 child exit and the parent's wait, with `/usr/bin/true` in the exec case.

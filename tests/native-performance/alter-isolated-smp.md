@@ -1006,6 +1006,70 @@ B. After mapping calls they were 113.50 ms and 62.43 ms. Both CPUs
 were in use immediately after the burst in 14 of 24 pool trials on A
 and 23 of 24 on B, including controls and warmups.
 
+## Thread creation and retained memory
+
+A sealed thread sharing a VM needs its management root, PCB and possibly
+an isolated receiver. The page tables and frame directories belong to
+the VM owner. Alpha previously allocated a 2 MiB arena per root slot
+even for these threads. At `ade494f5` it reserves 256 KiB for a new slot
+of this kind. A slot with a full arena keeps using that arena. If a
+shared child later needs a private VM on exec, Alpha acquires a full
+arena before detaching it. The original root and PCB stay in the small
+arena until reap. Both arenas are reset for reuse by that slot.
+
+Build [thread-burst](../alter-linux/README.md#large-thread-groups) with
+`-DTHREAD_COUNT=440` and run `./thread-burst --measure` once per fresh
+4 GiB Debian console boot. Use the same static binary on `24466070`
+(A) and `ade494f5` (B). The guest Alter executable was byte-identical.
+Pin vCPU *i* to host core *i* before timing. Check the masks again
+after the final join. Use three pairs of boots per configuration.
+The table gives medians over three boots for each round. Both rounds
+run in one process in each boot.
+
+* **Create** measures all 440 calls to `pthread_create` using monotonic
+  time. Work done by newly runnable threads can overlap the loop.
+* **Live** is the drop in `MemFree` from just before the loop to after
+  a separate fork, exec of `/bin/true` and wait with the threads alive.
+* **Joined** is the drop from the same starting point to after the
+  joins. Both deltas include guest stacks, caches and metadata pools.
+
+In each repetition, run isolated and UtD on four vCPUs, then isolated
+and UtD on one. For the first and third repetitions, the four boot
+pairs in that order are BA, AB, AB and BA. Reverse every pair in the
+second repetition.
+
+| Mode | CPUs | Round | Build | Create (ms) | Live (MiB) | Joined (MiB) | Individual creation times (ms) |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | --- |
+| Isolated | 1 | 1 | A | 289.42 | 1191.48 | 1191.48 | 287.36, 338.28, 289.42 |
+| Isolated | 1 | 1 | B | 143.61 | 135.48 | 135.48 | 143.10, 145.40, 143.61 |
+| Isolated | 1 | 2 | A | 99.00 | 0.07 | 0.07 | 99.04, 98.22, 99.00 |
+| Isolated | 1 | 2 | B | 97.91 | 0.07 | 0.07 | 97.71, 97.91, 98.99 |
+| Isolated | 4 | 1 | A | 345.45 | 1183.48 | 1183.48 | 345.45, 355.86, 342.53 |
+| Isolated | 4 | 1 | B | 187.10 | 143.48 | 143.48 | 189.29, 186.66, 187.10 |
+| Isolated | 4 | 2 | A | 136.20 | 0.07 | 0.07 | 133.44, 146.14, 136.20 |
+| Isolated | 4 | 2 | B | 132.99 | 0.07 | 0.07 | 132.95, 132.99, 135.73 |
+| UtD | 1 | 1 | A | 291.88 | 1191.48 | 1191.48 | 293.90, 291.88, 289.56 |
+| UtD | 1 | 1 | B | 143.39 | 135.48 | 135.48 | 143.63, 143.39, 142.86 |
+| UtD | 1 | 2 | A | 98.81 | 0.07 | 0.07 | 98.81, 100.63, 98.25 |
+| UtD | 1 | 2 | B | 98.48 | 0.07 | 0.07 | 99.36, 98.48, 98.26 |
+| UtD | 4 | 1 | A | 337.32 | 1183.48 | 1183.48 | 388.49, 337.32, 334.58 |
+| UtD | 4 | 1 | B | 185.65 | 135.48 | 135.48 | 185.65, 184.46, 187.76 |
+| UtD | 4 | 2 | A | 133.30 | 0.07 | 0.07 | 132.95, 133.30, 133.92 |
+| UtD | 4 | 2 | B | 138.46 | 0.07 | 0.07 | 136.51, 138.62, 138.46 |
+
+The first round used 1,040–1,056 MiB less RAM and took 45–51% less
+time to create the threads. Memory is allocated in pools and alignment
+can leave gaps, so the difference exceeds the 770 MiB saved by shrinking
+440 individual arenas. Joining the workers leaves the arenas available
+for reuse. In each boot the second round used 68 KiB more. The second
+creation loop changed less, including a 3.9% increase on four UtD vCPUs.
+Four vCPUs took longer than one for this serial creator with hundreds
+of new threads trying to park. The creation loop ends before the workers are released.
+
+An additional boot of B for each configuration ran
+`./thread-burst --shared-exec` with 440 workers. All eight child execs
+kept the marker in the parent and started with zero in the new image.
+
 ## Reproduction
 
 The host was a four-core Intel N150 without SMT running Linux

@@ -632,6 +632,51 @@ measurements do not show a consistent speedup for a complete exec.
 The measurements predate the compatibility retry for servers that
 reject the optional output and used servers that accepted it.
 
+## Concurrent appends
+
+The POSIX server used to request file size immediately before writing a
+file opened with `O_APPEND`. At `07fd8df6` ext2 selects the end of the
+inode in the same dispatch as the write. At startup POSIX selects the
+original sequence if ext2 lacks append support. It never retries a write
+after an ambiguous error. See the [request tests](posix-io.md).
+
+Build [append-parallel.c](../alter-linux/append-parallel.c) with `cc -O2
+-Wall -Wextra -Werror`. Run it twice from the guest home directory after
+the exec checks above. Each sample writes 1,024 records of 64 bytes in
+total. One or four processes each have their own open file description.
+Start timing just before releasing the children through a pipe. Stop after
+reaping them, then verify record contents, order and length. The control
+uses `pwrite` with interleaved offsets and no `O_APPEND`. There is no
+durability barrier in this workload.
+
+Each invocation rotates the four cases and discards the first round. Take
+the median of ten measurements per boot, then the median across three
+boots per build. On four pinned vCPUs the regular user ran old, new, new,
+old, new, old. The other two groups ran new, old, old, new, old, new. Both
+builds used the combined executable open, the same Debian archive and the
+same A9N revision. The earlier build predates the compatibility retry for
+executable opens, the gate for ordinary Unix socket disconnect messages
+and the ext2 size guard. Each timed file fits in 64 KiB. The test does not
+trigger any of those error paths.
+
+| File operation | UID 1000, 1 vCPU (ms) | UID 1000, 4 vCPUs (ms) | UID 0, 4 vCPUs (ms) |
+| --- | ---: | ---: | ---: |
+| Append, 1 process | 10.189 → 8.270 | 9.986 → 8.314 | 10.259 → 8.084 |
+| Append, 4 processes | 10.722 → 8.665 | 10.780 → 8.779 | 10.738 → 8.698 |
+| Positioned, 1 process | 8.238 → 7.927 | 8.105 → 8.154 | 8.091 → 7.925 |
+| Positioned, 4 processes | 8.581 → 8.245 | 8.437 → 8.539 | 8.593 → 8.428 |
+
+The four-process append time fell by 18.6% on four vCPUs as UID 1000. The
+corresponding positioned writes took 1.2% longer. Across all six cases
+appends took roughly 17–21% less time. The four-process cases still took
+longer than the single-process cases. The filesystem continues to
+serialize writes to the same inode.
+
+A separate compatibility check used the new POSIX and Alter binaries with
+the earlier ext2 provider. The regular and root profiles each ran the full
+record and offset checks twice on four vCPUs. Both followed the older
+request sequence. Those boots are excluded from the table.
+
 ## Reproduction
 
 The host was a four-core Intel N150 without SMT running Linux

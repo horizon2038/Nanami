@@ -113,12 +113,16 @@ mod virtgpu {
         pub fn poll_timelines(runtime: &mut crate::Runtime) {
             // In this clock fixture every due completion is ready.
             let now = runtime.monotonic_ticks;
+            if runtime.poll_objects.render_release_deadline.is_some_and(|d| d <= now) {
+                runtime.poll_objects.render_release_deadline = None;
+            }
             runtime.poll_objects.render_timelines.retain(|t| t.deadline > now);
         }
     }
 }
 #[derive(Default)]
 struct PollObjects {
+    render_release_deadline: Option<Word>,
     render_timelines: Vec<Timeline>,
 }
 impl PollObjects {
@@ -498,6 +502,21 @@ fn render_poll_uses_earliest_alarm_and_keeps_unrelated_deadlines() {
     notify(&mut runtime, 15);
     assert!(runtime.poll_objects.render_timelines.is_empty());
     FAKE.with_borrow(|fake| assert_eq!(fake.alarms, [Some(7), Some(13), Some(20)]));
+}
+
+#[test]
+fn release_watchdog_preempts_a_later_alarm_without_losing_it() {
+    let mut runtime = runtime(1000);
+    runtime.deferred_mmap.deadline = Some(20);
+    arm_clock_timer(&mut runtime).unwrap();
+    runtime.poll_objects.render_release_deadline = Some(8);
+    arm_clock_timer(&mut runtime).unwrap();
+    notify(&mut runtime, 7);
+    assert_eq!(runtime.poll_objects.render_release_deadline, Some(8));
+    notify(&mut runtime, 8);
+    assert_eq!(runtime.poll_objects.render_release_deadline, None);
+    assert_eq!(runtime.clock_deadline, Some(20));
+    FAKE.with_borrow(|fake| assert_eq!(fake.alarms, [Some(20), Some(8), Some(20)]));
 }
 
 #[test]

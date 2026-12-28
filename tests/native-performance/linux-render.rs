@@ -19,6 +19,7 @@ pub struct Trace {
     pub shared_blobs: bool,
     pub timelines: bool,
     pub notice: Option<Word>,
+    pub release: Option<Word>,
     pub deferred: Word,
     pub retired: (Word, Word),
     pub usage: Option<(Word, Word)>,
@@ -54,6 +55,7 @@ fn request(port: Word, code: Word, args: [Word;4], words: u8) -> Result<(Word,Wo
             let mut flags = Word::from(state.shared_blobs);
             if state.timelines { flags |= api::CONTEXT_FENCES; }
             if state.notice.is_some() { flags |= api::FENCE_EVENTS; }
+            if state.release.is_some() { flags |= api::UNREF_EVENTS; }
             if state.usage.is_some() { flags |= api::CLIENT_USAGE; }
             return Ok((flags, 0));
         }
@@ -91,7 +93,8 @@ fn request(port: Word, code: Word, args: [Word;4], words: u8) -> Result<(Word,Wo
                 state.submits.push(command.to_vec());
                 Ok((0,0))
             }
-            api::UNREF if value == 78 => Ok((0,0)),
+            api::UNREF if value == 78 && len == api::NOTIFY_UNREF => Ok((state.release.unwrap(), 0)),
+            api::UNREF if value == 78 && len == 0 => Ok((0,0)),
             api::ATTACH if state.shared_blobs && (id, value, len) == (94, 93, 78) => Ok((0, 0)),
             api::CLOSE => Ok((0,0)),
             _ => Err(RequestError::Protocol)

@@ -32,9 +32,12 @@ pub(super) fn adapter(r: &Runtime) -> Result<&Adapter, i32> {
     if caps.is_empty() || caps.len() > MAX_CAPS {
         return Err(ENODEV);
     }
+    let features = service::features(port);
     Ok(objects.render_adapter.get_or_init(|| Adapter {
         caps: caps.into(),
-        features: service::features(port),
+        features,
+        release_badge: (features & nanami_uapi::gpu::venus::render::UNREF_EVENTS != 0)
+            .then(Rc::default),
     }))
 }
 
@@ -167,13 +170,14 @@ pub(super) fn control(r: &mut Runtime, broker: &Rc<Broker>, mut header: Header, 
     -> Result<(), i32> {
     if header.op == OPEN {
         let port = r.poll_objects.render_port.get();
+        let signal = release_badge(r).cloned();
         let render = r.poll_objects.drm_mut(header.context as Word).ok_or(EBADF)?
             .render.as_mut().ok_or(ENODEV)?;
         if render.driver.is_some() || !render.broker.ptr_eq(&Rc::downgrade(broker)) || port == 0 {
             return Err(EACCES);
         }
         // SAFETY: adapter discovery established the private service slot.
-        let client = unsafe { service::Context::open(port) }.map_err(|e| {
+        let client = unsafe { service::Context::open_with_release(port, signal) }.map_err(|e| {
             nanami_runtime::println!("[alter.gpu] context failed {}", e);
             EIO
         })?;
@@ -234,11 +238,50 @@ pub(super) fn control(r: &mut Runtime, broker: &Rc<Broker>, mut header: Header, 
     result
 }
 
+fn release_badge(r: &Runtime) -> Option<&Rc<Cell<Word>>> {
+    r.poll_objects.render_adapter.get()?.release_badge.as_ref()
+}
+
+pub(super) fn releasing(r: &Runtime) -> bool {
+    release_badge(r).is_some_and(|b| b.get() != 0)
+}
+
+// Arm the fallback only if a job would otherwise block this supervisor
+// on the next service call. A missed signal or broken timer degrades to
+// ordinary synchronous dispatch, never to assuming a resource is free.
+fn wait_for_release(r: &mut Runtime) -> bool {
+    if !releasing(r) {
+        return false;
+    }
+    if r.poll_objects.render_release_deadline.is_some() {
+        return true;
+    }
+    if refresh_clock(r).is_ok() {
+        const RELEASE_WATCHDOG_NS: u128 = 128_000_000;
+        r.poll_objects.render_release_deadline = Some(poll_deadline(
+            r.monotonic_ticks, r.monotonic_tick_hz, RELEASE_WATCHDOG_NS,
+        ));
+        if arm_clock_timer(r).is_ok() {
+            return true;
+        }
+    }
+    r.poll_objects.render_release_deadline = None;
+    if let Some(badge) = release_badge(r) { badge.set(0); }
+    false
+}
+
+fn resume_after_release(r: &mut Runtime) {
+    if let Some(badge) = release_badge(r) { badge.set(0); }
+    if r.poll_objects.render_release_deadline.take().is_some() {
+        r.readiness_changes |= READY_DRM_SYNC;
+    }
+}
+
 pub(super) fn progress(r: &mut Runtime, broker: &Rc<Broker>) {
     loop {
         let job = {
             let mut queue = broker.queue.borrow_mut();
-            let Some(index) = queue.ready_index() else {
+            let Some(index) = queue.ready_index().filter(|_| !wait_for_release(r)) else {
                 if !queue.jobs.is_empty() && !r.poll_objects.render_waiters.iter()
                     .any(|w| w.ptr_eq(&Rc::downgrade(broker))) {
                     r.poll_objects.render_waiters.push(Rc::downgrade(broker));
@@ -367,6 +410,9 @@ fn defer(
 const WATCHDOG_MS: u8 = 16;
 
 pub(in super::super) fn notify_timelines(r: &mut Runtime, badges: Word) {
+    if release_badge(r).is_some_and(|b| b.get() & badges != 0) {
+        resume_after_release(r);
+    }
     if !r.poll_objects.render_timelines.iter().any(|t| badges & t.notification != 0) {
         return;
     }
@@ -378,6 +424,9 @@ pub(in super::super) fn notify_timelines(r: &mut Runtime, badges: Word) {
 }
 
 pub(in super::super) fn poll_timelines(r: &mut Runtime) {
+    if r.poll_objects.render_release_deadline.is_some_and(|d| d <= r.monotonic_ticks) {
+        resume_after_release(r);
+    }
     reap_timelines(r, 0)
 }
 
@@ -388,6 +437,17 @@ fn reap_timelines(r: &mut Runtime, badges: Word) {
         let timeline = &r.poll_objects.render_timelines[index];
         if (badges != 0 && badges & timeline.notification == 0) ||
             (badges == 0 && timeline.deadline > r.monotonic_ticks) {
+            continue;
+        }
+        // POLL uses the same service port. While BAR teardown is in
+        // progress keep the pins and retry at the next watchdog tick.
+        if wait_for_release(r) {
+            let t = &mut r.poll_objects.render_timelines[index];
+            if t.deadline <= r.monotonic_ticks {
+                t.deadline = poll_deadline(
+                    r.monotonic_ticks, r.monotonic_tick_hz, WATCHDOG_MS as u128 * 1_000_000,
+                );
+            }
             continue;
         }
         let mut t = r.poll_objects.render_timelines.swap_remove(index);

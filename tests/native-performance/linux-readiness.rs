@@ -753,6 +753,7 @@ fn arm_clock_timer(r: &mut Runtime) -> Result<(), i32> {
             .iter()
             .filter_map(|p| p.readiness_wait.as_ref().and_then(|w| w.deadline))
             .chain(r.poll_objects.timer_deadline())
+            .chain(r.poll_objects.render_release_deadline)
             .chain(futex::next_deadline(r))
             .min(),
     );

@@ -298,6 +298,8 @@ impl Queue {
 pub struct Adapter {
     pub caps: Rc<[u8]>,
     pub features: Word,
+    // Every session in this supervisor targets the same serial service.
+    pub release_badge: Option<Rc<Cell<Word>>>,
 }
 
 // A direct provider lives with its graphics session. An optional worker

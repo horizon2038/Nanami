@@ -49,6 +49,7 @@ pub(super) fn arm_clock_timer(runtime: &mut Runtime) -> Result<(), i32> {
         .chain(file_io_deadline)
         .chain(runtime.poll_objects.timer_deadline())
         .chain(runtime.poll_objects.render_timelines.iter().map(|t| t.deadline))
+        .chain(runtime.poll_objects.render_release_deadline)
         .chain(super::futex::next_deadline(runtime))
         .min();
     if runtime.clock_deadline != deadline {

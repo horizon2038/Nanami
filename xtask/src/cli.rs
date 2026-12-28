@@ -213,6 +213,13 @@ pub struct Run {
     /// x86_64 display adapter; defaults to virtio-vga. Use std for GOP fallback.
     #[arg(long, value_enum)]
     pub gpu: Option<Gpu>,
+    /// Attach an Intel HD Audio playback device. Select a QEMU host backend.
+    #[arg(long, num_args = 0..=1, default_missing_value = "auto",
+          value_parser = ["auto", "pipewire", "pa", "alsa", "coreaudio", "sdl", "jack", "none"])]
+    pub audio: Option<String>,
+    /// Record guest playback to a new stereo WAV file without a host sound device.
+    #[arg(long, conflicts_with = "audio")]
+    pub audio_wav: Option<PathBuf>,
     /// Defaults to user; BRIDGE_IF/--bridge-if selects bridged unless overridden.
     #[arg(long, value_enum, env = "NET_MODE")]
     pub net: Option<Network>,

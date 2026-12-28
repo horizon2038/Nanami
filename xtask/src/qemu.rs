@@ -36,6 +36,10 @@ pub fn validate(args: &Run) -> Result<()> {
             "--gpu selects the x86_64 display adapter only"
         );
         ensure!(
+            args.audio.is_none() && args.audio_wav.is_none(),
+            "--audio and --audio-wav require the x86_64 PCI machine"
+        );
+        ensure!(
             args.network() == Network::None,
             "AArch64 has no native network driver yet; use --net none"
         );
@@ -116,6 +120,28 @@ fn out_dir(root: &Path, args: &Run) -> Result<PathBuf> {
         args.common.platform()?.name(),
         args.common.profile.name()
     )))
+}
+
+fn playback(args: &Run, host: Host, out: &mut Vec<String>) -> Result<()> {
+    let backend = if let Some(path) = &args.audio_wav {
+        format!("wav,id=sound,path={},out.frequency=48000,out.channels=2,out.format=s16", value(path)?)
+    } else if let Some(backend) = &args.audio {
+        let driver = match (backend.as_str(), host) {
+            ("auto", Host::Mac) => "coreaudio",
+            ("auto", Host::Linux) => "pa",
+            ("auto", Host::Other) => "sdl",
+            (driver, _) => driver,
+        };
+        format!("{driver},id=sound")
+    } else {
+        return Ok(());
+    };
+    out.extend([
+        "-audiodev".into(), backend,
+        "-device".into(), "intel-hda,addr=7".into(),
+        "-device".into(), "hda-output,audiodev=sound".into(),
+    ]);
+    Ok(())
 }
 
 fn boot_image(root: &Path, args: &Run) -> Result<PathBuf> {
@@ -215,6 +241,7 @@ fn arguments(root: &Path, args: &Run, host: Host) -> Result<Vec<String>> {
                 "usb-mouse,id=usb-mouse,bus=xhci.0,port=2".into(),
             ]);
         }
+        playback(args, host, &mut result)?;
         if args.headless {
             result.extend(["-display".into(), "none".into()]);
         }
@@ -296,6 +323,15 @@ pub fn run(root: &Path, args: &Run) -> Result<()> {
                 fs::create_dir_all(parent)?;
             }
         }
+        if let Some(path) = &args.audio_wav {
+            ensure!(
+                !path.try_exists()? && !path.is_symlink() && args.pcap.as_ref() != Some(path),
+                "choose a new path for the WAV recording"
+            );
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::create_dir_all(parent)?;
+            }
+        }
     }
     let mut cmd = if args.sudo {
         let mut c = Command::new("sudo");
@@ -370,6 +406,27 @@ mod tests {
             .unwrap();
             assert!(!args.iter().any(|value| value.starts_with(model)));
         }
+    }
+    #[test]
+    fn playback_is_optional_output_only_and_uses_a_separate_pci_slot() {
+        let root = Path::new(".");
+        let plain = arguments(root, &parse(&[]), Host::Other).unwrap();
+        assert!(!plain.iter().any(|s| s == "-audiodev" || s.contains("hda")));
+        for (options, host, driver) in [
+            (vec!["--audio"], Host::Mac, "coreaudio,id=sound"),
+            (vec!["--audio"], Host::Linux, "pa,id=sound"),
+            (vec!["--audio", "alsa"], Host::Linux, "alsa,id=sound"),
+            (vec!["--audio", "none"], Host::Other, "none,id=sound"),
+            (vec!["--audio-wav", "/x y/a,b.wav"], Host::Linux,
+             "wav,id=sound,path=/x y/a,,b.wav,out.frequency=48000,out.channels=2,out.format=s16"),
+        ] {
+            let args = arguments(root, &parse(&options), host).unwrap();
+            let offset = args.iter().position(|s| s == "-audiodev").unwrap();
+            assert_eq!(&args[offset+1..offset+6], &[driver, "-device", "intel-hda,addr=7",
+                "-device", "hda-output,audiodev=sound"]);
+        }
+        assert!(validate(&parse(&["--arch", "aarch64", "--audio"])).is_err());
+        assert!(validate(&parse(&["--arch", "aarch64", "--audio-wav", "/a.wav"])).is_err());
     }
     #[test]
     fn commas_in_image_paths_are_escaped_for_qemu() {

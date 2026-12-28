@@ -296,13 +296,15 @@ fn small_physical_free_selection_skips_unrelated_private_large_records() {
         let address = first * 4096 + (index % 512) * 4096;
         let (matches, count) = memory.private_large_free_diagnostics(address, 4096);
         assert!(matches);
-        assert!(count <= 2, "a 4K request cannot inspect unrelated large mappings");
+        assert_eq!(count, 1, "a page at the base of a large mapping also needs only one visit");
         probes += count;
     }
     for first in &large {
         for (offset, bytes) in [(0, 1), (1, 4095), (4095, 2), (0, (2 << 20) + 1),
                                 ((2 << 20) - 1, (2 << 20) + 2)] {
-            assert!(memory.private_large_free_diagnostics(first * 4096 + offset, bytes).0);
+            let (matches, count) = memory.private_large_free_diagnostics(first * 4096 + offset, bytes);
+            assert!(matches);
+            if offset + bytes <= 2 << 20 { assert_eq!(count, 1); }
         }
     }
     // Lookup is read-only: no conversion, revoke, mapping or free is issued.
@@ -313,7 +315,7 @@ fn small_physical_free_selection_skips_unrelated_private_large_records() {
     memory.ensure_alpha_frame_at_physical_index(page).unwrap();
     let (matches, count) = memory.private_large_free_diagnostics(address, 4096);
     assert!(matches);
-    assert!(count <= 2);
+    assert_eq!(count, 1);
     let before = FAKE.with_borrow(|fake| fake.heap_events.len());
     memory.free_physical(address, 4096).unwrap();
     assert_eq!(FAKE.with_borrow(|fake| fake.heap_events.len()), before);

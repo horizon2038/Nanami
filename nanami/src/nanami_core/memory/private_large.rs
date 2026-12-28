@@ -535,6 +535,15 @@ impl MemoryManager {
         Ok(())
     }
 
+    /// The first page can be in the middle of a pool. The cached lookup
+    /// covers that pool even at its base, so only later bases need a range
+    /// search. A one-page release never opens a second tree cursor.
+    fn release_ranges(&self, first: usize, end_page: usize) -> impl Iterator<Item = FrameRange> + '_ {
+        let covering = self.frame_range(first);
+        let later = (first + 1 < end_page).then(|| self.physical_frames.range(first + 1..end_page));
+        covering.into_iter().chain(later.into_iter().flatten().map(|(_, range)| *range))
+    }
+
     /// Every private-large record has a current physical_frames entry, including
     /// failed conversions. Reuse that PFN-ordered index instead of walking all
     /// unrelated process mappings on every small RAM return. Keep minimum node
@@ -542,8 +551,7 @@ impl MemoryManager {
     fn private_large_free_record(&self, first: usize, end_page: usize) -> Option<(usize, Record)> {
         if self.private_large.records.is_empty() { return None; }
         let mut selected: Option<(usize, Record)> = None;
-        let covering = self.frame_range(first);
-        for range in covering.into_iter().chain(self.physical_frames.range(first..end_page).map(|(_, range)| *range)) {
+        for range in self.release_ranges(first, end_page) {
             #[cfg(test)]
             self.private_large.free_candidates.set(self.private_large.free_candidates.get() + 1);
             let Some(node) = range.node() else { continue; };
@@ -590,10 +598,7 @@ impl MemoryManager {
         }
         // A failed node/source preparation may have only a sentinel, without
         // a private-large record. Check interior chunks of a larger owner too.
-        if self.frame_range(first).is_some_and(|range| range.physical_quarantined())
-            || self.physical_frames.range(first..end_page)
-                .any(|(_, range)| range.physical_quarantined())
-        {
+        if self.release_ranges(first, end_page).any(FrameRange::physical_quarantined) {
             return Err(CapabilityError::IllegalOperation);
         }
         Ok(())

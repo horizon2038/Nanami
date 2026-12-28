@@ -251,9 +251,19 @@ impl Alpha {
         let fork_home = (constrained.is_none() && !crate::nanami_core::process::SAME_CORE_DIAGNOSTIC
             && self.process_policies.local_fork(priority, source.capabilities_sealed, shared_vm))
             .then(|| self.processes.allocate_affinity());
+        let worker = shared_vm
+            && self.process_policies.locality_enabled(priority, source.capabilities_sealed);
+        let mut reserved = if worker {
+            self.processes.reserve_worker_cpu(source.pid, caller.affinity)
+        } else {
+            None
+        };
+        if shared_vm && reserved.is_none() && source.pending_fork_home().is_some() {
+            reserved = Some(source.affinity);
+        }
         let affinity = self.configure_process_affinity(
             pcb, constrained.or_else(|| fork_home.map(|_| caller.affinity)), priority,
-            if shared_vm { source.pending_fork_home().map(|_| source.affinity) } else { None },
+            reserved,
         )?;
         *stage = "process-record";
         let memory = self
@@ -329,9 +339,7 @@ impl Alpha {
             self.processes.remember_fork_home(pid, home);
         }
         if shared_vm {
-            if affinity != caller.affinity
-                && self.process_policies.locality_enabled(priority, source.capabilities_sealed)
-            {
+            if worker && affinity != caller.affinity {
                 self.processes.remember_worker_placement(pid);
             }
             self.processes.finish_fork_placement(

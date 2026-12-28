@@ -1112,6 +1112,79 @@ fn affinity_allocation_preserves_topology_and_normal_round_robin() {
 }
 
 #[test]
+fn full_worker_cycles_keep_the_creator_last_and_the_global_sequence_intact() {
+    for cores in [2, 3, 4, 7, 64] {
+        for supervisor in [0, cores / 2, cores - 1] {
+            for home in 0..cores {
+                let mut m = ProcessManager::new_alpha(1, 2, 99, 3, 4096, &[], cores).unwrap();
+                m.install_process(3, 4, 203, 230, 231, 232, 0, 3, supervisor, 0, 4096, 8192).unwrap();
+                m.initialize_guest_cpus(3, None).unwrap();
+                assert_eq!(m.reserve_worker_cpu(3, supervisor), None);
+                m.seal_capabilities(3).unwrap();
+                m.remember_fork_home(3, home);
+                if nanami_core::process::SAME_CORE_DIAGNOSTIC {
+                    assert_eq!(m.reserve_worker_cpu(3, supervisor), None);
+                    continue;
+                }
+                let mut order = Vec::new();
+                for index in 0..cores * 2 {
+                    let cpu = m.reserve_worker_cpu(3, supervisor).unwrap();
+                    assert!(cpu < cores);
+                    if index == 0 && home != supervisor {
+                        assert_eq!(cpu, supervisor);
+                        m.finish_fork_placement(3, |pcb, target| {
+                            assert_eq!((pcb, target), (231, home));
+                            Ok(())
+                        });
+                    }
+                    order.push(cpu);
+                }
+                assert_eq!(order[cores - 1], home);
+                assert_eq!(&order[..cores], &order[cores..]);
+                // A pool can begin anywhere, e.g. just after a helper exits.
+                for window in order.windows(cores) {
+                    let mask = window.iter().fold(0usize, |bits, &cpu| bits | (1 << cpu));
+                    assert_eq!(mask.count_ones() as usize, cores);
+                }
+                let consumed = 2 * cores - usize::from(home != supervisor);
+                assert_eq!(m.allocate_affinity(), 1 + consumed % (cores - 1));
+            }
+        }
+    }
+}
+
+#[test]
+fn worker_cycles_are_private_to_each_creator_and_follow_its_cpu_set() {
+    let mut m = manager();
+    install(&mut m, 4, 204);
+    for pid in [2, 3] {
+        m.install_process(pid, 4, 200 + pid, 300 + pid, 400 + pid, 500 + pid,
+            0, pid, 2, 0, 4096, 8192).unwrap();
+        m.seal_capabilities(pid).unwrap();
+        assert_eq!(m.reserve_worker_cpu(pid, 0), None); // fixed
+        m.initialize_guest_cpus(pid, None).unwrap();
+        m.remember_worker_placement(pid);
+    }
+    if nanami_core::process::SAME_CORE_DIAGNOSTIC { return; }
+    assert_eq!(m.reserve_worker_cpu(2, 4), None);
+    assert_eq!(m.reserve_worker_cpu(2, 0), Some(3));
+    assert_eq!(m.reserve_worker_cpu(3, 0), Some(3));
+    assert_eq!(m.burst_placement(4, 2, true, |_, _| Ok(())), Ok(true));
+    assert_eq!(m.reserve_worker_cpu(2, 0), Some(0));
+    assert_eq!(m.burst_placement(4, 2, false, |_, _| Ok(())), Ok(false));
+    assert_eq!(m.reserve_worker_cpu(2, 0), Some(1));
+    assert_eq!(m.supervised_affinity(4, 2, 6, |_, _| unreachable!()), Ok(6));
+    assert_eq!(m.reserve_worker_cpu(2, 0), None);
+    assert_eq!(m.supervised_affinity(4, 2, 15, |_, _| unreachable!()), Ok(15));
+    assert_eq!(m.reserve_worker_cpu(2, 0), Some(3));
+    assert_eq!(m.reserve_worker_cpu(3, 0), Some(0));
+    m.mark_exited(2, 0, 0).unwrap();
+    assert_eq!(m.reserve_worker_cpu(2, 0), None);
+    m.quarantine_resources(3).unwrap();
+    assert_eq!(m.reserve_worker_cpu(3, 0), None);
+}
+
+#[test]
 fn supervised_cpu_sets_require_the_native_owner_and_a_successful_transfer() {
     use CapabilityError::*;
     let mut m = manager();

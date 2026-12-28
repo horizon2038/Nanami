@@ -81,6 +81,7 @@ pub struct ProcessEntry {
     // raw guests can opt in to a nonzero set of eligible CPUs.
     guest_cpus: Word,
     fork_placement: ForkPlacement,
+    next_worker: u8,
     pub platform_information_access: bool,
     pub service_admin: bool,
     pub resource_quarantined: bool,
@@ -117,7 +118,7 @@ impl ProcessEntry {
     }
 
     /// The first VM peer can take over the CPU being vacated by its
-    /// parent. Later peers follow the regular allocation sequence.
+    /// parent. Later peers can use the full supervised CPU set.
     pub fn pending_fork_home(&self) -> Option<Word> {
         match self.fork_placement {
             ForkPlacement::Local { home } => Some(Word::from(home)),
@@ -277,6 +278,7 @@ impl ProcessManager {
             affinity: 0,
             guest_cpus: 0,
             fork_placement: ForkPlacement::Ordinary,
+            next_worker: 0,
             platform_information_access: false,
             service_admin: false,
             resource_quarantined: false,
@@ -1356,6 +1358,7 @@ impl ProcessManager {
             affinity,
             guest_cpus: 0,
             fork_placement: ForkPlacement::Ordinary,
+            next_worker: 0,
             platform_information_access: false,
             service_admin: false,
             resource_quarantined: false,

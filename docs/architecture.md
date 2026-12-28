@@ -574,6 +574,17 @@ transfers to the supervisor CPU. Alpha selects an eligible CPU for each
 new child before its first resume, spreading consecutive children over
 the set even when the mask has gaps. The mask survives exec.
 
+With automatic placement and an `@fork-local` priority, each creator
+cycles its shared-VM children over all online CPUs. Its own home CPU
+comes last. If the creator started on the supervisor CPU, the first
+worker can inherit that CPU as the creator goes home. The rotation
+then visits all remaining CPUs before returning to the inherited one.
+For example, with four CPUs and home CPU 3 the children use 0, 1, 2,
+3, 0 and so on. This covers both a creator working alongside three
+children and a creator waiting for four workers. Ordinary process
+placement still reserves CPU 0 for Alpha. Explicit CPU restrictions
+and configured priority placements retain precedence.
+
 Alpha uses the second detail word of successful seal, fork, thread,
 affinity and placement replies to return the current CPU. Thread creation
 also returns the source task's final CPU in case it just left temporary

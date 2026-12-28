@@ -39,6 +39,50 @@ impl ProcessManager {
         (set != 0 && set != self.online_cpu_mask()).then(|| choose_cpu(set, pid))
     }
 
+    /// Reserve one CPU per sibling, with the creator's home last. This
+    /// spreads both N-1 children working alongside their creator and N
+    /// children working while it waits. Temporary moves don't change home.
+    pub(crate) fn reserve_worker_cpu(&mut self, pid: Word, supervisor: Word) -> Option<Word> {
+        let count = self.online_core_count;
+        let all = self.online_cpu_mask();
+        if count < 2 || supervisor >= count || SAME_CORE_DIAGNOSTIC {
+            return None;
+        }
+        let task = self.entry_mut_by_pid(pid)?;
+        if task.guest_cpus != all || !task.capabilities_sealed || task.exited
+            || task.resource_quarantined || task.affinity >= count
+        {
+            return None;
+        }
+        use ForkPlacement::*;
+        let (home, first) = match task.fork_placement {
+            // The first child inherits the CPU vacated by its parent.
+            Local { .. } => {
+                task.next_worker = 1;
+                return Some(task.affinity);
+            }
+            Distributed => (task.affinity, supervisor),
+            Burst { home, worker: false } => (Word::from(home), supervisor),
+            Burst { home, worker: true } => (Word::from(home), Word::from(home)),
+            Ordinary | Worker => (task.affinity, task.affinity),
+        };
+        let index = Word::from(task.next_worker);
+        task.next_worker = ((index + 1) % count) as u8;
+        // Keep other processes' automatic slots unchanged.
+        self.allocate_affinity();
+        if first == home {
+            return Some((home + 1 + index) % count);
+        }
+        if index == 0 {
+            return Some(first);
+        }
+        // Rotate through the remaining CPUs starting just after home.
+        // Number them consecutively across the gap at the inherited CPU.
+        let base = home - Word::from(home > first);
+        let next = (base + index) % (count - 1);
+        Some(next + Word::from(next >= first))
+    }
+
     pub(crate) fn supervised_affinity(
         &mut self,
         caller: Word,
@@ -86,6 +130,7 @@ impl ProcessManager {
             place => place,
         };
         task.guest_cpus = mask;
+        task.next_worker = 0;
         Ok(mask)
     }
 }

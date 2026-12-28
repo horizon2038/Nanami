@@ -3127,6 +3127,11 @@ of each page. Every eighth child in the large batches also changes an
 interior page to read-only, restores write access and checks a store.
 Each child exits with its dirty mapping still present.
 
+Use `./private-reuse --wide` on a fresh boot to exercise a larger working
+set. Batches 0 through 3 then map 20 MiB per child. Each mapping contains
+at least nine complete 2 MiB intervals, even with an unaligned start.
+The one-page control and all data and protection checks stay the same.
+
 Require five `PRIVATE-REUSE` rows and `PRIVATE-REUSE-PASS`. The
 [measurement guide](../native-performance/alter-isolated-smp.md#private-memory-after-child-exit)
 describes the memory and elapsed time comparisons.

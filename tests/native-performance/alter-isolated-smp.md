@@ -262,6 +262,11 @@ the following readings.
 * Batch 0 `before-kib` covers only the large mappings.
 * Batch 0 `after-kib` covers the last 192 children after warmup.
 
+Repeat with `./private-reuse --wide` on a fresh boot. Check that the
+four large batches report `bytes=20971520` and compare them separately
+from the default 6 MiB runs. This exercises nine or ten full 2 MiB
+intervals per child, depending on the alignment of the mapping.
+
 On x86-64 a private large mapping can use a 2 MiB Frame. Releasing
 its backing can make a whole pool of 512 small Frames available for a
 later large allocation. A resident page or temporary alias prevents

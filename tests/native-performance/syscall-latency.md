@@ -159,6 +159,13 @@ workers even in the single-CPU control. Require exit zero and
 of a burst, immediately before a dependent integer loop and immediately
 after the loop. The only timing calls are outside that entire interval.
 
+Run `./smp-transition --pool` separately to test a process that has
+already created a thread. It starts and joins a short-lived helper,
+then creates all four workers and waits for them to finish. In the
+default run, the initial thread does one share of the work itself.
+Capture one file per invocation. Compare the two layouts on one, two
+and four vCPUs using the same compiler flags and host CPU pinning.
+
 Each worker does 48 socket write/read pairs, 48 untouched 4 KiB map/unmap
 pairs, 48 raw gettid calls or just the loop. The case order rotates. The
 reported time runs from the earliest worker start to the last worker

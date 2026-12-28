@@ -12,7 +12,7 @@ def log(cpus):
 
 class Transition(unittest.TestCase):
     def test_validate_topology_and_drop_only_the_warmup(self):
-        for cpus in (1, 4):
+        for cpus in (1, 2, 4):
             trial = parse(log(cpus), cpus, require_spread=True)['cases']['socket']
             self.assertEqual(trial['median_ns'], 30)
             self.assertEqual(trial['trials'][0]['elapsed_ns'], 100)

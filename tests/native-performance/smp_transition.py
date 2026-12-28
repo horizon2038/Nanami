@@ -18,7 +18,7 @@ def parse(text, cpus, *, require_spread=False):
             r'TRANSITION-PASS [0-9a-f]{1,16}', lines[-1]):
         raise ValueError('incomplete transition run')
     header = re.fullmatch(r'AFFINITY cpus=(\d+) sysconf=(\d+)', lines[0])
-    if (not header or cpus not in (1, 4) or int(header[2]) != cpus
+    if (not header or cpus not in (1, 2, 4) or int(header[2]) != cpus
             or not 1 <= int(header[1]) <= cpus):
         raise ValueError('invalid guest CPU count')
     cases = {}
@@ -47,7 +47,7 @@ def parse(text, cpus, *, require_spread=False):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('log', type=Path)
-    parser.add_argument('--cpus', required=True, type=int, choices=(1, 4))
+    parser.add_argument('--cpus', required=True, type=int, choices=(1, 2, 4))
     parser.add_argument('--require-spread', action='store_true')
     args = parser.parse_args()
     print(json.dumps(parse(args.log.read_text(), args.cpus,

@@ -7,6 +7,7 @@
 #include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -76,17 +77,30 @@ static void *work(void *arg) {
     return NULL;
 }
 
-int main(void) {
-    pthread_t threads[WORKERS - 1];
+static void *idle(void *arg) {
+    return arg;
+}
+
+int main(int argc, char **argv) {
+    int pool = argc == 2 && !strcmp(argv[1], "--pool");
+    if (argc != 1 && !pool) return 7;
+    pthread_t threads[WORKERS];
     cpu_set_t mask;
     if (sched_getaffinity(0, sizeof mask, &mask)) return 1;
     printf("AFFINITY cpus=%d sysconf=%ld\n", CPU_COUNT(&mask), sysconf(_SC_NPROCESSORS_ONLN));
     if (pthread_barrier_init(&gate, NULL, WORKERS)) return 2;
-    for (unsigned i = 1; i < WORKERS; ++i)
-        if (pthread_create(&threads[i - 1], NULL, work, (void *)(uintptr_t)i)) return 3;
-    work(NULL);
-    for (unsigned i = 1; i < WORKERS; ++i)
-        if (pthread_join(threads[i - 1], NULL)) return 4;
+    if (pool) {
+        // The first peer can take the CPU vacated by a fork-local parent.
+        // Exercise later workers, with the creating thread waiting in join.
+        if (pthread_create(&threads[0], NULL, idle, NULL)) return 8;
+        if (pthread_join(threads[0], NULL)) return 9;
+    }
+    const unsigned first = pool ? 0 : 1;
+    for (unsigned i = first; i < WORKERS; ++i)
+        if (pthread_create(&threads[i], NULL, work, (void *)(uintptr_t)i)) return 3;
+    if (!pool) work(NULL);
+    for (unsigned i = first; i < WORKERS; ++i)
+        if (pthread_join(threads[i], NULL)) return 4;
     if (pthread_barrier_destroy(&gate)) return 5;
 
     uint64_t checksum = 0;

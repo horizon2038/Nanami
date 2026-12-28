@@ -109,6 +109,9 @@ int main(void)
     struct stat st;
     CHECK(fstat(fd, &st) == 0 && S_ISCHR(st.st_mode));
     CHECK(major(st.st_rdev) == 116 && minor(st.st_rdev) == 16);
+    struct statx sx;
+    CHECK(statx(AT_FDCWD, playback, 0, STATX_BASIC_STATS, &sx) == 0);
+    CHECK(sx.stx_rdev_major == 116 && sx.stx_rdev_minor == 16);
     int alias = dup(fd);
     CHECK(alias >= 0 && close(fd) == 0);
     fd = alias;

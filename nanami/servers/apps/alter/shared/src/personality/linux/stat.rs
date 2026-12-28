@@ -30,6 +30,7 @@ pub(super) unsafe fn write_statx_buffer(
     size: Word,
     mode: Word,
     links_count: Word,
+    rdev: (Word, Word),
     attributes: Option<StatAttributes>,
 ) {
     unsafe {
@@ -45,6 +46,8 @@ pub(super) unsafe fn write_statx_buffer(
         core::ptr::write_unaligned((base + 28) as *mut u16, mode as u16);
         core::ptr::write_unaligned((base + 32) as *mut u64, inode as u64);
         core::ptr::write_unaligned((base + 40) as *mut u64, size as u64);
+        core::ptr::write_unaligned((base + 128) as *mut u32, rdev.0 as u32);
+        core::ptr::write_unaligned((base + 132) as *mut u32, rdev.1 as u32);
         if let Some(a) = attributes {
             core::ptr::write_unaligned((base + 4) as *mut u32, a.block_size);
             core::ptr::write_unaligned((base + 20) as *mut u32, a.uid);

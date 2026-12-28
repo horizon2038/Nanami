@@ -51,6 +51,7 @@ fn every_stat_layout_preserves_live_link_counts_including_unlinked_open_files() 
                         513,
                         permissions,
                         count,
+                        (0, 0),
                         None,
                     );
                 }
@@ -96,6 +97,21 @@ fn synthetic_nodes_keep_their_default_without_fabricating_disk_link_counts() {
 }
 
 #[test]
+fn statx_exposes_the_device_number_in_rdev_only() {
+    let mut sx = [0xcc; LINUX_STATX_SIZE];
+    for device in [(116, 16), (226, 128), (8, 259)] {
+        unsafe {
+            production::write_statx_buffer(
+                sx.as_mut_ptr() as Word, 42, 0, 0o020666, 1, device, None,
+            );
+        }
+        assert_eq!(u32_at(&sx, 128), device.0 as u32);
+        assert_eq!(u32_at(&sx, 132), device.1 as u32);
+        assert_eq!(u64_at(&sx, 136), 0);
+    }
+}
+
+#[test]
 fn disk_attributes_match_stat_and_statx_without_claiming_a_birth_time() {
     let a = nanami_uapi::vfs::StatAttributes {
         inode: 42, block_size: 1024, uid: 0x12345678, gid: 0x98765432,
@@ -106,7 +122,7 @@ fn disk_attributes_match_stat_and_statx_without_claiming_a_birth_time() {
     let mut arm = [0xcc; arm::STAT_SIZE + 1];
     let mode = 0o100644;
     unsafe {
-        production::write_statx_buffer(sx.as_mut_ptr() as Word, 42, 8193, mode, 1, Some(a));
+        production::write_statx_buffer(sx.as_mut_ptr() as Word, 42, 8193, mode, 1, (0, 0), Some(a));
         x86::write_stat_buffer(amd.as_mut_ptr() as Word, 42, 8193, mode, 0, 1);
         arm::write_stat_buffer(arm.as_mut_ptr() as Word, 42, 8193, mode, 0, 1);
         production::write_stat_attributes(amd.as_mut_ptr() as Word, x86::STAT_UID_OFFSET, a);

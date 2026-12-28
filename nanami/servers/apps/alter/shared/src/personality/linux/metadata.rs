@@ -617,12 +617,13 @@ pub(super) fn write_linux_statx(
     stat: (Word, Word, Word, Word, Word),
     attributes: Option<StatAttributes>,
 ) -> Result<(), i32> {
-    let (inode, size, kind, _major, _minor) = stat;
+    let (inode, size, kind, major, minor) = stat;
     let (inode, mode, links_count) = super::stat::unpack_inode_metadata(inode, linux_mode_for_kind(kind));
     let mut bytes = [0; LINUX_STATX_SIZE];
     unsafe {
         super::stat::write_statx_buffer(
-            bytes.as_mut_ptr() as Word, inode, size, mode, links_count, visible_owners(runtime, pid, attributes),
+            bytes.as_mut_ptr() as Word, inode, size, mode, links_count, (major, minor),
+            visible_owners(runtime, pid, attributes),
         );
     }
     copyout_owned(runtime, pid, user_ptr, &bytes)

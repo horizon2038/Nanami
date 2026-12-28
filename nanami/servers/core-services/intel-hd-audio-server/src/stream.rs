@@ -32,6 +32,8 @@ pub struct Stream<R> {
     played: usize,
     last_position: usize,
     last_clock: u32,
+    codec_id: u32,
+    drain_silence: usize,
 }
 
 impl<R: Registers> Stream<R> {
@@ -42,6 +44,7 @@ impl<R: Registers> Stream<R> {
         controller: Controller<R>,
         local: usize,
         physical: usize,
+        codec_id: u32,
     ) -> Result<Self, RequestError> {
         controller.validate_dma(physical, DMA_BYTES)?;
         if local == 0 || (local | physical) & 4095 != 0 || local.checked_add(DMA_BYTES).is_none() {
@@ -66,6 +69,8 @@ impl<R: Registers> Stream<R> {
             played: 0,
             last_position: 0,
             last_clock: 0,
+            codec_id,
+            drain_silence: 0,
         })
     }
 
@@ -107,6 +112,7 @@ impl<R: Registers> PlaybackDevice for Stream<R> {
         self.written = 0;
         self.played = 0;
         self.last_position = 0;
+        self.drain_silence = 0;
         self.state = audio::READY;
         Ok(())
     }
@@ -129,6 +135,12 @@ impl<R: Registers> PlaybackDevice for Stream<R> {
             self.start()?;
         }
         if self.state == audio::PLAYING {
+            // QEMU's timer-driven codec discards its internal 8192-byte
+            // output FIFO on stop. Let DMA run into the silent half of the
+            // ring for one FIFO after LPIB passes the last client frame.
+            if self.codec_id >> 16 == 0x1af4 {
+                self.drain_silence = 8192 / PCM.frame_bytes();
+            }
             self.state = audio::DRAINING;
         }
         Ok(())
@@ -174,7 +186,7 @@ impl<R: Registers> PlaybackDevice for Stream<R> {
         let elapsed = clock.wrapping_sub(self.last_clock);
         let frames = (current + FRAMES - self.last_position) % FRAMES;
         let remaining = self.written - self.played;
-        if elapsed >= LAP_TICKS || frames >= remaining {
+        if elapsed >= LAP_TICKS || frames >= remaining + self.drain_silence {
             let drained = self.state == audio::DRAINING;
             self.stop()?;
             self.played = self.written;
@@ -184,12 +196,14 @@ impl<R: Registers> PlaybackDevice for Stream<R> {
             return Ok(());
         }
         if frames != 0 {
-            for index in self.played..self.played + frames {
+            let consumed = frames.min(remaining);
+            self.drain_silence -= frames - consumed;
+            for index in self.played..self.played + consumed {
                 unsafe {
                     ptr::write_volatile(self.frame(index), 0);
                 }
             }
-            self.played += frames;
+            self.played += consumed;
             self.last_position = current;
             self.last_clock = clock;
         }

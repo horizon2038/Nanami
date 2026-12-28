@@ -381,6 +381,9 @@ impl Pcm {
         s.refresh()?;
         let pending = match s.state {
             SETUP if drain => return Ok((LINUX_POLLOUT, None)),
+            // The provider may still be draining after the playback
+            // counter reaches the last frame submitted by the application.
+            DRAINING if s.delay() == 0 => return Ok((0, Some(4_000_000))),
             DRAINING => s.delay(),
             RUNNING | PREPARED if s.available() >= s.avail_min => {
                 return Ok((LINUX_POLLOUT | LINUX_POLLWRNORM, None))

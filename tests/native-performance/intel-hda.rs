@@ -195,8 +195,15 @@ struct Dma([u32; stream::DMA_BYTES / 4]);
 
 fn device(bank: &Bank, dma: &mut Dma) -> stream::Stream<Bank> {
     let (driver, _) = Controller::reset(bank.clone()).unwrap();
-    let mut stream =
-        unsafe { stream::Stream::new(driver, dma.0.as_mut_ptr() as usize, 0x1_1234_0000).unwrap() };
+    let mut stream = unsafe {
+        stream::Stream::new(
+            driver,
+            dma.0.as_mut_ptr() as usize,
+            0x1_1234_0000,
+            0x10ec_0295,
+        )
+        .unwrap()
+    };
     stream.prepare(stream::PCM).unwrap();
     stream
 }
@@ -251,6 +258,51 @@ fn descriptors_stay_outside_the_data_ring_and_silence_follows_the_drain() {
     assert_eq!(bank.read32(OUTPUT) & 2, 0);
     playback.prepare(stream::PCM).unwrap();
     assert!(dma.0[1024..].iter().all(|&x| x == 0));
+}
+
+#[test]
+fn emulated_codec_drains_its_fifo_without_reporting_silence_as_played() {
+    let mut bank = Bank::card();
+    let mut dma = Dma([0; stream::DMA_BYTES / 4]);
+    let (controller, _) = Controller::reset(bank.clone()).unwrap();
+    let mut playback = unsafe {
+        stream::Stream::new(
+            controller,
+            dma.0.as_mut_ptr() as usize,
+            0x100_0000,
+            0x1af4_0012,
+        )
+        .unwrap()
+    };
+    let samples = [31u32; 129];
+    for drain in [true, false] {
+        bank.tick(0);
+        playback.prepare(stream::PCM).unwrap();
+        assert_eq!(
+            unsafe { playback.write(samples.as_ptr() as usize, samples.len()) },
+            Ok(129)
+        );
+        if !drain {
+            playback.start().unwrap();
+            bank.tick(132);
+            playback.advance(0).unwrap();
+            assert_eq!(playback.status(), (129, audio::XRUN));
+            continue;
+        }
+        playback.drain().unwrap();
+        for pos in [122, 132, 257, 129 + 2047] {
+            bank.tick(pos);
+            playback.advance(0).unwrap();
+            assert_eq!(playback.status(), (pos.min(129), audio::DRAINING));
+            assert_ne!(bank.read32(OUTPUT) & 2, 0);
+            playback.drain().unwrap();
+        }
+        assert!(dma.0[1024..].iter().all(|&x| x == 0));
+        bank.tick(129 + 2048);
+        playback.advance(0).unwrap();
+        assert_eq!(playback.status(), (129, audio::STOPPED));
+        assert_eq!(bank.read32(OUTPUT) & 2, 0);
+    }
 }
 
 #[test]

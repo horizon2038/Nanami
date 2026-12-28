@@ -70,7 +70,11 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     retain_dma()
 }
 
-fn probe(port: Word, timer: Word, device: pci::Device) -> Result<Controller<Mmio>, RequestError> {
+fn probe(
+    port: Word,
+    timer: Word,
+    device: pci::Device,
+) -> Result<(Controller<Mmio>, u32), RequestError> {
     let address = device.address;
     pci::power_up(port, address, |ms| {
         timer::timer_service_sleep_milliseconds(timer, ms)
@@ -95,7 +99,7 @@ fn probe(port: Word, timer: Word, device: pci::Device) -> Result<Controller<Mmio
         output.pin,
         output.dac
     );
-    Ok(controller)
+    Ok((controller, output.vendor))
 }
 
 fn run(
@@ -103,9 +107,10 @@ fn run(
     timer: Word,
     device: pci::Device,
     controller: Controller<Mmio>,
+    codec_id: u32,
 ) -> Result<(), RequestError> {
     let (physical, local) = nanami_runtime::request_dma(stream::DMA_BYTES)?;
-    let mut stream = unsafe { stream::Stream::new(controller, local, physical)? };
+    let mut stream = unsafe { stream::Stream::new(controller, local, physical, codec_id)? };
     stream.prepare(stream::PCM)?;
     stream.stop()?;
     let command = pci::read(port, device.address, 4, 2)?;
@@ -125,8 +130,8 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
             continue;
         }
         match probe(port, timer, device) {
-            Ok(controller) => {
-                if let Err(e) = run(port, timer, device, controller) {
+            Ok((controller, codec_id)) => {
+                if let Err(e) = run(port, timer, device, controller, codec_id) {
                     nanami_runtime::println!("[intel-hda] stopped: {}; retaining DMA", e);
                 }
                 retain_dma();

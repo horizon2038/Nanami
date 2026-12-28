@@ -262,6 +262,33 @@ fn virtio_net_follows_the_network_service_without_moving_other_drivers() {
 }
 
 #[test]
+fn hpet_follows_alter_without_changing_irq_priority_or_periodic_fallback() {
+    let boot = include_str!("../../nanami/servers/boot-list");
+    let service = include_str!("../../nanami/servers/system-list")
+        .lines()
+        .find(|s| s.starts_with("alter-linux "))
+        .unwrap();
+    let class = ComponentSpec::parse(service).unwrap().unwrap().priority;
+    let moved = boot.replace("@placement 21 0", "@placement 21 2");
+    for (config, cores, expected) in [(boot, 4, 0), (&moved, 4, 2), (&moved, 2, 1), (&moved, 1, 0)]
+    {
+        let rules = ProcessPolicies::parse(config, cores).unwrap();
+        let timer = rules.for_image("./bin/hpet-server");
+        assert_eq!(timer.priority(None).unwrap(), 30);
+        assert_eq!(timer.placement_class(30), class);
+        assert_eq!(timer.affinity, None);
+        let mut slots = 0;
+        let cpu = rules.select_affinity(timer.placement_class(30), timer.affinity, || {
+            slots += 1;
+            cores - 1
+        });
+        assert_eq!((cpu, slots), (expected, 1));
+        let fallback = rules.for_image("./bin/timer-server");
+        assert_eq!(fallback.placement_class(30), 30);
+    }
+}
+
+#[test]
 fn storage_follows_the_broker_preference_without_moving_the_rtc() {
     let config = include_str!("../../nanami/servers/boot-list")
         .replace("@placement 21 0", "@placement 21 1");

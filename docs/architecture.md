@@ -538,6 +538,7 @@ The x86_64 boot list sets two priority-class placement preferences.
 @placement 21 0
 @placement 22 0
 @process ./bin/ext2-server placement=21
+@process ./bin/hpet-server priority=30 placement=21
 ```
 
 CPU 0 hosts the primary Alpha, which handles requests outside the
@@ -550,8 +551,14 @@ Linux guests at priority 4, rendering and disk drivers keep their existing
 placement rules. Requests from a guest running on another CPU still cross
 cores, and competing for CPU 0 may cost more on other workloads.
 
-The x86 boot list gives ext2 the CPU preference of its POSIX and Alter
-clients. The trusted image option `placement=N` selects the CPU rule
+The x86 boot list gives ext2 and HPET the CPU preference of their POSIX
+and Alter clients. Alter makes a synchronous call to HPET whenever its
+earliest alarm changes. Keeping that call local avoids a cross-core
+round trip on the path that arms sleeps, futex waits and audio playback.
+HPET still runs at priority 30. The periodic timer fallback keeps its
+automatic placement.
+
+The trusted image option `placement=N` selects the CPU rule
 for class N at spawn time. It leaves the PCB priority, fork policy and
 service permissions unchanged. With class 21 on CPU 1, ext2 starts on
 CPU 1 at priority 22 while the RTC service still uses class 22.

@@ -25,7 +25,8 @@
 @process ./bin/virtio-net priority=23 placement=22
 @process ./bin/intel-net priority=23
 @process ./bin/intel-hd-audio-server priority=23
-@process ./bin/hpet-server priority=30
+# Alter reprograms the next HPET alarm synchronously.
+@process ./bin/hpet-server priority=30 placement=21
 @process ./bin/timer-server priority=30
 # Firmware SMI_CMD access belongs on the boot processor.
 @process ./bin/acpi-server priority=28 affinity=0

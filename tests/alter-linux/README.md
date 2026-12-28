@@ -2146,6 +2146,54 @@ title and samples the visible colors of tiles 3 and 4, then sends
 `GET /workers/done` and a clean browser exit. Before the extended task
 table, Chromium could report `pthread_create` failures on this page.
 
+### Two browsers on one desktop
+
+Use the same server, observer and UID 1000 desktop. Arrange for the
+following commands to run in the same shell without a terminal in front
+of either browser. Wait until Chromium's title contains
+`Nanami-Interactive-Ready` before launching Surf. Keep Surf in front.
+After Surf closes, Chromium must be visible again.
+
+```sh
+server=http://10.0.2.2:18086
+chromium "$server/latency" &
+chrome=$!
+```
+
+```sh
+surf "$server/latency" &
+web=$!
+./chromium-interactive --surf-address && wait "$web" &&
+    ./chromium-interactive && wait "$chrome"
+```
+
+After the observer reports the initial Surf paint, press Ctrl+G and
+enter `http://10.0.2.2:18086/latency/second`. Require both pass markers,
+two requests to the second page and exit status 0 from both processes.
+
+In a fresh desktop, repeat the two launches with `/workers` in place
+of `/latency`. Start Surf as soon as the Chromium window shows the
+worker page. Wait for both titles to report `Workers complete`.
+Use the following checks in place of the last two lines. No typing in
+the browser is needed.
+
+```sh
+./chromium-interactive --workers surf && wait "$web" &&
+    ./chromium-interactive --workers Chromium && wait "$chrome"
+```
+
+Check two `/workers/done` requests, two `WORKERS-X11-PASS` results and
+two clean exits. Each page starts 36 workers and renders 32 images.
+The windows must overlap in lifetime. The phases where the workers
+compute can occur at different times.
+
+Also try starting Surf first. In this case observe and close Chromium
+first, wait for it to exit and then observe Surf. With `/latency`, send
+the Ctrl+G sequence only after the observer reports Surf's first paint.
+
+See the [memory measurements](../native-performance/browser-workers.md#two-browser-windows-in-4-gib)
+for both startup orders on a 4 GiB guest.
+
 ## One and four Web Workers
 
 Start `python3 tests/alter-linux/serve-surf-performance.py` on the host.

@@ -119,3 +119,36 @@ This samples the workers while they are idle. It cannot establish how
 much CPU time each received or where each worker ran during every
 iteration. The [native pool test](syscall-latency.md#parallel-computation-after-a-syscall-burst)
 samples the APIC ID inside the worker.
+
+## Two browser windows in 4 GiB
+
+Run [both browsers](../alter-linux/README.md#two-browsers-on-one-desktop)
+in the same Xfce session, with the versions above, four KVM vCPUs and
+4 GiB guest RAM. Each run starts in a fresh desktop, in isolated mode.
+There is one run per combination here. The test did not pin vCPUs.
+
+The table shows `MemFree` from `/proc/meminfo`, converted to MiB. Sample
+after both X11 titles match `Nanami-Interactive-Ready` for `/latency`
+or `Workers complete` for `/workers`, before either window closes. These
+are snapshots. Peak usage and the order of individual allocations vary.
+Both browsers stay open but their worker groups can run at different times.
+
+| First browser | Device | /latency before | /latency after | /workers before | /workers after |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Chromium | Venus | 627.4 | 1,140.9 | Fork failed | 518.9 |
+| Chromium | VirtIO | 669.3 | 1,156.7 | Web process exited | 567.8 |
+| Surf | Venus | — | 876.8 | — | 493.7 |
+| Surf | VirtIO | — | 919.4 | — | 530.0 |
+
+Both images already included `24466070`, which lets one large executable
+coexist with the normal library cache when there is enough RAM.
+`ade494f5` reduced the management memory for sealed threads sharing a VM.
+The Alter binary was identical. Before this change, the Chromium fork on
+Venus reported zero free pages and the VirtIO run sampled 1,036 KiB free
+just before the WebKit process crashed. The reverse order was tested only
+after the change.
+
+All eight runs after the change verified both windows’ pixels and two
+clean exits. For the navigation page the server recorded two requests to
+`/latency/second`. For the worker page each browser returned 36 replies
+and rendered 32 images. The server recorded two `/workers/done` requests.

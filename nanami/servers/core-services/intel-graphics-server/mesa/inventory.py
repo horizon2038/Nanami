@@ -28,6 +28,11 @@ def adapt(name, text, body, once):
    return false;""")
     if name == FUSES:
         return text + (HERE / "topology.inc").read_text()
+    if name == HW:
+        # The private inventory supplies the capped BO pool, not physical RAM.
+        # Keep a quarter for internal objects, including the command streams.
+        text = body(text, "anv_restrict_sys_heap_size",
+                    "return (kmd_reported_sram / 4 * 3) & ~UINT64_C(4095);")
     if name in (INSTANCE, BDW):
         text = once(text, "VkResult anv_CreateInstance(", """static VkResult
 nn_enumerate(struct vk_instance *instance)
@@ -101,6 +106,15 @@ VkResult anv_CreateInstance(""")
         text = body(text, prefix + "device_check_status",
                     'return nn_physical() ? VK_SUCCESS : vk_device_set_lost(vk_device, "RCS lost");')
     if name in (DEVICE, BDW):
+        # A heap rejection never reaches the buffer allocator in the server.
+        text = once(text, """   if (mem_heap_used + aligned_alloc_size > mem_heap->size)
+      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);""",
+                    r"""   if (mem_heap_used + aligned_alloc_size > mem_heap->size) {
+      fprintf(stderr, "[intel-graphics] Vulkan heap full bytes=%" PRIu64
+              " used=%" PRIu64 " limit=%" PRIu64 "\n",
+              aligned_alloc_size, mem_heap_used, mem_heap->size);
+      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   }""")
         text = splice(text, "   device->fd = open(physical_device->path,", "\n   }\n\n",
                       "   device->fd = -1;\n   if (!nn_physical()) {\n"
                       "      result = VK_ERROR_DEVICE_LOST;\n      goto fail_device;")

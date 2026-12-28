@@ -547,11 +547,12 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
                     print(f"PASS Debian Honoka tiles={tiles - before[0]} pixels={pixels - before[1]}", flush=True)
 
         def check_memory_retry(text):
+            webkit = text.find("Observer allocated 42840132 bytes with three FHD targets")
             resized = text.find("Observer resized three images from 1280x720 to 1920x1080 and back")
             oom = re.search(r"Observer device OOM after [1-4] allocations of ([1-9]\d*) bytes", text)
             bound = re.search(r"Observer bound image with 1921024 bytes after device OOM", text)
-            if not oom or not bound or not 0 <= resized < oom.start() or oom.end() > bound.start():
-                raise RuntimeError("Expected image resize, device exhaustion and a new image bind in order")
+            if not oom or not bound or not 0 <= webkit < resized < oom.start() or oom.end() > bound.start():
+                raise RuntimeError("Expected the WebKit allocation, resize, device exhaustion and image bind in order")
 
             def pair(size, report):
                 rejected = list(re.finditer(

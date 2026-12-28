@@ -82,7 +82,7 @@ static VkImage linear_target(uint32_t width, uint32_t height) {
 
 // Start small before the pressure test leaves any large idle allocations.
 // Retire all three images at each size before requesting the next set.
-static void resize_targets(void) {
+static void resize_targets(uint32_t type) {
     for (unsigned i = 0; i <= 16; ++i) {
         unsigned step = i <= 8 ? 16 + i : 32 - i;
         VkImage images[3];
@@ -93,6 +93,19 @@ static void resize_targets(void) {
             vkGetImageMemoryRequirements(device, images[j], &req);
             storage[j] = allocate(req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
             VK(vkBindImageMemory(device, images[j], storage[j], 0));
+        }
+        if (i == 8) {
+            // WebKitWebProcess request seen on UHD 630. With three live
+            // FHD targets the total crosses 64 MiB in the 128 MiB pool.
+            VkDeviceMemory webkit;
+            VkMemoryAllocateInfo info = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                .allocationSize = 42840132, .memoryTypeIndex = type,
+            };
+            VK(vkAllocateMemory(device, &info, NULL, &webkit));
+            printf("Observer allocated %" PRIu64 " bytes with three FHD targets\n",
+                   info.allocationSize);
+            vkFreeMemory(device, webkit, NULL);
         }
         for (unsigned j = 0; j < 3; ++j) {
             vkDestroyImage(device, images[j], NULL);
@@ -151,7 +164,7 @@ static void allocation_pressure(void) {
         fprintf(stderr, "Expected a bounded observer heap, got %" PRIu64 " bytes\n", heap);
         exit(EXIT_FAILURE);
     }
-    resize_targets();
+    resize_targets(type);
     VkMemoryAllocateInfo info = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .allocationSize = heap / 4, .memoryTypeIndex = type,

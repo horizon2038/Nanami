@@ -79,6 +79,25 @@ Render page tables can cover 1 GiB of densely mapped buffers. The old
 layouts still have a finite quota. The memory snapshot at startup
 cannot guarantee that every later allocation will succeed.
 
+### Heap accounting on UHD 630
+
+In the v0.13.0 Coffee Lake trace the server assigned 784,883,712 bytes
+to the pool. The private ANV inventory supplied that limit as system
+memory. Mesa applied its small-system policy again, leaving a
+392,441,856-byte Vulkan heap. WebKitWebProcess received device OOM
+for 42,840,132 bytes and the page-rounded 42,844,160 bytes, with no
+corresponding BO allocation error. That trace did not include heap
+usage at the point of failure.
+
+The private ANV adapter now exposes three quarters of the capped
+pool, rounded down to a page (588,660,736 bytes for this trace).
+The rest provides room for internal buffers. All contexts and driver
+allocations still draw from the same pool. The HasVK heap policy is
+unchanged. On both drivers, `Vulkan heap full` reports the aligned
+request, usage and limit when a request exceeds the remaining heap.
+Compare that line with `BO allocation failed` to distinguish this check
+from exhaustion or fragmentation in the shared allocator.
+
 ## Regression checks with synchronous allocations
 
 At 1920×1080 in F11 fullscreen, check both pages on one and four vCPUs
@@ -121,6 +140,12 @@ caps the resident Intel pool at 128 MiB and runs
 `vk-check venus-intel future --pressure`. Before applying pressure it
 creates and binds three linear BGRA images at each of 17 sizes, from
 1280×720 to 1920×1080 and back, releasing each set before the next.
+At 1920×1080 it also requests 42,840,132 bytes while all three images
+are bound. Together they exceed 64 MiB, the previous ANV heap limit
+on this observer. It frees the extra allocation before shrinking.
+This combines a recorded request size with a controlled workload.
+The original trace did not identify the other live allocations.
+
 Both ANV and HasVK previously ran out of space at 1840×1035 on four
 KVM vCPUs. The 7,618,560-byte buffer failed twice even though ANV had
 only 4,221 live pages and HasVK had 4,251. Almost all the budget was

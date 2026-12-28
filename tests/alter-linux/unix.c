@@ -156,10 +156,12 @@ int test_main(void) {
   struct Address named;
   address(&named, "/tmp/wayland-test");
   long server = sc(41, 1, 1, 0);
+  long old_mask = sc(95, 0027, 0, 0);
   if (server < 0 || sc(49, server, &named, 3 + length(named.path)) != 0 ||
       sc(50, server, 2, 0) != 0) {
     return 10;
   }
+  sc(95, old_mask, 0, 0);
   int available;
   if (sc(16, server, 0x541b, &available) != -22) {
     return 42;
@@ -168,6 +170,10 @@ int test_main(void) {
   if (sc(4, named.path, stat, 0) != 0 ||
       (*(unsigned *)(stat + 24) & 0170000) != 0140000) {
     return 11;
+  }
+  if ((*(unsigned *)(stat + 24) & 0777) != 0750 ||
+      *(unsigned *)(stat + 28) != (unsigned)sc(107, 0, 0, 0)) {
+    return 43;
   }
   long client = sc(41, 1, 1, 0);
   if (client < 0 || sc(42, client, &named, 3 + length(named.path)) != 0) {

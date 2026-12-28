@@ -593,6 +593,41 @@ fn readonly_status_stays_with_the_posix_description() {
 }
 
 #[test]
+fn socket_creation_preflights_pin_capacity_and_returns_the_inode() {
+    for (mode, full) in [(0o750usize, false), (0o750, true), (0o1750, false), (1 << 12, false)] {
+        let mut f = Fixture::new();
+        f.runtime.sessions[0].euid = 70_001;
+        f.runtime.sessions[0].egid = 70_002;
+        if full {
+            f.runtime.open_files.resize(MAX_OPEN_FILES, OpenFile::EMPTY);
+            for file in &mut f.runtime.open_files { file.active = true; }
+        }
+        let req = PathRequest { operation: VFS_PATH_CREATE_SOCKET, flags: 0, output_bytes: 0, ..f.request() };
+        f.set_request(req);
+        f.client[req.target_offset..req.target_offset + req.target_bytes].copy_from_slice(&mode.to_le_bytes());
+        BACKEND.with_borrow_mut(|b| b.kind = 71_234);
+        let result = f.handle(16);
+        if full || mode > 0o777 {
+            assert_eq!(result.0, VFS_PATH_RESPONSE_ERROR);
+            assert_eq!(result.1, if full { VFS_PATH_ERROR_FD_LIMIT } else { VFS_PATH_ERROR_INVALID });
+            BACKEND.with_borrow(|b| assert!(b.requests.is_empty()));
+            continue;
+        }
+        assert_eq!(result, (OS_RESPONSE_OK, 3, 71_234));
+        let file = f.runtime.open_files[f.runtime.sessions[0].fds[3].open_file];
+        assert_eq!(file.vfs_handle, 7);
+        assert_eq!(file.status_flags, 0);
+        BACKEND.with_borrow(|b| {
+            assert_eq!(b.requests.len(), 1);
+            assert_eq!(b.requests[0].flags, VFS_PATH_WITH_CREDENTIALS);
+            let offset = PathCredentials::offset(0, f.backend.len()).unwrap();
+            let ids = unsafe { ((b.shm + offset) as *const PathCredentials).read_unaligned() };
+            assert_eq!(ids, PathCredentials { uid: 70_001, gid: 70_002 });
+        });
+    }
+}
+
+#[test]
 fn mutable_open_preflights_the_proxy_and_owns_the_new_description() {
     for (operation, flags) in [(VFS_PATH_CREATE_FILE, 0),
         (VFS_PATH_OPEN_RDWR, VFS_PATH_ALLOW_MISSING | VFS_PATH_TRUNCATE),

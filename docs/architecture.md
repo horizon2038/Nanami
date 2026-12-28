@@ -1273,17 +1273,18 @@ Passed descriptors retain open descriptions until delivery or queue disposal;
 tracing from guest FDs and listener accept queues collects ancillary reference
 cycles without making connected peers strong references.
 
-Pathname sockets are real ext2 `S_IFSOCK` inodes, not regular-file markers.
-`VFS_REQUEST_CREATE` accepts an optional fourth request word (`arg2`) containing
-`VFS_FILE_TYPE_SOCKET` (3); zero/omission retains ordinary-file creation.
-VFS stat/readdir return that type, and POSIX translates it to
-`POSIX_FILE_TYPE_SOCKET` (5). `POSIX_REQUEST_CREATE_SOCKET_NODE` (`0xa13b`)
-accepts shared-memory path offset/length and returns `(status, inode, pin_fd)`.
-The caller must keep the pin FD open until the bound endpoint is reclaimed.
+Pathname sockets are ext2 `S_IFSOCK` inodes. Linux bind uses
+`POSIX_REQUEST_OPEN_ROOTED` with `VFS_PATH_CREATE_SOCKET` (20). The filesystem
+checks the guest's access to the parent, creates the node with the supplied
+credentials and masked mode, and pins the new inode in the same request.
+The reply contains the pin FD and inode number. The endpoint owns this FD.
+VFS stat/readdir report `VFS_FILE_TYPE_SOCKET` (3), which POSIX translates to
+`POSIX_FILE_TYPE_SOCKET` (5). The legacy native `POSIX_REQUEST_CREATE_SOCKET_NODE`
+(`0xa13b`) retains its original reply order `(status, inode, pin_fd)`.
 Ext2 defers freeing an unlinked socket inode until the final handle closes,
 preserving identity across unlink/rebind, rename and hardlinks. Socket closes
 during a storage freeze defer reclamation until thaw without dirtying frozen
-storage. The pin is an internal POSIX handle, not a guest-visible descriptor.
+storage. The pin stays private to the supervisor.
 
 Abstract names use their exact byte length and the prepared execution context's
 namespace; pathname resolution follows the guest root/cwd. No native UNIX socket

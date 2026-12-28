@@ -294,12 +294,16 @@ on the existing readiness mechanism; nonblocking calls return `EAGAIN`.
 Poll/select and epoll observe input, output, half-close and hangup. Unix streams
 also support `EPOLLET`, including data queued before accept/registration and
 new data appended to an already-readable queue.
+`FIONREAD` (`SIOCINQ`) returns the unread byte count for streams and
+sequenced packets, or the size of the next datagram. Listeners return
+`EINVAL`. Chromium uses this query to synchronize Web Audio buffers.
 
 Local transport is owned by the Alter instance, with no `net-server` round trip.
 Forked and independently launched guests managed by that instance can connect.
 Abstract names are scoped to the prepared execution context (ordinary guests
-share the default context). Pathnames use the guest's cwd/root translation and
-real ext2 socket inodes: stat reports `S_IFSOCK`, readdir reports `DT_SOCK`,
+share the default context). Pathname binds honor the guest's root, filesystem
+credentials and umask. A regular user can rename or unlink their own socket
+in a sticky directory. Stat reports `S_IFSOCK`, readdir reports `DT_SOCK`,
 rename/hardlink preserve identity, and unlink does not invalidate established
 connections. A hidden native FD pins a bound inode until the endpoint is freed,
 preventing inode reuse from reconnecting a new pathname to the wrong listener.

@@ -139,7 +139,7 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
         if credentials.uid != 0 && !matches!(request.operation,
             VFS_PATH_RESOLVE | VFS_PATH_OPEN_READONLY | VFS_PATH_READLINK | VFS_PATH_STAT
             | VFS_PATH_MKDIR | VFS_PATH_CREATE_FILE | VFS_PATH_OPEN_RDWR | VFS_PATH_OPEN_WRONLY
-            | VFS_PATH_OPEN_RDONLY | VFS_PATH_OPEN_EXECUTABLE | VFS_PATH_SYMLINK
+            | VFS_PATH_OPEN_RDONLY | VFS_PATH_OPEN_EXECUTABLE | VFS_PATH_SYMLINK | VFS_PATH_CREATE_SOCKET
             | VFS_PATH_UNLINK | VFS_PATH_RMDIR | VFS_PATH_RENAME | VFS_PATH_RENAME_NOREPLACE | VFS_PATH_LINK
             | VFS_PATH_CHMOD | VFS_PATH_CHOWN | VFS_PATH_HANDLE_NAME)
         {
@@ -148,7 +148,7 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
         let access = PathCreate::existing_access(request.operation, request.flags);
         let truncate = access.is_some() && request.flags & VFS_PATH_TRUNCATE != 0;
         let image_stat = PathImageStat::requested(&request);
-        let creation = if access.is_some() || matches!(request.operation, VFS_PATH_MKDIR | VFS_PATH_CREATE_FILE) {
+        let creation = if request.operation == VFS_PATH_MKDIR || PathCreate::opens_file(request.operation) {
             if request.output_bytes != 0 && (!image_stat || request.output_offset
                 .checked_add(request.output_bytes).is_none_or(|end| end > session.shm_size))
             {
@@ -297,13 +297,22 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
                 // Reserve capacity before creation. No other dispatch may
                 // allocate this slot while the child is being published.
                 if !directory && vacant_handle(runtime).is_none() { return Err(Error::NoSpace); }
+                let file_type = match request.operation {
+                    VFS_PATH_MKDIR => EXT2_S_IFDIR,
+                    VFS_PATH_CREATE_SOCKET => EXT2_S_IFSOCK,
+                    _ => EXT2_S_IFREG,
+                };
                 let (number, inode) = create_node_as(
                     runtime, resolved.parent, resolved.name.as_ptr(), resolved.name.len(),
-                    if directory { EXT2_S_IFDIR } else { EXT2_S_IFREG }, mode, owner,
+                    file_type, mode, owner,
                 ).map_err(|_| Error::Io)?;
                 if directory { return Ok((0, 0)); }
                 let handle = alloc_handle(runtime, message.identifier, number, inode)
                     .ok_or(Error::Io)?;
+                if file_type == EXT2_S_IFSOCK {
+                    // bind pins the node but does not open it for content I/O.
+                    return Ok((handle, number as Word));
+                }
                 super::watch::opened(runtime, handle, resolved.parent, &resolved.name, options.writable);
                 return Ok((handle, VFS_FILE_TYPE_REGULAR));
             }

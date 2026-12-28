@@ -98,8 +98,9 @@ pub const POSIX_REQUEST_PREAD_VERSIONED: Word = 0xa144;
 /// detail0 carries the ordinary status. Distinguishes real errors from an old
 /// service rejecting the new request with OS_RESPONSE_INVALID_ARGUMENT.
 pub const POSIX_READ_DIR_BIASED_ERROR: Word = 0xa143_0001;
-/// Rooted read-only open. Separate from PATH so older proxies cannot forward
-/// an operation whose returned VFS handle they do not know how to own/translate.
+/// Rooted open or create. POSIX owns the returned VFS handle and gives the
+/// caller a descriptor. CREATE_SOCKET returns the pin FD and inode number.
+/// The separate request prevents older proxies from forwarding unknown opens.
 /// The target word of VFS_PATH_OPEN_READONLY may carry POSIX_O_DIRECTORY
 /// and these status flags. Only the directory requirement reaches VFS.
 pub const POSIX_REQUEST_OPEN_ROOTED: Word = 0xa142;

@@ -247,8 +247,13 @@ pub(crate) fn handle(runtime: &mut Runtime, message: ServiceRequest) -> (Word, W
         }
     } else { vfs_path_request(runtime.vfs_port, 0) };
     match result {
-        Ok((handle, kind)) if file_open => {
-            if handle == VFS_PATH_OPEN_NONE || kind != VFS_FILE_TYPE_REGULAR {
+        Ok((handle, detail)) if file_open => {
+            let valid = if original.operation == VFS_PATH_CREATE_SOCKET {
+                detail != 0 && detail <= u32::MAX as Word
+            } else {
+                detail == VFS_FILE_TYPE_REGULAR
+            };
+            if handle == VFS_PATH_OPEN_NONE || !valid {
                 if handle != VFS_PATH_OPEN_NONE {
                     let _ = vfs_close(runtime.vfs_port, handle);
                 }
@@ -267,7 +272,7 @@ pub(crate) fn handle(runtime: &mut Runtime, message: ServiceRequest) -> (Word, W
             let (status, fd, _) = alloc_open_file_and_fd(
                 runtime, index, FdKind::Regular, handle, file_status,
             );
-            (status, fd, kind)
+            (status, fd, detail)
         }
         Ok((mut detail0, wire_type)) => {
             let cursor = cursor_open && wire_type & VFS_OPEN_CURSOR_TYPE_FLAG != 0;

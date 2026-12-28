@@ -225,6 +225,9 @@ mod vfs {
             }
             if PathCreate::opens_file(request.operation) {
                 assert!(!direct);
+                if request.operation == VFS_PATH_CREATE_SOCKET {
+                    return Ok((21, 71_234));
+                }
                 return Ok((21, VFS_FILE_TYPE_REGULAR));
             }
             if !matches!(request.operation, VFS_PATH_RESOLVE | VFS_PATH_READLINK | VFS_PATH_OPEN_READONLY) {
@@ -1899,6 +1902,39 @@ fn rootfs_hosts_and_resolver_configuration_take_precedence_over_defaults() {
         assert_eq!(opening::sys_open(&mut runtime, 1, path.as_ptr() as Word, 0, 0), Ok(3));
         let fused = option_env!("NANAMI_ROOTED_READONLY_OPEN") != Some("0");
         assert_eq!(runtime.allocated[0].posix_fd, if fused { 7 } else { 21 });
+    }
+}
+
+#[test]
+fn socket_bind_preserves_the_guest_owner_mode_and_pinned_inode() {
+    for (error, expected) in [
+        (None, Ok((71_234, 21))),
+        (Some(VFS_PATH_ERROR_EXISTS), Err(EEXIST)),
+        (Some(VFS_PATH_ERROR_ACCESS), Err(EACCES)),
+        (Some(VFS_PATH_ERROR_FD_LIMIT), Err(EMFILE)),
+    ] {
+        let mut r = Runtime::new();
+        let ids = PathCredentials { uid: 70_001, gid: 70_002 };
+        r.process.rootfs.credentials = ids;
+        PROVIDER.with_borrow_mut(|p| {
+            p.path = b"/tmp/socket".to_vec();
+            p.error = error;
+            p.error_operation = Some(VFS_PATH_CREATE_SOCKET);
+        });
+        let len = r.path(b"/tmp/socket");
+        assert_eq!(namespace::bind_socket(&mut r, 1, len, (1 << 16) | 0o750), expected);
+        PROVIDER.with_borrow(|p| {
+            assert_eq!(p.requests.len(), 2);
+            assert_eq!(p.requests[0].flags & VFS_PATH_FOLLOW_FINAL, 0);
+            let request = p.requests[1];
+            assert_eq!(request.operation, VFS_PATH_CREATE_SOCKET);
+            assert_eq!(request.flags, VFS_PATH_WITH_CREDENTIALS);
+            assert_eq!(p.inputs[1], b"/tmp/socket");
+            assert_eq!(&p.captured_target[..p.captured_target_len], &0o750usize.to_le_bytes());
+            let offset = PathCredentials::offset(0xc000, request.root_offset).unwrap();
+            let supplied = unsafe { ((p.shm + offset) as *const PathCredentials).read_unaligned() };
+            assert_eq!(supplied, ids);
+        });
     }
 }
 

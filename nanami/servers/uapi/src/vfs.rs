@@ -250,6 +250,10 @@ pub const VFS_PATH_OPEN_RDONLY: Word = 18;
 /// execute permission on the inode that supplies the bytes. The resulting
 /// read-only description is private to the loader, never a guest read fd.
 pub const VFS_PATH_OPEN_EXECUTABLE: Word = 19;
+/// Exclusively create a UNIX socket node under the caller's root and pin
+/// its identity until close. The reply words are the pin handle and the
+/// new inode number. Only the nine permission bits are accepted.
+pub const VFS_PATH_CREATE_SOCKET: Word = 20;
 pub const VFS_PATH_TRUNCATE: Word = 32;
 pub const VFS_PATH_OPEN_NONE: Word = Word::MAX;
 
@@ -277,7 +281,8 @@ impl PathCreate {
     }
 
     pub fn opens_file(operation: Word) -> bool {
-        operation == VFS_PATH_CREATE_FILE || Self::existing_access(operation, 0).is_some()
+        matches!(operation, VFS_PATH_CREATE_FILE | VFS_PATH_CREATE_SOCKET)
+            || Self::existing_access(operation, 0).is_some()
     }
 
     /// Validate before forwarding and again at the filesystem. A malformed
@@ -288,6 +293,7 @@ impl PathCreate {
         match operation {
             VFS_PATH_OPEN_EXECUTABLE if flags == VFS_PATH_FOLLOW_FINAL && bits == 0 => Some(options),
             VFS_PATH_MKDIR | VFS_PATH_CREATE_FILE if flags == 0 => Some(options),
+            VFS_PATH_CREATE_SOCKET if flags == 0 && bits <= 0o777 => Some(options),
             VFS_PATH_OPEN_RDONLY if !options.writable && flags != 0
                 && flags & !(VFS_PATH_ALLOW_MISSING | VFS_PATH_TRUNCATE) == 0 => Some(options),
             VFS_PATH_OPEN_RDWR | VFS_PATH_OPEN_WRONLY if options.writable

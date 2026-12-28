@@ -1083,6 +1083,12 @@ MKDIR／CREATEはarg3を使用する。0は従来のdefault、`(1 << 16) | permi
 Linux umaskはAlterのFS contextに保持し、マスク適用後のmodeを転送する。
 Kernelのmapping属性とは別のfilesystem metadataである。
 
+Alter/Linuxのパス名付きUNIXソケットは、`POSIX_REQUEST_OPEN_ROOTED` で
+`VFS_PATH_CREATE_SOCKET`（20）を送る。targetの1ワードにはumask適用後の
+下位9ビットを格納する。ext2は親ディレクトリの書き込み・検索権限を確認し、
+ゲストのUIDとGIDを使って作成したinodeを同じ処理内で保持する。成功時は
+detail0が保持用FD、detail1がinode番号になる。既存の名前は上書きしない。
+
 POSIX／VFS STATのarg2、FSTATのarg1に`INCLUDE_MODE=1`を指定すると、
 detail0は`(mode << 32) | inode`になる。inodeはext2の32bit番号、modeは
 file typeを含む16bitのディスク値。detail1の既存packed metadataは変更しない。

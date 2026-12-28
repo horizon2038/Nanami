@@ -470,33 +470,25 @@ fn map_path_request_error(error: RequestError) -> i32 {
 }
 type Nodes = std::collections::BTreeMap<Vec<u8>, (Word, Word)>;
 thread_local! { static FS: std::cell::RefCell<Nodes> = const { std::cell::RefCell::new(Nodes::new()) }; }
-mod posix {
+mod namespace {
     use super::*;
-    pub fn posix_create_socket_node_mode(
-        shm: Word,
-        offset: Word,
-        len: Word,
-        _: Word,
-    ) -> Result<(Word, Word), RequestError> {
-        posix_create_socket_node(shm, offset, len)
-    }
-    pub const POSIX_FILE_TYPE_SOCKET: Word = 5;
-    pub fn posix_create_socket_node(
-        shm: Word,
-        _: Word,
-        len: Word,
-    ) -> Result<(Word, Word), RequestError> {
-        let name = unsafe { core::slice::from_raw_parts(shm as *const u8, len) }.to_vec();
+    pub fn bind_socket(r: &mut Runtime, _: Word, len: Word, mode: Word) -> Result<(Word, Word), i32> {
+        assert_eq!(mode & 0o777, 0o755);
+        let name = unsafe { core::slice::from_raw_parts(r.posix_shm as *const u8, len) }.to_vec();
         FS.with(|fs| {
             let mut fs = fs.borrow_mut();
             if fs.contains_key(&name) {
-                return Err(RequestError::Status(OS_RESPONSE_INVALID_ARGUMENT));
+                return Err(EEXIST);
             }
             let inode = fs.len() + 1;
-            fs.insert(name, (inode, POSIX_FILE_TYPE_SOCKET));
+            fs.insert(name, (inode, posix::POSIX_FILE_TYPE_SOCKET));
             Ok((inode, inode + 1000))
         })
     }
+}
+mod posix {
+    use super::*;
+    pub const POSIX_FILE_TYPE_SOCKET: Word = 5;
     pub fn posix_close(_: Word, _: Word) -> Result<(), RequestError> {
         Ok(())
     }

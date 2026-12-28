@@ -245,20 +245,14 @@ fn address_name(
             len,
         );
     }
-    let len = resolve_current_shm_path(runtime, pid, len)?;
-    if create {
-        reject_virtual_fs_mutation(runtime, pid, runtime.posix_shm, len)?;
-    }
-    let len = translate_guest_path_for_vfs(runtime, pid, len)?;
     if create {
         let mode = super::filesystem::creation_mode(runtime, pid, 0o777)?;
-        let (inode, pin) = posix::posix_create_socket_node_mode(runtime.posix_port, 0, len, mode)
-            .map_err(|error| match error {
-            RequestError::Status(nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT) => EADDRINUSE,
-            error => map_path_request_error(error),
-        })?;
+        let (inode, pin) = super::namespace::bind_socket(runtime, pid, len, mode)
+            .map_err(|e| if e == EEXIST { EADDRINUSE } else { e })?;
         return Ok((Name::Inode(inode), Some(pin)));
     }
+    let len = resolve_current_shm_path(runtime, pid, len)?;
+    let len = translate_guest_path_for_vfs(runtime, pid, len)?;
     let stat = posix::posix_stat(runtime.posix_port, 0, len).map_err(map_path_request_error)?;
     if stat.2 != posix::POSIX_FILE_TYPE_SOCKET {
         return Err(ECONNREFUSED);

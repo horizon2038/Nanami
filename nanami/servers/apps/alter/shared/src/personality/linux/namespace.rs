@@ -84,6 +84,25 @@ pub(super) fn open_current(
     Ok(result)
 }
 
+/// Bind without following an existing final symlink. The filesystem uses
+/// the guest's credentials for both the parent check and the new inode,
+/// and pins that inode before the name can be renamed or removed.
+pub(super) fn bind_socket(
+    runtime: &mut Runtime, pid: Word, input_bytes: Word, mode: Word,
+) -> Result<(Word, Word), i32> {
+    let len = resolve_for_check(runtime, pid, LINUX_AT_FDCWD, input_bytes, false)?.bytes;
+    reject_virtual_fs_mutation(runtime, pid, runtime.posix_shm, len)?;
+    let path = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, len) };
+    let (pin, inode) = request_path_reply(runtime, pid, VFS_PATH_CREATE_SOCKET,
+        VFS_PATH_DIRECTORY_ROOT, path, &(mode & 0o777).to_le_bytes(), 0, 0)?;
+    if pin == VFS_PATH_OPEN_NONE { return Err(EIO); }
+    if inode == 0 || inode > u32::MAX as Word {
+        let _ = posix::posix_close(runtime.posix_port, pin);
+        return Err(EIO);
+    }
+    Ok((inode, pin))
+}
+
 /// Preserve the final component before canonicalization. In particular,
 /// "link/" must never turn an unlink or rmdir into removal of its target.
 pub(super) fn remove_at(

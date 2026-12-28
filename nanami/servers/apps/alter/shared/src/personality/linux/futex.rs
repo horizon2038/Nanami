@@ -169,17 +169,25 @@ fn complete(
 }
 
 pub(super) fn pump(runtime: &mut Runtime) {
-    pump_from(runtime, 0, None);
+    pump_from(runtime, 0, None, true);
 }
 
 /// Report removal or completion of timed waits, including a timeout
 /// unrelated to the address that triggered this pass.
-fn pump_from(runtime: &mut Runtime, mut cursor: usize, handoff: Option<(Word, Word)>) -> bool {
+fn pump_from(
+    runtime: &mut Runtime, mut cursor: usize, handoff: Option<(Word, Word)>, sweep: bool,
+) -> bool {
     let now = runtime.monotonic_ticks;
     let mut deadlines_changed = false;
     // This walk only updates existing Task.wait fields. No helper inserts or
     // removes task rows, so slot order stays stable without a snapshot Vec.
     while let Some((pid, wait)) = runtime.tasks.next_waiter(&mut cursor) {
+        // A targeted wake has marked every selected row. Unmarked
+        // untimed waits cannot complete here. Leave stale ones for the
+        // regular sweep, replacement at park, or task removal.
+        if !sweep && wait.result.is_none() && wait.deadline.is_none() {
+            continue;
+        }
         if !waiting(runtime, pid) {
             deadlines_changed |= wait.deadline.is_some();
             if let Some(task) = runtime.tasks.ensure_at(cursor - 1, pid) {
@@ -261,7 +269,7 @@ fn wake_matching(
     }
     // On a complete miss the cursor is at the end. For a zero-count wake
     // it stays at zero so timeouts and pending results still get delivered.
-    if pump_from(runtime, first.unwrap_or(cursor), handoff) {
+    if pump_from(runtime, first.unwrap_or(cursor), handoff, false) {
         arm_clock_timer(runtime)?;
     }
     Ok(woken)

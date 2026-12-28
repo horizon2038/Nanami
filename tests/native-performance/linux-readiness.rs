@@ -6913,7 +6913,11 @@ fn unrelated_untimed_futex_wakes_skip_task_lookups_but_drain_stopped_results() {
     assert_eq!(r.tasks.waiters().count(), 63);
     RETURNS.with(|returns| assert_eq!(*returns.borrow(), [(157, 0)]));
     let matching = LinuxSyscallContext { args: [4096, 10 | 128, 1, 0, 0, 1], ..wake };
+    // A hit at the beginning must also skip the unrelated suffix.
+    FUTEX_DEADLINE_PROCESS_LOOKUPS.with(|count| count.set(0));
     assert_eq!(futex::dispatch(&mut r, 65, matching), EmulationAction::Return(1));
+    let lookups = FUTEX_DEADLINE_PROCESS_LOOKUPS.with(|count| count.get());
+    assert!(lookups <= 5, "{lookups} lookups for a single wake");
     assert_eq!(r.tasks.waiters().count(), 62);
     // A hit at the end should not look up every earlier sleeping task.
     let last = LinuxSyscallContext { args: [64 * 4096, 10 | 128, 1, 0, 0, 1], ..wake };

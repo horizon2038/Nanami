@@ -63,6 +63,13 @@ pub(crate) fn handle(runtime: &mut Runtime, message: ServiceRequest) -> (Word, W
         };
         Some(unsafe { core::ptr::read_unaligned((session.shm_local + offset) as *const PathCredentials) })
     } else { None };
+    // A guest with only execute permission cannot request the image as
+    // ordinary file data. Only a supervisor loading for explicit IDs may.
+    if original.operation == VFS_PATH_OPEN_EXECUTABLE
+        && (session.euid != 0 || credentials.is_none())
+    {
+        return (VFS_PATH_RESPONSE_ERROR, VFS_PATH_ERROR_ACCESS, 0);
+    }
     let cursor_open = message.code == POSIX_REQUEST_OPEN_ROOTED_CURSOR_GRANTED;
     let granted = cursor_open || message.code == POSIX_REQUEST_OPEN_ROOTED_GRANTED;
     let file_open = PathCreate::opens_file(original.operation);

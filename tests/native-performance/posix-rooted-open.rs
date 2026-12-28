@@ -471,6 +471,38 @@ fn rooted_open_never_delegates_more_than_the_session_can_use() {
 }
 
 #[test]
+fn loader_descriptors_are_only_returned_to_a_supervisor_with_explicit_ids() {
+    for (uid, supplied, allowed) in [(0, true, true), (0, false, false), (70_003, true, false)] {
+        let mut f = Fixture::new();
+        f.runtime.sessions[0].euid = uid;
+        let req = PathRequest {
+            operation: VFS_PATH_OPEN_EXECUTABLE,
+            flags: VFS_PATH_FOLLOW_FINAL | if supplied { VFS_PATH_WITH_CREDENTIALS } else { 0 },
+            output_bytes: 0,
+            ..f.request()
+        };
+        f.set_request(req);
+        f.client[req.target_offset..req.target_offset + req.target_bytes].fill(0);
+        let ids = PathCredentials { uid: 70_001, gid: 70_002 };
+        let offset = PathCredentials::offset(0, f.client.len()).unwrap();
+        unsafe { (f.client.as_mut_ptr().add(offset) as *mut PathCredentials).write_unaligned(ids); }
+        if !allowed {
+            assert_eq!(f.handle(16), (VFS_PATH_RESPONSE_ERROR, VFS_PATH_ERROR_ACCESS, 0));
+            BACKEND.with(|b| assert!(b.borrow().requests.is_empty()));
+            continue;
+        }
+        assert_eq!(f.handle(16), (OS_RESPONSE_OK, 3, VFS_FILE_TYPE_REGULAR));
+        assert_eq!(f.runtime.open_files[f.runtime.sessions[0].fds[3].open_file].status_flags, 0);
+        BACKEND.with(|b| {
+            let state = b.borrow();
+            assert_eq!(state.requests[0].operation, VFS_PATH_OPEN_EXECUTABLE);
+            assert_eq!(state.requests[0].flags, req.flags);
+            assert_eq!(unsafe { ((state.shm + offset) as *const PathCredentials).read_unaligned() }, ids);
+        });
+    }
+}
+
+#[test]
 fn readonly_status_stays_with_the_posix_description() {
     for dir in [0, POSIX_O_DIRECTORY] {
         let mut f = Fixture::new();

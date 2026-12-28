@@ -105,6 +105,24 @@ fn read_write_flags_cannot_modify_a_different_operation() {
 }
 
 #[test]
+fn loading_an_image_requires_execute_in_the_callers_class_and_cannot_mutate_it() {
+    let op = VFS_PATH_OPEN_EXECUTABLE;
+    let caller = PathCredentials { uid: 70_001, gid: 70_002 };
+    for flags in [VFS_PATH_FOLLOW_FINAL, VFS_PATH_FOLLOW_FINAL | VFS_PATH_WITH_CREDENTIALS] {
+        let access = PathCreate::existing_access(op, flags).unwrap();
+        assert_eq!(access, 1);
+        assert!(!caller.allows(0o100411, caller.uid, caller.gid, access));
+        assert!(caller.allows(0o100100, caller.uid, caller.gid, access));
+        assert!(!caller.allows(0o100100, caller.uid, caller.gid, 4));
+        assert_eq!(PathCreate::from_request(op, flags, 0), Some(PathCreate::default()));
+        assert_eq!(PathCreate::from_request(op, flags | VFS_PATH_ALLOW_MISSING, 0), None);
+        assert_eq!(PathCreate::from_request(op, flags | VFS_PATH_TRUNCATE, 0), None);
+        assert_eq!(PathCreate::from_request(op, flags, 1 << 12), None);
+        assert_eq!(PathCreate::from_request(op, flags, 0o700), None);
+    }
+}
+
+#[test]
 fn readonly_creation_does_not_grant_writes_or_allow_unchecked_truncation() {
     let options = PathCreate { mode: 0o600, ..Default::default() };
     for (flags, mask) in [(VFS_PATH_ALLOW_MISSING, 4), (VFS_PATH_TRUNCATE, 6),

@@ -126,6 +126,9 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
             if request.operation != VFS_PATH_OPEN_READONLY { return Err(Error::Invalid); }
             request.flags &= VFS_DELEGATE_VALUE_MASK;
         }
+        if request.operation == VFS_PATH_OPEN_EXECUTABLE && request.flags & VFS_PATH_WITH_CREDENTIALS == 0 {
+            return Err(Error::Invalid);
+        }
         let credentials = if request.flags & VFS_PATH_WITH_CREDENTIALS != 0 {
             request.flags &= !VFS_PATH_WITH_CREDENTIALS;
             let offset = PathCredentials::offset(message.arg0, session.shm_size).ok_or(Error::Invalid)?;
@@ -136,7 +139,7 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
         if credentials.uid != 0 && !matches!(request.operation,
             VFS_PATH_RESOLVE | VFS_PATH_OPEN_READONLY | VFS_PATH_READLINK | VFS_PATH_STAT
             | VFS_PATH_MKDIR | VFS_PATH_CREATE_FILE | VFS_PATH_OPEN_RDWR | VFS_PATH_OPEN_WRONLY
-            | VFS_PATH_OPEN_RDONLY | VFS_PATH_SYMLINK
+            | VFS_PATH_OPEN_RDONLY | VFS_PATH_OPEN_EXECUTABLE | VFS_PATH_SYMLINK
             | VFS_PATH_UNLINK | VFS_PATH_RMDIR | VFS_PATH_RENAME | VFS_PATH_RENAME_NOREPLACE | VFS_PATH_LINK
             | VFS_PATH_CHMOD | VFS_PATH_CHOWN | VFS_PATH_HANDLE_NAME)
         {

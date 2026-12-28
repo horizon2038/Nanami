@@ -242,6 +242,10 @@ pub const VFS_PATH_OPEN_WRONLY: Word = 17;
 /// A read-only description with create or truncate side effects. Existing
 /// files require read access, plus write access for truncation only.
 pub const VFS_PATH_OPEN_RDONLY: Word = 18;
+/// A supervisor loads an image for the supplied filesystem IDs. Check
+/// execute permission on the inode that supplies the bytes. The resulting
+/// read-only description is private to the loader, never a guest read fd.
+pub const VFS_PATH_OPEN_EXECUTABLE: Word = 19;
 pub const VFS_PATH_TRUNCATE: Word = 32;
 pub const VFS_PATH_OPEN_NONE: Word = Word::MAX;
 
@@ -260,6 +264,7 @@ impl PathCreate {
     /// no existing leaf and use the parent directory's permissions.
     pub fn existing_access(operation: Word, flags: Word) -> Option<u16> {
         match operation {
+            VFS_PATH_OPEN_EXECUTABLE => Some(1),
             VFS_PATH_OPEN_RDWR => Some(6),
             VFS_PATH_OPEN_WRONLY => Some(2),
             VFS_PATH_OPEN_RDONLY => Some(if flags & VFS_PATH_TRUNCATE != 0 { 6 } else { 4 }),
@@ -277,6 +282,7 @@ impl PathCreate {
         let flags = flags & !VFS_PATH_WITH_CREDENTIALS;
         let options = Self::decode(bits, operation == VFS_PATH_MKDIR)?;
         match operation {
+            VFS_PATH_OPEN_EXECUTABLE if flags == VFS_PATH_FOLLOW_FINAL && bits == 0 => Some(options),
             VFS_PATH_MKDIR | VFS_PATH_CREATE_FILE if flags == 0 => Some(options),
             VFS_PATH_OPEN_RDONLY if !options.writable && flags != 0
                 && flags & !(VFS_PATH_ALLOW_MISSING | VFS_PATH_TRUNCATE) == 0 => Some(options),

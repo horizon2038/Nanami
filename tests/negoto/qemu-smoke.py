@@ -61,7 +61,7 @@ parser.add_argument("--interactive-profile", action="store_true",
                     help="include CPU intervals in the interactive sharing or sync checks")
 parser.add_argument("--expect-honoka-vulkan", action="store_true",
                     help="also require independent Intel GPU progress in the resident compositor")
-parser.add_argument("--smp", type=int, choices=[1, 4], default=4)
+parser.add_argument("--smp", type=int, choices=[1, 2, 4], default=4)
 parser.add_argument("--accel", choices=["tcg", "kvm", "hvf"], default="tcg")
 parser.add_argument("--cpu", help="override CPU model (max for TCG, host for KVM/HVF)")
 parser.add_argument("--host-process-stats", action="store_true",

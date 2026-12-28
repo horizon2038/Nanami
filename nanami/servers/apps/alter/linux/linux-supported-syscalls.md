@@ -20,10 +20,14 @@ chmod, rename and inode-based dirfd semantics remain live.
 `read`, `write`, `readv`, `writev`, `pread64`, `pwrite64`, `sendfile`, `open`, `openat`, `creat`, `close`, `lseek`,
 `getdents64`, `stat`, `lstat`, `fstat`, `newfstatat`, `statx`, `access`,
 `faccessat`, `faccessat2`, `readlink`, `readlinkat`, `mkdir`, `mkdirat`,
-`mknod`, `mknodat`, `rmdir`, `unlink`, `unlinkat`, `rename`, `renameat`,
+`mknod`, `mknodat`, `rmdir`, `unlink`, `unlinkat`, `rename`, `renameat`, `renameat2`,
 `link`, `linkat`, `chown`, `lchown`, `fchown`, `fchownat`, `utimes`,
 `futimesat`, `utimensat`, `symlink`, `symlinkat`, `fchdir`, `chmod`, `fchmod`,
 `fchmodat`, and `fchmodat2`.
+
+`renameat2` with zero flags follows the same path as `renameat`.
+`RENAME_NOREPLACE` asks the provider to reject an existing destination
+as part of the rename operation. Other flag bits return `EINVAL`.
 
 `getxattr`, `setxattr`, `listxattr`, `removexattr` and their `l` and `f`
 variants check the path or FD and applicable input arguments. The `l` variants
@@ -704,8 +708,8 @@ stay unchanged even for a task mapped to UID 0.
 
 The only namespace capabilities are CAP_SYS_CHROOT and CAP_SYS_ADMIN.
 `capget` reports the task's sets and `capset` cannot restore dropped
-permitted bits. A CLONE_FS helper can confine the shared root and cwd to
-its own `/proc/self/fdinfo`. This does not provide general disk chroot.
+permitted bits. A CLONE_FS helper can use `chroot` to confine the shared
+root and cwd to its own `/proc/self/fdinfo`. General disk roots are unsupported.
 `CLONE_NEWPID` requires a new user namespace in the same clone or
 CAP_SYS_ADMIN in an existing guest user namespace. PID translation covers
 parent and child IDs, signal targeting, pidfds and waiting. Namespace init

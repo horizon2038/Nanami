@@ -1,14 +1,26 @@
 --- a/src/vulkan/wsi/wsi_common.h
 +++ b/src/vulkan/wsi/wsi_common.h
-@@ -81,6 +81,8 @@
+@@ -81,6 +81,10 @@
     bool supports_protected[VK_ICD_WSI_PLATFORM_MAX];
 
     bool supports_modifiers;
 +   /* Optional export of the dedicated, coherent CPU blit target. */
 +   PFN_vkGetMemoryFdKHR get_cpu_blit_fd;
++   /* Allow X11's present queue to wait on exported CPU blits. */
++   bool allow_queued_blit_wait;
     uint32_t maxImageDimension2D;
     uint32_t optimalBufferCopyRowPitchAlignment;
     VkPresentModeKHR override_present_mode;
+@@ -280,6 +284,9 @@
+
+ ICD_DEFINE_NONDISP_HANDLE_CASTS(VkIcdSurfaceBase, VkSurfaceKHR)
+
++bool
++wsi_cpu_blit_wait_queued(VkSwapchainKHR _swapchain);
++
+ VkDeviceMemory
+ wsi_common_get_memory(VkSwapchainKHR _swapchain, uint32_t index);
+
 --- a/src/vulkan/wsi/wsi_common_private.h
 +++ b/src/vulkan/wsi/wsi_common_private.h
 @@ -120,6 +120,7 @@
@@ -29,7 +41,7 @@
  #include "vn_image.h"
  #include "vn_instance.h"
  #include "vn_physical_device.h"
-@@ -192,6 +193,30 @@
+@@ -192,6 +193,35 @@
        });
     if (result != VK_SUCCESS)
        return result;
@@ -57,17 +69,56 @@
 +          VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT)
 +         physical_dev->wsi_device.get_cpu_blit_fd = vn_GetMemoryFdKHR;
 +   }
++
++   physical_dev->wsi_device.allow_queued_blit_wait =
++      physical_dev->wsi_device.get_cpu_blit_fd && !VN_PERF(NO_ASYNC_PRESENT) &&
++      !physical_dev->instance->renderer->info.has_implicit_fencing &&
++      !physical_dev->instance->renderer->info.has_external_sync;
 
     physical_dev->wsi_device.supports_scanout = false;
     physical_dev->wsi_device.supports_modifiers =
+@@ -992,6 +1022,16 @@
+    if (!dev->renderer->info.has_implicit_fencing &&
+        !VN_PERF(NO_ASYNC_PRESENT)) {
+       struct vn_queue *queue = vn_queue_from_handle(_queue);
++      /* For a single exported blit, X11 already has a worker. Keep the
++       * submission in queue order here and let that worker wait on the
++       * image fence. Avoid a second worker and an empty fence submission.
++       */
++      if (pPresentInfo->swapchainCount == 1 &&
++          wsi_cpu_blit_wait_queued(pPresentInfo->pSwapchains[0])) {
++         vn_wsi_flush(queue);
++         return wsi_common_queue_present(
++            queue_vk->base.device->physical->wsi_device, queue_vk, pPresentInfo);
++      }
+       return vn_wsi_present_async(dev, queue, pPresentInfo);
+    }
+
 --- a/src/vulkan/wsi/wsi_common.c
 +++ b/src/vulkan/wsi/wsi_common.c
-@@ -1776,8 +1776,12 @@
+@@ -1172,6 +1172,14 @@
+    return VK_SUCCESS;
+ }
+
++bool
++wsi_cpu_blit_wait_queued(VkSwapchainKHR _swapchain)
++{
++   VK_FROM_HANDLE(wsi_swapchain, chain, _swapchain);
++   return chain->image_info.export_cpu_blit &&
++          chain->wsi->allow_queued_blit_wait && !chain->image_info.explicit_sync;
++}
++
+ VkDeviceMemory
+ wsi_common_get_memory(VkSwapchainKHR _swapchain, uint32_t index)
+ {
+@@ -1775,9 +1783,13 @@
+ #endif
        }
 
-       if (wsi->sw) {
+-      if (wsi->sw) {
 -         wsi->WaitForFences(vk_device_to_handle(dev),
 -                            1, &swapchain->fences[image_index], true, ~0ull);
++      if (wsi->sw && !wsi_cpu_blit_wait_queued(pPresentInfo->pSwapchains[i])) {
 +         /* CPU readers must never see a blit whose fence failed. */
 +         results[i] = wsi->WaitForFences(vk_device_to_handle(dev), 1,
 +                                         &swapchain->fences[image_index],
@@ -77,7 +128,7 @@
        }
 
        const VkPresentRegionKHR *region = NULL;
-@@ -2012,7 +2016,25 @@
+@@ -2012,7 +2024,25 @@
 
     VkMemoryRequirements reqs;
     wsi->GetBufferMemoryRequirements(chain->device, image->blit.buffer, &reqs);
@@ -103,7 +154,7 @@
 
     struct wsi_memory_allocate_info memory_wsi_info = {
        .sType = VK_STRUCTURE_TYPE_WSI_MEMORY_ALLOCATE_INFO_MESA,
-@@ -2050,7 +2072,10 @@
+@@ -2050,7 +2080,10 @@
        };
        __vk_append_struct(&buf_mem_info, &host_ptr_info);
     } else if (handle_types != 0) {
@@ -115,7 +166,7 @@
        memory_export_info = (VkExportMemoryAllocateInfo) {
           .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
           .handleTypes = handle_types,
-@@ -2470,7 +2495,9 @@
+@@ -2470,7 +2503,9 @@
  {
     VkResult result;
 
@@ -450,7 +501,33 @@
 
     xcb_flush(chain->conn);
 
-@@ -2090,8 +2335,22 @@
+@@ -1996,8 +2241,13 @@
+
+       VkPresentModeKHR present_mode = chain->images[image_index].present_mode;
+
+-      if (x11_needs_wait_for_fences(chain->base.wsi, wsi_conn,
+-                                    present_mode) &&
++      /* Wait before either the shared upload or its CPU copy fallback.
++       * Do not hold thread_state_lock while waiting for rendering.
++       */
++      const bool cpu_wait =
++         wsi_cpu_blit_wait_queued(wsi_swapchain_to_handle(&chain->base));
++      if ((cpu_wait || x11_needs_wait_for_fences(chain->base.wsi, wsi_conn,
++                                                 present_mode)) &&
+           /* not necessary with explicit sync */
+           !chain->base.image_info.explicit_sync) {
+          MESA_TRACE_SCOPE("wait fence");
+@@ -2005,7 +2255,8 @@
+                                                  &chain->base.fences[image_index],
+                                                  true, UINT64_MAX);
+          if (result != VK_SUCCESS) {
+-            result = VK_ERROR_OUT_OF_DATE_KHR;
++            if (!cpu_wait || result > 0)
++               result = VK_ERROR_OUT_OF_DATE_KHR;
+             break;
+          }
+       }
+@@ -2090,8 +2341,22 @@
  {
     VkResult result;
 
@@ -473,7 +550,7 @@
     if (result != VK_SUCCESS)
        return result;
 
-@@ -2248,6 +2507,11 @@
+@@ -2248,6 +2513,11 @@
                   const VkAllocationCallbacks* pAllocator,
                   struct x11_image *image)
  {
@@ -485,7 +562,7 @@
     xcb_void_cookie_t cookie;
     if (!chain->base.wsi->sw || chain->has_mit_shm) {
  #ifdef HAVE_X11_DRM
-@@ -2437,6 +2701,8 @@
+@@ -2437,6 +2707,8 @@
     wsi_queue_push(&chain->present_queue, UINT32_MAX);
     thrd_join(chain->queue_manager, NULL);
     thrd_join(chain->event_manager, NULL);
@@ -494,7 +571,7 @@
 
     if (!chain->base.image_info.explicit_sync)
        wsi_queue_destroy(&chain->acquire_queue);
-@@ -2728,6 +2994,8 @@
+@@ -2728,6 +3000,8 @@
     chain->status = VK_SUCCESS;
     chain->has_dri3_modifiers = wsi_conn->has_dri3_modifiers;
     chain->has_mit_shm = wsi_conn->has_mit_shm;
@@ -503,7 +580,7 @@
     chain->has_async_may_tear = present_caps & XCB_PRESENT_CAPABILITY_ASYNC_MAY_TEAR;
 
     /* When images in the swapchain don't fit the window, X can still present them, but it won't
-@@ -2854,7 +3122,8 @@
+@@ -2854,7 +3128,8 @@
        wsi_queue_destroy(&chain->acquire_queue);
 
  fail_init_images:

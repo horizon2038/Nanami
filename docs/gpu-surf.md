@@ -293,22 +293,31 @@ Actual reset behavior still needs validation on the affected GPU.
 ### Device loss during presentation
 
 The [Venus presentation patch](../nanami/servers/apps/alter/shared/mesa/mesa-26.0.3-x11-shm.patch)
-checks the result of waiting for the transfer into the CPU-readable
-image. A failed wait leaves the image contents undefined. Mesa skips
-the window update for that swapchain and records the error in its
-present result. This applies to shared memory and socket uploads alike.
-With asynchronous presentation, Venus reports the error on a subsequent
-present call. Set `VN_PERF=no_async_present` to observe the result on
-the submitting call when diagnosing device loss.
+waits for the transfer into the CPU-readable image before Xorg or a
+fallback copy can read it. On supervised X11 swapchains with exportable
+blit buffers and no external or implicit fencing, the X11 presentation
+thread waits on each image's transfer fence. For a single swapchain,
+Venus submits the work in queue order without starting another worker
+or submitting an extra empty batch. The application can prepare the
+next frame while X11 waits. The image stays out of the acquisition
+queue until the upload finishes.
+
+A failed wait leaves the image contents undefined. Mesa skips the
+window update and reports the failure through the swapchain. An
+asynchronous error can surface on a subsequent acquire or present.
+Set `VN_PERF=no_async_present` to observe it on the submitting call.
 
 To reproduce the error path in a disposable test build, substitute
 `VK_ERROR_DEVICE_LOST` for a successful CPU blit wait in
-`wsi_common_queue_present` after the real fence has completed. Count
-calls to `x11_upload_image` while running `vk-check venus-intel x11`.
+`x11_manage_present_queue` when `cpu_wait` is true, or in
+`wsi_common_queue_present` for inline presentation. Leave the real
+wait in place. Count calls to `x11_upload_image` while running
+`vk-check venus-intel x11`.
 The original build uploaded 65 frames and returned success under this
-injection. With the check, both presentation modes returned `-4` and
-uploaded zero frames. This exercise leaves the GPU running and does
-not test hardware reset.
+injection. With the check, `vkAcquireNextImageKHR` returned `-4` for
+queued presentation and `vkQueuePresentKHR` returned `-4` for inline
+presentation. Both uploaded zero frames. The GPU keeps running during
+this check. Hardware reset needs separate validation.
 
 ## Repeated keys during successful allocations
 

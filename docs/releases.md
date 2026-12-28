@@ -3,7 +3,8 @@
 ## v0.13.0
 
 - Add a hardware-independent PCM playback service. The first provider, `intel-hd-audio-server`, supports a 48 kHz stereo stream on x86_64. Alter/Linux exposes an ALSA playback device with interleaved writes, mapped buffers, polling and underrun recovery.
-- Add optional Debian browser and audio packages and a regular-user Xfce profile. Start Debian Chromium and Surf with their normal commands. Support single-node `get_mempolicy`, CPU affinity and guest thread and process clocks.
+- Add optional Debian browser and audio packages and a regular-user Xfce profile. Start Chromium and Surf with their normal commands and use Web Audio through ALSA.
+- Report unread bytes on UNIX sockets and preserve the user's ownership of socket files. Support single-node `get_mempolicy`, CPU affinity and guest thread and process clocks.
 - Preserve the full guest framebuffer in Honoka. F11 can reveal all 1920×1080 pixels. Keep the native cursor aligned with Xfce during stalls and preserve button and drag events.
 - Improve Intel graphics memory allocation and propagate Venus allocation errors. Keep unrelated Linux tasks running during GPU buffer teardown.
 - Reduce the memory needed by large thread groups, reuse process slots and improve worker placement and wakeups on multiple CPUs.

@@ -155,3 +155,33 @@ controller and negotiation tests run on the host.
 cargo test --locked --manifest-path tests/native-performance/Cargo.toml \
     --test audio-service --test intel-hda --test linux-alsa-params -- --test-threads=1
 ```
+
+### Verify Web Audio in Xfce
+
+Build with both package options. Run the local test server and start
+the VM in a second terminal with a new WAV filename.
+
+```sh
+python3 -B tests/alter-linux/serve-surf-performance.py
+```
+
+```sh
+cargo xtask run --image out/debian-audio/nanami-debian.img --snapshot --net user --audio-wav out/browser.wav
+```
+
+In Nanami, start `negoto run -b /alter/linux/debian-desktop-user --resolution 1920x1080 desktop`.
+In Xfce, run each browser separately. Click **Play two seconds of test data**
+once, wait for **Finished**, then close the browser before starting the next one.
+
+```sh
+chromium http://10.0.2.2:18086/audio
+surf http://10.0.2.2:18086/audio
+```
+
+Exit QEMU normally, then check the recording on the host. The page reports
+when Web Audio has finished processing. The WAV check detects silent
+output, missing steps, swapped channels and timing gaps in either clip.
+
+```sh
+python3 -B tests/negoto/audio_playback.py out/browser.wav --browser-clips 2
+```

@@ -1,4 +1,5 @@
 """ALSA playback check for a disposable Debian VM and a private WAV sink."""
+import itertools
 import struct
 import wave
 
@@ -41,14 +42,19 @@ def expected(start, count, args):
     return data
 
 
-def verify(path):
-    """Check the finalized header and all submitted frames in playback order."""
+def recording_bytes(path):
     with wave.open(str(path), "rb") as wav:
         if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) != (2, 2, 48000):
             raise RuntimeError(f"Unexpected PCM output format {wav.getparams()}")
         recording = wav.readframes(wav.getnframes())
         if len(recording) != 4 * wav.getnframes():
             raise RuntimeError("Truncated PCM recording")
+        return recording
+
+
+def verify(path):
+    """Check the finalized header and all submitted frames in playback order."""
+    recording = recording_bytes(path)
     cursor = 0
     results = []
     for start, count, args in STREAMS:
@@ -67,3 +73,48 @@ def verify(path):
         raise RuntimeError(f"Expected half a second of converted audio in {path}, got {frames} frames")
     results.append(dict(options="U8 mono 44100 to stereo 48000", steady_frames=frames))
     return results
+
+
+def verify_browser(path, clips):
+    """Check the actual stereo output from tests/alter-linux/browser-audio.html."""
+    if clips < 1:
+        raise ValueError("Specify at least one playback")
+    samples = recording_bytes(path)
+    # Each browser may add startup silence and round the positive channel
+    # one unit differently. Ignore a few transient samples at each 44.1 kHz
+    # resampler boundary, but require the full sequence without dropouts.
+    def level(pair):
+        left, right = pair
+        step = (left + 32) // 64
+        if 1 <= step <= 8 and abs(left - step * 64) <= 2 and abs(right + step * 64 + 19) <= 2:
+            return step
+        return 0
+
+    runs = []
+    offset = 0
+    for step, group in itertools.groupby(struct.iter_unpack("<hh", samples), key=level):
+        length = sum(1 for _ in group)
+        if step and length > 32:
+            runs.append((step, offset, length))
+        offset += length
+    if len(runs) != clips * 8:
+        raise RuntimeError(f"Expected {clips * 8} stereo steps in {path}, got {len(runs)}")
+    for index, (step, start, length) in enumerate(runs):
+        expected = index % 8
+        if step != expected + 1 or abs(length - 12_000) > 32:
+            raise RuntimeError(f"Unexpected level {step} or duration {length} at frame {start}")
+        if abs(start - runs[index - expected][1] - expected * 12_000) > 32:
+            raise RuntimeError(f"Gap before stereo step {step} at frame {start}")
+    return [dict(offset=start, frames=end + size - start)
+            for (_, start, _), (_, end, size) in zip(runs[::8], runs[7::8])]
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("wav", help="QEMU recording from --audio-wav")
+    parser.add_argument("--browser-clips", type=int, metavar="N",
+                        help="check N plays of the Web Audio fixture")
+    args = parser.parse_args()
+    print(verify(args.wav) if args.browser_clips is None else verify_browser(args.wav, args.browser_clips))

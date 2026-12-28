@@ -1,4 +1,5 @@
 import pathlib
+import struct
 import tempfile
 import unittest
 import wave
@@ -51,6 +52,23 @@ class PlaybackTests(unittest.TestCase):
         self.record(all_frames + self.plateau, rate=44100)
         with self.assertRaises(RuntimeError):
             audio.verify(self.path)
+
+    def test_browser_wav_requires_the_complete_timed_stereo_pattern(self):
+        samples = [struct.pack("<hh", step * 64 - 1, -step * 64 - 19) * 12_000
+                   for step in range(1, 9)]
+        full = b"".join(samples)
+        silence = bytes(4096)
+        self.record(silence + full + silence + full)
+        self.assertEqual(audio.verify_browser(self.path, 2),
+                         [dict(offset=1024, frames=96_000), dict(offset=98_048, frames=96_000)])
+        for payload in [silence, full[:-1024], full[2:] + bytes(2),
+                        b"".join(reversed(samples)), samples[0] + silence + b"".join(samples[1:])]:
+            self.record(payload)
+            with self.assertRaises(RuntimeError):
+                audio.verify_browser(self.path, 1)
+        self.record(full)
+        with self.assertRaises(RuntimeError):
+            audio.verify_browser(self.path, 2)
 
     def test_control_has_no_playback_command(self):
         control = " ".join(audio.guest_commands("absent"))

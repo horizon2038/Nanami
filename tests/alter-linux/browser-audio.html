@@ -1,0 +1,47 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Nanami stereo check</title>
+<style>
+  body { margin: 0; background: #153e59; color: white; font: 1.3rem system-ui, sans-serif; }
+  main { min-height: 100vh; display: grid; place-content: center; text-align: center; }
+  button { background: white; border: 0; border-radius: .4rem; padding: 1.2rem; font: inherit; color: #153e59; }
+  button:disabled { background: #bbe9db; }
+</style>
+<main>
+  <h1>Nanami stereo check</h1>
+  <button autofocus>Play two seconds of test data</button>
+  <p>Use a WAV sink and check the recorded samples.</p>
+</main>
+<script>
+const button = document.querySelector("button")
+button.onclick = async () => {
+  button.disabled = true
+  let context
+  try {
+    context = new AudioContext()
+    await context.resume()
+    const rate = context.sampleRate
+    button.textContent = "Playing at " + rate + " Hz"
+    const buffer = context.createBuffer(2, rate * 2, rate)
+    // Eight quarter-second steps with different signs and levels on each channel.
+    for (let channel = 0; channel < 2; channel++) {
+      const samples = buffer.getChannelData(channel)
+      for (let i = 0; i < samples.length; i++) {
+        const level = (Math.floor(i * 4 / rate) + 1) * 64
+        samples[i] = (channel ? -level - 19 : level) / 32768
+      }
+    }
+    const source = context.createBufferSource()
+    source.buffer = buffer
+    source.connect(context.destination)
+    source.onended = () => setTimeout(async () => {
+      await context.close()
+      button.textContent = "Finished at " + rate + " Hz"
+    }, 800)
+    source.start(context.currentTime + 0.3)
+  } catch (error) {
+    button.textContent = String(error)
+    if (context) await context.close()
+  }
+}
+</script>

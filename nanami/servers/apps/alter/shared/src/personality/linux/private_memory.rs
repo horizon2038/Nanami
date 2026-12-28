@@ -65,19 +65,24 @@ fn anonymous_run_tip(runtime: &Runtime, pid: Word, page: Word, base: Word, bytes
     if !mapping.anonymous || mapping.prot != 3 || previous < mapping.base || previous >= limit {
         return None;
     }
-    // A confirmed adjacent write in a large reservation can fill the
-    // remaining part of this 64-page cluster. A first or sparse fault still
-    // needs only the single page. Never cross the VMA or cluster boundary.
-    let ahead = if mapping.size >= 1 << 21 {
+    // Start with eight pages for smaller reservations. A sequential writer
+    // that reaches the end of that run (e.g. a video plane just under 2 MiB)
+    // can use the rest of this cluster. Count only consecutive pages behind
+    // the fault and stop before any repaired page in front of it.
+    const SHORT_RUN: u32 = 8;
+    let pages = if mapping.size >= 1 << 20 {
         let bits = recent_writes(runtime, group, base, page);
         let index = (page - base) / PAGE;
-        let gap = if previous < page {
-            (bits >> index).trailing_zeros()
+        let upper = bits >> index;
+        let lower = bits << (63 - index);
+        let (gap, behind) = if previous < page {
+            (upper.trailing_zeros(), (lower << 1).leading_ones())
         } else {
-            (bits << (63 - index)).leading_zeros()
+            (lower.leading_zeros(), (upper >> 1).trailing_ones())
         };
-        gap.saturating_sub(1) as Word * PAGE
-    } else { 7 * PAGE };
+        if mapping.size >= 1 << 21 || behind >= SHORT_RUN { gap } else { gap.min(SHORT_RUN) }
+    } else { SHORT_RUN };
+    let ahead = pages.saturating_sub(1) as Word * PAGE;
     let last = if previous < page {
         page.saturating_add(ahead).min(base.checked_add(bytes)?.min(limit).checked_sub(PAGE)?)
     } else {

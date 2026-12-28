@@ -1579,6 +1579,32 @@ fn a_declined_run_suppresses_only_speculation_in_the_current_window() {
 }
 
 #[test]
+fn medium_anonymous_mappings_expand_only_after_a_dense_run() {
+    if !cfg!(target_arch = "x86_64") || option_env!("NANAMI_FUSED_ANONYMOUS_FAULT") == Some("0") {
+        return;
+    }
+    for (pages, seed, first, second, last, next, end) in [
+        (507, None, 0x40000, 0x41000, 0x48000, 0x49000, 0x7f000),
+        (507, None, 0x7f000, 0x7e000, 0x77000, 0x76000, 0x40000),
+        (507, Some(0x55000), 0x40000, 0x41000, 0x48000, 0x49000, 0x54000),
+        (507, Some(0x55000), 0x7f000, 0x7e000, 0x77000, 0x76000, 0x56000),
+        (128, None, 0x40000, 0x41000, 0x48000, 0x49000, 0x50000),
+    ] {
+        let mut runtime = anonymous_fault_fixture();
+        runtime.managed[0].mappings.1[0].size = pages * 4096;
+        BACKEND.with_borrow_mut(|b| b.fused_supported = true);
+        if let Some(page) = seed { assert!(private_repaired(&runtime, 1, page, 6)); }
+        assert!(private_repaired(&runtime, 1, first, 6));
+        for (fault, tip) in [(second, last), (next, end)] {
+            BACKEND.with_borrow_mut(|b| b.calls.clear());
+            assert!(private_repaired(&runtime, 1, fault, 6));
+            calls(&[Call::Suspend(102), Call::Suspend(103), Call::Invalidate,
+                Call::Run(fault, tip), Call::Resume(103), Call::Resume(102)]);
+        }
+    }
+}
+
+#[test]
 fn anonymous_runs_end_before_a_recent_store_in_either_direction() {
     if !cfg!(target_arch = "x86_64") || option_env!("NANAMI_FUSED_ANONYMOUS_FAULT") == Some("0") {
         return;

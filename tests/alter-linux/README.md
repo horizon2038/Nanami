@@ -1791,6 +1791,16 @@ before creation, after the normal fork/exec/wait with all workers still
 alive, and after the joins. The second round tests reuse of the same
 slots. A retained pool can keep `MemFree` below its initial level.
 
+For a longer run, add `-DTHREAD_ROUNDS=32` to the 440-thread build.
+Run `--measure` once in a new console. Require rounds 0 through 31,
+`THREAD-BURST-PASS` and a working shell afterwards. This creates 14,080
+threads and 32 private fork children. It crosses the first
+[IPC identifier boundary](../../docs/architecture.md) even though the
+same root slots are reused. Before Alpha skipped the IPC source bits,
+the first failing thread reported `target=8192` and
+`stage=fault-resolver`. The shell could no longer fork a process to
+collect the test log.
+
 ## Private futex wakeups
 
 Use a fresh console with one or four vCPUs. Build the test on x86-64

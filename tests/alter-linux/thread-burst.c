@@ -17,6 +17,10 @@
 #ifndef THREAD_COUNT
 #define THREAD_COUNT 272
 #endif
+#ifndef THREAD_ROUNDS
+#define THREAD_ROUNDS 2
+#endif
+_Static_assert(THREAD_ROUNDS > 0, "THREAD_ROUNDS must be positive");
 enum { COUNT = THREAD_COUNT };
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
@@ -104,7 +108,7 @@ int main(int argc, char **argv) {
     check(pthread_attr_init(&attr), "attr_init");
     check(pthread_attr_setstacksize(&attr, 256 * 1024), "setstacksize");
     group = getpid();
-    for (int round = 0; round < 2; round++) {
+    for (int round = 0; round < THREAD_ROUNDS; round++) {
         pthread_t threads[COUNT];
         pid_t ids[COUNT] = {0};
         released = 0;

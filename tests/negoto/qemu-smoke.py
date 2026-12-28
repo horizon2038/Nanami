@@ -592,6 +592,10 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
                     check_memory_retry(text)
                 if int(memory[3]) * 4096 != budget:
                     raise RuntimeError("The resident pool did not use the selected budget")
+                rings = re.search(r"intel\.check\] queued contexts=([1-9]\d*) wakes=([1-9]\d*)\b", text)
+                if not rings:
+                    raise RuntimeError("Intel observer did not receive queued Venus ring notifications")
+                print(rings[0], flush=True)
                 if (f"Mesa {driver}" not in text or
                         "PASS cross-process DMA-BUF CPU mappings" not in text or
                         (args.debian and "SYNC_FD queue completion" not in text) or

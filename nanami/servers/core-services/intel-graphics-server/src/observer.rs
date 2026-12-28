@@ -174,6 +174,11 @@ fn observe_linux(
     let mut supervisor = None;
     let mut memory = false;
     let mut submitted = false;
+    // Exercise the same notification path as the hardware service. A
+    // coalesced wake can arrive after an IPC has drained the queue.
+    server.enable_ring_notifications();
+    let mut queued = 0usize;
+    let mut wakes = 0usize;
     // PRIME has two producers. Count them as one check, followed by
     // Vulkan, EGL and, on the desktop, GLX.
     let (checks, desktop) = match rt::process_arg(2) {
@@ -186,7 +191,18 @@ fn observe_linux(
     let mut previous = batches.get();
     let mut attached = false;
     loop {
-        let m = rt::ipc::service_receive(port)?;
+        use rt::ipc::ServiceEvent;
+        let m = match rt::ipc::service_receive_event(port)? {
+            ServiceEvent::Request(m) => m,
+            ServiceEvent::Notification { identifier, .. } => {
+                if identifier & api::RING_EVENT != 0 {
+                    wakes += 1;
+                    server.dispatch_notifications(&mut device);
+                }
+                continue;
+            }
+            ServiceEvent::Fault { .. } => return Err(RequestError::Protocol),
+        };
         if m.code != venus::REQUEST || !api::accepts(m.arg0)
             || (supervisor.is_none() && m.arg0 != api::CAPS)
             || supervisor.is_some_and(|pid| pid != m.identifier)
@@ -213,7 +229,10 @@ fn observe_linux(
                         foreground.insert(m.arg2);
                     }
                 }
-                if desktop && attached && m.arg0 == api::OPEN {
+                if m.arg0 == api::OPEN_QUEUED {
+                    queued += 1;
+                }
+                if desktop && attached && matches!(m.arg0, api::OPEN | api::OPEN_QUEUED) {
                     foreground.insert(a);
                 }
                 if !desktop || !attached || foreground.contains(&m.arg1) {
@@ -243,6 +262,7 @@ fn observe_linux(
                     }
                 }
                 if idle && drained == checks {
+                    rt::println!("[intel.check] queued contexts={} wakes={}", queued, wakes);
                     return Ok(drained);
                 }
             }

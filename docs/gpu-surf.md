@@ -454,3 +454,10 @@ ring idle timeout. In one sample the virtual display still completed
 only about 45 updates/s. These rates describe different stages.
 Check the video dimensions, playback time, dropped frames and display
 updates separately when measuring a browser.
+
+The Debian [Intel negative control](gpu-linux-kvm.md#private-intel-memory-sharing-on-debian)
+opens queued contexts and dispatches the same ring notifications as
+the hardware service. Check for nonzero `queued contexts` and `wakes`
+alongside the existing fence, pixel rejection and teardown checks.
+A single wake can cover several submissions. Its count does not prove
+that a batch executed or a frame reached the display.

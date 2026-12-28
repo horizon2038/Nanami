@@ -9,7 +9,8 @@
   h1 { font-size: 1.45rem; margin: 0 }
   p { margin: .45rem 0 }
   video { display: block; margin: .7rem auto; width: min(640px, 100%); max-height: 43vh; background: #051b2d; aspect-ratio: 16 / 9 }
-  input, button { border: 0; border-radius: .4rem; color: #10273c; padding: .6rem; font: inherit }
+  input, button, select { border: 0; border-radius: .4rem; color: #10273c; padding: .6rem; font: inherit }
+  select { background: #ecf5ff }
   input { width: min(20rem, 50%); background: #ecf5ff }
   button { background: #65edbf; font-weight: 600; cursor: pointer }
   button:disabled { color: #bed5e8; background: #265274 }
@@ -34,13 +35,14 @@
     h1 { font-size: 1.1rem }
     p { margin: .2rem 0 }
     video { margin: .3rem auto; max-height: 56vh }
-    input, button { padding: .3rem .6rem }
+    input, button, select { padding: .3rem .6rem }
     td, th { padding: .12rem .35rem }
   }
 </style>
 <h1>Browser video check</h1>
 <p id="status" role="status">Play three local four-second patterns with a quiet test tone. Type during playback.</p>
 <video playsinline></video>
+<select aria-label="Stream"><option>All streams</option></select>
 <button type="button" autofocus>Play patterns</button>
 <input aria-label="Typing check" placeholder="Type here" autocomplete="off" spellcheck="false">
 <p id="keys">Key timing starts with the first key press.</p>
@@ -52,6 +54,7 @@
 <script>
 "use strict";
 const video = document.querySelector("video");
+const selector = document.querySelector("select");
 const button = document.querySelector("button");
 const input = document.querySelector("input");
 const statusLine = document.querySelector("#status");
@@ -81,6 +84,7 @@ const modes = [
                         ['audio/webm; codecs="opus"', "/video/signal.webm"]]],
     ["H.264 + AAC MSE", [[`video/mp4; codecs="${fhd ? "avc1.64002a" : "avc1.42c01e"}, mp4a.40.2"`, "/video/pattern.mp4"]]],
 ];
+for (const [name] of modes) selector.add(new Option(name));
 let round = 0, keyCount = 0, worst = 0;
 let delays;
 input.addEventListener("keydown", () => {
@@ -226,29 +230,34 @@ async function play(name, source) {
 }
 
 button.addEventListener("click", async () => {
-    button.disabled = true;
+    button.disabled = selector.disabled = true;
+    const all = selector.selectedIndex === 0;
+    const selected = all ? modes : [modes[selector.selectedIndex - 1]];
     ++round;
     worst = keyCount = 0;
     rows.replaceChildren();
-    if (fhd) {
-        document.body.classList.add("playing");
-        if (!document.fullscreenElement && document.documentElement.requestFullscreen)
-            await document.documentElement.requestFullscreen().catch(() => {});
-    }
+    if (fhd) document.body.classList.add("playing");
     input.value = "";
     input.focus();
     document.querySelector("#keys").textContent = "Type here during playback.";
     document.title = "Nanami video test";
     let passed = 0;
-    for (const [name, source] of modes) {
+    for (const [index, [name, source]] of selected.entries()) {
         statusLine.textContent = "Playing " + name;
-        if (await play(name, source)) ++passed;
+        // play() must see the click before fullscreen consumes activation.
+        const playback = play(name, source);
+        if (fhd && index === 0 && !document.fullscreenElement &&
+            (innerWidth !== screen.width || innerHeight !== screen.height))
+            document.documentElement.requestFullscreen?.().catch(() => {});
+        if (await playback) ++passed;
     }
-    const ok = passed === modes.length;
+    const ok = passed === selected.length;
     document.body.classList.remove("playing");
-    statusLine.textContent = passed + " of " + modes.length + " playback checks completed.";
-    document.title = ok ? (fhd ? "Nanami-Video-Results" : "Nanami-Video-Passed") : "Nanami-Video-Failed";
-    button.disabled = false;
+    statusLine.textContent = passed + " of " + selected.length + " playback checks completed.";
+    if (!ok) document.title = "Nanami-Video-Failed";
+    else if (!all) document.title = "Nanami-Video-Single";
+    else document.title = fhd ? "Nanami-Video-Results" : "Nanami-Video-Passed";
+    button.disabled = selector.disabled = false;
 });
 </script>
 </html>

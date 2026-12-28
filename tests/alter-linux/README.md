@@ -2056,6 +2056,9 @@ H.264 High at level 4.2, and both target 6 Mbit/s for video.
 
 `Nanami-Video-Results` means that all three clips ended with the expected
 dimensions, duration and changing pixels. Compare the rows for each browser.
+If playback needs a fresh user gesture, select the affected stream and
+press **Play patterns** again. A successful individual run sets the title
+to `Nanami-Video-Single`. Choose **All streams** to repeat the full check.
 
 * **Video area** estimates the displayed picture in device pixels, excluding
   letterboxing. Check for 1920×1080 throughout. Repeat a resized run.

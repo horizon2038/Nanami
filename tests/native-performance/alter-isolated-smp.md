@@ -439,6 +439,91 @@ before and 1.830 ms after (−61.1%). Writing every 16th page took
 4.398 ms and 4.366 ms. Contiguous forward reads took 2.151 ms and
 1.948 ms, and contiguous forward writes took 5.441 ms and 5.298 ms.
 
+### Sparse reads and writes in both directions
+
+Compare the Alter binaries at `f785f75b` and `1d6b05dc`. Use the same
+UID 1000 setup as above. A write at the high edge of a 2 MiB leaf or
+a later non-adjacent write in that leaf can now request a single fresh
+page with live VM peers. A descending stream keeps its remaining lower
+range in one slot. Skipping a gap consumes the hint for that gap. It
+does not make the gap unavailable to the ordinary fault handler.
+The checks for existing backing and the VM barriers for range changes
+are unchanged.
+
+Use the same [parallel test](../alter-linux/anonymous-parallel.c) for
+all runs. Pass `--separate` for four reservations, no option for one
+reservation, and `--sparse-alternate` to mix directions on every 16th
+page. Each boot runs reads on four regions, reads on one, writes on
+four, writes on one, then the two sparse cases with mixed directions.
+Each of the four workers owns 2 MiB. In mixed runs, two start at the
+last page and work backwards. All other runs start at the first page.
+
+On four vCPUs, alternate new, old, old, new, old, new, new, old,
+old, new. Reverse the labels for one vCPU. Run the first six boots on
+four vCPUs, the first six on one and then the last four on each.
+As above the entries are medians of five boot medians, in milliseconds
+for all four workers together. Each boot median uses nine measurements.
+
+| First access | 1 vCPU before → after | 4 vCPUs before → after |
+| --- | ---: | ---: |
+| Read, four regions, every 16th page | 1.274 → 1.211 | 1.773 → 1.873 |
+| Read, one region, every 16th page | 1.222 → 1.191 | 1.733 → 1.718 |
+| Read, one region, every 16th page, mixed directions | 1.482 → 1.191 | 2.928 → 1.614 |
+| Write, four regions, every 16th page | 1.861 → 1.242 | 4.531 → 1.831 |
+| Write, one region, every 16th page | 1.869 → 1.265 | 4.450 → 1.751 |
+| Write, one region, every 16th page, mixed directions | 1.586 → 1.219 | 3.747 → 1.691 |
+| Read, four regions, every page | 1.554 → 1.466 | 1.946 → 1.922 |
+| Read, four regions, every page, mixed directions | 1.649 → 1.656 | 2.028 → 2.124 |
+| Read, one region, every page | 1.336 → 1.355 | 1.790 → 1.827 |
+| Read, one region, every page, mixed directions | 1.331 → 1.341 | 1.847 → 1.787 |
+| Write, four regions, every page | 3.843 → 3.908 | 5.287 → 5.164 |
+| Write, four regions, every page, mixed directions | 3.941 → 3.967 | 5.457 → 5.273 |
+| Write, one region, every page | 3.952 → 3.883 | 5.219 → 5.280 |
+| Write, one region, every page, mixed directions | 3.908 → 3.946 | 5.361 → 5.288 |
+
+On four vCPUs the three sparse write times fell by 54.9–60.7%. A
+mixed-direction sparse read took 44.9% less time. Forward sparse
+reads over four separate regions took 5.6% longer. The five boot
+medians for this case were 1.723 / 1.773 / 1.834 / 1.706 / 1.793 ms
+before and 2.245 / 1.873 / 1.715 / 1.843 / 2.000 ms after. Contiguous
+reads with mixed directions over four regions took 4.7% longer.
+On one vCPU the sparse write times fell by 23.1–33.3%.
+
+The earlier four-worker two-byte case measured 19,025 → 19,138 ops/s
+on one vCPU and 12,777 → 12,949 on four. All 60 peer checks and all
+120 parallel tests passed on these 20 boots. They check the resulting
+bytes, including skipped pages and private writes after a shared zero
+read, outside the timed interval.
+
+Repeat with `--mode utd`, reversing the old and new labels. Use the
+same number of boots on four vCPUs. For one vCPU, use just the first
+six boots (three per build). All 48 peer checks and 96 parallel tests
+passed. Times are in milliseconds.
+
+| First access, UtD | 1 vCPU before → after | 4 vCPUs before → after |
+| --- | ---: | ---: |
+| Read, four regions, every 16th page | 1.321 → 1.266 | 1.760 → 1.745 |
+| Read, one region, every 16th page | 1.244 → 1.244 | 1.762 → 1.778 |
+| Read, one region, every 16th page, mixed directions | 1.482 → 1.199 | 2.893 → 1.611 |
+| Write, four regions, every 16th page | 1.959 → 1.298 | 4.341 → 1.798 |
+| Write, one region, every 16th page | 1.879 → 1.259 | 4.211 → 1.786 |
+| Write, one region, every 16th page, mixed directions | 1.577 → 1.220 | 3.115 → 1.727 |
+| Read, four regions, every page | 1.496 → 1.453 | 1.928 → 1.928 |
+| Read, four regions, every page, mixed directions | 1.682 → 1.625 | 2.090 → 2.176 |
+| Read, one region, every page | 1.306 → 1.418 | 1.799 → 1.796 |
+| Read, one region, every page, mixed directions | 1.334 → 1.385 | 1.811 → 1.817 |
+| Write, four regions, every page | 3.856 → 3.869 | 5.305 → 5.283 |
+| Write, four regions, every page, mixed directions | 4.020 → 3.970 | 5.451 → 5.282 |
+| Write, one region, every page | 3.874 → 3.808 | 5.340 → 5.291 |
+| Write, one region, every page, mixed directions | 3.973 → 3.932 | 5.426 → 5.319 |
+
+The sparse writes took 44.6–58.6% less time on four vCPUs and
+22.6–33.7% less on one. On one vCPU, contiguous forward reads in the
+same region took 8.6% longer. On four vCPUs, the four-worker two-byte
+test measured 13,199 → 13,144 ops/s. The single-worker controls for
+getpid, UNIX 64 B and untouched map/release fell by 4.3%, 5.7% and
+5.5%, respectively. None of those controls exercise the sparse path.
+
 ## Futex wakes and two-thread handoffs
 
 [futex-wake.c](../alter-linux/futex-wake.c) leaves up to 256 threads

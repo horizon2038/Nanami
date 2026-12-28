@@ -64,6 +64,56 @@ enumeration, relative opens, `fstatfs`, short reads, positioned reads
 and rejection of writes. Omit that option only to time revisions
 without the CPU list files.
 
+## Debian guest timings
+
+Use the [pinned x86-64 setup](alter-isolated-smp.md#reproduction) with
+the same Alpha and Debian disk in each boot. Vary only the Alter/Linux
+executable. In Nanami Shell, start
+`negoto run -b /alter/linux/debian-user d` in the default isolated mode.
+As UID 1000, verify the initial CPU count with `nproc` and
+`getconf _NPROCESSORS_ONLN` and run the test above.
+
+* A (`26bf79a1`) formats CPU records on every read.
+* B (`6f5944ec`) reuses the boot count and the formatted CPU records.
+* C (`242523b3`) also serves CPU lists from sysfs and reads warm data
+  directly into the transfer buffer. Pass `--sysfs` on C.
+
+Each value is the median of three boot medians, in microseconds per
+pair of queries or full file read. The byte count in the table is the
+size requested from each `read`. The initial reference read warms the
+file before timing. Alternate groups of three boots on four vCPUs and one
+vCPU, in order ABC / CBA / BCA / ACB / CAB / BAC.
+
+| vCPUs | Query | A | B | C |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | Both sysconf calls | 29.498 | 25.030 | 16.394 |
+| 1 | /proc/stat, 4,096 B | 16.156 | 11.609 | 11.392 |
+| 1 | /proc/cpuinfo, 4,096 B | 38.612 | 10.766 | 10.706 |
+| 1 | /proc/cpuinfo, 37 B | 139.611 | 27.434 | 26.679 |
+| 1 | /proc/cpuinfo, 1 B | 3,692.140 | 623.600 | 602.720 |
+| 4 | Both sysconf calls | 29.162 | 24.818 | 17.725 |
+| 4 | /proc/stat, 4,096 B | 16.964 | 13.069 | 12.057 |
+| 4 | /proc/cpuinfo, 4,096 B | 48.735 | 11.332 | 11.056 |
+| 4 | /proc/cpuinfo, 37 B | 568.220 | 80.461 | 78.767 |
+| 4 | /proc/cpuinfo, 1 B | 19,172.450 | 2,606.620 | 2,476.950 |
+
+The CPU records occupied 223 bytes on one vCPU and 892 on four.
+With a 37-byte buffer, a caller on four vCPUs needed 25 data reads
+and one EOF read. Formatting the entire text for each of those reads
+cost much more than serving the requested range. B accounts for most
+of the reduction. For large reads on one vCPU the B and C boot ranges
+overlap (10.686–10.804 and 10.452–11.107 µs for `/proc/cpuinfo`).
+These measurements do not include the first allocation of the cache.
+
+The two `sysconf` queries together took 29.162 µs on A and 17.725 µs
+on C on four vCPUs. The three C boot medians were 19.708, 16.715 and
+17.725 µs. In this case glibc could read the CPU lists directly on C.
+All runs checked that restricting the calling thread to one CPU left
+the machine counts unchanged. Single additional boots of B and C on
+two vCPUs passed the same checks with 446 bytes of CPU records.
+The one-byte read on those two boots took 1,214 and 1,260 µs
+respectively. A single pair is insufficient to compare timing.
+
 ## Verification
 
 Serial `linux-procfs`, `linux-path-lookup`, `linux-directory` and `linux-random`

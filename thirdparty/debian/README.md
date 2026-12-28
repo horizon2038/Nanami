@@ -746,6 +746,17 @@ sides of the triangle diagonal. The GPU desktop sets
 for the shipped Xorg modesetting configuration without explicit modifiers.
 Both ordinary profiles and the GPU console keep their previous environment.
 
+The private Venus ICD can send a completed 32-bit X11 image through a
+read-only MIT-SHM attachment when the X server supports it. The queue
+manager waits for the present fence, copies visible pixels into one
+staging area per swapchain and waits for Xorg to consume the frame
+before reusing it. A missing extension, incompatible format, allocation
+failure or refused attach leaves ordinary X11 image uploads available.
+Set `MESA_VK_WSI_DEBUG=noshm` for the [socket control](../../tests/graphics/README.md#comparing-zink-window-systems).
+This changes the transfer to Xorg. Rendering still uses Vulkan and Xorg
+still presents through DRM/KMS. The copy path does not require DRI3 or
+provide hardware video decoding.
+
 When the imported graphics archive contains Debian's `libgallium-25.0.7-*.so`,
 the builder installs `/usr/share/drirc.d/98-nanami-zink.conf`. Mesa 25.0.7
 advertises `GLX_OML_sync_control` on Zink but its drisw path lacks the

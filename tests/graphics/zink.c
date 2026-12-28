@@ -43,6 +43,9 @@ static void check(int success, const char *op) {
 
 #include "zink-context.h"
 #include "zink-readback.h"
+#ifndef NANAMI_FREEBSD_STATIC
+#include "x11-upload.h"
+#endif
 
 static GLuint shader(GLenum type, const char *src) {
     GLuint id = glCreateShader(type);
@@ -164,6 +167,9 @@ int main(int argc, char **argv) {
             int valid = check_x11_pixels(image->data, SIDE, image->bytes_per_line);
             XDestroyImage(image);
             check(valid, "Zink window presentation");
+        }
+        if (getenv("NANAMI_CHECK_X11_UPLOAD")) {
+            check_x11_upload(&ctx);
         }
 #endif
     }

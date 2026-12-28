@@ -1,0 +1,205 @@
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -87,6 +87,7 @@
+    bool is_proprietary_x11;
+    bool is_xwayland;
+    bool has_mit_shm;
++   bool can_upload_shm;
+    bool has_xfixes;
+ };
+
+@@ -352,9 +353,17 @@
+       wsi_conn->is_proprietary_x11 = true;
+
+    wsi_conn->has_mit_shm = false;
++   wsi_conn->can_upload_shm = false;
++#ifdef HAVE_SYS_SHM_H
++   /* Probe local XShm once per connection. Uploads require neither
++    * DRI3 nor VK_EXT_external_memory_host.
++    */
++   if (wsi_dev->sw && !(WSI_DEBUG & WSI_DEBUG_NOSHM))
++      wsi_conn->can_upload_shm = x11_xcb_display_supports_xshm(conn);
++#endif
+ #if defined(HAVE_X11_DRM) && defined(HAVE_SYS_SHM_H)
+    if (wsi_conn->has_dri3 && wsi_conn->has_present && wants_shm) {
+-      wsi_conn->has_mit_shm = x11_xcb_display_supports_xshm(conn);
++      wsi_conn->has_mit_shm = wsi_conn->can_upload_shm;
+    }
+ #endif
+
+@@ -1111,6 +1120,9 @@
+    bool                                         has_dri3_modifiers;
+    bool                                         has_mit_shm;
+    bool                                         has_async_may_tear;
++   bool                                         try_upload;
++   xcb_shm_seg_t                                upload_seg;
++   uint8_t *                                    upload;
+
+    xcb_connection_t *                           conn;
+    xcb_window_t                                 window;
+@@ -1486,19 +1498,96 @@
+    return x11_swapchain_result(chain, VK_SUCCESS);
+ }
+ #endif
+-/**
+- * Send image to X server unaccelerated (software drivers).
++/* With no importable host memory there is no shared X pixmap. After the
++ * present fence, the single queue manager can still copy into a reusable
++ * read-only XShm attachment instead of writing entire images to the socket.
++ * The segment belongs to this swapchain, not to its individual images.
+  */
+-static VkResult
+-x11_present_to_x11_sw(struct x11_swapchain *chain, uint32_t image_index)
++static void
++x11_finish_upload(struct x11_swapchain *chain)
+ {
+-   assert(!chain->base.image_info.explicit_sync);
+-   struct x11_image *image = &chain->images[image_index];
++#ifdef HAVE_SYS_SHM_H
++   if (chain->upload) {
++      xcb_shm_detach(chain->conn, chain->upload_seg);
++      shmdt(chain->upload);
++      chain->upload = NULL;
++   }
++#endif
++}
+
+-   /* Begin querying this before submitting the frame for improved async performance.
+-    * In this _sw() mode we're expecting network round-trip delay, not just UNIX socket delay. */
+-   xcb_get_geometry_cookie_t geom_cookie = xcb_get_geometry(chain->conn, chain->window);
++static bool
++x11_upload_image(struct x11_swapchain *chain, struct x11_image *image,
++                  xcb_void_cookie_t *cookie)
++{
++#ifdef HAVE_SYS_SHM_H
++   const uint32_t width = chain->extent.width, height = chain->extent.height;
++   const uint32_t pitch = image->base.row_pitches[0];
++   if (image->rectangle_count || width > UINT16_MAX || height > UINT16_MAX ||
++       !width || !height || pitch < width * 4 || !image->base.cpu_map)
++      return false;
++
++   if (chain->try_upload) {
++      chain->try_upload = false;
++      const uint64_t size = (uint64_t)width * 4 * height;
++      if (size > UINT32_MAX ||
++          vk_format_get_blocksize(chain->base.image_info.create.format) != 4)
++         return false;
++
++      xcb_format_iterator_t fmt = xcb_setup_pixmap_formats_iterator(xcb_get_setup(chain->conn));
++      while (fmt.rem && fmt.data->depth != chain->depth)
++         xcb_format_next(&fmt);
++      if (!fmt.rem || fmt.data->bits_per_pixel != 32 || fmt.data->scanline_pad > 32)
++         return false;
++
++      const int id = shmget(IPC_PRIVATE, size, IPC_CREAT | 0600);
++      if (id < 0)
++         return false;
++      void *ptr = shmat(id, NULL, 0);
++      /* Linux keeps an attached segment alive until the last detach. */
++      if (shmctl(id, IPC_RMID, NULL) < 0 || ptr == (void *)-1) {
++         if (ptr != (void *)-1)
++            shmdt(ptr);
++         return false;
++      }
++
++      chain->upload_seg = xcb_generate_id(chain->conn);
++      xcb_void_cookie_t attach =
++         xcb_shm_attach_checked(chain->conn, chain->upload_seg, id, true);
++      xcb_generic_error_t *err = xcb_request_check(chain->conn, attach);
++      if (err || xcb_connection_has_error(chain->conn)) {
++         free(err);
++         shmdt(ptr);
++         return false;
++      }
++      chain->upload = ptr;
++   }
++   if (!chain->upload)
++      return false;
++
++   /* Zink can pad the pitch. Only copy visible pixels into the X segment. */
++   const uint8_t *src = image->base.cpu_map;
++   const size_t row = width * 4;
++   if (pitch == row) {
++      memcpy(chain->upload, src, row * height);
++   } else {
++      for (uint32_t y = 0; y < height; y++)
++         memcpy(chain->upload + y * row, src + (size_t)y * pitch, row);
++   }
++
++   *cookie = xcb_shm_put_image_checked(chain->conn, chain->window, chain->gc,
++                                       width, height, 0, 0, width, height, 0, 0,
++                                       chain->depth, XCB_IMAGE_FORMAT_Z_PIXMAP,
++                                       false, chain->upload_seg, 0);
++   return true;
++#else
++   return false;
++#endif
++}
+
++static void
++x11_put_pixels(struct x11_swapchain *chain, uint32_t image_index)
++{
++   struct x11_image *image = &chain->images[image_index];
+    xcb_void_cookie_t cookie;
+    void *myptr = image->base.cpu_map;
+    size_t hdr_len = sizeof(xcb_put_image_request_t);
+@@ -1552,6 +1641,33 @@
+          y_todo -= this_lines;
+       }
+    }
++}
++
++static VkResult
++x11_present_to_x11_sw(struct x11_swapchain *chain, uint32_t image_index)
++{
++   assert(!chain->base.image_info.explicit_sync);
++   struct x11_image *image = &chain->images[image_index];
++
++   xcb_void_cookie_t upload;
++   bool sent = x11_upload_image(chain, image, &upload);
++   /* The geometry reply follows the shared read. On the socket path keep
++    * starting the round trip before sending the pixels.
++    */
++   xcb_get_geometry_cookie_t geom_cookie = xcb_get_geometry(chain->conn, chain->window);
++   if (sent) {
++      /* Finish the read before overwriting the single segment. If X
++       * rejects it, send this frame and future frames over the socket.
++       */
++      xcb_generic_error_t *err = xcb_request_check(chain->conn, upload);
++      if (err || xcb_connection_has_error(chain->conn)) {
++         free(err);
++         x11_finish_upload(chain);
++         sent = false;
++      }
++   }
++   if (!sent && !xcb_connection_has_error(chain->conn))
++      x11_put_pixels(chain, image_index);
+
+    xcb_flush(chain->conn);
+
+@@ -2437,6 +2553,8 @@
+    wsi_queue_push(&chain->present_queue, UINT32_MAX);
+    thrd_join(chain->queue_manager, NULL);
+    thrd_join(chain->event_manager, NULL);
++   x11_finish_upload(chain);
++   xcb_free_gc(chain->conn, chain->gc);
+
+    if (!chain->base.image_info.explicit_sync)
+       wsi_queue_destroy(&chain->acquire_queue);
+@@ -2728,6 +2846,7 @@
+    chain->status = VK_SUCCESS;
+    chain->has_dri3_modifiers = wsi_conn->has_dri3_modifiers;
+    chain->has_mit_shm = wsi_conn->has_mit_shm;
++   chain->try_upload = wsi_conn->can_upload_shm;
+    chain->has_async_may_tear = present_caps & XCB_PRESENT_CAPABILITY_ASYNC_MAY_TEAR;
+
+    /* When images in the swapchain don't fit the window, X can still present them, but it won't
+@@ -2854,7 +2973,8 @@
+       wsi_queue_destroy(&chain->acquire_queue);
+
+ fail_init_images:
++   xcb_free_gc(chain->conn, chain->gc);
+    for (uint32_t j = 0; j < image; j++)
+       x11_image_finish(chain, pAllocator, &chain->images[j]);
+
+ fail_register:

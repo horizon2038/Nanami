@@ -254,6 +254,22 @@ For a Linux control without a DRI3 display, such as Xvfb, select
 CPU copy for presentation. Classify it as such. A renderer string
 alone can survive a failed swap.
 
+For a transfer and resize check, keep the test window unobscured and run
+
+```sh
+export NANAMI_CHECK_X11=1 NANAMI_CHECK_X11_UPLOAD=1
+for window in x11 glx; do
+    gl-check venus-intel "$window"
+    MESA_VK_WSI_DEBUG=noshm gl-check venus-intel "$window"
+done
+```
+
+The additional check submits nine changing frames at each size. It reads
+the first and last frames through Xorg, including the rightmost pixels of
+513- and 269-pixel rows. Both the normal path and the explicit socket
+control must pass. Use the X11 transfer counters or a protocol trace
+to distinguish shared uploads from socket uploads. Both use the same GPU.
+
 ## Comparing Zink readback paths
 
 Use `--venus-drm zink-pbo` on the staged guest or run

@@ -15,6 +15,7 @@ patch --batch --fuzz=0 -d "$out/source" -p1 <"$(dirname "$0")/mesa-26.0.3-superv
 patch --batch --fuzz=0 -d "$out/source" -p1 <"$(dirname "$0")/mesa-26.0.3-blob-buffers.patch"
 patch --batch --fuzz=0 -d "$out/source" -p1 <"$(dirname "$0")/mesa-26.0.3-feedback.patch"
 patch --batch --fuzz=0 -d "$out/source" -p1 <"$(dirname "$0")/mesa-26.0.3-command-storage.patch"
+patch --batch --fuzz=0 -d "$out/source" -p1 <"$(dirname "$0")/mesa-26.0.3-x11-shm.patch"
 meson setup "$out/build" "$out/source" --wrap-mode=nodownload --buildtype=release \
     -Dplatforms="${NANAMI_VENUS_PLATFORMS:-x11}" -Dgallium-drivers= -Dvulkan-drivers=virtio -Dglx=disabled \
     -Degl=disabled -Dgbm=disabled -Dllvm=disabled -Dshared-glapi=disabled \

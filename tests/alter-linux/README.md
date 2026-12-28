@@ -2485,6 +2485,23 @@ measured samples with rotating order. Check for 20 `EXEC-PERF` rows and
 `EXEC-PERF-PASS`. Use `exec-access` and `exec-cache` to check authorization
 and freshness separately before measuring.
 
+## Parallel append and shared offsets
+
+Build `cc -O2 -Wall -Wextra -Werror tests/alter-linux/append-parallel.c -o append-parallel`
+and run it inside a writable directory on guest ext2. The initial checks
+use `dup`, a separate description, `pwrite` on an append descriptor and
+`ftruncate`. A subsequent write must choose the new EOF even when the
+shared cursor is beyond it.
+
+One or four child processes then write 1,024 records of 64 bytes per
+sample in total. Each writer uses an independently opened descriptor.
+Timed work starts when the parent releases the children and ends after
+reaping them. Outside the timer the parent checks total size, every
+byte and per-writer record order. For a control, the same writers use
+positioned writes to interleaved locations. One warmup per case precedes
+five measured rounds with rotating order. Expect 20 `APPEND-PERF` rows
+and `APPEND-PERF-PASS`.
+
 ## Paired recvmsg on a shared VM
 
 Build with

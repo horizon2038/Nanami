@@ -594,6 +594,44 @@ other guest work too, so subtracting that total from the process clock
 would be incorrect. Pin each vCPU to its own idle core when reproducing
 the clock bounds. The test keeps the same bounds under contention.
 
+## Repeated dynamic exec
+
+A warm credentialed exec used to query file size and version separately
+after each open. The loader now receives both from the opened inode.
+That saves one stat on a cache hit for the executable and one for its
+ELF interpreter. Each open still checks permission on its own inode.
+An uncached read still checks the version after reading.
+
+We compared `27a0abf4` with the combined open and stat path on four
+pinned vCPUs using one or four independent processes. The regular-user
+profile ran new, old, old, new, old, new. The root profile ran old, new,
+new, old, new, old. Both ran from disposable qcow2 snapshots in isolated
+mode. Before timing each boot, run `exec-cache` and `exec-self` plus
+`exec-access` for the regular user.
+
+Build [exec-parallel.c](../alter-linux/exec-parallel.c) dynamically
+with `cc -O2 -Wall -Wextra -Werror` and run it in the guest's home directory.
+One child re-executes 64 times, or four children each re-execute 16 times.
+The table reports total elapsed milliseconds including fork and wait.
+The last row is a separate fork/exec/wait loop using `/usr/bin/true` from
+[debian-performance.c](../alter-linux/debian-performance.c), run three
+times per boot. Take the median of five values per boot for each re-exec
+case and nine for the loop, then the median across boots.
+
+| Work | UID 1000 before → after (ms) | UID 0 before → after (ms) |
+| --- | ---: | ---: |
+| Absolute path, 1 child | 69.381 → 69.654 | 70.116 → 69.210 |
+| Absolute path, 4 children | 75.396 → 75.950 | 75.079 → 74.057 |
+| `/proc/self/exe`, 1 child | 70.338 → 68.831 | 69.304 → 69.067 |
+| `/proc/self/exe`, 4 children | 74.347 → 75.246 | 74.890 → 73.708 |
+| 16 fork, exec, wait cycles | 28.843 → 28.677 | 28.728 → 28.664 |
+
+The changes range from a 2.1% decrease to a 1.2% increase in elapsed
+time. The removed stat is visible in the host request counts. These
+measurements do not show a consistent speedup for a complete exec.
+The measurements predate the compatibility retry for servers that
+reject the optional output and used servers that accepted it.
+
 ## Reproduction
 
 The host was a four-core Intel N150 without SMT running Linux

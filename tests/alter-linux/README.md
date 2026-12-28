@@ -2475,6 +2475,16 @@ Run the binary in a Debian rootfs as a non-root user. Require exit status
 the original executable remains visible through readlink while argv[0]
 and AT_EXECFN retain the names supplied by the caller.
 
+For a fixed amount of dynamic loader work, build a separate executable
+with `cc -O2 -Wall -Wextra -Werror tests/alter-linux/exec-parallel.c -o exec-parallel`.
+Run it from a file inside the Debian guest. Each sample forks one or four
+children, executes the same program 64 times in total and waits for all
+children. It compares the absolute filename with `/proc/self/exe`. Each
+restart uses the previous `AT_EXECFN`. One warmup per case precedes five
+measured samples with rotating order. Check for 20 `EXEC-PERF` rows and
+`EXEC-PERF-PASS`. Use `exec-access` and `exec-cache` to check authorization
+and freshness separately before measuring.
+
 ## Paired recvmsg on a shared VM
 
 Build with

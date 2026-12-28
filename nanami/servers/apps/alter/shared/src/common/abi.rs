@@ -1,5 +1,8 @@
 use nanami_runtime::Word;
 
+// 16..19 are graphics worker aliases. The adjacent service and worker
+// slots 20..39 are also fully occupied, including deferred mmap at 34.
+pub const SLOT_AUDIO_SERVICE: Word = 15;
 pub const SLOT_SERVICE_PORT: Word = 20;
 pub const SLOT_POSIX_SERVICE: Word = 22;
 pub const SLOT_TERMINAL_SERVICE: Word = 23;
@@ -10,7 +13,6 @@ pub const SLOT_HONOKA_PRESENT_NOTIFICATION_BASE: Word = 27;
 pub const SLOT_TIMER_SERVICE: Word = 31;
 pub const SLOT_RTC_SERVICE: Word = 32;
 pub const SLOT_VFS_SERVICE: Word = 33;
-pub const SLOT_AUDIO_SERVICE: Word = 34;
 
 pub const ALTER_REQUEST_CONTROL: Word = 0xb101;
 pub const ALTER_REQUEST_LOAD_ELF: Word = 0xb102;

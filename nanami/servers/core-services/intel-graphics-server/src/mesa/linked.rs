@@ -179,8 +179,12 @@ impl Session {
         vm.usage(&self.client)
     }
 
+    pub fn aborted(&self) -> bool {
+        self.client.aborted()
+    }
+
     pub fn idle(&self) -> bool {
-        self.device.context == 0 && self.device.lost == 0 && self.client.drained()
+        self.device.context == 0 && (self.device.lost == 0 || self.aborted()) && self.client.drained()
     }
 
     pub fn pin(
@@ -200,6 +204,23 @@ impl Session {
         vm: &mut Resident<impl Engine>,
         driver: Driver<'_>,
         f: F,
+    ) -> Result<T, RequestError> {
+        if self.aborted() {
+            return Err(RequestError::Transport);
+        }
+        self.step(vm, driver, f, false)
+    }
+
+    /// Only unmap and destroy may enter an aborted ICD. It keeps its lost
+    /// flag, so no new allocations or GPU work can be issued by the ICD.
+    pub fn cleanup<T>(
+        &mut self, vm: &mut Resident<impl Engine>, driver: Driver<'_>, f: impl FnOnce() -> T,
+    ) -> Result<T, RequestError> {
+        self.step(vm, driver, f, self.aborted())
+    }
+
+    fn step<T, F: FnOnce() -> T>(
+        &mut self, vm: &mut Resident<impl Engine>, driver: Driver<'_>, f: F, cleanup: bool,
     ) -> Result<T, RequestError> {
         // Revoking peer views is safe on loss. Re-entering the ICD to
         // read or free potentially live DMA is not.
@@ -235,7 +256,9 @@ impl Session {
                 )
             })
         })?;
-        if status != 0 {
+        // nanami_intel_step returns -3 even after a successful teardown
+        // callback in an already lost session. Require the actual result.
+        if status != 0 && !(cleanup && status == -3) {
             return Err(RequestError::Transport);
         }
         call.result.ok_or(RequestError::Protocol)

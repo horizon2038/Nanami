@@ -30,6 +30,13 @@ enum Fault {
     L3Policy,
     BatchAccess,
     StaleAccess,
+    Runtime(Incident),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Incident {
+    PrivateFault, Msi, WrongOwner, Sticky, OtherEngine, Global, MissingWake, BusyIrq, StopRejected,
+    Moving, MovingOnAck, NoAck, StuckRing, FaultStuck, BadHwsp, BadReadback,
 }
 
 struct Render {
@@ -69,6 +76,29 @@ impl Render {
         let descriptor = self.port.last_chunk::<4>().unwrap();
         assert_eq!(&descriptor[..3], &[0, 0, id]);
         assert_eq!(descriptor[3] & 4095, if self.broadwell { 0x13d } else { 0x11d });
+        if let Fault::Runtime(incident) = self.fault {
+            if id == 8 {
+                // One failed client after the trusted seven submissions.
+                assert_ne!(descriptor[3], self.port[3]);
+                assert_eq!((model.regs[&0x23a0] >> 8) & 7, 1);
+                model.regs.extend([
+                    (0x2034, 0x40), (0x2030, 0x78), (0x203c, 1), (0x209c, 0),
+                    (0x206c, 0xffdf_ffff), (0x23a0, 2), (0x2234, 0x24029),
+                    (0x2238, if incident == Incident::WrongOwner { id - 1 } else { id }),
+                    (0x4094, if incident == Incident::OtherEngine { 0x10d1 } else { 0xd1 }),
+                ]);
+                match incident {
+                    Incident::Global => { model.regs.insert(0x4b14, 16); }
+                    Incident::MissingWake => { model.regs.insert(0xd84, 0); }
+                    Incident::BusyIrq => { model.regs.insert(0x44308, 4); }
+                    _ => {}
+                }
+                return;
+            }
+        }
+        // After resetting the queue the probe must use its own previous
+        // image and the new CSB cursor. Never replay the failed ID.
+        let job = if id > 8 { id - 8 } else { id };
         assert_eq!(descriptor[3], self.port[3]);
         let base = (descriptor[3] as usize) & !4095;
         let words = |addr, count| unsafe { std::slice::from_raw_parts(addr as *const u32, count) };
@@ -80,7 +110,7 @@ impl Render {
         assert_eq!(context[7] % 8, 0);
         let saved = model.ggtt(base + 2 * PAGE) as *mut u32;
         // Model a hardware context write outside the register page.
-        assert_eq!(unsafe { saved.read() }, id - 1);
+        assert_eq!(unsafe { saved.read() }, if id == 9 { 7 } else { id - 1 });
         unsafe { saved.write(id) };
         let pages = if self.broadwell { 20 } else { 22 };
         let wa = base + (pages + 2) * PAGE;
@@ -202,7 +232,7 @@ impl Render {
         let batch = (ring[2] as usize) | ((ring[3] as usize) << 32);
         assert_eq!(&ring[..2], &[0, 0x18800101]);
         assert_eq!(batch >> 47, 0x1ffff);
-        assert_eq!(batch & (PAGE - 1), (id as usize - 1) * 64);
+        assert_eq!(batch & (PAGE - 1), (job as usize - 1) * 64);
         // A stalled cache flush and a distinct GGTT post-sync write,
         // including in polling mode. Only the latter may name the fence.
         assert_eq!(&ring[4..10], &[0x7a000004, 0x00141021, 0, 0, 0, 0]);
@@ -241,8 +271,8 @@ impl Render {
         // Check CPU writes to both lines before either modeled store.
         unsafe {
             assert_eq!(start.read_volatile(), !packet[3]);
-            assert_eq!(start.add(1).read_volatile(), id);
-            assert_eq!(start.add(PAGE / 4 - 2).read_volatile(), !id);
+            assert_eq!(start.add(1).read_volatile(), job);
+            assert_eq!(start.add(PAGE / 4 - 2).read_volatile(), !job);
             assert_eq!(start.add(PAGE / 4 - 1).read_volatile(), !packet[7]);
         }
         if self.fault == Fault::LostCpuWrite {
@@ -295,7 +325,7 @@ impl Render {
             // Each single-element list first reports IDLE_TO_ACTIVE.
             // Include misleading fields that must never be interpreted as
             // completion, then advance again through the six-entry ring.
-            let active = (2 * (id - 1)) % 6;
+            let active = (2 * (job - 1)) % 6;
             let first = 0x2370 + active as usize * 8;
             model.regs.insert(first, 0x19);
             model.regs.insert(first + 4, id);
@@ -320,6 +350,18 @@ impl Render {
 
 impl Registers for Render {
     fn read(&self, offset: Word) -> u32 {
+        if self.port.len() == 8 * 4 {
+            match (self.fault, offset) {
+                (Fault::Runtime(Incident::Moving), 0x2074) => {
+                    let mut model = self.hardware.0.borrow_mut();
+                    let counter = model.regs.entry(offset).or_default();
+                    *counter += 4;
+                    return *counter;
+                }
+                (Fault::Runtime(Incident::BadHwsp), 0x2080) if self.resets == 2 => return 0,
+                _ => {}
+            }
+        }
         if let Fault::SetupReadback(register, value) = self.fault {
             if register == offset {
                 return value;
@@ -351,23 +393,40 @@ impl Registers for Render {
             }
             0x209c => {
                 let previous = model.regs.get(&offset).copied().unwrap_or(0);
-                if self.fault != Fault::StopRejected {
+                if !matches!(self.fault, Fault::StopRejected | Fault::Runtime(Incident::StopRejected)) {
                     let mask = value >> 16;
                     model.regs.insert(offset, previous & !mask | value & mask);
                 }
             }
             0x20d0 => {
                 if value & 1 != 0 {
-                    assert_eq!(model.regs[&0x209c] & 0x300, 0x300);
+                    let expected = if matches!(self.fault, Fault::Runtime(_)) { 0x100 } else { 0x300 };
+                    assert_eq!(model.regs[&0x209c] & 0x300, expected);
+                    if self.fault == Fault::Runtime(Incident::MovingOnAck) {
+                        model.regs.insert(0x2140, 8);
+                    }
                     assert_ne!(model.regs[&0x209c], u32::MAX);
                 }
-                let ready = value & 1 != 0 && self.fault != Fault::NoResetAck;
+                let ready = value & 1 != 0 && !matches!(self.fault, Fault::NoResetAck | Fault::Runtime(Incident::NoAck));
                 model.regs.insert(offset, if ready { 3 } else { 0 });
             }
             0x941c => {
                 assert_eq!(value, 2);
                 assert_eq!(model.regs[&0x20d0], 3);
                 self.resets += 1;
+                if self.resets == 2 && matches!(self.fault, Fault::Runtime(_)) {
+                    if self.fault != Fault::Runtime(Incident::StuckRing) {
+                        model.regs.insert(0x203c, 0);
+                    }
+                    model.regs.extend([(0x209c, 0x300), (0x2080, 0), (0x23a0, 0), (0x229c, 0)]);
+                }
+            }
+            0x4094 => {
+                assert_eq!(self.resets, 2);
+                assert_eq!(value, 0xd0);
+                if self.fault != Fault::Runtime(Incident::FaultStuck) {
+                    model.regs.insert(offset, value);
+                }
             }
             0x44308 => {
                 assert_eq!(model.regs[&0x44200], 0);
@@ -551,6 +610,93 @@ fn incomplete_fences_or_saves_only_request_render_reset_and_keep_dma_pinned() {
         for page in base..base + 24 {
             assert_ne!(hw.pte(page) & 1, 0);
         }
+    }
+}
+
+#[test]
+fn only_a_new_stopped_private_fault_can_release_the_aborted_session() {
+    use exec::{Binding, Completion, ExecBuffer, Point};
+    use Incident::*;
+    for incident in [
+        PrivateFault, Msi, WrongOwner, Sticky, OtherEngine, Global, MissingWake, BusyIrq, StopRejected,
+        Moving, MovingOnAck, NoAck, StuckRing, FaultStuck, BadHwsp, BadReadback,
+    ] {
+        let (mut hw, owner, topology) = Render::setup(Fault::Runtime(incident));
+        let queue = rcs::prepare(&mut hw, 8192, 0, &topology, &owner).unwrap();
+        let raw = hw.hardware.0.clone();
+        let stats = rcs::Counters::default();
+        let mut irq = Delivery { fault: Fault::Runtime(incident), actions: vec![] };
+        let mode = if incident == Msi {
+            rcs::Probe::Interrupt(&mut irq)
+        } else {
+            rcs::Probe::Poll
+        };
+        rcs::with_device(&mut hw, queue, 0, mode, 8 * PAGE, &stats, |vm| {
+            assert!(vm.drained());
+            stats.enable_recovery(&topology);
+            {
+                let mut model = raw.borrow_mut();
+                for offset in [0xa188, 0x130044, 0xa278, 0xd84] {
+                    *model.regs.entry(offset).or_default() |= 1;
+                }
+                if incident == Sticky {
+                    model.regs.insert(0x4094, 0xd1);
+                }
+            }
+            let mut client = mesa::Client::default();
+            let (handle, sync) = vm.with_client(&mut client, |vm| {
+                let (handle, _) = vm.create(PAGE).unwrap();
+                let sync = vm.create_sync(Completion::Binary(false)).unwrap();
+                vm.upload(handle, 0, &0x0500_0000u32.to_le_bytes()).unwrap();
+                (handle, sync)
+            })?;
+            let batch = ExecBuffer {
+                context: 1,
+                flags: exec::NO_RELOC | exec::HANDLE_LUT | exec::FENCE_ARRAY,
+                batch_start: 0, batch_length: 8,
+                objects: &[Binding::new(handle, 0x20_0000, softpin::PINNED | softpin::ADDRESS_48, PAGE)],
+                points: &[Point { handle: sync, value: 0, flags: exec::SIGNAL }],
+            };
+            let attempt = vm.with_client(&mut client, |vm| vm.execute(&batch))?;
+            assert_eq!(attempt, Err(RequestError::Transport), "{incident:?}");
+            let reset = matches!(incident, PrivateFault | Msi | BadReadback);
+            assert_eq!(client.aborted(), reset, "{incident:?}");
+            assert_eq!(vm.lost(), !reset, "{incident:?}");
+            assert_eq!(stats.activity.get().submitted, 8);
+            assert_eq!(stats.activity.get().completed, 7);
+            let check = stats.recheck(vm, |vm| {
+                assert!(reset);
+                assert_eq!(stats.activity.get().completed, 14);
+                assert!(!vm.drained()); // aborted client still owns both handles
+                if incident == BadReadback { return Err(RequestError::Protocol); }
+                Ok(())
+            });
+            assert_eq!(vm.lost(), !matches!(incident, PrivateFault | Msi));
+            if matches!(incident, PrivateFault | Msi) {
+                assert_eq!(check, Ok(true));
+                assert_eq!(stats.recheck(vm, |_| panic!()), Ok(false));
+                vm.with_client(&mut client, |vm| {
+                    assert_eq!(vm.query_sync(sync), Ok(Completion::Binary(false)));
+                    assert_eq!(vm.execute(&batch), Err(RequestError::Transport));
+                    vm.destroy_sync(sync).unwrap();
+                    vm.close(handle).unwrap();
+                })?;
+                assert!(vm.drained());
+            } else {
+                assert_eq!(check.is_err(), incident == BadReadback);
+                assert!(vm.with_client(&mut client, |vm| vm.close(handle))?.is_err());
+                assert!(!vm.drained());
+            }
+            Ok(())
+        }).unwrap();
+        assert_eq!(hw.read(0x20d0), 0, "{incident:?}");
+        let gdrst = matches!(incident, PrivateFault | Msi | StuckRing | FaultStuck | BadHwsp | BadReadback);
+        assert_eq!(hw.resets, if gdrst { 2 } else { 0 }, "{incident:?}");
+        let jobs = if matches!(incident, PrivateFault | Msi | BadReadback) { 15 } else { 8 };
+        assert_eq!(hw.port.len(), jobs * 4, "{incident:?}");
+        assert_eq!(stats.activity.get().interrupts, if incident == Msi { 14 } else { 0 });
+        assert_eq!(hw.read(0x44200), 0);
+        assert_eq!(hw.read(0x44308), if incident == BusyIrq { 4 } else { 0 });
     }
 }
 
@@ -749,7 +895,9 @@ impl rcs::Message for Delivery {
     }
     fn wait(&mut self, _: Word) -> Result<(), RequestError> {
         self.actions.push("wait");
-        if self.fault == Fault::NoMessage {
+        if self.fault == Fault::NoMessage
+            || (self.fault == Fault::Runtime(Incident::Msi) && self.actions.len() == 9)
+        {
             Err(RequestError::Transport)
         } else {
             Ok(())

@@ -171,6 +171,12 @@ impl<E: Engine> nanami_gpu::render::Driver for Device<'_, E> {
         if self.vm.lost() {
             return Err(RequestError::Transport);
         }
+        if c.producer.aborted() {
+            // Acknowledged reset. Fail, never signal, every outstanding
+            // bit so close can release this session and its imports.
+            c.notified = false;
+            return Ok((0, core::mem::take(&mut c.pending)));
+        }
         let renderer = c.renderer;
         let result = c.producer.call(self.vm, self.driver, || unsafe {
             (self.driver.ops.nn_vkr_poll)(renderer, true, closing)
@@ -282,7 +288,7 @@ impl<E: Engine> nanami_gpu::render::Driver for Device<'_, E> {
             }
             r.attached = false;
         } else if r.blob != 0 && !r.released() {
-            if !c.producer.call(self.vm, self.driver, || unsafe {
+            if !c.producer.cleanup(self.vm, self.driver, || unsafe {
                 (self.driver.ops.nn_vkr_unmap)(renderer, r.blob)
             })? || !r.released()
             {
@@ -313,7 +319,7 @@ impl<E: Engine> nanami_gpu::render::Driver for Device<'_, E> {
         // the last reference to stream memory or any release cookie.
         if !c.renderer.is_null() {
             let renderer = &mut c.renderer;
-            c.producer.call(self.vm, self.driver, || unsafe {
+            c.producer.cleanup(self.vm, self.driver, || unsafe {
                 (self.driver.ops.nn_vkr_destroy)(core::mem::replace(renderer, ptr::null_mut()));
             })?;
         }

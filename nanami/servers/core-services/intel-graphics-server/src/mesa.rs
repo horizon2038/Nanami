@@ -83,6 +83,10 @@ impl Accounts {
 }
 
 impl Client {
+    pub fn aborted(&self) -> bool {
+        self.handles.aborted
+    }
+
     pub fn drained(&self) -> bool {
         self.handles.empty() && self.accounts.empty()
     }
@@ -119,8 +123,18 @@ impl<E: Engine> Resident<E> {
     }
 
     pub fn drained(&self) -> bool {
-        !self.context.lost() && self.context.empty() && self.accounts.empty()
-            && Rc::strong_count(&self.home) == 1
+        self.home_drained() && Rc::strong_count(&self.home) == 1
+    }
+
+    /// The trusted producer must release all of its objects even if
+    /// other sessions still have mappings in this pool.
+    pub(super) fn home_drained(&self) -> bool {
+        !self.context.lost() && !self.context.handles.aborted
+            && self.context.empty() && self.accounts.empty()
+    }
+
+    pub(super) fn quarantine(&mut self) {
+        self.context.quarantine();
     }
 
     /// The freestanding ICD calls back synchronously with this exclusive

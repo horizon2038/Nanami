@@ -1,6 +1,9 @@
 //! Broadwell and Gen9 render command streamer. Only a trusted, in-process producer
 //! may follow the MI readback test on the private queue.
 extern crate alloc;
+#[path = "rcs/recovery.rs"]
+mod recovery;
+use recovery::Recovery;
 use crate::{
     blt,
     exec::{self, Binding, Completion, ExecBuffer, Outcome, Point, Retirement},
@@ -142,13 +145,13 @@ impl Sources {
             || regs.read(RCS_IMR) & USER_INTERRUPT != 0
             || regs.read(GT_IMR) & USER_INTERRUPT != 0
         {
-            let _ = sources.disarm(regs);
+            let _ = sources.disarm(regs, false);
             return Err(RequestError::Protocol);
         }
         Ok(sources)
     }
 
-    fn disarm(self, regs: &mut impl Registers) -> Result<(), RequestError> {
+    fn disarm(self, regs: &mut impl Registers, retired: bool) -> Result<(), RequestError> {
         regs.write(MASTER_IRQ, 0);
         let master = regs.read(MASTER_IRQ);
         regs.write(RCS_IMR, u32::MAX);
@@ -161,7 +164,8 @@ impl Sources {
         regs.write(GT_IMR, self.previous_mask);
         let restored = regs.read(GT_IMR);
         if master & MASTER_ENABLE != 0
-            || pending != USER_INTERRUPT
+            || pending & !USER_INTERRUPT != 0
+            || (retired && pending != USER_INTERRUPT)
             || remaining & USER_INTERRUPT != 0
             || restored != self.previous_mask
         {
@@ -177,6 +181,7 @@ impl Sources {
 
 #[derive(Default)]
 pub struct Counters {
+    recovery: Cell<Recovery>,
     pub activity: Cell<Activity>,
     pub timing: Cell<QueueTiming>,
     stall: Cell<Option<QueueStall>>,
@@ -224,6 +229,9 @@ impl<R: Registers> exec::Engine for RenderEngine<'_, '_, R> {
     }
 
     fn select(&mut self, owner: &alloc::rc::Rc<()>) -> Result<(), RequestError> {
+        if matches!(self.counters.recovery.get(), Recovery::Verify(_)) {
+            return Err(RequestError::Transport);
+        }
         self.queue.select_render(owner)
     }
 
@@ -243,8 +251,9 @@ impl<R: Registers> exec::Engine for RenderEngine<'_, '_, R> {
         // and separately after CSB save, fence and idle all agree.
         let mut stats = self.counters.activity.get();
         let mut posted = || stats.submitted = stats.submitted.saturating_add(1);
-        let (retirement, delivery) = match self.message.as_deref_mut() {
-            None => (queue.submit(regs, commands.words(false), posted), Ok(())),
+        let watch = self.counters.watch(regs);
+        let (retirement, delivery, restored) = match self.message.as_deref_mut() {
+            None => (queue.submit(regs, commands.words(false), posted), Ok(()), true),
             Some(message) => {
                 let sources = match Sources::arm(regs) {
                     Ok(sources) => sources,
@@ -259,19 +268,37 @@ impl<R: Registers> exec::Engine for RenderEngine<'_, '_, R> {
                     posted();
                     delivery = message.wait(timer);
                 });
-                let source = sources.disarm(regs);
-                if let Err(error) = delivery {
+                let source = sources.disarm(regs, retired.is_ok());
+                // A batch that never reached MI_USER_INTERRUPT also
+                // lacks a message. Only diagnose delivery after retirement.
+                if let (Ok(_), Err(error)) = (&retired, &delivery) {
                     nanami_runtime::println!(
-                        "[intel-graphics] RCS MSI delivery failed: {} retired={} irq-source={}",
-                        error, retired.is_ok(), source.is_ok()
+                        "[intel-graphics] RCS MSI delivery failed: {} retired=true irq-source={}",
+                        error, source.is_ok()
                     );
                 }
-                (retired, delivery.and(source))
+                let restored = source.is_ok();
+                (retired, delivery.and(source), restored)
             }
         };
         match retirement {
             Err(error) => {
                 self.counters.stall.set(queue.stall);
+                if let Some(topology) = watch.filter(|_| restored && recovery::candidate(queue.stall)) {
+                    self.counters.recovery.set(Recovery::Disabled);
+                    match recovery::restart(regs, queue, timer, &topology) {
+                        Ok(()) => {
+                            self.counters.activity.set(Activity { fault: QueueFault::EngineReset, ..stats });
+                            self.counters.recovery.set(Recovery::Verify(topology));
+                            return Retirement::Reset(error);
+                        }
+                        Err(reason) => {
+                            nanami_runtime::println!("[intel-graphics] RCS recovery refused: {}", reason);
+                            self.counters.activity.set(Activity { fault: QueueFault::RetirementUnknown, ..stats });
+                            return Retirement::Uncertain(error);
+                        }
+                    }
+                }
                 let reset = queue.stop_and_reset(regs);
                 stats.fault = if reset.is_ok() { QueueFault::EngineReset } else { QueueFault::RetirementUnknown };
                 self.counters.activity.set(stats);
@@ -347,6 +374,13 @@ pub(super) fn prepare_awake(
     {
         return Err(RequestError::Unsupported);
     }
+    configure(regs, timer, topology, stage)?;
+    Queue::new(regs, entries, timer, policy, Some(config), stage)
+}
+
+fn configure(
+    regs: &mut impl Registers, timer: Word, topology: &Topology, stage: &mut StartupFailure,
+) -> Result<(), RequestError> {
     *stage = StartupFailure::Workarounds;
     match topology.platform {
         crate::topology::Platform::Broadwell => initialize_broadwell(regs, timer)?,
@@ -358,7 +392,7 @@ pub(super) fn prepare_awake(
             initialize_cache_policy(regs)?;
         }
     }
-    Queue::new(regs, entries, timer, policy, Some(config), stage)
+    Ok(())
 }
 
 /// Broadwell uses inline memory object controls. The Gen9 MOCS and L3
@@ -508,6 +542,7 @@ pub fn with_device<R: Registers, T>(
     counters: &Counters,
     ready: impl FnOnce(&mut Resident<RenderEngine<'_, '_, R>>) -> Result<T, RequestError>,
 ) -> Result<T, RequestError> {
+    counters.recovery.set(Recovery::Disabled);
     counters.timing.set(QueueTiming::default());
     counters.stall.set(None);
     counters.memory_failure.set(None);
@@ -643,7 +678,7 @@ fn exercise(context: &mut Resident<impl exec::Engine>, counters: &Counters) -> R
         }
     }
     context.unmap(result_page, PAGE_BYTES)?;
-    if !context.drained() {
+    if !context.home_drained() {
         return Err(RequestError::Protocol);
     }
     Ok(())

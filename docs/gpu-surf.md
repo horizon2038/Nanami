@@ -227,6 +227,31 @@ fault is not proof that the current batch caused it. An uncertain
 completion still quarantines the engine and its DMA. The model cannot
 confirm whether this change prevents the Coffee Lake stall.
 
+### Recovery after a private render fault
+
+The native Coffee Lake service arms recovery after verifying its
+initial stores, triangle and compute readback. A timeout is eligible
+only if the GT fault was clear before submission and now records an RCS
+page fault in a private address space. The [active context ID](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/gt/intel_execlists_submission.c#L2177-L2180)
+must match the submitted descriptor. Any sign of completion, a foreign
+interrupt or unreadable status prevents recovery.
+
+The driver latches STOP_RING and samples the ring, batch address,
+active head, context status, fault and INSTDONE for 50 one-millisecond
+intervals. It checks again after READY_TO_RESET, before writing the
+render reset domain. The [i915 stop sequence](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/gt/intel_execlists_submission.c#L2797-L2812)
+explains the risk of resetting a progressing batch. No BLT or full GT
+reset is issued. Any failed check leaves DMA quarantined.
+
+After a confirmed reset and queue setup, the failed producer gets an
+error. Its signal points stay unsignaled and outstanding rings report
+failure. The driver restores its own context and reruns the seven MI
+store jobs and Mesa readback before accepting another request.
+`RCS after fault verified=true` records that both checks passed.
+A failed readback stops further submissions. The model tests inject
+the timeout, check both MSI and polling, and exercise refusal paths.
+Actual reset behavior still needs validation on the affected GPU.
+
 ## Repeated keys during successful allocations
 
 On four KVM vCPUs at 1920×1080 with VirtIO Venus, Surf sometimes read

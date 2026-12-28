@@ -101,6 +101,10 @@ impl Service {
         self.native.idle() && self.render.idle()
     }
 
+    pub(super) fn wake_pending(&mut self) {
+        self.render.wake_pending(render::Context::notify);
+    }
+
     pub fn request<E: Engine>(
         &mut self,
         device: &mut Device<'_, E>,
@@ -133,7 +137,7 @@ impl Service {
         if !lost && device.vm.lost() {
             // The notifying request and every waiter see the same fault,
             // even if the Venus decoder produced a normal reply.
-            self.render.wake_pending(render::Context::notify);
+            self.wake_pending();
             return Err(RequestError::Transport);
         }
         reply
@@ -281,7 +285,7 @@ impl<E: Engine> Driver for Device<'_, E> {
             // Clear the pointer inside the callback only. A failed entry
             // remains owned and a failed return must never double-destroy.
             let renderer = &mut c.renderer;
-            c.producer.call(self.vm, self.driver, || unsafe {
+            c.producer.cleanup(self.vm, self.driver, || unsafe {
                 (self.driver.ops.nn_vkr_destroy)(core::mem::replace(renderer, ptr::null_mut()));
             })?;
         }

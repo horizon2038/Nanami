@@ -76,6 +76,9 @@ pub enum Outcome {
 pub enum Retirement {
     Retired,
     Rejected(RequestError),
+    // The engine was reset and all its DMA stopped. This producer's
+    // saved image and completion points cannot be used again.
+    Reset(RequestError),
     Uncertain(RequestError),
 }
 
@@ -135,6 +138,7 @@ pub struct Context<E> {
 /// or a numeric handle that selects another producer's namespace.
 #[derive(Default)]
 pub(super) struct Handles {
+    pub(super) aborted: bool,
     owner: Rc<()>,
     buffers: BTreeMap<u32, Rc<GpuBuffer>>,
     imports: BTreeMap<u32, Rc<DriverPin>>,
@@ -185,6 +189,10 @@ impl<E: Engine> Context<E> {
 
     pub fn lost(&self) -> bool {
         self.lost
+    }
+
+    pub(super) fn quarantine(&mut self) {
+        self.lost = true;
     }
 
     pub fn buffer_bytes(&self, handle: u32) -> Result<Word, RequestError> {
@@ -365,7 +373,7 @@ impl<E: Engine> Context<E> {
     }
 
     fn ready(&self, exec: &ExecBuffer) -> Result<bool, RequestError> {
-        if self.lost {
+        if self.lost || self.handles.aborted {
             return Err(RequestError::Transport);
         }
         if exec.context != self.id
@@ -462,6 +470,10 @@ impl<E: Engine> Context<E> {
         }
         if let Err(error) = work.retire(self.engine.tables()) {
             self.lost = true;
+            return Err(error);
+        }
+        if let Retirement::Reset(error) = status {
+            self.handles.aborted = true;
             return Err(error);
         }
         if let Retirement::Rejected(error) = status {

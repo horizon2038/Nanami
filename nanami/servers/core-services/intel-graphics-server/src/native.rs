@@ -65,6 +65,7 @@ pub fn run(
                 driver,
             };
             nanami_runtime::println!("[intel-graphics] Venus ready slots={}", server.count());
+            counters.enable_recovery(&topology);
             diagnostic.state = State::Verified;
             diagnostic.checked_pixels = report.checked;
             if let Some(screen) = display.as_deref_mut() {
@@ -87,7 +88,22 @@ pub fn run(
                     }
                     return Ok(current.encode());
                 }
-                server.request(&mut device, owner, args)
+                let reply = server.request(&mut device, owner, args);
+                let recovered = counters.recheck(device.vm, |vm| {
+                    let (result, report, _) = crate::linked::check(vm, driver)?;
+                    if !report.verified(result, id.device) {
+                        return Err(RequestError::Protocol);
+                    }
+                    Ok(())
+                });
+                if matches!(recovered, Ok(false)) {
+                    return reply;
+                }
+                // A failed recheck quarantines the whole device. A successful
+                // one still fails this request and the aborted client's fences.
+                nanami_runtime::println!("[intel-graphics] RCS after fault verified={}", recovered.is_ok());
+                server.wake_pending();
+                Err(RequestError::Transport)
             }) {
                 nanami_runtime::println!("[intel-graphics] service failed: {}", error);
             }

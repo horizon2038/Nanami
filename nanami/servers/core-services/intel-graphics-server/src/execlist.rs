@@ -69,6 +69,13 @@ impl Streamer {
     /// execlists_reset_prepare / intel_engine_stop_cs). On failure leave
     /// the owner stopped and its DMA quarantined.
     pub fn stop_and_reset(self, regs: &mut impl Registers, timer: Word) -> Result<(), RequestError> {
+        self.stop(regs)?;
+        let mode = self.base() + 0x9c;
+        wait(regs, timer, mode, STOP_RING | IDLE, STOP_RING | IDLE)?;
+        self.reset(regs, timer)
+    }
+
+    pub(super) fn stop(self, regs: &mut impl Registers) -> Result<(), RequestError> {
         let mode = self.base() + 0x9c;
         if regs.read(mode) == u32::MAX
             || regs.read(self.base() + 0xd0) & 5 != 0
@@ -77,12 +84,18 @@ impl Streamer {
             return Err(RequestError::Protocol);
         }
         regs.write(mode, (STOP_RING << 16) | STOP_RING);
-        wait(regs, timer, mode, STOP_RING | IDLE, STOP_RING | IDLE)?;
-        self.reset(regs, timer)
+        Ok(())
     }
 
     /// Only for a quiescent streamer. Never escalate to a full GT reset.
     pub fn reset(self, regs: &mut impl Registers, timer: Word) -> Result<(), RequestError> {
+        self.reset_checked(regs, timer, |_| Ok(()))
+    }
+
+    /// Run the final stop check with RESET_CTL acknowledged, before GDRST.
+    pub(super) fn reset_checked<R: Registers>(
+        self, regs: &mut R, timer: Word, check: impl FnOnce(&R) -> Result<(), RequestError>,
+    ) -> Result<(), RequestError> {
         let domain = match self {
             Self::Blitter => 1 << 3,
             Self::Render => 1 << 1,
@@ -94,6 +107,10 @@ impl Streamer {
         regs.write(request, (1 << 16) | 1);
         let result = (|| {
             wait(regs, timer, request, 2, 2)?;
+            if regs.read(request) & 6 != 2 || regs.read(0x941c) != 0 {
+                return Err(RequestError::Protocol);
+            }
+            check(regs)?;
             for _ in 0..2 {
                 regs.write(0x941c, domain);
                 wait(regs, timer, 0x941c, domain, 0)?;
@@ -171,7 +188,6 @@ impl Queue {
     ) -> Result<Self, RequestError> {
         *stage = StartupFailure::ContextMemory;
         let kind = if policy.is_some() { Streamer::Render } else { Streamer::Blitter };
-        let base = kind.base();
         let (context_bytes, bytes) = match policy.as_ref() {
             Some(p) => (p.context_bytes(), render::Bank::bytes(p)),
             None => (2 * PAGE, 6 * PAGE),
@@ -216,11 +232,28 @@ impl Queue {
                 return Err(error);
             }
         }
+        if let Err(error) = engine.program(regs, stage) {
+            // No descriptor was posted, so this run can still be released.
+            gen9::unbind(regs, start, bytes / PAGE);
+            return Err(error);
+        }
+        Ok(engine)
+    }
+
+    /// Set up a new or reset queue. Never reuse an old completion cursor.
+    /// Keep descriptor IDs increasing across a reset.
+    pub(super) fn program(
+        &mut self, regs: &mut impl Registers, stage: &mut StartupFailure,
+    ) -> Result<(), RequestError> {
+        let kind = self.kind;
+        let base = kind.base();
+        self.csb_head = CSB_LAST;
+        self.stall = None;
         // Leave interrupts masked until a vector is bound.
         regs.write(base + 0x98, u32::MAX);
         regs.write(base + 0xa8, u32::MAX);
         regs.write(base + 0x3a0, (7 << 16) | CSB_LAST | (7 << 24) | (CSB_LAST << 8));
-        let status_page = (gpu + context_bytes + PAGE) as u32;
+        let status_page = (self.gpu + self.context_bytes + PAGE) as u32;
         regs.write(base + 0x80, status_page);
         regs.write(base + 0x29c, (RUN_LIST << 16) | RUN_LIST);
         regs.write(base + 0x9c, STOP_RING << 16);
@@ -250,11 +283,9 @@ impl Queue {
                 "[intel-graphics] {:?} setup refused status-page={} csb-tail={} gfx={:#x} mode={:#x}",
                 kind, page_ok, tail, gfx, mode
             );
-            // No descriptor was posted, so this run can still be released.
-            gen9::unbind(regs, start, bytes / PAGE);
             return Err(RequestError::Protocol);
         }
-        Ok(engine)
+        Ok(())
     }
 
     fn fence_offset(&self) -> Word {
@@ -263,6 +294,11 @@ impl Queue {
 
     pub fn fence(&self) -> Word {
         self.gpu + self.fence_offset()
+    }
+
+    /// EXECLIST_STATUS_HI is the active descriptor's context ID.
+    pub(super) fn active(&self, regs: &impl Registers) -> bool {
+        self.context_id != 0 && regs.read(self.kind.base() + 0x238) == self.context_id
     }
 
     pub fn next_id(&self) -> u32 {

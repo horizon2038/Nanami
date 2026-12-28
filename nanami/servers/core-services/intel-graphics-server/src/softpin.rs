@@ -278,8 +278,9 @@ impl<'a> Submission<'a> {
         })
     }
 
-    // Called only after both context save and fence completion, or
-    // before posting a descriptor. Keep the PPGTT root private to the queue.
+    // Only before posting, after complete retirement, or after an
+    // acknowledged engine reset has terminated DMA. A reset cannot
+    // certify the contents of any output or signal a fence.
     pub fn retire(self, tables: &mut ppgtt::PageTables) -> Result<(), RequestError> {
         if tables.root() != self.root {
             return Err(RequestError::Protocol);

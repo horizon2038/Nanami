@@ -242,7 +242,7 @@ impl Service {
         (GET_INFO..=PRESENT_BATCH).contains(&code)
             || code == venus::REQUEST
             || (resource::GET_PROTOCOL_INFO..=resource::CREATE_MAPPED_IMAGE).contains(&code)
-            || (transaction::GET_DISPLAY_INFO..=transaction::WAIT_SCANOUT).contains(&code)
+            || (transaction::GET_DISPLAY_INFO..=transaction::PREPARE_CURSOR_UPDATE).contains(&code)
     }
     pub fn request(
         &mut self,
@@ -273,7 +273,7 @@ impl Service {
                 self.resources.request(owner, code, args, backend)
             }
             transaction::GET_DISPLAY_INFO..=transaction::SCANOUT
-            | transaction::TEST_CURSOR..=transaction::WAIT_SCANOUT => {
+            | transaction::TEST_CURSOR..=transaction::PREPARE_CURSOR_UPDATE => {
                 self.display_request(owner, code, args, backend)
             }
             GET_INFO => {

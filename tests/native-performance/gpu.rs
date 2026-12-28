@@ -441,6 +441,109 @@ fn cursor_hotspot_is_validated_before_upload_and_latched_until_retirement() {
 }
 
 #[test]
+fn cursor_replacement_reuses_one_allocation_and_waits_for_each_hide() {
+    use display::{Cursor, CREATE_CURSOR, PREPARE_CURSOR_UPDATE, SET_CURSOR};
+    mock::reset();
+    mock::FAKE.with_borrow_mut(|fake| {
+        fake.cursor_support = true;
+        fake.cursor_hotspots = true;
+        fake.cursor_reuse = true;
+        fake.display_owner = 42;
+    });
+    assert!(mock::provider::Service::handles(PREPARE_CURSOR_UPDATE));
+    let mut cursor = Cursor::show(1, 0, 0, |_, _| 0xff00_0000).unwrap();
+    for i in 1..=128 {
+        let hot = [i % 64, i * 2 % 64];
+        cursor = cursor.replace(15, 17, hot, |x, y| {
+            if (x, y) == (0, 0) {
+                mock::FAKE.with_borrow(|fake| assert_eq!(fake.cursor_hides, i));
+            }
+            0xff00_0000 + i as u32
+        }).unwrap();
+        cursor.move_to(13, 14).unwrap();
+        mock::FAKE.with_borrow(|fake| {
+            assert_eq!(fake.last_hotspot, hot);
+            assert_eq!(fake.cursor_updates[2*i - 1], (15, 17, 0xff00_0000 + i as u32, true));
+            assert_eq!(fake.cursor_updates[2*i], (13, 14, 0xff00_0000 + i as u32, false));
+        });
+    }
+    cursor.hide().unwrap();
+    mock::FAKE.with_borrow(|fake| {
+        let count = |op| fake.calls.iter().filter(|call| call.0 == op).count();
+        assert_eq!((count(CREATE_CURSOR), count(DESTROY)), (1, 1));
+        assert_eq!((count(PREPARE_CURSOR_UPDATE), count(SET_CURSOR)), (128, 129));
+        assert_eq!(fake.cursor_hides, 129);
+    });
+}
+
+#[test]
+fn prepare_cursor_update_checks_the_active_lease_and_keeps_uncertain_backing_pinned() {
+    use display::{CREATE_CURSOR, MOVE_CURSOR, PREPARE_CURSOR_UPDATE, SET_CURSOR};
+    mock::reset();
+    mock::FAKE.with_borrow_mut(|fake| {
+        fake.cursor_support = true;
+        fake.display_owner = 42;
+    });
+    let create = || {
+        let (status, id, _) = mock::call(CREATE_CURSOR,
+            [64 | (64 << 32), 256, display::ARGB8888 as Word, 0], 4).unwrap();
+        assert_eq!(status, 0);
+        [id, 0, 0, 0]
+    };
+    let current = create();
+    let other = create();
+    let prepare = |args: [Word; 4]| mock::call(PREPARE_CURSOR_UPDATE,
+        args, if args[2] == 0 { 3 } else { 4 }).unwrap().0;
+    assert_eq!(mock::call(SET_CURSOR, current, 3).unwrap().0, 0);
+    assert_ne!(prepare(current), 0);
+    mock::FAKE.with_borrow_mut(|f| f.cursor_reuse = true);
+    assert_ne!(prepare(other), 0);
+    mock::caller(43);
+    assert_ne!(prepare(current), 0);
+    mock::caller(42);
+    for bad in [[current[0], 80, 0, 0], [current[0], 0, 1, 0], [current[0], 0, 0, 1]] {
+        assert_ne!(prepare(bad), 0);
+    }
+    mock::FAKE.with_borrow_mut(|fake| {
+        assert_eq!(fake.cursor_hides, 0);
+        fake.cursor_hotspots = true;
+        fake.fail_release = true;
+    });
+    assert_ne!(prepare([current[0], 0, 64 << 32, 0]), 0);
+    assert_eq!(mock::call(MOVE_CURSOR, current, 3).unwrap().0, 0);
+    assert_ne!(prepare(current), 0);
+    assert_ne!(prepare(current), 0);
+    assert_ne!(mock::call(MOVE_CURSOR, current, 3).unwrap().0, 0);
+    assert_ne!(mock::call(SET_CURSOR, other, 3).unwrap().0, 0);
+    mock::FAKE.with_borrow_mut(|fake| {
+        assert_eq!(fake.cursor_hides, 1);
+        fake.fail_release = false;
+    });
+    assert_eq!(mock::call(DESTROY, current, 2).unwrap().0, 0);
+    assert_eq!(mock::call(SET_CURSOR, other, 3).unwrap().0, 0);
+    assert_eq!(prepare(other), 0);
+    assert_ne!(prepare(other), 0);
+    assert_ne!(mock::call(MOVE_CURSOR, other, 3).unwrap().0, 0);
+    assert_eq!(mock::call(DESTROY, other, 2).unwrap().0, 0);
+}
+
+#[test]
+fn failed_cursor_prepare_never_writes_pixels() {
+    for reuse in [false, true] {
+        mock::reset();
+        mock::FAKE.with_borrow_mut(|fake| {
+            fake.cursor_support = true;
+            fake.cursor_reuse = reuse;
+            fake.display_owner = 42;
+        });
+        let c = display::Cursor::show(1, 0, 0, |_, _| 0).unwrap();
+        mock::FAKE.with_borrow_mut(|f| f.fail_release = reuse);
+        assert!(c.replace(1, 1, [0, 0], |_, _| panic!("write before retirement")).is_err());
+    }
+    mock::reset();
+}
+
+#[test]
 fn cursor_retains_uncertain_dma_until_hide_is_acknowledged() {
     mock::reset();
     mock::FAKE.with_borrow_mut(|fake| {

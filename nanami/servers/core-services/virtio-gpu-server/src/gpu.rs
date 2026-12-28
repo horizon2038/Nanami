@@ -144,7 +144,7 @@ impl<T: Transport> Backend for Display<T> {
                 max_damage: 1,
                 features: DAMAGE_TRACKING
                     | if self.queue.cursor_available() {
-                        HARDWARE_CURSOR | CURSOR_HOTSPOT
+                        HARDWARE_CURSOR | CURSOR_HOTSPOT | CURSOR_REUSE
                     } else {
                         0
                     },

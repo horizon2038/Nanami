@@ -14,7 +14,7 @@ pub fn info(port: Word) -> Result<DisplayInfo, RequestError> {
 }
 
 /// The display owns this plane independently of the primary. The image
-/// stays fixed until hide. Only coordinates cross IPC on pointer motion.
+/// stays fixed while visible. Only coordinates cross IPC on pointer motion.
 pub struct Cursor(Surface);
 
 impl Cursor {
@@ -32,35 +32,63 @@ impl Cursor {
         x: u32,
         y: u32,
         hotspot: [Word; 2],
-        mut pixel: impl FnMut(Word, Word) -> u32,
+        pixel: impl FnMut(Word, Word) -> u32,
     ) -> Result<Self, RequestError> {
         if hotspot.iter().any(|&v| v >= CURSOR_SIDE) {
             return Err(RequestError::InvalidArgument);
         }
-        let hot = hotspot[0] | (hotspot[1] << 32);
         let layout = Layout::new(CURSOR_SIDE, CURSOR_SIDE, CURSOR_SIDE * 4)
             .ok_or(RequestError::InvalidArgument)?;
         let cursor = Self(super::allocate(port, layout, 0, CREATE_CURSOR)?);
-        let result = cursor.position(TEST_CURSOR, x, y, hot).and_then(|()| {
+        cursor.upload(TEST_CURSOR, x, y, hotspot, pixel)
+    }
+
+    /// A CURSOR_REUSE provider acknowledges the end of device reads
+    /// before the first store. On error retire the cursor as for show.
+    pub fn replace(
+        self,
+        x: u32,
+        y: u32,
+        hotspot: [Word; 2],
+        pixel: impl FnMut(Word, Word) -> u32,
+    ) -> Result<Self, RequestError> {
+        if hotspot.iter().any(|&v| v >= CURSOR_SIDE) {
+            self.hide()?;
+            return Err(RequestError::InvalidArgument);
+        }
+        self.upload(PREPARE_CURSOR_UPDATE, x, y, hotspot, pixel)
+    }
+
+    fn upload(
+        self,
+        prepare: Word,
+        x: u32,
+        y: u32,
+        hotspot: [Word; 2],
+        mut pixel: impl FnMut(Word, Word) -> u32,
+    ) -> Result<Self, RequestError> {
+        let hot = hotspot[0] | (hotspot[1] << 32);
+        let result = self.position(prepare, x, y, hot).and_then(|()| {
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
             for row in 0..CURSOR_SIDE {
                 for col in 0..CURSOR_SIDE {
-                    // SAFETY: the cursor allocation spans all 64 rows and
-                    // has not been submitted to the display controller yet.
+                    // SAFETY: all 64 rows belong to this cursor. The plane
+                    // is either new or confirmed idle by the display.
                     unsafe {
-                        (cursor.0.address as *mut u32)
+                        (self.0.address as *mut u32)
                             .add(row * CURSOR_SIDE + col)
                             .write(pixel(col, row));
                     }
                 }
             }
             core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-            cursor.position(SET_CURSOR, x, y, hot)
+            self.position(SET_CURSOR, x, y, hot)
         });
         if let Err(error) = result {
-            cursor.hide()?;
+            self.hide()?;
             return Err(error);
         }
-        Ok(cursor)
+        Ok(self)
     }
 
     fn position(&self, code: Word, x: u32, y: u32, hot: Word) -> Result<(), RequestError> {

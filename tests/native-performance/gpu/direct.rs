@@ -121,6 +121,7 @@ fn intel_cursor_hotspot_encodes_negative_coordinates_without_moving_the_pointer(
         let mut shared = Shared { owner: 42 };
         let mut adapter = adapter::Adapter { display: &mut display, shared: &mut shared };
         assert_ne!(adapter.display().unwrap().info.features & CURSOR_HOTSPOT, 0);
+        assert_ne!(adapter.display().unwrap().info.features & CURSOR_REUSE, 0);
         let mut service = gpu_provider::Service::default();
         let mut call = |code, args| service.request(42, code, args, &mut adapter);
         let (id, _) = call(CREATE_CURSOR, [64 | 64 << 32, 256, ARGB8888 as Word, 0]).unwrap();
@@ -136,6 +137,16 @@ fn intel_cursor_hotspot_encodes_negative_coordinates_without_moving_the_pointer(
             call(MOVE_CURSOR, [id, x | y << 32, 0, 0]).unwrap();
             assert_eq!(read(), register);
         }
+        let live = || MODEL.with_borrow(|m| m.mmio[(0x700ac + pipe * 0x1000) / 4]);
+        let base = live();
+        assert_ne!(base, 0);
+        let next = [id, 0, 2 | 3 << 32, 0];
+        call(PREPARE_CURSOR_UPDATE, next).unwrap();
+        assert_eq!(live(), 0);
+        assert!(call(MOVE_CURSOR, [id, 0, 0, 0]).is_err());
+        call(SET_CURSOR, next).unwrap();
+        assert_eq!(live(), base);
+        assert_eq!(read(), 0x8003_8002);
         call(DESTROY, [id, 0, 0, 0]).unwrap();
     }
 }

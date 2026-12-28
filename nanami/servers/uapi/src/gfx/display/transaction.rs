@@ -38,6 +38,10 @@ pub const QUEUE_SCANOUT: Word = 0x5021;
 /// [image, reservation, 0, 0]. Only a confirmed latch returns the new
 /// presentation point and the old release point, exactly as for SCANOUT.
 pub const WAIT_SCANOUT: Word = 0x5022;
+/// Same arguments as SET_CURSOR. Validate the replacement and hide the
+/// active cursor. Only a successful reply permits rewriting this buffer.
+/// SET_CURSOR latches the new image. MOVE remains invalid until then.
+pub const PREPARE_CURSOR_UPDATE: Word = 0x5023;
 pub const MAX_SCANOUT_WAIT_MS: Word = 200;
 
 pub const FRAMEBUFFER: u8 = 1;
@@ -56,6 +60,8 @@ pub const QUEUED_SCANOUT: u64 = 1 << 8;
 /// TEST and SET accept an image-relative hotspot packed as x | y << 32.
 /// Both coordinates must be less than CURSOR_SIDE.
 pub const CURSOR_HOTSPOT: u64 = 1 << 9;
+/// The display can retire cursor reads while retaining the same mapping.
+pub const CURSOR_REUSE: u64 = 1 << 10;
 pub const MAX_DAMAGE: usize = 3;
 
 pub const XRGB8888: u32 = u32::from_le_bytes(*b"XR24");

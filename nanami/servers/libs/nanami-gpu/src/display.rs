@@ -111,7 +111,7 @@ impl Service {
         }
         let display = backend.display()?;
         match code {
-            TEST_CURSOR | SET_CURSOR | MOVE_CURSOR => {
+            TEST_CURSOR | SET_CURSOR | MOVE_CURSOR | PREPARE_CURSOR_UPDATE => {
                 display.check_cursor(owner)?;
                 let slot = self.buffers[self.slot_index(owner, args[0])?].unwrap();
                 let x = args[1] & 0xffff_ffff;
@@ -130,9 +130,26 @@ impl Service {
                     backend.update_cursor(slot.buffer, x, y, cursor.hotspot, false)?;
                 } else {
                     let hotspot = [args[2] & 0xffff_ffff, args[2] >> 32];
-                    if self.cursor.is_some() || hotspot.iter().any(|&v| v >= CURSOR_SIDE)
+                    if hotspot.iter().any(|&v| v >= CURSOR_SIDE)
                         || (args[2] != 0 && display.info.features & CURSOR_HOTSPOT == 0)
                     {
+                        return Err(RequestError::InvalidArgument);
+                    }
+                    if code == PREPARE_CURSOR_UPDATE {
+                        if display.info.features & CURSOR_REUSE == 0 {
+                            return Err(RequestError::Unsupported);
+                        }
+                        let cursor = self.cursor.as_mut()
+                            .filter(|c| c.id == slot.buffer.id && c.active)
+                            .ok_or(RequestError::InvalidArgument)?;
+                        // A failed disable must keep the backing pinned. No
+                        // motion or further update may race its retirement.
+                        cursor.active = false;
+                        backend.hide_cursor(slot.buffer)?;
+                        self.cursor = None;
+                        return Ok((0, 0));
+                    }
+                    if self.cursor.is_some() {
                         return Err(RequestError::InvalidArgument);
                     }
                     if code == SET_CURSOR {

@@ -22,7 +22,9 @@ impl Backend for Adapter<'_> {
                     | PAGE_FLIP
                     | VBLANK
                     | if self.display.modeset_available() { MODESET | ATOMIC_COMMIT } else { 0 }
-                    | if self.display.cursor_available() { HARDWARE_CURSOR | CURSOR_HOTSPOT } else { 0 }
+                    | if self.display.cursor_available() {
+                        HARDWARE_CURSOR | CURSOR_HOTSPOT | CURSOR_REUSE
+                    } else { 0 }
                     | if self.display.queued_available() { QUEUED_SCANOUT } else { 0 }
                     | if self.display.direct_available() {
                         DIRECT_SCANOUT

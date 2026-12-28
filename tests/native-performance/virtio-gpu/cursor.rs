@@ -177,6 +177,32 @@ fn virtio_cursor_upload_carries_the_hotspot_and_moves_keep_logical_coordinates()
 }
 
 #[test]
+fn cursor_replacement_retires_the_old_plane_and_transfers_into_the_same_resource() {
+    let mut display = device();
+    assert_ne!(display.display().unwrap().info.features & tx::CURSOR_REUSE, 0);
+    let mut service = Service::default();
+    let mut call = |code, args| service.request(42, code, args, &mut display);
+    let (id, address) = call(tx::CREATE_CURSOR, [64 | 64 << 32, 256, tx::ARGB8888 as Word, 0]).unwrap();
+    unsafe { store32(address, 0x04030201) };
+    call(tx::SET_CURSOR, [id, 0, 0, 0]).unwrap();
+    let next = [id, 5 | 8 << 32, 3 | 4 << 32, 0];
+    call(tx::PREPARE_CURSOR_UPDATE, next).unwrap();
+    assert!(call(tx::MOVE_CURSOR, [id, 0, 0, 0]).is_err());
+    unsafe { store32(address + 4, 0x08070605) };
+    call(tx::SET_CURSOR, next).unwrap();
+    model(|m| assert_eq!(m.resources[&2].pixels[4..8], [5, 6, 7, 8]));
+    call(DESTROY, [id, 0, 0, 0]).unwrap();
+    let q = &display.queue.transport;
+    assert_eq!(q.hotspot, [3, 4]);
+    assert_eq!(q.commands, [
+        (wire::UPDATE_CURSOR, 2, 0, 0),
+        (wire::UPDATE_CURSOR, 0, 0, 0),
+        (wire::UPDATE_CURSOR, 2, 5, 8),
+        (wire::UPDATE_CURSOR, 0, 0, 0),
+    ]);
+}
+
+#[test]
 fn cursor_reclaims_by_id_and_quarantines_bad_completions_independently() {
     let mut d = device();
     let q = &mut d.queue;

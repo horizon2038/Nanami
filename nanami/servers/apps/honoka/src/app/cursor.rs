@@ -189,20 +189,23 @@ impl CursorPlane {
         image: Option<&CursorImage>,
     ) {
         let initial = matches!(self, Self::Pending);
-        if let Self::Active(cursor) = core::mem::replace(self, Self::Composited) {
-            if let Err(error) = cursor.hide() {
-                nanami_runtime::println!("[honoka] cursor retirement failed: {:?}", error);
-                return;
+        let reuse = fb.image.as_ref().is_some_and(|i| i.features & display::CURSOR_REUSE != 0);
+        let hotspot = image.map_or([0, 0], |cursor| cursor.hotspot);
+        let pixel = |col, row| match image {
+            Some(cursor) => cursor.pixels[row * SIDE + col],
+            None => sprite(col, row, fill, outline),
+        };
+        let result = match core::mem::replace(self, Self::Composited) {
+            Self::Active(cursor) if reuse => cursor.replace(x as u32, y as u32, hotspot, pixel),
+            previous => {
+                if let Self::Active(cursor) = previous {
+                    if let Err(error) = cursor.hide() {
+                        nanami_runtime::println!("[honoka] cursor retirement failed: {:?}", error);
+                        return;
+                    }
+                }
+                display::Cursor::show_with_hotspot(fb.display_port, x as u32, y as u32, hotspot, pixel)
             }
-        }
-        let result = match image {
-            Some(image) => display::Cursor::show_with_hotspot(
-                fb.display_port, x as u32, y as u32, image.hotspot,
-                |col, row| image.pixels[row * SIDE + col],
-            ),
-            None => display::Cursor::show(fb.display_port, x as u32, y as u32, |col, row| {
-                sprite(col, row, fill, outline)
-            }),
         };
         match result {
             Ok(cursor) => {

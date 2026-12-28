@@ -1055,6 +1055,15 @@ cannot authorize a move or free uncertain DMA. A cursor cannot be
 imported as a primary image. Framebuffer-only clients keep the CPU
 cursor.
 
+With CURSOR_REUSE, Honoka keeps one 16 KiB cursor buffer when switching
+between Xorg shapes and the native arrow. PREPARE_CURSOR_UPDATE checks
+the proposed position and hotspot and requires the current owner and
+active cursor ID. It waits for VirtIO cursorq completion or for the Intel
+plane to disable and latch across a frame boundary. Honoka can then
+rewrite the pixels and send SET_CURSOR on the same ID. A failed disable
+blocks both movement and rewriting until retirement succeeds.
+Providers without this feature keep the destroy and create sequence.
+
 The position always names the pixel under the pointer. VirtIO supplies
 the hotspot in UPDATE_CURSOR and keeps MOVE_CURSOR unchanged. Intel
 subtracts the hotspot before arming CURPOS. Each axis has its own sign

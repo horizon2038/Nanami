@@ -36,6 +36,7 @@ pub struct Fake {
     pub refresh: u32,
     pub cursor_support: bool,
     pub cursor_hotspots: bool,
+    pub cursor_reuse: bool,
     pub last_hotspot: [Word; 2],
     pub fail_cursor: bool,
     pub cursor_updates: Vec<(Word, Word, u32, bool)>,
@@ -122,6 +123,7 @@ impl Backend for Fake {
                 features: DAMAGE_TRACKING
                     | if self.cursor_support { HARDWARE_CURSOR } else { 0 }
                     | if self.cursor_support && self.cursor_hotspots { CURSOR_HOTSPOT } else { 0 }
+                    | if self.cursor_support && self.cursor_reuse { CURSOR_REUSE } else { 0 }
                     | if self.direct { DIRECT_SCANOUT } else { 0 }
                     | if self.queue_delay.is_some() { QUEUED_SCANOUT } else { 0 }
                     | if self.alternate.is_some() { MODESET | ATOMIC_COMMIT } else { 0 }
@@ -309,8 +311,8 @@ pub fn call(code: Word, args: [Word; 4], words: u8) -> Result<(Word, Word, Word)
         | resource::IMPORT_RESOURCE | resource::QUERY_RESOURCE | resource::SIGNAL_SYNC | resource::CANCEL_WAIT | resource::CREATE_CHANNEL => 4,
         GET_INFO => 1,
         CREATE | CREATE_SCANOUT | CREATE_CURSOR | PRESENT => 4,
-        TEST_CURSOR | SET_CURSOR if args[2] != 0 => 4,
-        TEST_CURSOR | SET_CURSOR | MOVE_CURSOR => 3,
+        TEST_CURSOR | SET_CURSOR | PREPARE_CURSOR_UPDATE if args[2] != 0 => 4,
+        TEST_CURSOR | SET_CURSOR | PREPARE_CURSOR_UPDATE | MOVE_CURSOR => 3,
         DESTROY => 2,
         FILL | COPY | PRESENT_BATCH | venus::REQUEST => 5,
         _ => panic!("Unknown GPU operation"),

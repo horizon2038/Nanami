@@ -122,12 +122,17 @@ fn fullscreen_keeps_the_hotspot_at_each_screen_edge_and_clears_old_pixels() {
 }
 
 fn display_cursor(hotspots: bool) -> Compositor {
+    display_cursor_features(hotspots, false)
+}
+
+fn display_cursor_features(hotspots: bool, reuse: bool) -> Compositor {
     gpu_mock::reset();
     let screen = gpu_screen();
     gpu_mock::FAKE.with_borrow_mut(|fake| {
         fake.display_layout = gpu::Layout::new(screen.width, screen.height, screen.stride_bytes);
         fake.cursor_support = true;
         fake.cursor_hotspots = hotspots;
+        fake.cursor_reuse = reuse;
         fake.display_owner = 42;
     });
     let mut fb = framebuffer::Framebuffer::try_gpu(1, screen)
@@ -177,6 +182,29 @@ fn failed_image_upload_repaints_the_pointer_in_software_and_keeps_moving() {
         assert_eq!(f.cursor_hides, 2);
         assert_eq!(f.cursor_updates.len(), 2);
     });
+}
+
+#[test]
+fn changing_window_shapes_reuses_cursor_dma_only_if_negotiated() {
+    for reuse in [false, true] {
+        let mut c = display_cursor_features(true, reuse);
+        let address = attach(&mut c, 1);
+        c.process_input(move_by(-400, -100));
+        flush(&mut c);
+        gpu_mock::FAKE.with_borrow_mut(|f| f.calls.clear());
+        for i in 1..=24 {
+            put(address, 2, 3, COLOR + i as u32);
+            c.cursor_request(18, SET, [1, 1, i, 2]).unwrap();
+            flush(&mut c);
+        }
+        gpu_mock::FAKE.with_borrow(|f| {
+            let count = |code| f.calls.iter().filter(|c| c.0 == code).count();
+            assert_eq!(count(gpu::display::SET_CURSOR), 24);
+            assert_eq!(count(gpu::display::CREATE_CURSOR), if reuse { 0 } else { 24 });
+            assert_eq!(count(gpu::display::PREPARE_CURSOR_UPDATE), if reuse { 24 } else { 0 });
+            assert_eq!(f.last_hotspot, [24, 2]);
+        });
+    }
 }
 
 #[test]

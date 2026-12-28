@@ -726,6 +726,16 @@ fn allocation_inside_existing_size_still_persists_inode_block_accounting() {
 }
 
 #[test]
+fn appending_at_the_inode_size_limit_fails_before_touching_any_blocks() {
+    let mut runtime = runtime(Vec::new());
+    let mut inode = Ext2Inode { size: u32::MAX };
+    assert_eq!(write(&mut runtime, &mut inode, u32::MAX as usize, &[1]),
+        Err(vfs::VFS_RESPONSE_FILE_TOO_LARGE));
+    assert_eq!(inode.size, u32::MAX);
+    FAKE.with_borrow(|fake| assert!(fake.events.is_empty()));
+}
+
+#[test]
 fn extending_a_partial_new_block_zeroes_bytes_outside_the_write() {
     let mut runtime = runtime(vec![0]);
     let mut inode = Ext2Inode { size: 0 };

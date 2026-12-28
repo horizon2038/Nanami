@@ -174,6 +174,11 @@ pub(super) fn write_file(
         return Err(nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT);
     }
     let end = file_offset + len;
+    // Double-indirect blocks on a 4 KiB filesystem can address more
+    // bytes than the inode size field we persist.
+    if end > u32::MAX as usize {
+        return Err(nanami_client::vfs::VFS_RESPONSE_FILE_TOO_LARGE);
+    }
     if end > inode.size as usize && runtime.mapped_pages.pins_tail(inode_no, inode.size as usize) {
         return Err(nanami_client::vfs::VFS_RESPONSE_MAPPING_BUSY);
     }

@@ -69,9 +69,15 @@ def display_ready(text, kind):
     key = r"[0-9\r\n]{0,20}".join(" kind=")
     for tag, verb in tags:
         prefix = rf"\[ *{re.escape(tag)}\] display transactions {verb}"
-        value = re.search(prefix + key + r"(\S+)\r?\n", text)
+        # Another CPU can start a right-aligned tag just before Honoka's
+        # newline. Only allow its opening bracket and tag padding here.
+        value = re.search(prefix + key + r"(\w+)(\[ {0,20})?\r?\n", text)
         if value and value[1] in backends:
             return value[1] == kind
+        # The bracket alone would otherwise let boot_record accept an
+        # invalid value like "virtual2" as an interleaved "virtual".
+        if value and value[2]:
+            return False
 
     # A later "framebuffer ready" can share a burst with "kind=virtual"
     # and supply all the letters of a second, incorrect backend.

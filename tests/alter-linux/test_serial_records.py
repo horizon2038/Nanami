@@ -32,6 +32,31 @@ class BootRecords(unittest.TestCase):
         self.assertFalse(display_ready(mixed.replace("play", "[shell] play"), "virtual"))
         self.assertFalse(display_ready(mixed.replace("virtual", "virtual2"), "virtual"))
 
+    def test_another_cpu_starts_a_tag_immediately_after_the_display_kind(self):
+        # A tag began between "virtual" and Honoka's newline on four
+        # vCPUs. A later framebuffer record can also match a subsequence.
+        ready = "[              honoka] display transactions ready kind="
+        rest = " \n [              honoka] framebuffer ready vaddr=0x1090d000\n"
+        for name in ("virtual", "framebuffer", "native", "unknown"):
+            for end in ("[\n", "[  \r\n", "[                    \n"):
+                mixed = ready + name + end + rest
+                self.assertTrue(display_ready(mixed, name))
+                other = "virtual" if name != "virtual" else "framebuffer"
+                self.assertFalse(display_ready(mixed, other))
+        self.assertFalse(display_ready(ready + "virtual[  ", "virtual"))
+        self.assertFalse(display_ready(ready + "virtual2[\n", "virtual"))
+        self.assertFalse(display_ready(ready + "virtual2[\n", "virtual2"))
+
+    def test_another_cpu_can_finish_an_earlier_word_after_the_display_kind(self):
+        # "nd" belongs to Alter's "file-window-bytes" on an adjacent vCPU.
+        mixed = ("[               alter] file-wiantum=65536\n"
+                 "[              honoka] display transactions ready kind=virtualnd\no\n"
+                 "w-[b y t   e s = 2 0 9 7 1 5 2h oinoo-kqau]a nGtPuUm =s6u5r5f3a6c\n"
+                 "e\n ready (shared CPU/GPU canvas)\n"
+                 "[              honoka] framebuffer ready vaddr=0x1090d000\n")
+        self.assertTrue(display_ready(mixed, "virtual"))
+        self.assertFalse(display_ready(mixed, "framebuffer"))
+
     def test_io_quantum_suffix_inside_display_kind(self):
         mixed = ("[               alter] file-window-bytes=2097152 io-quantum=65um=65536\n"
                  "[              honoka] display transactions ready 5k3i6n\nd\n=virtual\n")

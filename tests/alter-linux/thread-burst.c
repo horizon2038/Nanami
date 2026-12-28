@@ -98,10 +98,11 @@ static unsigned long free_kib(void) {
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--replaced"))
         return atomic_load(&marker) == 0 ? 42 : 34;
-    int measure = argc == 2 && !strcmp(argv[1], "--measure");
+    int each = argc == 2 && !strcmp(argv[1], "--exec-each");
+    int measure = each || (argc == 2 && !strcmp(argv[1], "--measure"));
     int peer = argc == 2 && !strcmp(argv[1], "--shared-exec");
     if (argc > 1 && !measure && !peer) {
-        fputs("usage: thread-burst [--measure | --shared-exec]\n", stderr);
+        fputs("usage: thread-burst [--measure | --shared-exec | --exec-each]\n", stderr);
         return 1;
     }
     pthread_attr_t attr;
@@ -119,6 +120,12 @@ int main(int argc, char **argv) {
             if (error) {
                 fprintf(stderr, "round %d after %d threads, ", round, i);
                 check(error, "pthread_create");
+            }
+            // Each worker stays alive, so the next peer must use a different
+            // slot. At most one peer needs a private address space at a time.
+            if (each && check_peer()) {
+                fprintf(stderr, "round %d shared exec after %d threads\n", round, i + 1);
+                return 7;
             }
         }
         uint64_t elapsed = measure ? now_ns() - start : 0;
@@ -144,13 +151,15 @@ int main(int argc, char **argv) {
             for (int j = 0; j < i; ++j) if (ids[j] == ids[i]) return 4;
         }
         if (measure) {
-            printf("THREAD-BURST round=%d count=%d create-ns=%" PRIu64
+            printf("%s round=%d count=%d %s=%" PRIu64
                    " before-kib=%lu live-kib=%lu joined-kib=%lu\n",
-                   round, COUNT, elapsed, before, live, free_kib());
+                   each ? "THREAD-BURST-EXEC" : "THREAD-BURST", round, COUNT,
+                   each ? "loop-ns" : "create-ns", elapsed, before, live, free_kib());
         }
     }
     check(pthread_attr_destroy(&attr), "attr_destroy");
     if (peer) puts("THREAD-BURST-SHARED-EXEC-PASS");
+    if (each) puts("THREAD-BURST-EXEC-PASS");
     puts("THREAD-BURST-PASS");
     return 0;
 }

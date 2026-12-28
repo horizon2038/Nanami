@@ -1769,13 +1769,14 @@ drops only trailing empty rows from subsequent scans. Live tasks keep
 their PCB numbers and the reserved storage is reused for the next round.
 The readiness bitmap covers all 448 slots.
 
-Two optional runs exercise different paths with the same binary.
+Three optional runs exercise different paths with the same binary.
 
 ```sh
 cc -std=gnu11 -O2 -Wall -Wextra -Werror -static -no-pie -pthread \
     -DTHREAD_COUNT=440 thread-burst.c -o thread-burst
 ./thread-burst --shared-exec
 ./thread-burst --measure
+./thread-burst --exec-each
 ```
 
 `--shared-exec` adds a `CLONE_VM | SIGCHLD` child
@@ -1790,6 +1791,15 @@ the creation loop with `CLOCK_MONOTONIC` and samples `MemFree` in KiB
 before creation, after the normal fork/exec/wait with all workers still
 alive, and after the joins. The second round tests reuse of the same
 slots. A retained pool can keep `MemFree` below its initial level.
+
+Use `--exec-each` in another fresh boot to exercise a different slot
+for every private exec. After each new worker, the parent creates and
+waits for one shared child with the same marker checks as `--shared-exec`.
+Only one of these children runs at a time. Compare `before-kib` with
+`joined-kib` across builds. The first round should reuse the same
+private VM storage as it moves through 440 slots. The `loop-ns` value
+includes all 440 child lifetimes. Require `THREAD-BURST-EXEC-PASS` and
+`THREAD-BURST-PASS`.
 
 For a longer run, add `-DTHREAD_ROUNDS=32` to the 440-thread build.
 Run `--measure` once in a new console. Require rounds 0 through 31,

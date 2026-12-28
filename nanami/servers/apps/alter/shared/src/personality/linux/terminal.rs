@@ -302,6 +302,11 @@ pub(super) fn sys_ioctl(
             return sys_framebuffer_ioctl(runtime, pid, file, request, argument);
         }
         LinuxFileKind::Terminal => {}
+        LinuxFileKind::SocketUnix if request == super::LINUX_FIONREAD => {
+            let bytes = super::unix::inq_len(runtime, file.resource)?;
+            super::write_guest_u32(runtime, pid, argument, bytes)?;
+            return Ok(0);
+        }
         kind if super::is_socket_kind(kind) => {
             return super::socket_ioctl::sys_socket_ioctl(runtime, pid, request, argument);
         }

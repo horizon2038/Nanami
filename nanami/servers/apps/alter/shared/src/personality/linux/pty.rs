@@ -10,7 +10,6 @@ const TIOCGPTLCK: Word = 0x80045439;
 const TIOCGPTPEER: Word = 0x5441;
 const TIOCPKT: Word = 0x5420;
 const TIOCGPKT: Word = 0x80045438;
-const FIONREAD: Word = 0x541b;
 const TIOCOUTQ: Word = 0x5411;
 const TCFLSH: Word = 0x540b;
 const TCXONC: Word = 0x540a;
@@ -638,14 +637,14 @@ pub(super) fn ioctl(
         }
     }
     match request {
-        TIOCGPTN | TIOCGPTLCK | TIOCGPKT | FIONREAD | TIOCOUTQ | 0x5424 => {
+        TIOCGPTN | TIOCGPTLCK | TIOCGPKT | LINUX_FIONREAD | TIOCOUTQ | 0x5424 => {
             let pair = runtime.ptys.get(file.resource).map_err(errno)?;
             let value = match request {
                 TIOCGPTN => pair.number,
                 TIOCGPTLCK => u32::from(pair.locked),
                 TIOCGPKT => u32::from(pair.packet),
-                FIONREAD if master => pair.output_len() as u32,
-                FIONREAD => pair.input_len() as u32,
+                LINUX_FIONREAD if master => pair.output_len() as u32,
+                LINUX_FIONREAD => pair.input_len() as u32,
                 TIOCOUTQ if master => 0,
                 TIOCOUTQ => pair.output_len() as u32,
                 _ => 0, // N_TTY line discipline.

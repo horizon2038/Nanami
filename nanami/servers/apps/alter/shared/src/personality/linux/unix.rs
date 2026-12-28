@@ -179,6 +179,21 @@ pub(super) fn socket(runtime: &Runtime, id: Word) -> Result<&Socket, i32> {
     runtime.unix_sockets.get(id).ok_or(EBADF)
 }
 
+// Linux SIOCINQ (FIONREAD) returns the first datagram's size, but sums
+// all unread bytes for both streams and sequenced packets. The receive
+// queue is bounded by QUEUE_BYTES and already tracks partial reads.
+pub(super) fn inq_len(runtime: &Runtime, id: Word) -> Result<u32, i32> {
+    let socket = socket(runtime, id)?;
+    if socket.listening {
+        return Err(EINVAL);
+    }
+    let bytes = match socket.kind {
+        Kind::Datagram => socket.packets.front().map_or(0, |p| p.data.len() - p.offset),
+        Kind::Stream | Kind::SeqPacket => socket.queued_bytes,
+    };
+    Ok(bytes as u32)
+}
+
 fn read_address(
     runtime: &mut Runtime,
     pid: Word,

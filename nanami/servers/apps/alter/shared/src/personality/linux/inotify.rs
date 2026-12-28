@@ -202,9 +202,9 @@ pub(super) fn ioctl(
     request: Word,
     argument: Word,
 ) -> Result<Word, i32> {
-    if request != 0x541b {
+    if request != LINUX_FIONREAD {
         return Err(ENOTTY);
-    } // FIONREAD
+    }
     drain(runtime);
     let bytes: usize = object(runtime, file.resource)?
         .events

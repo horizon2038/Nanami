@@ -371,6 +371,7 @@ pub(super) const LINUX_TCSETSW: Word = 0x5403;
 pub(super) const LINUX_TCSETSF: Word = 0x5404;
 
 pub(super) const LINUX_TIOCGWINSZ: Word = 0x5413;
+pub(super) const LINUX_FIONREAD: Word = 0x541b;
 pub(super) const LINUX_FIONBIO: Word = 0x5421;
 pub(super) const LINUX_TIOCSWINSZ: Word = 0x5414;
 pub(super) const LINUX_TIOCSCTTY: Word = 0x540e;

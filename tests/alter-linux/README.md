@@ -1455,7 +1455,9 @@ python3 tests/alter-linux/qemu-smoke.py --image out/unix.img \
 `unix.c` exercises actual Linux syscalls without libc, FPU or networking:
 stream/datagram/seqpacket pairs, pathname and binary abstract names, real socket
 stat mode, rename/hardlink/unlink/rebind, peer credentials, half-close, fork and
-epoll, `SCM_RIGHTS` for regular files and eventfd (including across fork),
+epoll, `poll` followed by `FIONREAD` on the audio synchronization path,
+unread byte counts after partial and truncated reads, `SCM_RIGHTS` for
+regular files and eventfd (including across fork),
 `MSG_CMSG_CLOEXEC`, in-flight pipe status changes, record truncation, and 160 ancillary reference-cycle
 create/close iterations. Success prints `unix-socket-ok` and exits zero.
 The runner requires the exit status and uses a QEMU disk snapshot.

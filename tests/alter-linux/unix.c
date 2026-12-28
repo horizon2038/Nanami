@@ -75,6 +75,10 @@ static int receive_fd(int socket, int *fd, char *bytes, Word n, int flags) {
   }
   return (int)got;
 }
+static int queued(long fd, int expected) {
+  int bytes = -1;
+  return sc(16, fd, 0x541b, &bytes) == 0 && bytes == expected; /* FIONREAD */
+}
 int test_main(void) {
   int sv[2];
   if (sc4(53, 1, 1 | 0x80800, 0, sv) != 0) {
@@ -85,6 +89,21 @@ int test_main(void) {
   }
   if (sc(8, sv[0], 0, 0) != -29) {
     return 38;
+  }
+  /* Chromium's audio sync socket polls, checks the byte count, then reads
+     a 32-bit sequence number. A failed copyout must leave the queue intact. */
+  struct {
+    int fd;
+    short events, revents;
+  } ready = {sv[1], 1, 0};
+  unsigned sequence = 0x12345678, received = 0;
+  if (!queued(sv[1], 0) || sc(1, sv[0], &sequence, 4) != 4 ||
+      sc(7, &ready, 1, 1000) != 1 || !(ready.revents & 1) ||
+      sc(16, sv[1], 0x541b, 0) != -14 || !queued(sv[1], 4) ||
+      sc(0, sv[1], &received, 1) != 1 || !queued(sv[1], 3) ||
+      sc(0, sv[1], (char *)&received + 1, 3) != 3 || received != sequence ||
+      !queued(sv[1], 0)) {
+    return 41;
   }
   unsigned credentials[3] = {0};
   unsigned size = 12;
@@ -140,6 +159,10 @@ int test_main(void) {
   if (server < 0 || sc(49, server, &named, 3 + length(named.path)) != 0 ||
       sc(50, server, 2, 0) != 0) {
     return 10;
+  }
+  int available;
+  if (sc(16, server, 0x541b, &available) != -22) {
+    return 42;
   }
   unsigned char stat[144] = {0};
   if (sc(4, named.path, stat, 0) != 0 ||
@@ -278,12 +301,13 @@ int test_main(void) {
 
   for (int kind = 2; kind <= 5; kind += 3) {
     if (sc4(53, 1, kind | 0x800, 0, sv) != 0 ||
-        sc(1, sv[0], "record", 6) != 6) {
+        sc(1, sv[0], "record", 6) != 6 || sc(1, sv[0], "xy", 2) != 2 ||
+        !queued(sv[1], kind == 2 ? 6 : 8)) {
       return 28;
     }
     char short_data[2];
     if (sc6(45, sv[1], short_data, 2, 0x20, 0, 0) != 6 ||
-        short_data[0] != 'r' || short_data[1] != 'e') {
+        short_data[0] != 'r' || short_data[1] != 'e' || !queued(sv[1], 2)) {
       return 29;
     }
     sc(3, sv[0], 0, 0);

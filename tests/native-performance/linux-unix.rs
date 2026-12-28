@@ -1708,6 +1708,30 @@ fn borrowed_payload_survives_partial_reads_and_a_later_iovec_copy_fault() {
 }
 
 #[test]
+fn fionread_counts_remaining_stream_bytes_and_respects_record_boundaries() {
+    let mut r = Runtime::new();
+    for (kind, queued, after_short_read) in [
+        (LINUX_SOCK_STREAM, 8, 6),
+        (LINUX_SOCK_DGRAM, 5, 3),
+        (SOCK_SEQPACKET, 8, 3),
+    ] {
+        let [a, b] = pair(&mut r, kind);
+        let id = r.linux_file(10, b as Word).unwrap().resource;
+        assert_eq!(inq_len(&r, id), Ok(0));
+        assert_eq!(send(&mut r, a, b"abcde"), EmulationAction::Return(5));
+        assert_eq!(send(&mut r, a, b"xyz"), EmulationAction::Return(3));
+        assert_eq!(inq_len(&r, id), Ok(queued));
+        let mut first = [0; 2];
+        assert_eq!(receive(&mut r, b, &mut first), EmulationAction::Return(2));
+        assert_eq!(&first, b"ab");
+        assert_eq!(inq_len(&r, id), Ok(after_short_read));
+        let mut rest = [0; 8];
+        assert_eq!(value(receive(&mut r, b, &mut rest)), after_short_read as Word);
+        assert_eq!(inq_len(&r, id), Ok(0));
+    }
+}
+
+#[test]
 fn stream_pair_coalesces_writes_supports_short_reads_and_half_close() {
     let mut r = Runtime::new();
     let [a, b] = pair(&mut r, 1 | LINUX_SOCK_NONBLOCK);

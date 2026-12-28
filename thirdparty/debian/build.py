@@ -376,9 +376,18 @@ def install_zink(entries, root, binaries, profile_paths):
         shutil.copyfile(binaries / name, path)
         path.chmod(0o644)
         profile_paths.add(relative)
+    # Debian sources /etc/chromium.d/* before starting the browser. Use
+    # the same per-process environment for Surf without replacing either
+    # package-owned launcher or changing the desktop GLVND defaults.
+    vendor = (HERE / "browser-zink").read_bytes()
+    hook = root / "etc/chromium.d/nanami-zink"
+    hook.parent.mkdir(parents=True, exist_ok=True)
+    hook.write_bytes(vendor)
+    hook.chmod(0o644)
+    profile_paths.add(hook.relative_to(root).as_posix())
     launcher = root / SURF_DIR / "bin/surf"
     launcher.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(HERE / "surf-zink", launcher)
+    launcher.write_bytes(b'#!/bin/sh\n' + vendor + b'exec /usr/lib/nanami/surf/libexec/surf "$@"\n')
     launcher.chmod(0o755)
     profile_paths.add(launcher.relative_to(root).as_posix())
 

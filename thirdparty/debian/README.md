@@ -192,13 +192,20 @@ an updated Surf with APT updates that copy. Rebuild the image when
 changing the [private source pins](../../nanami/servers/vendor/graphics.toml).
 See the [WebGL check](../../tests/alter-linux/README.md#browser-gpu-rendering).
 
-The GPU launcher selects a private GLVND vendor for Surf and its WebKit
-processes. The [Zink recipe](zink.toml) uses the same Mesa source as the
-Venus ICD and gives Gallium a separate library name. Chromium and other
-desktop clients still use Debian's GL vendor. The launcher respects
-existing GLVND overrides. To compare the two drivers on the same GPU,
-start `/usr/lib/nanami/surf/libexec/surf` directly from a fresh terminal
-for the distro driver. The image manifest records checksums of the three
+The GPU desktop selects a private GLVND vendor for Chromium, Surf and
+their children. The [Zink recipe](zink.toml) uses the same Mesa source as
+the Venus ICD and gives Gallium a separate library name. This version can
+reuse ordinary upload buffers even with Vulkan device address flags.
+Repeated creation and destruction of mapped buffers during video playback
+can otherwise stall unrelated rendering while the device unmaps them.
+Debian's Chromium launcher sources `/etc/chromium.d/nanami-zink`. Surf's
+launcher sets the same variables. Both respect existing GLVND overrides,
+and other desktop clients retain Debian's GL vendor.
+
+To compare with the distro driver on the same GPU, quit the browser
+completely and run `/usr/lib/nanami/surf/libexec/surf` or
+`__GLX_VENDOR_LIBRARY_NAME=mesa __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json chromium`
+from a fresh terminal. The image manifest records checksums of the three
 private libraries and the EGL descriptor under `zink_sha256`.
 
 The WebKitGTK media pipeline uses GStreamer. The browser archive includes

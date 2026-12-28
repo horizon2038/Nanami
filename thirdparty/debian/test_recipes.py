@@ -262,17 +262,17 @@ class RecipeTest(unittest.TestCase):
                 self.assertTrue(manifest["test_autostart"])
                 self.assertEqual(manifest["graphics"], "intel-observer" if observe else "auto")
 
-    def test_surf_selects_the_private_vendor_only_with_zink(self):
-        script = (build.HERE / "surf-zink").read_text()
-        probe = script.replace("exec /usr/lib/nanami/surf/libexec/surf",
-                               """printf '%s\\n' "${__GLX_VENDOR_LIBRARY_NAME:-}" "${__EGL_VENDOR_LIBRARY_FILENAMES:-}" """)
+    def test_browsers_select_the_private_vendor_only_with_zink(self):
+        script = (build.HERE / "browser-zink").read_text()
+        probe = script + """\nprintf '%s\\n' "${__GLX_VENDOR_LIBRARY_NAME:-}" "${__EGL_VENDOR_LIBRARY_FILENAMES:-}" "$@" """
         for env, expected in (
                 ({}, ["", ""]),
+                ({"GALLIUM_DRIVER": "llvmpipe"}, ["", ""]),
                 ({"GALLIUM_DRIVER": "zink"}, ["nanami", "/usr/lib/nanami/venus/zink.json"]),
                 ({"GALLIUM_DRIVER": "zink", "__GLX_VENDOR_LIBRARY_NAME": "mesa",
                   "__EGL_VENDOR_LIBRARY_FILENAMES": "/override"}, ["mesa", "/override"])):
             args = ["-F", "file:///a b"]
-            output = subprocess.check_output(["/bin/sh", "-c", probe, "surf", *args], env=env, text=True)
+            output = subprocess.check_output(["/bin/sh", "-eu", "-c", probe, "browser", *args], env=env, text=True)
             self.assertEqual(output.splitlines(), expected + args)
 
     def test_private_zink_refuses_replacements(self):
@@ -337,8 +337,11 @@ class RecipeTest(unittest.TestCase):
                 for name in ("bin/surf", "libexec/surf"):
                     self.assertTrue(overlay.getmember(private + name).mode & 1)
                 launcher = overlay.extractfile(private + "bin/surf").read()
-                self.assertIn(b'__GLX_VENDOR_LIBRARY_NAME', launcher)
-                self.assertIn(b'exec /usr/lib/nanami/surf/libexec/surf "$@"', launcher)
+                hook = overlay.getmember(base + "etc/chromium.d/nanami-zink")
+                self.assertEqual(hook.mode & 0o777, 0o644)
+                vendor = overlay.extractfile(hook).read()
+                self.assertEqual(vendor, (build.HERE / "browser-zink").read_bytes())
+                self.assertEqual(launcher, b'#!/bin/sh\n' + vendor + b'exec /usr/lib/nanami/surf/libexec/surf "$@"\n')
                 for lib in build.ZINK_LIBRARIES:
                     member = overlay.getmember(base + "usr/lib/x86_64-linux-gnu/" + lib)
                     self.assertEqual(overlay.extractfile(member).read(), binary)

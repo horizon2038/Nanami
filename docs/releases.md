@@ -1,5 +1,20 @@
 # Nanami Releases
 
+## v0.13.0
+
+- Add a hardware-independent PCM playback service. The first provider, `intel-hd-audio-server`, supports a 48 kHz stereo stream on x86_64. Alter/Linux exposes an ALSA playback device with interleaved writes, mapped buffers, polling and underrun recovery.
+- Add optional Debian browser and audio packages and a regular-user Xfce profile. Start Debian Chromium and Surf with their normal commands. Support single-node `get_mempolicy`, CPU affinity and guest thread and process clocks.
+- Preserve the full guest framebuffer in Honoka. F11 can reveal all 1920×1080 pixels. Keep the native cursor aligned with Xfce during stalls and preserve button and drag events.
+- Improve Intel graphics memory allocation and propagate Venus allocation errors. Keep unrelated Linux tasks running during GPU buffer teardown.
+- Reduce the memory needed by large thread groups, reuse process slots and improve worker placement and wakeups on multiple CPUs.
+- Make last-syscall exit diagnostics and successful network bind logs opt-in.
+
+The standard images include native services and Alter. Debian and the optional Mesa libraries are built separately. The kernel remains A9N v0.6.1. The AArch64 image is for headless QEMU.
+
+To build [Debian with Xfce and browsers](https://github.com/horizon2038/Nanami/blob/v0.13.0/thirdparty/debian/README.md#browsers-in-xfce) and [ALSA playback](https://github.com/horizon2038/Nanami/blob/v0.13.0/docs/audio.md) from a recursive checkout, run `./thirdparty/debian/build.py disk --with-browsers --with-audio`. Boot with `cargo xtask run --image out/debian/nanami-debian.img --audio`.
+
+Browser support is experimental. Use trusted content. Guest CPU clocks estimate execution time from runnable intervals. The new audio driver and the browser fixes have been tested in QEMU. Physical Intel systems still need validation.
+
 ## v0.12.1
 
 - Fix the AArch64 boot failure in v0.11.2 and v0.12.0. Alpha now tracks permanent heap and stack mappings separately, leaving the temporary frame slots available on systems with 4 KiB pages.
@@ -119,8 +134,8 @@ Build jobs have read-only repository permissions; only the publication job gets
 For example, after committing the version and release changes:
 
 ```sh
-git tag -a v0.12.1 -F /path/to/release-notes.txt
-git push origin v0.12.1
+git tag -a v0.13.0 -F /path/to/release-notes.txt
+git push origin v0.13.0
 ```
 
 Use an English bullet list for `release-notes.txt`. Do not create a lightweight
@@ -143,7 +158,7 @@ checksums afterwards:
 
 ```sh
 sha256sum --check SHA256SUMS
-tar -xzf nanami-v0.12.1-x86_64-pc99.tar.gz -C /path/to/empty-directory
+tar -xzf nanami-v0.13.0-x86_64-pc99.tar.gz -C /path/to/empty-directory
 cd /path/to/empty-directory
 sha256sum --check SHA256SUMS
 ```

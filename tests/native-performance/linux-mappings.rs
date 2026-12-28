@@ -2323,6 +2323,62 @@ fn first_touch_slot_pressure_discards_prefixes_without_replaying_them() {
 }
 
 #[test]
+fn four_sparse_streams_leave_space_for_every_direction_and_never_repeat_a_page() {
+    let mut r = Runtime::new();
+    let n = large_fault::LARGE_PAGE;
+    assert!(r.add_anonymous_mapping(1, n, 4 * n, 3));
+    let table = r.process.mappings;
+    for mask in 0..16 {
+        for read in [true, false] {
+            for i in 1..=4 { table.remember_first_touch(i * n, (i + 1) * n); }
+            for offset in (0..n).step_by(16 * 4096) {
+                for i in [2, 0, 3, 1] {
+                    let low = (i + 1) * n;
+                    let forward = mask & (1 << i) == 0;
+                    let page = low + if forward { offset } else { n - 4096 - offset };
+                    if read {
+                        assert_eq!(table.take_read_extent(page, n), Some(page..page + 4096),
+                            "directions {mask:b} worker {i} offset {offset}");
+                    } else {
+                        assert!(table.take_write_page(page, n),
+                            "directions {mask:b} worker {i} offset {offset}");
+                    }
+                    assert!(!table.take_write_page(page, n));
+                    assert_eq!(table.take_read_extent(page, n), None);
+                }
+            }
+        }
+    }
+    r.process.mappings.release();
+}
+
+#[test]
+fn descending_gaps_require_two_adjacent_reads_before_proposing_a_prefix() {
+    let mut r = Runtime::new();
+    let n = large_fault::LARGE_PAGE;
+    assert!(r.add_anonymous_mapping(1, n, n, 3));
+    let table = r.process.mappings;
+    let last = 2 * n - 4096;
+    let lower = last - 16 * 4096;
+    for write in [false, true] {
+        table.remember_first_touch(n, 2 * n);
+        assert_eq!(table.take_read_extent(last, n), Some(last..2 * n));
+        if write {
+            assert!(table.take_write_page(lower, n));
+            assert_eq!(table.take_read_extent(lower - 4096, n), Some(lower - 4096..lower));
+            assert_eq!(table.take_read_extent(lower - 8192, n), Some(n..lower - 4096));
+        } else {
+            assert_eq!(table.take_read_extent(lower, n), Some(lower..lower + 4096));
+            assert_eq!(table.take_read_extent(lower - 4096, n), Some(n..lower));
+        }
+        assert_eq!(table.take_read_extent(lower, n), None);
+        assert!(!table.take_write_page(n, n));
+        assert!(!table.take_first_touch(n, n));
+    }
+    r.process.mappings.release();
+}
+
+#[test]
 fn a_first_touch_hint_never_offers_the_same_page_twice() {
     let mut r = Runtime::new();
     let n = large_fault::LARGE_PAGE;
@@ -2339,7 +2395,10 @@ fn a_first_touch_hint_never_offers_the_same_page_twice() {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             let page = n + (seed as usize % pages) * 4096;
             let base = page & !(n - 1);
-            let (start, bytes) = if seed & (1 << 21) == 0 {
+            let (start, bytes) = if round % 2 == 1 && seed & (1 << 23) != 0 {
+                if !table.take_write_page(page, n) { continue; }
+                (page, 4096)
+            } else if seed & (1 << 21) == 0 {
                 if !table.take_first_touch(base, n) { continue; }
                 (base, n)
             } else {
@@ -2438,6 +2497,43 @@ fn shared_vm_first_write_preserves_the_rest_of_the_leaf_for_a_read() {
         STACK_QUIESCE_FAIL.set(false);
         EXPECTED_INVALIDATION.set(N);
         r.process.mappings.release();
+    }
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn strided_writes_can_use_one_page_but_keep_adjacent_writes_for_runs() {
+    use large_fault::{try_large_fault, LARGE_PAGE as N};
+    for dir in [false, true] {
+        for (reply, expected) in [(Ok(true), Some(true)), (Ok(false), None), (Err(()), Some(false))] {
+            let mut r = Runtime::new();
+            assert!(r.add_anonymous_mapping(1, N, N, 3));
+            r.child.vm_group = r.process.vm_group;
+            let table = r.process.mappings;
+            table.remember_first_touch(N, 2 * N);
+            let page = |i: usize| if dir { 2 * N - (i + 1) * 4096 } else { N + i * 4096 };
+            LARGE_REPLY.set(Ok(true));
+            SINGLE_CALLS.set(0);
+            LARGE_CALLS.set(0);
+            EXPECTED_PAGE.set(page(0));
+            EXPECTED_INVALIDATION.set(4096);
+            STACK_QUIESCE_FAIL.set(true);
+            assert_eq!(try_large_fault(&r, 1, page(0), 6), Some(true));
+            assert_eq!(try_large_fault(&r, 1, page(1), 6), None);
+            assert_eq!(SINGLE_CALLS.get(), 1);
+            LARGE_REPLY.set(reply);
+            EXPECTED_PAGE.set(page(16));
+            assert_eq!(try_large_fault(&r, 1, page(16), 6), expected);
+            assert_eq!(try_large_fault(&r, 1, page(16), 6), None);
+            assert_eq!(try_large_fault(&r, 1, page(16), 4), None);
+            assert_eq!(r.anonymous_writes.get(1, 1).unwrap().page,
+                if reply == Ok(true) { page(16) } else { page(0) });
+            assert_eq!(SINGLE_CALLS.get(), 2);
+            assert_eq!(LARGE_CALLS.get(), 0);
+            STACK_QUIESCE_FAIL.set(false);
+            EXPECTED_INVALIDATION.set(N);
+            r.process.mappings.release();
+        }
     }
 }
 

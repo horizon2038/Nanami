@@ -12,6 +12,18 @@ fn fresh_page_supported(runtime: &Runtime) -> bool {
     })
 }
 
+// Try a single page at either edge. For interior faults, require
+// a non-adjacent write by this thread within the same leaf so the
+// existing directional batching can still handle contiguous writes.
+fn isolated_write(runtime: &Runtime, pid: Word, group: Word, page: Word) -> bool {
+    let offset = page & (LARGE_PAGE - 1);
+    if offset == 0 || offset == LARGE_PAGE - 4096 { return true; }
+    runtime.anonymous_writes.get(pid, group).is_some_and(|tip| {
+        tip.page / LARGE_PAGE == page / LARGE_PAGE && tip.page.abs_diff(page) > 4096
+            && !tip.declined_for(page)
+    })
+}
+
 pub(crate) fn try_large_fault(
     runtime: &Runtime, pid: Word, address: Word, code: Word,
 ) -> Option<bool> {
@@ -31,14 +43,13 @@ pub(crate) fn try_large_fault(
     let range = if read_hint {
         if aligned == 0 { return None; }
         table.take_read_extent(page, LARGE_PAGE)?
-    } else if write && page == aligned && aligned != 0
+    } else if write && aligned != 0 && isolated_write(runtime, pid, process.vm_group, page)
         && private_memory::has_active_peer(runtime, pid, process.vm_group)
         && fresh_page_supported(runtime)
     {
-        // Consume only the leading page. A later sparse read in this
-        // reservation can still use a fresh page. Subsequent writes use
-        // the ordinary directional run detector.
-        if !table.take_first_touch(page, 4096) { return None; }
+        // Consume only this page. A later sparse fault can still use
+        // the rest of the reservation if its hint survives.
+        if !table.take_write_page(page, LARGE_PAGE) { return None; }
         page..page.checked_add(4096)?
     } else {
         if !table.take_first_touch(aligned, LARGE_PAGE) { return None; }

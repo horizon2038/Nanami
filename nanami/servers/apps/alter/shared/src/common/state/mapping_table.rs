@@ -97,6 +97,9 @@ pub(super) struct SinglePageFaults {
 // is a placement hint, never proof that any part of a VMA is unbacked.
 const FIRST_TOUCH_SLOTS: usize = 4;
 
+#[derive(Clone, Copy, PartialEq)]
+enum Proposal { Read, WriteLeaf, WritePage }
+
 #[derive(Clone, Copy)]
 struct FirstTouch {
     // Each split inherits the original bounds. Replacing any part of the
@@ -483,20 +486,28 @@ impl MappingTable {
     }
 
     pub fn take_first_touch(&self, base: Word, leaf_size: Word) -> bool {
-        self.take_extent(base, leaf_size, false).is_some()
+        self.take_extent(base, leaf_size, Proposal::WriteLeaf).is_some()
+    }
+
+    /// Keep the actual leaf size when requesting a single page, so a
+    /// writer skipping pages does not use up a slot for each skipped gap.
+    pub fn take_write_page(&self, page: Word, leaf_size: Word) -> bool {
+        self.take_extent(page, leaf_size, Proposal::WritePage).is_some()
     }
 
     /// An isolated read proposes one page. Adjacent reads can propose the
     /// rest of the leaf in either direction. Alpha still checks for backing.
     pub fn take_read_extent(&self, page: Word, leaf_size: Word) -> Option<core::ops::Range<Word>> {
-        self.take_extent(page, leaf_size, true)
+        self.take_extent(page, leaf_size, Proposal::Read)
     }
 
-    fn take_extent(&self, page: Word, leaf_size: Word, read: bool) -> Option<core::ops::Range<Word>> {
+    fn take_extent(&self, page: Word, leaf_size: Word, proposal: Proposal) -> Option<core::ops::Range<Word>> {
         if self.address == 0 || leaf_size < 4096 || !leaf_size.is_power_of_two()
             || page & 4095 != 0 { return None; }
         let leaf = page & !(leaf_size - 1);
-        if !read && page != leaf { return None; }
+        if proposal == Proposal::WriteLeaf && page != leaf { return None; }
+        let read = proposal == Proposal::Read;
+        let point = proposal == Proposal::WritePage;
         let storage = unsafe { &*(self.address as *const Storage) };
         if storage.layout_generation == 0 || storage.first_touch_layout.get() != storage.layout_generation {
             return None;
@@ -507,20 +518,33 @@ impl MappingTable {
             (hint.next <= page && page < hint.end).then_some((slot, hint))
         })?;
         let tail = leaf_size - (page - leaf);
+        if hint.end - page < 4096 { return None; }
         let forward = hint.after_read && page == hint.next && tail <= hint.end - page;
         let reverse = read && hint.before_read && hint.end - page == 4096 && hint.next <= leaf;
+        // A previous high-end access cut this leaf short. Retain the
+        // lower pages on a descending stride. Discard the skipped gap
+        // instead of evicting another stream. Only consecutive reads
+        // qualify for a prefix or tail spanning more than one page.
+        if (read || point) && !reverse && hint.next <= leaf
+            && hint.end < hint.reservation[1] && hint.end - page < tail
+        {
+            slot.set((hint.next < page).then_some(FirstTouch {
+                end: page, before_read: read, ..hint
+            }));
+            return Some(page..page + 4096);
+        }
         let start = if reverse { leaf } else { page };
-        let len = if read && (reverse || !forward) { 4096 } else { tail };
+        let len = if point || (read && (reverse || !forward)) { 4096 } else { tail };
         if len > hint.end - page { return None; }
 
         // Consume before requesting backing, including on a lost reply.
         let next = page + len;
         slot.set((next < hint.end).then_some(FirstTouch { next, after_read: read, ..hint }));
-        // A first read at the high edge leaves a candidate immediately
-        // below it. A second descending read consumes only that prefix.
+        // A first page at the high edge leaves a candidate immediately
+        // below it. A descending pair of reads consumes only that prefix.
         // A random interior access still skips the rest of its lower leaf.
         let before_read = reverse || (read && tail == 4096 && hint.next <= leaf);
-        let end = if before_read { start } else { leaf };
+        let end = if before_read || (point && tail == 4096) { start } else { leaf };
         if hint.next < end {
             if let Some(free) = slots.iter().find(|slot| slot.get().is_none()) {
                 free.set(Some(FirstTouch { end, before_read, ..hint }));

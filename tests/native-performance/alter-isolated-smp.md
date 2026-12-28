@@ -328,6 +328,89 @@ series separately because the order of operations changed.
 | One mapping, two readers in reverse | 29.128 | 1.917 |
 | Separate, two readers in reverse | 29.220 | 1.936 |
 
+### First access with active VM peers
+
+At `f785f75b`, Alter can ask Alpha to initialize exactly one absent,
+writable anonymous page without stopping the other threads. This uses
+the existing `FRESH_ANONYMOUS` operation. Alpha checks for existing
+backing and verifies that all users of the address space are sealed.
+It preserves every possible publication on a mapping error. Only a
+confirmed decline permits the ordinary fault handler to retry. Range
+construction, CoW detachment and large mapping release still stop
+active peers.
+
+An isolated first read can use this request. So can a write to the
+leading page of a 2 MiB interval with a running peer. After that write,
+the rest of the reservation remains eligible for a first read. This
+matters in [syscall-throughput.c](../alter-linux/syscall-throughput.c).
+The 2 MiB case stores a byte on the first page and reads the last byte,
+then immediately unmaps. It measures neither a 2 MiB copy nor the time
+to initialize 512 physical pages.
+
+Compare `07fd8df6` with the new Alter binary using the same Debian disk
+and a disposable snapshot for each boot. Use UID 1000 in isolated mode.
+Pin each vCPU to its own host core. For four vCPUs run old, new, new,
+old, new, old, old, new, new, old. For one vCPU reverse those labels.
+Run six boots on each CPU count before the final four on each.
+
+Build the [guest tests](../alter-linux/) with
+`gcc -O2 -std=gnu11 -Wall -Wextra -Werror -pthread -static -no-pie`.
+Use `-DTEAM_LARGE_PAGE` for `large` and the two `anonymous-parallel`
+builds described above. In the guest, run the commands below in order.
+
+```sh
+set -e
+./anonymous-peers
+./anonymous-handoff
+./reservation-lifetime
+./anonymous-peers
+./anonymous-peers
+./large 1 --track-placement
+./large 4 --track-placement
+./reads --separate
+./reads
+./writes --separate
+./writes
+```
+
+The [peer test](../alter-linux/anonymous-peers.c) checks every byte on
+the first and last pages after racing stores, reads and pipe copyout.
+All three invocations passed on every boot. The first table reports
+aggregate operations per second, using seven samples after two warmups
+and then the median of the five boot medians.
+
+| Operation | 1 vCPU before → after | 4 vCPUs before → after |
+| --- | ---: | ---: |
+| Untouched, 1 worker | 202,236 → 196,636 | 200,807 → 202,205 |
+| Untouched, 4 workers | 170,261 → 172,376 | 126,735 → 130,036 |
+| Two bytes, 1 worker | 26,666 → 25,550 | 27,807 → 26,816 |
+| Two bytes, 4 workers | 19,147 → 19,285 | 8,366 → 13,098 |
+
+For four workers on four vCPUs, the five boot medians for the two-byte
+test were 5,777 / 8,595 / 8,573 / 7,041 / 8,366 before and 12,546 /
+13,098 / 12,735 / 13,121 / 13,207 after. The median rose by 56.6%.
+With one worker the same test fell by 4.2% on one vCPU and 3.6% on four.
+The before and after samples overlap in both cases. No improvement for
+the single worker is apparent.
+
+The second table reports milliseconds per trial for four workers with
+separate 2 MiB reservations. Take the median of nine trials per boot,
+then the median over boots. Timing includes the barriers and the first
+accesses. It excludes allocation, content checks and release.
+
+| First access | 1 vCPU before → after | 4 vCPUs before → after |
+| --- | ---: | ---: |
+| Read every page | 1.501 → 1.468 | 2.073 → 1.937 |
+| Read every page, two in reverse | 1.679 → 1.653 | 2.225 → 2.139 |
+| Read every 16th page | 1.416 → 1.318 | 4.689 → 1.755 |
+| Write every page | 3.840 → 3.950 | 5.424 → 5.224 |
+| Write every page, two in reverse | 3.921 → 3.987 | 5.411 → 5.346 |
+| Write every 16th page | 1.996 → 1.920 | 5.443 → 4.810 |
+
+The four-vCPU sparse read time fell by 62.6%. Contiguous writes still
+use the existing run detector. Four forward writers took 2.9% longer
+on one vCPU and 3.7% less time on four.
+
 ## Futex wakes and two-thread handoffs
 
 [futex-wake.c](../alter-linux/futex-wake.c) leaves up to 256 threads

@@ -49,6 +49,11 @@ fn cpu_clock(runtime: &Runtime, caller: Word, id: i32, resolution: bool) -> Resu
         return Ok(if thread { CpuClock::Thread(caller) } else { CpuClock::Process(caller) });
     }
     let current = runtime.managed_process(caller).ok_or(EINVAL)?;
+    // clockid_t retains the caller's PID/TID numbering across dispatch.
+    // A hidden task is an invalid clock, including for getres probes.
+    let target = current.rootfs.pid_namespace.resolve(target, |pid| {
+        runtime.managed_process(pid).map(|task| task.rootfs.pid_namespace)
+    }).ok_or(EINVAL)?;
     let task = runtime.managed_process(target).ok_or(EINVAL)?;
     if task.rootfs.leader != current.rootfs.leader {
         return Err(EINVAL);

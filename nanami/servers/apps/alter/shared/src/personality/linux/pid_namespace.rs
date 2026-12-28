@@ -33,12 +33,7 @@ pub(super) fn visible(runtime: &Runtime, caller: Word, target: Word) -> Word {
 
 pub(super) fn resolve(runtime: &Runtime, caller: Word, id: Word) -> Result<Word, i32> {
     if id == 0 { return Ok(0); }
-    let ns = of(runtime, caller)?;
-    if ns.init == 0 { return Ok(id); }
-    let native = ns.native(id).ok_or(ESRCH)?;
-    let target = of(runtime, native)?;
-    if !ns.contains(target, |id| of(runtime, id).ok()) { return Err(ESRCH); }
-    Ok(native)
+    of(runtime, caller)?.resolve(id, |pid| of(runtime, pid).ok()).ok_or(ESRCH)
 }
 
 // The remaining dispatch and all parked operations bind to native IDs.

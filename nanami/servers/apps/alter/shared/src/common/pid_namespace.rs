@@ -30,6 +30,15 @@ impl PidNamespace {
         Some(if id == 1 { self.init } else { id })
     }
 
+    /// Resolve a PID supplied by a guest, including the PID encoded inside
+    /// a clock ID. A namespace-local init cannot name its outer PID.
+    pub fn resolve(self, id: usize, mut namespace: impl FnMut(usize) -> Option<Self>) -> Option<usize> {
+        if id == 0 || self.init == 0 { return Some(id); }
+        let native = self.native(id)?;
+        let target = namespace(native)?;
+        self.contains(target, namespace).then_some(native)
+    }
+
     // A namespace leader stays installed through the last thread and
     // teardown of its children. A missing link never confers visibility.
     pub fn contains(self, mut other: Self, mut namespace: impl FnMut(usize) -> Option<Self>) -> bool {

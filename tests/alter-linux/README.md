@@ -2592,8 +2592,9 @@ example `./task-status 1000 1000`, and require `TASK-STATUS-PASS`.
 Compile `pid-namespace.c` with `cc -O2 -Wall -Wextra -Werror` and run
 it in the same non-root bundle. It checks the clone3 TID stores, the
 namespace reaper's PID, parent visibility, pidfd and signal targeting,
-peer credentials, the PID namespace handle and the outer proc mount's
-NSpid line. It also checks orphan adoption and cleanup on reaper exit.
+peer credentials, encoded process and thread CPU clocks, the PID namespace
+handle and the outer proc mount's NSpid line. It also checks orphan adoption
+and cleanup on reaper exit.
 The current implementation uses Alpha's non-recycled numbers for all
 tasks except each namespace's own init. A new PID namespace requires
 a new owning user namespace in the same clone or CAP_SYS_ADMIN inside an

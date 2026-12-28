@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define CHECK(test) do { if (!(test)) { \
@@ -28,6 +29,22 @@ static void wait_ok(pid_t child) {
     CHECK(WIFEXITED(status) && !WEXITSTATUS(status));
 }
 
+static void check_clocks(pid_t outer, pid_t parent) {
+    struct timespec value;
+    clockid_t process;
+    CHECK(clock_getcpuclockid(1, &process) == 0);
+    CHECK(clock_gettime(process, &value) == 0);
+    const clockid_t thread = (clockid_t)((~1u << 3) | 6);
+    CHECK(clock_getres(thread, &value) == 0);
+    CHECK(clock_gettime(thread, &value) == 0);
+    for (int i = 0; i < 2; i++) {
+        unsigned int hidden = i ? (unsigned int)outer : (unsigned int)parent;
+        const clockid_t clock = (clockid_t)((~hidden << 3) | 2);
+        CHECK(clock_getres(clock, &value) == -1 && errno == EINVAL);
+        CHECK(clock_gettime(clock, &value) == -1 && errno == EINVAL);
+    }
+}
+
 static void verify_init(pid_t parent, int fd) {
     CHECK(getpid() == 1 && gettid() == 1 && getppid() == 0);
     CHECK(kill(1, 0) == 0 && syscall(SYS_tgkill, 1, 1, 0) == 0);
@@ -38,6 +55,7 @@ static void verify_init(pid_t parent, int fd) {
     pid_t outer;
     CHECK(read(fd, &outer, sizeof(outer)) == sizeof(outer));
     CHECK(outer > 1 && kill(outer, 0) == -1 && errno == ESRCH);
+    check_clocks(outer, parent);
     struct ucred peer;
     socklen_t bytes = sizeof(peer);
     CHECK(getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &bytes) == 0 && peer.pid == 0);

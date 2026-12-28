@@ -860,8 +860,10 @@ a new process. An exec within the same process preserves the balance.
 clock IDs returned by `pthread_getcpuclockid` and `clock_getcpuclockid`.
 Thread clocks are visible within the caller's thread group. Process
 clock probes require a process leader in the same execution context.
-Alter resolves the target on every call, so reaping the task invalidates
-its ID. Separate user-only and profiling clocks remain unsupported.
+On each query Alter resolves the encoded PID or TID in the caller's PID
+namespace. ID 1 selects that namespace's init. A hidden task or a reaped
+target returns `EINVAL` before sampling the timer. Separate user-only and
+profiling clocks remain unsupported.
 
 `clock_nanosleep` supports relative and absolute waits against `CLOCK_REALTIME`,
 `CLOCK_MONOTONIC`, and `CLOCK_BOOTTIME`, sharing the existing one-shot alarm and

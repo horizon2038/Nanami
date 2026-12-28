@@ -45,8 +45,10 @@ enum EmulationAction {
     Return(isize),
     Park,
 }
+#[path = "../../nanami/servers/apps/alter/shared/src/common/pid_namespace.rs"]
+mod namespace;
 #[derive(Default, Clone, Copy)]
-struct Context { leader: Word }
+struct Context { leader: Word, pid_namespace: namespace::PidNamespace }
 #[derive(Default, Clone, Copy)]
 struct Job { nice: i32 }
 #[derive(Default, Clone, Copy)]
@@ -1006,6 +1008,40 @@ fn encoded_scheduler_clocks_resolve_the_task_at_each_query() {
     r.managed[1].pid = 8;
     assert_eq!(sys_clock_gettime(&mut r, 1, thread(2), 1), Err(EINVAL));
     assert_eq!(sys_clock_getres(&mut r, 1, thread(2), 1), Err(EINVAL));
+    FAKE.with_borrow(|f| assert_eq!(f.clock_reads, reads));
+}
+
+#[test]
+fn scheduler_clock_ids_obey_the_callers_pid_namespace() {
+    let mut r = runtime(1_000_000_000);
+    let mut scratch = [0u64; 2];
+    r.posix_shm = scratch.as_mut_ptr() as Word;
+    let inner = namespace::PidNamespace::INITIAL.child(3);
+    r.managed[2].rootfs.pid_namespace = inner;
+    r.managed[3].rootfs.pid_namespace = inner;
+    for pid in 1..=4 {
+        r.note_guest_cpu(pid, Some(pid - 1));
+        r.resume_guest(pid, pid).unwrap();
+        FAKE.with_borrow_mut(|f| f.ticks += 100);
+    }
+    let process = |id: Word| (!id << 3) | 2;
+    let thread = |id: Word| (!id << 3) | 6;
+    // Task 3 is init in its namespace. The real task 1 remains outside.
+    for (caller, id, expected) in [
+        (3, process(1), 200), (3, thread(1), 200), (4, process(1), 200),
+        (4, process(0), 100), (2, process(3), 200), (2, process(1), 400),
+    ] {
+        assert_eq!(sys_clock_getres(&mut r, caller, id, 0), Ok(0));
+        assert_eq!(sys_clock_gettime(&mut r, caller, id, 1), Ok(0));
+        assert_eq!(scratch, [0, expected]);
+    }
+    let reads = FAKE.with_borrow(|f| f.clock_reads);
+    for (caller, id) in [
+        (3, process(3)), (3, thread(3)), (3, process(2)), (4, thread(1)), (4, process(3)),
+    ] {
+        assert_eq!(sys_clock_gettime(&mut r, caller, id, 1), Err(EINVAL));
+        assert_eq!(sys_clock_getres(&mut r, caller, id, 0), Err(EINVAL));
+    }
     FAKE.with_borrow(|f| assert_eq!(f.clock_reads, reads));
 }
 

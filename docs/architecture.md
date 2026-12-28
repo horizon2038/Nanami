@@ -276,6 +276,14 @@ child can use that same public name independently. Child-generated processes
 are not included in the parent's ordinary process table; ownership is tracked
 in the child-domain records instead.
 
+Local PIDs also serve as IPC identifiers. On A9N v0.6.1 the IPC port checks
+the message source before dispatching `IDENTIFY`. The identifier occupies
+the same register as message metadata for a normal call. Alpha therefore
+increments past the two source bits defined by `MessageInfo`, skipping from
+8191 to 32768 and from 40959 to 65536. IDs stay unique and increasing as
+root slots are reused. The high bit remains available for service sessions
+and fault receiver callbacks. See the [thread churn test](../tests/alter-linux/README.md#large-thread-groups).
+
 ### Explicit Service Imports
 
 The common `AlphaEnvironment` ABI version 2 includes up to 16 named imported

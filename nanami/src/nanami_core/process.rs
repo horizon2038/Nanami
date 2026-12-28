@@ -21,6 +21,7 @@ use physical_allocations::{AllocationState, PhysicalAllocations};
 
 use crate::nanami_core::elf_loader::ElfImage;
 use crate::nanami_core::vm_space::{BootstrapVmSpace, VmSpace};
+use nun::capability_call::ipc_port::MessageInfo;
 use nun::{CapabilityDescriptor, CapabilityError, Word};
 
 pub const PROCESS_ROOT_SLOT_BASE: usize = 200;
@@ -1394,15 +1395,23 @@ impl ProcessManager {
     }
 
     pub fn alloc_process_slot(&mut self) -> Result<(usize, usize), CapabilityError> {
+        // A9N checks the message source even for IPC_PORT_IDENTIFY, where
+        // that register holds the badge. PIDs are also the badges on fault
+        // and service ports. Carry past the source bits when incrementing
+        // so the next PID is unique and still has a normal source.
+        const SOURCE_BITS: Word = MessageInfo::SOURCE_MASK << MessageInfo::SOURCE_SHIFT;
+        let pid = self.next_pid;
+        if pid & nanami_uapi::service::SESSION_IDENTIFIER_BIT != 0 {
+            return Err(CapabilityError::InvalidArgument);
+        }
         let mut slot = PROCESS_ROOT_SLOT_BASE;
         while slot < self.root_slot_limit {
             if !self.is_root_slot_reserved(slot) && !self.used_root_slots.contains(&slot) {
-                self.used_root_slots.push(slot);
-                let pid = self.next_pid;
-                self.next_pid = self
-                    .next_pid
+                self.next_pid = (pid | SOURCE_BITS)
                     .checked_add(1)
-                    .ok_or(CapabilityError::InvalidArgument)?;
+                    .ok_or(CapabilityError::InvalidArgument)?
+                    & !SOURCE_BITS;
+                self.used_root_slots.push(slot);
                 return Ok((pid, slot));
             }
             slot += 1;

@@ -8,6 +8,7 @@ pub use a9n_abi::{TLS_BASE_OFFSET, BYTE_BITS};
 #[path = "../../nanami/src/nanami_core/elf_loader.rs"]
 pub mod elf_loader;
 pub mod capability_call {
+    pub use a9n_abi::capability_call::ipc_port;
     pub mod address_space {
         pub use a9n_abi::capability_call::address_space::Attribute;
     }

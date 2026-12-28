@@ -49,7 +49,7 @@ static ALLOCATOR:CountedAllocator=CountedAllocator;
 pub type Word = usize;
 pub type CapabilityDescriptor = usize;
 pub mod capability_call {
-    pub use a9n_abi::capability_call::process_control_block;
+    pub use a9n_abi::capability_call::{ipc_port, process_control_block};
     pub mod address_space {
         pub use a9n_abi::capability_call::address_space::Attribute;
     }
@@ -87,6 +87,21 @@ pub mod nanami_core {
     }
     pub mod process {
         include!(env!("NANAMI_PROCESS_SOURCE"));
+
+        #[test]
+        fn process_ids_stop_before_session_badges_without_leaking_a_root_slot() {
+            let mut manager = crate::manager();
+            let tag = nanami_uapi::service::SESSION_IDENTIFIER_BIT;
+            manager.next_pid = tag - 0x6001;
+            let (pid, slot) = manager.alloc_process_slot().unwrap();
+            assert_eq!(pid, tag - 0x6001);
+            manager.release_process_slot_reservation(slot);
+            let before = manager.used_root_slots.clone();
+            for _ in 0..2 {
+                assert_eq!(manager.alloc_process_slot(), Err(CapabilityError::InvalidArgument));
+                assert_eq!(manager.used_root_slots, before);
+            }
+        }
     }
 }
 use nanami_core::process::ProcessManager;
@@ -127,6 +142,25 @@ mod shared_memory_lifecycle;
 
 fn manager() -> ProcessManager {
     ProcessManager::new_alpha(1, 2, 99, 3, 4096, &[], 4).unwrap()
+}
+
+#[test]
+fn process_ids_cross_ipc_source_boundaries_with_unique_normal_badges() {
+    use a9n_abi::capability_call::ipc_port::MessageInfo;
+    use nanami_uapi::os::FAULT_RECEIVER_BADGE;
+    let mut m = manager();
+    let mut last = 0;
+    for expected in (1..8192).chain(32768..40960).chain(65536..73728).chain([98304]) {
+        let (pid, slot) = m.alloc_process_slot().unwrap();
+        assert_eq!(pid, expected);
+        assert!(pid > last);
+        assert_eq!(pid & FAULT_RECEIVER_BADGE, 0);
+        for data in [pid, pid | FAULT_RECEIVER_BADGE] {
+            assert!((MessageInfo { data }).is_normal());
+        }
+        m.release_process_slot_reservation(slot);
+        last = pid;
+    }
 }
 
 #[test]

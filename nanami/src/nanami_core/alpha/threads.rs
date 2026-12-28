@@ -152,7 +152,11 @@ impl Alpha {
         stage: &mut &'static str,
     ) -> Result<(), CapabilityError> {
         let root = self.process_descriptor(root_slot);
-        let generic = self.memory.ensure_process_arena(root_slot)?;
+        let generic = if shared_vm && source.capabilities_sealed {
+            self.memory.ensure_thread_arena(root_slot)?
+        } else {
+            self.memory.ensure_process_arena(root_slot)?
+        };
         *stage = "process-root";
         arch::generic::convert(
             generic,

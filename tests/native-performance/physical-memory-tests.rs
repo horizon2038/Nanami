@@ -738,9 +738,11 @@ pub mod arch {
                 let start = (original.cursor + bytes - 1) & !(bytes - 1);
                 let end = start + bytes * count;
                 assert!(end <= original.end, "generic exhausted");
-                // Main and overflow process metadata arenas are aligned
-                // 2-MiB allocations from already reserved metadata pools.
-                let process_arena = kind == CapabilityType::Generic && radix == 21;
+                // Process and thread arenas use aligned allocations from
+                // already reserved metadata pools. Thread arenas are issued
+                // through the append-only capability directory.
+                let process_arena = kind == CapabilityType::Generic && (radix == 21
+                    || (radix == 18 && parent.radix == 8 && !original.device));
                 if kind != CapabilityType::Node && !process_arena {
                     // A partially occupied boot page is reserved, not a usable
                     // untyped prefix. No whole free page may be skipped.
@@ -1705,6 +1707,67 @@ fn directory_and_metadata_pools_grow_beyond_old_fixed_limit() {
     );
     assert!(memory.physical_memory_info().unwrap().free_pages < free - 1100);
     assert_eq!(FAKE.with(|fake| fake.borrow().batches), 1101);
+}
+
+#[test]
+fn shared_tasks_reuse_smaller_arenas_and_keep_private_frame_slots_out() {
+    let (mut memory, _) = boot(33, true);
+    assert!(memory.ensure_thread_arena(4096).is_err());
+    let before = memory.physical_memory_info().unwrap().free_pages;
+    let mut seen = std::collections::BTreeSet::new();
+    for slot in 200..456 {
+        let arena = memory.ensure_thread_arena(slot).unwrap();
+        assert!(seen.insert(arena));
+        assert_eq!(memory.process_arena_descriptor(slot), Ok(arena));
+        assert_eq!(memory.ensure_thread_arena(slot), Ok(arena));
+        assert!(memory.process_frame_arena(slot, 0, 9).is_err());
+        let cap = FAKE.with_borrow(|fake| fake.caps[&arena]);
+        assert_eq!(cap.end - cap.cursor, 256 * 1024);
+        assert!(memory.allocate_physical_at(cap.cursor, 4096, false).is_err());
+    }
+    let after = memory.physical_memory_info().unwrap().free_pages;
+    assert!((before - after) * 4096 < 128 * 1024 * 1024);
+    for slot in 200..456 {
+        memory.reset_process_arena(slot).unwrap();
+        assert!(seen.remove(&memory.ensure_thread_arena(slot).unwrap()));
+    }
+    assert!(seen.is_empty());
+    assert_eq!(memory.physical_memory_info().unwrap().free_pages, after);
+}
+
+#[test]
+fn shared_task_promotion_keeps_the_root_alive_and_resets_both_arenas() {
+    let (mut memory, _) = boot(33, true);
+    let small = memory.ensure_thread_arena(200).unwrap();
+    let root = make_root_slot_descriptor(12, 2000);
+    arch::generic::convert(small, CapabilityType::Node, 8, 1, 0, 2000).unwrap();
+    arch::generic::convert(small, CapabilityType::Node, 8, 1, root, 1).unwrap();
+    let origin = make_child_slot_descriptor(root, 8, 1);
+    FAKE.with_borrow_mut(|fake| fake.fail_kind = Some((CapabilityType::Generic, 0)));
+    assert!(memory.ensure_process_arena(200).is_err());
+    assert_eq!(memory.process_arena_descriptor(200), Ok(small));
+    let private = memory.ensure_process_arena(200).unwrap();
+    assert_ne!(small, private);
+    assert_eq!(memory.process_arena_descriptor(200), Ok(private));
+    assert_eq!(memory.process_frame_arena(200, 0, 9), Ok(private));
+    arch::generic::convert(private, CapabilityType::Node, 10, 1, root, 2).unwrap();
+    let frames = make_child_slot_descriptor(root, 8, 2);
+    FAKE.with_borrow_mut(|fake| fake.fail_revoke = true);
+    assert!(memory.reset_process_arena(200).is_err());
+    FAKE.with_borrow_mut(|fake| {
+        assert!(fake.caps.contains_key(&origin) && fake.caps.contains_key(&frames));
+        fake.fail_revoke = false;
+    });
+    memory.reset_process_arena(200).unwrap();
+    FAKE.with_borrow(|fake| {
+        for cap in [root, origin, frames] { assert!(!fake.caps.contains_key(&cap)); }
+        for owner in [small, private] {
+            let cap = fake.caps[&owner];
+            assert_eq!(cap.end - cap.cursor, 1 << cap.radix);
+        }
+    });
+    assert_eq!(memory.ensure_thread_arena(200), Ok(private));
+    assert_eq!(memory.ensure_process_arena(200), Ok(private));
 }
 
 #[test]

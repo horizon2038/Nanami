@@ -20,7 +20,11 @@ impl Alpha {
         {
             return Err(CapabilityError::IllegalOperation);
         }
-        self.processes.prepare_private_exec(target.pid)
+        self.processes.prepare_private_exec(target.pid)?;
+        // Acquire the private VM's metadata before detaching any alias.
+        // The original thread arena keeps its live root and PCB.
+        self.memory.ensure_process_arena(target.root_slot)?;
+        Ok(())
     }
 
     pub(super) fn detach_shared_exec(

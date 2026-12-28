@@ -12,7 +12,7 @@ const PROCESS_FRAME_DIRECTORY_RADIX: usize = 8;
 const OS_REQUEST_PROCESS_REAP: usize = 99;
 struct OsRequestEvent { identifier: usize, code: usize, arg0: usize, arg1: usize, arg2: usize, arg3: usize }
 #[derive(Debug, PartialEq, Eq)]
-enum Call { Invalidate(usize), Node(usize), Remove(usize), AddressSpace, Configure, Tables(usize), Reap(usize) }
+enum Call { Arena(usize), Invalidate(usize), Node(usize), Remove(usize), AddressSpace, Configure, Tables(usize), Reap(usize) }
 #[derive(Default)]
 struct Kernel { calls: Vec<Call>, fail: Option<usize> }
 thread_local! { static KERNEL: RefCell<Kernel> = RefCell::new(Kernel::default()); }
@@ -54,6 +54,10 @@ mod arch {
 }
 struct Memory;
 impl Memory {
+    fn ensure_process_arena(&mut self, slot: usize) -> Result<usize, CapabilityError> {
+        call(Call::Arena(slot))?;
+        Ok(999)
+    }
     fn release_page_tables(&mut self, space: usize) -> Result<(), CapabilityError> {
         // The parent's AS descriptor (204) must never be retired here.
         assert_eq!(space, 205); call(Call::Tables(space))
@@ -97,12 +101,13 @@ mod production;
 
 #[test]
 fn shared_exec_changes_only_the_child_after_configuration_and_all_failure_prefixes_keep_parent_ram() {
-    for fail in (0..9).map(Some).chain([None]) {
+    for fail in (0..10).map(Some).chain([None]) {
         let mut a = Alpha::new(fail);
         let target = a.processes.find_entry_by_pid(2).unwrap();
-        a.prepare_shared_exec(target).unwrap();
-        assert_eq!(a.processes.memory_owner_pid(2), 1);
-        let result = a.detach_shared_exec(target);
+        let result = a.prepare_shared_exec(target).and_then(|()| {
+            assert_eq!(a.processes.memory_owner_pid(2), 1);
+            a.detach_shared_exec(target)
+        });
         a.check_parent();
         if fail.is_some() {
             assert_eq!(result, Err(CapabilityError::Fatal));
@@ -114,7 +119,7 @@ fn shared_exec_changes_only_the_child_after_configuration_and_all_failure_prefix
             assert!(!a.processes.has_memory_peers(1));
             a.processes.reset_runtime_memory_for_exec(2, 50, 0x200000, 0x400000).unwrap();
             a.check_parent();
-            KERNEL.with(|k| assert_eq!(k.borrow().calls, [Call::Invalidate(2), Call::Node(3),
+            KERNEL.with(|k| assert_eq!(k.borrow().calls, [Call::Arena(202), Call::Invalidate(2), Call::Node(3),
                 Call::Node(4), Call::Node(5), Call::Node(6), Call::Remove(2),
                 Call::AddressSpace, Call::Configure, Call::Tables(205)]));
         }

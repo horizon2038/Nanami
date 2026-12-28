@@ -113,6 +113,9 @@ mod arch {
 mod page_tables;
 struct Memory { tables: page_tables::PageTables }
 impl Memory {
+    fn ensure_process_arena(&mut self, _: usize) -> Result<usize, CapabilityError> {
+        panic!("private exec cannot acquire a shared task arena")
+    }
     fn release_page_tables(&mut self, space: usize) -> CapabilityResult { self.tables.release(space) }
     fn free_physical(&mut self, address: usize, _: usize) -> CapabilityResult {
         CALLS.with_borrow_mut(|calls| {

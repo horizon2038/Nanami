@@ -47,6 +47,9 @@ const KERNEL_OBJECT_POOL_RADIX: usize = 27;
 const PROCESS_ARENA_DIRECTORY_RADIX: usize = 12;
 const PROCESS_ARENA_DIRECTORY_SLOTS: usize = 1 << PROCESS_ARENA_DIRECTORY_RADIX;
 const PROCESS_ARENA_RADIX: usize = 21;
+// Sealed shared-VM threads need a management root and PCB and may have
+// one isolated receiver. They have no private frame or page-table nodes.
+const THREAD_ARENA_RADIX: usize = 18;
 
 const PHYSICAL_GENERIC_DIRECTORY_SLOT_CANDIDATES: [usize; 4] = [1024, 1025, 1026, 1027];
 const KERNEL_OBJECT_POOL_SLOT_CANDIDATES: [usize; 4] = [1028, 1029, 1030, 1031];
@@ -81,6 +84,7 @@ pub struct MemoryManager {
     page_tables: PageTables,
     process_arena_directory: CapabilityDescriptor,
     process_arenas_ready: [bool; PROCESS_ARENA_DIRECTORY_SLOTS],
+    thread_arenas: BTreeMap<usize, directory::Slot>,
     process_frame_arenas: BTreeMap<(usize, usize), directory::Slot>,
     physical_allocator: Option<PhysicalAllocator>,
     initial_generics: [MemoryResource; INITIAL_GENERIC_CAPACITY],
@@ -223,6 +227,7 @@ impl MemoryManager {
             page_tables: PageTables::new(page_table_pool_node, page_table_generics),
             process_arena_directory,
             process_arenas_ready: [false; PROCESS_ARENA_DIRECTORY_SLOTS],
+            thread_arenas: BTreeMap::new(),
             process_frame_arenas: BTreeMap::new(),
             physical_allocator: None,
             initial_generics: environment.resources,
@@ -431,6 +436,28 @@ impl MemoryManager {
             .is_ok_and(|index| self.temporary_pool_aliases[index].1 != 0)
     }
 
+    pub fn ensure_thread_arena(
+        &mut self,
+        root_slot: usize,
+    ) -> Result<CapabilityDescriptor, CapabilityError> {
+        if root_slot >= PROCESS_ARENA_DIRECTORY_SLOTS {
+            return Err(CapabilityError::InvalidArgument);
+        }
+        // Reuse the existing process arena if this root slot has ever
+        // needed one. A thread can acquire one later without revoking its
+        // live PCB or the root containing its shared address-space alias.
+        if self.process_arenas_ready[root_slot] || self.thread_arenas.contains_key(&root_slot) {
+            return self.process_arena_descriptor(root_slot);
+        }
+        if !self.node_pool.can_allocate(1 << THREAD_ARENA_RADIX, directory::REFILL_RESERVE_BYTES) {
+            self.refill_metadata_pool()?;
+        }
+        let slot = self.capability_directory.allocate(&mut self.node_pool)?;
+        self.node_pool.create_generic(THREAD_ARENA_RADIX, slot)?;
+        self.thread_arenas.insert(root_slot, slot);
+        Ok(slot.descriptor())
+    }
+
     pub fn ensure_process_arena(
         &mut self,
         process_root_slot: usize,
@@ -464,10 +491,9 @@ impl MemoryManager {
         &self,
         process_root_slot: usize,
     ) -> Result<CapabilityDescriptor, CapabilityError> {
-        if process_root_slot >= PROCESS_ARENA_DIRECTORY_SLOTS
-            || !self.process_arenas_ready[process_root_slot]
-        {
-            return Err(CapabilityError::InvalidArgument);
+        if self.process_arenas_ready.get(process_root_slot) != Some(&true) {
+            return self.thread_arenas.get(&process_root_slot)
+                .map(|slot| slot.descriptor()).ok_or(CapabilityError::InvalidArgument);
         }
         Ok(make_child_slot_descriptor(
             self.process_arena_directory,
@@ -477,6 +503,11 @@ impl MemoryManager {
     }
 
     pub fn reset_process_arena(&mut self, process_root_slot: usize) -> Result<(), CapabilityError> {
+        // After a shared task execs, its original root and PCB still
+        // belong to the small arena. Reset both owners before slot reuse.
+        if let Some(slot) = self.thread_arenas.get(&process_root_slot) {
+            arch::node::revoke(slot.node, slot.index as Word)?;
+        }
         if process_root_slot >= PROCESS_ARENA_DIRECTORY_SLOTS
             || !self.process_arenas_ready[process_root_slot]
         {
@@ -500,6 +531,9 @@ impl MemoryManager {
         chunk: usize,
         node_radix: usize,
     ) -> Result<CapabilityDescriptor, CapabilityError> {
+        if self.process_arenas_ready.get(root_slot) != Some(&true) {
+            return Err(CapabilityError::InvalidArgument);
+        }
         let primary = self.process_arena_descriptor(root_slot)?;
         if node_radix >= PROCESS_ARENA_RADIX {
             return Err(CapabilityError::InvalidArgument);

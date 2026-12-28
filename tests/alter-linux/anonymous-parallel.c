@@ -115,7 +115,8 @@ static int measure(int workers, int step, int reverse) {
 int main(int argc, char **argv) {
     if (sysconf(_SC_PAGESIZE) != PAGE) return 8;
     separate = argc == 2 && !strcmp(argv[1], "--separate");
-    if (argc > 2 || (argc == 2 && !separate && strcmp(argv[1], "--sparse"))) return 9;
+    int mixed = argc == 2 && !strcmp(argv[1], "--sparse-alternate");
+    if (argc > 2 || (argc == 2 && !separate && !mixed && strcmp(argv[1], "--sparse"))) return 9;
     if (separate) puts("one-mmap-per-worker");
     if (READS) puts("first-access=read");
     int status = 0;
@@ -124,7 +125,7 @@ int main(int argc, char **argv) {
         if (!status) status = measure(MAX_WORKERS, 1, 0);
         if (!status) status = measure(MAX_WORKERS, 1, 1);
     }
-    if (!status) status = measure(MAX_WORKERS, 16, 0);
+    if (!status) status = measure(MAX_WORKERS, 16, mixed);
     if (status) return status;
     puts("ANONYMOUS-PARALLEL-PASS");
     return 0;

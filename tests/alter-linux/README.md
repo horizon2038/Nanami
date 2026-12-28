@@ -2907,7 +2907,10 @@ writes, including synchronization. It does not measure streaming memory
 bandwidth.
 
 Run `./anonymous-parallel --sparse` on a fresh boot to time the last
-row without running the sequential cases first. For a separate read
+row without running the sequential cases first. For the same stride
+with workers 1 and 3 starting at the high end of their slices and
+moving downwards, run `./anonymous-parallel --sparse-alternate`.
+For a separate read
 test, compile the same source with `-DREAD_FIRST`. Require
 `first-access=read` and the same pass marker. The timed workers check
 that their first reads return zero. After the timed interval the main

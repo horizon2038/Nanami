@@ -155,8 +155,7 @@ pub struct ManagedProcess {
     // Linux per-task flag. Every clone starts with it clear, including CLONE_THREAD.
     pub reset_on_fork: bool,
     // Guest argv table survives fork; exec replaces it. No copied command-line buffer.
-    pub argument_vector: Word,
-    pub argument_count: Word,
+    pub argument_bounds: [Word; 2],
     // Linux USER_HZ (100), measured from the timer service's monotonic epoch.
     pub started_at: Word,
     pub cpu_time: cpu_time::ThreadTime,
@@ -241,8 +240,7 @@ impl ManagedProcess {
         orphaned: false,
         children_may_exist: false,
         reset_on_fork: false,
-        argument_vector: 0,
-        argument_count: 0,
+        argument_bounds: [0; 2],
         started_at: 0,
         cpu_time: cpu_time::ThreadTime::EMPTY,
         cpu_mask: 0,
@@ -352,7 +350,7 @@ fn parent(r: &mut Runtime) {
     let p = r.managed_process_mut(1).unwrap();
     p.files[9] = LinuxFile { kind:LinuxFileKind::Posix,posix_fd:123,..LinuxFile::EMPTY };
     p.umask=0o077; p.comm=*b"parent-name\0\0\0\0\0"; p.no_new_privs=true; p.keep_capabilities=true;
-    p.argument_vector=0x7710; p.argument_count=3;
+    p.argument_bounds=[0x7710, 0x7720];
     p.terminal_canonical=false; p.terminal_echo=false; p.terminal_termios=Some([0x72;36]);
     p.program_break=0x9000; p.mapped_break=0xa000; p.vm_private_shared=true;
     p.vm_writable_private_shared=true;
@@ -617,7 +615,7 @@ fn private_child_retains_default_stdio_and_installer_metadata() {
     assert!(p.files[..3].iter().all(|f|f.kind==LinuxFileKind::Terminal));
     assert!(p.files[3..].iter().all(|f|f.kind==LinuxFileKind::Empty));
     assert_eq!(p.umask,0o077); assert_eq!(p.comm,*b"parent-name\0\0\0\0\0"); assert!(p.no_new_privs); assert!(p.keep_capabilities);
-    assert_eq!((p.argument_vector,p.argument_count,p.started_at),(0x7710,3,123));
+    assert_eq!((p.argument_bounds,p.started_at),([0x7710, 0x7720],123));
     assert!(!p.terminal_canonical && !p.terminal_echo); assert_eq!(p.terminal_termios,Some([0x72;36]));
     assert!(r.share_task_resources(1,2,false,false,false));
     r.managed_process_mut(2).unwrap().files[9].posix_fd=456;

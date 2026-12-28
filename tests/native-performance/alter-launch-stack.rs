@@ -93,10 +93,18 @@ fn reference(args:&[Vec<u8>],env:&[Vec<u8>],freebsd:bool,interp:bool, ids: nanam
     let mut bytes=vec![0;LINUX_INITIAL_STACK_BYTES];let base=LINUX_STACK_TOP-bytes.len();let mut cursor=bytes.len();
     let mut push=|s:&[u8],terminate:bool|->Result<Word,Word> {
         let start=cursor.checked_sub(s.len()+usize::from(terminate)).ok_or(OS_RESPONSE_INVALID_ARGUMENT)?;
-        bytes[start..start+s.len()].copy_from_slice(s);cursor=start/8*8;Ok(base+start)
+        bytes[start..start+s.len()].copy_from_slice(s);
+        cursor=if terminate && !freebsd {start} else {start/8*8};
+        Ok(base+start)
     };
-    let envp:Vec<_>=env.iter().map(|s|push(s,true)).collect::<Result<_,_>>()?;
-    let argv:Vec<_>=args.iter().map(|s|push(s,true)).collect::<Result<_,_>>()?;
+    let mut vector = |strings: &[Vec<u8>]| -> Result<Vec<Word>, Word> {
+        if freebsd { return strings.iter().map(|s|push(s,true)).collect(); }
+        let mut addresses: Vec<_> = strings.iter().rev().map(|s|push(s,true)).collect::<Result<_,_>>()?;
+        addresses.reverse();
+        Ok(addresses)
+    };
+    let envp = vector(env)?;
+    let argv = vector(args)?;
     let execfn=argv.first().copied().unwrap_or(0);
     let random=push(&[0x91,0x2a,0x5d,0x7c,0x10,0x42,0xb3,0xc4,0x09,0x88,0x31,0x65,0xaa,0xfe,0x28,0x53],false)?;
     let pagesize=4096u64.to_le_bytes();
@@ -155,8 +163,12 @@ fn initial_stack_matches_zeroed_model_with_dirty_reuse_alignment_limits_and_pers
         } else { Default::default() };
         if ids.uid != 0 { info.context = Some(Context { rootfs: Rootfs { credentials: ids } }); }
         let expected=reference(&args,&env,freebsd,interp,ids);
-        let actual=production::prepare_initial_stack(&mut runtime,7,19,&info,personality,false,Some(&elf()),if interp {Some(&interpreter)} else {None}).map(|(pointer, vdso)| {
-            assert_eq!(vdso,if freebsd {0} else {VDSO.with(|v|v.get())});pointer
+        let actual=production::prepare_initial_stack(&mut runtime,7,19,&info,personality,false,Some(&elf()),if interp {Some(&interpreter)} else {None}).map(|(vdso, bounds)| {
+            assert_eq!(vdso,if freebsd {0} else {VDSO.with(|v|v.get())});
+            let end = LINUX_STACK_TOP - env.iter().map(|s| s.len()+1).sum::<usize>();
+            let start = end - args.iter().map(|s| s.len()+1).sum::<usize>();
+            assert_eq!(bounds, if freebsd { [0; 2] } else { [start, end] });
+            BACKEND.with(|b| b.borrow().writes[0].0)
         });
         match expected {
             Ok((sp,data))=>{

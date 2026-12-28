@@ -54,7 +54,7 @@ struct Rootfs {
 }
 struct Process {
     rootfs: Rootfs,
-    pcb: Word, personality: OsPersonality, argument_vector: Word, argument_count: usize,
+    pcb: Word, personality: OsPersonality, argument_bounds: [Word; 2],
 }
 struct Runtime {
     random: common::random::Generator,
@@ -112,17 +112,23 @@ fn reference(args: &[Vec<u8>], env: &[Vec<u8>], path: &[u8], freebsd: bool, inte
     let mut bytes = vec![0; LINUX_EXEC_STACK_BYTES];
     let base = LINUX_STACK_TOP - bytes.len();
     let mut cursor = bytes.len();
-    let mut push = |s: &[u8]| -> Result<Word, i32> {
+    let mut push = |s: &[u8], packed: bool| -> Result<Word, i32> {
         let start = cursor.checked_sub(s.len() + 1).ok_or(ENOMEM)?;
         bytes[start..start + s.len()].copy_from_slice(s);
-        cursor = start / 8 * 8; Ok(base + start)
+        cursor = if packed { start } else { start / 8 * 8 };
+        Ok(base + start)
     };
-    let envp: Vec<_> = env.iter().map(|s| push(s)).collect::<Result<_, _>>()?;
-    let argv: Vec<_> = if args.is_empty() { vec![push(b"")?] }
-        else { args.iter().map(|s| push(s)).collect::<Result<_, _>>()? };
-    let execfn = push(path)?;
-    let random = push(&[0x5d,0x8f,0x2a,0x91,0x48,0x3c,0x11,0x67,0x02,0xee,0x70,0x31,0xaa,0x4b,0xd2,0x09])?;
-    let platform = push(PLATFORM)?;
+    let mut vector = |strings: &[Vec<u8>]| -> Result<Vec<Word>, i32> {
+        if freebsd { return strings.iter().map(|s| push(s, false)).collect(); }
+        let mut entries: Vec<_> = strings.iter().rev().map(|s| push(s, true)).collect::<Result<_,_>>()?;
+        entries.reverse();
+        Ok(entries)
+    };
+    let envp = vector(env)?;
+    let argv = if args.is_empty() { vector(&[Vec::new()])? } else { vector(args)? };
+    let execfn = push(path, false)?;
+    let random = push(&[0x5d,0x8f,0x2a,0x91,0x48,0x3c,0x11,0x67,0x02,0xee,0x70,0x31,0xaa,0x4b,0xd2,0x09], false)?;
+    let platform = push(PLATFORM, false)?;
     let mut aux = vec![(AT_PHDR,0x400040),(AT_PHENT,56),(AT_PHNUM,9),(AT_PAGESZ,LINUX_PAGE_SIZE),
         (AT_BASE,if interp { 0x700000 } else { 0 }),(AT_FLAGS,0),(AT_ENTRY,0x401000),
         (AT_HWCAP,0),(AT_CLKTCK,100),(AT_UID,ids.uid as Word),(AT_EUID,ids.uid as Word),(AT_GID,ids.gid as Word),(AT_EGID,ids.gid as Word),
@@ -145,7 +151,7 @@ fn transmitted_stack_matches_zeroed_model_across_dirty_reuse_alignment_and_limit
     let mut work = vec![0xa5; LINUX_EXEC_STACK_BYTES + 32];
     let mut r = Runtime { random: common::random::Generator, exec_stack_buffer: work[16..].as_mut_ptr() as Word,
         exec_stack_buffer_size: LINUX_EXEC_STACK_BYTES,
-        process: Process { rootfs: Rootfs::default(), pcb: 19, personality: OsPersonality::Linux, argument_vector: 0, argument_count: 0 }, register_ok: true };
+        process: Process { rootfs: Rootfs::default(), pcb: 19, personality: OsPersonality::Linux, argument_bounds: [0; 2] }, register_ok: true };
     let mut seed = 71u64;
     for step in 0..512 {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -160,7 +166,7 @@ fn transmitted_stack_matches_zeroed_model_across_dirty_reuse_alignment_and_limit
         let freebsd = step & 1 != 0;let interp = step & 2 != 0;
         VDSO.with(|v|v.set(if step&4==0 {0} else {0x7fff_ff00_0000}));
         r.process.personality = if freebsd { OsPersonality::FreeBsd } else { OsPersonality::Linux };
-        r.process.argument_vector = 0;r.process.argument_count = 0;
+        r.process.argument_bounds = [0; 2];
         BACKEND.with(|b| *b.borrow_mut() = Backend::default());
         work.fill((step as u8).wrapping_add(1));
         let interpreter = common::dynamic::Interpreter { load_bias: 0x700000, entry: 0x701000 };
@@ -169,7 +175,7 @@ fn transmitted_stack_matches_zeroed_model_across_dirty_reuse_alignment_and_limit
         } else { Default::default() };
         r.process.rootfs.credentials = ids;
         let expected = reference(&args,&env,&path[..pathlen],freebsd,interp,ids);
-        let fit = production::validate_stack(&s, pathlen);
+        let fit = production::validate_stack(&s, pathlen, r.process.personality);
         if expected.is_err() {
             assert_eq!(fit, Err(E2BIG));
         } else if !freebsd && VDSO.with(|v| v.get()!=0) {
@@ -181,7 +187,9 @@ fn transmitted_stack_matches_zeroed_model_across_dirty_reuse_alignment_and_limit
             Ok((sp, data, argc)) => {
                 assert_eq!(actual, Ok(()));
                 BACKEND.with(|b| { let b=b.borrow();assert_eq!(b.writes,[(sp,data)]);assert_eq!(b.registers,1); });
-                assert_eq!((r.process.argument_vector,r.process.argument_count),(sp+8,argc));
+                let end = LINUX_STACK_TOP - env.iter().map(|s| s.len()+1).sum::<usize>();
+                let start = end - (args.iter().map(Vec::len).sum::<usize>() + argc);
+                assert_eq!(r.process.argument_bounds, if freebsd { [0; 2] } else { [start, end] });
                 let used = sp - (LINUX_STACK_TOP-LINUX_EXEC_STACK_BYTES);
                 assert!(work[16..16+used].iter().all(|b| *b == (step as u8).wrapping_add(1)));
             }
@@ -195,12 +203,12 @@ fn transmitted_stack_matches_zeroed_model_across_dirty_reuse_alignment_and_limit
 fn failed_copyout_or_registration_keeps_publication_order() {
     let mut work = vec![0xa5; LINUX_EXEC_STACK_BYTES];
     let mut r = Runtime { random: common::random::Generator, exec_stack_buffer: work.as_mut_ptr() as Word, exec_stack_buffer_size: work.len(),
-        process: Process { rootfs: Rootfs::default(), pcb: 19, personality: OsPersonality::Linux, argument_vector: 999, argument_count: 999 }, register_ok: true };
+        process: Process { rootfs: Rootfs::default(), pcb: 19, personality: OsPersonality::Linux, argument_bounds: [999; 2] }, register_ok: true };
     let mut storage = vec![];let s=snapshot(&[b"hello".to_vec()],&[],&mut storage);let path=[0;LINUX_EXEC_PATH_MAX];
     for fail in [true,false] {
         BACKEND.with(|b| *b.borrow_mut()=Backend { fail, ..Backend::default() });r.register_ok=fail;
         assert_eq!(production::rewrite_linux_stack(&mut r,1,&path,0,&s,0,Some(elf()),None),Err(if fail { EFAULT } else { ENOMEM }));
-        assert_eq!((r.process.argument_vector,r.process.argument_count),(999,999));
+        assert_eq!(r.process.argument_bounds, [999; 2]);
         BACKEND.with(|b| {let b=b.borrow();assert_eq!(b.writes.len(),1);assert_eq!(b.registers,0);});
     }
 }

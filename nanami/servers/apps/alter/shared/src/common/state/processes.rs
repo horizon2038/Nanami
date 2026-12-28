@@ -102,8 +102,7 @@ impl Runtime {
         }
         process.vm_writable_private_shared = false;
         process.program_break = 0;
-        process.argument_vector = 0;
-        process.argument_count = 0;
+        process.argument_bounds = [0; 2];
         process.job.executed = true;
         if process.signal_state != 0 {
             process.signals_mut().exec();

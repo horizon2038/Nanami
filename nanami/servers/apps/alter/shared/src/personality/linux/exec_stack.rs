@@ -8,15 +8,17 @@ use super::{
     LINUX_EXEC_PATH_MAX, LINUX_EXEC_STACK_BYTES, LINUX_PAGE_SIZE, LINUX_STACK_TOP, PLATFORM,
 };
 
-// The image replacement is irreversible. Account for every aligned string,
-// NUL, pointer and both alignment gaps before asking Alpha to replace it.
-pub(super) fn validate_stack(snapshot: &ExecStringSnapshot, path_len: usize) -> Result<(), i32> {
+// Account for the exact string layout before irreversible image replacement.
+pub(super) fn validate_stack(
+    snapshot: &ExecStringSnapshot, path_len: usize, personality: OsPersonality,
+) -> Result<(), i32> {
     let aligned = |len: usize| (len + 1).next_multiple_of(8);
-    let strings = snapshot.argv_lens[..snapshot.argc].iter()
+    let space = |len: usize| if personality == OsPersonality::Linux { len + 1 } else { aligned(len) };
+    let vectors = snapshot.argv_lens[..snapshot.argc].iter()
         .chain(&snapshot.env_lens[..snapshot.envc])
-        .map(|&len| aligned(len)).sum::<usize>()
-        + usize::from(snapshot.argc == 0) * aligned(0)
-        + aligned(path_len) + aligned(crate::common::random::AUX_RANDOM_BYTES)
+        .map(|&len| space(len)).sum::<usize>()
+        + usize::from(snapshot.argc == 0) * space(0);
+    let strings = aligned(vectors + path_len) + aligned(crate::common::random::AUX_RANDOM_BYTES)
         + aligned(PLATFORM.len());
     // Leave space for AT_SYSINFO_EHDR even if the vDSO is unavailable.
     let table = (snapshot.argc.max(1) + snapshot.envc + 3 + 19 * 2) * 8;
@@ -62,39 +64,40 @@ pub(super) fn rewrite_linux_stack(
     let mut argc = snapshot.argc;
     let stack_base = LINUX_STACK_TOP - LINUX_EXEC_STACK_BYTES as Word;
     let mut cursor = LINUX_EXEC_STACK_BYTES;
-    // Reconstruct guest addresses from the same lengths while writing
-    // the table. No second argument-sized allocation after exec-memory.
-    let mut env_top = stack_base + cursor;
-
-    let mut i = 0usize;
-    while i < snapshot.envc {
+    // Linux exposes this byte range through procfs. Build it in ascending
+    // argv, envp order, independent of later edits to the pointer table.
+    let packed = personality == OsPersonality::Linux;
+    for index in 0..snapshot.envc {
+        let i = if packed { snapshot.envc - 1 - index } else { index };
         cursor = push_snapshot_string_to_stack(
             snapshot,
             stack_buffer,
             cursor,
             snapshot.env_offsets[i],
             snapshot.env_lens[i],
+            packed,
         )?;
-        i += 1;
     }
 
-    let mut arg_top = stack_base + cursor;
+    let arg_end = stack_base + cursor;
     if argc == 0 {
-        cursor = push_bytes_to_stack(stack_buffer, cursor, b"")?.0;
+        let (aligned, start) = push_bytes_to_stack(stack_buffer, cursor, b"")?;
+        cursor = if packed { start } else { aligned };
         argc = 1;
     } else {
-        i = 0;
-        while i < argc {
+        for index in 0..argc {
+            let i = if packed { argc - 1 - index } else { index };
             cursor = push_snapshot_string_to_stack(
                 snapshot,
                 stack_buffer,
                 cursor,
                 snapshot.argv_offsets[i],
                 snapshot.argv_lens[i],
+                packed,
             )?;
-            i += 1;
         }
     }
+    let arg_start = stack_base + cursor;
 
     let execfn_guest;
     (cursor, execfn_guest) = push_bytes_to_stack(
@@ -136,24 +139,30 @@ pub(super) fn rewrite_linux_stack(
     let mut out = sp_offset;
     write_stack_word(stack_buffer, out, argc as Word);
     out += 8;
-    i = 0;
-    while i < argc {
+    // Reconstruct the pointers from lengths without another allocation.
+    let pointer = |cursor: &mut Word, len: usize| {
+        if packed {
+            let start = *cursor;
+            *cursor += len + 1;
+            start
+        } else {
+            let start = *cursor - (len + 1);
+            *cursor = align_down_usize(start, 8);
+            start
+        }
+    };
+    let mut arg = if packed { arg_start } else { arg_end };
+    for i in 0..argc {
         let len = if snapshot.argc == 0 { 0 } else { snapshot.argv_lens[i] };
-        arg_top -= len + 1;
-        write_stack_word(stack_buffer, out, arg_top);
-        arg_top = align_down_usize(arg_top, 8);
+        write_stack_word(stack_buffer, out, pointer(&mut arg, len));
         out += 8;
-        i += 1;
     }
     write_stack_word(stack_buffer, out, 0);
     out += 8;
-    i = 0;
-    while i < snapshot.envc {
-        env_top -= snapshot.env_lens[i] + 1;
-        write_stack_word(stack_buffer, out, env_top);
-        env_top = align_down_usize(env_top, 8);
+    let mut env = if packed { arg_end } else { LINUX_STACK_TOP };
+    for i in 0..snapshot.envc {
+        write_stack_word(stack_buffer, out, pointer(&mut env, snapshot.env_lens[i]));
         out += 8;
-        i += 1;
     }
     write_stack_word(stack_buffer, out, 0);
     out += 8;
@@ -203,8 +212,7 @@ pub(super) fn rewrite_linux_stack(
         return Err(ENOMEM);
     }
     if let Some(process) = runtime.managed_process_mut(pid) {
-        process.argument_vector = guest_sp + 8;
-        process.argument_count = argc;
+        process.argument_bounds = if packed { [arg_start, arg_end] } else { [0; 2] };
     }
     if process_diagnostics_enabled(runtime, pid) {
         log_exec_image_entry(runtime, pid, elf.entry_point);
@@ -233,6 +241,7 @@ pub(super) fn push_snapshot_string_to_stack(
     cursor: usize,
     snapshot_offset: usize,
     len: usize,
+    packed: bool,
 ) -> Result<usize, i32> {
     if snapshot_offset
         .checked_add(len)
@@ -247,7 +256,8 @@ pub(super) fn push_snapshot_string_to_stack(
             len,
         )
     };
-    Ok(push_bytes_to_stack(stack_buffer, cursor, bytes)?.0)
+    let (aligned, start) = push_bytes_to_stack(stack_buffer, cursor, bytes)?;
+    Ok(if packed { start } else { aligned })
 }
 
 pub(super) fn push_bytes_to_stack(

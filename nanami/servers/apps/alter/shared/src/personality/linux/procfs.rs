@@ -846,55 +846,46 @@ impl Write for Window<'_> {
 fn cmdline(
     runtime: &mut Runtime,
     subject: Word,
-    mut skip: Word,
+    offset: Word,
     out: &mut [u8],
 ) -> Result<usize, i32> {
     let process = runtime.managed_process(subject).ok_or(ENOENT)?;
-    if process.exited || process.argument_count == 0 || out.is_empty() {
-        return Ok(0);
+    let [start, end] = process.argument_bounds;
+    if process.exited || start == end || out.is_empty() { return Ok(0); }
+    if start == 0 || start > end || end > LINUX_STACK_TOP { return Err(EIO); }
+    // Linux arguments and environment are packed up to the top of the
+    // initial stack. Never follow argv pointers a library may have changed.
+    if offset >= LINUX_STACK_TOP - start { return Ok(0); }
+    let mut last = [0u8];
+    copyin_bytes(runtime, subject, end - 1, &mut last).map_err(|_| EIO)?;
+    if last[0] == 0 {
+        let count = out.len().min((end - start).saturating_sub(offset));
+        if count != 0 {
+            copyin_bytes(runtime, subject, start + offset, &mut out[..count]).map_err(|_| EIO)?;
+        }
+        return Ok(count);
     }
-    // Keep both the pointer snapshot and the live string samples private.
-    // cmdline may target a different process and must not overwrite POSIX SHM.
-    let mut pointers = [[0u8; size_of::<Word>()]; ALTER_LAUNCH_MAX_ARGS];
-    let (vector, argc) = (process.argument_vector, process.argument_count);
+
+    // setproctitle can overwrite the final NUL and extend a single title
+    // into the environment. Scan at most one page, including its first NUL.
+    // Check the skipped prefix too, so a later read cannot pass that NUL.
+    let limit = LINUX_PAGE_SIZE.min(LINUX_STACK_TOP - start);
+    if offset >= limit { return Ok(0); }
+    let stop = offset + out.len().min(limit - offset);
     let mut sample = [0u8; 128];
-    let mut used = 0;
-    for index in 0..argc {
-        let slot = index % pointers.len();
-        if slot == 0 {
-            let count = (argc - index).min(pointers.len());
-            let offset = index.checked_mul(size_of::<Word>()).ok_or(EIO)?;
-            let address = vector.checked_add(offset).ok_or(EIO)?;
-            copyin_bytes(runtime, subject, address, pointers[..count].as_flattened_mut())
-                .map_err(|_| EIO)?;
-        }
-        let pointer = pointers[slot];
-        let mut cursor = Word::from_ne_bytes(pointer);
-        let mut remaining = LINUX_EXEC_STRING_MAX;
-        while remaining != 0 {
-            let count = remaining
-                .min(sample.len())
-                .min(LINUX_PAGE_SIZE - (cursor & (LINUX_PAGE_SIZE - 1)));
-            let bytes = &mut sample[..count];
-            copyin_bytes(runtime, subject, cursor, bytes).map_err(|_| EIO)?;
-            let end = bytes.iter().position(|byte| *byte == 0);
-            let count = end.map_or(count, |end| end + 1);
-            let start = skip.min(count);
-            skip -= start;
-            let amount = (count - start).min(out.len() - used);
-            out[used..used + amount].copy_from_slice(&bytes[start..start + amount]);
-            used += amount;
-            if used == out.len() {
-                return Ok(used);
-            }
-            if end.is_some() {
-                break;
-            }
-            cursor = cursor.checked_add(count).ok_or(EIO)?;
-            remaining -= count;
-        }
+    let mut pos = 0;
+    while pos < stop {
+        let count = (stop - pos).min(sample.len());
+        copyin_bytes(runtime, subject, start + pos, &mut sample[..count]).map_err(|_| EIO)?;
+        let nul = sample[..count].iter().position(|&byte| byte == 0);
+        let bytes = nul.map_or(count, |n| n + 1);
+        let skip = offset.saturating_sub(pos).min(bytes);
+        let used = pos.saturating_sub(offset);
+        out[used..used + bytes - skip].copy_from_slice(&sample[skip..bytes]);
+        pos += bytes;
+        if nul.is_some() { break; }
     }
-    Ok(used)
+    Ok(pos.saturating_sub(offset))
 }
 
 struct Text<'a> {

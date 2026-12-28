@@ -580,8 +580,15 @@ no fixed row/total-byte ceiling and can resume within a row.
 
 BusyBox `ps` can enumerate these views. Thread-aware builds can use the `task`
 directories; the availability of `ps -T` also depends on BusyBox's build options.
-Command lines retain NUL separators and are read from the guest argument vector
-installed at launch or exec; fork inherits that vector. State, parent/group/session IDs, terminal,
+[`cmdline`](https://man7.org/linux/man-pages/man5/proc_pid_cmdline.5.html)
+reads the original argument string range recorded at launch or exec.
+Fork inherits these bounds. Changes to the strings are visible, including
+empty arguments and embedded NULs. Reordering or clearing the argv pointers
+leaves that range intact. If the last argument's terminating NUL has been
+overwritten, the process title ends at the first NUL or one page, bounded
+by the end of the initial environment.
+
+State, parent/group/session IDs, terminal,
 thread count and virtual mapping size come from Alter state. Start time is
 sampled from the monotonic timer at task creation and preserved across exec.
 The initial proc mount uses outer PIDs and shows each task's nested IDs

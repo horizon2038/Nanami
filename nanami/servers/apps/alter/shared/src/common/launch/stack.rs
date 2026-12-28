@@ -10,7 +10,7 @@ pub(super) fn prepare_initial_stack(
     diagnostics: bool,
     loaded_metadata: Option<&ElfMetadata>,
     interpreter: Option<&crate::common::dynamic::Interpreter>,
-) -> Result<(Word, Word), Word> {
+) -> Result<(Word, [Word; 2]), Word> {
     let elf = loaded_metadata
         .map(target_elf_metadata_from_loaded)
         .unwrap_or_else(|| read_target_elf_metadata(runtime, pid));
@@ -40,8 +40,11 @@ pub(super) fn prepare_initial_stack(
     let mut argv_guest = [0usize; ALTER_LAUNCH_MAX_ARGS];
     let mut env_guest = [0usize; ALTER_LAUNCH_MAX_ENVS];
 
-    let mut i = 0usize;
-    while i < info.envc {
+    // Build Linux's strings in argv, envp order with just their NULs
+    // between them. Only the pointer table needs word alignment.
+    let packed = personality == OsPersonality::Linux;
+    for index in 0..info.envc {
+        let i = if packed { info.envc - 1 - index } else { index };
         string_cursor = push_client_string(
             runtime,
             stack_buffer,
@@ -50,11 +53,12 @@ pub(super) fn prepare_initial_stack(
             info.env_lens[i],
             &mut env_guest[i],
             stack_base,
+            packed,
         )?;
-        i += 1;
     }
-    i = 0;
-    while i < info.argc {
+    let arg_end = stack_base + string_cursor;
+    for index in 0..info.argc {
+        let i = if packed { info.argc - 1 - index } else { index };
         let (offset, len) = if i == 0 {
             linux_argv0(runtime, info)?
         } else {
@@ -68,9 +72,10 @@ pub(super) fn prepare_initial_stack(
             len,
             &mut argv_guest[i],
             stack_base,
+            packed,
         )?;
-        i += 1;
     }
+    let arguments = if packed { [stack_base + string_cursor, arg_end] } else { [0; 2] };
     let execfn_guest = argv_guest[0];
 
     let mut random_bytes = zeroize::Zeroizing::new([0; crate::common::random::AUX_RANDOM_BYTES]);
@@ -109,7 +114,7 @@ pub(super) fn prepare_initial_stack(
     let mut out = sp_offset;
     write_stack_word(stack_buffer, out, info.argc as Word);
     out += 8;
-    i = 0;
+    let mut i = 0;
     while i < info.argc {
         write_stack_word(stack_buffer, out, argv_guest[i] as Word);
         out += 8;
@@ -232,7 +237,7 @@ pub(super) fn prepare_initial_stack(
             personality::name(personality)
         );
     }
-    Ok((guest_sp, vdso))
+    Ok((vdso, arguments))
 }
 
 fn initial_stack_table_offset(
@@ -261,8 +266,9 @@ fn push_client_string(
     len: usize,
     guest_address: &mut usize,
     stack_base: Word,
+    packed: bool,
 ) -> Result<usize, Word> {
-    let mut next = cursor
+    let next = cursor
         .checked_sub(len + 1)
         .ok_or(nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT)?;
     unsafe {
@@ -274,12 +280,12 @@ fn push_client_string(
         ::core::ptr::write((stack_buffer as usize + next + len) as *mut u8, 0);
     }
     *guest_address = stack_base as usize + next;
+    if packed { return Ok(next); }
     let aligned = align_down_usize(next, 8);
     unsafe {
         ::core::ptr::write_bytes((stack_buffer + aligned) as *mut u8, 0, next - aligned);
     }
-    next = aligned;
-    Ok(next)
+    Ok(aligned)
 }
 
 fn push_raw_bytes(

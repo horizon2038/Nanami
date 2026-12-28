@@ -136,11 +136,11 @@ pub(super) fn sys_execve(
             }
         }
     };
-    super::exec_stack::validate_stack(&snapshot, execfn_len)?;
     let personality = runtime
         .managed_process(pid)
         .map(|process| process.personality)
         .ok_or(ESRCH)?;
+    super::exec_stack::validate_stack(&snapshot, execfn_len, personality)?;
     if loaded.metadata.has_interpreter && personality != OsPersonality::Linux {
         return Err(ExecError::Errno(ENOEXEC));
     }

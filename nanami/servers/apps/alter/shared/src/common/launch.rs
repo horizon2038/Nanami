@@ -203,7 +203,7 @@ pub fn handle_spawn_linux(runtime: &mut Runtime, request: ServiceRequest) -> Rep
                 }
             };
             let pcb = nanami_runtime::ipc::process_slot_descriptor(pcb_slot);
-            let (stack_pointer, vdso) = match prepare_initial_stack(
+            let (vdso, argument_bounds) = match prepare_initial_stack(
                 runtime,
                 pid,
                 pcb,
@@ -243,8 +243,7 @@ pub fn handle_spawn_linux(runtime: &mut Runtime, request: ServiceRequest) -> Rep
             if let Some(process) = runtime.managed_process_mut(pid) {
                 process.mode = info.mode;
                 process.cpu_mask = cpu_mask;
-                process.argument_vector = stack_pointer + 8;
-                process.argument_count = info.argc;
+                process.argument_bounds = argument_bounds;
             }
             if !register_linux_stack_mappings(runtime, pid)
                 || !crate::common::vdso::track(runtime, pid, vdso) {
@@ -357,7 +356,7 @@ fn spawn_rootfs_linux_image(
                     );
                 }
             }
-            let (stack_pointer, vdso) = match prepare_initial_stack(
+            let (vdso, argument_bounds) = match prepare_initial_stack(
                 runtime,
                 pid,
                 pcb,
@@ -397,8 +396,7 @@ fn spawn_rootfs_linux_image(
             if let Some(process) = runtime.managed_process_mut(pid) {
                 process.mode = info.mode;
                 process.cpu_mask = cpu_mask;
-                process.argument_vector = stack_pointer + 8;
-                process.argument_count = info.argc;
+                process.argument_bounds = argument_bounds;
             }
             if !register_linux_stack_mappings(runtime, pid)
                 || !crate::common::vdso::track(runtime, pid, vdso)

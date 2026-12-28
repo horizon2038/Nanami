@@ -27,8 +27,7 @@ const ESRCH: i32 = 3;
 const ENOTDIR: i32 = 20;
 const EOPNOTSUPP: i32 = 95;
 const LINUX_PAGE_SIZE: usize = 4096;
-const ALTER_LAUNCH_MAX_ARGS: usize = 64;
-const LINUX_EXEC_STRING_MAX: usize = 4096;
+const LINUX_STACK_TOP: usize = usize::MAX;
 const LINUX_SIGCHLD: usize = 17;
 const LINUX_FD_MAX: usize = 64;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/arch.rs"]
@@ -236,8 +235,7 @@ pub struct Process {
     started_at: usize,
     exit_status: usize,
     open_fds: Vec<Word>,
-    argument_count: usize,
-    argument_vector: usize,
+    argument_bounds: [usize; 2],
 }
 impl Process {
     fn signal_stopped(&self) -> bool {
@@ -1019,38 +1017,58 @@ fn comm_direct_bytes_match_format_reference_for_all_small_windows() {
 #[test]
 fn cmdline_preserves_nul_separators_live_arguments_and_offsets() {
     let mut runtime = Runtime::new();
-    // Permit the same page-bounded copyin used by production.
-    let mut a = [0u8; 4096];
-    let mut b = [0u8; 4096];
-    a[..3].copy_from_slice(b"sh\0");
-    b[..3].copy_from_slice(b"-i\0");
-    let pointers = [a.as_ptr() as usize, b.as_ptr() as usize];
-    register(&a);
-    register(&b);
-    register(unsafe { std::slice::from_raw_parts(pointers.as_ptr() as *const u8, 16) });
-    runtime.managed[0].argument_vector = pointers.as_ptr() as usize;
-    runtime.managed[0].argument_count = 2;
+    let mut region = [0u8; 8192];
+    region[..7].copy_from_slice(b"sh\0\0-i\0");
+    region[7..13].copy_from_slice(b"A=123\0");
+    register(&region);
+    let start = region.as_ptr() as usize;
+    runtime.managed[0].argument_bounds = [start, start + 7];
     let value = entry(&runtime, 9, b"/proc/self/cmdline");
     runtime._shm.fill(0x5a);
-    let mut text = [0; 6];
-    assert_eq!(procfs::read(&mut runtime, 9, value, 0, &mut text), Ok(6));
-    assert_eq!(&text, b"sh\0-i\0");
-    b[1] = b'c';
-    assert_eq!(b[1], b'c');
-    assert_eq!(procfs::read(&mut runtime, 9, value, 4, &mut text), Ok(2));
+    let mut text = [0; 32];
+    assert_eq!(procfs::read(&mut runtime, 9, value, 0, &mut text), Ok(7));
+    assert_eq!(&text[..7], b"sh\0\0-i\0");
+    region[5] = b'c';
+    assert_eq!(region[5], b'c');
+    assert_eq!(procfs::read(&mut runtime, 9, value, 5, &mut text), Ok(2));
     assert_eq!(&text[..2], b"c\0");
+    for off in [7, 8, usize::MAX] {
+        assert_eq!(procfs::read(&mut runtime, 9, value, off, &mut text), Ok(0));
+    }
+    // Many small arguments spanning multiple pages. No argv table is needed.
+    for i in 0..1500 { region[i*3..i*3+3].copy_from_slice(b"ab\0"); }
+    runtime.managed[0].argument_bounds = [start, start + 4500];
+    assert_eq!(procfs::read(&mut runtime, 9, value, 4094, &mut text[..6]), Ok(6));
+    assert_eq!(&text[..6], b"\0ab\0ab");
+    assert_eq!(procfs::read(&mut runtime, 9, value, 4499, &mut text), Ok(1));
+    assert_eq!(text[0], 0);
     assert!(runtime._shm.iter().all(|byte| *byte == 0x5a));
-    let mut many = [a.as_ptr() as usize; 257];
-    many[256] = b.as_ptr() as usize;
-    register(unsafe { std::slice::from_raw_parts(many.as_ptr().cast(), std::mem::size_of_val(&many)) });
-    runtime.managed[0].argument_vector = many.as_ptr() as usize;
-    runtime.managed[0].argument_count = many.len();
-    assert_eq!(procfs::read(&mut runtime, 9, value, 255 * 3, &mut text), Ok(6));
-    assert_eq!(&text, b"sh\0-c\0");
-    runtime.managed[0].argument_vector = 0;
-    assert_eq!(procfs::read(&mut runtime, 9, value, 0, &mut text), Err(EIO));
+    for bounds in [[0, 7], [start + 1, start], [start, start + region.len() + 1]] {
+        runtime.managed[0].argument_bounds = bounds;
+        assert_eq!(procfs::read(&mut runtime, 9, value, 0, &mut text), Err(EIO));
+    }
     runtime.managed[0].exited = true;
     assert_eq!(procfs::read(&mut runtime, 9, value, 0, &mut text), Ok(0));
+}
+
+#[test]
+fn cmdline_title_stops_at_first_nul_even_when_reading_from_a_later_offset() {
+    let mut runtime = Runtime::new();
+    let mut region = [b'T'; 8192];
+    let start = region.as_ptr() as usize;
+    runtime.managed[0].argument_bounds = [start, start + 20];
+    register(&region);
+    let value = entry(&runtime, 9, b"/proc/self/cmdline");
+    let mut text = [0; 42];
+    for end in [1, 127, 128, 129, 4095, 4100] {
+        region[end] = 0;
+        for off in [0, end - 1, end, end + 1, 4096, usize::MAX] {
+            let n = (end + 1).min(4096).saturating_sub(off).min(text.len());
+            assert_eq!(procfs::read(&mut runtime, 9, value, off, &mut text), Ok(n));
+            if n > 0 { assert_eq!(text[..n], region[off..off+n]); }
+        }
+        region[end] = b'T';
+    }
 }
 
 #[test]

@@ -574,7 +574,10 @@ DRM/KMS report that actual size. The size is fixed for the running context:
 stop/delete and recreate it to change resolution. Resizing the surrounding
 window changes only its viewport, not the guest's framebuffer mode.
 
-Virtual DRM's DIRTYFB honors the supplied damage rectangles. Alter copies from
+Virtual DRM maps dumb buffers as cached RAM and reports zero for
+`DRM_CAP_DUMB_PREFER_SHADOW`. This lets the Xorg modesetting driver draw
+directly into the mapped buffer and skip an extra copy of each changed
+region. DIRTYFB honors the supplied damage rectangles. Alter copies from
 already-shared dumb-buffer pages into a local Honoka canvas and publishes damage
 through the shared queue. It does not request Alpha copies for each frame or
 enable the legacy periodic fbdev scan for that surface.

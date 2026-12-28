@@ -755,11 +755,14 @@ fn getfb_creates_fresh_handles_after_the_original_is_closed() {
 fn unsupported_capabilities_invalid_encodings_and_limits_are_explicit() {
     let mut runtime = runtime();
     let file = open(&mut runtime);
-    for (cap, expected) in [(1, 1), (3, 24), (4, 1), (5, 3), (0x10, 0)] {
+    // DUMB_PREFER_SHADOW is a supported query. The mapped buffer is regular RAM.
+    for (cap, expected) in [(1, 1), (3, 24), (4, 0), (5, 3), (6, 1), (0x10, 0)] {
         let mut data = [0; 16];
         put64(&mut data, 0, cap);
+        put64(&mut data, 8, usize::MAX);
         assert_eq!(ioctl(&mut runtime, file, 0x0c, &mut data), Ok(0));
-        assert_eq!(get(&data, 8), expected);
+        let value = u64::from_le_bytes(data[8..].try_into().unwrap());
+        assert_eq!(value, expected, "DRM capability {cap:#x}");
     }
     for cursor in [8, 9] {
         let mut data = [0; 16];

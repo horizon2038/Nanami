@@ -250,15 +250,18 @@ pub(super) fn ioctl(
         }
         0x0c => {
             let value = match get64(&data, 0) {
-                1 | 3 | 4 if render => 0,
+                1 | 3 if render => 0,
                 5 if render => {
                     let importer = device(runtime, id)?.render.as_ref()
                         .and_then(|render| render.broker.upgrade())
                         .is_some_and(|broker| broker.imports());
                     2 | Word::from(importer)
                 }
-                1 | 4 | 6 => 1,        // dumb buffers, shadow preference, monotonic timestamps
+                1 | 6 => 1,            // dumb buffers, monotonic timestamps
                 3 => 24,               // preferred dumb-buffer depth
+                // DUMB_PREFER_SHADOW. The mapped MemoryFile is already
+                // cached RAM. DIRTYFB copies damage from it to Honoka.
+                4 => 0,
                 5 => 3,                // PRIME import and export of coherent RAM
                 0x13 | 0x14 => 1,      // binary and timeline syncobj
                 8 | 9 if !render => cursor::SIDE,

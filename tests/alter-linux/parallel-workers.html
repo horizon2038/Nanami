@@ -62,16 +62,28 @@ async function measure(pool, count) {
 async function run() {
     const status = document.querySelector("#status");
     const samples = document.querySelector("#samples");
+    const steady = location.hash === "#steady";
+    const inspect = location.hash === "#inspect";
+    if (steady) {
+        status.textContent = "Waiting five seconds, then warming up…";
+        await new Promise(resolve => setTimeout(resolve, 5000));
+    }
     const url = URL.createObjectURL(new Blob([
         diffuse.toString(), "\nonmessage = event => postMessage(event.data.map(diffuse));"
     ], {type: "text/javascript"}));
     const pool = [];
     const cpus = navigator.hardwareConcurrency || 0;
     const result = {one: [], four: []};
+    function showRow(round) {
+        const row = samples.insertRow();
+        for (const cell of [round + 1, result.one[round].toFixed(2), result.four[round].toFixed(2)]) {
+            row.insertCell().textContent = cell;
+        }
+    }
     try {
         for (let i = 0; i < 4; ++i) pool.push(new Worker(url));
         // Keep the workers alive for both configurations. Alternate the order.
-        for (let round = -2; round < 7; ++round) {
+        for (let round = steady ? -8 : -2; round < 7; ++round) {
             const times = {};
             for (const count of round % 2 ? [1, 4] : [4, 1]) {
                 times[count] = await measure(pool, count);
@@ -79,19 +91,26 @@ async function run() {
             if (round < 0) continue;
             result.one.push(times[1]);
             result.four.push(times[4]);
-            const row = samples.insertRow();
-            for (const cell of [round + 1, times[1].toFixed(2), times[4].toFixed(2)]) {
-                row.insertCell().textContent = cell;
+            if (!steady) {
+                showRow(round);
+                status.textContent = "Measuring on " + cpus + " logical CPUs…";
             }
-            status.textContent = "Measuring on " + cpus + " logical CPUs…";
         }
+        if (steady) result.one.forEach((_, round) => showRow(round));
         const median = values => values.slice().sort((a, b) => a - b)[3];
         const speedup = median(result.one) / median(result.four);
         status.textContent = cpus + " logical CPUs reported. Median speedup " + speedup.toFixed(2) + "×";
         document.title = "Worker scaling complete";
         await fetch("/parallel/done?" + new URLSearchParams({
-            cpus, one: result.one.join(","), four: result.four.join(",")
+            cpus, one: result.one.join(","), four: result.four.join(","),
+            mode: steady ? "steady" : inspect ? "inspect" : "startup"
         }), {cache: "no-store"});
+        if (inspect) {
+            const summary = status.textContent;
+            status.textContent += " Keeping the idle workers for 60 seconds.";
+            await new Promise(resolve => setTimeout(resolve, 60000));
+            status.textContent = summary;
+        }
     } finally {
         for (const worker of pool) worker.terminate();
         URL.revokeObjectURL(url);

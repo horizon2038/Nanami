@@ -2135,6 +2135,31 @@ creation, verification and table updates are outside the timed interval.
 Speedup divides the median one-worker time by the median four-worker time.
 Repeat on one and four vCPUs with each vCPU pinned to its own host core.
 
+Use `/parallel#steady` for a second comparison. This waits five seconds
+before creating the pool, runs eight warmup pairs and displays all rows
+after the last measurement. It reduces overlap with browser startup
+and table repaints. Keep `mode=steady` separate from `mode=startup`.
+Record the vCPU count independently. On this Debian guest, Surf can
+report four logical CPUs even with a single vCPU and `nproc` equal to 1.
+
+To inspect placement, open `/parallel#inspect` with no other tabs or
+browser windows. The page keeps all four workers alive for one minute
+after reporting the result. In another guest terminal, read field 39
+of each worker's `stat` record. Strip the name first because it can
+contain spaces. The two output columns give the thread ID and the
+assigned CPU at the time of the read.
+
+```sh
+awk '/\((DedicatedWorker|WebCore: Worker)\) / {
+    tid = $1
+    sub(/^.*\) /, "")
+    print tid, $37
+}' /proc/[0-9]*/task/[0-9]*/stat
+```
+
+This samples idle workers. Use the [transition test](../native-performance/syscall-latency.md#parallel-computation-after-a-syscall-burst)
+to check CPU assignments during native computation.
+
 ## time(2), clock_nanosleep and ncurses regression (2026-10-15)
 
 The x86_64 `time` syscall (201) returns Unix seconds and optionally stores the

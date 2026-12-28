@@ -4,6 +4,52 @@ import http.server
 import pathlib
 
 
+# Only these generated files can be served. Keep FFmpeg optional for
+# users of the existing browser tests.
+MEDIA = {
+    "/video/pattern.webm": "video/webm",
+    "/video/picture.webm": "video/webm",
+    "/video/signal.webm": "audio/webm",
+    "/video/pattern.mp4": "video/mp4",
+}
+
+
+def clips():
+    """Make four seconds of moving test patterns and a quiet test tone in each format."""
+    import subprocess
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="nanami-video-") as tmp:
+        def encode(*args):
+            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", *args], cwd=tmp, check=True)
+
+        source = ["-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=4",
+                  "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=4",
+                  "-threads", "1", "-g", "24", "-ac", "2", "-pix_fmt", "yuv420p"]
+        encode(*source, "-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "5",
+               "-b:v", "800k", "-c:a", "libopus", "pattern.webm")
+        encode(*source, "-c:v", "libx264", "-profile:v", "baseline", "-level", "3.0",
+               "-preset", "veryfast", "-c:a", "aac",
+               "-movflags", "+frag_keyframe+empty_moov+default_base_moof", "pattern.mp4")
+        for track, name in [("v", "picture"), ("a", "signal")]:
+            encode("-i", "pattern.webm", "-map", "0:" + track, "-c", "copy",
+                   "-dash", "1", name + ".webm")
+        return {path: (pathlib.Path(tmp) / pathlib.Path(path).name).read_bytes() for path in MEDIA}
+
+
+def byte_range(header, size):
+    """A single inclusive HTTP byte range, or None for a full response."""
+    import re
+
+    match = re.fullmatch(r"bytes=([0-9]{0,18})-([0-9]{0,18})", header or "")
+    if not match or not any(match.groups()):
+        return None
+    first, last = match.groups()
+    if not first:
+        return max(0, size - int(last)), size - 1
+    return int(first), min(int(last), size - 1) if last else size - 1
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path != "/workers/start":
@@ -17,9 +63,39 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+    def media(self, body):
+        size = len(body)
+        span = byte_range(self.headers.get("Range"), size)
+        if span:
+            first, last = span
+            if first > last:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {first}-{last}/{size}")
+            body = body[first:last + 1]
+        else:
+            self.send_response(200)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Type", MEDIA[self.path])
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
         content_type = "text/html; charset=utf-8"
-        if self.path == "/page":
+        if self.path in MEDIA or self.path == "/video":
+            media = getattr(self.server, "media", None)
+            if not media:
+                self.send_error(404, "Start the test server with --video to enable playback")
+                return
+            if self.path in MEDIA:
+                return self.media(media[self.path])
+            body = pathlib.Path(__file__).with_name("browser-video.html").read_bytes()
+        elif self.path == "/page":
             body = pathlib.Path(__file__).with_name("surf-performance.html").read_bytes()
         elif self.path == "/webgl":
             body = pathlib.Path(__file__).with_name("browser-webgl.html").read_bytes()
@@ -69,8 +145,15 @@ def main():
     parser.add_argument("--port", type=int, default=18086)
     parser.add_argument("--tls", metavar=("CERT", "KEY"), nargs=2, type=pathlib.Path,
                         help="Serve HTTPS with this test certificate chain and private key")
+    parser.add_argument("--video", action="store_true",
+                        help="Generate local video fixtures with FFmpeg and enable /video")
     args = parser.parse_args()
     with http.server.ThreadingHTTPServer((args.bind, args.port), Handler) as server:
+        if args.video:
+            try:
+                server.media = clips()
+            except FileNotFoundError:
+                parser.error("--video needs ffmpeg on the test host")
         if args.tls:
             import ssl
 

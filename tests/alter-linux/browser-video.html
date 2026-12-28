@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nanami video test</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: auto; padding: 1rem; max-width: 54rem; color: #eef9ff; background: #10273c; font: 16px/1.4 system-ui, sans-serif }
+  h1 { font-size: 1.45rem; margin: 0 }
+  p { margin: .45rem 0 }
+  video { display: block; margin: .7rem auto; width: min(640px, 100%); max-height: 43vh; background: #051b2d; aspect-ratio: 16 / 9 }
+  input, button { border: 0; border-radius: .4rem; color: #10273c; padding: .6rem; font: inherit }
+  input { width: min(20rem, 50%); background: #ecf5ff }
+  button { background: #65edbf; font-weight: 600; cursor: pointer }
+  button:disabled { color: #bed5e8; background: #265274 }
+  table { border-collapse: collapse; width: 100%; font-size: .9rem }
+  td, th { padding: .35rem; text-align: right; border-bottom: 1px solid #335472 }
+  th { color: #bad9f4 }
+  td:first-child, th:first-child { text-align: left }
+  small { color: #bed5e8 }
+  [data-pass="true"] { color: #65edbf }
+  [data-pass="false"] { color: #ffb594 }
+  @media (max-height: 680px) {
+    body { padding: .5rem; font-size: .875rem }
+    h1 { font-size: 1.1rem }
+    p { margin: .2rem 0 }
+    video { margin: .3rem auto; max-height: 56vh }
+    input, button { padding: .3rem .6rem }
+    td, th { padding: .12rem .35rem }
+  }
+</style>
+<h1>Browser video check</h1>
+<p id="status" role="status">Play three local four-second patterns with a quiet test tone. Type during playback.</p>
+<video playsinline></video>
+<button type="button" autofocus>Play patterns</button>
+<input aria-label="Typing check" placeholder="Type here" autocomplete="off" spellcheck="false">
+<p id="keys">Key timing starts with the first key press.</p>
+<table>
+  <thead><tr><th>Stream</th><th>Result</th><th>Dropped / total</th><th>Callbacks</th><th>Longest gap</th></tr></thead>
+  <tbody></tbody>
+</table>
+<p><small>MSE means Media Source Extensions. Callbacks can miss frames. The test checks pixel changes and playback, including software decoding. Check GPU use separately.</small></p>
+<script>
+"use strict";
+const video = document.querySelector("video");
+const button = document.querySelector("button");
+const input = document.querySelector("input");
+const statusLine = document.querySelector("#status");
+const rows = document.querySelector("tbody");
+const pixel = document.createElement("canvas");
+pixel.width = 32;
+pixel.height = 18;
+const ctx = pixel.getContext("2d", {willReadFrequently: true});
+const modes = [
+    ["WebM", "/video/pattern.webm"],
+    ["VP9 + Opus MSE", [['video/webm; codecs="vp9"', "/video/picture.webm"],
+                        ['audio/webm; codecs="opus"', "/video/signal.webm"]]],
+    ["H.264 + AAC MSE", [['video/mp4; codecs="avc1.42c01e, mp4a.40.2"', "/video/pattern.mp4"]]],
+];
+let round = 0, keyCount = 0, worst = 0;
+input.addEventListener("keydown", () => {
+    const start = performance.now(), trial = round;
+    ++keyCount;
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+        if (trial !== round) return;
+        worst = Math.max(worst, Math.round(performance.now() - start));
+        document.querySelector("#keys").textContent =
+            keyCount + " key events · longest wait for two animation callbacks " + worst + " ms";
+    }));
+});
+
+// Read only a few small samples. A black frame or a frozen colour bar
+// must not pass just because the audio track reached the end.
+function sample() {
+    ctx.drawImage(video, 0, 0, pixel.width, pixel.height);
+    const data = ctx.getImageData(0, 0, pixel.width, pixel.height).data;
+    let low = 765, high = 0, sum = 0;
+    for (let i = 0; i < data.length; i += 4) {
+        const luma = data[i] + data[i + 1] + data[i + 2];
+        low = Math.min(low, luma);
+        high = Math.max(high, luma);
+        sum += luma;
+    }
+    return high - low > 96 ? sum : null;
+}
+
+function append(media, mime, url) {
+    return new Promise((resolve, reject) => {
+        const buffer = media.addSourceBuffer(mime);
+        buffer.addEventListener("error", () => reject(new Error("Append failed for " + mime)), {once: true});
+        buffer.addEventListener("updateend", resolve, {once: true});
+        fetch(url).then(response => {
+            if (!response.ok) throw new Error("HTTP " + response.status);
+            return response.arrayBuffer();
+        }).then(data => buffer.appendBuffer(data)).catch(reject);
+    });
+}
+
+async function play(name, source) {
+    const samples = new Set();
+    let objectURL, callback, last = 0, gap = 0, count = 0, next = .3, finish;
+    const result = new Promise(resolve => { finish = resolve; });
+    const timer = setTimeout(() => finish("Timeout"), 20000);
+    const frame = now => {
+        if (count++) gap = Math.max(gap, now - last);
+        last = now;
+        callback = video.requestVideoFrameCallback(frame);
+    };
+    video.onended = () => finish("");
+    video.onerror = () => finish("Media error " + video.error.code);
+    video.ontimeupdate = () => {
+        if (video.readyState < 2 || video.currentTime < next) return;
+        next = video.currentTime + .65;
+        try {
+            const value = sample();
+            if (value !== null) samples.add(value);
+        } catch (e) { finish(e.message); }
+    };
+    let error;
+    try {
+        if (typeof source === "string") {
+            video.src = source;
+        } else {
+            if (!window.MediaSource || source.some(([mime]) => !MediaSource.isTypeSupported(mime)))
+                throw new Error("Unsupported MSE stream");
+            const media = new MediaSource();
+            media.addEventListener("sourceopen", async () => {
+                try {
+                    await Promise.all(source.map(([mime, url]) => append(media, mime, url)));
+                    media.endOfStream();
+                } catch (e) { finish(e.message); }
+            }, {once: true});
+            video.src = objectURL = URL.createObjectURL(media);
+        }
+        if (video.requestVideoFrameCallback) callback = video.requestVideoFrameCallback(frame);
+        video.volume = .2;
+        video.play().catch(e => finish(e.message));
+        error = await result;
+    } catch (e) { error = e.message; }
+    clearTimeout(timer);
+    if (callback !== undefined) video.cancelVideoFrameCallback(callback);
+    video.onended = video.onerror = video.ontimeupdate = null;
+    const quality = video.getVideoPlaybackQuality?.();
+    if (!error && (video.videoWidth !== 640 || video.videoHeight !== 360 || video.currentTime < 3.9))
+        error = "Incomplete video";
+    if (!error && samples.size < 2) error = "No pixel change";
+    const row = rows.insertRow();
+    const drops = quality?.totalVideoFrames ? quality.droppedVideoFrames + " / " + quality.totalVideoFrames : "n/a";
+    for (const value of [name, error || "Passed", drops, count || "n/a", gap ? Math.round(gap) + " ms" : "n/a"])
+        row.insertCell().textContent = value;
+    row.cells[1].dataset.pass = !error;
+    video.pause();
+    video.removeAttribute("src");
+    video.load();
+    if (objectURL) URL.revokeObjectURL(objectURL);
+    return !error;
+}
+
+button.addEventListener("click", async () => {
+    button.disabled = true;
+    ++round;
+    worst = keyCount = 0;
+    rows.replaceChildren();
+    input.value = "";
+    input.focus();
+    document.querySelector("#keys").textContent = "Type here during playback.";
+    document.title = "Nanami video test";
+    let passed = 0;
+    for (const [name, source] of modes) {
+        statusLine.textContent = "Playing " + name;
+        if (await play(name, source)) ++passed;
+    }
+    const ok = passed === modes.length;
+    statusLine.textContent = passed + " of " + modes.length + " playback checks passed.";
+    document.title = ok ? "Nanami-Video-Passed" : "Nanami-Video-Failed";
+    button.disabled = false;
+});
+</script>
+</html>

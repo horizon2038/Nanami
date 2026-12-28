@@ -2008,6 +2008,35 @@ desktop and Honoka clients. For direct Intel see the
 [hardware guide](../../docs/gpu-bare-metal.md). Rendering the triangles
 does not establish hardware video decoding.
 
+## Browser video and input
+
+Use the same desktop with audio enabled. On the test host install FFmpeg
+with the libvpx-vp9, libopus, libx264 and AAC encoders. Generate the
+fixtures and keep the server running during the test.
+
+```sh
+python3 tests/alter-linux/serve-surf-performance.py --video
+```
+
+Open `http://10.0.2.2:18086/video` in each browser in turn. Click
+**Play patterns** and type a short test string in the focused field.
+Keep the window visible. Look for moving test patterns, listen for a
+quiet tone and check the typed string. No typed text leaves the page.
+Each four-second clip has 96 frames at 640×360. The first uses ordinary
+WebM playback. The next two use Media Source Extensions, first with
+separate VP9 and Opus streams and then with fragmented H.264/AAC MP4.
+
+Expect `Nanami-Video-Passed` only when all clips reach the end with
+the expected size, duration and changing pixels. Check sound and GPU
+execution separately. The test also works with CPU video decoding.
+Record dropped and total frames as reported by the browser, gaps between
+video callbacks, and the longest delay from a keydown handler to the
+second animation callback. These measure different parts of playback.
+Callbacks can miss presented frames, and the key timing excludes input
+delivery before the handler and display scanout. Compare runs with the
+same window size, display resolution, CPU count and load. A pass alone
+does not establish smooth playback or responsive typing.
+
 ## Chromium window and navigation
 
 Start `python3 tests/alter-linux/serve-surf-performance.py` on the KVM host.

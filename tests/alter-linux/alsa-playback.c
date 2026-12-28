@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
@@ -99,6 +100,67 @@ static int64_t ns(void)
     return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
 }
 
+static void mapped_playback(struct snd_pcm_sw_params sw)
+{
+    int fd = open(playback, O_RDWR | O_CLOEXEC);
+    CHECK(fd >= 0);
+    struct snd_pcm_hw_params hw;
+    params(&hw, rate);
+    hw.masks[SNDRV_PCM_HW_PARAM_ACCESS].bits[0] = 1u << SNDRV_PCM_ACCESS_MMAP_INTERLEAVED;
+    CHECK(ioctl(fd, SNDRV_PCM_IOCTL_HW_PARAMS, &hw) == 0);
+    CHECK(hw.info & SNDRV_PCM_INFO_MMAP_VALID);
+    struct snd_pcm_channel_info channel = {.channel = 1};
+    CHECK(ioctl(fd, SNDRV_PCM_IOCTL_CHANNEL_INFO, &channel) == 0);
+    CHECK(channel.offset == 0 && channel.first == 16 && channel.step == 32);
+    CHECK(ioctl(fd, SNDRV_PCM_IOCTL_SW_PARAMS, &sw) == 0);
+    const size_t size = sizeof(samples);
+    int16_t (*ring)[2] = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    CHECK(ring != MAP_FAILED);
+    for (int i = 0; i < frames; ++i) CHECK(!ring[i][0] && !ring[i][1]);
+    memcpy(ring, samples, size);
+    CHECK(munmap(ring, size) == 0);
+    ring = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    CHECK(ring != MAP_FAILED && !memcmp(ring, samples, size));
+    CHECK(ioctl(fd, SNDRV_PCM_IOCTL_PREPARE) == 0);
+    CHECK(write(fd, samples, 4) == -1 && errno == EBADFD);
+    struct snd_pcm_sync_ptr p = {.flags = SNDRV_PCM_SYNC_PTR_AVAIL_MIN};
+    p.c.control.appl_ptr = frames + 1;
+    CHECK(ioctl(fd, SNDRV_PCM_IOCTL_SYNC_PTR, &p) == -1 && errno == EINVAL);
+    unsigned long cursor = frames - 17;
+    p.c.control.appl_ptr = cursor;
+    CHECK(ioctl(fd, SNDRV_PCM_IOCTL_SYNC_PTR, &p) == 0);
+    CHECK(p.s.status.state == SNDRV_PCM_STATE_PREPARED);
+    p.c.control.appl_ptr = cursor - 1;
+    CHECK(ioctl(fd, SNDRV_PCM_IOCTL_SYNC_PTR, &p) == -1 && errno == EINVAL);
+    CHECK(ioctl(fd, SNDRV_PCM_IOCTL_START) == 0);
+    for (int i = 0; i < 3; ++i) {
+        struct pollfd waiter = {.fd = fd, .events = POLLOUT};
+        CHECK(poll(&waiter, 1, 2500) == 1 && (waiter.revents & POLLOUT));
+        for (int j = 0; j < period; ++j) {
+            ring[cursor % frames][0] = 768 + j;
+            ring[cursor % frames][1] = -384 - i;
+            ++cursor;
+        }
+        p.c.control.appl_ptr = cursor;
+        CHECK(ioctl(fd, SNDRV_PCM_IOCTL_SYNC_PTR, &p) == 0);
+        CHECK(p.c.control.appl_ptr == cursor && p.s.status.state == SNDRV_PCM_STATE_RUNNING);
+    }
+    CHECK(ioctl(fd, SNDRV_PCM_IOCTL_DRAIN) == 0);
+    snapshot(fd, &p);
+    CHECK(p.s.status.state == SNDRV_PCM_STATE_SETUP && p.s.status.hw_ptr == cursor);
+    CHECK(ioctl(fd, SNDRV_PCM_IOCTL_HW_FREE) == 0 && close(fd) == 0);
+    /* An old alias must not let a former client write a new owner's ring. */
+    fd = open(playback, O_RDWR | O_CLOEXEC);
+    CHECK(fd >= 0 && ioctl(fd, SNDRV_PCM_IOCTL_HW_PARAMS, &hw) == 0);
+    int16_t (*next)[2] = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    CHECK(next != MAP_FAILED && !next[0][0]);
+    ring[0][0] = 42;
+    CHECK(!next[0][0]);
+    CHECK(munmap(ring, size) == 0 && munmap(next, size) == 0);
+    CHECK(close(fd) == 0);
+    printf("ALSA mmap PASS frames=%lu\n", cursor);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -123,7 +185,7 @@ int main(void)
     CHECK(ioctl(fd, SNDRV_PCM_IOCTL_HW_REFINE, &hw) == 0);
     CHECK(hw.rate_num == rate && hw.rate_den == 1 && hw.msbits == 16);
     CHECK(hw.info & SNDRV_PCM_INFO_INTERLEAVED);
-    CHECK(!(hw.info & SNDRV_PCM_INFO_MMAP));
+    CHECK(hw.info & SNDRV_PCM_INFO_MMAP);
     CHECK(ioctl(fd, SNDRV_PCM_IOCTL_HW_PARAMS, &hw) == 0);
     struct snd_pcm_sw_params sw = {
         .tstamp_mode = SNDRV_PCM_TSTAMP_ENABLE, .period_step = 1, .avail_min = period,
@@ -190,6 +252,7 @@ int main(void)
     CHECK(ioctl(fd, SNDRV_PCM_IOCTL_HW_FREE) == 0 && close(fd) == 0);
     fd = open(playback, O_WRONLY | O_NONBLOCK);
     CHECK(fd >= 0 && close(fd) == 0);
+    mapped_playback(sw);
     control();
     puts("ALSA-PLAYBACK-PASS");
     return 0;

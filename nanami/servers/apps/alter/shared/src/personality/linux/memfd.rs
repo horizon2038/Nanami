@@ -1426,7 +1426,7 @@ pub(super) fn collect(runtime: &mut Runtime, id: Word) {
     }
     // These local retention gates cannot reclaim anything. Search all ring
     // pins only once the memory is otherwise eligible for collection.
-    if runtime.poll_objects.ring_references_memory(id) {
+    if super::alsa::references_memory(runtime, id) || runtime.poll_objects.ring_references_memory(id) {
         return;
     }
     let file = LinuxFile {

@@ -5,13 +5,17 @@ use nanami_uapi::audio::{Format, Profile, Sample};
 
 pub(super) const BYTES: usize = 608;
 const INTERVALS: usize = 260;
+const MMAP_INTERLEAVED: usize = 0;
 const RW_INTERLEAVED: usize = 3;
 const PARAMS: usize = 12;
-const INFO: u32 = 0x100 | 0x1_0000 | 0x2000_0000; // INTERLEAVED, BLOCK_TRANSFER, NO_REWINDS
+// MMAP, MMAP_VALID, INTERLEAVED, BLOCK_TRANSFER, EXPLICIT_SYNC, NO_REWINDS.
+// The data ring is shared. Application and hardware pointers use SYNC_PTR.
+const INFO: u32 = 3 | 0x100 | 0x1_0000 | 0x1000_0000 | 0x2000_0000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Config {
     pub format: Format,
+    pub mmap: bool,
     pub period: usize,
     pub buffer: usize,
 }
@@ -123,7 +127,9 @@ fn include(output: &mut Values, format: Format, period: u32, count: u32) {
 }
 
 pub(super) fn refine(data: &mut [u8; BYTES], profiles: &[Profile], select: bool) -> Option<Config> {
-    if !allows(data, 0, RW_INTERLEAVED) || !allows(data, 2, 0) {
+    let rw = allows(data, 0, RW_INTERLEAVED);
+    let mmap = allows(data, 0, MMAP_INTERLEAVED);
+    if (!rw && !mmap) || !allows(data, 2, 0) {
         return None;
     }
     let mut limits = [Range::EMPTY; PARAMS];
@@ -136,7 +142,7 @@ pub(super) fn refine(data: &mut [u8; BYTES], profiles: &[Profile], select: bool)
     let mut output = [Range::EMPTY; PARAMS];
     let mut formats = 0u64;
     let mut first = None;
-    for &profile in profiles {
+    for mut profile in profiles.iter().copied() {
         let f = profile.format;
         if f.channels == 0
             || f.rate == 0
@@ -148,6 +154,13 @@ pub(super) fn refine(data: &mut [u8; BYTES], profiles: &[Profile], select: bool)
         {
             continue;
         }
+        // A single SYNC_PTR commit must fit one service transaction. An
+        // ordinary write can return a short count and use a larger buffer.
+        if !rw {
+            profile.capacity = profile
+                .capacity
+                .min(nanami_uapi::audio::WINDOW_BYTES / f.frame_bytes());
+        }
         // The PCM adapter accepts integral periods. Intersect the endpoints
         // for each count instead of walking a guest-supplied number of frames.
         for count in limits[7].lo.max(2)..=limits[7].hi.min(32) {
@@ -157,6 +170,7 @@ pub(super) fn refine(data: &mut [u8; BYTES], profiles: &[Profile], select: bool)
             if first.is_none() || (count == 4 && first.is_some_and(|c: Config| c.format == f)) {
                 first = Some(Config {
                     format: f,
+                    mmap: !rw,
                     period: r.hi as usize,
                     buffer: (r.hi * count) as usize,
                 });
@@ -181,7 +195,9 @@ pub(super) fn refine(data: &mut [u8; BYTES], profiles: &[Profile], select: bool)
         );
     }
     let mut changed = get(data, 516);
-    for (index, mask) in [1 << RW_INTERLEAVED, formats, 1].into_iter().enumerate() {
+    let access = (u64::from(rw) << RW_INTERLEAVED)
+        | (u64::from(mmap && (!select || !rw)) << MMAP_INTERLEAVED);
+    for (index, mask) in [access, formats, 1].into_iter().enumerate() {
         let offset = 4 + 32 * index;
         let mut bits = [0u8; 32];
         bits[..8].copy_from_slice(&mask.to_le_bytes());

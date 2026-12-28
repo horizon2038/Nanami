@@ -1,6 +1,8 @@
 //! Production ALSA LP64 negotiation with synthetic audio-service profiles.
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/alsa/params.rs"]
 mod params;
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/alsa/ring.rs"]
+mod ring;
 use nanami_uapi::audio::{Format, Profile, Sample};
 use params::*;
 
@@ -41,13 +43,13 @@ const B: Profile = Profile {
 fn lp64_masks_rate_and_periods_follow_the_selected_profile() {
     let mut data = any();
     refine(&mut data, &[A, B], false).unwrap();
-    assert_eq!(get(&data, 4), 1 << 3);
+    assert_eq!(get(&data, 4), 1 | (1 << 3));
     assert_eq!(get(&data, 36), 1 << 2);
     assert_eq!(get(&data, 40), 1);
     assert_eq!(get(&data, 68), 1);
     assert_eq!(get(&data, 512), 0);
     assert_eq!(get(&data, 516), 0xfff07);
-    assert_eq!(get(&data, 520) & 1, 0); // no mmap
+    assert_eq!(get(&data, 520) & 0x1000_0003, 0x1000_0003);
     assert_eq!(get(&data, 524), 0);
     assert_eq!(get(&data, 528), 0);
     put(&mut data, 516, 0);
@@ -61,6 +63,7 @@ fn lp64_masks_rate_and_periods_follow_the_selected_profile() {
         config,
         Config {
             format: B.format,
+            mmap: false,
             period: 441,
             buffer: 3528
         }
@@ -73,6 +76,29 @@ fn lp64_masks_rate_and_periods_follow_the_selected_profile() {
     assert_eq!(get(&data, 260 + 10 * 12), 10584);
     fix(&mut data, 10, 2);
     assert!(refine(&mut data, &[A, B], true).is_none());
+}
+
+#[test]
+fn mapped_access_keeps_commits_within_a_single_exchange_window() {
+    let wide = Profile {
+        capacity: A.capacity * 4,
+        ..A
+    };
+    for (mask, mmap) in [(1, true), (8, false), (9, false)] {
+        let mut data = any();
+        put(&mut data, 4, mask);
+        refine(&mut data, &[wide], false).unwrap();
+        assert_eq!(get(&data, 4), mask);
+        let config = refine(&mut data, &[wide], true).unwrap();
+        assert_eq!(config.mmap, mmap);
+        assert_eq!(config.buffer, if mmap { A.capacity } else { wide.capacity });
+        assert_eq!(get(&data, 4), if mmap { 1 } else { 8 });
+    }
+    for unsupported in [2, 4, 16] {
+        let mut data = any();
+        put(&mut data, 4, unsupported);
+        assert!(refine(&mut data, &[A], false).is_none());
+    }
 }
 
 #[test]

@@ -800,6 +800,7 @@ pub mod arch {
 mod readiness;
 mod alsa {
     use super::*;
+    pub(super) fn references_memory(_: &Runtime, _: Word) -> bool { false }
     pub(super) fn readiness(_: &mut Runtime, _: LinuxFile) -> Result<i16, i32> { unreachable!() }
     pub(super) fn retry(_: &mut Runtime, _: Word, _: &ReadinessWait) -> Option<Result<Word, i32>> { None }
 }

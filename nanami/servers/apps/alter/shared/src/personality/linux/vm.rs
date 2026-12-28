@@ -81,6 +81,11 @@ fn map_with_views(
     let result = mmap_inner(runtime, pid, requested_addr, len, prot, flags, fd, offset);
     if flags & LINUX_MAP_ANONYMOUS == 0 {
         if let Err(errno) = result {
+            if errno == ENODEV && super::alsa::metadata_offset(offset)
+                && runtime.linux_file(pid, fd).is_some_and(|file| file.kind == LinuxFileKind::Audio)
+            {
+                return result;
+            }
             let mappings = runtime.managed_process(pid).map_or(0, |process| process.mappings.len());
             nanami_runtime::println!(
                 "[alter/linux] mmap file failed pid={} addr={:#x} len={:#x} prot={:#x} flags={:#x} fd={} off={:#x} vmas={} errno={}",
@@ -138,6 +143,7 @@ fn mmap_inner(
                 file,
                 offset,
             ),
+            LinuxFileKind::Audio => super::alsa::map(runtime, pid, requested_addr, len, _prot, flags, file, offset),
             LinuxFileKind::DmaBuf => super::dma_buf::map(runtime, pid, requested_addr, len, _prot, flags, file, offset),
             LinuxFileKind::Drm => super::drm::map(runtime, pid, requested_addr, len, _prot, flags, file, offset),
             LinuxFileKind::Framebuffer => {

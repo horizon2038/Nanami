@@ -13,6 +13,8 @@ mod control;
 mod params;
 #[path = "alsa/pcm.rs"]
 mod pcm;
+#[path = "alsa/ring.rs"]
+mod ring;
 #[path = "alsa/wait.rs"]
 mod wait;
 pub(super) use wait::{is_audio_io, park, readiness, retry};
@@ -28,6 +30,9 @@ pub(crate) struct Card {
     next_id: Word,
     controls: BTreeMap<Word, control::Control>,
     playback: Option<pcm::Pcm>,
+    // Retain the page object across munmap/remap for this HW_PARAMS
+    // instance, including while with_playback has moved out the PCM.
+    ring: Option<Word>,
     pub(super) deadline: Option<Word>,
 }
 
@@ -167,6 +172,57 @@ pub(super) fn open(
     Ok(fd)
 }
 
+pub(super) fn references_memory(r: &Runtime, id: Word) -> bool {
+    r.audio.ring == Some(id)
+}
+
+// libasound probes the two control pages before HW_PARAMS. Use the
+// SYNC_PTR fallback for both LP64 and time64 offsets.
+pub(super) fn metadata_offset(offset: Word) -> bool {
+    matches!(
+        offset,
+        0x8000_0000 | 0x8100_0000 | 0x8200_0000 | 0x8300_0000
+    )
+}
+
+pub(super) fn map(
+    r: &mut Runtime,
+    pid: Word,
+    address: Word,
+    bytes: Word,
+    prot: Word,
+    flags: Word,
+    file: LinuxFile,
+    offset: Word,
+) -> Result<Word, i32> {
+    if offset != 0 {
+        return Err(ENODEV);
+    }
+    let pcm = r
+        .audio
+        .playback
+        .as_ref()
+        .filter(|p| p.id == file.resource)
+        .ok_or(ENODEV)?;
+    let limit = pcm.mapped_bytes()?;
+    if flags & 3 != 1
+        || prot & LINUX_PROT_EXEC != 0
+        || bytes == 0
+        || bytes > align_up_word(limit, LINUX_PAGE_SIZE)
+    {
+        return Err(EINVAL);
+    }
+    let id = match r.audio.ring {
+        Some(id) => id,
+        None => {
+            let id = memfd::allocate_ring(r, limit)?;
+            r.audio.ring = Some(id);
+            id
+        }
+    };
+    memfd::map_ring(r, pid, address, bytes, prot, flags, id)
+}
+
 fn playback(r: &Runtime, file: LinuxFile) -> bool {
     r.audio
         .playback
@@ -205,7 +261,7 @@ pub(super) fn release(r: &mut Runtime, file: LinuxFile) {
     }
     if playback(r, file) {
         if let Some(mut p) = r.audio.playback.take() {
-            let _ = p.free();
+            let _ = p.free(r);
         }
         r.audio.deadline = None;
     } else {

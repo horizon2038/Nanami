@@ -1,4 +1,4 @@
-//! RW_INTERLEAVED playback. The native server supplies an absolute played
+//! Interleaved write and mmap playback. The native server supplies an absolute played
 //! count. Only ALSA's exported pointers wrap at the negotiated boundary.
 use super::*;
 use params::{get, put, Config};
@@ -156,7 +156,57 @@ impl Stream {
         Ok(())
     }
 
+    fn reserve(&mut self, bytes: usize) -> Result<(), i32> {
+        if self.samples.len() < bytes {
+            self.samples
+                .try_reserve_exact(bytes - self.samples.len())
+                .map_err(|_| ENOMEM)?;
+            self.samples.resize(bytes, 0);
+        }
+        Ok(())
+    }
+
+    // For mmap, libasound explicitly starts playback after advancing
+    // appl_ptr. Unlike writei, committing samples must not auto-start it.
+    fn commit(&mut self, r: &Runtime, appl: Word) -> Result<(), i32> {
+        if !self.config.mmap {
+            return Err(EINVAL);
+        }
+        self.check()?;
+        if self.state == DRAINING {
+            return Err(EBADFD);
+        }
+        let count =
+            ring::committed(self.written, appl, self.boundary, self.available()).ok_or(EINVAL)?;
+        let id = r.audio.ring.ok_or(EBADFD)?;
+        let width = self.config.format.frame_bytes();
+        let bytes = count * width;
+        self.reserve(bytes)?;
+        // The open PCM holds the page object. Wrapping frames may straddle
+        // either a page boundary or the end of the non-page-aligned ring.
+        unsafe {
+            ring::read(
+                (self.written % self.config.buffer) * width,
+                self.config.buffer * width,
+                LINUX_PAGE_SIZE,
+                &mut self.samples[..bytes],
+                |index| memfd::page(r, id, index),
+            )?;
+        }
+        if self.submit(count)? != count {
+            // SYNC_PTR cannot report a short commit. Require PREPARE
+            // before libasound may overwrite the partially consumed ring.
+            self.state = XRUN;
+            self.output.stop().map_err(error)?;
+            return Err(EPIPE);
+        }
+        Ok(())
+    }
+
     fn write(&mut self, r: &Runtime, pid: Word, buffer: Word, frames: Word) -> Result<Word, i32> {
+        if self.config.mmap {
+            return Err(EBADFD);
+        }
         if frames == 0 {
             return Ok(0);
         }
@@ -173,15 +223,15 @@ impl Stream {
             return Err(EAGAIN);
         }
         let bytes = frames * width;
-        if self.samples.len() < bytes {
-            self.samples
-                .try_reserve_exact(bytes - self.samples.len())
-                .map_err(|_| ENOMEM)?;
-            self.samples.resize(bytes, 0);
-        }
+        self.reserve(bytes)?;
         // Copy only the submitted bytes. No guest pointer or reference into
         // guest memory is retained while the caller is parked.
         read_guest_slice(r, pid, buffer, &mut self.samples[..bytes])?;
+        self.submit(frames)
+    }
+
+    fn submit(&mut self, frames: Word) -> Result<Word, i32> {
+        let bytes = frames * self.config.format.frame_bytes();
         let (accepted, played) = match self.output.write(&self.samples[..bytes]) {
             Ok(reply) => reply,
             Err(e) => {
@@ -235,14 +285,31 @@ impl Pcm {
         self.stream.as_mut().ok_or(EBADFD)
     }
 
-    pub(super) fn free(&mut self) -> Result<(), i32> {
+    pub(super) fn mapped_bytes(&self) -> Result<Word, i32> {
+        let s = self.stream.as_ref().ok_or(EBADFD)?;
+        if !s.config.mmap {
+            return Err(EINVAL);
+        }
+        Ok(s.config.buffer * s.config.format.frame_bytes())
+    }
+
+    pub(super) fn free(&mut self, r: &mut Runtime) -> Result<(), i32> {
+        if let Some(id) = r.audio.ring.take() {
+            memfd::collect(r, id);
+        }
         if let Some(stream) = self.stream.take() {
             stream.output.close().map_err(error)?;
         }
         Ok(())
     }
 
-    fn hw_params(&mut self, r: &mut Runtime, pid: Word, arg: Word, select: bool) -> Result<(), i32> {
+    fn hw_params(
+        &mut self,
+        r: &mut Runtime,
+        pid: Word,
+        arg: Word,
+        select: bool,
+    ) -> Result<(), i32> {
         let mut data = read_guest_bytes::<{ params::BYTES }>(r, pid, arg)?;
         let device = r.audio.device.get().ok_or(ENODEV)?;
         let config = params::refine(&mut data, &device.profiles, select).ok_or(EINVAL)?;
@@ -254,13 +321,14 @@ impl Pcm {
             {
                 return Err(EBUSY);
             }
-            self.free()?;
-            let output = audio::Playback::open(device.port, config.format).map_err(error)?;
+            let port = device.port;
+            self.free(r)?;
+            let output = audio::Playback::open(port, config.format).map_err(error)?;
             self.stream = Some(Stream::new(output, config));
         }
         if let Err(e) = write_guest_bytes(r, pid, arg, &data) {
             if select {
-                let _ = self.free();
+                let _ = self.free(r);
             }
             return Err(e);
         }
@@ -302,9 +370,9 @@ impl Pcm {
         if let Some(s) = &mut self.stream {
             s.refresh()?;
             // SYNC_PTR_APPL and AVAIL_MIN mean "read from the driver".
-            // Rewinding or advancing past unwritten samples is unsupported.
             if flags & 2 == 0 && appl != s.written % s.boundary {
-                return Err(EINVAL);
+                s.commit(r, appl)?;
+                r.readiness_changes |= crate::state::readiness::READY_OBJECT;
             }
             if flags & 4 == 0 && avail != 0 {
                 s.avail_min = avail;
@@ -421,7 +489,7 @@ impl Pcm {
                 }
             }
             0xc260_4110 | 0xc260_4111 => self.hw_params(r, pid, arg, request & 1 != 0)?,
-            0x4112 => self.free()?,
+            0x4112 => self.free(r)?,
             0xc088_4113 => self.sw_params(r, pid, arg)?,
             0x8098_4120 | 0xc098_4124 => self.status(r, pid, arg)?,
             0x8008_4121 | 0x4122 => {

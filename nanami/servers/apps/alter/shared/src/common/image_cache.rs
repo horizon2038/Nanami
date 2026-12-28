@@ -8,8 +8,9 @@ pub const LARGE_READONLY_WORKING_SET: bool = match option_env!("NANAMI_CACHE_LAR
     Some(value) => value.len() == 1 && value.as_bytes()[0] == b'1',
     None => cfg!(feature = "large-readonly-cache"),
 };
-// The readonly DSO working set plus completed large sources exceeds 256 MiB.
-// This bounds optional retained sources, not guest allocations or mmap sizes.
+// The ordinary snapshot budget includes completed large libraries. On
+// machines with enough free RAM one large main ELF can be held separately,
+// in an existing owner slot, up to this same limit.
 pub const MAX_RETAINED_BYTES: Word = if LARGE_READONLY_WORKING_SET && IMMUTABLE_STORAGE { 512 * 1024 * 1024 } else { 64 * 1024 * 1024 };
 // Retention is not permission to turn a larger mmap into a synchronous fill.
 pub const MAX_MAPPING_BYTES: Word = 64 * 1024 * 1024;
@@ -160,6 +161,67 @@ impl CachedImage {
 #[cfg(test)]
 mod index_tests {
     use super::*;
+
+    #[test]
+    fn extra_main_requires_both_memory_limits_and_a_versioned_exec_miss() {
+        let cache = ImageCache::new();
+        let key = 1 << 32 | 7;
+        let size = MAX_MAPPING_BYTES + 1;
+        for (id, bytes) in [(7, size), (key, MAX_MAPPING_BYTES), (key, MAX_RETAINED_BYTES + 1)] {
+            assert_eq!(cache.separate_main_slot(id, bytes, || panic!("unexpected probe")), None);
+        }
+        if MAX_RETAINED_BYTES == MAX_MAPPING_BYTES { return; }
+        let required = MAX_RETAINED_BYTES + size.next_multiple_of(PAGE_BYTES);
+        for memory in [None, Some((required * 4 - 1, required * 2)), Some((required * 4, required * 2 - 1))] {
+            assert_eq!(cache.separate_main_slot(key, size, || memory), None);
+        }
+        assert_eq!(cache.separate_main_slot(key, size, || Some((4 * required, 2 * required))), Some(0));
+    }
+
+    #[test]
+    fn separate_main_accounting_follows_ownership_even_on_uncertain_release() {
+        if MAX_RETAINED_BYTES == MAX_MAPPING_BYTES { return; }
+        let mut cache = ImageCache::new();
+        let key = 1 << 32 | 7;
+        let probe = || Some((4 << 30, 2 << 30));
+        let size = 2 * MAX_MAPPING_BYTES;
+        let slot = cache.separate_main_slot(key, size, probe).unwrap();
+        cache.account_main(slot); // failed before acquiring any RAM
+        assert_eq!(cache.separate_main, None);
+        cache.insert(slot, key, 0x1000, size, size, None);
+        cache.account_main(slot);
+        cache.note_executable(key, size, 0x1000);
+        assert_eq!(cache.separate_main_slot(key + 1, size - 1, probe), None);
+        assert_eq!(cache.separate_main_slot(key + 1, size + 1, probe), Some(slot));
+        assert_eq!(cache.separate_main_slot(key + (1 << 32), size - 1, probe), Some(slot));
+        assert!(cache.begin_retirement(slot));
+        assert!(!cache.contains(key, size));
+        assert_eq!(cache.separate_main_slot(key + 1, size, probe), Some(slot));
+        cache.quarantine_retirement(slot);
+        assert_eq!(cache.retained_bytes(), size);
+        assert_eq!(cache.separate_main_slot(key + 1, size, probe), None);
+        let plan = cache.completed_mapping_replacement(MAX_RETAINED_BYTES, key + 1).unwrap();
+        assert_ne!(plan.slot, slot);
+        assert_eq!(plan.victims.indices().count(), 0);
+    }
+
+    #[test]
+    fn releasing_an_extra_owner_never_transfers_its_allowance_to_a_library() {
+        if MAX_RETAINED_BYTES == MAX_MAPPING_BYTES { return; }
+        let mut cache = ImageCache::new();
+        let key = 1 << 32 | 7;
+        let size = 2 * MAX_MAPPING_BYTES;
+        cache.insert(0, 0, 0x1000, 0, size, None); // failed after allocation
+        cache.account_main(0);
+        assert_eq!(cache.ordinary_bytes(), 0);
+        assert!(cache.begin_retirement(0));
+        cache.remove(0);
+        assert_eq!(cache.separate_main, None);
+        cache.insert(0, key, 0x1000, size, size, None);
+        assert_eq!(cache.ordinary_bytes(), size);
+        let plan = cache.completed_mapping_replacement(MAX_RETAINED_BYTES, key + 1).unwrap();
+        assert_eq!(plan.victims.indices().collect::<Vec<_>>(), [0]);
+    }
 
     #[test]
     fn source_mapping_acknowledgement_requires_the_exact_live_key_and_does_not_promote_lru() {
@@ -446,7 +508,7 @@ mod index_tests {
         let mut actual = ImageCache::new(); let mut linear = Linear::new();
         assert_eq!(core::mem::size_of::<ImageCache>(), core::mem::size_of::<Linear>()
             + (KEY_BUCKETS + RANGE_BUCKETS) * core::mem::size_of::<Slots>() + core::mem::size_of::<Word>()
-            + core::mem::size_of::<Option<Word>>() + core::mem::size_of::<Option<usize>>()
+            + core::mem::size_of::<Option<Word>>() + 2 * core::mem::size_of::<Option<usize>>()
             + core::mem::size_of::<Box<[Option<ElfMetadata>]>>());
         let mut rng = 0x87ad_119bu32;
         for step in 0..20_000 {
@@ -535,6 +597,9 @@ pub struct ImageCache {
     // previous owners still have readonly aliases. Prefer other victims
     // for smaller fills, within the same byte and slot limits.
     large_executable: Option<usize>,
+    // Unlike the LRU hint, this is an allocation, including a failed
+    // constructor or retirement. Only release or replacement clears it.
+    separate_main: Option<usize>,
     clock: u64,
     // Allocation ownership survives invalidation; only insert/remove change
     // this exact capacity sum. Like the release sum, arithmetic is modulo Word.
@@ -556,6 +621,7 @@ impl ImageCache {
             owner_pid: None,
             entries: [None; ENTRIES],
             large_executable: None,
+            separate_main: None,
             clock: 0,
             retained_capacity: 0,
             keys: [Slots::EMPTY; KEY_BUCKETS],
@@ -647,6 +713,52 @@ impl ImageCache {
 
     pub fn retained_bytes(&self) -> Word {
         self.retained_capacity
+    }
+
+    fn ordinary_bytes(&self) -> Word {
+        self.retained_bytes() - self.separate_main
+            .and_then(|slot| self.entry(slot)).map_or(0, |owner| owner.capacity)
+    }
+
+    fn charge(&self, index: usize, capacity: Word) -> Word {
+        if self.separate_main == Some(index) { 0 } else { capacity }
+    }
+
+    /// A single large main ELF otherwise displaces libraries still mapped
+    /// by the desktop. Their next users then need second copies of the RAM.
+    /// Probe only on eligible exec misses. Keep both budgets together at most
+    /// a quarter of RAM and at most half the current free bytes.
+    pub fn separate_main_slot(&self, identity: Word, size: Word,
+        memory: impl FnOnce() -> Option<(Word, Word)>) -> Option<usize> {
+        if !LARGE_READONLY_WORKING_SET || !IMMUTABLE_STORAGE || identity >> 32 == 0
+            || size <= MAX_MAPPING_BYTES || size > MAX_RETAINED_BYTES { return None; }
+        let capacity = size.next_multiple_of(PAGE_BYTES);
+        let slot = if let Some(index) = self.separate_main {
+            let owner = self.entry(index)?;
+            if !owner.can_retire() || (owner.size > size && !owner.superseded_by(identity)) {
+                return None;
+            }
+            index
+        } else if let Some(index) = self.entries.iter().position(Option::is_none) {
+            index
+        } else {
+            self.entries.iter().enumerate().filter_map(|(index, entry)| {
+                let owner = entry.as_ref().filter(|owner| owner.can_retire())?;
+                Some((owner.identity != 0 && !owner.superseded_by(identity), owner.used, index))
+            }).min()?.2
+        };
+        let (total, free) = memory()?;
+        (MAX_RETAINED_BYTES + capacity <= (total / 4).min(free / 2)).then_some(slot)
+    }
+
+    /// Called immediately after filling the chosen vacant slot. An early
+    /// failure can leave no owner, or an unpublished but owned allocation.
+    pub fn account_main(&mut self, slot: usize) {
+        if let Some(owner) = self.entry(slot) {
+            debug_assert!(self.separate_main.is_none());
+            debug_assert!(owner.capacity > MAX_MAPPING_BYTES && owner.capacity <= MAX_RETAINED_BYTES);
+            self.separate_main = Some(slot);
+        }
     }
 
     /// A miss must not spend most owner slots on tiny mmap probes while large
@@ -760,9 +872,10 @@ impl ImageCache {
     // space for it or carry a slot hint across replacement.
     fn large_library(&self, main: Option<usize>, capacity: Word, identity: Word) -> Option<usize> {
         if capacity > MAX_MAPPING_BYTES { return None; }
-        let executable = self.entries[main?].as_ref()?;
+        let main = main?;
+        let executable = self.entries[main].as_ref()?;
         if executable.retiring() || executable.superseded_by(identity) { return None; }
-        let room = (MAX_RETAINED_BYTES - capacity).checked_sub(executable.capacity)?;
+        let room = (MAX_RETAINED_BYTES - capacity).checked_sub(self.charge(main, executable.capacity))?;
         if room <= MAX_MAPPING_BYTES { return None; }
         self.entries.iter().enumerate().filter_map(|(index, entry)| {
             let image = entry.as_ref()?;
@@ -777,13 +890,13 @@ impl ImageCache {
         QUERY_COUNTS.with(|counts| { let (lookups, selections) = counts.get(); counts.set((lookups, selections + 1)); });
         if size == 0 || size > limit { return None; }
         let capacity = size.checked_add(PAGE_BYTES - 1)? & !(PAGE_BYTES - 1);
-        let mut retained = self.retained_bytes();
+        let mut retained = self.ordinary_bytes();
         if retained > MAX_RETAINED_BYTES { return None; }
         let superseded = |image: &CachedImage| image.superseded_by(identity);
         let generation = self.entries.iter().flatten().any(superseded);
         let preferred = self.large_executable.filter(|&index| {
             self.entries[index].as_ref().is_some_and(|image| size < image.size
-                && !superseded(image) && image.capacity <= MAX_RETAINED_BYTES - capacity)
+                && !superseded(image) && self.charge(index, image.capacity) <= MAX_RETAINED_BYTES - capacity)
         });
         let mut slot = self.entries.iter().position(Option::is_none);
         let library = if slot.is_none() || retained > MAX_RETAINED_BYTES - capacity {
@@ -798,12 +911,13 @@ impl ImageCache {
                 .filter(|(index, _)| !victims.contains(*index))
                 .filter_map(|(index, entry)| entry.as_ref().filter(|image| image.can_retire()).map(|image| (index, image)))
                 .min_by_key(|(index, image)| (
+                    self.separate_main == Some(*index) && image.identity != 0 && !superseded(image),
                     Some(*index) == preferred,
                     Some(*index) == library,
                     if generation && (superseded(image) || image.identity == 0) { 0 } else { 1 },
                     image.used, *index,
                 ))?;
-            retained = retained.checked_sub(image.capacity)?;
+            retained = retained.checked_sub(self.charge(index, image.capacity))?;
             victims.insert(index);
             slot.get_or_insert(index);
         }
@@ -817,7 +931,7 @@ impl ImageCache {
         if size == 0 || size > limit {
             return None;
         }
-        let retained = self.retained_bytes();
+        let retained = self.ordinary_bytes();
         let superseded = |image: &CachedImage| image.superseded_by(identity);
         let library = self.large_library(self.large_executable, size.next_multiple_of(PAGE_BYTES), identity);
         let mut oldest: Option<(u64, usize)> = None;
@@ -833,7 +947,7 @@ impl ImageCache {
             {
                 continue;
             }
-            let previous = image.map_or(0, |image| image.capacity);
+            let previous = image.map_or(0, |image| self.charge(index, image.capacity));
             if retained - previous + self.allocation_capacity(index, size) > MAX_RETAINED_BYTES { continue; }
             // An eligible empty slot beats every owned allocation. Iteration
             // order also makes this the original first empty slot on ties.
@@ -903,6 +1017,7 @@ impl ImageCache {
 
     /// Only after successful release of the recorded allocation.
     pub fn remove(&mut self, index: usize) {
+        if self.separate_main == Some(index) { self.separate_main = None; }
         self.detach_indexes(index);
         self.retained_capacity = self.retained_capacity
             .wrapping_sub(self.entries[index].as_ref().map_or(0, |image| image.capacity));
@@ -919,6 +1034,7 @@ impl ImageCache {
         capacity: Word,
         metadata: Option<ElfMetadata>,
     ) {
+        if self.separate_main == Some(index) { self.separate_main = None; }
         self.detach_indexes(index);
         self.retained_capacity = self.retained_capacity
             .wrapping_sub(self.entries[index].as_ref().map_or(0, |image| image.capacity))

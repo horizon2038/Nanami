@@ -2076,13 +2076,26 @@ Separate fullscreen runs with `--external-pointer` also passed on both
 devices. X11 and the native trace agreed at (330, 385) on the link,
 and each click produced one request for the second document.
 
-The immutable image cache prefers to keep the most recently used main
-ELF larger than 64 MiB when a smaller source fits alongside it. For
-fills of up to 64 MiB it also favors the largest streamed library that
-fits with both images. The 512 MiB retention budget and the synchronous
-mapping limit stay unchanged. A new version of the file, a competing
-large source or insufficient room can still force a reload. A cold
-launch can still fail under memory pressure.
+In the large readonly cache, ordinary file snapshots share a 512 MiB
+budget. They include completed asynchronous reads. Synchronous mmap
+admission remains limited to 64 MiB. For small fills the cache favors
+keeping the last large main ELF and the largest streamed library that
+can coexist with it.
+
+On an exec miss, one versioned main ELF over 64 MiB and up to 512 MiB
+can use a separate allowance in the existing owner table. The sum of
+the ordinary budget and the page-rounded main file must fit within
+one quarter of physical RAM and half the free bytes at admission.
+If either check fails or Alpha cannot report memory usage, ordinary
+replacement applies. Invalidated owners remain accounted for until
+release. A new version or a competing main may still force a reload.
+
+For example, Chromium's 331,463,512-byte executable formerly displaced
+desktop libraries while other processes still mapped their pages.
+Starting Surf alongside Chromium could then require new physical copies
+of the same library and fail with an error mapping a shared object.
+The extra allowance lets the original library pages serve both programs.
+It reserves no RAM in advance. A cold launch can still fail under pressure.
 
 Run the worker test below as a sixth launch in the same session. A
 visible window alone can miss a GPU process failure. With only the main

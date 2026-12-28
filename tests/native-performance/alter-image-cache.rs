@@ -36,6 +36,8 @@ mod source_window;
 
 #[derive(Default)]
 struct Backend {
+    memory: Option<(Word, Word)>,
+    memory_calls: usize,
     bytes: Vec<u8>,
     identity: Word,
     reads: usize,
@@ -206,6 +208,17 @@ pub fn request_process_mapping_protect(
             return Err(RequestError::Transport);
         }
         Ok(())
+    })
+}
+pub struct MemoryInfo {
+    pub total_bytes: Word,
+    pub free_bytes: Word,
+}
+pub fn request_nanami_info_memory() -> Result<MemoryInfo, RequestError> {
+    BACKEND.with_borrow_mut(|backend| {
+        backend.memory_calls += 1;
+        let (total_bytes, free_bytes) = backend.memory.ok_or(RequestError::Transport)?;
+        Ok(MemoryInfo { total_bytes, free_bytes })
     })
 }
 pub fn request_heap(bytes: Word) -> Result<(Word, Word), RequestError> {
@@ -1254,6 +1267,39 @@ fn fill_small_owner_budget(cache: &mut image_cache::ImageCache) {
         cache.insert(owners, 1 << 32 | 999, 0x500000000000, extra, extra, None);
         cache.quarantine_retirement(owners);
     }
+}
+
+#[test]
+fn a_large_versioned_main_leaves_the_library_budget_available_once() {
+    use image_cache::{MAX_MAPPING_BYTES, MAX_RETAINED_BYTES};
+    if MAX_RETAINED_BYTES <= MAX_MAPPING_BYTES { return; }
+    let mut window = vec![0; 4 * 1024 * 1024];
+    let mut runtime = fixture(&mut window);
+    let bytes = MAX_MAPPING_BYTES + 1;
+    let capacity = bytes.next_multiple_of(4096);
+    BACKEND.with_borrow_mut(|b| {
+        b.bytes = elf_bytes(bytes);
+        b.memory = Some((4 << 30, 2 << 30));
+    });
+    let first = load(&mut runtime);
+    assert_eq!(load(&mut runtime).address, first.address);
+    let cache = &mut runtime.image_cache;
+    let other = (1 << 32) | 8;
+    let plan = cache.completed_mapping_replacement(MAX_RETAINED_BYTES, other).unwrap();
+    assert_eq!(plan.victims.indices().count(), 0);
+    assert_eq!(cache.retained_bytes(), capacity);
+    cache.insert(plan.slot, other, 0x4000, MAX_RETAINED_BYTES, MAX_RETAINED_BYTES, None);
+    cache.mark_source_only(plan.slot);
+    assert_eq!(cache.retained_bytes(), capacity + MAX_RETAINED_BYTES);
+    let replacement = cache.mapping_replacement(4096, true, other + 1).unwrap();
+    assert_eq!(replacement.victims.indices().collect::<Vec<_>>(), [plan.slot]);
+    assert!(cache.contains(first.identity, bytes));
+    assert_eq!(cache.replacement(4096, Some(first.address), other + 1), Some(plan.slot));
+    BACKEND.with_borrow(|b| {
+        assert_eq!(b.memory_calls, 1);
+        assert_eq!(b.allocations.len(), 1);
+        assert_eq!(b.release_attempts, []);
+    });
 }
 
 #[test]

@@ -480,9 +480,21 @@ fn load_file_snapshot(
         if let ImageBuffer::Mapping { readonly_alias } = buffer {
             mapping_cache_slot(runtime, size, readonly_alias, identity)?
         } else if matches!(buffer, ImageBuffer::Reusable) && size > super::image_cache::MAX_IMAGE_BYTES {
-            // Exec already reads this entire file. Keep the versioned source
-            // immutable so Alpha can install it without an image-sized copy.
-            // Use the existing total budget and retire victims before filling.
+            // A large main can occupy one separate slot within the same
+            // owner table. Account for the allocation even on a late failure.
+            if let Some(slot) = runtime.image_cache.separate_main_slot(identity, size, || {
+                nanami_runtime::request_nanami_info_memory().ok()
+                    .map(|info| (info.total_bytes, info.free_bytes))
+            }) {
+                if runtime.image_cache.entry(slot).is_some() {
+                    retire_cached_image(runtime, slot)?;
+                }
+                let file = fill_file_snapshot(runtime, fd, identity, size, buffer, Some(slot));
+                runtime.image_cache.account_main(slot);
+                return file;
+            }
+            // Smaller mains and machines under pressure use ordinary
+            // replacement, retiring all victims before filling.
             let plan = runtime.image_cache.completed_mapping_replacement(size, identity);
             admit_snapshot(runtime, size, identity, plan)?
         } else {

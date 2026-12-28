@@ -1771,6 +1771,26 @@ fn shared_task_promotion_keeps_the_root_alive_and_resets_both_arenas() {
 }
 
 #[test]
+fn arena_alignment_after_directory_growth_keeps_room_for_pool_refill() {
+    for prefix in 0..4 {
+        let (mut memory, _) = boot(33, true);
+        for slot in 0..prefix {
+            memory.ensure_thread_arena(slot).unwrap();
+        }
+        memory.ensure_process_arena(10).unwrap();
+        for group in 0..260 {
+            // The first overflow group starts at chunk 16. Each holds 32
+            // nodes. Cross a radix-8 directory boundary at different offsets.
+            let arena = memory.process_frame_arena(10, 16 + 32 * group, 9).unwrap();
+            FAKE.with_borrow(|fake| {
+                let owner = fake.caps[&fake.parents[&arena]];
+                assert!(owner.cursor < owner.end, "pool exhausted at prefix {prefix}, group {group}");
+            });
+        }
+    }
+}
+
+#[test]
 fn process_arenas_grow_past_bootstrap_pool_and_reuse_root_slots() {
     let (mut memory, _) = boot(33, true);
     let before = memory.physical_memory_info().unwrap().free_pages;

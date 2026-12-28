@@ -436,6 +436,26 @@ impl MemoryManager {
             .is_ok_and(|index| self.temporary_pool_aliases[index].1 != 0)
     }
 
+    fn ensure_arena_capacity(&mut self, radix: usize) -> Result<(), CapabilityError> {
+        if !self.node_pool.can_allocate(1 << radix, directory::REFILL_RESERVE_BYTES) {
+            self.refill_metadata_pool()?;
+        }
+        Ok(())
+    }
+
+    fn allocate_directory_arena(&mut self, radix: usize) -> Result<directory::Slot, CapabilityError> {
+        self.ensure_arena_capacity(radix)?;
+        let before = self.node_pool.remaining();
+        let slot = self.capability_directory.allocate(&mut self.node_pool)?;
+        // Growing a directory branch can move the aligned arena start by
+        // an entire arena. Keep the published slot across any refill.
+        if self.node_pool.remaining() != before {
+            self.ensure_arena_capacity(radix)?;
+        }
+        self.node_pool.create_generic(radix, slot)?;
+        Ok(slot)
+    }
+
     pub fn ensure_thread_arena(
         &mut self,
         root_slot: usize,
@@ -449,11 +469,7 @@ impl MemoryManager {
         if self.process_arenas_ready[root_slot] || self.thread_arenas.contains_key(&root_slot) {
             return self.process_arena_descriptor(root_slot);
         }
-        if !self.node_pool.can_allocate(1 << THREAD_ARENA_RADIX, directory::REFILL_RESERVE_BYTES) {
-            self.refill_metadata_pool()?;
-        }
-        let slot = self.capability_directory.allocate(&mut self.node_pool)?;
-        self.node_pool.create_generic(THREAD_ARENA_RADIX, slot)?;
+        let slot = self.allocate_directory_arena(THREAD_ARENA_RADIX)?;
         self.thread_arenas.insert(root_slot, slot);
         Ok(slot.descriptor())
     }
@@ -469,12 +485,7 @@ impl MemoryManager {
             // Arenas are long-lived but reusable by root slot. Do not consume
             // the fixed bootstrap pool for every concurrent process: refill
             // from buddy-reserved, still-untyped RAM using the existing pool.
-            if !self
-                .node_pool
-                .can_allocate(1 << PROCESS_ARENA_RADIX, directory::REFILL_RESERVE_BYTES)
-            {
-                self.refill_metadata_pool()?;
-            }
+            self.ensure_arena_capacity(PROCESS_ARENA_RADIX)?;
             self.node_pool.create_generic(
                 PROCESS_ARENA_RADIX,
                 directory::Slot {
@@ -552,14 +563,7 @@ impl MemoryManager {
         if let Some(slot) = self.process_frame_arenas.get(&(root_slot, group)) {
             return Ok(slot.descriptor());
         }
-        if !self
-            .node_pool
-            .can_allocate(1 << PROCESS_ARENA_RADIX, directory::REFILL_RESERVE_BYTES)
-        {
-            self.refill_metadata_pool()?;
-        }
-        let slot = self.capability_directory.allocate(&mut self.node_pool)?;
-        self.node_pool.create_generic(PROCESS_ARENA_RADIX, slot)?;
+        let slot = self.allocate_directory_arena(PROCESS_ARENA_RADIX)?;
         let source = slot.descriptor();
         self.process_frame_arenas.insert((root_slot, group), slot);
         Ok(source)

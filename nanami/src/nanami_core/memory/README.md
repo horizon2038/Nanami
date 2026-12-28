@@ -60,6 +60,19 @@ This removes the physical-range table's RAM-size ceiling. It does not remove
 independent OS resource limits such as Alpha's heap size or the process/page-table
 capability pools.
 
+For a new root slot, a sealed task sharing another task's address space
+starts with a 256 KiB arena for the management root, PCB and optional fault
+receiver. It borrows the owner's VM and cannot allocate private frame nodes
+from this arena. Before a shared exec detaches the VM, Alpha acquires the
+usual 2 MiB arena for the private address space. The live root and PCB stay
+in the original arena. Reap resets both before the slot can be reused.
+Slots with a full arena use it directly on subsequent launches.
+
+The small arenas and overflow frame arenas share the append-only capability
+directory with other metadata. A new directory branch can change the
+alignment padding of the next arena. Alpha checks the remaining pool again
+after branch creation to preserve room for a refill.
+
 Process frame-node metadata can outgrow the primary 2-MiB object arena when a
 GUI loads many fonts/libraries. Half of that primary arena remains reserved for
 root/PCB/exec objects; frame nodes beyond its inline budget use lazily allocated
@@ -71,8 +84,8 @@ Failed-spawn cleanup also waits for successful arena reset before recycling its
 root slot. Cached metadata backing is retained for reuse, not returned as free
 anonymous RAM. Kernel APIs, Slot layout and IPC paths are unchanged.
 
-Unpublished-task rollback revokes the owning arena Generic, not a root Node
-that might never have been created. This removes partial objects and their
+Unpublished-task rollback revokes the owning arena Generics even if the
+root Node was never created. This removes partial objects and their
 aliases before releasing page-table backing or physical RAM. Active references
 are retired one at a time during rollback and normal reap: a failed later free
 keeps only the unreleased suffix, rather than leaving already freed RAM owned.

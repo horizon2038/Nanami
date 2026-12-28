@@ -29,10 +29,15 @@ PACKAGES = ["systemd-sysv", "xserver-xorg", "xinit", "xfce4", "xfce4-terminal",
 GRAPHICS_PACKAGES = ["mesa-vulkan-drivers", "libgl1-mesa-dri", "libegl-mesa0",
                      "vulkan-tools", "mesa-utils", "x11-utils"]
 BROWSER_PACKAGES = ["chromium", "chromium-sandbox", "surf", "suckless-tools", "x11-utils",
-                    "fonts-droid-fallback"]
+                    "fonts-droid-fallback", "gstreamer1.0-plugins-base", "gstreamer1.0-plugins-good",
+                    "gstreamer1.0-plugins-bad", "gstreamer1.0-libav", "gstreamer1.0-gl", "gstreamer1.0-tools"]
+BROWSER_CACHE_SUFFIX = "-browsers-media"
 BROWSER_PROGRAMS = ("usr/bin/chromium", "usr/lib/chromium/chromium", "usr/lib/chromium/chrome-sandbox",
-                    "usr/bin/surf", "usr/bin/dmenu", "usr/bin/xprop")
-GST_ALSA = "usr/lib/x86_64-linux-gnu/gstreamer-1.0/libgstalsa.so"
+                    "usr/bin/surf", "usr/bin/dmenu", "usr/bin/xprop", "usr/bin/gst-inspect-1.0")
+GST_DIR = "usr/lib/x86_64-linux-gnu/gstreamer-1.0"
+GST_ALSA = f"{GST_DIR}/libgstalsa.so"
+# WebKitGTK needs the actual GL elements in addition to libgstreamer-gl.
+GST_VIDEO = ("matroska", "vpx", "opus", "isomp4", "audioparsers", "videoparsersbad", "libav", "opengl")
 GPU_CHECK = REPO / "tests/graphics/nanami-gpu-check"
 VENUS_ICD = "usr/share/vulkan/icd.d/virtio_icd.json"
 PRIVATE_ICD = "usr/lib/nanami/venus/icd.json"
@@ -466,6 +471,12 @@ def assemble(archive, output, shared_linux=None, graphics=False, venus_build=Non
                 program = entries.get(path)
                 if not program or not program.isfile() or not program.size or not program.mode & 0o001:
                     raise ValueError(f"--with-browsers requires an executable /{path} in the Debian rootfs")
+            for name in GST_VIDEO:
+                path = f"{GST_DIR}/libgst{name}.so"
+                plugin = entries.get(path)
+                if not plugin or not plugin.isfile() or not plugin.size:
+                    raise ValueError(f"--with-browsers requires /{path} in the Debian rootfs, "
+                                     "rebuild the browser archive with the GStreamer plugins")
             user_profiles = True
         staging = Path(temporary)
         overlay = staging / "overlay"
@@ -625,7 +636,7 @@ def arguments(argv=None):
     parser.add_argument("--with-audio", action="store_true",
                         help="include alsa-utils for PCM playback and gstreamer1.0-alsa with --with-browsers")
     parser.add_argument("--with-browsers", action="store_true",
-                        help="include Chromium, Surf, the Surf URL prompt and non-root Debian profiles")
+                        help="include Chromium, Surf, GStreamer video plugins, the Surf URL prompt and non-root profiles")
     parser.add_argument("--with-graphics", action="store_true",
                         help="include Mesa Venus, Zink, Vulkan tools and two GPU-enabled profiles (CC targets Linux amd64)")
     parser.add_argument("--with-graphics-checks", action="store_true",
@@ -661,7 +672,7 @@ def arguments(argv=None):
         if args.shared_linux_dir and not args.no_shared_linux and not args.shared_linux_dir.is_dir():
             parser.error("--shared-linux-dir must name an existing directory")
         if args.rootfs_tar is None:
-            suffix = "-browsers" if args.with_browsers else ""
+            suffix = BROWSER_CACHE_SUFFIX if args.with_browsers else ""
             if args.with_audio:
                 suffix += "-audio"
             args.rootfs_tar = args.cache_dir / f"trixie-amd64-graphics{suffix}.tar"
@@ -670,7 +681,7 @@ def arguments(argv=None):
     else:
         suffix = ""
         if args.with_browsers:
-            suffix = "-graphics-browsers" if args.with_graphics else "-browsers"
+            suffix = ("-graphics" if args.with_graphics else "") + BROWSER_CACHE_SUFFIX
         if args.with_audio:
             suffix += "-audio"
         args.rootfs_tar = args.rootfs_tar or (args.cache_dir or HERE / "downloads") / f"trixie-amd64{suffix}.tar"

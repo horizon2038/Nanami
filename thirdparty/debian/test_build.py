@@ -98,7 +98,9 @@ class DebianBuild(unittest.TestCase):
                 self.assertEqual("checks passed" in text, not fail)
 
     def test_browser_packages_are_optional_for_both_bootstrap_backends(self):
-        browsers = {"chromium", "chromium-sandbox", "surf", "suckless-tools", "fonts-droid-fallback"}
+        browsers = {"chromium", "chromium-sandbox", "surf", "suckless-tools", "fonts-droid-fallback",
+                    "gstreamer1.0-plugins-base", "gstreamer1.0-plugins-good", "gstreamer1.0-plugins-bad",
+                    "gstreamer1.0-gl", "gstreamer1.0-libav", "gstreamer1.0-tools"}
         for graphics in (False, True):
             for enabled in (False, True):
                 commands = [
@@ -120,14 +122,23 @@ class DebianBuild(unittest.TestCase):
             accounts = [("etc/passwd", b"root:x:0:0::/root:/bin/sh\n", None),
                         ("etc/group", b"root:x:0:\n", None)]
             programs = [("usr/bin/" + name, b"test", None)
-                        for name in ("chromium", "surf", "xprop", "dmenu")]
+                        for name in ("chromium", "surf", "xprop", "dmenu", "gst-inspect-1.0")]
             programs += [("usr/lib/chromium/" + name, b"test", None)
                          for name in ("chromium", "chrome-sandbox")]
+            plugins = [(f"usr/lib/x86_64-linux-gnu/gstreamer-1.0/libgst{plugin}.so", b"plugin", None)
+                       for plugin in ("matroska", "vpx", "opus", "isomp4", "audioparsers",
+                                      "videoparsersbad", "libav", "opengl")]
+            programs += plugins
             for omitted in programs:
                 archive(source, accounts + [p for p in programs if p != omitted])
                 with self.assertRaisesRegex(ValueError, omitted[0]):
                     build.assemble(source, root / "missing", browsers=True)
                 self.assertFalse((root / "missing").exists())
+            for link in (None, (tarfile.SYMTYPE, "missing.so")):
+                preview = programs[:-1] + [(programs[-1][0], b"", link)]
+                archive(source, accounts + preview)
+                with self.assertRaisesRegex(ValueError, "libgstopengl.so"):
+                    build.assemble(source, root / "missing", browsers=True)
             archive(source, accounts + programs)
             output = root / "result"
             build.main(["--with-browsers", "--rootfs-tar", str(source), "--output", str(output),
@@ -135,6 +146,7 @@ class DebianBuild(unittest.TestCase):
             manifest = json.loads((output / "manifest.json").read_text())
             self.assertIn("debian-desktop-user", manifest["profiles"])
             self.assertIn("suckless-tools", manifest["bootstrap_include"])
+            self.assertIn("gstreamer1.0-gl", manifest["bootstrap_include"])
             self.assertNotIn("gstreamer1.0-alsa", manifest["bootstrap_include"])
             with tarfile.open(output / "overlay.tar") as image:
                 config = json.load(image.extractfile("debian-desktop-user/config.json"))

@@ -146,7 +146,7 @@ Adding `--with-browsers` also installs `gstreamer1.0-alsa`, which provides
 the [ALSA sink](https://gstreamer.freedesktop.org/documentation/alsa/alsasink.html)
 for Surf's WebKitGTK media pipeline. The disk builder caches
 `trixie-amd64-graphics-audio.tar` or
-`trixie-amd64-graphics-browsers-audio.tar` separately. A custom archive
+`trixie-amd64-graphics-browsers-media-audio.tar` separately. A custom archive
 must contain an executable `/usr/bin/aplay` when this option is selected.
 With both options, include the GStreamer plugin `libgstalsa.so` as well.
 
@@ -162,8 +162,9 @@ for QEMU host backends, recording to a WAV file and guest tests.
 
 ### Browsers in Xfce
 
-To include Chromium, Surf, the tools for Surf's URL prompt and a fallback
-font for Japanese text, run this command on the build host.
+To include Chromium, Surf, GStreamer video plugins, the tools for Surf's
+URL prompt and a fallback font for Japanese text, run this command on
+the build host.
 
 ```sh
 ./thirdparty/debian/build.py disk --with-browsers --output out/debian-browsers
@@ -171,11 +172,24 @@ font for Japanese text, run this command on the build host.
 
 Boot `out/debian-browsers/nanami-debian.img` and start the regular desktop
 below. The browser build uses a 4 GiB root by default and caches
-`trixie-amd64-graphics-browsers.tar` separately from the standard archive.
+`trixie-amd64-graphics-browsers-media.tar` separately from the standard archive.
 Use the same flag with `--offline` to reuse that cache. A custom
 `--rootfs-tar` needs the browser packages and their dependencies already
 installed. Leave UID and GID 1000 available for the
 [regular account](#build-a-disk).
+
+The WebKitGTK media pipeline uses GStreamer. The browser archive includes
+the OpenGL plugin for video presentation, WebM and MP4 demuxers,
+parsers and decoders. The GL library alone lacks the GL elements. Video
+decoding and GPU presentation are separate capabilities. For sound
+add `--with-audio`. To check an installed guest, run this in Xfce.
+
+```sh
+for element in glupload glcolorconvert matroskademux vp9dec opusdec qtdemux h264parse avdec_h264 avdec_aac
+do
+    gst-inspect-1.0 --exists "$element" || echo "missing $element"
+done
+```
 
 Older browser archives can display a box for every Japanese character.
 Run `fc-list :lang=ja` in Xfce to check for a matching font. If the list
@@ -190,7 +204,9 @@ Debian console, install the packages and exit before launching Xfce.
 
 ```sh
 apt-get update
-apt-get install --no-install-recommends chromium chromium-sandbox surf suckless-tools x11-utils fonts-droid-fallback
+apt-get install --no-install-recommends chromium chromium-sandbox surf suckless-tools x11-utils fonts-droid-fallback \
+    gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
+    gstreamer1.0-libav gstreamer1.0-gl gstreamer1.0-tools
 exit
 ```
 

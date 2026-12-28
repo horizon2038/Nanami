@@ -74,13 +74,15 @@ class RecipeTest(unittest.TestCase):
         self.cache.mkdir()
         original = self.cache / "trixie-amd64-graphics.tar"
         original.write_bytes(b"keep")
+        legacy = self.cache / "trixie-amd64-graphics-browsers.tar"
+        legacy.write_bytes(b"without GStreamer GL")
         options = [*self.options, "--with-browsers"]
         self.assertEqual(build.arguments(self.options).rootfs_tar, original)
         fresh = build.arguments(options)
         self.assertTrue(fresh.bootstrap)
         self.assertEqual(fresh.size_mib, 4096)
         self.assertEqual(build.arguments([*options, "--size-mib", "5100"]).size_mib, 5100)
-        self.assertEqual(fresh.rootfs_tar, self.cache / "trixie-amd64-graphics-browsers.tar")
+        self.assertEqual(fresh.rootfs_tar, self.cache / "trixie-amd64-graphics-browsers-media.tar")
         with mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
             build.arguments([*options, "--offline"])
         fresh.rootfs_tar.touch()
@@ -88,6 +90,10 @@ class RecipeTest(unittest.TestCase):
         self.assertEqual(cached.rootfs_tar, fresh.rootfs_tar)
         self.assertFalse(cached.bootstrap)
         self.assertEqual(original.read_bytes(), b"keep")
+        self.assertEqual(legacy.read_bytes(), b"without GStreamer GL")
+        manual = ["--with-browsers", "--cache-dir", str(self.cache), "--print-bootstrap-command"]
+        self.assertEqual(build.arguments(manual).rootfs_tar, self.cache / "trixie-amd64-browsers-media.tar")
+        self.assertEqual(build.arguments([*manual, "--with-graphics"]).rootfs_tar, fresh.rootfs_tar)
         self.assertEqual(build.arguments([*options, "--rootfs-tar", str(original)]).rootfs_tar, original)
 
     def test_disk_leaves_server_dependencies_to_cargo(self):

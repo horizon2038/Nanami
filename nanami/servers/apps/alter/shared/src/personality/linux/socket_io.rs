@@ -186,7 +186,7 @@ pub(super) fn sys_recvfrom(
     let store = |runtime: &Runtime, bytes: &[u8]| {
         super::copyout_owned(runtime, pid, buffer, bytes)
     };
-    socket_recv_payload(runtime, pid, fd, file, len, address, address_len, store)
+    socket_recv_payload(runtime, pid, fd, file, len, flags, address, address_len, store)
 }
 
 pub(super) fn socket_recv_payload(
@@ -195,6 +195,7 @@ pub(super) fn socket_recv_payload(
     fd: Word,
     mut file: LinuxFile,
     len: Word,
+    flags: Word,
     address: Word,
     address_len: Word,
     store: impl Fn(&Runtime, &[u8]) -> Result<(), i32>,
@@ -232,7 +233,9 @@ pub(super) fn socket_recv_payload(
             )
         }
         LinuxFileKind::SocketTcp => {
-            return super::tcp_read::receive(runtime, pid, file, len, address, address_len, store);
+            return super::tcp_read::receive(
+                runtime, pid, file, len, address, address_len, flags & super::unix::MSG_PEEK != 0, store,
+            );
         }
         LinuxFileKind::SocketIcmp => {
             if len <= LINUX_IPV4_HEADER_LEN {

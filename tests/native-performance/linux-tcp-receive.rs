@@ -26,6 +26,7 @@ unsafe impl std::alloc::GlobalAlloc for Allocator {
 #[global_allocator]
 static ALLOCATOR: Allocator = Allocator;
 const EAGAIN: i32 = 11;
+const ENOMEM: i32 = 12;
 const EIO: i32 = 5;
 const ENOTCONN: i32 = 107;
 const EFAULT: i32 = 14;
@@ -119,7 +120,7 @@ fn reply(bytes: Vec<u8>, id: Word) {
 }
 fn receive(runtime: &mut Runtime, pid: Word, id: Word, len: usize) -> Vec<u8> {
     let output = std::cell::RefCell::new(Vec::new());
-    let bytes = production::receive(runtime, pid, file(id), len, 0, 0, |_, bytes| {
+    let bytes = production::receive(runtime, pid, file(id), len, 0, 0, false, |_, bytes| {
         output.borrow_mut().extend_from_slice(bytes);
         Ok(())
     })
@@ -151,11 +152,11 @@ fn failed_payload_and_address_output_do_not_consume_buffered_bytes() {
     let (_memory, mut runtime) = runtime();
     reply(b"hello world".to_vec(), 77);
     assert_eq!(
-        production::receive(&mut runtime, 1, file(77), 5, 0, 0, |_, _| Err(EFAULT)),
+        production::receive(&mut runtime, 1, file(77), 5, 0, 0, false, |_, _| Err(EFAULT)),
         Err(EFAULT)
     );
     assert_eq!(
-        production::receive(&mut runtime, 1, file(77), 5, Word::MAX, 0, |_, bytes| {
+        production::receive(&mut runtime, 1, file(77), 5, Word::MAX, 0, false, |_, bytes| {
             assert_eq!(bytes, b"hello");
             Ok(())
         }),
@@ -191,7 +192,7 @@ fn data_precedes_eof_and_an_empty_nonblocking_receive_remains_eagain() {
     assert_eq!(receive(&mut runtime, 1, 77, 3), b"fix");
     assert_eq!(receive(&mut runtime, 1, 77, 3), b"");
     assert_eq!(
-        production::receive(&mut runtime, 1, file(77), 3, 0, 0, |_, _| panic!(
+        production::receive(&mut runtime, 1, file(77), 3, 0, 0, false, |_, _| panic!(
             "empty receive must not copy"
         )),
         Err(EAGAIN)
@@ -209,14 +210,14 @@ fn large_reads_stay_direct_and_bad_native_lengths_or_identities_are_rejected() {
     reply(vec![0xcc; 1], 78);
     for _ in 0..2 {
         assert_eq!(
-            production::receive(&mut runtime, 1, file(77), 5, 0, 0, |_, _| panic!(
+            production::receive(&mut runtime, 1, file(77), 5, 0, 0, false, |_, _| panic!(
                 "invalid native reply must not copy"
             )),
             Err(EIO)
         );
     }
     assert_eq!(
-        production::receive(&mut runtime, 1, file(0), 5, 0, 0, |_, _| panic!(
+        production::receive(&mut runtime, 1, file(0), 5, 0, 0, false, |_, _| panic!(
             "unconnected receive must not copy"
         )),
         Err(ENOTCONN)
@@ -253,4 +254,54 @@ fn read_ahead_allocation_failure_keeps_exact_size_native_receive_available() {
     net::CALLS.with(|calls| assert_eq!(*calls.borrow(), [(77, 5)]));
     reply(b"next".to_vec(), 77);
     assert_eq!(receive(&mut runtime, 1, 77, 5), b"next");
+}
+
+#[test]
+fn peeking_at_a_stream_keeps_the_first_byte_for_the_next_reader() {
+    let (mut memory, mut runtime) = runtime();
+    reply(b"first reply".to_vec(), 77);
+    for len in [1, 3, 64] {
+        let count = len.min(b"first reply".len());
+        assert_eq!(
+            production::receive(&mut runtime, 1, file(77), len, 0, 0, true, |_, data| {
+                assert_eq!(data, &b"first reply"[..count]);
+                Ok(())
+            }),
+            Ok(count)
+        );
+        assert!(runtime.tcp_receive.readable(77));
+        memory.fill(0xcc);
+    }
+    assert_eq!(receive(&mut runtime, 2, 77, 5), b"first");
+    assert_eq!(
+        production::receive(&mut runtime, 1, file(77), 1, 0, 0, true, |_, data| {
+            assert_eq!(data, b" ");
+            Ok(())
+        }),
+        Ok(1)
+    );
+    assert_eq!(receive(&mut runtime, 2, 77, 64), b" reply");
+    net::CALLS.with(|calls| assert_eq!(calls.borrow().len(), 1));
+}
+
+#[test]
+fn even_a_large_peek_needs_retained_storage_before_native_receive() {
+    let (_memory, mut runtime) = runtime();
+    let len = 2 * tcp_receive::READ_AHEAD_BYTES;
+    reply(b"hello".to_vec(), 77);
+    FAIL_READ_AHEAD.with(|flag| flag.set(true));
+    assert_eq!(
+        production::receive(&mut runtime, 1, file(77), len, 0, 0, true, |_, _| Ok(())),
+        Err(ENOMEM)
+    );
+    net::CALLS.with(|calls| assert!(calls.borrow().is_empty()));
+    assert_eq!(
+        production::receive(&mut runtime, 1, file(77), len, 0, 0, true, |_, data| {
+            assert_eq!(data, b"hello");
+            Ok(())
+        }),
+        Ok(5)
+    );
+    assert_eq!(receive(&mut runtime, 2, 77, 64), b"hello");
+    net::CALLS.with(|calls| assert_eq!(*calls.borrow(), [(77, tcp_receive::READ_AHEAD_BYTES)]));
 }

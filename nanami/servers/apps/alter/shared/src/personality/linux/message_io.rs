@@ -115,7 +115,9 @@ pub(super) fn recv(
     flags: Word,
 ) -> Result<Word, i32> {
     let file = ipv4_socket(runtime, pid, fd)?;
-    if flags & !(MSG_DONTWAIT | super::unix::MSG_CMSG_CLOEXEC) != 0 {
+    if flags & !(MSG_DONTWAIT | super::unix::MSG_CMSG_CLOEXEC | super::unix::MSG_PEEK) != 0
+        || flags & super::unix::MSG_PEEK != 0 && !matches!(file.kind, LinuxFileKind::SocketTcp)
+    {
         return Err(EOPNOTSUPP);
     }
     let message = message(runtime, pid, address)?;
@@ -130,6 +132,7 @@ pub(super) fn recv(
         fd,
         file,
         message.bytes,
+        flags,
         message.name,
         name_len_address,
         |runtime, bytes| {

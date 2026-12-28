@@ -1,5 +1,5 @@
 use super::{
-    map_network_error, net, write_sockaddr_result, LinuxFile, Runtime, Word, EAGAIN, EIO, ENOTCONN,
+    map_network_error, net, write_sockaddr_result, LinuxFile, Runtime, Word, EAGAIN, EIO, ENOMEM, ENOTCONN,
     NETWORK_PAYLOAD_OFFSET,
 };
 use crate::state::tcp_receive::READ_AHEAD_BYTES;
@@ -11,6 +11,7 @@ pub(super) fn receive(
     len: Word,
     address: Word,
     address_len: Word,
+    peek: bool,
     store: impl Fn(&Runtime, &[u8]) -> Result<(), i32>,
 ) -> Result<Word, i32> {
     let id = file.posix_fd;
@@ -21,10 +22,15 @@ pub(super) fn receive(
         let capacity = runtime
             .network_shm_size
             .saturating_sub(NETWORK_PAYLOAD_OFFSET);
-        let buffered = len < READ_AHEAD_BYTES
+        let buffered = (peek || len < READ_AHEAD_BYTES)
             && runtime
                 .tcp_receive
                 .prepare(id, capacity.min(READ_AHEAD_BYTES));
+        // Native TCP removes received bytes. A peek must reserve storage
+        // even for large requests and must never use the direct path.
+        if peek && !buffered {
+            return Err(ENOMEM);
+        }
         let max_len = capacity.min(if buffered { READ_AHEAD_BYTES } else { len });
         let (received, connection) = net::net_service_tcp_recv_on_connection(
             runtime.network_port,
@@ -73,6 +79,8 @@ pub(super) fn receive(
         file.peer_ip,
         file.peer_port,
     )?;
-    runtime.tcp_receive.consume(id, received);
+    if !peek {
+        runtime.tcp_receive.consume(id, received);
+    }
     Ok(received)
 }

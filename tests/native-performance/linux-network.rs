@@ -135,10 +135,14 @@ enum LinuxFileKind { SocketUdp, SocketTcp, SocketIcmp }
 struct LinuxFile { kind: LinuxFileKind }
 impl Runtime {
     fn linux_file(&self, _: Word, fd: Word) -> Option<LinuxFile> {
-        (fd == 3).then_some(LinuxFile { kind: LinuxFileKind::SocketUdp })
+        match fd {
+            3 => Some(LinuxFile { kind: LinuxFileKind::SocketUdp }),
+            4 => Some(LinuxFile { kind: LinuxFileKind::SocketTcp }),
+            _ => None,
+        }
     }
 }
-mod unix { pub const MSG_CMSG_CLOEXEC: usize = 0x4000_0000; }
+mod unix { pub const MSG_PEEK: usize = 2; pub const MSG_CMSG_CLOEXEC: usize = 0x4000_0000; }
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/message_io.rs"]
 mod message_io;
 fn read_shm_u32(runtime: &Runtime, offset: Word) -> u32 {
@@ -184,10 +188,11 @@ mod socket_io {
         runtime.sent.push(packet);
         Ok(bytes)
     }
-    pub fn socket_recv_payload(runtime: &mut Runtime, _: Word, _: Word, _: LinuxFile, bytes: Word, _: Word, _: Word,
+    pub fn socket_recv_payload(runtime: &mut Runtime, _: Word, _: Word, _: LinuxFile, bytes: Word, flags: Word, _: Word, _: Word,
         store: impl Fn(&Runtime, &[u8]) -> Result<(), i32>) -> Result<Word, i32> {
         let bytes = bytes.min(runtime.received.len());
         store(runtime, &runtime.received[..bytes])?;
+        if flags & unix::MSG_PEEK == 0 { runtime.received.drain(..bytes); }
         Ok(bytes)
     }
 }
@@ -286,6 +291,28 @@ fn ipv4_message_io_gathers_and_scatters_without_retaining_guest_headers() {
     runtime.received = b"answer".to_vec();
     assert_eq!(message_io::recv(&mut runtime, 1, 3, message.as_mut_ptr() as Word, 0x40), Ok(6));
     assert_eq!(&left, b"an"); assert_eq!(&right, b"swer"); assert_eq!(message[5], 0);
+}
+
+#[test]
+fn tcp_recvmsg_peeks_across_vectors_without_consuming_input() {
+    let (_memory, mut runtime) = setup();
+    let mut left = [0u8; 2];
+    let mut right = [0u8; 3];
+    let iov = [[left.as_mut_ptr() as Word, left.len()], [right.as_mut_ptr() as Word, right.len()]];
+    let mut message = [0usize; 7];
+    message[2] = iov.as_ptr() as Word;
+    message[3] = iov.len();
+    let header = message.as_mut_ptr() as Word;
+    runtime.received = b"HTTP/1".to_vec();
+    assert_eq!(message_io::recv(&mut runtime, 1, 3, header, unix::MSG_PEEK), Err(EOPNOTSUPP));
+    for flags in [unix::MSG_PEEK | 0x40, unix::MSG_PEEK, 0] {
+        left.fill(0);
+        right.fill(0);
+        assert_eq!(message_io::recv(&mut runtime, 1, 4, header, flags), Ok(5));
+        assert_eq!(&left, b"HT");
+        assert_eq!(&right, b"TP/");
+    }
+    assert_eq!(runtime.received, b"1");
 }
 
 #[test]

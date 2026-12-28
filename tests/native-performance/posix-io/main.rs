@@ -168,6 +168,23 @@ pub fn call_port(
     offset: Word,
     words: Word,
 ) -> Result<(Word, Word, Word), RequestError> {
+    if code == vfs::VFS_REQUEST_CONTROL && fd == vfs::VFS_CONTROL_FEATURES {
+        assert_eq!((words, buffer, len, offset), (2, 0, 0, 0));
+        return Ok((OS_RESPONSE_OK, vfs::VFS_FEATURE_APPEND, 0));
+    }
+    if matches!(code, vfs::VFS_REQUEST_APPEND | vfs::VFS_REQUEST_APPEND_DELEGATED) {
+        assert_eq!((words, buffer), (5, 0));
+        let (delegate, source) = if code == vfs::VFS_REQUEST_APPEND_DELEGATED {
+            (offset >> vfs::VFS_DELEGATE_ID_SHIFT, offset & vfs::VFS_DELEGATE_VALUE_MASK)
+        } else {
+            (0, offset)
+        };
+        let start = BACKEND.with_borrow(|b| b.size);
+        let bytes = record(Call { code, handle: fd, buffer: source, len, offset: start, delegate })?;
+        let end = start + bytes;
+        BACKEND.with_borrow_mut(|b| b.size = end);
+        return Ok((OS_RESPONSE_OK, bytes, end));
+    }
     if matches!(code, vfs::VFS_REQUEST_FILE_SYNC_NOTIFY | vfs::VFS_REQUEST_FILE_SYNC_SUBMIT
         | vfs::VFS_REQUEST_FILE_SYNC_COLLECT
         | vfs::VFS_REQUEST_FILE_READ_NOTIFY | vfs::VFS_REQUEST_FILE_READ_SUBMIT

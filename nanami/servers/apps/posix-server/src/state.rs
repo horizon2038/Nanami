@@ -154,6 +154,7 @@ pub(crate) enum FdKind {
 pub(crate) struct Runtime {
     pub(crate) vfs_port: Word,
     pub(crate) vfs_provider_pid: Word,
+    pub(crate) vfs_features: Word,
     pub(crate) vfs_shm: Word,
     pub(crate) vfs_shm_size: Word,
     // Keep the larger backing FD tables off the native service's stack.

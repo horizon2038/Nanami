@@ -447,6 +447,53 @@ fn granted_versions_remain_fresh_and_frozen_close_revokes_read_authority() {
 }
 
 #[test]
+fn append_selects_the_current_inode_size_even_if_the_handle_is_stale() {
+    let input: Vec<u8> = (0..64).collect();
+    let mut runtime = runtime(&input);
+    runtime.handles[0].size = 200;
+    runtime.snapshot_bytes = Some(vec![0; 7]);
+    let mut call = request(1, 5, 9);
+    call.code = vfs::VFS_REQUEST_APPEND_DELEGATED;
+    call.arg1 = 0;
+    assert_eq!(file_io::handle_write_delegated(call, &mut runtime), (OS_RESPONSE_OK, 9, 16));
+    assert_eq!(runtime.handles[0].size, 16);
+    assert_eq!((runtime.inode_reads, runtime.writes), (1, 1));
+
+    runtime.snapshot_bytes = Some(vec![0; 320]);
+    runtime.session = Some(ClientSession { active: true, pid: 10,
+        shm_local: input.as_ptr() as Word, shm_size: input.len() });
+    call.code = vfs::VFS_REQUEST_APPEND;
+    call.arg3 = 14;
+    assert_eq!(file_io::handle_write_file(call, &mut runtime), (OS_RESPONSE_OK, 9, 329));
+    assert_eq!((runtime.inode_reads, runtime.writes, runtime.handles[0].size), (2, 2, 329));
+    assert_eq!(runtime.written, input[5..23]);
+}
+
+#[test]
+fn append_rejects_bad_input_before_io_and_keeps_the_old_size_on_error() {
+    let input = [0; 16];
+    let mut runtime = runtime(&input);
+    let mut call = request(1, 0, 8);
+    call.code = vfs::VFS_REQUEST_APPEND_DELEGATED;
+    assert_eq!(file_io::handle_write_delegated(call, &mut runtime).0, OS_RESPONSE_INVALID_ARGUMENT);
+    call.arg1 = 0;
+    call.arg2 = 17;
+    assert_eq!(file_io::handle_write_delegated(call, &mut runtime).0, OS_RESPONSE_INVALID_ARGUMENT);
+    call.arg2 = 8;
+    runtime.delegated_sessions[0].owner_pid += 1;
+    assert_eq!(file_io::handle_write_delegated(call, &mut runtime).0, OS_RESPONSE_INVALID_ARGUMENT);
+    runtime.delegated_sessions[0].owner_pid -= 1;
+    runtime.handles[0].owner_pid += 1;
+    assert_eq!(file_io::handle_write_delegated(call, &mut runtime).0, OS_RESPONSE_INVALID_DESCRIPTOR);
+    runtime.handles[0].owner_pid -= 1;
+    assert_eq!((runtime.inode_reads, runtime.writes), (0, 0));
+    runtime.handles[0].size = 42;
+    runtime.error = Some(99);
+    assert_eq!(file_io::handle_write_delegated(call, &mut runtime), (99, 0, 0));
+    assert_eq!((runtime.handles[0].size, runtime.writes), (42, 1));
+}
+
+#[test]
 fn delegated_write_reads_peer_buffer_and_updates_owner_handle() {
     let input: Vec<u8> = (0..64).collect();
     let mut runtime = runtime(&input);

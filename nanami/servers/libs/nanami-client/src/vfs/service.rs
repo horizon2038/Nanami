@@ -75,6 +75,18 @@ pub fn vfs_file_read_collect(
     }
 }
 
+/// Discover optional requests before any write. An older provider can
+/// reject this query without making the status of a write ambiguous.
+pub fn vfs_features(service_port: CapabilityDescriptor) -> Result<Word, RequestError> {
+    let (status, features, _) = call_port(
+        service_port, VFS_REQUEST_CONTROL, super::VFS_CONTROL_FEATURES, 0, 0, 0, 2,
+    )?;
+    if status != OS_RESPONSE_OK {
+        return Err(RequestError::Status(status));
+    }
+    Ok(features)
+}
+
 pub fn vfs_attach_shared_memory(
     service_port: CapabilityDescriptor,
     size_bytes: Word,
@@ -260,6 +272,39 @@ pub fn vfs_read_versioned(
     Ok((bytes, verified))
 }
 
+fn delegated_input(delegate_id: Word, input_offset: Word) -> Result<Word, RequestError> {
+    if delegate_id == 0
+        || delegate_id > VFS_DELEGATE_VALUE_MASK
+        || input_offset > VFS_DELEGATE_VALUE_MASK
+    {
+        return Err(RequestError::InvalidArgument);
+    }
+    Ok((delegate_id << VFS_DELEGATE_ID_SHIFT) | input_offset)
+}
+
+/// Select EOF and append in one filesystem request. The returned end
+/// belongs to this write even if another description appends immediately.
+pub fn vfs_append(
+    service_port: CapabilityDescriptor,
+    handle: Word,
+    len: Word,
+    input_offset: Word,
+    delegate_id: Option<Word>,
+) -> Result<(Word, Word), RequestError> {
+    let (code, source) = match delegate_id {
+        Some(id) => (super::VFS_REQUEST_APPEND_DELEGATED, delegated_input(id, input_offset)?),
+        None => (super::VFS_REQUEST_APPEND, input_offset),
+    };
+    let (status, bytes, end) = call_port(service_port, code, handle, 0, len, source, 5)?;
+    if status != OS_RESPONSE_OK {
+        return Err(RequestError::Status(status));
+    }
+    if bytes > len || end < bytes || end > VFS_STAT_SIZE_MASK {
+        return Err(RequestError::Protocol);
+    }
+    Ok((bytes, end))
+}
+
 /// The owner keeps the file handle; the delegated peer supplies the data buffer.
 pub fn vfs_write_delegated(
     service_port: CapabilityDescriptor,
@@ -269,13 +314,7 @@ pub fn vfs_write_delegated(
     delegate_id: Word,
     input_offset: Word,
 ) -> Result<Word, RequestError> {
-    if delegate_id == 0
-        || delegate_id > VFS_DELEGATE_VALUE_MASK
-        || input_offset > VFS_DELEGATE_VALUE_MASK
-    {
-        return Err(RequestError::InvalidArgument);
-    }
-    let source = (delegate_id << VFS_DELEGATE_ID_SHIFT) | input_offset;
+    let source = delegated_input(delegate_id, input_offset)?;
     let (status, bytes, _) = call_port(
         service_port,
         VFS_REQUEST_WRITE_DELEGATED,

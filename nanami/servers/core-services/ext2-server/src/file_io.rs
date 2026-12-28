@@ -323,6 +323,11 @@ fn handle_write_from(
     if (file.mode & EXT2_S_IFMT) != EXT2_S_IFREG {
         return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
     }
+    let append = matches!(request.code, nanami_client::vfs::VFS_REQUEST_APPEND
+        | nanami_client::vfs::VFS_REQUEST_APPEND_DELEGATED);
+    if append && request.arg1 != 0 {
+        return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+    }
     let len = request.arg2 as usize;
     if input_offset
         .checked_add(len)
@@ -334,12 +339,15 @@ fn handle_write_from(
     let Ok(mut inode) = read_inode(runtime, file.inode) else {
         return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
     };
+    // Only the inode reflects appends and truncations via other handles.
+    // Select the position in this dispatch, immediately before writing.
+    let offset = if append { inode.size as usize } else { request.arg1 as usize };
     match write_file(
         runtime,
         session,
         &mut inode,
         file.inode,
-        request.arg1 as usize,
+        offset,
         len,
         input_offset,
     ) {
@@ -348,7 +356,8 @@ fn handle_write_from(
             if bytes != 0 {
                 super::watch::file_event(runtime, handle, nanami_client::vfs::watch::MODIFY);
             }
-            (nanami_runtime::OS_RESPONSE_OK, bytes as Word, 0)
+            let end = if append { inode.size as Word } else { 0 };
+            (nanami_runtime::OS_RESPONSE_OK, bytes as Word, end)
         }
         Err(status) => (status, 0, 0),
     }

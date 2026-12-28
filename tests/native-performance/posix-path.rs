@@ -66,6 +66,7 @@ fn overlong_and_invalid_inputs_do_not_escape_the_forwarding_buffers() {
     let runtime = state::Runtime {
         vfs_port: 0,
         vfs_provider_pid: 0,
+        vfs_features: 0,
         vfs_shm: memory.as_mut_ptr() as Word,
         vfs_shm_size: memory.len(),
         sessions: Vec::new(),
@@ -103,6 +104,7 @@ fn client_shared_memory_bounds_are_checked_before_reading_a_path() {
     let runtime = state::Runtime {
         vfs_port: 0,
         vfs_provider_pid: 0,
+        vfs_features: 0,
         vfs_shm: 0,
         vfs_shm_size: 0,
         sessions: vec![session],

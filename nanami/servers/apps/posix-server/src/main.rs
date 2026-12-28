@@ -55,6 +55,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
     let mut runtime = Runtime {
         vfs_port,
         vfs_provider_pid,
+        vfs_features: nanami_client::vfs::vfs_features(vfs_port).unwrap_or(0),
         vfs_shm,
         vfs_shm_size,
         sessions: alloc::vec![Session::EMPTY; MAX_SESSIONS],

@@ -326,6 +326,7 @@ fn runtime() -> Runtime {
     let mut runtime = Runtime {
         vfs_port: 23,
         vfs_provider_pid: 42,
+        vfs_features: vfs::VFS_FEATURE_APPEND,
         vfs_shm: 0,
         vfs_shm_size: 0,
         sessions: vec![Session::EMPTY; MAX_SESSIONS],
@@ -569,19 +570,83 @@ fn duplicated_regular_files_at_standard_fd_numbers_keep_positioned_io_semantics(
 }
 
 #[test]
+fn provider_without_append_gets_stat_and_write_without_attempting_append() {
+    let mut runtime = runtime();
+    runtime.vfs_features = 0;
+    runtime.open_files[0].status_flags = POSIX_O_APPEND;
+    BACKEND.with_borrow_mut(|b| b.size = 1000);
+    assert_eq!(io::handle_write_direct(&mut runtime, request(POSIX_REQUEST_WRITE_DIRECT, 3, 11, 20)),
+        (OS_RESPONSE_OK, 20, 0));
+    assert_eq!(runtime.open_files[0].offset, 1020);
+    BACKEND.with_borrow(|b| {
+        assert_eq!((b.stats, b.calls.len()), (1, 1));
+        assert_eq!(b.calls[0], Call { code: vfs::VFS_REQUEST_WRITE_DELEGATED, handle: 9,
+            offset: 1000, len: 20, delegate: 5, buffer: 11 });
+    });
+}
+
+#[test]
 fn append_uses_current_size_including_positioned_writes() {
     let mut runtime = runtime();
     runtime.open_files[0].status_flags = POSIX_O_APPEND;
     BACKEND.with(|backend| backend.borrow_mut().size = 1000);
-    io::handle_write_direct(&mut runtime, request(POSIX_REQUEST_WRITE_DIRECT, 3, 0, 20));
+    assert_eq!(io::handle_write_direct(&mut runtime, request(POSIX_REQUEST_WRITE_DIRECT, 3, 11, 20)),
+        (OS_RESPONSE_OK, 20, 0));
     assert_eq!(runtime.open_files[0].offset, 1020);
-    io::handle_write_direct(&mut runtime, request(POSIX_REQUEST_PWRITE_DIRECT, 4, 0, 20));
+    assert_eq!(io::handle_write_direct(&mut runtime, request(POSIX_REQUEST_PWRITE_DIRECT, 4, 13, 20)),
+        (OS_RESPONSE_OK, 20, 0));
     assert_eq!(runtime.open_files[0].offset, 1020);
     BACKEND.with(|backend| {
         let backend = backend.borrow();
-        assert_eq!(backend.stats, 2);
-        assert!(backend.calls.iter().all(|c| c.offset == 1000));
+        assert_eq!((backend.stats, backend.calls.len(), backend.size), (0, 2, 1040));
+        assert!(backend.calls.iter().all(|c| c.code == vfs::VFS_REQUEST_APPEND_DELEGATED
+            && c.handle == 9 && c.delegate == 5));
+        assert_eq!((backend.calls[0].offset, backend.calls[0].buffer), (1000, 11));
+        assert_eq!((backend.calls[1].offset, backend.calls[1].buffer), (1020, 13));
     });
+}
+
+#[test]
+fn copied_append_uses_actual_short_count_for_the_shared_position_and_flushes() {
+    let mut runtime = runtime();
+    let input: Vec<u8> = (0..32).collect();
+    let mut scratch = [0xcc; VFS_IO_OFFSET + 12];
+    runtime.sessions[0].shm_local = input.as_ptr() as Word;
+    runtime.sessions[0].shm_size = input.len();
+    runtime.vfs_shm = scratch.as_mut_ptr() as Word;
+    runtime.vfs_shm_size = scratch.len();
+    runtime.open_files[0].status_flags = POSIX_O_APPEND | POSIX_O_SYNC;
+    BACKEND.with_borrow_mut(|b| { b.size = 7; b.result = Some(Ok(5)); });
+    assert_eq!(io::handle_write(&mut runtime, request(POSIX_REQUEST_WRITE, 3, 4, 18)),
+        (OS_RESPONSE_OK, 5, 0));
+    assert_eq!(&scratch[VFS_IO_OFFSET..], &input[4..16]);
+    assert_eq!(runtime.open_files[0].offset, 12);
+    BACKEND.with_borrow(|b| {
+        assert_eq!((b.stats, b.calls.len()), (0, 2));
+        assert_eq!(b.calls[0], Call { code: vfs::VFS_REQUEST_APPEND, handle: 9, offset: 7, len: 12,
+            delegate: 0, buffer: VFS_IO_OFFSET });
+        assert_eq!(b.calls[1].code, vfs::VFS_REQUEST_FSYNC);
+    });
+}
+
+#[test]
+fn failed_append_does_not_replay_or_move_the_cursor() {
+    for sync in [false, true] {
+        let mut runtime = runtime();
+        runtime.open_files[0].status_flags = POSIX_O_APPEND | POSIX_O_SYNC;
+        BACKEND.with_borrow_mut(|b| {
+            if sync { b.sync_error = Some(RequestError::Transport); }
+            else { b.result = Some(Err(RequestError::Transport)); }
+        });
+        assert_eq!(io::handle_write_direct(&mut runtime, request(POSIX_REQUEST_WRITE_DIRECT, 4, 0, 20)),
+            (OS_RESPONSE_FATAL, 0, 0));
+        assert_eq!(runtime.open_files[0].offset, 123);
+        BACKEND.with_borrow(|b| {
+            assert_eq!((b.stats, b.calls.len()), (0, 1 + usize::from(sync)));
+            assert_eq!(b.calls[0].code, vfs::VFS_REQUEST_APPEND_DELEGATED);
+            if sync { assert_eq!(b.calls[1].code, vfs::VFS_REQUEST_FSYNC); }
+        });
+    }
 }
 
 #[test]

@@ -242,16 +242,6 @@ fn handle_write_with_mode(
         request.code,
         POSIX_REQUEST_PWRITE | POSIX_REQUEST_PWRITE_DIRECT
     );
-    let file_offset = if entry.kind == FdKind::Regular && entry.status_flags & POSIX_O_APPEND != 0 {
-        match nanami_client::vfs::vfs_fstat(runtime.vfs_port, entry.vfs_handle) {
-            Ok((_, size, _)) => size,
-            Err(error) => return (map_request_error_to_status(error), 0, 0),
-        }
-    } else if positioned {
-        request.arg3
-    } else {
-        entry.offset
-    };
     match entry.kind {
         FdKind::DevNull => (nanami_runtime::OS_RESPONSE_OK, len as Word, 0),
         FdKind::Regular => {
@@ -263,15 +253,8 @@ fn handle_write_with_mode(
             if chunk == 0 {
                 return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
             }
-            let write = if direct {
-                nanami_client::vfs::vfs_write_delegated(
-                    runtime.vfs_port,
-                    entry.vfs_handle,
-                    file_offset,
-                    chunk,
-                    runtime.sessions[index].direct_vfs_delegate,
-                    input_offset,
-                )
+            let source = if direct {
+                input_offset
             } else {
                 unsafe {
                     ptr::copy_nonoverlapping(
@@ -280,23 +263,43 @@ fn handle_write_with_mode(
                         chunk,
                     );
                 }
-                nanami_client::vfs::vfs_write(
-                    runtime.vfs_port,
-                    entry.vfs_handle,
-                    file_offset,
-                    chunk,
-                    VFS_IO_OFFSET,
-                )
+                VFS_IO_OFFSET
+            };
+            let port = runtime.vfs_port;
+            let handle = entry.vfs_handle;
+            let delegate = direct.then_some(runtime.sessions[index].direct_vfs_delegate);
+            let append = entry.status_flags & POSIX_O_APPEND != 0;
+            let write = if append && runtime.vfs_features & nanami_client::vfs::VFS_FEATURE_APPEND != 0 {
+                // Linux also applies O_APPEND to pwrite, but only write
+                // advances the shared file description's offset.
+                nanami_client::vfs::vfs_append(port, handle, chunk, source, delegate)
+            } else {
+                let offset = if append {
+                    // Compatibility with providers predating APPEND.
+                    // This route must be selected before sending a write.
+                    match nanami_client::vfs::vfs_fstat(port, handle) {
+                        Ok((_, size, _)) => size,
+                        Err(error) => return (map_request_error_to_status(error), 0, 0),
+                    }
+                } else if positioned {
+                    request.arg3
+                } else {
+                    entry.offset
+                };
+                match delegate {
+                    Some(id) => nanami_client::vfs::vfs_write_delegated(port, handle, offset, chunk, id, source),
+                    None => nanami_client::vfs::vfs_write(port, handle, offset, chunk, source),
+                }.map(|bytes| (bytes, offset.saturating_add(bytes)))
             };
             match write {
-                Ok(bytes) => {
+                Ok((bytes, end)) => {
                     if entry.status_flags & POSIX_O_SYNC != 0 {
                         if let Err(error) = nanami_client::vfs::vfs_fsync(runtime.vfs_port, entry.vfs_handle) {
                             return (map_request_error_to_status(error), 0, 0);
                         }
                     }
                     if !positioned {
-                        runtime.open_files[open_index].offset = file_offset.saturating_add(bytes);
+                        runtime.open_files[open_index].offset = end;
                     }
                     (nanami_runtime::OS_RESPONSE_OK, bytes, 0)
                 }

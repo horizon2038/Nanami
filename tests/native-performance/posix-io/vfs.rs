@@ -15,9 +15,35 @@ mod sync;
 pub use sync::{vfs_sync_range, vfs_file_sync_notify, vfs_file_sync_submit, vfs_file_sync_collect};
 #[path = "../../../nanami/servers/libs/nanami-client/src/vfs/service.rs"]
 mod service;
+pub use service::vfs_append;
 pub use service::{vfs_close, vfs_file_read_collect, vfs_file_read_notify, vfs_file_read_submit};
 pub use service::{vfs_fstat_granted, vfs_pread_granted, vfs_read_versioned_granted};
 pub use service::{vfs_read_cursor, vfs_read_cursor_granted, vfs_seek_cursor, vfs_seek_cursor_granted};
+
+#[test]
+fn features_query_returns_the_advertised_operations() {
+    assert_eq!(service::vfs_features(8), Ok(VFS_FEATURE_APPEND));
+}
+
+#[test]
+fn append_rejects_invalid_delegates_and_malformed_counts_without_retry() {
+    reset();
+    for (id, source) in [(0, 0), (VFS_DELEGATE_VALUE_MASK + 1, 0), (1, VFS_DELEGATE_VALUE_MASK + 1)] {
+        assert_eq!(vfs_append(7, 1, 4, source, Some(id)), Err(RequestError::InvalidArgument));
+    }
+    BACKEND.with_borrow_mut(|b| {
+        assert!(b.calls.is_empty());
+        b.result = Some(Ok(5));
+    });
+    assert_eq!(vfs_append(7, 1, 4, 0, None), Err(RequestError::Protocol));
+    BACKEND.with_borrow_mut(|b| {
+        assert_eq!(b.calls.len(), 1);
+        b.result = None;
+        b.size = VFS_STAT_SIZE_MASK;
+    });
+    assert_eq!(vfs_append(7, 1, 1, 0, None), Err(RequestError::Protocol));
+    BACKEND.with_borrow(|b| assert_eq!(b.calls.len(), 2));
+}
 
 #[test]
 fn socket_creation_transmits_the_node_type_as_the_fourth_word() {

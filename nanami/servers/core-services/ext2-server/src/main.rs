@@ -572,8 +572,10 @@ fn handle_request(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, 
         nanami_client::vfs::VFS_REQUEST_FSTATFS => handle_fstatfs(request, runtime),
         nanami_client::vfs::VFS_REQUEST_CREATE => handle_create(request, runtime, false),
         nanami_client::vfs::VFS_REQUEST_MKDIR => handle_create(request, runtime, true),
-        nanami_client::vfs::VFS_REQUEST_WRITE => handle_write_file(request, runtime),
-        nanami_client::vfs::VFS_REQUEST_WRITE_DELEGATED => handle_write_delegated(request, runtime),
+        nanami_client::vfs::VFS_REQUEST_WRITE | nanami_client::vfs::VFS_REQUEST_APPEND =>
+            handle_write_file(request, runtime),
+        nanami_client::vfs::VFS_REQUEST_WRITE_DELEGATED | nanami_client::vfs::VFS_REQUEST_APPEND_DELEGATED =>
+            handle_write_delegated(request, runtime),
         nanami_client::vfs::VFS_REQUEST_REMOVE => handle_remove(request, runtime),
         nanami_client::vfs::VFS_REQUEST_LINK => handle_link(request, runtime),
         nanami_client::vfs::VFS_REQUEST_RENAME => handle_rename(request, runtime),
@@ -585,6 +587,8 @@ fn handle_request(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, 
 
 fn handle_control(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, Word, Word) {
     match request.arg0 {
+        nanami_client::vfs::VFS_CONTROL_FEATURES =>
+            (nanami_runtime::OS_RESPONSE_OK, nanami_client::vfs::VFS_FEATURE_APPEND, 0),
         nanami_client::vfs::VFS_CONTROL_STORAGE_STATUS => writeback::handle_status(request, runtime),
         nanami_client::vfs::VFS_CONTROL_ATTACH_SHARED_MEMORY => {
             let size = if request.arg1 == 0 {

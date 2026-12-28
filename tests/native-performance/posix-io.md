@@ -41,13 +41,26 @@ can be transferred instead of the conventional scratch capacity of 64 KiB − 51
   then validates the buffer range with checked arithmetic.
 - Conventional clients still use the existing requests and copy path. Alter
   chooses that path when direct-buffer attachment is unavailable. Rebuild Alter,
-  POSIX, ext2 and the SDK together: successful attachment to an older service
-  does not negotiate support for the newly added write request codes.
-- A failed write is never retried through the other route: storage may already
-  have committed part of it. Errors do not advance POSIX's shared offset.
-- Positioned I/O leaves the shared offset untouched. Existing append behavior,
-  including Linux-style append with pwrite, is preserved. The append fstat IPC
-  remains; this change does not add cross-client atomic-append guarantees.
+  POSIX, ext2 and the SDK together when upgrading from versions that
+  predate direct writes. Attaching a buffer only confirms buffer access.
+- Storage may already have committed part of a failed write. POSIX leaves
+  the shared offset unchanged on error and never retries on another route.
+- POSIX queries the provider's optional operations at startup. When
+  `VFS_FEATURE_APPEND` is available, `O_APPEND` uses `VFS_REQUEST_APPEND`
+  or `VFS_REQUEST_APPEND_DELEGATED`. Both keep the buffer layout of the
+  corresponding write. The offset argument must be zero. ext2 uses its
+  current inode size, including changes through other handles, and
+  writes in the same dispatch. The two reply words give the byte count
+  and the end position of that write. POSIX can update the shared offset
+  without issuing a separate stat.
+- Linux also appends on `pwrite`, which leaves the shared offset untouched.
+  Synchronous writes retain the file barrier. All routes preserve the
+  existing write chunk limits. The server selects EOF separately for
+  each chunk of a larger guest write.
+- With an older provider, POSIX chooses the existing stat and write
+  sequence before attempting any transfer. This retains the race with
+  other writers between those operations. Neither path retries a write
+  after a transport error, a malformed reply or a failed barrier.
 - Read/write success updates only the offset field. Read-only path/environment/
   cwd operations borrow the session instead of explicitly copying it. These
   source-level copy removals are not a separate measured speedup claim.

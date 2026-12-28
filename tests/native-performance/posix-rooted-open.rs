@@ -162,6 +162,7 @@ impl Fixture {
             descriptor: 7, kind: VFS_FILE_TYPE_REGULAR, path: b"/lib/file".to_vec(), reply_bytes: None,
         });
         let mut runtime = Box::new(Runtime {
+            vfs_features: 0,
             vfs_port: 1, vfs_provider_pid: 42, vfs_shm: backend.as_mut_ptr() as Word, vfs_shm_size: backend.len(),
             sessions: vec![Session::EMPTY; MAX_SESSIONS], open_files: vec![OpenFile::EMPTY; 4],
             next_posix_pid: 100, cached_owner_pid: 0, cached_session_index: INVALID_SESSION_INDEX,

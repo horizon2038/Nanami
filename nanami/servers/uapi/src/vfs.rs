@@ -21,6 +21,10 @@ pub const VFS_REQUEST_OPEN_COMPOUND: Word = 0x910d;
 pub const VFS_REQUEST_READ_DELEGATED: Word = 0x910e;
 pub const VFS_REQUEST_LINK: Word = 0x910f;
 pub const VFS_REQUEST_WRITE_DELEGATED: Word = 0x9110;
+/// Like WRITE and WRITE_DELEGATED, with arg1 reserved (zero). The
+/// filesystem chooses EOF and replies with the count and new end offset.
+pub const VFS_REQUEST_APPEND: Word = 0x913d;
+pub const VFS_REQUEST_APPEND_DELEGATED: Word = 0x913e;
 pub const VFS_REQUEST_FSYNC: Word = 0x9111;
 pub const VFS_REQUEST_SYNC: Word = 0x9112;
 pub const VFS_REQUEST_FTRUNCATE: Word = 0x9113;
@@ -468,6 +472,9 @@ pub const VFS_CONTROL_ATTACH_DELEGATED_SHARED_MEMORY: Word = 2;
 /// Read-only snapshot in the caller's attached shared memory, at offset zero.
 /// Reply detail0 is the StorageStatus size. Does not retry failed writes.
 pub const VFS_CONTROL_STORAGE_STATUS: Word = 3;
+/// Read-only query. The first reply word after status contains optional operations.
+pub const VFS_CONTROL_FEATURES: Word = 4;
+pub const VFS_FEATURE_APPEND: Word = 1;
 
 pub const VFS_STORAGE_FROZEN: Word = 1 << 0;
 pub const VFS_STORAGE_WRITEBACK_FAILED: Word = 1 << 1;

@@ -268,6 +268,7 @@ pub(super) fn sys_ioctl(
     }
     match file.kind {
         LinuxFileKind::Inotify => return super::inotify::ioctl(runtime, pid, file, request, argument),
+        LinuxFileKind::Audio => return super::alsa::ioctl(runtime, pid, file, request, argument),
         LinuxFileKind::PtyMaster | LinuxFileKind::PtySlave => {
             return super::pty::ioctl(runtime, pid, file, request, argument)
         }

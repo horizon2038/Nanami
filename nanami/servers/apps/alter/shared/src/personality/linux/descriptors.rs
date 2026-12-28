@@ -131,6 +131,7 @@ pub(super) fn sys_lseek(
     if matches!(
         file.kind,
         LinuxFileKind::EventFd
+            | LinuxFileKind::Audio
             | LinuxFileKind::Inotify
             | LinuxFileKind::PidFd
             | LinuxFileKind::TimerFd
@@ -255,6 +256,9 @@ pub(super) fn sys_fcntl(
         }
         LINUX_F_GETFL => {
             let file = runtime.linux_file(pid, fd).ok_or(EBADF)?;
+            if file.kind == LinuxFileKind::Audio {
+                return super::alsa::flags(runtime, file, None);
+            }
             if super::pty::is_pty(file) {
                 return super::pty::flags(runtime, file, None);
             }
@@ -321,6 +325,9 @@ pub(super) fn sys_fcntl(
         }
         LINUX_F_SETFL => {
             let mut file = runtime.linux_file(pid, fd).ok_or(EBADF)?;
+            if file.kind == LinuxFileKind::Audio {
+                return super::alsa::flags(runtime, file, Some(argument)).map(|_| 0);
+            }
             if super::pty::is_pty(file) {
                 super::pty::flags(runtime, file, Some(argument))?;
                 return Ok(0);
@@ -401,6 +408,7 @@ pub(super) fn linux_file_kind_name(kind: LinuxFileKind) -> &'static str {
         LinuxFileKind::VirtualFile => "virtual-file",
         LinuxFileKind::EvdevKeyboard => "evdev-keyboard",
         LinuxFileKind::EvdevMouse => "evdev-mouse",
+        LinuxFileKind::Audio => "alsa",
         LinuxFileKind::Framebuffer => "framebuffer",
         LinuxFileKind::DmaBuf => "dma-buf",
         LinuxFileKind::DrmSync => "drm-syncobj",
@@ -446,6 +454,7 @@ pub(super) fn duplicate_linux_file(
         | LinuxFileKind::VirtualFile
         | LinuxFileKind::EvdevKeyboard
         | LinuxFileKind::EvdevMouse
+        | LinuxFileKind::Audio
         | LinuxFileKind::DrmFence
         | LinuxFileKind::DrmSync
         | LinuxFileKind::DmaBuf
@@ -519,6 +528,7 @@ pub(super) fn release_file_description(runtime: &mut Runtime, file: LinuxFile) {
         LinuxFileKind::DrmFence | LinuxFileKind::DrmSync => super::eventfd::release(runtime, file),
         LinuxFileKind::DmaBuf => super::dma_buf::release(runtime, file),
         LinuxFileKind::Drm => super::drm::release(runtime, file),
+        LinuxFileKind::Audio => super::alsa::release(runtime, file),
         LinuxFileKind::Inotify => super::inotify::release(runtime, file),
         LinuxFileKind::IoUring => super::io_uring::release(runtime, file),
         LinuxFileKind::EventFd

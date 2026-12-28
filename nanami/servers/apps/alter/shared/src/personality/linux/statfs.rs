@@ -114,6 +114,7 @@ pub(super) fn fstatfs(
             LinuxFileKind::MemoryFile
             | LinuxFileKind::Terminal
             | LinuxFileKind::Framebuffer
+            | LinuxFileKind::Audio
             | LinuxFileKind::EvdevKeyboard
             | LinuxFileKind::EvdevMouse => virtual_stats(0x01021994),
             LinuxFileKind::EventFd

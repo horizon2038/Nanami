@@ -37,6 +37,9 @@ impl Runtime {
     }
 }
 struct VirtualNode;
+mod alsa {
+    pub fn node(_: &super::Runtime, _: usize, _: &[u8]) -> Option<super::VirtualNode> { None }
+}
 fn graphics_enabled(_: &Runtime, _: Word) -> bool { false }
 mod graphics_session {
     pub fn render_node(r: &super::Runtime, pid: usize, _: &[u8]) -> Option<super::VirtualNode> {

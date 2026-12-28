@@ -97,6 +97,16 @@ pub enum VirtualNode {
     SysCpuPossible,
     SysCpuPresent,
     SysCpuOffline,
+    DevSnd,
+    DevSndControl,
+    DevSndPlayback,
+    ProcAsound,
+    ProcAsoundCards,
+    ProcAsoundDevices,
+    ProcAsoundPcm,
+    ProcAsoundVersion,
+    ProcAsoundCard,
+    ProcAsoundId,
 }
 
 pub const PROC_ROOT_ENTRIES: Word = 9;
@@ -204,6 +214,16 @@ impl VirtualNode {
             90 => Some(Self::SysCpuPossible),
             91 => Some(Self::SysCpuPresent),
             92 => Some(Self::SysCpuOffline),
+            93 => Some(Self::DevSnd),
+            94 => Some(Self::DevSndControl),
+            95 => Some(Self::DevSndPlayback),
+            96 => Some(Self::ProcAsound),
+            97 => Some(Self::ProcAsoundCards),
+            98 => Some(Self::ProcAsoundDevices),
+            99 => Some(Self::ProcAsoundPcm),
+            100 => Some(Self::ProcAsoundVersion),
+            101 => Some(Self::ProcAsoundCard),
+            102 => Some(Self::ProcAsoundId),
             _ => None,
         }
     }
@@ -231,6 +251,9 @@ impl VirtualNode {
                 | Self::DevPts
                 | Self::DevShm
                 | Self::DevDri
+                | Self::DevSnd
+                | Self::ProcAsound
+                | Self::ProcAsoundCard
                 | Self::SysClassDrm
                 | Self::SysDrmCard
                 | Self::SysRender
@@ -276,6 +299,11 @@ impl VirtualNode {
             self,
             Self::ProcSelfExe
                 | Self::ProcVersion
+                | Self::ProcAsoundCards
+                | Self::ProcAsoundDevices
+                | Self::ProcAsoundPcm
+                | Self::ProcAsoundVersion
+                | Self::ProcAsoundId
                 | Self::ProcCapLastCap
                 | Self::ProcCpuInfo
                 | Self::ProcMemInfo
@@ -636,6 +664,11 @@ pub fn mount_info(readonly: bool) -> &'static [u8] {
 pub fn static_file(node: VirtualNode) -> Option<&'static [u8]> {
     match node {
         VirtualNode::ProcVersion => Some(PROC_VERSION),
+        VirtualNode::ProcAsoundCards => Some(b" 0 [Nanami         ]: Nanami - Nanami Audio\n                      Nanami Audio Service\n"),
+        VirtualNode::ProcAsoundDevices => Some(b"  0: [ 0]   : control\n 16: [ 0- 0]: digital audio playback\n"),
+        VirtualNode::ProcAsoundPcm => Some(b"00-00: Nanami : Nanami PCM : playback 1\n"),
+        VirtualNode::ProcAsoundVersion => Some(b"Advanced Linux Sound Architecture Driver Version Nanami\n"),
+        VirtualNode::ProcAsoundId => Some(b"Nanami\n"),
         VirtualNode::ProcMountInfo => Some(mount_info(false)),
         VirtualNode::ProcMounts => Some(b"nanami / ext2 rw 0 0\nproc /proc proc ro 0 0\ndev /dev devtmpfs rw 0 0\nsys /sys sysfs ro 0 0\n"),
         // The ABI publishes "nanami" as its UTS nodename. Keep a distinct

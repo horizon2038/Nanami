@@ -48,6 +48,7 @@ pub(super) fn sys_read(
         }
         LinuxFileKind::DrmFence | LinuxFileKind::DrmSync | LinuxFileKind::DmaBuf | LinuxFileKind::Epoll | LinuxFileKind::IoUring => return Err(EINVAL),
         LinuxFileKind::Terminal => return sys_terminal_read(runtime, pid, user_buffer, len),
+        LinuxFileKind::Audio => return Err(if file.posix_fd == super::VirtualNode::DevSndControl.id() { EAGAIN } else { EBADF }),
         LinuxFileKind::PipeRead => {
             return sys_pipe_read(runtime, pid, file.posix_fd, user_buffer, len);
         }
@@ -199,6 +200,7 @@ pub(super) fn sys_write(
         LinuxFileKind::PidFd | LinuxFileKind::Inotify | LinuxFileKind::Drm | LinuxFileKind::TimerFd | LinuxFileKind::SignalFd => return Err(EINVAL),
         LinuxFileKind::DrmFence | LinuxFileKind::DrmSync | LinuxFileKind::DmaBuf | LinuxFileKind::Epoll | LinuxFileKind::IoUring => return Err(EINVAL),
         LinuxFileKind::Terminal => return sys_terminal_write(runtime, pid, user_buffer, len),
+        LinuxFileKind::Audio => return super::alsa::write(runtime, pid, file, user_buffer, len),
         LinuxFileKind::PipeWrite => {
             return sys_pipe_write(runtime, pid, file.posix_fd, user_buffer, len);
         }

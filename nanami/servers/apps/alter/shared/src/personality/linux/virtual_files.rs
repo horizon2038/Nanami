@@ -38,7 +38,9 @@ pub(crate) fn virtual_entries(
     let mut index = file.offset as usize;
     loop {
         let mut name = [0u8; 20];
-        let entry = if matches!(
+        let entry = if let Some(audio) = super::alsa::entry(runtime, pid, directory, index, graphics) {
+            Some(super::procfs::Entry { name: audio.name, resource: audio.node.id(), next: index + 1 })
+        } else if matches!(
             directory,
             VirtualNode::Proc | VirtualNode::ProcProcess | VirtualNode::ProcTask | VirtualNode::ProcFd
                 | VirtualNode::ProcNamespaces | VirtualNode::ProcFdInfo
@@ -337,6 +339,7 @@ pub(super) fn open_virtual_path(
         return open_virtual_resource(runtime, pid, resource, linux_flags).map(Some);
     }
     let Some(node) = virtual_fs::lookup(path, graphics_enabled)
+        .or_else(|| super::alsa::node(runtime, pid, path))
         .or_else(|| super::graphics_session::render_node(runtime, pid, path)) else {
         return if is_linux_virtual_path(runtime.posix_shm, len) {
             Err(ENOENT)
@@ -471,6 +474,9 @@ fn open_virtual_resource(
             )
         }
         VirtualNode::DevRender => return super::virtgpu::open(runtime, pid, linux_flags),
+        VirtualNode::DevSndControl | VirtualNode::DevSndPlayback => {
+            return super::alsa::open(runtime, pid, node, linux_flags);
+        }
         VirtualNode::DevPci if linux_flags & 3 != 0 => return Err(super::EACCES),
         VirtualNode::DevDrm => return super::drm::open(runtime, pid, linux_flags),
         VirtualNode::DevFramebuffer => {

@@ -45,6 +45,7 @@ pub(super) fn arm_clock_timer(runtime: &mut Runtime) -> Result<(), i32> {
             wait.into_iter().chain(timer).min()
         })
         .chain(runtime.framebuffer_deadline)
+        .chain(runtime.audio.deadline)
         .chain(runtime.deferred_mmap.deadline)
         .chain(file_io_deadline)
         .chain(runtime.poll_objects.timer_deadline())
@@ -97,6 +98,9 @@ pub fn handle_timer_notification(runtime: &mut Runtime, identifier: Word) {
         runtime.framebuffer_deadline = Some(next_frame(runtime));
     }
 
+    if runtime.audio.deadline.is_some_and(|end| end <= runtime.monotonic_ticks) {
+        runtime.audio.deadline = None;
+    }
     super::signal_timers::expire(runtime);
     super::deferred_mmap::watchdog(runtime);
     #[cfg(target_os = "none")]

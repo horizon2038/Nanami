@@ -388,6 +388,7 @@ pub mod task_sync;
 use readiness_state::*;
 #[derive(Clone, Copy, PartialEq)]
 enum LinuxFileKind {
+    Audio,
     PtyMaster,
     PtySlave,
     SocketUnix,
@@ -797,6 +798,11 @@ pub mod arch {
 }
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/readiness.rs"]
 mod readiness;
+mod alsa {
+    use super::*;
+    pub(super) fn readiness(_: &mut Runtime, _: LinuxFile) -> Result<i16, i32> { unreachable!() }
+    pub(super) fn retry(_: &mut Runtime, _: Word, _: &ReadinessWait) -> Option<Result<Word, i32>> { None }
+}
 mod drm {
     pub(super) fn drain_commits(_: &mut super::Runtime) {
         panic!("use the linux-drm suite for the actual display transfer");

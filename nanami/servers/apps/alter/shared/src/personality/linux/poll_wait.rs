@@ -110,6 +110,14 @@ fn scan_wait(
         let result = super::drm_sync::retry(runtime, pid, wait.deadline)?;
         return Ok((Word::from(result.is_some()), result));
     }
+    if wait.count == 0 {
+        if let Some(result) = super::alsa::retry(runtime, pid, wait) {
+            return match result {
+                Err(EAGAIN) => Ok((0, None)),
+                result => result.map(|value| (1, Some(value))),
+            };
+        }
+    }
     if wait.sources == READY_RECORD_LOCK {
         // A close in a CLONE_FILES peer invalidates the saved request even
         // if the same descriptor number has already been allocated again.

@@ -147,6 +147,7 @@ struct Graphics {
 #[derive(Default)]
 struct Runtime {
     cpu_accounting: cpu_time::Accounting,
+    audio: deferred_mmap::Controller,
     deferred_mmap: deferred_mmap::Controller,
     poll_objects: PollObjects,
     posix_shm: Word,

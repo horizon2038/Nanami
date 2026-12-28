@@ -30,6 +30,7 @@ pub(super) fn file_sources(file: LinuxFile, events: i16) -> Word {
         }
         LinuxFileKind::IoUring => READY_OBJECT,
         LinuxFileKind::TimerFd => READY_OBJECT | READY_TIMER,
+        LinuxFileKind::Audio => READY_OBJECT | READY_TIMER,
         LinuxFileKind::SignalFd => READY_OBJECT,
         LinuxFileKind::SocketUnix => {
             let mut sources = READY_UNIX;
@@ -175,6 +176,7 @@ pub(super) fn fd_readiness(
             if super::drm::ready(runtime, file.resource) { read } else { 0 }
         }
         LinuxFileKind::EventFd => super::eventfd::readiness(runtime, file),
+        LinuxFileKind::Audio => super::alsa::readiness(runtime, file)?,
         LinuxFileKind::Inotify => {
             if super::inotify::ready(runtime, file.resource) { read } else { 0 }
         }

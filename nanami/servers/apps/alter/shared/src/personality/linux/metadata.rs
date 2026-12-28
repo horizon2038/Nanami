@@ -248,6 +248,7 @@ fn descriptor_metadata(
         | LinuxFileKind::VirtualFile
         | LinuxFileKind::EvdevKeyboard
         | LinuxFileKind::EvdevMouse
+        | LinuxFileKind::Audio
         | LinuxFileKind::Drm
         | LinuxFileKind::Framebuffer => virtual_node_stat(runtime, pid, file)?,
         LinuxFileKind::Empty => return Err(EBADF),
@@ -326,6 +327,7 @@ fn stat_current_path_with_follow(
         return super::procfs::stat(runtime, pid, resource);
     }
     if let Some(node) = virtual_fs::lookup(path, graphics_enabled(runtime, pid))
+        .or_else(|| super::alsa::node(runtime, pid, path))
         .or_else(|| super::graphics_session::render_node(runtime, pid, path)) {
         if node != VirtualNode::Root {
             return virtual_node_stat_from_node(runtime, pid, node);
@@ -401,6 +403,7 @@ pub(super) fn sys_fstat(
                 | LinuxFileKind::VirtualFile
                 | LinuxFileKind::EvdevKeyboard
                 | LinuxFileKind::EvdevMouse
+                | LinuxFileKind::Audio
                 | LinuxFileKind::Drm
                 | LinuxFileKind::Framebuffer
         )
@@ -466,7 +469,9 @@ pub(super) fn virtual_node_stat(
     {
         return super::procfs::stat(runtime, pid, file.resource);
     }
-    let node = if file.kind == LinuxFileKind::Drm {
+    let node = if file.kind == LinuxFileKind::Audio {
+        VirtualNode::from_id(file.posix_fd).ok_or(EBADF)?
+    } else if file.kind == LinuxFileKind::Drm {
         match runtime.poll_objects.get(file.resource) {
             Some(crate::state::poll_objects::Object::Drm(d)) if d.render.is_some() => VirtualNode::DevRender,
             _ => VirtualNode::DevDrm,
@@ -533,6 +538,8 @@ fn fixed_device(node: VirtualNode) -> Option<(Word, Word, Word)> {
         VirtualNode::DevKeyboard => (0, 13, 64),
         VirtualNode::DevMouse => (0, 13, 65),
         VirtualNode::DevDrm => (0, 226, 0),
+        VirtualNode::DevSndControl => (0, 116, 0),
+        VirtualNode::DevSndPlayback => (0, 116, 16),
         VirtualNode::DevRender => (0, 226, 128),
         VirtualNode::DevPci => (0, 0, 1),
         _ => return None,

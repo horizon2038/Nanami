@@ -1,3 +1,5 @@
+#[path = "linux/alsa.rs"]
+pub(crate) mod alsa;
 #[path = "linux/clone3.rs"]
 mod clone3;
 #[cfg(feature = "syscall-scope")]
@@ -1365,6 +1367,13 @@ pub fn dispatch_syscall(
             Ok(false) => {}
         }
     }
+    if result == Err(EAGAIN) {
+        match alsa::park(runtime, native_pid, context) {
+            Ok(true) => return EmulationAction::Park,
+            Err(errno) => result = Err(errno),
+            Ok(false) => {}
+        }
+    }
     if result == Err(EAGAIN)
         && (pipe_wait::park(runtime, native_pid, context)
             || flock::park(runtime, native_pid, context))
@@ -1373,7 +1382,8 @@ pub fn dispatch_syscall(
         trace_syscall_action(runtime, native_pid, context, action);
         return action;
     }
-    if result == Err(EPIPE) {
+    // PCM underrun uses EPIPE for recovery without delivering SIGPIPE.
+    if result == Err(EPIPE) && !alsa::is_audio_io(runtime, native_pid, context) {
         let _ = signals_runtime::queue(
             runtime,
             native_pid,

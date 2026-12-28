@@ -488,6 +488,44 @@ mod production {
         }
 
         #[test]
+        fn descending_releases_preserve_every_prefix_and_the_ram_ledger() {
+            for device in [false, true] {
+                let mut memory = allocator(4096);
+                allocate(&mut memory, BASE + 64, 7);
+                let start = BASE + if device { 8192 } else { 1024 };
+                if device {
+                    assert!(memory.add_region(start * PAGE_SIZE, 2048 * PAGE_SIZE, true, false).is_ok());
+                }
+                let pages = 1025;
+                assert!(memory.allocate_at(start * PAGE_SIZE, pages * PAGE_SIZE, device).is_ok());
+                for left in (0..pages).rev() {
+                    release(&mut memory, start + left, 1);
+                    check_index(&memory);
+                    let info = memory.memory_info();
+                    assert_eq!(info.total_pages, 4096);
+                    assert_eq!(info.free_pages, 4096 - 7 - if device { 0 } else { left });
+                    assert!(memory.free((start + left) * PAGE_SIZE, PAGE_SIZE).is_err());
+                }
+                release(&mut memory, BASE + 64, 7);
+                check_index(&memory);
+                assert_eq!(memory.memory_info().free_pages, 4096);
+            }
+        }
+
+        #[test]
+        fn removing_one_page_from_the_end_retries_an_absent_index() {
+            let mut memory = allocator(512);
+            memory.allocations.reserve(512);
+            crate::FAIL_BYTES.with(|fail| fail.set(INITIAL_INDEX_BUCKETS * 4));
+            allocate(&mut memory, BASE, 512);
+            assert!(memory.allocation_buckets.is_empty());
+            release(&mut memory, BASE + 511, 1);
+            check_index(&memory);
+            release(&mut memory, BASE, 511);
+            assert_eq!(memory.memory_info().free_pages, 512);
+        }
+
+        #[test]
         fn growth_failure_keeps_old_chains_and_retries_on_next_allocation() {
             let mut allocator = allocator(256);
             allocator.allocations.reserve(256);

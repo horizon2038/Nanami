@@ -520,8 +520,27 @@ impl PhysicalAllocator {
             })
             .ok_or(PhysicalAllocError::InvalidArgument)?;
 
-        self.unindex_record(index);
         let last = self.allocations.len() - 1;
+        if index == last && self.allocation_index_complete && !self.allocation_buckets.is_empty() {
+            let allocation = self.allocations[index];
+            // Reaping a contiguous run often returns its pages in reverse.
+            // A shorter last record with the same index key would be
+            // removed and reinserted in the very same place.
+            if req_base > allocation.base_page && req_end == allocation.base_page + allocation.page_count {
+                let remaining = AllocationRecord {
+                    page_count: req_base - allocation.base_page,
+                    ..allocation
+                };
+                if Self::allocation_prefix(remaining) == Self::allocation_prefix(allocation) {
+                    self.allocations[index] = remaining;
+                    if !allocation.is_device {
+                        self.allocated_normal_pages -= req_count as u128;
+                    }
+                    return self.pool_mut(allocation.is_device).add_range(req_base, req_count);
+                }
+            }
+        }
+        self.unindex_record(index);
         if index != last {
             self.unindex_record(last);
         }

@@ -15,15 +15,15 @@ pub(super) struct Run {
 }
 
 impl Run {
-    fn zero(self, local: Word) {
+    fn erase(self, local: Word, empty: u64) {
         let base = local + self.first as Word * ENTRY;
-        clear(base, self.count as Word);
+        clear(base, self.count as Word, empty);
     }
 }
 
-fn clear(base: Word, count: Word) {
+fn clear(base: Word, count: Word, empty: u64) {
     for index in 0..count {
-        put(base, index, 0);
+        put(base, index, empty);
     }
     crate::cache::flush_lines(base, count * ENTRY);
 }
@@ -32,9 +32,9 @@ fn clear(base: Word, count: Word) {
 pub(super) enum Image {
     #[default]
     Ordinary,
-    // Exactly this run and no other valid PTE in the leaf.
+    // Exactly this run and no other BO in the leaf.
     Single(Run),
-    // No present PDE. Software still reserves the parent slot.
+    // Only the fallback PDE. Software still reserves the parent slot.
     Detached(Run),
 }
 
@@ -47,7 +47,7 @@ impl Table {
 
     pub(super) fn clear_detached(&self) {
         if let Image::Detached(old) = self.image {
-            old.zero(self.local);
+            old.erase(self.local, self.empty);
         }
     }
 
@@ -74,7 +74,7 @@ impl Table {
         // A changed physical range of the same length is overwritten in full.
         if let Some(old) = detached {
             if old.first != run.first || old.count != run.count {
-                old.zero(self.local);
+                old.erase(self.local, self.empty);
             }
         }
         self.image = if render && count >= MIN_PAGES && self.slots.iter().all(|&s| s == 0) {
@@ -108,12 +108,12 @@ impl Table {
         if let Image::Single(run) = self.image {
             if self.local + run.first as Word * ENTRY == base && run.count as Word == count {
                 debug_assert!(self.slots.iter().all(|&s| s == 0));
-                self.link(0);
+                self.link(self.parent_empty);
                 self.image = Image::Detached(run);
                 return;
             }
         }
         self.image = Image::Ordinary;
-        clear(base, count);
+        clear(base, count, self.empty);
     }
 }

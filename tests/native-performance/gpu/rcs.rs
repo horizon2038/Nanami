@@ -213,25 +213,14 @@ impl Render {
         );
         // Walk each page table independently. The ring, context and
         // completion storage must be inaccessible via this batch's VM.
+        let (zero, writable) = model.translation(root, 0).expect("RCS scratch page");
+        assert!(!writable);
         for address in (base..base + (25 + 12 * 22) * PAGE).step_by(PAGE) {
-            let mut physical = root;
-            for shift in [39, 30, 21, 12] {
-                let entry = unsafe {
-                    (model.local(physical) as *const u64)
-                        .add((address >> shift) & 511)
-                        .read()
-                };
-                if entry & 1 == 0 {
-                    break;
-                }
-                assert_ne!(shift, 12, "private control storage leaked into PPGTT");
-                physical = entry as usize & !4095;
-            }
+            assert_eq!(model.translation(root, address), Some((zero, false)));
         }
         let batch_page = batch & !(PAGE - 1);
         let expected_dest = batch_page + PAGE;
-        for gpu in [batch_page, expected_dest] {
-            let local = model.ppgtt(root, gpu);
+        for local in [zero, model.ppgtt(root, batch_page), model.ppgtt(root, expected_dest)] {
             for &pte in model.ggtt.iter().filter(|p| *p & 1 != 0) {
                 let physical = pte as usize & !4095;
                 if let Some(memory) = model

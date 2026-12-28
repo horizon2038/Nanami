@@ -20,6 +20,77 @@ fn check(hw: &Hardware, vm: &PageTables, at: Word, pages: Word, local: Option<Wo
 }
 
 #[test]
+fn render_holes_always_resolve_to_private_read_only_zeroes() {
+    let hardware = reset();
+    let (physical, data) = request_dma(2 * REGION).unwrap();
+    let mut vm = PageTables::for_render(8, Gen9(CoffeeLake)).unwrap();
+    let mut other = vm.sibling().unwrap();
+    let blit = PageTables::new(8).unwrap();
+    let lookup = |table: &PageTables, at| hardware.0.borrow().translation(table.root(), at);
+    let zero = |table: &PageTables| {
+        let (page, writable) = lookup(table, 0).expect("missing scratch hierarchy");
+        assert!(!writable);
+        assert_eq!(page % PAGE, 0);
+        assert!(!(data..data + 2 * REGION).contains(&page));
+        // The DMA model owns this page and never writes a read-only PTE.
+        let bytes = unsafe { std::slice::from_raw_parts(page as *const u8, PAGE) };
+        assert!(bytes.iter().all(|&byte| byte == 0));
+        page
+    };
+    let scratch = zero(&vm);
+    let sibling = zero(&other);
+    assert_ne!(scratch, sibling);
+
+    // Sparse ANV-style heaps, a high batch BO and boundary crossings.
+    let high = (1usize << 48) - 4 * PAGE;
+    for (start, size) in [
+        (PAGE, PAGE),
+        (REGION, REGION),
+        ((1 << 30) - PAGE, REGION + 2 * PAGE),
+        ((1 << 39) - PAGE, 2 * PAGE),
+        (high, 2 * PAGE),
+    ] {
+        for at in [0, start - 1, start, start + size - 1, start + size, (1 << 48) - 1] {
+            assert_eq!(lookup(&vm, at), Some((scratch + at % PAGE, false)));
+            assert_eq!(lookup(&other, at), Some((sibling + at % PAGE, false)));
+            assert_eq!(lookup(&blit, at), None);
+        }
+        vm.map(start, physical, size).unwrap();
+        assert_eq!(lookup(&vm, start), Some((data, true)));
+        assert_eq!(lookup(&vm, start + size - 1), Some((data + size - 1, true)));
+        assert_eq!(lookup(&vm, start - 1), Some((scratch + PAGE - 1, false)));
+        assert_eq!(lookup(&vm, start + size), Some((scratch, false)));
+        assert_eq!(lookup(&other, start), Some((sibling, false)));
+        other.map(start, physical, PAGE).unwrap();
+        vm.unmap(start, size);
+        assert_eq!(lookup(&other, start), Some((data, true)));
+        other.unmap(start, PAGE);
+        for i in 0..size / PAGE {
+            assert_eq!(lookup(&vm, start + i * PAGE), Some((scratch, false)));
+        }
+        assert!(vm.vacant() && other.vacant());
+    }
+    assert_eq!(zero(&vm), scratch);
+    assert_eq!(zero(&other), sibling);
+}
+
+#[test]
+fn fault_status_distinguishes_global_unbound_and_bound_high_pages() {
+    use execlist::{fault_space, FaultSpace::*};
+    let _hw = reset();
+    let mut vm = PageTables::for_render(8, Gen9(CoffeeLake)).unwrap();
+    let (physical, _) = request_dma(REGION).unwrap();
+    let high = (1usize << 48) - REGION;
+    vm.map(high, physical, REGION).unwrap();
+    assert_eq!(fault_space(&vm, u32::MAX, 0xf), Buffer);
+    assert_eq!(fault_space(&vm, u32::MAX, 0xe), Unbound);
+    assert_eq!(fault_space(&vm, u32::MAX, 0x1f), Global);
+    assert_eq!(fault_space(&vm, u32::MAX, u32::MAX), Unreadable);
+    vm.unmap(high, REGION);
+    assert_eq!(fault_space(&vm, u32::MAX, 0xf), Unbound);
+}
+
+#[test]
 fn only_render_reconnects_a_whole_retired_leaf_and_keeps_it_private() {
     let hw = reset();
     let (physical, local) = request_dma(REGION).unwrap();
@@ -187,6 +258,8 @@ fn mixed_edits_match_an_independent_page_map_across_leaf_boundaries() {
         request_dma(2 * REGION).unwrap(),
     ];
     let mut pages = [None; 2 * PAGES];
+    let zero = hw.0.borrow().translation(vm.root(), 0).expect("scratch PTE");
+    assert!(!zero.1);
     let mut seed = 0x88873114u32;
     let mut sample = || {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -219,8 +292,8 @@ fn mixed_edits_match_an_independent_page_map_across_leaf_boundaries() {
         let model = hw.0.borrow();
         for (i, page) in pages.iter().enumerate() {
             assert_eq!(
-                model.walk(vm.root(), BASE + i * PAGE),
-                *page,
+                model.translation(vm.root(), BASE + i * PAGE),
+                Some(page.map_or(zero, |data| (data, true))),
                 "edit {attempt} page {i}"
             );
         }

@@ -116,6 +116,27 @@ impl Streamer {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum FaultSpace {
+    Global,
+    Buffer,
+    Unbound,
+    Unreadable,
+}
+
+// Gen8/9 GAM fault TLB data, as in i915 gen8_check_faults. This is a
+// diagnostic snapshot only. A sticky fault can predate the current job.
+pub fn fault_space(tables: &ppgtt::PageTables, low: u32, high: u32) -> FaultSpace {
+    if high == u32::MAX {
+        return FaultSpace::Unreadable;
+    }
+    if high & (1 << 4) != 0 {
+        return FaultSpace::Global;
+    }
+    let address = ((high as Word & 0xf) << 44) | ((low as Word) << 12);
+    if tables.bound(address) { FaultSpace::Buffer } else { FaultSpace::Unbound }
+}
+
 pub struct RetirementTime {
     pub elapsed_ns: Word,
     pub delayed: bool,
@@ -522,6 +543,13 @@ impl Queue {
             regs.read(base + 0x34), regs.read(base + 0x30), regs.read(base + 0x3c),
             mode, error, status, regs.read(base + 0x6c), fault
         );
+        if fault != u32::MAX && fault & 1 != 0 {
+            let space = fault_space(&self.tables, regs.read(0x4b10), regs.read(0x4b14));
+            nanami_runtime::println!(
+                "[intel-graphics] GT fault engine={} source={} type={} space={:?}",
+                (fault >> 12) & 7, (fault >> 3) & 0xff, (fault >> 1) & 3, space
+            );
+        }
         Err(RequestError::Transport)
     }
     fn completion_time(&mut self) -> Option<Word> {

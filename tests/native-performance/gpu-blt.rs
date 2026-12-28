@@ -140,6 +140,13 @@ impl Model {
         self.walk(root, gpu).expect("GPU access outside private PPGTT")
     }
     fn walk(&self, root: Word, gpu: Word) -> Option<Word> {
+        self.translation(root, gpu)
+            .and_then(|(address, writable)| writable.then_some(address))
+    }
+
+    // Distinguish a genuine hole (BCS), the read-only zero page (RCS)
+    // and a writable caller binding without using the driver's metadata.
+    fn translation(&self, root: Word, gpu: Word) -> Option<(Word, bool)> {
         let mut table = root;
         for shift in [39, 30, 21, 12] {
             let pte =
@@ -147,17 +154,20 @@ impl Model {
             if pte == 0 {
                 return None;
             }
-            assert_eq!(pte & 3, 3, "malformed private PPGTT entry");
+            assert_ne!(pte & 1, 0, "non-present private PPGTT entry");
             if shift == 12 {
                 assert_eq!(
                     pte & 0x98,
                     self.expected_pat_bits,
                     "PPGTT must select the validated WB/LLC private-PAT entry"
                 );
+                let physical = (pte as Word & !4095) + gpu % PAGE;
+                return Some((self.local(physical), pte & 2 != 0));
             }
+            assert_eq!(pte & 3, 3, "malformed private PPGTT directory");
             table = pte as Word & !4095;
         }
-        Some(self.local(table + gpu % PAGE))
+        unreachable!()
     }
     fn execute(&mut self, descriptor: u64) {
         assert_eq!(descriptor & 0x119, 0x119); // valid, privileged, 48-bit PPGTT.

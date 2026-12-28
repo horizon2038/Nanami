@@ -1,5 +1,6 @@
 //! A private four-level Gen8+ PPGTT. Only owned surfaces are mapped; no client
 //! command or GPU pointer can escape to firmware mappings in the global GGTT.
+//! An unbound render address can only read the VM's own zero page.
 extern crate alloc;
 #[path = "ppgtt/leaf.rs"]
 mod leaf;
@@ -64,6 +65,10 @@ struct Table {
     // The software occupancy of the parent pins this DMA address even
     // while a retired leaf is disconnected from the page walk.
     parent_entry: Word,
+    // Replacing a child or a leaf translation must leave the same
+    // hardware-visible fallback as a never-populated path.
+    parent_empty: u64,
+    empty: u64,
     image: leaf::Image,
     local: Word,
     physical: Word,
@@ -74,6 +79,8 @@ struct Table {
 
 #[derive(Default)]
 struct Level {
+    // Initial value of every entry in a newly allocated table at this level.
+    empty: u64,
     bound: Vec<Table>,
     spare: Vec<(Word, Word)>,
 }
@@ -138,7 +145,7 @@ impl Level {
             // A detached leaf can retain PTE bytes, unlike a plain
             // empty one. Return only clean pages to the spare list.
             table.clear_detached();
-            put(parent.local, slot, 0);
+            put(parent.local, slot, parent.empty);
             parent.slots[slot / 64] &= !(1u64 << (slot % 64));
             crate::cache::flush_lines(parent.local + slot * ENTRY, ENTRY);
             self.spare.push((table.physical, table.local));
@@ -158,6 +165,7 @@ impl Level {
                     Some(pair) => pair,
                     None => {
                         let pair = dma(PAGE)?;
+                        fill_empty(pair.1, self.empty);
                         crate::cache::flush(pair.1, PAGE);
                         pair
                     }
@@ -171,6 +179,8 @@ impl Level {
                     Table {
                         region,
                         parent_entry: parent.local + slot * ENTRY,
+                        parent_empty: parent.empty,
+                        empty: self.empty,
                         image: leaf::Image::Ordinary,
                         local,
                         physical,
@@ -255,24 +265,58 @@ pub fn dma(bytes: Word) -> Result<(Word, Word), RequestError> {
     }
     Ok((physical, local))
 }
+
+// dma() has already zeroed fresh table storage. A recycled page is
+// always clean and stays at its original level in the same address space.
+fn fill_empty(local: Word, value: u64) {
+    if value != 0 {
+        for index in 0..ENTRIES {
+            put(local, index, value);
+        }
+    }
+}
+
 impl PageTables {
     pub fn new(pat: u64) -> Result<Self, RequestError> {
-        let (root, local) = dma(PAGE)?;
-        crate::cache::flush(local, PAGE);
+        Self::allocate(pat, None)
+    }
+
+    fn allocate(pat: u64, render: Option<Platform>) -> Result<Self, RequestError> {
+        // Like i915 gen8_init_scratch, allow speculative GPU reads across
+        // BO boundaries without a not-present fault. In addition to the
+        // root, reserve a private zero page and three immutable tables.
+        // The leaf PTE is present but *not* writable. Directory entries
+        // point only to tables, never to data from any other producer.
+        // BCS retains its sparse, non-present holes.
+        let bytes = if render.is_some() { 5 * PAGE } else { PAGE };
+        let (root, local) = dma(bytes)?;
+        let mut empty = [0; 4];
+        if render.is_some() {
+            empty[0] = (root + PAGE) as u64 | pat | 1;
+            for level in 1..4 {
+                let offset = (level + 1) * PAGE;
+                fill_empty(local + offset, empty[level - 1]);
+                empty[level] = (root + offset) as u64 | 3;
+            }
+            fill_empty(local, empty[3]);
+        }
+        crate::cache::flush(local, bytes);
         Ok(Self {
             root: Table {
                 region: 0,
                 parent_entry: 0,
+                parent_empty: 0,
+                empty: empty[3],
                 image: leaf::Image::Ordinary,
                 physical: root,
                 local,
                 slots: [0; ENTRIES / 64],
             },
-            pdpts: Level::default(),
-            directories: Level::default(),
-            leaves: Level::default(),
+            pdpts: Level { empty: empty[2], ..Level::default() },
+            directories: Level { empty: empty[1], ..Level::default() },
+            leaves: Level { empty: empty[0], ..Level::default() },
             pat,
-            render: None,
+            render,
         })
     }
     /// Called by RCS after pat() has verified the WB/LLC entry. These
@@ -280,9 +324,7 @@ impl PageTables {
     /// not infer this from the generation number alone (e.g. Gen9 LP).
     /// See i915_pci.c and i915_gem_object_types.h, cache_coherent.
     pub fn for_render(pat: u64, platform: Platform) -> Result<Self, RequestError> {
-        let mut vm = Self::new(pat)?;
-        vm.render = Some(platform);
-        Ok(vm)
+        Self::allocate(pat, Some(platform))
     }
 
     pub fn render_snoops_cpu(&self) -> bool {
@@ -301,9 +343,15 @@ impl PageTables {
 
     /// Only the engine and cache policy carry over to a new VM.
     pub fn sibling(&self) -> Result<Self, RequestError> {
-        let mut vm = Self::new(self.pat)?;
-        vm.render = self.render;
-        Ok(vm)
+        Self::allocate(self.pat, self.render)
+    }
+
+    /// Consult only CPU bookkeeping on a stalled engine. Do not touch
+    /// DMA, inspect any buffer or publish the faulting virtual address.
+    pub fn bound(&self, gpu: Word) -> bool {
+        let Ok(index) = self.leaves.lookup(gpu / LEAF_SIZE) else { return false; };
+        let page = gpu / PAGE % ENTRIES;
+        self.leaves.bound[index].slots[page / 64] & (1 << (page % 64)) != 0
     }
 
     pub fn vacant(&self) -> bool {

@@ -175,6 +175,33 @@ DMA memory. The sizes come from the VirtIO renderer and omit private
 Intel driver storage. The test covers fragmentation and reuse. It does
 not execute GPU commands or establish the free memory on Coffee Lake.
 
+## Render stalls after closing WebKit processes
+
+On a 1920×1080 Coffee Lake desktop a 42,840,132-byte allocation
+returned `VK_ERROR_OUT_OF_DEVICE_MEMORY`. Later an RCS post stopped at
+head 0x40, tail 0x78. No matching fence or context save arrived.
+The valid Gen9 fault register 0xd1 identifies engine 0, source 26,
+type 0. This register alone does not identify the translation or when
+the fault occurred. A missing user interrupt is expected if the batch
+cannot reach the ring's final interrupt packet.
+
+RCS used to leave every unbound translation non-present, including
+the first page beyond a BO. Follow the
+[i915 Gen8+ scratch hierarchy](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/gt/gen8_ppgtt.c#L771-L831).
+Each private render address space spends four extra pages on a zero
+page and three levels of fallback tables. An unbound read can only
+resolve to that VM's read-only zero page. Real bindings remain writable.
+Unmap, rollback, leaf detachment and table recycling all restore this
+fallback. BCS and the GGTT keep their previous policies.
+
+The DMA model walks the actual entries for holes, adjacent bindings,
+upper addresses and retired contexts. On hardware, capture the
+`GT fault` line on a stall. It classifies the recorded translation as
+global, bound or unbound using CPU metadata before any reset. A sticky
+fault is not proof that the current batch caused it. An uncertain
+completion still quarantines the engine and its DMA. The model cannot
+confirm whether this change prevents the Coffee Lake stall.
+
 ## Repeated keys during successful allocations
 
 On four KVM vCPUs at 1920×1080 with VirtIO Venus, Surf sometimes read

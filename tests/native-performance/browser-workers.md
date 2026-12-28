@@ -152,3 +152,37 @@ All eight runs after the change verified both windows’ pixels and two
 clean exits. For the navigation page the server recorded two requests to
 `/latency/second`. For the worker page each browser returned 36 replies
 and rendered 32 images. The server recorded two `/workers/done` requests.
+
+### After more than 16,000 thread launches
+
+Use the test sources at `a481a4a0` with the runtime at `e8e5d158`.
+Repeat the Chromium-first cases above. Before opening
+either window, run [thread-burst](../alter-linux/README.md#large-thread-groups)
+and [thread-clock](../alter-linux/thread-clock.c) from the same desktop.
+Build for x86-64 with the following options.
+
+```sh
+cc -std=gnu11 -O2 -Wall -Wextra -Werror -pthread -static -no-pie \
+    -DTHREAD_COUNT=192 -DTHREAD_ROUNDS=88 thread-burst.c -o churn
+cc -std=gnu11 -O2 -Wall -Wextra -Werror -pthread thread-clock.c -o thread-clock
+./churn --measure
+sh -c 'echo $$'
+./thread-clock
+```
+
+Check all 88 rounds and both pass markers. The short-lived shell and
+both browser PIDs should be above 65,535. A fresh desktop for each case
+keeps the thread workload the same. These are single runs. The CPU times
+in milliseconds are for the 300 ms busy thread and its waiting parent.
+
+| Page | Device | Shell | Chromium | Surf | Busy | Waiting |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| /latency | Venus | 66272 | 66277 | 66463 | 300.119 | 0.077 |
+| /latency | VirtIO | 66260 | 66265 | 66435 | 300.102 | 0.078 |
+| /workers | Venus | 66272 | 66277 | 66455 | 300.105 | 0.126 |
+| /workers | VirtIO | 66260 | 66265 | 66434 | 300.128 | 0.101 |
+
+Each run created and joined 16,896 pthreads and waited for 88 fork/exec
+children before reading a peer's CPU clock. The navigation runs verified
+the two page changes. Both worker runs verified the colors and completion
+messages from both browsers. All eight browser processes exited cleanly.

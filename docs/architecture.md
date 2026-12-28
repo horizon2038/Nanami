@@ -609,6 +609,18 @@ the run. A failed return request keeps the destination for a later retry.
 The gap is checked on the next request. There is no timer interrupt to
 move a compute-bound guest back while it runs.
 
+In Under the Desk mode, several workers can start computing on the
+supervisor CPU after a run of socket or mapping calls. When the next
+request reveals a gap longer than 2²³ ticks and Alpha confirms a return
+home, Alter delays the next syscall placement hint for that task. It
+applies this rule when the VM can have peers. A new run of short replies
+needs to accumulate the duration of the gap, capped at 2²⁶ ticks, before
+the usual eight-reply sample can complete. Only intervals of at most
+2²³ ticks between consecutive qualifying replies count. An unrelated
+call interrupts the interval. The task continues on its home CPU
+throughout. The local ticks guide placement only. CPU accounting still
+follows the assignment reported by Alpha.
+
 File operations can alternate with file-backed mmap, mprotect, brk,
 prlimit64, fcntl and signal action or mask updates. These setup calls
 count only on a successful synchronous return. Anonymous mappings retain

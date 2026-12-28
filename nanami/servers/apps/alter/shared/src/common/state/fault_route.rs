@@ -88,6 +88,7 @@ pub enum Burst {
     Idle,
     FaultSample { count: u8, last: u64 },
     FaultLocal { left: u8, last: u64 },
+    Recover { ticks: u32, last: u64 },
     Counting { count: u8, last: u64 },
     Local { last: u64, skipped: u8 },
     AwaitParent { left: u8 },
@@ -122,7 +123,7 @@ impl Burst {
     // A vfork parent is runnable again after exec. It may start other
     // children. Do not request co-location until it actually waits.
     pub fn after_vfork_exec(&mut self) {
-        if matches!(*self, Self::Idle | Self::Counting { .. } | Self::FaultSample { .. }) {
+        if matches!(*self, Self::Idle | Self::Counting { .. } | Self::FaultSample { .. } | Self::Recover { .. }) {
             *self = Self::AwaitParent { left: Self::SAMPLE };
         }
     }
@@ -198,11 +199,30 @@ impl Burst {
                     }
                 }
             }
-            (Self::Idle | Self::FaultSample { .. } | Self::Counting { .. }, Some(t)) =>
+            (Self::Idle | Self::FaultSample { .. } | Self::Counting { .. } | Self::Recover { .. }, Some(t)) =>
                 Self::FaultSample { count: 1, last: t },
             (Self::FaultSample { .. }, None) => Self::Idle,
             _ => return,
         };
+    }
+
+    /// A worker can compute for a long time on the supervisor CPU after
+    /// a short burst. After it returns home, require comparable time in
+    /// dense replies before another transfer. Never delay a return home.
+    pub fn observe_syscall(
+        &mut self, stamp: Option<u64>, private_setup: bool,
+        shared_return: impl FnOnce() -> Option<u64>,
+        request: impl FnOnce(bool) -> Option<bool>,
+    ) {
+        let previous = *self;
+        self.observe(stamp, private_setup, request);
+        if let (Self::Local { last, .. }, Self::Idle) = (previous, *self) {
+            let Some(gap) = shared_return().and_then(|t| t.checked_sub(last)) else { return };
+            if gap > Self::GAP {
+                let ticks = gap.min(Self::GAP * u64::from(Self::SAMPLE)) as u32;
+                *self = Self::Recover { ticks, last: 0 };
+            }
+        }
     }
 
     // Keep placement transitions out of the syscall classification path.
@@ -214,6 +234,15 @@ impl Burst {
         let close = |last| stamp.is_some_and(|t| t.wrapping_sub(last) <= Self::GAP);
         *self = match (*self, stamp) {
             (Self::Unavailable, _) => return,
+            (Self::Recover { ticks, .. }, None) => Self::Recover { ticks, last: 0 },
+            (Self::Recover { ticks, last }, Some(t)) if !private_setup => {
+                let elapsed = if last != 0 && close(last) { t.wrapping_sub(last) as u32 } else { 0 };
+                if elapsed >= ticks {
+                    Self::Counting { count: 1, last: t }
+                } else {
+                    Self::Recover { ticks: ticks - elapsed, last: t }
+                }
+            }
             (Self::Local { last, .. }, Some(t)) if close(last) => Self::Local { last: t, skipped: 0 },
             (Self::Local { .. } | Self::FaultLocal { .. }, _) => {
                 // Retain the return destination on a failed transfer.

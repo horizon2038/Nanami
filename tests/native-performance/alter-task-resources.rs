@@ -813,6 +813,65 @@ fn placement_requires_a_run_and_releases_on_a_gap_or_different_call() {
 }
 
 #[test]
+fn shared_workers_repay_a_bounded_pause_with_dense_replies_only() {
+    use fault_route::Burst;
+    const GAP: u64 = 1 << 23;
+    let mut run = Burst::new();
+    for tick in 1..=8 {
+        run.observe_syscall(Some(tick), false, || unreachable!(), |local| Some(local));
+    }
+    let mut short = run;
+    short.observe_syscall(None, false, || Some(GAP + 8), |local| Some(local));
+    assert!(matches!(short, Burst::Idle));
+    // Neither the fallback clock nor a failed move can lose a home CPU.
+    let mut private = run;
+    private.observe_syscall(None, false, || None, |local| Some(local));
+    assert!(matches!(private, Burst::Idle));
+    run.observe_syscall(None, false, || unreachable!(), |_| None);
+    assert!(matches!(run, Burst::Local { .. }));
+    run.observe_syscall(None, false, || Some(100 * GAP), |local| Some(local));
+    let debt = |r| match r {
+        Burst::Recover { ticks, .. } => u64::from(ticks),
+        _ => panic!("early placement"),
+    };
+    assert_eq!(debt(run), 8 * GAP);
+    // A gap, interrupted run and backwards sample do not count.
+    for stamp in [Some(101 * GAP), Some(103 * GAP), None, Some(103 * GAP + 1), Some(102 * GAP)] {
+        run.observe_syscall(stamp, false, || unreachable!(), |_| unreachable!());
+        assert_eq!(debt(run), 8 * GAP);
+    }
+    for i in 1..=8 {
+        run.observe_syscall(Some((102 + i) * GAP), false, || unreachable!(), |_| unreachable!());
+        if i < 8 { assert_eq!(debt(run), (8 - i) * GAP); }
+    }
+    for i in 1..=7 {
+        run.observe_syscall(Some(110 * GAP + i), false, || unreachable!(), |local| {
+            assert_eq!((i, local), (7, true));
+            Some(local)
+        });
+    }
+    assert!(matches!(run, Burst::Local { .. }));
+}
+
+#[test]
+fn placement_backoff_yields_to_exec_affinity_faults_and_private_setup() {
+    use fault_route::Burst;
+    let recovery = Burst::Recover { ticks: 4096, last: 1 };
+    let mut run = recovery;
+    run.after_vfork_exec();
+    assert!(run.awaiting_parent());
+    run = recovery;
+    run.affinity_changed();
+    assert!(matches!(run, Burst::Idle));
+    run = recovery;
+    run.observe_fault(Some(2), |_| unreachable!());
+    assert!(matches!(run, Burst::FaultSample { count: 1, .. }));
+    run = recovery;
+    run.observe_syscall(Some(2), true, || unreachable!(), |_| unreachable!());
+    assert!(matches!(run, Burst::Counting { count: 1, .. }));
+}
+
+#[test]
 fn a_mask_request_does_not_lose_an_outstanding_placement_return() {
     let mut run = fault_route::Burst::new();
     let mut hints = Vec::new();

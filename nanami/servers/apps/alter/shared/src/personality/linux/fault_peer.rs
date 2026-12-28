@@ -498,12 +498,17 @@ pub fn place(
             | SYS_ACCESS | SYS_FACCESSAT | SYS_FACCESSAT2 | SYS_MMAP)
         && (number != SYS_MMAP || args[3] & LINUX_MAP_ANONYMOUS == 0)
         && task.vm_members.confirms_private(slot, table_len);
-    task.burst.observe(stamp, private_setup, |local| {
-            let reply = burst_placement(pid, local, &mut cpu);
-            #[cfg(feature = "syscall-scope")]
-            runtime.syscall_scope.placement(number, false, local, reply);
-            reply
-        });
+    task.burst.observe_syscall(stamp, private_setup, || {
+        if task.vm_members.confirms_private(slot, table_len) {
+            return None;
+        }
+        stamp.or_else(nanami_runtime::diagnostics::local_stamp)
+    }, |local| {
+        let reply = burst_placement(pid, local, &mut cpu);
+        #[cfg(feature = "syscall-scope")]
+        runtime.syscall_scope.placement(number, false, local, reply);
+        reply
+    });
     if cpu.is_some() { runtime.note_guest_cpu(pid, cpu); }
 }
 

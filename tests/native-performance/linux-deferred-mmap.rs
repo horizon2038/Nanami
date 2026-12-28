@@ -74,6 +74,10 @@ impl Reader {
     }
 }
 struct Runtime {
+    #[cfg(feature = "syscall-scope")]
+    syscall_scope: scope_host::scope_controller::Controller,
+    #[cfg(feature = "syscall-scope")]
+    scope_tick: std::cell::Cell<u64>,
     deferred_mmap: deferred_mmap::Controller,
     managed: Vec<Process>, file_reader: Reader, posix_port: Word,
     monotonic_ticks: Word, monotonic_tick_hz: Word, protected: bool,
@@ -102,7 +106,12 @@ impl Runtime {
     fn can_protect_mapping(&self, _: Word, _: Word, _: Word) -> bool { true }
     fn protect_mapping(&mut self, _: Word, _: Word, _: Word, _: Word) -> bool { self.protected = true; true }
 }
+#[cfg(feature = "syscall-scope")]
+#[path = "linux-scope-host.rs"]
+mod scope_host;
 mod common {
+    #[cfg(feature = "syscall-scope")]
+    pub(crate) use crate::scope_host::scope_mmap;
 pub use crate::image_cache;
 pub mod read_worker {
     pub(crate) use crate::actor_protocol::{Mailbox, Queue, ReadJob, DONE, HELLO, WAKE_SLOT, WINDOW_BYTES};
@@ -329,6 +338,10 @@ mod deferred_mmap;
 fn setup() -> Runtime {
     EFFECTS.with_borrow_mut(|e| *e = Effects::default());
     Runtime { deferred_mmap: deferred_mmap::Controller::new(),
+        #[cfg(feature = "syscall-scope")]
+        syscall_scope: scope_host::scope_controller::Controller::monotonic(),
+        #[cfg(feature = "syscall-scope")]
+        scope_tick: std::cell::Cell::new(0),
         managed: vec![Process { pid: 1, pcb: 101, vm_group: 1, mmap_waiting: false, exited: false }],
         file_reader: Reader { size: SIZE, identity: 72 }, posix_port: 22, monotonic_ticks: 10, monotonic_tick_hz: 1000,
         protected: false, image_cache: image_cache::ImageCache::new(), rooted_channel: RootedChannel }
@@ -374,6 +387,24 @@ fn both_file_and_mapping_must_exceed_the_synchronous_boundary() {
         });
     }
 }
+#[cfg(feature = "syscall-scope")]
+#[test]
+fn file_stream_profile_counts_each_piece_once_and_ignores_a_stale_wake() {
+    use scope_host::scope_controller::MmapPhase;
+    let mut r = setup();
+    r.syscall_scope.command(1, b"nscope.time", || Some(0)).unwrap();
+    assert_eq!(start(&mut r, 1), Some(Ok(())));
+    hello(&mut r);
+    let pieces = SIZE.div_ceil(2 * 1024 * 1024);
+    for _ in 0..pieces { work(&mut r); }
+    assert!(!r.managed[0].mmap_waiting);
+    work(&mut r);
+    let phases = r.syscall_scope.mmap_totals().unwrap();
+    assert_eq!(phases[MmapPhase::FileStat as usize].calls, 1);
+    assert_eq!(phases[MmapPhase::FileStream as usize].calls, pieces as u64);
+    assert_eq!(phases[MmapPhase::SourceFill as usize].calls, 0);
+}
+
 #[test]
 fn each_request_initializes_at_most_two_mib_and_completion_is_exactly_once() {
     let mut r = setup();

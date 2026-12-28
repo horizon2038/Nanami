@@ -1,5 +1,12 @@
 //! Production rooted lookup, wire decoding and RPC counts; transport is mocked.
 #![allow(dead_code)]
+#[cfg(feature = "syscall-scope")]
+extern crate alloc;
+#[cfg(feature = "syscall-scope")]
+#[path = "linux-scope-host.rs"]
+mod common;
+#[cfg(feature = "syscall-scope")]
+use common::scope_controller;
 extern crate self as nanami_client;
 extern crate self as nanami_runtime;
 use std::cell::RefCell;
@@ -461,6 +468,10 @@ struct Process {
     rootfs: Rootfs,
 }
 struct Runtime {
+    #[cfg(feature = "syscall-scope")]
+    syscall_scope: scope_controller::Controller,
+    #[cfg(feature = "syscall-scope")]
+    scope_tick: std::cell::Cell<u64>,
     rooted_grants: u8,
     posix_port: Word,
     rooted_channel: rooted_channel::Channel,
@@ -486,6 +497,10 @@ impl Runtime {
         };
         process.cwd[..4].copy_from_slice(b"/lib");
         Self {
+            #[cfg(feature = "syscall-scope")]
+            syscall_scope: scope_controller::Controller::monotonic(),
+            #[cfg(feature = "syscall-scope")]
+            scope_tick: std::cell::Cell::new(0),
             rooted_grants: 0,
             posix_port: 1,
             rooted_channel: rooted_channel::Channel::new(),
@@ -1853,6 +1868,27 @@ fn default_hosts_resolves_the_uts_name_without_replacing_localhost() {
     }).collect();
     assert!(records.contains(&(std::net::Ipv4Addr::LOCALHOST, b"localhost")));
     assert!(records.iter().any(|(address, host)| address.is_loopback() && *host == name));
+}
+
+#[cfg(feature = "syscall-scope")]
+#[test]
+fn open_profile_counts_path_errors_without_charging_resolution_or_install() {
+    use scope_controller::IoPhase;
+    let mut r = Runtime::new();
+    r.syscall_scope.command(1, b"nscope.time", || Some(0)).unwrap();
+    assert_eq!(opening::sys_open(&mut r, 1, 0, 0, 0), Err(EFAULT));
+    let phases = r.syscall_scope.io_totals().unwrap();
+    assert_eq!(phases[IoPhase::OpenPath as usize].calls, 1);
+    assert_eq!(phases[IoPhase::OpenResolve as usize].calls, 0);
+    assert_eq!(phases[IoPhase::OpenInstall as usize].calls, 0);
+
+    let path = c"/etc/hosts";
+    PROVIDER.with_borrow_mut(|p| p.path = path.to_bytes().to_vec());
+    assert_eq!(opening::sys_open(&mut r, 1, path.as_ptr() as Word, 0, 0), Ok(3));
+    let phases = r.syscall_scope.io_totals().unwrap();
+    assert_eq!(phases[IoPhase::OpenPath as usize].calls, 2);
+    assert_eq!(phases[IoPhase::OpenResolve as usize].calls, 1);
+    assert_eq!(phases[IoPhase::OpenInstall as usize].calls, 1);
 }
 
 #[test]

@@ -22,6 +22,19 @@ cargo test --locked --release --manifest-path tests/native-performance/Cargo.tom
   --lib heap_benchmark -- --ignored --nocapture --test-threads=1
 ```
 
+To check the Alter/Linux I/O and mapping counters, run the four syscall
+fixtures with the diagnostic feature enabled.
+
+```sh
+cargo test --locked --release --manifest-path tests/native-performance/Cargo.toml \
+  --features syscall-scope --test linux-drm --test linux-path-lookup \
+  --test linux-deferred-mmap --test linux-readiness -- --test-threads=1
+```
+
+These tests use the production counters and a deterministic host clock.
+They verify which operations are counted. For elapsed time and worker
+placement use the [guest tests](alter-isolated-smp.md#reproduction).
+
 Keep measurement logs, result tables, profiles and experiment histories local
 under the ignored `out/` directory. Commit regression sources and harness
 changes, not generated measurements. Existing local measurement reports are

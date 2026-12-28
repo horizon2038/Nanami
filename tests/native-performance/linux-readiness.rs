@@ -471,7 +471,12 @@ pub mod signal_state;
 mod posix_timers {
     pub fn refresh_pending(_: &mut super::Runtime, _: usize) {}
 }
+#[cfg(feature = "syscall-scope")]
+#[path = "linux-scope-host.rs"]
+mod scope_host;
 mod common {
+    #[cfg(feature = "syscall-scope")]
+    pub(crate) use crate::scope_host::{scope_mmap, scope_shared};
     pub use crate::signal_state as signals;
 }
 
@@ -500,6 +505,10 @@ impl Process {
     }
 }
 struct Runtime {
+    #[cfg(feature = "syscall-scope")]
+    syscall_scope: scope_host::scope_controller::Controller,
+    #[cfg(feature = "syscall-scope")]
+    scope_tick: std::cell::Cell<u64>,
     graphics: [TestSession; 1],
     install_wait_on_pump: Option<(Word, ReadinessWait)>,
     mapping_share_pages_supported: std::cell::Cell<Option<bool>>,
@@ -1384,6 +1393,10 @@ fn runtime() -> Runtime {
     RETURNS.with(|v| v.borrow_mut().clear());
     let mut scratch = vec![0; 4096].into_boxed_slice();
     Runtime {
+        #[cfg(feature = "syscall-scope")]
+        syscall_scope: scope_host::scope_controller::Controller::monotonic(),
+        #[cfg(feature = "syscall-scope")]
+        scope_tick: std::cell::Cell::new(0),
         graphics: [TestSession { root_pid: 1, native_waiter: false }],
         mapping_share_pages_supported: std::cell::Cell::new(None),
         mapping_release_pages_supported: std::cell::Cell::new(None),
@@ -5176,6 +5189,23 @@ fn final_memfd_constructor_preserves_sparse_data_permissions_and_private_isolati
         }
     }
     assert_eq!(results.len(), 72);
+}
+
+#[cfg(feature = "syscall-scope")]
+#[test]
+fn shared_memfd_profile_keeps_batched_work_separate_from_the_outer_map() {
+    use scope_host::scope_controller::{MmapPhase, SharedPhase};
+    let (mut r, file, _) = final_memfd_fixture(0, 8, 2);
+    r.syscall_scope.command(1, b"nscope.time", || Some(0)).unwrap();
+    memfd::map(&mut r, 1, 0, 9 * LINUX_PAGE_SIZE, 1, 1, file, 0).unwrap();
+    let outer = r.syscall_scope.mmap_totals().unwrap();
+    assert_eq!(outer[MmapPhase::SharedConstruct as usize].calls, 1);
+    assert_eq!(outer[MmapPhase::MemfdPrivate as usize].calls, 0);
+    let inner = r.syscall_scope.shared_totals().unwrap();
+    assert_eq!(inner[SharedPhase::SinglePage as usize].calls, 0);
+    assert_eq!(inner[SharedPhase::BackingPages as usize].calls, 1);
+    assert_eq!(inner[SharedPhase::AliasPages as usize].calls, 1);
+    assert_eq!(inner[SharedPhase::PublishRights as usize].calls, 1);
 }
 
 #[test]

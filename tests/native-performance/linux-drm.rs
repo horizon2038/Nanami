@@ -10,33 +10,10 @@ const LINUX_FD_MAX: usize = 64;
 mod constants;
 use constants::*;
 #[cfg(feature = "syscall-scope")]
-#[path = "../../nanami/servers/apps/alter/shared/src/common/syscall_scope.rs"]
-mod syscall_scope;
+#[path = "linux-scope-host.rs"]
+mod common;
 #[cfg(feature = "syscall-scope")]
-#[path = "../../nanami/servers/apps/alter/shared/src/common/scope_gaps.rs"]
-mod scope_gaps;
-#[cfg(feature = "syscall-scope")]
-#[path = "../../nanami/servers/apps/alter/shared/src/common/scope_controller.rs"]
-mod scope_controller;
-#[cfg(feature = "syscall-scope")]
-#[path = "../../nanami/servers/apps/alter/shared/src/common/scope_callers.rs"]
-mod scope_callers;
-#[cfg(feature = "syscall-scope")]
-mod common {
-    pub mod scope_io {
-        pub(crate) use crate::scope_controller::IoPhase;
-        pub(crate) fn sample(runtime: &mut crate::Runtime) -> Option<crate::syscall_scope::Sample> {
-            runtime.scope_tick += 1;
-            runtime.syscall_scope.io_sample(|| Some(runtime.scope_tick))
-        }
-        pub(crate) fn record(runtime: &mut crate::Runtime,
-            sample: Option<crate::syscall_scope::Sample>, phase: IoPhase)
-        {
-            runtime.scope_tick += 1;
-            runtime.syscall_scope.record_io(sample, phase, || Some(runtime.scope_tick)).unwrap();
-        }
-    }
-}
+use common::scope_controller;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LinuxFileKind {
     SocketTcp,
@@ -104,7 +81,7 @@ struct Runtime {
     #[cfg(feature = "syscall-scope")]
     syscall_scope: scope_controller::Controller,
     #[cfg(feature = "syscall-scope")]
-    scope_tick: u64,
+    scope_tick: std::cell::Cell<u64>,
     page_fail_at: Option<usize>,
     damage_error: bool,
     alarm_error: bool,
@@ -128,7 +105,7 @@ fn runtime() -> Runtime {
         #[cfg(feature = "syscall-scope")]
         syscall_scope: scope_controller::Controller::monotonic(),
         #[cfg(feature = "syscall-scope")]
-        scope_tick: 0,
+        scope_tick: std::cell::Cell::new(0),
         page_fail_at: None,
         damage_error: false,
         alarm_error: false,
@@ -621,7 +598,7 @@ fn drm_profile_keeps_separate_small_clips_and_rejects_bad_damage_before_counting
     assert_eq!(ioctl(&mut runtime, file, 0xb1, &mut dirty), Err(EINVAL));
     assert_eq!(*runtime.syscall_scope.graphics_totals(), expected);
     assert_eq!(runtime.syscall_scope.io_totals().unwrap()[scope_controller::IoPhase::DrmClips as usize].calls, 2);
-    runtime.syscall_scope.command(1, b"nscope.stop", || Some(runtime.scope_tick + 1)).unwrap();
+    runtime.syscall_scope.command(1, b"nscope.stop", || Some(runtime.scope_tick.get() + 1)).unwrap();
     put(&mut dirty, 12, 0);
     assert_eq!(ioctl(&mut runtime, file, 0xb1, &mut dirty), Ok(0));
     assert_eq!(*runtime.syscall_scope.graphics_totals(), expected);

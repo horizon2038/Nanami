@@ -2134,6 +2134,8 @@ Each time includes sending the tasks and receiving the sums. Worker
 creation, verification and table updates are outside the timed interval.
 Speedup divides the median one-worker time by the median four-worker time.
 Repeat on one and four vCPUs with each vCPU pinned to its own host core.
+See [the Debian worker measurements](../native-performance/browser-workers.md)
+for timings on VirtIO with and without Venus.
 
 Use `/parallel#steady` for a second comparison. This waits five seconds
 before creating the pool, runs eight warmup pairs and displays all rows

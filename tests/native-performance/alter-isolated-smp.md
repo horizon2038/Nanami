@@ -875,6 +875,74 @@ the earlier ext2 provider. The regular and root profiles each ran the full
 record and offset checks twice on four vCPUs. Both followed the older
 request sequence. Those boots are excluded from the table.
 
+## Four workers after a helper exits
+
+An automatically placed fork can start on the supervisor's CPU. The
+first shared-VM child can use that CPU while the creator returns home.
+Before `c4855fbb`, subsequent automatic assignments rotated through
+CPUs 1–3 on a four-CPU system. If the creator joined a helper and
+then started a new pool, that pool could leave CPU 0 idle. The
+[per-creator rotation](../../docs/architecture.md#supervised-linux-cpu-affinity)
+lets the later pool use all allowed CPUs. Explicit affinity masks and
+fixed policy placements keep their existing rules.
+
+Compare `7ba0f587` (A) with `c4855fbb` (B). Only Alpha changed in the
+boot archive. From Nanami Shell, run
+`negoto run -b /alter/linux/debian-user d` to start Debian as UID 1000.
+Follow the
+[transition test](syscall-latency.md#parallel-computation-after-a-syscall-burst).
+Test the default layout first and then `--pool`. The first layout has
+three children plus their creator. The second joins one short-lived
+helper and then runs four new workers while the creator waits. On four
+vCPUs, also run the one- and four-worker throughput controls shown
+[below](#computation-after-utd-socket-and-mapping-calls).
+Use fresh boots A B B A B A on four vCPUs, then B A A B A B on two.
+
+Times are milliseconds for all four workers to finish, excluding the
+first trial of each case. APIC counts include the first trial. Each
+boot has six trials of four cases per layout.
+
+| vCPUs | Work | Creator A | Creator B | Pool A | Pool B |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 4 | Compute | 36.989 | 38.344 | 61.552 | 38.885 |
+| 4 | UNIX socket pairs then compute | 38.801 | 39.845 | 63.286 | 39.527 |
+| 4 | Map and unmap then compute | 38.799 | 39.102 | 63.121 | 39.088 |
+| 4 | gettid then compute | 37.488 | 38.683 | 61.920 | 37.806 |
+| 2 | Compute | 88.502 | 61.478 | 116.287 | 60.938 |
+| 2 | UNIX socket pairs then compute | 89.483 | 62.177 | 117.197 | 61.867 |
+| 2 | Map and unmap then compute | 89.929 | 62.340 | 117.783 | 62.300 |
+| 2 | gettid then compute | 89.158 | 61.472 | 115.836 | 61.663 |
+
+In the four-vCPU pool run the workers used APIC IDs 2, 3, 1, 2 on
+A and 2, 3, 1, 0 on B in the first measured compute trial. Across the
+three boots with each revision, immediately after the burst, all four
+CPUs were in use in 0/72 pool trials on A and 72/72 on B. The creator
+run used all four CPUs in 72/72 trials on both revisions and its
+medians increased by 0.8–3.7% on B.
+
+On two vCPUs the pool moved from four workers on CPU 1 to two on
+each CPU. With a participating creator, A placed three workers on
+CPU 1 and one on CPU 0 in the same compute trial. B used both CPUs
+evenly here too. This explains why just counting distinct CPUs at
+the sample points can miss a change in load distribution.
+
+Here are the aggregate throughput controls on **four vCPUs**.
+
+| Operations per second | 1 worker A | 1 worker B | 4 workers A | 4 workers B |
+| --- | ---: | ---: | ---: | ---: |
+| getpid | 1,021,998 | 1,006,981 | 849,795 | 856,740 |
+| UNIX 64 B | 173,476 | 180,357 | 123,238 | 130,757 |
+| 4 KiB untouched | 146,611 | 145,686 | 126,526 | 119,667 |
+| 4 KiB written | 77,484 | 75,843 | 50,685 | 49,441 |
+| 2 MiB untouched | 195,956 | 194,386 | 126,847 | 127,338 |
+| 2 MiB written | 25,563 | 26,876 | 13,146 | 13,222 |
+
+The 4 KiB untouched rate with four workers fell 5.4%, while UNIX
+socket throughput with four workers rose 6.1%. These changes are
+smaller than the benefit in the later pool. This comparison tests
+how the runnable workers are placed. It does not change the work
+needed to serve a socket request or release a mapping.
+
 ## Computation after UtD socket and mapping calls
 
 Compare `c4855fbb` (A) and `26bf79a1` (B) on the same four-vCPU Debian

@@ -32,6 +32,7 @@ BROWSER_PACKAGES = ["chromium", "chromium-sandbox", "surf", "suckless-tools", "x
                     "fonts-droid-fallback"]
 BROWSER_PROGRAMS = ("usr/bin/chromium", "usr/lib/chromium/chromium", "usr/lib/chromium/chrome-sandbox",
                     "usr/bin/surf", "usr/bin/dmenu", "usr/bin/xprop")
+GST_ALSA = "usr/lib/x86_64-linux-gnu/gstreamer-1.0/libgstalsa.so"
 GPU_CHECK = REPO / "tests/graphics/nanami-gpu-check"
 VENUS_ICD = "usr/share/vulkan/icd.d/virtio_icd.json"
 PRIVATE_ICD = "usr/lib/nanami/venus/icd.json"
@@ -58,6 +59,10 @@ def bootstrap_packages(graphics=False, browsers=False, audio=False):
     packages = PACKAGES + (GRAPHICS_PACKAGES if graphics else []) + (BROWSER_PACKAGES if browsers else [])
     if audio:
         packages.append("alsa-utils")
+        if browsers:
+            # WebKitGTK renders through GStreamer. Without a usable audio
+            # sink autoaudiosink can fall back to silent playback.
+            packages.append("gstreamer1.0-alsa")
     return list(dict.fromkeys(packages))
 
 
@@ -450,6 +455,11 @@ def assemble(archive, output, shared_linux=None, graphics=False, venus_build=Non
             program = entries.get("usr/bin/aplay")
             if not program or not program.isfile() or not program.size or not program.mode & 0o001:
                 raise ValueError("--with-audio requires an executable /usr/bin/aplay in the Debian rootfs")
+            if browsers:
+                plugin = entries.get(GST_ALSA)
+                if not plugin or not plugin.isfile() or not plugin.size:
+                    raise ValueError(f"--with-audio and --with-browsers require gstreamer1.0-alsa (/{GST_ALSA}) "
+                                     "in the Debian rootfs")
         if browsers:
             # Also check explicitly supplied archives and offline cache hits.
             for path in BROWSER_PROGRAMS:
@@ -613,7 +623,7 @@ def arguments(argv=None):
     parser.add_argument("--image", action="store_true", help="also build a bootable Nanami disk")
     parser.add_argument("--with-tests", action="store_true", help="include the native negoto smoke helper (disk or --image)")
     parser.add_argument("--with-audio", action="store_true",
-                        help="include Debian alsa-utils for PCM playback and device enumeration")
+                        help="include alsa-utils for PCM playback and gstreamer1.0-alsa with --with-browsers")
     parser.add_argument("--with-browsers", action="store_true",
                         help="include Chromium, Surf, the Surf URL prompt and non-root Debian profiles")
     parser.add_argument("--with-graphics", action="store_true",

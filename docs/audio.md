@@ -15,8 +15,9 @@ x86_64 disk and attach a playback device in QEMU.
 cargo xtask run --image out/debian-audio/nanami-debian.img --audio
 ```
 
-`--with-audio` adds Debian's `alsa-utils`. Omit `--with-browsers` for a
-smaller disk. For just the native services, use `cargo xtask build` and
+`--with-audio` adds Debian's `alsa-utils`. Combining it with `--with-browsers`
+includes the GStreamer ALSA plugin for Surf. Omit `--with-browsers` for
+a smaller disk. For just the native services, use `cargo xtask build` and
 `cargo xtask run --audio`. The standard x86_64 image includes the HDA driver.
 
 `--audio` selects PulseAudio on Linux, CoreAudio on macOS and SDL on other

@@ -142,10 +142,13 @@ does not install newly added packages. Existing guests can use
 ### ALSA playback
 
 Use `--with-audio` to include `alsa-utils` and its `aplay` command.
-This works with or without `--with-browsers`. The disk builder caches
+Adding `--with-browsers` also installs `gstreamer1.0-alsa`, which provides
+the [ALSA sink](https://gstreamer.freedesktop.org/documentation/alsa/alsasink.html)
+for Surf's WebKitGTK media pipeline. The disk builder caches
 `trixie-amd64-graphics-audio.tar` or
 `trixie-amd64-graphics-browsers-audio.tar` separately. A custom archive
 must contain an executable `/usr/bin/aplay` when this option is selected.
+With both options, include the GStreamer plugin `libgstalsa.so` as well.
 
 ```sh
 ./thirdparty/debian/build.py disk --with-audio --output out/debian-audio

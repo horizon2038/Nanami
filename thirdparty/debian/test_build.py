@@ -42,6 +42,7 @@ class DebianBuild(unittest.TestCase):
                                 build.docker_bootstrap_command(build.DEFAULT_MIRROR, audio=audio, browsers=browsers)):
                     packages, = [arg.removeprefix("--include=").split(",") for arg in command if arg.startswith("--include=")]
                     self.assertEqual("alsa-utils" in packages, audio)
+                    self.assertEqual("gstreamer1.0-alsa" in packages, audio and browsers)
                     self.assertEqual("chromium" in packages, browsers)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -50,10 +51,13 @@ class DebianBuild(unittest.TestCase):
                 build.assemble(root / "base.tar", root / "missing", audio=True)
             self.assertFalse((root / "missing").exists())
             archive(root / "audio.tar", [("usr/bin/aplay", b"test", None)])
+            with self.assertRaisesRegex(ValueError, "gstreamer1.0-alsa"):
+                build.assemble(root / "audio.tar", root / "missing", audio=True, browsers=True)
             build.main(["--with-audio", "--offline", "--no-shared-linux",
                         "--rootfs-tar", str(root / "audio.tar"), "--output", str(root / "result")])
             manifest = json.loads((root / "result/manifest.json").read_text())
             self.assertIn("alsa-utils", manifest["bootstrap_include"])
+            self.assertNotIn("gstreamer1.0-alsa", manifest["bootstrap_include"])
 
     def test_check_command_propagates_failure_through_the_report_pipe(self):
         # Exercise only the shell command's error handling and options.
@@ -131,12 +135,18 @@ class DebianBuild(unittest.TestCase):
             manifest = json.loads((output / "manifest.json").read_text())
             self.assertIn("debian-desktop-user", manifest["profiles"])
             self.assertIn("suckless-tools", manifest["bootstrap_include"])
+            self.assertNotIn("gstreamer1.0-alsa", manifest["bootstrap_include"])
             with tarfile.open(output / "overlay.tar") as image:
                 config = json.load(image.extractfile("debian-desktop-user/config.json"))
                 self.assertEqual(config["process"]["user"]["uid"], 1000)
                 for path, _, _ in programs:
                     member = image.getmember("debian/rootfs/" + path)
                     self.assertEqual(member.mode & 0o6001, 1)
+            archive(source, accounts + programs + [("usr/bin/aplay", b"test", None),
+                                                   (build.GST_ALSA, b"plugin", None)])
+            combined = build.assemble(source, root / "combined", audio=True, browsers=True)
+            with tarfile.open(combined / "overlay.tar") as image:
+                self.assertEqual(image.extractfile("debian/rootfs/" + build.GST_ALSA).read(), b"plugin")
 
     def test_user_profiles_get_private_directories_and_no_host_ownership(self):
         with tempfile.TemporaryDirectory() as tmp:

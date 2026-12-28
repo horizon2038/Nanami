@@ -215,6 +215,19 @@ int main(void)
     snapshot(fd, &ptr);
     CHECK(ptr.s.status.state == SNDRV_PCM_STATE_RUNNING && ptr.s.status.hw_ptr >= period);
     CHECK(ptr.s.status.tstamp.tv_sec || ptr.s.status.tstamp.tv_nsec);
+    int timestamps = SNDRV_PCM_TSTAMP_NONE;
+    CHECK(ioctl(fd, SNDRV_PCM_IOCTL_TSTAMP, &timestamps) == 0);
+    for (int i = 0; i < 3; ++i) {
+        snd_pcm_uframes_t previous = ptr.s.status.hw_ptr;
+        ptr.flags = SNDRV_PCM_SYNC_PTR_APPL | SNDRV_PCM_SYNC_PTR_AVAIL_MIN;
+        CHECK(ioctl(fd, SNDRV_PCM_IOCTL_SYNC_PTR, &ptr) == 0);
+        CHECK(ptr.s.status.state == SNDRV_PCM_STATE_RUNNING);
+        CHECK(ptr.s.status.hw_ptr >= previous && ptr.c.control.appl_ptr == frames);
+        CHECK(!ptr.s.status.tstamp.tv_sec && !ptr.s.status.tstamp.tv_nsec);
+    }
+    snd_pcm_uframes_t previous = ptr.s.status.hw_ptr;
+    snapshot(fd, &ptr);
+    CHECK(ptr.s.status.hw_ptr >= previous);
     CHECK(fcntl(fd, F_SETFL, 0) == 0 && !(fcntl(fd, F_GETFL) & O_NONBLOCK));
     for (int i = 0; i < 32; ++i) transfer(fd, period);
     struct snd_pcm_status status;
@@ -231,7 +244,11 @@ int main(void)
     CHECK(ioctl(fd, SNDRV_PCM_IOCTL_PREPARE) == 0);
     CHECK(write(fd, samples, 4 * period) == 4 * period);
     CHECK(ioctl(fd, SNDRV_PCM_IOCTL_START) == 0);
+    ptr.flags = SNDRV_PCM_SYNC_PTR_APPL | SNDRV_PCM_SYNC_PTR_AVAIL_MIN;
+    CHECK(ioctl(fd, SNDRV_PCM_IOCTL_SYNC_PTR, &ptr) == 0);
     usleep(150000);
+    CHECK(ioctl(fd, SNDRV_PCM_IOCTL_SYNC_PTR, &ptr) == 0);
+    CHECK(ptr.s.status.state == SNDRV_PCM_STATE_XRUN);
     snapshot(fd, &ptr);
     CHECK(ptr.s.status.state == SNDRV_PCM_STATE_XRUN);
     CHECK(write(fd, samples, 4) == -1 && errno == EPIPE);

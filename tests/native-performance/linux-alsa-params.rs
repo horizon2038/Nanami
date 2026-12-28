@@ -3,6 +3,13 @@
 mod params;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/alsa/ring.rs"]
 mod ring;
+#[path = "alsa/pcm.rs"]
+mod playback;
+mod state {
+    pub mod readiness {
+        pub const READY_OBJECT: usize = 1;
+    }
+}
 use nanami_uapi::audio::{Format, Profile, Sample};
 use params::*;
 

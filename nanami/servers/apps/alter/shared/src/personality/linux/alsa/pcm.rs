@@ -39,6 +39,8 @@ struct Stream {
     avail_min: Word,
     trigger: (Word, Word),
     samples: Vec<u8>,
+    // Local time before the last successful read-only SYNC_PTR sample.
+    sync_sample: Option<(Word, Word)>,
 }
 
 impl Stream {
@@ -60,6 +62,7 @@ impl Stream {
             avail_min: config.period,
             trigger: (0, 0),
             samples: Vec::new(),
+            sync_sample: None,
         }
     }
 
@@ -72,6 +75,7 @@ impl Stream {
         self.played = 0;
         self.avail_max = 0;
         self.trigger = (0, 0);
+        self.sync_sample = None;
         self.state = PREPARED;
         Ok(())
     }
@@ -112,6 +116,39 @@ impl Stream {
             audio::XRUN => XRUN,
             _ => return Err(EIO),
         };
+        Ok(())
+    }
+
+    // APPL | AVAIL_MIN without HWSYNC asks for both pointers without a
+    // hardware sync. libasound issues several such reads per write. Return
+    // only observed progress, for less than a period and at most 2 ms.
+    // Sample before the RPC so time blocked in the driver counts as age.
+    fn sync_position(&mut self, r: &mut Runtime, flags: u32, timestamps: bool) -> Result<(), i32> {
+        let cacheable = flags == (2 | 4)
+            && !timestamps
+            && !self.config.mmap
+            && self.state == RUNNING
+            && self.stop >= self.config.buffer
+            && self.delay() >= self.config.period;
+        let now = if cacheable && refresh_clock(r).is_ok() {
+            Some((r.monotonic_ticks, r.monotonic_tick_hz))
+        } else {
+            None
+        };
+        if let (Some((at, rate)), Some((ticks, hz))) = (self.sync_sample, now) {
+            if rate == hz && ticks >= at {
+                let age = (ticks - at) as u128;
+                if age * 1000 < 2 * hz as u128
+                    && age * (self.config.format.rate as u128)
+                        < self.config.period as u128 * hz as u128
+                {
+                    return Ok(());
+                }
+            }
+        }
+        self.sync_sample = None;
+        self.refresh()?;
+        self.sync_sample = now;
         Ok(())
     }
 
@@ -210,7 +247,13 @@ impl Stream {
         if frames == 0 {
             return Ok(0);
         }
-        self.refresh()?;
+        // Only this PCM can enqueue samples. Until WRITE, the hardware can
+        // only increase free space or underrun. WRITE advances the device
+        // and reports both progress and underrun itself. A lower stop
+        // threshold still needs a position check before accepting data.
+        if self.state != RUNNING || self.stop < self.config.buffer || self.available() < frames {
+            self.refresh()?;
+        }
         self.check()?;
         if self.state == DRAINING {
             return Err(EBADFD);
@@ -237,6 +280,9 @@ impl Stream {
             Err(e) => {
                 let errno = error(e);
                 if errno == EPIPE {
+                    // An underrun can first be observed at WRITE. Recover
+                    // the final played count for a subsequent STATUS.
+                    let _ = self.refresh();
                     self.state = XRUN;
                 }
                 return Err(errno);
@@ -246,6 +292,11 @@ impl Stream {
             return Err(EIO);
         }
         self.played = played;
+        // Count free space at the start of the accepted write, including
+        // progress since the caller's last POSITION.
+        if self.state == RUNNING {
+            self.avail_max = self.avail_max.max(self.available());
+        }
         self.written = self.written.checked_add(accepted).ok_or(EIO)?;
         if accepted == 0 {
             return Err(EAGAIN);
@@ -368,7 +419,7 @@ impl Pcm {
         let avail = word(&data, 80);
         data[4..].fill(0);
         if let Some(s) = &mut self.stream {
-            s.refresh()?;
+            s.sync_position(r, flags, self.timestamps)?;
             // SYNC_PTR_APPL and AVAIL_MIN mean "read from the driver".
             if flags & 2 == 0 && appl != s.written % s.boundary {
                 s.commit(r, appl)?;

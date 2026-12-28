@@ -137,6 +137,16 @@ It commits only the newly written frames, including a wrap in the ring.
 Reopening a stream gets fresh pages even when the former owner retains a
 mapping. Blocking writes, polls and drains use Alter's readiness timer.
 
+For ordinary interleaved writes, an ALSA client can read both pointers
+several times between writes. With timestamps disabled and at least one
+period queued, a read-only [`SYNC_PTR` without `HWSYNC`](https://github.com/torvalds/linux/blob/v6.12/sound/core/pcm_native.c#L2847-L2907)
+can use the last observed hardware position for less than one period,
+capped at 2 ms. The adapter never extrapolates progress from elapsed time.
+Explicit syncs, delay queries, status, polls and mapped commits still
+query the provider during playback. A write that already fits gets the
+new position in the write reply. An early stop threshold requires a
+position check before the write.
+
 ## Verify a disk
 
 The following checks use a snapshot and require no host sound service.

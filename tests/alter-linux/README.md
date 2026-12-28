@@ -1769,6 +1769,28 @@ drops only trailing empty rows from subsequent scans. Live tasks keep
 their PCB numbers and the reserved storage is reused for the next round.
 The readiness bitmap covers all 448 slots.
 
+Two optional runs exercise different paths with the same binary.
+
+```sh
+cc -std=gnu11 -O2 -Wall -Wextra -Werror -static -no-pie -pthread \
+    -DTHREAD_COUNT=440 thread-burst.c -o thread-burst
+./thread-burst --shared-exec
+./thread-burst --measure
+```
+
+`--shared-exec` adds a `CLONE_VM | SIGCHLD` child
+while all workers are alive. The child makes 96 calls to `gettid`,
+writes its PID into shared memory and executes `/proc/self/exe`. The
+new image must see a zero marker and return 42. The parent must still
+see the child's PID. Require `THREAD-BURST-SHARED-EXEC-PASS` and
+`THREAD-BURST-PASS`.
+
+For comparable measurements run `--measure` in a fresh boot. It times
+the creation loop with `CLOCK_MONOTONIC` and samples `MemFree` in KiB
+before creation, after the normal fork/exec/wait with all workers still
+alive, and after the joins. The second round tests reuse of the same
+slots. A retained pool can keep `MemFree` below its initial level.
+
 ## Private futex wakeups
 
 Use a fresh console with one or four vCPUs. Build the test on x86-64

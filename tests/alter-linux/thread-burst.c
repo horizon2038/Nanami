@@ -1,12 +1,17 @@
 /* Run this in the Debian console. A desktop session consumes more task
  * slots than the shell. Keep every thread alive until creation completes. */
 #define _GNU_SOURCE
+#include <inttypes.h>
 #include <pthread.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef THREAD_COUNT
@@ -34,7 +39,67 @@ static void *worker(void *out) {
     return out;
 }
 
-int main(void) {
+// Start as a VM peer, then exec the same binary. The parent must see the
+// peer's marker and the new image must have a fresh zero-initialized copy.
+static _Atomic pid_t marker;
+static int replace_peer(void *unused) {
+    (void)unused;
+    pid_t id = (pid_t)syscall(SYS_getpid);
+    if (id <= 0 || id == group) return 31;
+    for (int i = 0; i < 96; ++i)
+        if (syscall(SYS_gettid) != id) return 32;
+    atomic_store(&marker, id);
+    char *args[] = {"thread-burst", "--replaced", NULL};
+    char *env[] = {NULL};
+    execve("/proc/self/exe", args, env);
+    return 33;
+}
+
+static int check_peer(void) {
+    _Alignas(16) static char stack[128 * 1024];
+    atomic_store(&marker, 0);
+    pid_t child = clone(replace_peer, stack + sizeof stack, CLONE_VM | SIGCHLD, NULL);
+    if (child < 0) { perror("clone"); return 1; }
+    int status;
+    if (waitpid(child, &status, 0) != child) { perror("waitpid"); return 1; }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 42 || atomic_load(&marker) != child) {
+        fprintf(stderr, "shared exec child=%d marker=%d status=%d\n", child, atomic_load(&marker), status);
+        return 1;
+    }
+    return 0;
+}
+
+static uint64_t now_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts)) { perror("clock_gettime"); exit(1); }
+    return (uint64_t)ts.tv_sec * 1000000000 + (uint64_t)ts.tv_nsec;
+}
+
+static unsigned long free_kib(void) {
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (!f) { perror("meminfo"); exit(1); }
+    char line[160];
+    unsigned long kib;
+    while (fgets(line, sizeof line, f)) {
+        if (sscanf(line, "MemFree: %lu kB", &kib) == 1) {
+            fclose(f);
+            return kib;
+        }
+    }
+    fclose(f);
+    fputs("missing MemFree\n", stderr);
+    exit(1);
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--replaced"))
+        return atomic_load(&marker) == 0 ? 42 : 34;
+    int measure = argc == 2 && !strcmp(argv[1], "--measure");
+    int peer = argc == 2 && !strcmp(argv[1], "--shared-exec");
+    if (argc > 1 && !measure && !peer) {
+        fputs("usage: thread-burst [--measure | --shared-exec]\n", stderr);
+        return 1;
+    }
     pthread_attr_t attr;
     check(pthread_attr_init(&attr), "attr_init");
     check(pthread_attr_setstacksize(&attr, 256 * 1024), "setstacksize");
@@ -43,6 +108,8 @@ int main(void) {
         pthread_t threads[COUNT];
         pid_t ids[COUNT] = {0};
         released = 0;
+        unsigned long before = measure ? free_kib() : 0;
+        uint64_t start = measure ? now_ns() : 0;
         for (int i = 0; i < COUNT; ++i) {
             int error = pthread_create(&threads[i], &attr, worker, &ids[i]);
             if (error) {
@@ -50,6 +117,8 @@ int main(void) {
                 check(error, "pthread_create");
             }
         }
+        uint64_t elapsed = measure ? now_ns() - start : 0;
+        if (peer && check_peer()) return 7;
         // Exercise a private VM through the same second-level PCB path.
         pid_t child = fork();
         if (child == -1) { perror("fork"); return 5; }
@@ -59,6 +128,7 @@ int main(void) {
         }
         int status;
         if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status)) return 6;
+        unsigned long live = measure ? free_kib() : 0;
         check(pthread_mutex_lock(&lock), "lock");
         released = 1;
         check(pthread_cond_broadcast(&cond), "broadcast");
@@ -69,8 +139,14 @@ int main(void) {
             if (out != &ids[i] || ids[i] <= 0 || ids[i] == group) return 3;
             for (int j = 0; j < i; ++j) if (ids[j] == ids[i]) return 4;
         }
+        if (measure) {
+            printf("THREAD-BURST round=%d count=%d create-ns=%" PRIu64
+                   " before-kib=%lu live-kib=%lu joined-kib=%lu\n",
+                   round, COUNT, elapsed, before, live, free_kib());
+        }
     }
     check(pthread_attr_destroy(&attr), "attr_destroy");
+    if (peer) puts("THREAD-BURST-SHARED-EXEC-PASS");
     puts("THREAD-BURST-PASS");
     return 0;
 }

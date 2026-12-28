@@ -23,7 +23,7 @@ def check_user(command):
             "test -w /home/nanami && test -w /run/user/1000 && " + command)
 
 
-def run_framebuffer(enter, wait_for, desktop, *, apps, pixels, user=False):
+def run_framebuffer(enter, wait_for, desktop, *, apps, pixels, user=False, audio=None):
     """Only leave the shell if every selected display-only check passed."""
     command = "test ! -c /dev/dri/renderD128 && dpkg --print-architecture && "
     if user:
@@ -47,6 +47,11 @@ def run_framebuffer(enter, wait_for, desktop, *, apps, pixels, user=False):
             command = "test $? -eq 0 && "
         else:
             command += f"vk-check lvp && {zink} gl-check lvp && "
+    if audio:
+        from audio_playback import guest_commands
+        for check in guest_commands(audio):
+            enter(command + check, interval=0.15)
+            command = "test $? -eq 0 && "
     enter(command + ("xfce4-session-logout --logout" if desktop else "exit"), interval=0.19)
 
 

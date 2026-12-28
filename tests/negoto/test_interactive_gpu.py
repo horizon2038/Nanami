@@ -91,6 +91,15 @@ class ApplicationTests(unittest.TestCase):
 
 
 class WindowSequenceTests(unittest.TestCase):
+    def test_audio_requires_the_user_profile_and_every_command_to_succeed(self):
+        enter = Mock()
+        run_framebuffer(enter, None, None, apps=False, pixels=False, user=True, audio="playback")
+        commands = [call.args[0] for call in enter.call_args_list]
+        self.assertTrue(commands[0].startswith("id -u | grep -qx 1000"))
+        self.assertIn("aplay -l", commands[0])
+        self.assertEqual(commands[-1], "test $? -eq 0 && exit")
+        self.assertTrue(all(c.startswith("test $? -eq 0 && seq ") for c in commands[1:-1]))
+
     def test_user_profile_requires_both_ids_and_writable_private_directories(self):
         for desktop in (None, Mock()):
             enter = Mock()

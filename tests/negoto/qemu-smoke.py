@@ -17,6 +17,7 @@ import host_stats
 import scope_report
 import scope_disk
 import host_affinity
+import audio_playback
 import files_paint
 import net_loss
 
@@ -34,6 +35,8 @@ parser.add_argument("--interactive-framebuffer", nargs="?", choices=["vga", "vir
                     help="check fallback on standard VGA (default) or a display-only VirtIO device")
 parser.add_argument("--interactive-software", action="store_true",
                     help="check Lavapipe and Zink pixels in the display-only console or Xfce session")
+parser.add_argument("--interactive-audio", choices=["playback", "absent"],
+                    help="verify ALSA via a private QEMU WAV sink or check the no-device case")
 bundles = parser.add_mutually_exclusive_group()
 bundles.add_argument("--default-bundles", action="store_true",
                      help="type the ordinary debian and debian-desktop commands on a unified disk")
@@ -130,6 +133,8 @@ if args.interactive_framebuffer and (args.virtio_venus or args.intel_observer
                                      or not (args.debian or args.debian_desktop)):
     parser.error("--interactive-framebuffer requires a Debian profile without a GPU provider")
 interactive = args.interactive_gpu or args.interactive_framebuffer
+if args.interactive_audio and not args.interactive_framebuffer:
+    parser.error("--interactive-audio requires --interactive-framebuffer")
 if args.default_bundles and not interactive:
     parser.error("--default-bundles requires an interactive Debian check")
 if args.user_bundles and not interactive:
@@ -256,6 +261,9 @@ elif args.interactive_framebuffer == "virtio":
     command += ["-vga", "none", "-device", "virtio-vga,addr=2,xres=1920,yres=1080"]
 elif args.interactive_framebuffer:
     command += ["-vga", "std"]
+audio_checked = False
+if args.interactive_audio == "playback":
+    command += audio_playback.qemu_arguments(logs / "playback.wav")
 if args.net == "user" or (args.net is None and args.normal_devices):
     at = command.index("-nic")
     command[at:at + 2] = ["-netdev", "user,id=net0", "-device",
@@ -646,7 +654,8 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
             time.sleep(2)
             if args.interactive_framebuffer:
                 run_framebuffer(enter, wait_for, desktop, apps=args.interactive_apps,
-                                pixels=args.interactive_software, user=args.user_bundles)
+                                pixels=args.interactive_software, user=args.user_bundles,
+                                audio=args.interactive_audio)
                 if desktop:
                     wait_for(lambda _: desktop.difference(desktop.sample(), desktop.native) < .1)
                     click_at(160, 95)
@@ -658,6 +667,7 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
                         r"honoka\.venus\]|honoka\] Vulkan (?:tiles=|startup failed|disabled)", text):
                     raise RuntimeError("Honoka attempted Vulkan composition without a render service")
                 screenshot_at(logs / "framebuffer-return.png")
+                audio_checked = bool(args.interactive_audio)
                 if args.interactive_apps:
                     print(f"PASS Xfce llvmpipe OpenGL and CPU Vulkan (smp={args.smp})")
                 if args.interactive_software:
@@ -1201,6 +1211,15 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
             process.wait()
         if loss_relay is not None:
             loss_relay.close(logs / "network-loss.json")
+        # The WAV sink writes the frame count as QEMU exits. Never audit a
+        # partial file or mask an earlier failure to return from the guest.
+        if audio_checked:
+            if args.interactive_audio == "playback":
+                results = audio_playback.verify(logs / "playback.wav")
+                (logs / "playback.json").write_text(json.dumps(results, indent=2) + "\n")
+                print(f"PASS ALSA write, mmap and plug conversion (smp={args.smp})")
+            else:
+                print(f"PASS no ALSA device without an audio provider (smp={args.smp})")
         if args.app_launch_timeline:
             # Decode only after wait(): pixel comparison must not compete with
             # the VM. Captured-state matches are not a readiness/latency PASS.

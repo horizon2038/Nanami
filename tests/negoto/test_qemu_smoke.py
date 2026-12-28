@@ -65,7 +65,7 @@ class LaunchObservationTests(unittest.TestCase):
                 logs = Path(temporary)
                 process = SimpleNamespace(terminate=lambda: events.append("terminate"),
                                           kill=lambda: events.append("kill"), wait=wait)
-                exec(code, dict(process=process, subprocess=subprocess, loss_relay=None, engine=None,
+                exec(code, dict(process=process, subprocess=subprocess, loss_relay=None, engine=None, audio_checked=False,
                                 args=SimpleNamespace(app_launch_timeline=True), logs=logs,
                                 files_paint=SimpleNamespace(audit_timeline=audit), json=json))
                 self.assertFalse(json.loads((logs / "app-launch-paint-reference.json").read_text())

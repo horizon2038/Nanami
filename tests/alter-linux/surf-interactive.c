@@ -298,12 +298,40 @@ static int click(AppDisplay *display, int x, int y) {
         && fake_button(display, 1, 1, 0) != 0 && fake_button(display, 1, 0, 0) != 0;
 }
 
+/* Address the painted client even if focus has moved to another window.
+ * Check the exact process started by this observer, including its exit status. */
+static int close_surf(AppDisplay *display, int child) {
+    int status = -1;
+    const int nohang = 1; /* Linux WNOHANG. */
+    if (waitpid(child, &status, nohang) != 0) { return 0; }
+    union app_event request = {0};
+    request.client.type = 33; /* ClientMessage. */
+    request.client.display = display;
+    request.client.window = candidate;
+    request.client.message_type = XInternAtom(display, "WM_PROTOCOLS", 0);
+    request.client.format = 32;
+    request.client.data[0] = XInternAtom(display, "WM_DELETE_WINDOW", 0);
+    if (!XSendEvent(display, candidate, 0, 0, &request)) { return 0; }
+    XFlush(display);
+    for (int i = 0; i < 600; ++i) {
+        int result = waitpid(child, &status, nohang);
+        if (result == child) {
+            printf("SURF-CHILD-PID=%d SURF-CHILD-STATUS=%d\n", child, status);
+            return status == 0;
+        }
+        if (result < 0 || poll(0, 0, 50) < 0) { return 0; }
+    }
+    printf("SURF-CLOSE-TIMEOUT pid=%d\n", child);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2 && argc != 3) { return 2; }
     native_only_pixels = argc == 3 && equal(argv[2], "--native-pixels-only");
     google = argc == 3 && equal(argv[2], "--google");
     if (google && !equal(argv[1], GOOGLE_HOME)) { return 2; }
-    latency = google || (argc == 3 && equal(argv[2], "--latency"));
+    int close_after = argc == 3 && equal(argv[2], "--latency-close");
+    latency = google || close_after || (argc == 3 && equal(argv[2], "--latency"));
     timing_split = argc == 3 && equal(argv[2], "--timing-split");
     int repeat_input = argc == 3 && equal(argv[2], "--repeat-input");
     char repeat_url[1024];
@@ -449,8 +477,8 @@ int main(int argc, char **argv) {
         if (!epoch) { passed = 0; }
     }
 #endif
-    /* The owned VM controller captures the still-live browser on failure too,
-     * then terminates/reaps its QEMU. No child is left on the host system. */
+    /* Leave other modes and failed paint checks open for VM screenshots. */
+    if (passed && close_after) { passed = close_surf(display, child); }
     XCloseDisplay(display);
     dlclose(extension);
     printf("SURF-INTERACTIVE-STATUS=%d\n", !passed);

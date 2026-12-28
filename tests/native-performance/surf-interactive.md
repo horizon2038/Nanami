@@ -121,6 +121,32 @@ display :0 in the guest. Keep the browser unobscured.
 ./surf-interactive http://10.0.2.2:18086/latency --latency > /tmp/browser
 ```
 
+To measure memory across launches, start with no Surf window and use
+`--latency-close`. This mode sends `WM_DELETE_WINDOW` to the painted
+window after navigation and waits up to 30 seconds for its own child.
+Require a distinct `SURF-CHILD-PID`, `SURF-CHILD-STATUS=0` and
+`SURF-INTERACTIVE-STATUS=0` each time. Other modes leave the browser
+visible for screenshots. Run the loop on a fresh desktop for each
+display configuration.
+
+```sh
+for n in $(seq 1 24); do
+    timeout 165 ./surf-interactive http://10.0.2.2:18086/latency --latency-close || break
+    sync
+    sleep 1
+    printf 'cycle=%s ' "$n"
+    grep '^MemFree:' /proc/meminfo
+    ps -eo pid,comm | grep -E ' (surf|WebKit[^ ]*)$' || :
+done
+sleep 10
+grep '^MemFree:' /proc/meminfo
+```
+
+WebKit helpers can exit later than the window owner. Record any
+remaining helpers alongside each sample. Compare the change from
+cycle 8 to 24 and from 16 to 24 to separate later activity from
+cold loads. Cached RAM is included in the drop in free memory.
+
 Fastfetch must have a tty. The output directory must be new. Check for
 `FF-PASS` in `ff.log`. Trial 0 measures first use in the current session.
 Trials 1–5 repeat the same command in the same terminal. Each measures guest

@@ -182,8 +182,8 @@ after warmup.
 
 ## Concurrent throughput
 
-See [Alter/Linux on one and four KVM CPUs](alter-isolated-smp.md) for
-isolated-mode results and the follow-up test after a large thread group.
+See [Alter/Linux on one, two and four KVM CPUs](alter-isolated-smp.md) for
+the isolated-mode setup and the follow-up test after a large thread group.
 
 Run on x86-64 guests with synchronized TSCs, one socket, no SMT and APIC
 IDs numbered from zero. Use ordinary placement on Nanami for this test.

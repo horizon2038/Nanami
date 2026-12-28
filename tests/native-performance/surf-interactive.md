@@ -159,41 +159,19 @@ clients. Keep the whole diagnostic boot out of elapsed-time comparisons.
 
 ### Pinned Venus runs before and after the RAM ownership change
 
-The full-screen Xfce desktop ran at 1920×1080 on VirtIO Venus with
-Intel ANV. The two Debian disks used identical package manifests.
-A (`0897b1ae`) predates Alpha's [RAM ownership change](../../docs/gpu-surf.md).
-B (`8aec8a78`) includes it. The intervening commits changed tests and
-documentation. Stock Surf 2.1+git20250419-1 and WebKitGTK 2.54.5
-ran the local `--latency` test above. Each trial started from a fresh
-snapshot and used the same observer binary. No diagnostic builds or
-other test VMs ran alongside these measurements.
+Compare a baseline and candidate using the [pinned setup](alter-isolated-smp.md#reproduction),
+VirtIO Venus and identical Debian packages. Run the local `--latency`
+test on a fresh snapshot with the same X11 observer on every boot.
+Keep the renderer at its default affinity. Verify the masks of the
+vCPU threads before the test and after the second paint.
 
-The host was an Intel N150 with four physical cores. Use KVM, `-cpu host`,
-4 GiB guest RAM and virglrenderer 1.3.0. Pin vCPU i to host CPU i and
-check the masks before the test and after the second paint. Leave the
-renderer and other QEMU threads at their default affinities. Run B A A B B A
-on four vCPUs, then A B B A A B on one. Each cell shows the median of
-three boots in seconds with the minimum and maximum in parentheses.
-
-| Observer interval | 4 vCPUs A | 4 vCPUs B | 1 vCPU A | 1 vCPU B |
-| --- | ---: | ---: | ---: | ---: |
-| Mapped | 3.624 (3.599–3.714) | 1.428 (1.414–1.687) | 3.573 (3.572–3.633) | 1.304 (1.292–1.387) |
-| Responsive | 4.313 (4.271–4.431) | 2.128 (2.081–2.397) | 3.938 (3.911–3.984) | 1.814 (1.765–1.854) |
-| Ping round trip | 0.685 (0.671–0.715) | 0.698 (0.666–0.710) | 0.318 (0.311–0.331) | 0.471 (0.465–0.508) |
-| First paint | 11.511 (11.451–11.732) | 4.114 (3.934–4.453) | 12.203 (12.197–12.331) | 4.312 (4.236–4.360) |
-| Navigation | 3.715 (3.627–3.852) | 1.338 (1.306–1.349) | 4.822 (4.760–4.892) | 1.646 (1.568–1.744) |
-
-The median first paint time fell by 64% on four vCPUs and 65% on one.
-The ping round trip grew by 153 ms on one vCPU. The observer sends
-that ping as soon as it discovers the window, which happened more
-than two seconds earlier in B. The browser may still be starting up.
-
-All twelve boots passed both HTTP requests, title and pixel checks.
-After navigation each independent full-screen capture contained
-16,384 purple marker pixels. The intervals include X11 observation
-overhead and exclude desktop boot and package installation. Results
-describe this local page and GPU setup. They do not measure public
-network performance or physical display latency.
+Require both HTTP requests, window titles and pixel checks. Compare the
+medians and ranges of at least three boots per configuration on four
+vCPUs and one vCPU. The observer sends its ping when it discovers the
+window. An earlier window can mean a longer ping while the browser is
+still starting. Record both measures. See the
+[GPU allocation checks](../../docs/gpu-surf.md) for the separate failure
+and recovery tests.
 
 ### Local HTTPS check
 
@@ -213,14 +191,6 @@ guest. Repeat the request and then run
 `./surf-interactive https://desktop.test:18086/latency --latency`
 in Xfce. Check both HTTPS requests from WebKit, both X11 paint stages
 and `SURF-INTERACTIVE-STATUS=0`. Discard the guest overlay after the run.
-
-On four KVM vCPUs with VirtIO Venus at 1920×1080, curl returned 60
-before the test CA was added and succeeded afterwards. Surf
-2.1+git20250419-1 with WebKitGTK 2.54.5 loaded both URLs and passed
-both pixel checks. A separate run logging the negotiated protocol at
-the server on `8aec8a78` recorded TLS 1.3 on both WebKit requests.
-The guest also resolved `example.com` with `getent ahostsv4`. The
-browser stayed on the local fixture throughout this check.
 
 ### Public HTTPS measurement
 
@@ -267,20 +237,13 @@ this workload with the local HTTP fixture.
 
 ### Signed-out public page check
 
-On the Debian image at `7fcec48a`, the `--google` observer passed once
-on VirtIO Venus with Intel ANV and once on display-only VirtIO. Both
-fresh guests used four KVM vCPUs, a 1920×1080 Xfce desktop and the
-same Debian packages as the local test above. With the stock CA store,
-`curl -fsS https://example.com/` returned the Example Domain page.
-Surf loaded the English home page and followed the Images link.
-The two X11 paint checks, link check, final Google Images framebuffer
-and exit status passed on both boots. Neither log contained the
-unsupported syscall 239 message or a Zink allocation error.
-
-These were functional checks. Other host jobs ran during both boots.
-The Venus run also logged one GLib `waitid` warning with `ECHILD` before
-the first paint. The display-only run completed without that warning.
-The test did not enter a search or sign in.
+Use a fresh desktop with the stock CA store. Check
+`curl -fsS https://example.com/` and run the `--google` observer above
+on both VirtIO Venus and display-only VirtIO. Stay signed out. Verify
+both paint stages, the link destination, the final framebuffer and the
+browser exit status. Check the logs for GLib child status warnings,
+unsupported syscall 239 and Zink allocation errors. Keep this functional
+check separate from local timing comparisons.
 
 ### Comparing desktop boots
 
@@ -368,35 +331,12 @@ input column is the median time across twelve rounds of typing, in
 milliseconds, including the observer's own checks. Use nearest-rank
 p50 and p99 on the raw intervals within a boot.
 
-These six boots used 4 GiB of RAM and four KVM vCPUs, one per host
-core on an Intel N150, with Debian trixie, UID 1000, 1920×1080 Xfce,
-Surf 2.1+git20250419-1 and WebKitGTK 2.54.5. A used the synchronous
-VirtIO Venus service and client at `242523b3`. B used the release
-events and supervisor queues at `f0207737`. Both used Intel ANV on
-the same host, the same A9N kernel, observer and monitor binaries
-and the same local HTTP server. Use a fresh guest for each row.
-Verify the vCPU affinity masks before and after the run.
-
-All times are in ms. The two count columns are the number of samples
-and the number of intervals over 50 ms. Use the median of the three
-values in each column for each build.
-
-| Build | Elapsed | Samples | p50 | p99 | Max | Over 50 | Sum over 50 | First paint | Input | Navigation |
-| :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| B | 17878 | 3197 | 3.80 | 33.46 | 82.68 | 17 | 1038 | 4001 | 804 | 1186 |
-| A | 27833 | 3086 | 4.03 | 118.65 | 150.47 | 89 | 10272 | 4172 | 1559 | 1659 |
-| A | 27669 | 3048 | 4.04 | 119.45 | 153.51 | 88 | 10177 | 4420 | 1512 | 1585 |
-| B | 17730 | 3096 | 3.82 | 37.67 | 95.81 | 16 | 1021 | 4227 | 838 | 1283 |
-| A | 26424 | 2947 | 3.95 | 121.58 | 208.67 | 86 | 9907 | 3865 | 1442 | 1616 |
-| B | 17528 | 3144 | 3.77 | 36.56 | 95.90 | 23 | 1491 | 4168 | 799 | 1189 |
-| median A | 27669 | 3048 | 4.03 | 119.45 | 153.51 | 88 | 10177 | 4172 | 1512 | 1616 |
-| median B | 17730 | 3144 | 3.80 | 36.56 | 95.81 | 17 | 1038 | 4168 | 804 | 1189 |
-
-All six boots passed the 18 paint checks. The HTTP server recorded each
-of the twelve rounds once and in order on every boot. The median p99
-interval fell from 119.45 to 36.56 ms. The median duration of an input round
-fell from 1512 to 804 ms. This includes the six keystrokes and waiting for
-the page to acknowledge and paint that round. The monitor saw intervals
-over 50 ms on both builds. These results do not measure physical input
-or display latency. See the [GPU release comparison](../../docs/gpu-surf.md#keeping-linux-responsive-during-a-venus-unmap)
-for the separate page redraw test and the protocol used in B.
+Use a fresh desktop on four vCPUs pinned to separate host cores. Leave
+the A9N kernel, observer, monitor binary, HTTP server and browser packages
+unchanged. Require all 18 paint checks and one report from every input
+round, in order. Compare the per-boot percentiles over at least three
+boots. Inspect the count and sum of gaps over 50 ms as well. The input
+time includes the six keystrokes and the page acknowledging and painting
+that round. These observations do not measure physical display latency.
+See the [GPU release protocol](../../docs/gpu-surf.md#keeping-linux-responsive-during-a-venus-unmap)
+for a separate redraw test.

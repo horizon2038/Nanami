@@ -38,25 +38,20 @@ WebKitGTK 2.54.5-1~deb13u1. A loopback HTTP server serves
 after a click. The N150 uses Linux ANV via VirtIO Venus. Its driver
 and memory management differ from Nanami's direct Intel service.
 
-The unmodified host renderer passed at 1280×720 with four vCPUs.
-With allocation tracing in virglrenderer 1.3.0 and a 1912×1046 stream,
-one and four vCPUs also passed. The WebKit renderer's peak page-rounded
-Vulkan allocations were 67,715,072 and 61,599,744 bytes respectively.
-Both traces include two simultaneously live 18,939,996-byte requests.
-These figures exclude private driver buffers and other contexts.
-The four-vCPU run requested a smaller advertised heap. Its attempted
-limit did not match the transport context name and did not fire.
-The runs overlapped compilation and are functional checks only.
+Check the page on one and four vCPUs. Trace both the context and size of
+each Vulkan allocation to distinguish overlapping WebKit buffers from
+private driver allocations. Keep timing runs separate from instrumented
+builds.
 
 ## Failure control
 
-On that same 1912×1046 desktop, a diagnostic host renderer returned
+With the original 1912×1046 stream, a diagnostic host renderer returned
 `VK_ERROR_OUT_OF_DEVICE_MEMORY` before creating any new allocation
 that would exceed 56 MiB of live, page-rounded memory per Alter client.
 This artificially constrained host is a test of error propagation. It
 cannot measure the free memory on the original machine.
 
-* With the release ICD, the host rejected ID 135 (18,939,996 bytes
+* With the original ICD, the host rejected ID 135 (18,939,996 bytes
   with 42,655,744 bytes already live). The very next image bind
   referenced that exact missing ID. WebKit aborted at PC 0x10bcfa51c
   and Surf faulted at 0x57c, matching the physical report.
@@ -71,13 +66,8 @@ no Vulkan object. The supervised ICD must wait for the allocation
 reply before publishing the handle. This covers imports and ordinary
 allocations. Other Vulkan operations retain their existing ordering.
 
-The rebuilt Debian ICD (SHA-256
-`da22fa040d0746e507ec254a95deb4919c27b71800dad31a51c4de97b2015bff`)
-passed first paint and navigation without a `VN_PERF` override on
-both one and four vCPUs with the same 56 MiB injection. The renderer
-rejected three allocations on each run and saw subsequent allocations
-on the original context. There was no command stream error. This is
-insufficient to resolve persistent memory pressure. The physical host
+Synchronous replies make renderer failures visible. They cannot by
+themselves guarantee space for a Zink request. The physical host
 also reported a failed 1,920,000-byte Zink heap 5 allocation with
 synchronous allocation enabled. The old direct driver assigned 128 MiB
 to the entire resident pool. ANV exposed half as a 64 MiB Vulkan heap.
@@ -91,11 +81,10 @@ cannot guarantee that every later allocation will succeed.
 
 ## Regression checks with synchronous allocations
 
-With the full 1920×1080 stream in fullscreen, four KVM vCPUs passed
-both pixel checks at the ordinary host memory limit. A single vCPU
-passed both checks with the 56 MiB cap and three rejected allocations.
-The latter still produces Zink's allocation diagnostics. The important
-result is that the same client recovers and continues drawing.
+At 1920×1080 in F11 fullscreen, check both pages on one and four vCPUs
+using the ordinary memory budget, then repeat under pressure. Inspect
+both X11 pixel checks and the exit status. A Zink allocation diagnostic
+alone cannot tell whether the client recovered.
 
 To isolate the reported size, run the same fullscreen test with a
 diagnostic virglrenderer. In its Venus device memory allocation handler,
@@ -105,20 +94,12 @@ after validating the memory type and before creating the object, return
 4 KiB. Leave all other requests and the heap limit unchanged. Record
 the context, object and size at rejection and on subsequent successes.
 
-With four vCPUs this produced `heap=5 size=1920000` in Zink. The renderer
-rejected ID 168, then accepted ID 208 and four more objects of that size
-on the same context. Both X11 pixel checks passed and Surf exited with
-status 0. This exercises recovery after a transient failure. It does
-not establish that the physical failure was transient.
+Require the original context to survive the failure and accept the
+next allocation. Record the first paint, destination pixels and exit
+status. This exercises a transient failure. The original serial log
+does not establish how long its memory pressure lasted.
 
 ## Bounded retry for a private allocation
-
-Using the synchronous ICD above, reject up to three consecutive requests
-of 1,921,024 bytes. With one vCPU the host rejected IDs 121, 197 and 220.
-With four vCPUs it rejected IDs 168 and 208 and received no third
-request of that size. Both browsers obtained the expected title and
-missed the 90-second first-paint deadline. The X11 sample was
-`#f6f5f4` instead of the blue `#1256a1`. The ring stayed connected.
 
 The supervised Mesa client now waits 1 ms outside the ring lock and
 tries a private allocation once more after an explicit
@@ -128,24 +109,12 @@ original paths. The client never replays a lost reply or device loss.
 A second failure reaches the caller. The change is independent of
 the request size, application and memory type.
 
-The Debian ICD with this change (SHA-256
-`4f507316f73ae1866ca828311faaa3d4af2780f20055a0a503f14fe9c1d7995b`)
-passed both pixel checks on one and four vCPUs with the same injection.
-On one vCPU the host rejected ID 121 twice and ID 197 once, then
-accepted ID 197. On four vCPUs it rejected ID 168 twice and ID 208
-once, then accepted ID 208. In both runs Zink reported one allocation
-failure and the observer returned 0.
-
-With just one rejection on four vCPUs, the retry of ID 168 succeeded.
-Both pages painted and Zink logged no allocation error.
+Repeat the size-specific test with one rejection, then three. With
+one rejection the same object can be retried successfully. With three,
+the first object exhausts the retry and the allocator must handle the
+failure. Verify both paint stages on the same connection.
 
 ## Persistent memory pressure
-
-With the 56 MiB limit and four vCPUs, the same ICD received six
-rejections in pairs for IDs 136, 137 and 138 on memory types 0, 1 and 2.
-Each pair produced one allocation error in Zink. WebKit continued
-on the same context, and the observer verified both pages. This test
-distinguishes a recoverable failure from a successful allocation.
 
 The Debian console [negative control](gpu-linux-kvm.md#private-intel-memory-sharing-on-debian)
 caps the resident Intel pool at 128 MiB and runs
@@ -174,15 +143,9 @@ same device. The observer must still fail the pixel check because it
 never executes GPU commands. Only the observer uses the 128 MiB cap.
 Desktop probes and physical boots keep the full calculated budget.
 
-After resizing, with both one and four KVM vCPUs, ANV rejected the fifth
-16 MiB request and HasVK rejected the third 32 MiB request. All four runs
-then rejected the page-rounded Zink size twice, accepted the new image
-bind after the release and returned to zero live pages at teardown.
-The peak number of live 4 KiB pages was 16,885 for ANV and 30,047 for
-HasVK, against an observer budget of 32,768 pages. Without resizing first,
-the earlier HasVK run reached the fourth 32 MiB request (32,142 peak
-pages). The number of large allocations still depends on the distribution
-of the idle extents.
+After releasing the image and closing the client, verify that the live
+page count returns to zero. The exact number of large requests that fit
+depends on the distribution of free extents after the resize sequence.
 
 ### WebKit allocations after a desktop resize
 
@@ -233,49 +196,25 @@ device, mapping, permission and capability checks. The
 checks that a new deferred RAM alias in the middle stops a subsequent
 grant before that page.
 
-A repeat run on the updated disk recorded 72 ordered press and release
-pairs with no repeats. The median interval within a pair was 1 ms and
-the longest was 24 ms. The [X11 observer](../tests/native-performance/surf-interactive.md)
-can reproduce the twelve rounds with `--repeat-input`. These are
-guest event timestamps from a local test page. The physical Intel
-allocation failure above still needs a separate check on that board.
+Use the [X11 observer](../tests/native-performance/surf-interactive.md)
+with `--repeat-input` to check twelve rounds, each with six ordered
+press and release pairs. Inspect the WebKit repeat flag and key events
+alongside the title and pixel checks.
 
 ### Time spent lending and releasing pages
 
-Two instrumented 1920×1080 Venus boots used the same Surf input fixture
-with each of the four KVM vCPUs pinned to a separate CPU. The second
-build included the RAM ownership change in `8aec8a78`. The probes sampled
-the VirtIO GPU server's local counter on either side of `loan.lend` and
-`unmap`. Each cell gives the median in counter ticks and the sample count
-for the same rendering context.
-
-| Operation | Before | With RAM gap reuse |
-| --- | ---: | ---: |
-| Lend 1,921,024 bytes | 653,756,047 (18) | 6,321,453 (25) |
-| Wait for `UNMAP_BLOB` on release | 82,080,724 (17) | 82,232,044 (23) |
-
-Only creations taking over 3.5 million ticks and releases taking over
-3 million ticks produced records. Release samples cover all blob sizes.
-These counters include preemption. The counts depend on redraws and the
-trace thresholds. The change removes repeated ownership checks during
-grants. The driver still waits for device acknowledgement before reusing
-the mapping. See the [twelve uninstrumented boots](../tests/native-performance/surf-interactive.md#pinned-venus-runs-before-and-after-the-ram-ownership-change)
-for the effect on page latency.
+Time `loan.lend` separately from the GPU server's `unmap` call. Reusing
+the ownership result removes repeated checks during grants. The driver
+still waits for device acknowledgement before reusing the mapping.
+Compare [uninstrumented runs](../tests/native-performance/surf-interactive.md#pinned-venus-runs-before-and-after-the-ram-ownership-change)
+separately. Local counter samples include preemption.
 
 ### Keeping Linux responsive during a Venus unmap
 
-On this KVM host the long operation during a redraw was VirtIO
-`UNMAP_BLOB`. Releasing a GEM handle in WebKit used to hold up the
-Alter/Linux dispatch loop while the device processed that command.
-A different Linux process reading a procfs record every 3 ms also
-had to wait. In one instrumented run, all 27 unmaps during the page
-test overlapped a sampling gap of more than 50 ms. The median wait
-for the device was 101.8 ms.
-
-Returning from `GEM_CLOSE` earlier only moved the delay to
-`VIRTGPU_EXECBUFFER`. Two experimental boots confirmed that the
-next submission still blocked the supervisor for about 105 ms.
-The change in `970742a6` and `f0207737` therefore covers both calls.
+VirtIO `UNMAP_BLOB` can take long enough to delay unrelated Linux
+processes. Returning from `GEM_CLOSE` early only moves the delay to
+the next `VIRTGPU_EXECBUFFER` unless the supervisor defers work on the
+busy port as well. The release protocol covers both calls.
 
 1. A supervisor can opt into `UNREF_EVENTS` for a mappable resource.
    The provider checks ownership and outstanding imports. It must
@@ -299,13 +238,6 @@ renderer continue to use synchronous release. Repeated releases and
 closing a context can still wait for the service. A notification does
 not reduce the time the GPU spends processing an unmap.
 
-The following six boots used Surf 2.1+git20250419-1 and WebKitGTK
-2.54.5 on a regular Debian account. A used the earlier synchronous
-service and supervisor. B used `f0207737`. All ran with the same
-A9N kernel, 1920×1080 Xfce, Intel ANV over VirtIO Venus and four KVM
-vCPUs, each pinned to a separate N150 core. Neither build had the
-timing probes used to find the stalls.
-
 For this diagnostic, run the [worker page](../tests/alter-linux/parallel-workers.html)
 with four phases in one worker pool. Allow 1.2 seconds between phases.
 Each phase runs two warmup pairs and seven measured pairs. Append
@@ -313,33 +245,11 @@ a result row and read the document height after each measured pair
 in phases one and three. Leave the table alone in phases two and four.
 The page time covers all 72 measurements, warmups and pauses included.
 
-A separate guest process read the WebKitWebProcess main thread's
+In a separate process, read the WebKitWebProcess main thread's
 `/proc/<pid>/task/<pid>/stat` record and its process CPU clock, then
-slept for 3 ms per iteration. Use the guest realtime clock to align the
+sleep for 3 ms per iteration. Use the guest realtime clock to align the
 samples with the page and compute consecutive intervals on the monotonic
-clock. Keep intervals ending during the run. The p99 column uses the
-exclusive percentile. For the last column, count gaps between
-`requestAnimationFrame` callbacks after the first warmup pair.
-These callbacks measure activity on the page's main thread. They do
-not measure physical scanout.
-
-| Build | Page time (ms) | Intervals | p99 (ms) | Max (ms) | Long intervals (>50 ms) | Total duration of long intervals (ms) | Animation intervals over 100 ms |
-| :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| A | 13997 | 2019 | 115.03 | 139.8 | 30 | 3542 | 30 |
-| B | 10534 | 2060 | 25.81 | 45.9 | 0 | 0 | 13 |
-| B | 11564 | 2228 | 26.49 | 81.2 | 1 | 81 | 21 |
-| A | 14285 | 2034 | 111.41 | 143.3 | 34 | 3736 | 27 |
-| B | 11010 | 2207 | 24.98 | 79.9 | 3 | 209 | 18 |
-| A | 13952 | 2050 | 113.22 | 147.5 | 30 | 3498 | 32 |
-
-The median of the three per-boot p99 intervals fell from 113.22 ms to
-25.81 ms. The median count over 50 ms fell from 30 to 1. Page time fell
-from 13.997 s to 11.010 s, including 3.6 s of requested delays.
-
-The effect is clearest on the independent reader. Animation callbacks
-can still be late when WebKit needs the GPU or spends time laying out
-the document. In a separate software-rendered check the first appearance
-of a vertical scrollbar coincided with a 303 ms delay between the last
-worker finishing and the page processing the result. Hiding the scrollbar
-in the diagnostic page removed that delay. The regular browser and test
-page keep normal scrolling.
+clock. Keep intervals ending during the run and compute p99 with the
+exclusive percentile. Count gaps between `requestAnimationFrame`
+callbacks after the first warmup pair. Callbacks measure main-thread
+activity. They cannot establish physical scanout timing.

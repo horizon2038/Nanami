@@ -2201,7 +2201,7 @@ Also try starting Surf first. In this case observe and close Chromium
 first, wait for it to exit and then observe Surf. With `/latency`, send
 the Ctrl+G sequence only after the observer reports Surf's first paint.
 
-See the [memory measurements](../native-performance/browser-workers.md#two-browser-windows-in-4-gib)
+See the [memory checks](../native-performance/browser-workers.md#two-browser-windows-in-4-gib)
 for both startup orders on a 4 GiB guest.
 
 ## One and four Web Workers
@@ -2229,8 +2229,8 @@ Each time includes sending the tasks and receiving the sums. Worker
 creation, verification and table updates are outside the timed interval.
 Speedup divides the median one-worker time by the median four-worker time.
 Repeat on one and four vCPUs with each vCPU pinned to its own host core.
-See [the Debian worker measurements](../native-performance/browser-workers.md)
-for timings on VirtIO with and without Venus.
+See [the Debian worker test](../native-performance/browser-workers.md)
+for the timed runs on VirtIO with and without Venus.
 
 Use `/parallel#steady` for a second comparison. This waits five seconds
 before creating the pool, runs eight warmup pairs and displays all rows

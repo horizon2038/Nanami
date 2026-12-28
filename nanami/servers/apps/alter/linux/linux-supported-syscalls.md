@@ -400,7 +400,7 @@ CLONE_VM peers share the positions. A fork starts with none.
 Sequential write faults use a separate table of 16 recent writers
 and can request a batch within a 64-page window. Neither hint changes
 access checks, the shared VM barrier or Alpha's backing checks. See
-[the KVM measurements](../../../../../tests/native-performance/alter-isolated-smp.md).
+[the KVM tests](../../../../../tests/native-performance/alter-isolated-smp.md).
 
 Anonymous protection changes use Alpha's supervised backed-only protection
 flag. Absent pages remain absent and acquire their current VMA permissions on

@@ -191,6 +191,7 @@ fn read_contents(
         || node == VirtualNode::ProcSystemStat
         || node == VirtualNode::ProcCapLastCap
         || node == VirtualNode::ProcCpuInfo
+        || node.is_cpu_list()
         || matches!(node, VirtualNode::ProcInotifyWatches | VirtualNode::ProcInotifyInstances
             | VirtualNode::ProcInotifyEvents)
     {

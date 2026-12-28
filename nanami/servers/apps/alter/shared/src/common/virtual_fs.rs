@@ -90,6 +90,13 @@ pub enum VirtualNode {
     ProcNamespaces,
     ProcUserNamespace,
     ProcPidNamespace,
+    SysDevices,
+    SysSystem,
+    SysCpu,
+    SysCpuOnline,
+    SysCpuPossible,
+    SysCpuPresent,
+    SysCpuOffline,
 }
 
 pub const PROC_ROOT_ENTRIES: Word = 9;
@@ -190,6 +197,13 @@ impl VirtualNode {
             83 => Some(Self::ProcNamespaces),
             84 => Some(Self::ProcUserNamespace),
             85 => Some(Self::ProcPidNamespace),
+            86 => Some(Self::SysDevices),
+            87 => Some(Self::SysSystem),
+            88 => Some(Self::SysCpu),
+            89 => Some(Self::SysCpuOnline),
+            90 => Some(Self::SysCpuPossible),
+            91 => Some(Self::SysCpuPresent),
+            92 => Some(Self::SysCpuOffline),
             _ => None,
         }
     }
@@ -236,6 +250,9 @@ impl VirtualNode {
                 | Self::ProcFd
                 | Self::ProcFdInfo
                 | Self::Sys
+                | Self::SysDevices
+                | Self::SysSystem
+                | Self::SysCpu
                 | Self::SysClass
                 | Self::SysClassInput
                 | Self::SysClassGraphics
@@ -250,8 +267,12 @@ impl VirtualNode {
         )
     }
 
+    pub const fn is_cpu_list(self) -> bool {
+        matches!(self, Self::SysCpuOnline | Self::SysCpuPossible | Self::SysCpuPresent | Self::SysCpuOffline)
+    }
+
     pub const fn is_regular_file(self) -> bool {
-        matches!(
+        self.is_cpu_list() || matches!(
             self,
             Self::ProcSelfExe
                 | Self::ProcVersion
@@ -383,6 +404,13 @@ pub fn lookup(path: &[u8], graphics_enabled: bool) -> Option<VirtualNode> {
         b"/proc/net" | b"/proc/self/net" => Some(VirtualNode::ProcNet),
         b"/proc/net/arp" | b"/proc/self/net/arp" => Some(VirtualNode::ProcNetArp),
         b"/sys" => Some(VirtualNode::Sys),
+        b"/sys/devices" => Some(VirtualNode::SysDevices),
+        b"/sys/devices/system" => Some(VirtualNode::SysSystem),
+        b"/sys/devices/system/cpu" => Some(VirtualNode::SysCpu),
+        b"/sys/devices/system/cpu/online" => Some(VirtualNode::SysCpuOnline),
+        b"/sys/devices/system/cpu/possible" => Some(VirtualNode::SysCpuPossible),
+        b"/sys/devices/system/cpu/present" => Some(VirtualNode::SysCpuPresent),
+        b"/sys/devices/system/cpu/offline" => Some(VirtualNode::SysCpuOffline),
         b"/sys/class" => Some(VirtualNode::SysClass),
         b"/sys/class/input" => Some(VirtualNode::SysClassInput),
         b"/sys/class/input/event0" => Some(VirtualNode::DevKeyboard),
@@ -527,6 +555,20 @@ pub fn directory_entry(
                 name: b"class",
                 node: VirtualNode::SysClass,
             },
+            1 => DirectoryEntry { name: b"devices", node: VirtualNode::SysDevices },
+            _ => return None,
+        },
+        VirtualNode::SysDevices if index == 0 => DirectoryEntry {
+            name: b"system", node: VirtualNode::SysSystem,
+        },
+        VirtualNode::SysSystem if index == 0 => DirectoryEntry {
+            name: b"cpu", node: VirtualNode::SysCpu,
+        },
+        VirtualNode::SysCpu => match index {
+            0 => DirectoryEntry { name: b"online", node: VirtualNode::SysCpuOnline },
+            1 => DirectoryEntry { name: b"possible", node: VirtualNode::SysCpuPossible },
+            2 => DirectoryEntry { name: b"present", node: VirtualNode::SysCpuPresent },
+            3 => DirectoryEntry { name: b"offline", node: VirtualNode::SysCpuOffline },
             _ => return None,
         },
         VirtualNode::SysClass => match index {
@@ -653,7 +695,7 @@ pub fn render_entry(directory: VirtualNode, index: usize) -> Option<DirectoryEnt
         (SysDrmNodes, 0) => (b"card0", SysDrmCard),
         (SysRender, 0) => (b"dev", SysRenderDev),
         (SysRender, 1) => (b"uevent", SysRenderUevent),
-        (Sys, 1) => (b"dev", SysDev),
+        (Sys, 2) => (b"dev", SysDev),
         (SysDev, 0) => (b"char", SysDevChar),
         (SysDevChar, 0) => (b"226:0", SysDrmDevice),
         (SysDevChar, 1) => (b"226:128", SysDrmDevice),

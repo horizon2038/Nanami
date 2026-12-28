@@ -138,6 +138,70 @@ fn cpuinfo_streams_on_allocation_failure_and_retries_after_a_short_cache() {
 }
 
 #[test]
+fn sysfs_cpu_directories_coexist_with_graphics_and_render_entries() {
+    use virtual_fs::{directory_entry, lookup, render_entry};
+    let mut path = String::from("/sys");
+    let mut parent = lookup(path.as_bytes(), false).unwrap();
+    for (index, name) in [(1, "devices"), (0, "system"), (0, "cpu")] {
+        path.push('/');
+        path.push_str(name);
+        let next = lookup(path.as_bytes(), false).unwrap();
+        assert!(next.is_directory());
+        assert!(VirtualNode::from_id(next.id()) == Some(next));
+        for graphics in [false, true] {
+            let child = directory_entry(parent, index, graphics).unwrap();
+            assert!(child.node == next);
+            assert_eq!(child.name, name.as_bytes());
+            assert!(render_entry(parent, index).is_none());
+        }
+        parent = next;
+    }
+    for (index, name) in ["online", "possible", "present", "offline"].iter().enumerate() {
+        let file = lookup(format!("{path}/{name}").as_bytes(), true).unwrap();
+        assert!(file.is_regular_file() && !file.is_directory() && file.is_cpu_list());
+        assert!(VirtualNode::from_id(file.id()) == Some(file));
+        let child = directory_entry(parent, index, false).unwrap();
+        assert!(child.node == file);
+        assert_eq!(child.name, name.as_bytes());
+    }
+    assert!(lookup(format!("{path}/online2").as_bytes(), false).is_none());
+    assert!(directory_entry(parent, 4, false).is_none());
+    assert!(directory_entry(VirtualNode::Sys, 2, true).is_none());
+    let dev = render_entry(VirtualNode::Sys, 2).unwrap();
+    assert_eq!(dev.name, b"dev");
+    assert!(dev.node == VirtualNode::SysDev);
+}
+
+#[test]
+fn sysfs_cpu_lists_cover_the_machine_even_when_a_thread_has_a_smaller_mask() {
+    for (cores, expected) in [(1, "0\n"), (2, "0-1\n"), (4, "0-3\n"), (64, "0-63\n")] {
+        let mut runtime = Runtime::new();
+        runtime.online_cores = cores;
+        runtime.managed[0].cpu_mask = 1;
+        let mut shm = [0xa5u8; 32];
+        runtime.posix_shm = shm.as_mut_ptr() as Word;
+        runtime.posix_shm_size = shm.len();
+        SMP_QUERIES.set(0);
+        for name in ["online", "present", "possible", "offline"] {
+            let path = format!("/sys/devices/system/cpu/{name}");
+            let file = virtual_fs::lookup(path.as_bytes(), false).unwrap().id();
+            let bytes = if name == "offline" { b"\n".as_slice() } else { expected.as_bytes() };
+            for offset in [0, 1, 2, 3, 4, 5, usize::MAX] {
+                for len in [0, 1, 3, usize::MAX] {
+                    shm.fill(0xa5);
+                    let tail = &bytes[offset.min(bytes.len())..];
+                    let n = tail.len().min(len);
+                    assert_eq!(procfs::try_read_current_shm(&mut runtime, 9, file, offset, len), Some(Ok(n)));
+                    assert_eq!(&shm[..n], &tail[..n]);
+                    assert!(shm[n..].iter().all(|&c| c == 0xa5));
+                }
+            }
+        }
+        assert_eq!(SMP_QUERIES.get(), 0);
+    }
+}
+
+#[test]
 fn proc_retries_failed_cpu_count_then_shares_it_across_files_and_refreshes_tasks() {
     let mut runtime = Runtime::new();
     let info = virtual_fs::lookup(b"/proc/cpuinfo", false).unwrap().id();
@@ -649,6 +713,37 @@ fn pure_proc_shm_output_matches_staged_read_for_limits_offsets_and_scope() {
         }
     }
     println!("pure proc direct SHM staged-reference cases: {cases}");
+}
+
+#[test]
+fn proc_cpu_direct_reads_require_warm_inputs_and_preserve_unwritten_bytes() {
+    let mut r = Runtime::new();
+    let mut shm = [0xa5u8; 4096];
+    r.posix_shm = shm.as_mut_ptr() as Word;
+    let stat = VirtualNode::ProcSystemStat.id();
+    let info = VirtualNode::ProcCpuInfo.id();
+    SMP_QUERIES.set(0);
+    for value in [stat, info, VirtualNode::SysCpuOnline.id()] {
+        assert_eq!(procfs::try_read_current_shm(&mut r, 9, value, 0, 512), None);
+    }
+    r.online_cores = 4;
+    assert_eq!(procfs::try_read_current_shm(&mut r, 9, info, 0, 512), None);
+    assert_eq!(shm, [0xa5; 4096]);
+    assert!(r.proc_cpu_info.is_empty());
+    for value in [stat, info] {
+        for offset in [0, 5, 63, 4096, usize::MAX] {
+            for len in [0, 1, 37, 4096, usize::MAX] {
+                r.posix_shm_size = if offset == 5 { 128 } else { 4096 };
+                let mut expected = [0xa5; 4096];
+                let out = &mut expected[..len.min(r.posix_shm_size)];
+                let amount = procfs::read(&mut r, 9, value, offset, out).unwrap();
+                shm.fill(0xa5);
+                assert_eq!(procfs::try_read_current_shm(&mut r, 9, value, offset, len), Some(Ok(amount)));
+                assert_eq!(shm, expected);
+            }
+        }
+    }
+    assert_eq!(SMP_QUERIES.get(), 0);
 }
 
 #[test]

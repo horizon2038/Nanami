@@ -31,6 +31,39 @@ allocation fails or the text grows beyond that space, the window
 writer streams the full result. The buffer size never limits the
 length of the file.
 
+## Reading CPU lists
+
+Debian's `getconf _NPROCESSORS_ONLN` reads
+`/sys/devices/system/cpu/online`. Its `_NPROCESSORS_CONF` query reads
+`possible` in the same directory. Alter supplies both files, plus
+`present` and `offline`, from the same CPU count as procfs. The lists
+are independent of the caller's current affinity. Once the required
+inputs are ready, the CPU files and `/proc/stat` can write the requested
+bytes directly to the transfer buffer. The initial query and cache fill
+still run before borrowing that buffer.
+
+Build [the test](../alter-linux/proc-cpu-reads.c) on x86-64 Linux.
+
+```sh
+gcc -O2 -std=gnu11 -Wall -Wextra -Werror -static -no-pie \
+    tests/alter-linux/proc-cpu-reads.c -o proc-cpu-reads
+```
+
+Run `./proc-cpu-reads --sysfs` inside a fresh Debian guest with all
+vCPUs available to the process. Expect `PROC-CPU-PASS`. Each row
+after the initial CPU and byte counts gives the operation, read size,
+round, repetition count and total nanoseconds. Each repetition of
+`sysconf` queries both the online and configured counts. A file
+repetition includes opening, reading to EOF, closing and checking
+the CPU records. Divide by the repetition count and take the median
+of rounds 2–8 for each case.
+
+After timing, the program restricts itself to the last CPU and repeats
+the count and file checks. The `--sysfs` option also checks directory
+enumeration, relative opens, `fstatfs`, short reads, positioned reads
+and rejection of writes. Omit that option only to time revisions
+without the CPU list files.
+
 ## Verification
 
 Serial `linux-procfs`, `linux-path-lookup`, `linux-directory` and `linux-random`

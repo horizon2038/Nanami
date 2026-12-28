@@ -503,10 +503,15 @@ pub(super) fn initial_id_map(node: VirtualNode) -> &'static [u8] {
 pub(super) fn try_read_current_shm(
     runtime: &mut Runtime, caller: Word, value: Word, offset: Word, len: Word,
 ) -> Option<Result<usize, i32>> {
-    if !matches!(node(value), Some(VirtualNode::ProcStat | VirtualNode::ProcStatus
-        | VirtualNode::ProcComm | VirtualNode::ProcStatm | VirtualNode::ProcMaps
-        | VirtualNode::ProcUidMap | VirtualNode::ProcGidMap | VirtualNode::ProcSetgroups)) {
-        return None;
+    match node(value)? {
+        VirtualNode::ProcStat | VirtualNode::ProcStatus | VirtualNode::ProcComm
+        | VirtualNode::ProcStatm | VirtualNode::ProcMaps | VirtualNode::ProcUidMap
+        | VirtualNode::ProcGidMap | VirtualNode::ProcSetgroups => {}
+        // Resolve topology and allocate any cache before borrowing the SHM.
+        VirtualNode::ProcSystemStat if runtime.online_cores != 0 => {}
+        node if node.is_cpu_list() && runtime.online_cores != 0 => {}
+        VirtualNode::ProcCpuInfo if runtime.online_cores != 0 && !runtime.proc_cpu_info.is_empty() => {}
+        _ => return None,
     }
     // These readers inspect process records and format/copy into out;
     // they never use posix_shm as scratch or issue guest-memory/clock IPC.
@@ -618,6 +623,18 @@ pub(super) fn read(
     if node == VirtualNode::ProcCpuInfo {
         // At most 32 KiB with Alpha's 64-CPU limit.
         return cpu_info(runtime, 512, offset, out);
+    }
+    if node.is_cpu_list() {
+        // Alpha assigns consecutive IDs at boot and has no CPU hotplug.
+        // These are machine-wide sets even for a caller pinned to one CPU.
+        let cores = online_cores(runtime)?;
+        let mut text = Window { bytes: out, skip: offset, used: 0 };
+        match (node, cores) {
+            (VirtualNode::SysCpuOffline, _) => text.write_str("\n"),
+            (_, 1) => text.write_str("0\n"),
+            _ => writeln!(text, "0-{}", cores - 1),
+        }.map_err(|_| EIO)?;
+        return Ok(text.used);
     }
     // The current single-user guest shares native watches and poll slots
     // with other clients. Report the ceilings even as free counts change.

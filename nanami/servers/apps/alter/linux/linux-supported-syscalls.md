@@ -805,6 +805,14 @@ and `Cpus_allowed_list`. They omit these lines while the mask is unknown.
 Field 39 in `stat` reports the CPU last assigned to the task, or zero
 when an older Alpha supplies no placement.
 
+The read-only files `online`, `possible` and `present` under
+`/sys/devices/system/cpu/` report all CPUs on the machine. For example,
+four CPUs give `0-3` followed by a newline. CPU IDs remain fixed for the
+boot, so `offline` contains only a newline. Narrowing a task's affinity
+changes its allowed list and leaves these machine-wide sets unchanged.
+This interface covers the CPU lists only. Per-core topology, frequency
+and hotplug controls are unavailable.
+
 `getcpu` returns the calling task's current Nanami CPU and NUMA node 0.
 Both 32-bit outputs are optional. Alpha reports the selected CPU when
 it seals, creates or moves the task. The query needs no additional IPC

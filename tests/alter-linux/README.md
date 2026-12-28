@@ -1,7 +1,9 @@
 # Alter/Linux dynamic-loader regression
 
 [CPU feature reporting](../native-performance/linux-cpu-info.md) records
-`cpuinfo-x86_64.c`: short Linux reads, CPUID parity and guarded SSE3 execution.
+short Linux reads, CPUID parity and guarded SSE3 execution in
+`cpuinfo-x86_64.c`. The [CPU list test](../native-performance/linux-cpu-info.md#reading-cpu-lists)
+checks system-wide CPU counts before and after restricting the caller.
 
 `anonymous-hole.c` checks write-first anonymous pages, zero padding, fork/COW,
 protection changes, shared fixed replacements and a sparse 256-GiB reservation.

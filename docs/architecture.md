@@ -221,8 +221,11 @@ fails, the complete set stays assigned to the old root so a retry cannot
 affect another process.
 
 When Alpha breaks up a private 2 MiB Frame during physical release, it
-remembers up to eight recent base page numbers. These are hints for the
-next large allocation. A pool may have moved to metadata or supplied
+remembers up to sixteen recent base page numbers. Each successful reuse
+leaves a gap. The next insertion shifts newer entries into the first gap
+and evicts the oldest entry only when all sixteen slots are occupied.
+This keeps temporarily busy pools available for a later lookup.
+These numbers are hints. A pool may have moved to metadata or supplied
 individual 4 KiB pages since then. Alpha checks its current type, excludes
 live mappings and temporary aliases, and reserves all 512 pages with the
 buddy allocator. Only a successful revoke of the pool's Generic permits

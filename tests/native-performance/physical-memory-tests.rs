@@ -199,6 +199,46 @@ fn private_large_frames_reuse_the_same_ram_and_node_across_launches() {
 }
 
 #[test]
+fn private_large_reuses_working_sets_with_temporarily_busy_small_pages() {
+    let (mut memory, _) = boot(28, true);
+    memory.emulate_private_large_support_for_test();
+    let pools: Vec<_> = (0..12).map(|_| {
+        memory.allocate_private_large_frame().unwrap().unwrap().first
+    }).collect();
+    for &first in pools.iter().rev() {
+        memory.free_physical(first * 4096, 2 << 20).unwrap();
+    }
+    let free = memory.physical_memory_info().unwrap().free_pages;
+    let nodes = FAKE.with_borrow(|f| f.nodes);
+    // A browser launch needs nine large frames while three older pools
+    // are temporarily split between small allocations. Vary the busy pools.
+    for round in 0..16 {
+        let start = 9 - 3 * (round % 4);
+        let busy = &pools[start..start + 3];
+        for &first in busy {
+            memory.allocate_physical_at((first + 17) * 4096, 4096, false).unwrap();
+        }
+        let mut used = Vec::new();
+        for _ in 0..9 {
+            let frame = memory.allocate_private_large_frame().unwrap().unwrap();
+            assert!(frame.large);
+            assert!(!busy.contains(&frame.first));
+            assert!(!used.contains(&frame.first));
+            assert!(pools.contains(&frame.first), "unnecessary pool in round {round}");
+            used.push(frame.first);
+        }
+        for first in used {
+            memory.free_physical(first * 4096, 2 << 20).unwrap();
+        }
+        for &first in busy {
+            memory.free_physical((first + 17) * 4096, 4096).unwrap();
+        }
+        assert_eq!(memory.physical_memory_info().unwrap().free_pages, free);
+        assert_eq!(FAKE.with_borrow(|f| f.nodes), nodes);
+    }
+}
+
+#[test]
 fn a_busy_page_or_temporary_alias_prevents_private_large_reuse() {
     let (mut memory, _) = boot(28, true);
     memory.emulate_private_large_support_for_test();

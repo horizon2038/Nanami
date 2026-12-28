@@ -9,7 +9,8 @@ pub(crate) const BYTES: usize = 1 << BITS;
 pub(crate) const PAGES: usize = BYTES / PAGE_SIZE;
 const SLICE: usize = 1 << (usize::BITS - 1);
 const TEMP: usize = 0x6a00_0000;
-const RECENT_DEMOTIONS: usize = 8;
+// Leave room for pools used by small pages during the next large allocation.
+const RECENT_DEMOTIONS: usize = 16;
 
 pub(super) fn is_slice_key(key: usize) -> bool { key & SLICE != 0 }
 
@@ -593,8 +594,12 @@ impl MemoryManager {
             let Some((_, record)) = self.private_large_free_record(first, end_page) else { break; };
             if record.mapping.is_some() { return Err(CapabilityError::IllegalOperation); }
             self.demote_private_large_pool(record.first)?;
-            self.private_large.returned.rotate_right(1);
-            self.private_large.returned[0] = Some(record.first);
+            // Reuse leaves gaps. Shift only up to the first gap so that a
+            // temporarily busy pool stays a candidate until the list fills.
+            let recent = &mut self.private_large.returned;
+            let free = recent.iter().position(Option::is_none).unwrap_or(recent.len() - 1);
+            recent[..=free].rotate_right(1);
+            recent[0] = Some(record.first);
         }
         // A failed node/source preparation may have only a sentinel, without
         // a private-large record. Check interior chunks of a larger owner too.

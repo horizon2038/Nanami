@@ -6938,6 +6938,30 @@ fn unrelated_untimed_futex_wakes_skip_task_lookups_but_drain_stopped_results() {
 }
 
 #[test]
+fn futex_timer_work_skips_only_deadlines_covered_by_an_earlier_live_alarm() {
+    for (armed, scans) in [(100, 2), (101, 0), (102, 2), (103, 2)] {
+        let mut r = runtime();
+        r.managed[1].pid = 2;
+        r.managed[1].vm_group = 1;
+        r.poll_objects.insert(poll_objects::Object::Timer(poll_objects::Timer {
+            clock: 1, deadline: Some(armed), interval: 0, expirations: 0, nonblocking: false,
+        })).unwrap();
+        arm_clock_timer(&mut r).unwrap();
+        let word = 42u32;
+        let timeout = [0usize, 2_000_000];
+        let wait = LinuxSyscallContext { number: SYS_FUTEX,
+            args: [&word as *const _ as Word, 128, 42, timeout.as_ptr() as Word, 0, 0] };
+        assert_eq!(futex::dispatch(&mut r, 1, wait), EmulationAction::Park);
+        assert_eq!(futex::next_deadline(&r), Some(102));
+        assert_eq!(r.clock_deadline, Some(armed.min(102)));
+        let wake = LinuxSyscallContext { args: [wait.args[0], 129, 1, 0, 0, 0], ..wait };
+        assert_eq!(futex::dispatch(&mut r, 2, wake), EmulationAction::Return(1));
+        assert_eq!(r.clock_deadline, Some(armed));
+        assert_eq!(r.arms.len(), scans + 1, "other alarm {armed}");
+    }
+}
+
+#[test]
 fn futex_rechecks_the_alarm_when_discarding_a_stale_timed_wait() {
     for replace in [false, true] {
         let mut r = runtime();

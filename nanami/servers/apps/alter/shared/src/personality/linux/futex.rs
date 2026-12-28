@@ -172,13 +172,13 @@ pub(super) fn pump(runtime: &mut Runtime) {
     pump_from(runtime, 0, None, true);
 }
 
-/// Report removal or completion of timed waits, including a timeout
-/// unrelated to the address that triggered this pass.
+/// Report when removing a wait could change the active alarm, including
+/// a timeout unrelated to the address that triggered this pass.
 fn pump_from(
     runtime: &mut Runtime, mut cursor: usize, handoff: Option<(Word, Word)>, sweep: bool,
 ) -> bool {
     let now = runtime.monotonic_ticks;
-    let mut deadlines_changed = false;
+    let mut rearm = false;
     // This walk only updates existing Task.wait fields. No helper inserts or
     // removes task rows, so slot order stays stable without a snapshot Vec.
     while let Some((pid, wait)) = runtime.tasks.next_waiter(&mut cursor) {
@@ -189,7 +189,7 @@ fn pump_from(
             continue;
         }
         if !waiting(runtime, pid) {
-            deadlines_changed |= wait.deadline.is_some();
+            rearm |= poll_wait::can_change_alarm(runtime, wait.deadline);
             if let Some(task) = runtime.tasks.ensure_at(cursor - 1, pid) {
                 task.wait = None;
             }
@@ -201,7 +201,7 @@ fn pump_from(
                 .map(|_| -(wait.timeout_errno as isize))
         });
         if let Some(value) = value {
-            deadlines_changed |= wait.deadline.is_some();
+            rearm |= poll_wait::can_change_alarm(runtime, wait.deadline);
             // A condition variable exposes the presence of kernel waiters
             // in its first word. Signals clear it on wake. A timeout also
             // removes a waiter, even if its thread is currently stopped.
@@ -229,7 +229,7 @@ fn pump_from(
             }
         }
     }
-    deadlines_changed
+    rearm
 }
 
 fn wake(
@@ -287,7 +287,11 @@ pub(crate) fn park(
         return Err(ESRCH);
     }
     // An interrupted timed wait can leave a stale entry until the next pump.
-    if wait.deadline.is_none() && previous.and_then(|old| old.deadline).is_none() {
+    // A strictly earlier live alarm covers both changes. Its handler
+    // revisits the remaining waits before programming the next alarm.
+    if !poll_wait::can_change_alarm(runtime, wait.deadline)
+        && !poll_wait::can_change_alarm(runtime, previous.and_then(|old| old.deadline))
+    {
         return Ok(());
     }
     if let Err(errno) = arm_clock_timer(runtime) {

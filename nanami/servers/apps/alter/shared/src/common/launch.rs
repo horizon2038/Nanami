@@ -312,8 +312,8 @@ fn spawn_rootfs_linux_image(
         .as_ref()
         .map(|context| &context.rootfs.root[..context.rootfs.root_len])
         .unwrap_or(b"/alter/linux");
-    let ids = info.context.as_ref().map(|context| context.rootfs.credentials).unwrap_or_default();
-    let access = (ids != Default::default()).then_some((root, ids));
+    let ids = info.context.as_ref().map(|context| context.rootfs.credentials);
+    let access = ids.map(|ids| (root, ids));
     let loaded =
         match load_checked_linux_elf(runtime, executable_offset as Word, executable_len as Word, None, access) {
             Ok(loaded) => loaded,

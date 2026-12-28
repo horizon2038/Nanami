@@ -420,13 +420,14 @@ mod tests {
         metadata.interpreter_offset = 0;
         metadata.interpreter_size = path.len();
         let exe = LoadedElfImage { address: path.as_ptr() as Word, size: path.len(), metadata };
-        let ids = vfs::PathCredentials { uid: 1000, gid: 1000 };
-        // No second image is queued. The load failure must propagate.
-        assert!(prepare_as(&mut state::Runtime::new(), &exe, b"/guest", ids).is_err());
-        BACKEND.with_borrow(|backend| {
-            assert_eq!(backend.opened.last().unwrap(), b"/guest/lib64/ld-linux-x86-64.so.2");
-            assert_eq!(backend.ids, Some((b"/guest".to_vec(), ids)));
-        });
+        for ids in [vfs::PathCredentials::default(), vfs::PathCredentials { uid: 1000, gid: 1000 }] {
+            // No second image is queued. The load failure must propagate.
+            assert!(prepare_as(&mut state::Runtime::new(), &exe, b"/guest", Some(ids)).is_err());
+            BACKEND.with_borrow(|backend| {
+                assert_eq!(backend.opened.last().unwrap(), b"/guest/lib64/ld-linux-x86-64.so.2");
+                assert_eq!(backend.ids, Some((b"/guest".to_vec(), ids)));
+            });
+        }
     }
 
     fn compare_legacy_contents(segments: &[LoadSegment]) {

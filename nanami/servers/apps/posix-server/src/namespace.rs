@@ -145,9 +145,11 @@ pub(crate) fn handle(runtime: &mut Runtime, message: ServiceRequest) -> (Word, W
     };
     let client_output = session.shm_local + original.output_offset;
     let open_prefix = core::mem::size_of::<PathOpenResult>();
+    let image_stat = PathImageStat::requested(&original);
     let mut file_status = if file_open {
         if original.target_bytes != core::mem::size_of::<Word>()
-            || original.output_bytes != 0
+            || (original.output_bytes != 0 && !image_stat)
+            || request.output_bytes != original.output_bytes
         {
             return invalid;
         }
@@ -161,6 +163,14 @@ pub(crate) fn handle(runtime: &mut Runtime, message: ServiceRequest) -> (Word, W
         // This dispatch owns both tables until the provider replies.
         if !can_allocate_open_file_and_fd(runtime, index) {
             return (VFS_PATH_RESPONSE_ERROR, VFS_PATH_ERROR_FD_LIMIT, 0);
+        }
+        if image_stat {
+            // A provider that omits the output must not leave a stale
+            // version from another open in the shared filesystem window.
+            unsafe {
+                core::ptr::write_unaligned((runtime.vfs_shm + OUTPUT_OFFSET) as *mut PathImageStat,
+                    PathImageStat::default());
+            }
         }
         let mut flags = 0;
         if options.writable { flags |= POSIX_O_WRITABLE; }
@@ -243,6 +253,16 @@ pub(crate) fn handle(runtime: &mut Runtime, message: ServiceRequest) -> (Word, W
                     let _ = vfs_close(runtime.vfs_port, handle);
                 }
                 return invalid;
+            }
+            if image_stat {
+                let stat = unsafe {
+                    core::ptr::read_unaligned((runtime.vfs_shm + OUTPUT_OFFSET) as *const PathImageStat)
+                };
+                if !stat.valid() {
+                    let _ = vfs_close(runtime.vfs_port, handle);
+                    return (VFS_PATH_RESPONSE_ERROR, VFS_PATH_ERROR_IO, 0);
+                }
+                unsafe { core::ptr::write_unaligned(client_output as *mut PathImageStat, stat); }
             }
             let (status, fd, _) = alloc_open_file_and_fd(
                 runtime, index, FdKind::Regular, handle, file_status,

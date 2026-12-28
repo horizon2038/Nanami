@@ -110,9 +110,16 @@ and `AT_SYMLINK_NOFOLLOW`. These queries do not grant access to a later
 operation. The reported ID inside a user namespace does not affect this check.
 
 A credentialed loader open checks execute permission on the resolved inode
-and keeps the read description private to Alter. The version check still
-applies on cache hits and reopened script headers. Executable, shebang
-interpreter and PT_INTERP lookup all use the task's backing permissions.
+and keeps the read description private to Alter. Prepared root filesystems
+use the same operation for UID 0. The filesystem returns the size and
+versioned inode identity in that reply, avoiding a separate stat on a
+cache hit. An inode with no usable version is ineligible for reuse.
+An older server can reject the extra output before opening the file.
+Alter then requests the same rooted execute check with the same IDs and
+queries the opened description. A lost reply never triggers a retry.
+Cache hits require a matching version. The executable, reopened script
+header, shebang interpreter and PT_INTERP all use the task's backing
+permissions.
 Removing the applicable execute bit makes a later exec fail with `EACCES`.
 Ordinary reads and private mappings retain their own access checks.
 

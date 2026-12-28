@@ -147,8 +147,13 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
         }
         let access = PathCreate::existing_access(request.operation, request.flags);
         let truncate = access.is_some() && request.flags & VFS_PATH_TRUNCATE != 0;
+        let image_stat = PathImageStat::requested(&request);
         let creation = if access.is_some() || matches!(request.operation, VFS_PATH_MKDIR | VFS_PATH_CREATE_FILE) {
-            if request.output_bytes != 0 { return Err(Error::Invalid); }
+            if request.output_bytes != 0 && (!image_stat || request.output_offset
+                .checked_add(request.output_bytes).is_none_or(|end| end > session.shm_size))
+            {
+                return Err(Error::Invalid);
+            }
             let value = super::path_input::word(session.shm_local, session.shm_size,
                 request.target_offset, request.target_bytes)?;
             Some(PathCreate::from_request(request.operation, request.flags, value)
@@ -235,7 +240,8 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
                 && request.flags & VFS_PATH_ALLOW_MISSING != 0);
         // Mutations need the exact leaf retained across disk I/O.
         let cacheable = matches!(request.operation,
-            VFS_PATH_RESOLVE | VFS_PATH_OPEN_READONLY | VFS_PATH_READLINK | VFS_PATH_STAT);
+            VFS_PATH_RESOLVE | VFS_PATH_OPEN_READONLY | VFS_PATH_OPEN_EXECUTABLE
+            | VFS_PATH_READLINK | VFS_PATH_STAT);
         let (resolved, inode) = disk::resolve_for(runtime, root, start, &path, follow,
             allow_missing, creating || remove, cacheable, credentials)?;
         if remove {
@@ -261,8 +267,21 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
         if let (Some(required), Some(node)) = (access, resolved.node) {
             let file = inode.map_or_else(|| read_inode(runtime, node.inode).map_err(|_| Error::Io), Ok)?;
             let options = creation.ok_or(Error::Invalid)?;
-            return open_existing(runtime, message.identifier, &resolved, file, credentials,
-                required, options.writable, truncate);
+            let opened = open_existing(runtime, message.identifier, &resolved, file, credentials,
+                required, options.writable, truncate)?;
+            if image_stat {
+                // Match FSTAT_INCLUDE_VERSION, including the no-cache result
+                // for mapped pages. No second walk or stat IPC is needed.
+                let handle = runtime.handles[opened.0];
+                let info = PathImageStat {
+                    identity: file_io::versioned_file_identity(runtime, handle),
+                    size: handle.size as Word,
+                };
+                unsafe {
+                    ptr::write_unaligned((session.shm_local + request.output_offset) as *mut PathImageStat, info);
+                }
+            }
+            return Ok(opened);
         }
         if creating {
             if resolved.node.is_some() { return Err(Error::Exists); }

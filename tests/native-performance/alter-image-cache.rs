@@ -47,6 +47,9 @@ struct Backend {
     change_during_read: bool,
     fail_read: bool,
     fail_stat: bool,
+    legacy_rooted_open: bool,
+    rooted_attempts: usize,
+    lost_open_reply: bool,
     deny_exec: bool,
     fail_recheck: bool,
     stat_calls: usize,
@@ -334,7 +337,18 @@ pub mod vfs {
         assert_eq!(data(request.root_offset, request.root_bytes), b"/root");
         assert_eq!(data(request.path_offset, request.path_bytes), b"/elf");
         assert_eq!(data(request.target_offset, request.target_bytes), &0usize.to_le_bytes());
+        BACKEND.with_borrow_mut(|b| b.rooted_attempts += 1);
+        if BACKEND.with_borrow(|b| b.lost_open_reply) { return Err(PathError::Transport); }
+        if BACKEND.with_borrow(|b| b.legacy_rooted_open) {
+            if request.output_bytes != 0 { return Err(PathError::Filesystem(VFS_PATH_ERROR_INVALID)); }
+            return Ok((7, VFS_FILE_TYPE_REGULAR));
+        }
         if BACKEND.with_borrow(|b| b.deny_exec) { return Err(PathError::Filesystem(VFS_PATH_ERROR_ACCESS)); }
+        assert!(PathImageStat::requested(&request));
+        let info = BACKEND.with_borrow(|b| PathImageStat { identity: b.identity, size: b.bytes.len() });
+        let output = (port + request.output_offset) as *mut PathImageStat;
+        assert_eq!(unsafe { output.read_unaligned() }, PathImageStat::default());
+        if !BACKEND.with_borrow(|b| b.fail_stat) { unsafe { output.write_unaligned(info); } }
         Ok((7, VFS_FILE_TYPE_REGULAR))
     }
 }
@@ -824,8 +838,11 @@ fn guest_exec_checks_the_backing_ids_on_each_open_even_with_a_cached_image() {
     };
     let initial = exec(b"/root/elf").ok().unwrap();
     let reads = BACKEND.with_borrow(|b| b.reads);
-    assert_eq!(exec(b"/root/elf").ok().unwrap().identity, initial.identity);
     let stats = BACKEND.with_borrow(|b| b.stat_calls);
+    assert_eq!(exec(b"/root/elf").ok().unwrap().identity, initial.identity);
+    // A rooted open returns its own version and size. A hit still needs
+    // that open, but should have no follow-up stat or read requests.
+    BACKEND.with_borrow(|b| assert_eq!((b.stat_calls, b.reads), (stats, reads)));
     BACKEND.with_borrow_mut(|b| b.deny_exec = true);
     for path in [b"/root/elf".as_slice(), b"/rootfs/elf", b"/elf"] {
         assert!(matches!(exec(path), Err(LoadError::PermissionDenied)));
@@ -838,6 +855,41 @@ fn guest_exec_checks_the_backing_ids_on_each_open_even_with_a_cached_image() {
         assert_eq!((b.opens, b.stat_calls, b.closes), (0, stats, 2));
         assert_eq!(b.reads, reads);
     });
+}
+
+#[test]
+fn older_rooted_opens_keep_the_same_credentials_and_require_a_separate_stat() {
+    let mut window = vec![0; 65536];
+    let mut runtime = fixture(&mut window);
+    runtime.posix_port = runtime.posix_shm;
+    let ids = vfs::PathCredentials { uid: 70001, gid: 70002 };
+    let access = Some((b"/root".as_slice(), ids));
+    let mut open = || {
+        window[..9].copy_from_slice(b"/root/elf");
+        loader::open_script(&runtime, 9, access)
+    };
+    BACKEND.with_borrow_mut(|b| b.legacy_rooted_open = true);
+    let fd = open().ok().unwrap();
+    posix::posix_close(runtime.posix_port, fd).unwrap();
+    BACKEND.with_borrow_mut(|b| b.deny_exec = true);
+    assert!(matches!(open(), Err(loader::LoadError::PermissionDenied)));
+    BACKEND.with_borrow(|b| assert_eq!((b.rooted_attempts, b.stat_calls, b.closes, b.opens), (4, 2, 2, 0)));
+    BACKEND.with_borrow_mut(|b| b.lost_open_reply = true);
+    assert!(matches!(open(), Err(loader::LoadError::Io)));
+    BACKEND.with_borrow(|b| assert_eq!((b.rooted_attempts, b.stat_calls, b.closes, b.opens), (5, 2, 2, 0)));
+}
+
+#[test]
+fn guest_open_with_missing_stat_closes_its_fd_before_any_read_or_stat() {
+    let mut window = vec![0xff; 65536];
+    let mut runtime = fixture(&mut window);
+    runtime.posix_port = runtime.posix_shm;
+    window[..9].copy_from_slice(b"/root/elf");
+    let ids = vfs::PathCredentials { uid: 70001, gid: 70002 };
+    BACKEND.with_borrow_mut(|b| b.fail_stat = true);
+    assert!(matches!(loader::load_checked_linux_elf(&mut runtime, 0, 9, None, Some((b"/root", ids))),
+        Err(loader::LoadError::Io)));
+    BACKEND.with_borrow(|b| assert_eq!((b.opens, b.closes, b.stat_calls, b.reads), (0, 1, 0, 0)));
 }
 
 #[test]

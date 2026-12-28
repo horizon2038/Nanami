@@ -69,7 +69,9 @@ pub(super) fn sys_execve(
     } else {
         b"/alter/linux"
     };
-    let access = (rootfs.credentials != Default::default()).then_some((root, rootfs.credentials));
+    let ids = (rootfs.root_len != 0 || rootfs.credentials != Default::default())
+        .then_some(rootfs.credentials);
+    let access = ids.map(|ids| (root, ids));
     let mut depth = 0;
     let loaded = loop {
         // Keep the requested name for AT_EXECFN, and the actual executable
@@ -143,7 +145,7 @@ pub(super) fn sys_execve(
         return Err(ExecError::Errno(ENOEXEC));
     }
     let interpreter =
-        io_stage!(runtime, ExecInterpreter, crate::common::dynamic::prepare_as(runtime, &loaded, root, rootfs.credentials)).map_err(map_load_error)?;
+        io_stage!(runtime, ExecInterpreter, crate::common::dynamic::prepare_as(runtime, &loaded, root, ids)).map_err(map_load_error)?;
     let preferred_image_base = preferred_exec_image_base(personality, &loaded.metadata);
     let exec_elf = current_elf_metadata_from_loaded(&loaded.metadata, preferred_image_base);
     let main_may_share = personality == OsPersonality::Linux
@@ -249,9 +251,6 @@ fn read_script_header(
 ) -> Result<([u8; super::exec_script::HEADER_BYTES], usize), i32> {
     let fd = crate::loader::open_script(runtime, path_len, access).map_err(map_load_error)?;
     let result = (|| {
-        // The script path was reopened after the ELF probe. Check that
-        // description too, since it may now name a replacement inode.
-        crate::loader::executable_identity(runtime, fd).map_err(map_load_error)?;
         let mut header = [0; super::exec_script::HEADER_BYTES];
         let mut copied = 0;
         while copied < header.len() {

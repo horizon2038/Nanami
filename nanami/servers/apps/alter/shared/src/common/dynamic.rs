@@ -30,14 +30,14 @@ pub fn prepare_in_root(
     executable: &LoadedElfImage,
     root: &[u8],
 ) -> Result<Option<Interpreter>, LoadError> {
-    prepare_as(runtime, executable, root, PathCredentials::default())
+    prepare_as(runtime, executable, root, None)
 }
 
 pub(crate) fn prepare_as(
     runtime: &mut Runtime,
     executable: &LoadedElfImage,
     root: &[u8],
-    credentials: PathCredentials,
+    credentials: Option<PathCredentials>,
 ) -> Result<Option<Interpreter>, LoadError> {
     let meta = &executable.metadata;
     if !meta.has_interpreter {
@@ -70,7 +70,7 @@ pub(crate) fn prepare_as(
     }
     // A credentialed open resolves PT_INTERP (including absolute symlinks)
     // in one rooted walk. Only legacy native opens need a canonical name.
-    let access = (credentials != PathCredentials::default()).then_some((root, credentials));
+    let access = credentials.map(|ids| (root, ids));
     let mut canonical = [0u8; 256];
     let path = if access.is_none() {
         let len = resolve_interpreter(runtime, root, path, &mut canonical)?;

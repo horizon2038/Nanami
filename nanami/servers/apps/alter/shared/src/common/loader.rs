@@ -287,18 +287,20 @@ pub fn validate_linux_elf(
     parse_elf64_header(header).map_err(map_elf_error)
 }
 
-/// A non-root image is loaded on behalf of the backing filesystem IDs,
-/// even when a nested user namespace presents them as uid/gid zero.
+/// Prepared trees use a rooted open for every identity, including root.
+/// A nested namespace can change visible IDs but never these backing IDs.
 pub(crate) type ImageAccess<'a> = Option<(&'a [u8], vfs::PathCredentials)>;
 
 pub(crate) fn open_script(
     runtime: &Runtime, path_len: Word, access: ImageAccess<'_>,
 ) -> Result<Word, LoadError> {
     let (path, len) = read_client_path(runtime, 0, path_len)?;
-    open_image(runtime, &path[..len], access)
+    open_image(runtime, &path[..len], access).map(|(fd, _)| fd)
 }
 
-fn open_image(runtime: &Runtime, native: &[u8], access: ImageAccess<'_>) -> Result<Word, LoadError> {
+fn open_image(
+    runtime: &Runtime, native: &[u8], access: ImageAccess<'_>,
+) -> Result<(Word, vfs::PathImageStat), LoadError> {
     use core::mem::size_of;
     use vfs::*;
     if native.is_empty() || native.len() > runtime.posix_shm_size {
@@ -306,15 +308,17 @@ fn open_image(runtime: &Runtime, native: &[u8], access: ImageAccess<'_>) -> Resu
     }
     let Some((root, ids)) = access else {
         copy_path_to_posix_shm(runtime, native);
-        return posix::posix_open(runtime.posix_port, 0, native.len(), 0)
-            .map_err(map_load_request_error);
+        let fd = posix::posix_open(runtime.posix_port, 0, native.len(), 0)
+            .map_err(map_load_request_error)?;
+        return stat_open_image(runtime, fd);
     };
     let guest = native.strip_prefix(root).filter(|path| path.starts_with(b"/"))
         .ok_or(LoadError::PermissionDenied)?;
     let root_offset = size_of::<PathRequest>() + size_of::<PathCredentials>();
     // The input is one prefixed pathname. Keep both slices in that copy.
     let target = root_offset.checked_add(native.len()).ok_or(LoadError::InvalidArgument)?;
-    if root.is_empty() || target.checked_add(size_of::<Word>()).is_none_or(|end| end > runtime.posix_shm_size) {
+    let output = target.checked_add(size_of::<Word>()).ok_or(LoadError::InvalidArgument)?;
+    if root.is_empty() || output.checked_add(size_of::<PathImageStat>()).is_none_or(|end| end > runtime.posix_shm_size) {
         return Err(LoadError::InvalidArgument);
     }
     let request = PathRequest {
@@ -323,8 +327,8 @@ fn open_image(runtime: &Runtime, native: &[u8], access: ImageAccess<'_>) -> Resu
         root_offset, root_bytes: root.len(),
         path_offset: root_offset + root.len(), path_bytes: guest.len(),
         target_offset: target, target_bytes: size_of::<Word>(),
+        output_offset: output, output_bytes: size_of::<PathImageStat>(),
         flags: VFS_PATH_WITH_CREDENTIALS | VFS_PATH_FOLLOW_FINAL,
-        ..PathRequest::default()
     };
     let shm = runtime.posix_shm as *mut u8;
     unsafe {
@@ -332,11 +336,30 @@ fn open_image(runtime: &Runtime, native: &[u8], access: ImageAccess<'_>) -> Resu
         shm.add(size_of::<PathRequest>()).cast::<PathCredentials>().write_unaligned(ids);
         core::ptr::copy_nonoverlapping(native.as_ptr(), shm.add(root_offset), native.len());
         shm.add(target).cast::<Word>().write_unaligned(0);
+        shm.add(output).cast::<PathImageStat>().write_unaligned(PathImageStat::default());
     }
-    // Never retry with the supervisor's unrestricted open, even if the
-    // provider is too old to understand the operation.
-    match posix_rooted_open_request(runtime.posix_port, 0) {
-        Ok((fd, VFS_FILE_TYPE_REGULAR)) if fd != VFS_PATH_OPEN_NONE => Ok(fd),
+    // Older POSIX and ext2 servers reject nonzero output_bytes before
+    // opening anything. Keep exactly the same rooted execute request and
+    // IDs. Never retry a transport error or use an unrestricted open.
+    let mut opened = posix_rooted_open_request(runtime.posix_port, 0);
+    let separate_stat = matches!(opened, Err(PathError::Filesystem(VFS_PATH_ERROR_INVALID)));
+    if separate_stat {
+        let legacy = PathRequest { output_offset: 0, output_bytes: 0, ..request };
+        unsafe { shm.cast::<PathRequest>().write_unaligned(legacy); }
+        opened = posix_rooted_open_request(runtime.posix_port, 0);
+    }
+    match opened {
+        Ok((fd, VFS_FILE_TYPE_REGULAR)) if fd != VFS_PATH_OPEN_NONE => {
+            if separate_stat {
+                return stat_open_image(runtime, fd);
+            }
+            let stat = unsafe { shm.add(output).cast::<PathImageStat>().read_unaligned() };
+            if !stat.valid() {
+                let _ = posix::posix_close(runtime.posix_port, fd);
+                return Err(LoadError::Io);
+            }
+            Ok((fd, stat))
+        }
         Ok((fd, _)) => {
             if fd != VFS_PATH_OPEN_NONE { let _ = posix::posix_close(runtime.posix_port, fd); }
             Err(LoadError::PermissionDenied)
@@ -349,9 +372,14 @@ fn open_image(runtime: &Runtime, native: &[u8], access: ImageAccess<'_>) -> Resu
     }
 }
 
-/// FSTAT still checks executable bits on the version used as the cache
-/// key, including for legacy root sessions. Plain mmap needs no execute bit.
-pub(crate) fn executable_identity(runtime: &Runtime, fd: Word) -> Result<(Word, Word), LoadError> {
+fn stat_open_image(runtime: &Runtime, fd: Word) -> Result<(Word, vfs::PathImageStat), LoadError> {
+    executable_identity(runtime, fd).map(|info| (fd, info)).inspect_err(|_| {
+        let _ = posix::posix_close(runtime.posix_port, fd);
+    })
+}
+
+/// Legacy opens still need the execute check with the cache key.
+fn executable_identity(runtime: &Runtime, fd: Word) -> Result<vfs::PathImageStat, LoadError> {
     let (identity, size, kind, _, _) = posix::posix_fstat_flags(
         runtime.posix_port, fd,
         posix::POSIX_STAT_INCLUDE_VERSION | posix::POSIX_STAT_REQUIRE_EXECUTABLE,
@@ -362,7 +390,7 @@ pub(crate) fn executable_identity(runtime: &Runtime, fd: Word) -> Result<(Word, 
     if kind != posix::POSIX_FILE_TYPE_REGULAR {
         return Err(LoadError::PermissionDenied);
     }
-    Ok((identity, size))
+    Ok(vfs::PathImageStat { identity, size })
 }
 
 fn load_elf_image(
@@ -380,9 +408,8 @@ fn load_elf_image(
 
     // Size and content identity belong to this open file even if another
     // client renames or replaces the pathname during loading.
-    let fd = open_image(runtime, path, access)?;
+    let (fd, vfs::PathImageStat { identity, size }) = open_image(runtime, path, access)?;
     let result = (|| {
-        let (identity, size) = executable_identity(runtime, fd)?;
         // Reopening a proc link must never select a replacement file. Check
         // the opened descriptor before reading bytes or consulting the cache.
         if expected.is_some_and(|key| key >> 32 == 0 || key != identity) {

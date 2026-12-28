@@ -317,6 +317,28 @@ impl PathCreate {
 pub struct PathOpenResult {
     pub descriptor: Word,
 }
+
+/// Optional output of OPEN_EXECUTABLE. The handle and file kind still
+/// travel in the reply words. With zero output bytes no stat is requested.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PathImageStat {
+    /// The low 32 bits hold the inode. A zero version disables immutable reuse.
+    pub identity: Word,
+    pub size: Word,
+}
+
+impl PathImageStat {
+    pub fn requested(request: &PathRequest) -> bool {
+        request.operation == VFS_PATH_OPEN_EXECUTABLE
+            && request.output_bytes == core::mem::size_of::<Self>()
+    }
+
+    pub fn valid(self) -> bool {
+        self.identity as u32 != 0 && self.size <= u32::MAX as Word
+    }
+}
+
 pub const VFS_PATH_FOLLOW_FINAL: Word = 1;
 pub const VFS_PATH_ALLOW_MISSING: Word = 2;
 /// RESOLVE output starts with PathMetadata, followed by the canonical path.

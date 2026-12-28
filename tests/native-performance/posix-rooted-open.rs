@@ -31,6 +31,11 @@ mod vfs {
             state.requests.push(request);
             let descriptor = state.descriptor;
             if PathCreate::opens_file(request.operation) {
+                if PathImageStat::requested(&request) {
+                    let out = (state.shm + request.output_offset) as *mut PathImageStat;
+                    assert_eq!(unsafe { out.read_unaligned() }, PathImageStat::default());
+                    if let Some(info) = state.image_stat { unsafe { out.write_unaligned(info); } }
+                }
                 return Ok((descriptor, state.kind));
             }
             let base = state.shm + request.output_offset;
@@ -80,6 +85,7 @@ mod vfs {
 }
 use vfs::*;
 struct Backend {
+    image_stat: Option<PathImageStat>,
     cursor_calls: usize, legacy_cursor: bool, cursor_flag: Option<bool>, cursor_error: Option<Word>,
     grant: Word, granted_calls: usize, legacy_only: bool,
     shm: Word, requests: Vec<PathRequest>, closed: Vec<Word>,
@@ -87,6 +93,7 @@ struct Backend {
 }
 thread_local! {
     static BACKEND: std::cell::RefCell<Backend> = std::cell::RefCell::new(Backend {
+        image_stat: None,
         cursor_calls: 0, legacy_cursor: false, cursor_flag: None, cursor_error: None,
         grant: 0, granted_calls: 0, legacy_only: false,
         shm: 0, requests: Vec::new(), closed: Vec::new(), descriptor: 7,
@@ -148,6 +155,7 @@ impl Fixture {
         let mut client = vec![0; 32768];
         let mut backend = vec![0; 32768];
         BACKEND.with(|state| *state.borrow_mut() = Backend {
+            image_stat: None,
             cursor_calls: 0, legacy_cursor: false, cursor_flag: None, cursor_error: None,
             grant: 0, granted_calls: 0, legacy_only: false,
             shm: backend.as_mut_ptr() as Word, requests: Vec::new(), closed: Vec::new(),
@@ -499,6 +507,65 @@ fn loader_descriptors_are_only_returned_to_a_supervisor_with_explicit_ids() {
             assert_eq!(state.requests[0].flags, req.flags);
             assert_eq!(unsafe { ((state.shm + offset) as *const PathCredentials).read_unaligned() }, ids);
         });
+    }
+}
+
+#[test]
+fn loader_receives_the_version_and_size_from_the_open_and_closes_invalid_results() {
+    for (info, valid) in [
+        (Some(PathImageStat { identity: 0x1_0000_005f, size: 0xf000_0031 }), true),
+        (Some(PathImageStat { identity: 0x5f, size: 0 }), true),
+        (Some(PathImageStat { identity: 1 << 32, size: 42 }), false),
+        (Some(PathImageStat { identity: 3, size: 1 << 32 }), false),
+        (None, false),
+    ] {
+        let mut f = Fixture::new();
+        f.backend.fill(0xaa);
+        BACKEND.with_borrow_mut(|b| b.image_stat = info);
+        let req = PathRequest {
+            operation: VFS_PATH_OPEN_EXECUTABLE,
+            flags: VFS_PATH_FOLLOW_FINAL | VFS_PATH_WITH_CREDENTIALS,
+            output_offset: 1025, output_bytes: size_of::<PathImageStat>(),
+            ..f.request()
+        };
+        f.set_request(req);
+        let offset = PathCredentials::offset(0, f.client.len()).unwrap();
+        f.client[offset..offset + size_of::<PathCredentials>()].fill(0);
+        f.client[req.target_offset..req.target_offset + req.target_bytes].fill(0);
+        f.client[1024..1042].fill(0xcd);
+        let response = f.handle(16);
+        if valid {
+            let stat = info.unwrap();
+            assert_eq!(response, (OS_RESPONSE_OK, 3, VFS_FILE_TYPE_REGULAR));
+            let output = unsafe { f.client.as_ptr().add(req.output_offset).cast::<PathImageStat>().read_unaligned() };
+            assert_eq!(output, stat);
+            assert_eq!((f.client[1024], f.client[1041]), (0xcd, 0xcd));
+        } else {
+            assert_eq!(response, (VFS_PATH_RESPONSE_ERROR, VFS_PATH_ERROR_IO, 0));
+            assert_eq!(&f.client[1024..1042], &[0xcd; 18]);
+            assert!(!f.runtime.sessions[0].fds[3].active);
+            BACKEND.with_borrow(|b| assert_eq!(b.closed, [7]));
+        }
+        BACKEND.with_borrow(|b| assert_eq!(b.requests.len(), 1));
+    }
+}
+
+#[test]
+fn malformed_stat_output_is_rejected_before_any_file_is_opened() {
+    for (operation, bytes) in [
+        (VFS_PATH_CREATE_FILE, 16), (VFS_PATH_OPEN_WRONLY, 16),
+        (VFS_PATH_OPEN_EXECUTABLE, 8), (VFS_PATH_OPEN_EXECUTABLE, 17),
+    ] {
+        let mut f = Fixture::new();
+        let flags = if operation == VFS_PATH_OPEN_EXECUTABLE { VFS_PATH_FOLLOW_FINAL } else { 0 };
+        let req = PathRequest {
+            operation, flags: flags | VFS_PATH_WITH_CREDENTIALS, output_bytes: bytes, ..f.request()
+        };
+        f.set_request(req);
+        let bits = PathCreate { writable: operation == VFS_PATH_OPEN_WRONLY, ..Default::default() }.encode();
+        f.client[req.target_offset..req.target_offset + req.target_bytes].copy_from_slice(&bits.to_le_bytes());
+        assert_eq!(f.handle(16), (VFS_PATH_RESPONSE_ERROR, VFS_PATH_ERROR_INVALID, 0));
+        BACKEND.with_borrow(|b| assert!(b.requests.is_empty()));
     }
 }
 

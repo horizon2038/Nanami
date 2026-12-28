@@ -1122,9 +1122,10 @@ fn unix_poll_distinguishes_half_close_from_full_hangup() {
 
 #[test]
 fn disconnect_reports_are_per_endpoint_and_distinguish_eof_from_empty_io() {
-    for diagnostics in [false, true] {
+    for (debug, trace) in [(false, false), (true, false), (false, true)] {
         let mut r = Runtime::new();
-        r.managed[0].diagnostics_enabled = diagnostics;
+        r.managed[0].diagnostics_enabled = debug;
+        r.managed[0].trace_enabled = trace;
         r.managed[0].tgid = 9;
         let [a, b] = pair(&mut r, LINUX_SOCK_STREAM | LINUX_SOCK_NONBLOCK);
         let id = r.linux_file(10, a as Word).unwrap().resource;
@@ -1142,11 +1143,12 @@ fn disconnect_reports_are_per_endpoint_and_distinguish_eof_from_empty_io() {
         }
         assert!(r.signals.is_empty());
         UNIX_LOG.with_borrow_mut(|log| {
-            let verbose = diagnostics::verbose(&r.managed[0]);
-            assert_eq!(log.len(), 1 + usize::from(verbose));
-            if verbose {
-                assert!(log[0].contains("event=EOF"));
+            if !trace && !diagnostics::verbose(&r.managed[0]) {
+                assert!(log.is_empty());
+                return;
             }
+            assert_eq!(log.len(), 2);
+            assert!(log[0].contains("event=EOF"));
             let last = log.last().unwrap();
             assert!(last.contains("pid=10 tgid=9 image=\"surf\""));
             assert!(last.contains(&format!("fd={a} socket={id} peer={peer} syscall={SYS_SENDTO} event=EPIPE")));
@@ -1156,10 +1158,31 @@ fn disconnect_reports_are_per_endpoint_and_distinguish_eof_from_empty_io() {
 }
 
 #[test]
+fn untraced_disconnect_leaves_the_first_verbose_report_available() {
+    let mut r = Runtime::new();
+    r.managed[0].image_name_len = 0;
+    if diagnostics::verbose(&r.managed[0]) { return; } // Build traces every image.
+    let [a, b] = pair(&mut r, LINUX_SOCK_STREAM);
+    close_linux_fd(&mut r, 10, b as Word).unwrap();
+    assert_eq!(receive(&mut r, a, &mut [0]), EmulationAction::Return(0));
+    UNIX_LOG.with_borrow(|log| assert!(log.is_empty()));
+    r.managed[0].diagnostics_enabled = true;
+    for _ in 0..2 {
+        assert_eq!(receive(&mut r, a, &mut [0]), EmulationAction::Return(0));
+    }
+    UNIX_LOG.with_borrow_mut(|log| {
+        assert_eq!(log.len(), 1);
+        assert!(log[0].contains("event=EOF"));
+        log.clear();
+    });
+}
+
+#[test]
 fn unix_poll_reports_unread_peer_close_until_reset_is_consumed() {
     for kind in [LINUX_SOCK_STREAM, SOCK_SEQPACKET] {
         for via_option in [false, true] {
             let mut r = Runtime::new();
+            r.managed[0].diagnostics_enabled = via_option;
             let [a, b] = pair(&mut r, kind | LINUX_SOCK_NONBLOCK);
             let id = r.linux_file(10, b as Word).unwrap().resource;
             assert_eq!(send(&mut r, b, b"pending"), EmulationAction::Return(7));
@@ -1180,7 +1203,11 @@ fn unix_poll_reports_unread_peer_close_until_reset_is_consumed() {
             assert_eq!(receive(&mut r, b, &mut [0]), EmulationAction::Return(0));
             UNIX_LOG.with_borrow_mut(|log| {
                 let number = if via_option { SYS_GETSOCKOPT } else { SYS_READ };
-                assert_eq!(log.len(), 1 + usize::from(diagnostics::verbose(&r.managed[0])));
+                if !diagnostics::verbose(&r.managed[0]) {
+                    assert!(log.is_empty());
+                    return;
+                }
+                assert_eq!(log.len(), 2);
                 assert!(log[0].contains(&format!("syscall={number} event=ECONNRESET")));
                 log.clear();
             });
@@ -2221,6 +2248,7 @@ fn a_parked_description_traces_queued_rights_until_cancellation_breaks_the_cycle
 fn parked_writer_survives_close_then_preserves_eagain_and_sigpipe_semantics() {
     for flags in [0, MSG_NOSIGNAL] {
         let mut r = Runtime::new();
+        r.managed[0].diagnostics_enabled = true;
         let [a, b] = pair(&mut r, 1);
         let receiver = r.linux_file(10, b as Word).unwrap().resource;
         r.unix_sockets.get_mut(receiver).unwrap().receive_limit = 1;

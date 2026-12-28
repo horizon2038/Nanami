@@ -657,15 +657,18 @@ exit, including a parked call; `-1` means none. It excludes the terminating
 `exit` or `exit_group` and calls handled entirely by the UtD receiver.
 Only `-t` reports the previous return value.
 
-Stream and sequenced-packet AF_UNIX errors report `EPIPE` or `ECONNRESET`
-once per endpoint and event, including resets consumed through `SO_ERROR`.
+With diagnostics enabled, AF_UNIX streams and sequenced packets log EOF,
+`EPIPE` and `ECONNRESET` once per endpoint and event, including resets
+consumed through `SO_ERROR`. An untraced holder of the same socket does
+not consume the first report. The setting does not change return values,
+readiness or delivery of `SIGPIPE`.
 The socket and peer IDs identify endpoints, not processes. The FD is the
 original syscall argument even when a parked FD has since been reused.
 An error or EOF alone does not establish why the peer closed.
 
-For peer EOF, use `alter -d`. For a context launched
+For disconnects, use `alter -d` or `-t`. For a context launched
 by negoto, set `NANAMI_LINUX_EXIT_TRACE=surf,WebKitWebProcess` **at build time**.
-The filter enables exit and peer EOF diagnostics for exact image labels.
+The filter enables exit and disconnect diagnostics for exact image labels.
 `1` selects all images. Explicit debug and trace modes work independently
 of this filter.
 

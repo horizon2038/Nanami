@@ -634,6 +634,13 @@ pub(super) fn report_disconnect(
         0 => (4, "EOF"),
         _ => return,
     };
+    // A description can be shared with another process. A quiet reader
+    // must not suppress the first diagnostic for a traced reader.
+    let Some(index) = runtime.managed_slot(pid) else { return };
+    let task = &runtime.managed[index];
+    if !diagnostics::enabled(task) {
+        return;
+    }
     let Some(socket) = runtime.unix_sockets.get_mut(id) else {
         return;
     };
@@ -644,12 +651,6 @@ pub(super) fn report_disconnect(
     let queued = socket.queued_bytes;
     let write_closed = socket.write_closed;
     socket.reported_disconnects |= bit;
-    let Some(task) = runtime.managed_process(pid) else {
-        return;
-    };
-    if errno == 0 && !diagnostics::verbose(task) {
-        return;
-    }
     nanami_runtime::println!(
         "[alter/linux] unix disconnect pid={} tgid={} image={:?} fd={} socket={} peer={} syscall={} event={} queued={} write_closed={}",
         pid, task.tgid, diagnostics::image(task), fd, id, peer, syscall, event, queued, write_closed

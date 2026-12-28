@@ -4,7 +4,7 @@ use crate::abi::A9N_FAULT_INVALID_KERNEL_CALL;
 use crate::state::ManagedProcess;
 
 #[inline]
-fn exit_enabled(task: &ManagedProcess) -> bool {
+pub(super) fn enabled(task: &ManagedProcess) -> bool {
     task.trace_enabled || verbose(task)
 }
 
@@ -17,7 +17,7 @@ pub(crate) fn fault_exit(
     fault_word: Word,
     code: Word,
 ) {
-    if !exit_enabled(task) {
+    if !enabled(task) {
         return;
     }
     if reason != A9N_FAULT_INVALID_KERNEL_CALL {
@@ -60,7 +60,7 @@ pub(crate) fn fault_exit(
 }
 
 pub(super) fn signal_exit(task: &ManagedProcess, signal: Word) {
-    if !exit_enabled(task) {
+    if !enabled(task) {
         return;
     }
     nanami_runtime::println!(
@@ -74,7 +74,7 @@ pub(super) fn signal_exit(task: &ManagedProcess, signal: Word) {
 }
 
 pub(crate) fn native_exit(task: &ManagedProcess, status: Word) {
-    if exit_enabled(task) {
+    if enabled(task) {
         nanami_runtime::println!(
             "[alter/linux] exit pid={} tgid={} image={:?} origin=native status={} last_syscall={}",
             task.pid,
@@ -87,7 +87,7 @@ pub(crate) fn native_exit(task: &ManagedProcess, status: Word) {
 }
 
 // Context launches (e.g. negoto) have no alter -d flag. Only examine labels
-// on exit or peer EOF, never on a successful data transfer or syscall entry.
+// on exit or disconnect, never on a successful data transfer or syscall entry.
 pub(super) fn verbose(task: &ManagedProcess) -> bool {
     task.diagnostics_enabled
         || option_env!("NANAMI_LINUX_EXIT_TRACE").is_some_and(|filter| {

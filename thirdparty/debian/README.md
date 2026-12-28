@@ -186,8 +186,9 @@ These profiles keep Chromium's normal launch flags. Alter implements a
 It lacks network and mount namespaces. Treat this as experimental browser
 support and use trusted content. See the [local navigation check](../../tests/alter-linux/README.md#chromium-window-and-navigation).
 
-Starting `surf` without a URL opens a blank window. Press Ctrl+G, type
-a URL and press Enter. The prompt uses `dmenu` and `xprop` from
+To start without a URL, run `chromium` or `surf`. Press Ctrl+L in
+Chromium or Ctrl+G in Surf, type a URL and press Enter. Surf starts
+with a blank window. Its prompt uses `dmenu` and `xprop` from
 `suckless-tools` and `x11-utils`.
 
 The default bootstrap includes Debian's `trixie-security` source. Run

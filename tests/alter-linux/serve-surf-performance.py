@@ -28,6 +28,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             body = b"ok"
         elif self.path in ("/latency", "/latency/second"):
             body = pathlib.Path(__file__).with_name("surf-latency.html").read_bytes()
+        elif self.path == "/parallel":
+            body = pathlib.Path(__file__).with_name("parallel-workers.html").read_bytes()
+        elif self.path.startswith("/parallel/done?") or self.path == "/parallel/failed":
+            content_type = "text/plain"
+            body = b"ok"
         elif self.path == "/workers":
             body = b"""<!doctype html><title>Worker test</title>
                 <form method="POST" action="/workers/start">

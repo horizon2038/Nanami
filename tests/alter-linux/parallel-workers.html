@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Worker scaling</title>
+<style>
+body { font: 18px/1.5 sans-serif; color: #163147; margin: 2em; max-width: 40em }
+h1 { font-size: 1.6em }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums }
+th, td { text-align: right; border-bottom: 1px solid #c9d5df; padding: .35em .7em }
+th:first-child, td:first-child { text-align: left }
+</style>
+<h1>Worker scaling</h1>
+<p>Four 128 × 128 grids, 640 heat diffusion steps each.</p>
+<p id="status">Warming up…</p>
+<table>
+<thead><tr><th>Round</th><th>1 worker (ms)</th><th>4 workers (ms)</th></tr></thead>
+<tbody id="samples"></tbody>
+</table>
+<script>
+"use strict";
+// Keep the boundary of each grid fixed. Only integer arithmetic is needed.
+function diffuse(seed) {
+    const width = 130;
+    let a = new Uint16Array(width * width);
+    let b = new Uint16Array(a.length);
+    for (let i = 0; i < a.length; ++i) {
+        a[i] = b[i] = (i * i + 179 * i * seed + seed * 2053) & 65535;
+    }
+    for (let pass = 0; pass < 640; ++pass) {
+        for (let row = 1; row < width - 1; ++row) {
+            const end = (row + 1) * width - 1;
+            for (let i = row * width + 1; i < end; ++i) {
+                b[i] = (a[i - 1] + a[i + 1] + a[i - width] + a[i + width] + 2) >>> 2;
+            }
+        }
+        const swap = a;
+        a = b;
+        b = swap;
+    }
+    return a.reduce((sum, n) => sum + n, 0);
+}
+
+async function measure(pool, count) {
+    const jobs = count === 1 ? [[1, 2, 3, 4]] : [[1], [2], [3], [4]];
+    const expected = [524255152, 547991192, 547812569, 556320696];
+    const start = performance.now();
+    const replies = await Promise.all(jobs.map((seeds, i) => new Promise((resolve, reject) => {
+        const worker = pool[i];
+        worker.onmessage = event => resolve(event.data);
+        worker.onerror = event => reject(new Error(event.message));
+        worker.postMessage(seeds);
+    })));
+    const elapsed = performance.now() - start;
+    if (!(elapsed > 0)) throw new Error("The browser timer did not advance");
+    const values = replies.flat();
+    if (values.length !== 4 || values.some((value, i) => value !== expected[i])) {
+        throw new Error("Incorrect diffusion result with " + count + " workers");
+    }
+    return elapsed;
+}
+
+async function run() {
+    const status = document.querySelector("#status");
+    const samples = document.querySelector("#samples");
+    const url = URL.createObjectURL(new Blob([
+        diffuse.toString(), "\nonmessage = event => postMessage(event.data.map(diffuse));"
+    ], {type: "text/javascript"}));
+    const pool = [];
+    const cpus = navigator.hardwareConcurrency || 0;
+    const result = {one: [], four: []};
+    try {
+        for (let i = 0; i < 4; ++i) pool.push(new Worker(url));
+        // Keep the workers alive for both configurations. Alternate the order.
+        for (let round = -2; round < 7; ++round) {
+            const times = {};
+            for (const count of round % 2 ? [1, 4] : [4, 1]) {
+                times[count] = await measure(pool, count);
+            }
+            if (round < 0) continue;
+            result.one.push(times[1]);
+            result.four.push(times[4]);
+            const row = samples.insertRow();
+            for (const cell of [round + 1, times[1].toFixed(2), times[4].toFixed(2)]) {
+                row.insertCell().textContent = cell;
+            }
+            status.textContent = "Measuring on " + cpus + " logical CPUs…";
+        }
+        const median = values => values.slice().sort((a, b) => a - b)[3];
+        const speedup = median(result.one) / median(result.four);
+        status.textContent = cpus + " logical CPUs reported. Median speedup " + speedup.toFixed(2) + "×";
+        document.title = "Worker scaling complete";
+        await fetch("/parallel/done?" + new URLSearchParams({
+            cpus, one: result.one.join(","), four: result.four.join(",")
+        }), {cache: "no-store"});
+    } finally {
+        for (const worker of pool) worker.terminate();
+        URL.revokeObjectURL(url);
+    }
+}
+run().catch(error => {
+    document.querySelector("#status").textContent = String(error);
+    document.title = "Worker scaling failed";
+    fetch("/parallel/failed");
+});
+</script>
+</html>

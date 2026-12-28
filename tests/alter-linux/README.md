@@ -1988,6 +1988,12 @@ sends no input. It checks the blue square on the first page, then the
 new title and purple square in the same X11 window. Expect one request
 to `/latency/second`, `SURF-ADDRESS-PASS` and a clean exit.
 
+Also repeat both commands without the initial URL. With the browser
+focused, press Ctrl+L in Chromium or Ctrl+G in Surf, type
+`http://10.0.2.2:18086/latency` and press Enter. Continue with the same
+observer checks. On both display-only VirtIO and Venus, the two browsers
+each painted the blue and purple squares and exited with status 0.
+
 To exercise the same Chromium profile across restarts, keep the regular-user
 desktop open. Use the observer's default X11 input for five launches and
 then run the worker page. Run from a terminal with the browser closed.
@@ -2102,6 +2108,32 @@ title and samples the visible colors of tiles 3 and 4, then sends
 `WM_DELETE_WINDOW`. Require `WORKERS-X11-PASS`, the server's
 `GET /workers/done` and a clean browser exit. Before the extended task
 table, Chromium could report `pthread_create` failures on this page.
+
+## One and four Web Workers
+
+Start `python3 tests/alter-linux/serve-surf-performance.py` on the host.
+Use [Xfce as UID 1000](../../thirdparty/debian/README.md#browsers-in-xfce)
+and open one browser at a time. Change the host address if necessary.
+
+```sh
+chromium http://10.0.2.2:18086/parallel
+surf http://10.0.2.2:18086/parallel
+```
+
+Keep the page in the foreground. Expect `Worker scaling complete` and
+seven timing pairs in the table. The server logs `/parallel/done` with
+the browser's reported logical CPU count and the raw times in milliseconds.
+`/parallel/failed` or a missing completion is a failed run.
+
+[The page](parallel-workers.html) applies 640 diffusion steps to four
+independent 128 × 128 grids with fixed boundaries. One worker processes
+the grids in sequence or four workers process one grid each. Both cases
+check the final sum of every grid. Two warmup pairs precede seven measured
+pairs. The four-worker case runs first in odd-numbered measured rounds.
+Each time includes sending the tasks and receiving the sums. Worker
+creation, verification and table updates are outside the timed interval.
+Speedup divides the median one-worker time by the median four-worker time.
+Repeat on one and four vCPUs with each vCPU pinned to its own host core.
 
 ## time(2), clock_nanosleep and ncurses regression (2026-10-15)
 

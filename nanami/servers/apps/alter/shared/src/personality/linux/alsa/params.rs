@@ -1,0 +1,222 @@
+//! Linux LP64 snd_pcm_hw_params. Project the *tuples* advertised by the
+//! audio service onto ALSA masks and intervals. Refining a rate or a channel
+//! count must also remove formats available only on other profiles.
+use nanami_uapi::audio::{Format, Profile, Sample};
+
+pub(super) const BYTES: usize = 608;
+const INTERVALS: usize = 260;
+const RW_INTERLEAVED: usize = 3;
+const PARAMS: usize = 12;
+const INFO: u32 = 0x100 | 0x1_0000 | 0x2000_0000; // INTERLEAVED, BLOCK_TRANSFER, NO_REWINDS
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Config {
+    pub format: Format,
+    pub period: usize,
+    pub buffer: usize,
+}
+
+pub(super) fn get(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+pub(super) fn put(bytes: &mut [u8], offset: usize, value: u32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn sample_number(sample: Sample) -> usize {
+    match sample {
+        Sample::U8 => 1,
+        Sample::S16Le => 2,
+        Sample::S32Le => 10,
+        Sample::FloatLe => 14,
+        Sample::S24PackedLe => 32,
+    }
+}
+
+fn allows(data: &[u8], index: usize, bit: usize) -> bool {
+    data[4 + index * 32 + bit / 8] & (1 << (bit % 8)) != 0
+}
+
+#[derive(Clone, Copy)]
+struct Range {
+    lo: u32,
+    hi: u32,
+}
+
+impl Range {
+    const EMPTY: Self = Self {
+        lo: u32::MAX,
+        hi: 0,
+    };
+
+    fn read(data: &[u8], index: usize) -> Option<Self> {
+        let offset = INTERVALS + index * 12;
+        let flags = get(data, offset + 8);
+        let lo = get(data, offset).checked_add(flags & 1)?;
+        let hi = get(data, offset + 4).checked_sub((flags >> 1) & 1)?;
+        (flags & 8 == 0 && lo <= hi).then_some(Self { lo, hi })
+    }
+
+    fn contains(self, value: u32) -> bool {
+        self.lo <= value && value <= self.hi
+    }
+
+    fn include(&mut self, value: u32) {
+        self.lo = self.lo.min(value);
+        self.hi = self.hi.max(value);
+    }
+
+    // ALSA times are approximate integer microseconds. Invert the same
+    // floor(n * scale / denominator) used below. Keep calculations wide at
+    // the largest legal u32 rate and open interval endpoints.
+    fn constrain(self, n: &mut Range, scale: u64, denominator: u64) -> Option<()> {
+        let lo = (self.lo as u64 * denominator).div_ceil(scale);
+        let hi = ((self.hi as u64 + 1) * denominator - 1) / scale;
+        n.lo = n.lo.max(u32::try_from(lo).ok()?);
+        n.hi = n.hi.min(hi.min(u32::MAX as u64) as u32);
+        (n.lo <= n.hi).then_some(())
+    }
+}
+
+type Values = [Range; PARAMS];
+
+fn period_range(profile: Profile, count: u32, limits: &Values) -> Option<Range> {
+    let bytes = profile.format.frame_bytes() as u64;
+    let rate = profile.format.rate as u64;
+    let count = count as u64;
+    let capacity = profile.capacity.min(u32::MAX as usize / bytes as usize);
+    let mut period = Range {
+        lo: 1,
+        hi: (capacity / count as usize) as u32,
+    };
+    limits[4].constrain(&mut period, 1_000_000, rate)?;
+    limits[5].constrain(&mut period, 1, 1)?;
+    limits[6].constrain(&mut period, bytes, 1)?;
+    limits[8].constrain(&mut period, 1_000_000 * count, rate)?;
+    limits[9].constrain(&mut period, count, 1)?;
+    limits[10].constrain(&mut period, bytes * count, 1)?;
+    Some(period)
+}
+
+fn include(output: &mut Values, format: Format, period: u32, count: u32) {
+    let bytes = format.frame_bytes() as u32;
+    let micros = |frames: u32| (frames as u64 * 1_000_000 / format.rate as u64) as u32;
+    let buffer = period * count;
+    let values = [
+        (format.sample.bytes() * 8) as u32,
+        bytes * 8,
+        format.channels as u32,
+        format.rate,
+        micros(period),
+        period,
+        period * bytes,
+        count,
+        micros(buffer),
+        buffer,
+        buffer * bytes,
+        0,
+    ];
+    for (slot, value) in output.iter_mut().zip(values) {
+        slot.include(value);
+    }
+}
+
+pub(super) fn refine(data: &mut [u8; BYTES], profiles: &[Profile], select: bool) -> Option<Config> {
+    if !allows(data, 0, RW_INTERLEAVED) || !allows(data, 2, 0) {
+        return None;
+    }
+    let mut limits = [Range::EMPTY; PARAMS];
+    for (index, slot) in limits.iter_mut().enumerate() {
+        *slot = Range::read(data, index)?;
+    }
+    if !limits[11].contains(0) {
+        return None;
+    }
+    let mut output = [Range::EMPTY; PARAMS];
+    let mut formats = 0u64;
+    let mut first = None;
+    for &profile in profiles {
+        let f = profile.format;
+        if f.channels == 0
+            || f.rate == 0
+            || !allows(data, 1, sample_number(f.sample))
+            || !limits[0].contains((f.sample.bytes() * 8) as u32)
+            || !limits[1].contains((f.frame_bytes() * 8) as u32)
+            || !limits[2].contains(f.channels as u32)
+            || !limits[3].contains(f.rate)
+        {
+            continue;
+        }
+        // The PCM adapter accepts integral periods. Intersect the endpoints
+        // for each count instead of walking a guest-supplied number of frames.
+        for count in limits[7].lo.max(2)..=limits[7].hi.min(32) {
+            let Some(r) = period_range(profile, count, &limits) else {
+                continue;
+            };
+            if first.is_none() || (count == 4 && first.is_some_and(|c: Config| c.format == f)) {
+                first = Some(Config {
+                    format: f,
+                    period: r.hi as usize,
+                    buffer: (r.hi * count) as usize,
+                });
+            }
+            formats |= 1 << sample_number(f.sample);
+            include(&mut output, f, r.lo, count);
+            include(&mut output, f, r.hi, count);
+        }
+        if select && first.is_some() {
+            break;
+        }
+    }
+    let config = first?;
+    if select {
+        formats = 1 << sample_number(config.format.sample);
+        output = [Range::EMPTY; PARAMS];
+        include(
+            &mut output,
+            config.format,
+            config.period as u32,
+            (config.buffer / config.period) as u32,
+        );
+    }
+    let mut changed = get(data, 516);
+    for (index, mask) in [1 << RW_INTERLEAVED, formats, 1].into_iter().enumerate() {
+        let offset = 4 + 32 * index;
+        let mut bits = [0u8; 32];
+        bits[..8].copy_from_slice(&mask.to_le_bytes());
+        if data[offset..offset + 32] != bits {
+            changed |= 1 << index;
+            data[offset..offset + 32].copy_from_slice(&bits);
+        }
+    }
+    for (index, bounds) in output.iter().enumerate() {
+        let offset = INTERVALS + index * 12;
+        if get(data, offset) != bounds.lo
+            || get(data, offset + 4) != bounds.hi
+            || get(data, offset + 8) != 4
+        {
+            changed |= 1 << (8 + index);
+            put(data, offset, bounds.lo);
+            put(data, offset + 4, bounds.hi);
+            put(data, offset + 8, 4); // integer, closed
+        }
+    }
+    put(data, 512, 0);
+    put(data, 516, changed);
+    put(data, 520, INFO);
+    put(
+        data,
+        524,
+        if output[0].lo == output[0].hi {
+            output[0].lo
+        } else {
+            0
+        },
+    );
+    let rate_known = output[3].lo == output[3].hi;
+    put(data, 528, if rate_known { config.format.rate } else { 0 });
+    put(data, 532, u32::from(rate_known));
+    data[536..].fill(0);
+    Some(config)
+}

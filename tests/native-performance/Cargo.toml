@@ -279,6 +279,10 @@ name = "intel-graphics"
 path = "intel-graphics.rs"
 
 [[test]]
+name = "linux-alsa-params"
+path = "linux-alsa-params.rs"
+
+[[test]]
 name = "audio-service"
 path = "audio-service.rs"
 

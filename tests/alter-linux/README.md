@@ -2501,6 +2501,13 @@ Run the binary in a Debian rootfs as a non-root user. Require exit status
 the original executable remains visible through readlink while argv[0]
 and AT_EXECFN retain the names supplied by the caller.
 
+Build `cc -O2 -Wall -Wextra -Werror tests/alter-linux/proc-cmdline.c -o proc-cmdline`
+and run the binary without arguments on Linux and in Debian. Expect
+`PROC-CMDLINE-PASS`. It re-executes with an empty argument, shortens
+the argv table as an option parser might, edits the original strings and
+checks short reads in the parent and a forked child. The child also reads
+the parent's cmdline. The last case checks a rewritten process title.
+
 For a fixed amount of dynamic loader work, build a separate executable
 with `cc -O2 -Wall -Wextra -Werror tests/alter-linux/exec-parallel.c -o exec-parallel`.
 Run it from a file inside the Debian guest. Each sample forks one or four

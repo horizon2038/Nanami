@@ -34,8 +34,11 @@ parser.add_argument("--interactive-framebuffer", nargs="?", choices=["vga", "vir
                     help="check fallback on standard VGA (default) or a display-only VirtIO device")
 parser.add_argument("--interactive-software", action="store_true",
                     help="check Lavapipe and Zink pixels in the display-only console or Xfce session")
-parser.add_argument("--default-bundles", action="store_true",
-                    help="type the ordinary debian and debian-desktop commands on a unified disk")
+bundles = parser.add_mutually_exclusive_group()
+bundles.add_argument("--default-bundles", action="store_true",
+                     help="type the ordinary debian and debian-desktop commands on a unified disk")
+bundles.add_argument("--user-bundles", action="store_true",
+                     help="check the non-root Debian console or Xfce session on a unified disk")
 parser.add_argument("--interactive-glx", action="store_true",
                     help="also check a direct GLX context, readback and visible Zink window under Xfce")
 parser.add_argument("--interactive-apps", action="store_true",
@@ -129,6 +132,8 @@ if args.interactive_framebuffer and (args.virtio_venus or args.intel_observer
 interactive = args.interactive_gpu or args.interactive_framebuffer
 if args.default_bundles and not interactive:
     parser.error("--default-bundles requires an interactive Debian check")
+if args.user_bundles and not interactive:
+    parser.error("--user-bundles requires an interactive Debian check")
 if args.interactive_software and not args.interactive_framebuffer:
     parser.error("--interactive-software requires --interactive-framebuffer")
 if interactive and (args.debian_process_churn or args.drop_tls_packet):
@@ -601,7 +606,7 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
             engine.start()
 
         if interactive:
-            from interactive_gpu import Desktop, run_framebuffer
+            from interactive_gpu import Desktop, check_user, run_framebuffer
             keys.update({";": "semicolon", "$": "shift-4", "?": "shift-slash", ">": "shift-dot", "|": "shift-backslash",
                          "'": "apostrophe", ":": "shift-semicolon", "*": "shift-8", "_": "shift-minus", "=": "equal"})
             enter("nanami-info display --gpu")
@@ -619,6 +624,8 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
             position = len(checked_serial())
             desktop = None
             suffix = "" if args.default_bundles else "-gpu"
+            if args.user_bundles:
+                suffix = "-user"
             if args.debian_desktop:
                 desktop = Desktop(logs)
                 snapshot = (lambda: host_stats.snapshot(process.pid)) if args.host_process_stats else None
@@ -638,7 +645,8 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
                 r"context prepared pid=\d+ image=(?:sh|dash|bash)\b", text[position:]))
             time.sleep(2)
             if args.interactive_framebuffer:
-                run_framebuffer(enter, wait_for, desktop, apps=args.interactive_apps, pixels=args.interactive_software)
+                run_framebuffer(enter, wait_for, desktop, apps=args.interactive_apps,
+                                pixels=args.interactive_software, user=args.user_bundles)
                 if desktop:
                     wait_for(lambda _: desktop.difference(desktop.sample(), desktop.native) < .1)
                     click_at(160, 95)
@@ -646,7 +654,7 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
                 text = checked_serial()
                 if "Venus service bound" in text[position:]:
                     raise RuntimeError("A renderer was selected during the framebuffer control")
-                if args.default_bundles and re.search(
+                if (args.default_bundles or args.user_bundles) and re.search(
                         r"honoka\.venus\]|honoka\] Vulkan (?:tiles=|startup failed|disabled)", text):
                     raise RuntimeError("Honoka attempted Vulkan composition without a render service")
                 screenshot_at(logs / "framebuffer-return.png")
@@ -693,6 +701,8 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
             if args.interactive_profile:
                 command += " --profile"
             command = "test -c /dev/dri/renderD128 && test -r /sys/class/drm/renderD128/dev && " + command
+            if args.user_bundles:
+                command = check_user(command)
             if desktop:
                 if args.interactive_apps:
                     desktop.apps(enter, wait_for, engine)

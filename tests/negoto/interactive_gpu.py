@@ -17,9 +17,17 @@ def check_gpu_exits(serial, expect_no_local=False):
         raise RuntimeError(f"Unexpected GPU test exits {errors}, expected {expected}")
 
 
-def run_framebuffer(enter, wait_for, desktop, *, apps, pixels):
+def check_user(command):
+    """Guard the existing guest-side exit test against a root fallback."""
+    return ("id -u | grep -qx 1000 && id -g | grep -qx 1000 && "
+            "test -w /home/nanami && test -w /run/user/1000 && " + command)
+
+
+def run_framebuffer(enter, wait_for, desktop, *, apps, pixels, user=False):
     """Only leave the shell if every selected display-only check passed."""
     command = "test ! -c /dev/dri/renderD128 && dpkg --print-architecture && "
+    if user:
+        command = check_user(command)
     if apps:
         desktop.software_apps(enter, wait_for)
         command = "test $? -eq 0 && " + command

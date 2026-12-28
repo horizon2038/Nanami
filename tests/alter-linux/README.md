@@ -1962,6 +1962,37 @@ The browser fetched the second page once and exited with status 0.
 This checks launch and navigation. Alter supports only a subset of Linux
 namespaces and filters, so it does not establish Linux-equivalent isolation.
 
+To exercise the same browser profile across restarts, keep the regular-user
+desktop open. Use the observer's default X11 input for five launches and
+then run the worker page. Run from a terminal with the browser closed.
+
+```sh
+(
+    set -e
+    test "$(id -u)" = 1000
+    server=http://10.0.2.2:18086
+    for run in 1 2 3 4 5 workers; do
+        set --
+        page=latency
+        if [ "$run" = workers ]; then
+            page=workers
+            set -- --workers Chromium
+        fi
+        chromium "$server/$page" &
+        browser=$!
+        trap 'kill "$browser" 2>/dev/null || :' EXIT
+        ./chromium-interactive "$@"
+        wait "$browser"
+        trap - EXIT
+    done
+)
+```
+
+With the same Chromium version on both VirtIO configurations, each
+session produced five successful navigations, five requests for
+`/latency/second`, one `WORKERS-X11-PASS` and six clean exits.
+Surf also passed the separate worker check below on both displays.
+
 The original Debian profile runs as root. To check Chromium's own
 startup policy, run the following in a fresh disposable guest.
 

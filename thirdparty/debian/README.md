@@ -787,6 +787,11 @@ python3 -B tests/negoto/qemu-smoke.py --debian-desktop --interactive-gpu --inter
     --virtio-venus /dev/dri/renderD128 --smp 4 --timeout 155
 ```
 
+On a unified disk add `--user-bundles` to either interactive test to
+select the regular-user profiles. The shell checks for UID and primary
+GID 1000 and write access to both private directories before accepting
+the graphics result. This option also works with `--interactive-framebuffer`.
+
 The second command opens the Xfce terminal with Ctrl+Alt+T, starts
 `nanami-gpu-check --glx` and logs out only after it succeeds. The
 runner checks all three triangles on the virtual display and requires

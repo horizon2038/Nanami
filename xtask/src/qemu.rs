@@ -122,6 +122,22 @@ fn out_dir(root: &Path, args: &Run) -> Result<PathBuf> {
     )))
 }
 
+const HDA_OUTPUT: &str = "hda-output,audiodev=sound";
+
+// Some QEMU codecs consume DMA on a timer and discard a full FIFO if a
+// host audio callback runs late. For sample-exact WAV capture let the
+// sink request data directly, where the codec supports that option.
+fn configure_wav_codec(argv: &mut [String], help: &str) {
+    if help
+        .lines()
+        .any(|line| line.trim_start().starts_with("use-timer="))
+    {
+        if let Some(codec) = argv.iter_mut().find(|arg| *arg == HDA_OUTPUT) {
+            codec.push_str(",use-timer=off");
+        }
+    }
+}
+
 fn playback(args: &Run, host: Host, out: &mut Vec<String>) -> Result<()> {
     let backend = if let Some(path) = &args.audio_wav {
         format!("wav,id=sound,path={},out.frequency=48000,out.channels=2,out.format=s16", value(path)?)
@@ -139,7 +155,7 @@ fn playback(args: &Run, host: Host, out: &mut Vec<String>) -> Result<()> {
     out.extend([
         "-audiodev".into(), backend,
         "-device".into(), "intel-hda,addr=7".into(),
-        "-device".into(), "hda-output,audiodev=sound".into(),
+        "-device".into(), HDA_OUTPUT.into(),
     ]);
     Ok(())
 }
@@ -279,7 +295,7 @@ fn arguments(root: &Path, args: &Run, host: Host) -> Result<Vec<String>> {
 }
 
 pub fn run(root: &Path, args: &Run) -> Result<()> {
-    let argv = arguments(root, args, host())?;
+    let mut argv = arguments(root, args, host())?;
     let qemu = args
         .qemu
         .clone()
@@ -330,6 +346,14 @@ pub fn run(root: &Path, args: &Run) -> Result<()> {
             );
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 fs::create_dir_all(parent)?;
+            }
+            if let Ok(help) = Command::new(&qemu)
+                .args(["-device", "hda-output,help"])
+                .output()
+            {
+                if help.status.success() {
+                    configure_wav_codec(&mut argv, &String::from_utf8_lossy(&help.stdout));
+                }
             }
         }
     }
@@ -427,6 +451,17 @@ mod tests {
         }
         assert!(validate(&parse(&["--arch", "aarch64", "--audio"])).is_err());
         assert!(validate(&parse(&["--arch", "aarch64", "--audio-wav", "/a.wav"])).is_err());
+    }
+    #[test]
+    fn wav_capture_only_sets_the_timer_property_if_advertised() {
+        let run = parse(&["--audio-wav", "capture.wav"]);
+        let mut argv = arguments(Path::new("."), &run, Host::Linux).unwrap();
+        let original = argv.clone();
+        configure_wav_codec(&mut argv, "hda-output options:\n  other-use-timer=<bool>\n");
+        assert_eq!(argv, original);
+        configure_wav_codec(&mut argv, "hda-output options:\n  use-timer=<bool> - on/off\n");
+        let index = original.iter().position(|arg| arg == HDA_OUTPUT).unwrap();
+        assert_eq!(argv[index], "hda-output,audiodev=sound,use-timer=off");
     }
     #[test]
     fn commas_in_image_paths_are_escaped_for_qemu() {

@@ -1,14 +1,24 @@
 """ALSA playback check for a disposable Debian VM and a private WAV sink."""
 import itertools
 import struct
+import subprocess
 import wave
 
 
-def qemu_arguments(path):
+def qemu_arguments(path, qemu=None):
     # Use a file sink only. No microphone or host speaker is involved.
     filename = str(path).replace(",", ",,")
+    codec = "hda-output,audiodev=snd"
+    if qemu:
+        # Match xtask's WAV sink. A delayed host callback can otherwise
+        # discard a full codec FIFO before the WAV writer sees the samples.
+        probe = subprocess.run([qemu, "-device", "hda-output,help"], capture_output=True)
+        if probe.returncode == 0 and any(
+            line.lstrip().startswith(b"use-timer=") for line in probe.stdout.splitlines()
+        ):
+            codec += ",use-timer=off"
     return ["-audiodev", f"wav,id=snd,path={filename},out.frequency=48000,out.channels=2,out.format=s16",
-            "-device", "intel-hda,addr=7", "-device", "hda-output,audiodev=snd"]
+            "-device", "intel-hda,addr=7", "-device", codec]
 
 
 # Each seven-digit line plus LF spans two stereo frames. The resulting

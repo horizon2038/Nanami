@@ -35,6 +35,14 @@ and exit QEMU normally to finish the WAV header.
 cargo xtask run --image out/debian-audio/nanami-debian.img --audio-wav out/playback.wav
 ```
 
+For WAV capture, xtask and the smoke test check `-device hda-output,help`.
+If the codec offers `use-timer`, they set it to `off` so the WAV sink
+requests samples directly. A late host callback can otherwise make the
+[QEMU codec](https://github.com/qemu/qemu/blob/master/hw/audio/hda-codec.c)
+discard a full buffer. Live playback keeps QEMU's default timing.
+`--print-command` and `--dry-run` skip the probe and show the portable
+command without this optional setting.
+
 Start a console from the Nanami shell.
 
 ```text

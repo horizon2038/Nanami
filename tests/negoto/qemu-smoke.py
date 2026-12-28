@@ -263,7 +263,7 @@ elif args.interactive_framebuffer:
     command += ["-vga", "std"]
 audio_checked = False
 if args.interactive_audio == "playback":
-    command += audio_playback.qemu_arguments(logs / "playback.wav")
+    command += audio_playback.qemu_arguments(logs / "playback.wav", command[0])
 if args.net == "user" or (args.net is None and args.normal_devices):
     at = command.index("-nic")
     command[at:at + 2] = ["-netdev", "user,id=net0", "-device",

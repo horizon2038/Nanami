@@ -3,6 +3,7 @@ import struct
 import tempfile
 import unittest
 import wave
+from unittest.mock import patch
 
 import audio_playback as audio
 
@@ -25,6 +26,18 @@ class PlaybackTests(unittest.TestCase):
         self.assertIn("path=a,,b/pcm.wav,", args[1])
         self.assertIn("intel-hda,addr=7", args)
         self.assertIn("hda-output,audiodev=snd", args)
+
+    @patch("audio_playback.subprocess.run")
+    def test_wav_capture_uses_callbacks_only_if_the_selected_codec_supports_them(self, probe):
+        probe.return_value.returncode = 0
+        probe.return_value.stdout = b"hda-output options:\n  use-timer=<bool> - on/off\n"
+        self.assertEqual(audio.qemu_arguments(self.path, "my-qemu")[-1],
+                         "hda-output,audiodev=snd,use-timer=off")
+        probe.assert_called_once_with(["my-qemu", "-device", "hda-output,help"], capture_output=True)
+        for code, text in [(0, b"  no-use-timer=<bool>"), (1, b"use-timer=<bool>")]:
+            probe.return_value.returncode = code
+            probe.return_value.stdout = text
+            self.assertEqual(audio.qemu_arguments(self.path, "my-qemu"), audio.qemu_arguments(self.path))
 
     def test_all_stereo_samples_survive_wrap_and_conversion(self):
         silence = bytes(4096)

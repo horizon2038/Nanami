@@ -42,6 +42,7 @@ GPU_CHECK = REPO / "tests/graphics/nanami-gpu-check"
 VENUS_ICD = "usr/share/vulkan/icd.d/virtio_icd.json"
 PRIVATE_ICD = "usr/lib/nanami/venus/icd.json"
 PRIVATE_LIBRARY = "usr/lib/nanami/venus/libvulkan_virtio.so"
+SURF_DIR = "usr/lib/nanami/surf"
 DRI3_DRIVER = "usr/lib/nanami/dri3/drivers/modesetting_drv.so"
 ZINK_GLX_PROFILE = "usr/share/drirc.d/98-nanami-zink.conf"
 MAX_UNPACKED = 3 * 1024 ** 3
@@ -355,6 +356,20 @@ def install_graphics(entries, root, venus_build):
         (root / PRIVATE_ICD).write_text(json.dumps(metadata, indent=2) + "\n")
 
 
+def install_surf(root, binaries, profile_paths):
+    # Keep Debian's package-owned /usr/bin/surf and its extension intact.
+    for name, target, mode in (("surf", "bin/surf", 0o755),
+                               ("webext-surf.so", "extensions/webext-surf.so", 0o644),
+                               ("LICENSE", "LICENSE", 0o644)):
+        if name != "LICENSE":
+            check_amd64(binaries / name)
+        path = root / SURF_DIR / target
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(binaries / name, path)
+        path.chmod(mode)
+        profile_paths.add(path.relative_to(root).as_posix())
+
+
 def install_graphics_checks(root, binaries=None):
     """Install manual pixel checks without the destructive desktop test autostart."""
     directory = root / "usr/local/bin"
@@ -435,7 +450,10 @@ def guest_metadata(entry):
 
 
 def assemble(archive, output, shared_linux=None, graphics=False, venus_build=None, graphics_checks=False,
-             xorg_build=None, check_binaries=None, auto_graphics=False, user_profiles=False, browsers=False, audio=False):
+             xorg_build=None, check_binaries=None, auto_graphics=False, user_profiles=False, browsers=False, audio=False,
+             surf_build=None):
+    if surf_build is not None and not (browsers and graphics):
+        raise ValueError("installing the WebGL build of Surf requires --with-graphics and --with-browsers")
     if not graphics and (venus_build is not None or graphics_checks or xorg_build is not None):
         raise ValueError("installing GPU software requires --with-graphics")
     if output.exists() or output.is_symlink():
@@ -518,6 +536,8 @@ def assemble(archive, output, shared_linux=None, graphics=False, venus_build=Non
         profiles = [("debian", False, auto_graphics), ("debian-desktop", True, auto_graphics)]
         if graphics:
             install_graphics(entries, root, venus_build)
+            if surf_build is not None:
+                install_surf(root, surf_build, profile_paths)
             if xorg_build is not None:
                 # Resolve the module against the guest's libraries at runtime.
                 check_amd64(xorg_build / "build/hw/xfree86/drivers/modesetting/modesetting_drv.so")
@@ -578,6 +598,9 @@ def assemble(archive, output, shared_linux=None, graphics=False, venus_build=Non
         if venus_build is not None:
             with (root / PRIVATE_LIBRARY).open("rb") as stream:
                 manifest["venus_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+        if surf_build is not None:
+            with (root / SURF_DIR / "bin/surf").open("rb") as stream:
+                manifest["surf_webgl_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
         if graphics:
             manifest["graphics_checks"] = graphics_checks
         if xorg_build is not None:
@@ -718,14 +741,14 @@ def build_environment(args):
     return system
 
 
-def package(args, directory, graphics_dir=None):
+def package(args, directory, graphics_dir=None, surf_dir=None):
     shared = args.shared_linux_dir
     if args.no_shared_linux or (shared and not shared.exists()):
         shared = None
     output = assemble(args.rootfs_tar, directory.absolute(), shared, args.with_graphics, graphics_dir or args.venus_build,
                       args.with_graphics_checks or (args.with_tests and args.with_graphics), args.xorg_build,
                       graphics_dir, auto_graphics=args.action == "disk", user_profiles=args.action == "disk",
-                      browsers=args.with_browsers, audio=args.with_audio)
+                      browsers=args.with_browsers, audio=args.with_audio, surf_build=surf_dir)
     if args.image:
         cargo = os.environ.get("CARGO", "cargo")
         payload = ["--graphics"] if args.action == "disk" else []
@@ -781,14 +804,18 @@ def main(argv=None):
         return
 
     print("Preparing the Debian amd64 Mesa client and graphics checks", flush=True)
-    graphics_dir = Path(subprocess.check_output(
-        [sys.executable, "-B", REPO / "xtask/foreign.py", "--prepare", HERE / "graphics.toml"],
-        cwd=REPO, env=build_environment(args), text=True).strip())
+    def prepare(recipe):
+        return Path(subprocess.check_output(
+            [sys.executable, "-B", REPO / "xtask/foreign.py", "--prepare", HERE / recipe],
+            cwd=REPO, env=build_environment(args), text=True).strip())
+
+    graphics_dir = prepare("graphics.toml")
+    surf_dir = prepare("surf.toml") if args.with_browsers else None
     # Only publish a complete disk. The overlay and the second copy of the
     # root filesystem can be discarded as soon as xtask finishes.
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".debian-", dir=args.output.parent) as tmp:
-        work = package(args, Path(tmp) / "work", graphics_dir)
+        work = package(args, Path(tmp) / "work", graphics_dir, surf_dir)
         result = Path(tmp) / "result"
         result.mkdir()
         disk = result / "nanami-debian.img"

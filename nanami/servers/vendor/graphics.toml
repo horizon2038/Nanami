@@ -19,3 +19,11 @@ sha256 = "a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4"
 [zig]
 url = "https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz"
 sha256 = "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c"
+
+[surf]
+url = "https://deb.debian.org/debian/pool/main/s/surf/surf_2.1+git20250419.orig.tar.xz"
+sha256 = "5d864a97d64536460f65d105afe78fb7c129723396b126e19d59ebd4df29c58e"
+
+[surf_debian]
+url = "https://deb.debian.org/debian/pool/main/s/surf/surf_2.1+git20250419-1.debian.tar.xz"
+sha256 = "5c9ad7e21d4ebc4b04bd15e2deb28f457a8ba2ad6089ce1881ed047eb1c6db76"

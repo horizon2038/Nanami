@@ -35,6 +35,11 @@ if [ "${1:-}" = "--desktop" ]; then
         /usr/bin/dbus-uuidgen > /etc/machine-id
     fi
     export DESKTOP_SESSION=xfce XDG_CURRENT_DESKTOP=XFCE XDG_MENU_PREFIX=xfce- XDG_SESSION_TYPE=x11
+    # Surf's WebGL setting is compiled into the browser. Prefer the
+    # WebGL build only on GPU desktops. /usr/bin/surf remains available.
+    if [ "${GALLIUM_DRIVER:-}" = zink ] && [ -x /usr/lib/nanami/surf/bin/surf ]; then
+        export PATH=/usr/lib/nanami/surf/bin:$PATH
+    fi
     # Keep the existing keyfile settings. Ext2 still restricts resizing
     # mapped files, so do not depend on dconf's shared memory behavior.
     export GSETTINGS_BACKEND=keyfile

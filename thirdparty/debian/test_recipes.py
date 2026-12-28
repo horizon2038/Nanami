@@ -262,6 +262,59 @@ class RecipeTest(unittest.TestCase):
                 self.assertTrue(manifest["test_autostart"])
                 self.assertEqual(manifest["graphics"], "intel-observer" if observe else "auto")
 
+    def test_gpu_browser_disk_builds_private_surf_without_replacing_debian(self):
+        graphics = self.cached_graphics()
+        recipe = build.HERE / "surf.toml"
+        surf = self.cache / "gpu-browser"
+        surf.mkdir()
+        binary = (graphics / "vk-check").read_bytes()
+        for name in ("surf", "webext-surf.so"):
+            (surf / name).write_bytes(binary)
+        (surf / "LICENSE").write_text("license")
+        source = self.cache / "trixie-amd64-graphics-browsers-media.tar"
+        programs = list(build.BROWSER_PROGRAMS) + [
+            build.VENUS_ICD, "usr/lib/x86_64-linux-gnu/libvulkan_virtio.so",
+            "usr/lib/x86_64-linux-gnu/dri/zink_dri.so", "usr/bin/vulkaninfo",
+            *(f"{build.GST_DIR}/libgst{p}.so" for p in build.GST_VIDEO)]
+        archive(source, [(name, b"packaged", None) for name in programs] + [
+            ("etc/passwd", b"root:x:0:0::/root:/bin/sh\n", None),
+            ("etc/group", b"root:x:0:\n", None)])
+        calls = []
+
+        def prepare(command, **kwargs):
+            self.assertEqual(kwargs["env"]["NANAMI_BUILD_BACKEND"], "docker")
+            self.assertEqual(kwargs["env"]["CARGO_NET_OFFLINE"], "true")
+            calls.append(command[-1])
+            return str({GUEST: graphics, recipe: surf}[command[-1]])
+
+        def xtask(command, **kwargs):
+            with tarfile.open(command[command.index("--linux-rootfs-tar") + 1]) as overlay:
+                base = "debian/rootfs/"
+                private = base + "usr/lib/nanami/surf/"
+                self.assertEqual(overlay.extractfile(base + "usr/bin/surf").read(), b"packaged")
+                for name in ("bin/surf", "extensions/webext-surf.so"):
+                    member = overlay.getmember(private + name)
+                    self.assertEqual(overlay.extractfile(member).read(), binary)
+                    self.assertEqual((member.uid, member.gid), (0, 0))
+                    self.assertFalse(member.mode & 0o022)
+                self.assertTrue(overlay.getmember(private + "bin/surf").mode & 1)
+                self.assertEqual(overlay.extractfile(private + "LICENSE").read(), b"license")
+            Path(command[command.index("--output-image") + 1]).write_bytes(b"disk")
+
+        args = [*self.options, "--with-browsers", "--builder", "docker", "--offline"]
+        with mock.patch.object(build.subprocess, "check_output", side_effect=prepare), \
+                mock.patch.object(build.subprocess, "run", side_effect=xtask), mock.patch("sys.stdout", io.StringIO()):
+            build.main(args)
+        self.assertEqual(calls, [GUEST, recipe])
+        manifest = json.loads((self.output / "manifest.json").read_text())
+        self.assertEqual(manifest["surf_webgl_sha256"], hashlib.sha256(binary).hexdigest())
+        pins = foreign.tomllib.loads(foreign.REGISTRY.read_text())
+        spec = foreign.tomllib.loads(recipe.read_text())
+        self.assertEqual(spec["sources"], ["surf", "surf_debian"])
+        for name in spec["sources"]:
+            self.assertIn("2.1+git20250419", pins[name]["url"])
+            self.assertRegex(pins[name]["sha256"], "^[0-9a-f]{64}$")
+
     def test_automatic_profiles_share_one_disk_and_preserve_the_old_names(self):
         artifact = self.cached_graphics()
 

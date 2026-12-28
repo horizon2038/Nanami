@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Nanami WebGL test</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: 1.5rem auto; max-width: 60rem; padding: 0 1rem; background: #10273c; color: #eef9ff; font: 16px/1.35 system-ui, sans-serif }
+  h1, h2, p { margin: .45rem 0 }
+  h1 { font-size: 1.6rem }
+  h2 { font-size: 1.2rem }
+  main { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(17rem,100%),1fr)); gap: 1rem; margin: 1rem 0 }
+  section { background: #173951; border-radius: .75rem; padding: .85rem; overflow-wrap: anywhere }
+  canvas { display: block; width: 100%; margin: .75rem 0; background: #0d2032 }
+  [data-pass=true] { color: #65edbf }
+  [data-pass=false] { color: #ffb594 }
+  small { display: block; color: #c7ddf0 }
+</style>
+<h1>Browser GPU check</h1>
+<p id="state">Keep this window visible while both triangles move.</p>
+<main></main>
+<small>Checks shader output and animation callbacks. Verify hardware execution separately with the GPU engine counters.</small>
+<script>
+"use strict";
+const main = document.querySelector("main");
+const state = document.querySelector("#state");
+let failed = false;
+
+function result(ok) {
+    failed ||= !ok;
+    state.dataset.pass = !failed;
+    state.textContent = failed ? "Check failed" : "Both pixel checks passed";
+    document.title = failed ? "Nanami-WebGL-Failed" : "Nanami-WebGL-Passed";
+}
+
+function shader(gl, type, source) {
+    const object = gl.createShader(type);
+    gl.shaderSource(object, source);
+    gl.compileShader(object);
+    if (!gl.getShaderParameter(object, gl.COMPILE_STATUS))
+        throw new Error(gl.getShaderInfoLog(object) || "Shader compilation failed");
+    return object;
+}
+
+function trial(version) {
+    const panel = document.createElement("section");
+    const header = document.createElement("h2");
+    header.textContent = "WebGL " + version;
+    const info = document.createElement("small");
+    const status = document.createElement("p");
+    const canvas = document.createElement("canvas");
+    canvas.width = 384;
+    canvas.height = 192;
+    panel.append(header, canvas, status, info);
+    main.append(panel);
+    function fail(message) {
+        status.dataset.pass = false;
+        status.textContent = message;
+        result(false);
+        return false;
+    }
+    let reason = "";
+    canvas.addEventListener("webglcontextcreationerror", e => reason = e.statusMessage);
+    canvas.addEventListener("webglcontextlost", () => fail("Context lost"));
+    const gl = canvas.getContext(version === 1 ? "webgl" : "webgl2", {antialias: false});
+    if (!gl) return fail(reason || "Context unavailable");
+    const ext = gl.getExtension("WEBGL_debug_renderer_info");
+    info.textContent = gl.getParameter(ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER);
+    if (/llvmpipe|softpipe|swiftshader|lavapipe|software rasterizer/i.test(info.textContent))
+        return fail("Software renderer detected");
+
+    let program, offset;
+    try {
+        program = gl.createProgram();
+        gl.attachShader(program, shader(gl, gl.VERTEX_SHADER,
+            "attribute vec2 pos; uniform float dx; void main() { gl_Position = vec4(pos.x + dx, pos.y, 0., 1.); }"));
+        gl.attachShader(program, shader(gl, gl.FRAGMENT_SHADER,
+            "precision mediump float; void main() { gl_FragColor = vec4(.2, 1., .76, 1.); }"));
+        gl.linkProgram(program);
+        if (!gl.getProgramParameter(program, gl.LINK_STATUS))
+            return fail(gl.getProgramInfoLog(program) || "Program link failed");
+        gl.useProgram(program);
+        const position = gl.getAttribLocation(program, "pos");
+        offset = gl.getUniformLocation(program, "dx");
+        gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-.32,-.7, .32,-.7, 0,.7]), gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(position);
+        gl.vertexAttribPointer(position, 2, gl.FLOAT, false, 0, 0);
+        gl.clearColor(.2, .4, .8, 1);
+    } catch (error) {
+        return fail(error.message);
+    }
+    function pixel(x, expected) {
+        const data = new Uint8Array(4);
+        gl.readPixels(x, 96, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, data);
+        return data.every((value, i) => Math.abs(value - expected[i]) <= 1);
+    }
+    const green = [51,255,194,255], blue = [51,102,204,255];
+    let start, previous, gap = 0, count = 0;
+    return new Promise(resolve => {
+        function frame(now) {
+            start ??= now;
+            gap = Math.max(gap, now - (previous ?? now));
+            previous = now;
+            const t = Math.min(1, (now - start) / 4000);
+            gl.uniform1f(offset, -.5 * Math.cos(3 * Math.PI * t));
+            gl.clear(gl.COLOR_BUFFER_BIT);
+            gl.drawArrays(gl.TRIANGLES, 0, 3);
+            ++count;
+            if (gl.isContextLost() || gl.getError() !== gl.NO_ERROR)
+                return resolve(fail("Draw failed"));
+            if (count === 1 || t === 1) {
+                if (!pixel(96, t ? blue : green) || !pixel(288, t ? green : blue) ||
+                    gl.getError() !== gl.NO_ERROR)
+                    return resolve(fail("Pixel mismatch"));
+            }
+            if (t < 1) return requestAnimationFrame(frame);
+            if (count < 3) return resolve(fail("No intermediate frame"));
+            status.dataset.pass = true;
+            status.textContent = "Pixels OK · " + count + " callbacks · longest gap " + Math.round(gap) + " ms";
+            resolve(true);
+        }
+        requestAnimationFrame(frame);
+    });
+}
+
+Promise.all([trial(1), trial(2)]).then(results => result(results.every(Boolean)));
+</script>
+</html>

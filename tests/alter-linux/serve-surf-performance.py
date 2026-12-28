@@ -21,6 +21,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         content_type = "text/html; charset=utf-8"
         if self.path == "/page":
             body = pathlib.Path(__file__).with_name("surf-performance.html").read_bytes()
+        elif self.path == "/webgl":
+            body = pathlib.Path(__file__).with_name("browser-webgl.html").read_bytes()
         elif self.path == "/audio":
             body = pathlib.Path(__file__).with_name("browser-audio.html").read_bytes()
         elif self.path in ("/interactive", "/page2"):

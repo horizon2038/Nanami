@@ -1976,6 +1976,38 @@ three trials on each VM. During the sleep the worker completed over
 200,000 loops per trial and gained 150.07–150.18 ms of virtual CPU time.
 The loop count depends on the host and is only a check for progress.
 
+## Browser GPU rendering
+
+Build a [browser disk](../../thirdparty/debian/README.md#browsers-in-xfce)
+and start the regular Xfce user session with a render provider.
+On the test host run `python3 tests/alter-linux/serve-surf-performance.py`.
+These commands use QEMU user networking. For physical machines bind the
+server to a reachable test interface with `--bind` and use its address.
+
+```sh
+test -c /dev/dri/renderD128
+glxinfo -B
+command -v surf
+surf http://10.0.2.2:18086/webgl
+chromium http://10.0.2.2:18086/webgl
+```
+
+Keep the window visible. Both canvases must show a moving green triangle
+on blue, finishing on the right. The page links shaders and checks both
+background and triangle pixels at the two ends of each motion. It reports
+the renderer if exposed. Expect the title `Nanami-WebGL-Passed`.
+The callback counts include scheduling delays and do not measure scanout.
+In Chromium check `chrome://gpu` for compositing, rasterization and WebGL.
+A Zink renderer uses Vulkan below OpenGL even when Chromium's own Vulkan
+backend is off.
+
+For proof of execution, compare the browser's render engine counters
+before and during this test. With VirtIO Venus, sample the new renderer
+children using [IntelEngine](venus_engine.py). Exclude the existing
+desktop and Honoka clients. For direct Intel see the
+[hardware guide](../../docs/gpu-bare-metal.md). Rendering the triangles
+does not establish hardware video decoding.
+
 ## Chromium window and navigation
 
 Start `python3 tests/alter-linux/serve-surf-performance.py` on the KVM host.

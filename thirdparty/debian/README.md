@@ -92,8 +92,10 @@ Docker is installed. The sources and outputs travel through tar
 streams. No host directory or Docker socket is mounted. The rootfs
 bootstrap is separate from compilation. The Linux amd64 alternative
 `--builder native` needs mmdebstrap, the Debian archive keyring and
-the packages listed in all three recipes, including Linux LLVM 19
-tools on PATH. The Intel recipe downloads a private Zig 0.14.1.
+the packages listed in the graphics recipes, including Linux LLVM 19
+tools on PATH. For `disk --with-browsers`, also install the build
+dependencies listed in the [Surf recipe](surf.toml).
+The Intel recipe downloads a private Zig 0.14.1.
 Set `JOBS` to control compiler parallelism (default 3).
 
 `out/dependencies/` holds the Debian archive, SHA-256 checked source
@@ -177,6 +179,18 @@ Use the same flag with `--offline` to reuse that cache. A custom
 `--rootfs-tar` needs the browser packages and their dependencies already
 installed. Leave UID and GID 1000 available for the
 [regular account](#build-a-disk).
+
+For `disk --with-browsers` the builder also compiles a copy of Surf
+from the pinned trixie sources with the Debian patches and WebGL
+enabled. The [upstream default](https://git.suckless.org/surf/file/config.def.h.html#l48)
+disables WebGL at compile time. On a GPU desktop, `command -v surf`
+should print `/usr/lib/nanami/surf/bin/surf`. This build uses the
+matching private web extension and the installed WebKitGTK libraries.
+The display-only desktop, manual rootfs import and in-guest APT
+instructions below use the package-owned `/usr/bin/surf`. Installing
+an updated Surf with APT updates that copy. Rebuild the image when
+changing the [private source pins](../../nanami/servers/vendor/graphics.toml).
+See the [WebGL check](../../tests/alter-linux/README.md#browser-gpu-rendering).
 
 The WebKitGTK media pipeline uses GStreamer. The browser archive includes
 the OpenGL plugin for video presentation, WebM and MP4 demuxers,

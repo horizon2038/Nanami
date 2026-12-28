@@ -261,3 +261,85 @@ trace thresholds. The change removes repeated ownership checks during
 grants. The driver still waits for device acknowledgement before reusing
 the mapping. See the [twelve uninstrumented boots](../tests/native-performance/surf-interactive.md#pinned-venus-runs-before-and-after-the-ram-ownership-change)
 for the effect on page latency.
+
+### Keeping Linux responsive during a Venus unmap
+
+On this KVM host the long operation during a redraw was VirtIO
+`UNMAP_BLOB`. Releasing a GEM handle in WebKit used to hold up the
+Alter/Linux dispatch loop while the device processed that command.
+A different Linux process reading a procfs record every 3 ms also
+had to wait. In one instrumented run, all 27 unmaps during the page
+test overlapped a sampling gap of more than 50 ms. The median wait
+for the device was 101.8 ms.
+
+Returning from `GEM_CLOSE` earlier only moved the delay to
+`VIRTGPU_EXECBUFFER`. Two experimental boots confirmed that the
+next submission still blocked the supervisor for about 105 ms.
+The change in `970742a6` and `f0207737` therefore covers both calls.
+
+1. A supervisor can opt into `UNREF_EVENTS` for a mappable resource.
+   The provider checks ownership and outstanding imports. It must
+   revoke every page grant before it may reply with an event bit.
+   With no listener it finishes the request synchronously.
+2. The service retains its resource, aperture reservation and memory
+   charge while it waits for the device. It finishes the unmap, detach
+   and unref before reusing the window or accepting the next request.
+   A late error seals the context and leaves cleanup on the provider's
+   ledger. Ordinary `UNREF` and `CLOSE` still wait for teardown.
+3. Alter can serve unrelated tasks. It queues work for the busy port,
+   including allocations, and retains the pins for outstanding fences.
+   A notification lets it dispatch again. Only a validated device
+   response can retire a fence. If a notification goes missing, a
+   128 ms watchdog on blocked work permits a synchronous retry of the
+   pending dispatch. An idle adapter needs no polling.
+
+A new supervisor checks the advertised feature before requesting any
+events. Older clients, native Vulkan sessions and the direct Intel
+renderer continue to use synchronous release. Repeated releases and
+closing a context can still wait for the service. A notification does
+not reduce the time the GPU spends processing an unmap.
+
+The following six boots used Surf 2.1+git20250419-1 and WebKitGTK
+2.54.5 on a regular Debian account. A used the earlier synchronous
+service and supervisor. B used `f0207737`. All ran with the same
+A9N kernel, 1920×1080 Xfce, Intel ANV over VirtIO Venus and four KVM
+vCPUs, each pinned to a separate N150 core. Neither build had the
+timing probes used to find the stalls.
+
+For this diagnostic, run the [worker page](../tests/alter-linux/parallel-workers.html)
+with four phases in one worker pool. Allow 1.2 seconds between phases.
+Each phase runs two warmup pairs and seven measured pairs. Append
+a result row and read the document height after each measured pair
+in phases one and three. Leave the table alone in phases two and four.
+The page time covers all 72 measurements, warmups and pauses included.
+
+A separate guest process read the WebKitWebProcess main thread's
+`/proc/<pid>/task/<pid>/stat` record and its process CPU clock, then
+slept for 3 ms per iteration. Use the guest realtime clock to align the
+samples with the page and compute consecutive intervals on the monotonic
+clock. Keep intervals ending during the run. The p99 column uses the
+exclusive percentile. For the last column, count gaps between
+`requestAnimationFrame` callbacks after the first warmup pair.
+These callbacks measure activity on the page's main thread. They do
+not measure physical scanout.
+
+| Build | Page time (ms) | Intervals | p99 (ms) | Max (ms) | Long intervals (>50 ms) | Total duration of long intervals (ms) | Animation intervals over 100 ms |
+| :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 13997 | 2019 | 115.03 | 139.8 | 30 | 3542 | 30 |
+| B | 10534 | 2060 | 25.81 | 45.9 | 0 | 0 | 13 |
+| B | 11564 | 2228 | 26.49 | 81.2 | 1 | 81 | 21 |
+| A | 14285 | 2034 | 111.41 | 143.3 | 34 | 3736 | 27 |
+| B | 11010 | 2207 | 24.98 | 79.9 | 3 | 209 | 18 |
+| A | 13952 | 2050 | 113.22 | 147.5 | 30 | 3498 | 32 |
+
+The median of the three per-boot p99 intervals fell from 113.22 ms to
+25.81 ms. The median count over 50 ms fell from 30 to 1. Page time fell
+from 13.997 s to 11.010 s, including 3.6 s of requested delays.
+
+The effect is clearest on the independent reader. Animation callbacks
+can still be late when WebKit needs the GPU or spends time laying out
+the document. In a separate software-rendered check the first appearance
+of a vertical scrollbar coincided with a 303 ms delay between the last
+worker finishing and the page processing the result. Hiding the scrollbar
+in the diagnostic page removed that delay. The regular browser and test
+page keep normal scrolling.

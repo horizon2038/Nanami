@@ -184,6 +184,34 @@ the earlier HasVK run reached the fourth 32 MiB request (32,142 peak
 pages). The number of large allocations still depends on the distribution
 of the idle extents.
 
+### WebKit allocations after a desktop resize
+
+The host test
+[`webkit_buffers_fit_after_growing_the_desktop`](../tests/native-performance/gpu/exec.rs)
+combines two workloads in one Intel buffer pool with a 128 MiB budget.
+First it grows three 32-bit targets from 1280×720 to 1920×1080 in 80×45
+increments, releasing each set before the next. Then it requests the
+page-rounded sizes in the order recorded for WebKitWebProcess during a
+four-vCPU, 1920×1080 Surf `--latency` run. That run rejected the first
+1,921,024-byte request once. The test uses all 20 successful allocations
+and the three explicit releases. The rejected request acquired no storage.
+
+The two overlapping 18,939,996-byte requests bring the live total to
+61,599,744 bytes. After the first is released, the five 1,921,024-byte
+requests and one 4 MiB request must fit without another DMA grant. At
+most three of those five buffers are live together. Check for 52,613,120
+live bytes after the last allocation and zero after closing all handles.
+
+```sh
+cargo test --locked --release --manifest-path tests/native-performance/Cargo.toml \
+    --test gpu-blt webkit_buffers_fit_after_growing_the_desktop
+```
+
+This uses the Intel driver's allocation and release code with simulated
+DMA memory. The sizes come from the VirtIO renderer and omit private
+Intel driver storage. The test covers fragmentation and reuse. It does
+not execute GPU commands or establish the free memory on Coffee Lake.
+
 ## Repeated keys during successful allocations
 
 On four KVM vCPUs at 1920×1080 with VirtIO Venus, Surf sometimes read

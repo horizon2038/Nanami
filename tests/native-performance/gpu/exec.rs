@@ -310,6 +310,11 @@ fn buffer_view_benchmark() {
     }
 }
 
+fn render_target_bytes(step: usize) -> usize {
+    let pitch = (80 * step * 4).next_multiple_of(256);
+    (pitch * 45 * step).next_multiple_of(PAGE)
+}
+
 #[test]
 #[ignore = "host DMA accounting for independently resizing triple-buffered render targets"]
 fn render_target_resize_budget() {
@@ -331,8 +336,7 @@ fn render_target_resize_budget() {
                 for i in 0usize..=16 {
                     let delta = i.abs_diff(8);
                     let step = if grow_first { 24 - delta } else { 16 + delta };
-                    let pitch = (80 * step * 4).next_multiple_of(256);
-                    let bytes = (pitch * 45 * step).next_multiple_of(PAGE);
+                    let bytes = render_target_bytes(step);
                     if (1..=3).any(|id| ctx.allocate(id, bytes).is_err()) {
                         break;
                     }
@@ -364,6 +368,67 @@ fn render_target_resize_budget() {
         }
     }
     assert!(complete, "the 128 MiB pool must support either direction of resize");
+}
+
+#[test]
+fn webkit_buffers_fit_after_growing_the_desktop() {
+    reset();
+    let mut ctx = context(7, |_, _| unreachable!());
+    for step in 16..=24 {
+        let bytes = render_target_bytes(step);
+        for id in 1..=3 {
+            ctx.allocate(id, bytes).unwrap();
+        }
+        for id in 1..=3 {
+            ctx.close(id).unwrap();
+        }
+    }
+
+    // Successful WebKitWebProcess allocations, in order, from the four-vCPU
+    // Surf test in docs/gpu-surf.md. Model sizes and lifetimes only. Keep
+    // both 18,939,996-byte objects alive together before the first paint.
+    let requests: [usize; 14] = [
+        4096,
+        2 << 20,
+        2 << 20,
+        2 << 20,
+        2_840_656,
+        2_187_680,
+        2_840_656,
+        2_187_680,
+        1_052_768,
+        2 << 20,
+        2 << 20,
+        2 << 20,
+        18_939_996,
+        18_939_996,
+    ];
+    for (index, bytes) in requests.into_iter().enumerate() {
+        ctx.allocate(index as u32 + 1, bytes.next_multiple_of(PAGE))
+            .unwrap();
+    }
+    let high = ctx.buffer_memory().unwrap();
+    assert_eq!(high.live as usize * PAGE, 61_599_744);
+    ctx.close(13).unwrap();
+
+    // Keep at most three page-rounded Zink requests live. No new DMA
+    // grant should be needed for the rest of this sequence.
+    const IMAGE: usize = 1_920_000_usize.next_multiple_of(PAGE);
+    ctx.allocate(15, IMAGE).unwrap();
+    ctx.allocate(16, 4 << 20).unwrap();
+    ctx.allocate(17, IMAGE).unwrap();
+    ctx.allocate(18, IMAGE).unwrap();
+    for (old, new) in [(15, 19), (17, 20)] {
+        ctx.close(old).unwrap();
+        ctx.allocate(new, IMAGE).unwrap();
+    }
+    let painted = ctx.buffer_memory().unwrap();
+    assert_eq!(painted.live as usize * PAGE, 52_613_120);
+    assert_eq!(painted.reserved, high.reserved);
+    for id in (1..=12).chain([14, 16, 18, 19, 20]) {
+        ctx.close(id).unwrap();
+    }
+    assert_eq!(ctx.buffer_memory().unwrap().live, 0);
 }
 
 #[test]

@@ -55,6 +55,22 @@ fn only_core_render_vms_keep_snooped_aliases_cached_across_submissions() {
 }
 
 #[test]
+fn a_non_snooping_first_bind_still_writes_back_the_entire_clear() {
+    use nanami_uapi::intel_graphics::{Generation, Platform};
+    let hardware = reset();
+    let render = ppgtt::PageTables::for_render(8, Platform::Gen9(Generation::CoffeeLake)).unwrap();
+    let mut other = ppgtt::PageTables::new(8).unwrap();
+    let pool = crate::softpin::BufferPool::new(2 * PAGE);
+    let buffer = pool.allocate_for(2 * PAGE, &render).unwrap();
+    let start = buffer.cpu_access(&pool, 8, 4, true).unwrap() - 8;
+    let objects = [object(&buffer, 0x4000_0000)];
+    hardware.0.borrow_mut().flushes.clear();
+    let work = Submission::bind(&mut other, &objects, 0, 8).unwrap();
+    assert!(hardware.0.borrow().flushes.contains(&(start, 2 * PAGE)));
+    work.retire(&mut other).unwrap();
+}
+
+#[test]
 fn invalid_objects_and_batches_are_rejected_before_mapping() {
     let hardware = reset();
     let mut tables = ppgtt::PageTables::new(8).unwrap();

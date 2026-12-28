@@ -125,6 +125,76 @@ fn scoped_views_follow_bo_identity_and_sync_only_the_requested_range() {
 }
 
 #[test]
+fn zeroing_a_snooped_render_buffer_preserves_cpu_lines_until_the_first_bind() {
+    use nanami_uapi::intel_graphics::{Generation, Platform};
+    let hardware = reset();
+    for snooped in [false, true] {
+        let tables = if snooped {
+            ppgtt::PageTables::for_render(8, Platform::Gen9(Generation::CoffeeLake)).unwrap()
+        } else {
+            ppgtt::PageTables::new(8).unwrap()
+        };
+        let engine = Inspector { tables, inspect: |_, _| Retirement::Retired };
+        let mut vm = Context::new(7, 2 * PAGE, engine);
+        let mut previous = None;
+        for _ in 0..2 {
+            hardware.0.borrow_mut().flushes.clear();
+            vm.allocate(1, 2 * PAGE).unwrap();
+            let mapping = vm.map(1).unwrap();
+            let start = mapping.local();
+            if let Some(old) = previous {
+                assert_eq!(start, old);
+            }
+            previous = Some(start);
+            vm.read(&mapping, 0, 2 * PAGE, |b| assert!(b.iter().all(|x| *x == 0))).unwrap();
+            vm.write(&mapping, 0, 2 * PAGE, |b| b.fill(0x7a)).unwrap();
+            let flushed = || hardware.0.borrow().flushes.iter()
+                .filter(|&&(at, _)| (start..start + 2 * PAGE).contains(&at)).count();
+            assert_eq!(flushed(), usize::from(!snooped));
+            assert_eq!(vm.submit(&REQUEST), Ok(Outcome::Complete));
+            assert_eq!(flushed(), if snooped { 0 } else { 2 });
+            vm.close(1).unwrap();
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "times zeroing and host cache operations on reused buffers, no GPU"]
+fn measure_render_allocation() {
+    use nanami_uapi::intel_graphics::{Generation, Platform};
+    use std::time::Instant;
+    crate::host_cache::initialize();
+    for bytes in [1_921_024, 8_294_400, 42_844_160] {
+        for snooped in [false, true] {
+            reset();
+            let tables = if snooped {
+                ppgtt::PageTables::for_render(8, Platform::Gen9(Generation::CoffeeLake)).unwrap()
+            } else {
+                ppgtt::PageTables::new(8).unwrap()
+            };
+            let engine = Inspector { tables, inspect: |_, _| Retirement::Retired };
+            let mut vm = Context::new(7, bytes, engine);
+            let mut samples = Vec::new();
+            crate::cache::HOST_FLUSH.set(true);
+            for i in 0..36 {
+                let start = Instant::now();
+                vm.allocate(1, bytes).unwrap();
+                let elapsed = start.elapsed().as_nanos();
+                if i >= 4 { samples.push(elapsed); }
+                let mapping = vm.map(1).unwrap();
+                vm.read(&mapping, bytes - 1, 1, |b| assert_eq!(b, [0])).unwrap();
+                vm.write(&mapping, bytes - 1, 1, |b| b[0] = 1).unwrap();
+                vm.close(1).unwrap();
+            }
+            crate::cache::HOST_FLUSH.set(false);
+            samples.sort_unstable();
+            std::println!("recycle bytes={bytes} snooped={snooped} ns p50={} p95={}", samples[15], samples[30]);
+        }
+    }
+}
+
+#[test]
 fn cpu_access_coalesces_adjacent_writes_and_preserves_holes_until_bind() {
     let hw = reset();
     let mut ctx = context(7, |_, _| Retirement::Retired);

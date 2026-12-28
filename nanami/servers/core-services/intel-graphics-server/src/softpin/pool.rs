@@ -115,6 +115,16 @@ impl BufferPool {
     }
 
     pub fn allocate(self: &Rc<Self>, bytes: Word) -> Result<Rc<GpuBuffer>, RequestError> {
+        self.acquire(bytes, false)
+    }
+
+    pub fn allocate_for(
+        self: &Rc<Self>, bytes: Word, tables: &crate::ppgtt::PageTables,
+    ) -> Result<Rc<GpuBuffer>, RequestError> {
+        self.acquire(bytes, tables.render_snoops_cpu())
+    }
+
+    fn acquire(self: &Rc<Self>, bytes: Word, snooped: bool) -> Result<Rc<GpuBuffer>, RequestError> {
         if bytes == 0 || bytes % PAGE != 0 {
             return Err(RequestError::InvalidArgument);
         }
@@ -149,7 +159,7 @@ impl BufferPool {
             // retired. Fresh DMA has already been cleared by ppgtt::dma.
             unsafe { core::ptr::write_bytes(run.local as *mut u8, 0, bytes) };
         }
-        let mut buffer = GpuBuffer::cleared(run);
+        let mut buffer = GpuBuffer::cleared(run, snooped);
         // Count each distinct physical extent once. Mapping, sharing and
         // importing keep it live through the GpuBuffer reference count.
         let live = self.live.get() + bytes;

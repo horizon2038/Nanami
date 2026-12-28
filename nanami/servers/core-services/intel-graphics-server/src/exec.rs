@@ -166,7 +166,8 @@ impl<E: Engine> Context<E> {
         if self.lost || handle == 0 || self.handles.buffers.contains_key(&handle) {
             return Err(RequestError::InvalidArgument);
         }
-        self.handles.buffers.insert(handle, self.pool.allocate(bytes)?);
+        let buffer = self.pool.allocate_for(bytes, self.engine.tables())?;
+        self.handles.buffers.insert(handle, buffer);
         Ok(())
     }
 

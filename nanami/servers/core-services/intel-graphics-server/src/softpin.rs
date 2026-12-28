@@ -54,15 +54,24 @@ impl GpuBuffer {
 
     #[cfg(test)]
     pub fn allocate(bytes: Word) -> Result<Self, RequestError> {
-        Self::fresh_extent(bytes).map(Self::cleared)
+        Self::fresh_extent(bytes).map(|run| Self::cleared(run, false))
     }
 
-    fn cleared(run: Extent) -> Self {
-        crate::cache::flush(run.local, run.bytes);
+    fn cleared(run: Extent, snooped: bool) -> Self {
+        // Zeroing uses the same WB mapping as all later CPU writes.
+        // On a shared LLC the first bind orders those writes with the
+        // page-table edits. Remember the full span until publication so
+        // even a first bind through a non-snooping VM flushes the zeros.
+        let dirty = if snooped {
+            (0, run.bytes)
+        } else {
+            crate::cache::flush(run.local, run.bytes);
+            (0, 0)
+        };
         Self {
             pool: Weak::new(),
             valid: Cell::new((0, run.bytes)),
-            dirty: Cell::new((0, 0)),
+            dirty: Cell::new(dirty),
             shared: Cell::new(false),
             run,
         }

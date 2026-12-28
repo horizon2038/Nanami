@@ -98,6 +98,26 @@ request, usage and limit when a request exceeds the remaining heap.
 Compare that line with `BO allocation failed` to distinguish this check
 from exhaustion or fragmentation in the shared allocator.
 
+### Cost of clearing a reused buffer
+
+The driver zeroes every extent before handing it to a new owner.
+On a render VM with a shared last-level cache, these writes can stay
+cached. The first bind orders them with the page-table updates. If
+the first bind uses a non-snooping VM, it must write back the whole
+extent, including the zeroes outside any smaller CPU update.
+
+Compare the two policies on the same x86-64 host with
+
+```sh
+cargo test --release --manifest-path tests/native-performance/Cargo.toml \
+    --test gpu-blt -- exec_tests::measure_render_allocation --exact --ignored --nocapture
+```
+
+Each row times 32 allocations after four warmups, using the same
+recycled extent. The model uses host cache instructions and checks a
+byte from the previous allocation. The timings exclude command submission
+and GPU execution. Measure application frame times separately.
+
 ## Regression checks with synchronous allocations
 
 At 1920×1080 in F11 fullscreen, check both pages on one and four vCPUs

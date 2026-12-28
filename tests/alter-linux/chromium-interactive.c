@@ -1,6 +1,6 @@
-/* Inspect Chromium on /latency, or Chromium or Surf on /workers.
+/* Inspect Chromium or Surf on /latency or /workers.
  * No browser switches are added here. Use a disposable, single-window profile.
- * Use --external-pointer to feed mouse input through Honoka. */
+ * Use --external-pointer or --surf-address to feed input through Honoka. */
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/extensions/XTest.h>
@@ -143,7 +143,10 @@ static int workers(Display *d, const char *app) {
     return 3;
 }
 
-static int navigation(Display *d, int external_pointer) {
+enum input { XTEST_CLICK, NATIVE_CLICK, SURF_ADDRESS };
+
+static int navigation(Display *d, enum input input) {
+    const char *app = input == SURF_ADDRESS ? "Surf" : "Chromium";
     const char *stages[] = {"Nanami-Interactive-Ready", "Nanami-Navigation"};
     const unsigned long colors[] = {0x1256a1, 0x6d46a5};
     Window root = DefaultRootWindow(d), window = None;
@@ -154,12 +157,18 @@ static int navigation(Display *d, int external_pointer) {
         struct timespec start, now;
         clock_gettime(CLOCK_MONOTONIC, &start);
         for (;;) {
-            Window candidate = find_window(d, root, title, "Chromium", stages[page], 5);
+            Window candidate = find_window(d, root, title, app, stages[page], 5);
             if (candidate != None && (!page || candidate == window) &&
                 square(d, candidate, colors[page], &x, &y)) {
                 if (page) break;
+                if (input == SURF_ADDRESS) {
+                    /* The operator opens dmenu with Ctrl+G and types the URL.
+                     * Require the second page to paint in the same window. */
+                    window = candidate;
+                    break;
+                }
                 if (pointed != candidate || pointer_x != x || pointer_y != y) {
-                    if (!external_pointer) {
+                    if (input == XTEST_CLICK) {
                         XSetInputFocus(d, candidate, RevertToParent, CurrentTime);
                         if (!XTestFakeMotionEvent(d, DefaultScreen(d), x, y, 0)) return 4;
                         XSync(d, False);
@@ -182,30 +191,32 @@ static int navigation(Display *d, int external_pointer) {
             }
             usleep(150000);
         }
-        printf("Chromium painted %s 0x%06lx\n", stages[page], colors[page]);
+        printf("%s painted %s 0x%06lx\n", app, stages[page], colors[page]);
         fflush(stdout);
         if (page) break;
-        if (external_pointer) continue;
+        if (input != XTEST_CLICK) continue;
         if (!XTestFakeButtonEvent(d, 1, True, 0) ||
             !XTestFakeButtonEvent(d, 1, False, 0)) return 4;
         XSync(d, False);
     }
     if (!close_window(d, window)) return 5;
-    puts("CHROMIUM-INTERACTIVE-PASS");
+    puts(input == SURF_ADDRESS ? "SURF-ADDRESS-PASS" : "CHROMIUM-INTERACTIVE-PASS");
     return 0;
 }
 
 int main(int argc, char **argv) {
-    int external_pointer = argc == 2 && !strcmp(argv[1], "--external-pointer");
-    if (argc != 1 && !external_pointer && (argc != 3 || strcmp(argv[1], "--workers") ||
+    enum input input = XTEST_CLICK;
+    if (argc == 2 && !strcmp(argv[1], "--external-pointer")) input = NATIVE_CLICK;
+    else if (argc == 2 && !strcmp(argv[1], "--surf-address")) input = SURF_ADDRESS;
+    else if (argc != 1 && (argc != 3 || strcmp(argv[1], "--workers") ||
         (strcasecmp(argv[2], "Chromium") && strcasecmp(argv[2], "surf")))) {
-        fprintf(stderr, "usage: %s [--external-pointer | --workers Chromium|surf]\n", argv[0]);
+        fprintf(stderr, "usage: %s [--external-pointer | --surf-address | --workers Chromium|surf]\n", argv[0]);
         return 2;
     }
     Display *d = XOpenDisplay(NULL);
     if (!d) return 1;
     XSetErrorHandler(ignore_gone_window);
-    int result = argc == 3 ? workers(d, argv[2]) : navigation(d, external_pointer);
+    int result = argc == 3 ? workers(d, argv[2]) : navigation(d, input);
     XCloseDisplay(d);
     return result;
 }

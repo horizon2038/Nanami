@@ -1970,7 +1970,25 @@ The browser fetched the second page once and exited with status 0.
 This checks launch and navigation. Alter supports only a subset of Linux
 namespaces and filters, so it does not establish Linux-equivalent isolation.
 
-To exercise the same browser profile across restarts, keep the regular-user
+For Surf, install `suckless-tools` and `x11-utils` or use the
+[`--with-browsers` disk](../../thirdparty/debian/README.md#browsers-in-xfce).
+Start the same server, then run this in an unobstructed Xfce terminal.
+
+```sh
+test "$(id -u)" = 1000 || exit 1
+surf http://10.0.2.2:18086/latency &
+browser=$!
+./chromium-interactive --surf-address && wait "$browser"
+```
+
+Wait for `Surf painted Nanami-Interactive-Ready`. With Surf focused,
+press Ctrl+G, type `http://10.0.2.2:18086/latency/second` and press Enter.
+This exercises the actual dmenu prompt and xprop update. The observer
+sends no input. It checks the blue square on the first page, then the
+new title and purple square in the same X11 window. Expect one request
+to `/latency/second`, `SURF-ADDRESS-PASS` and a clean exit.
+
+To exercise the same Chromium profile across restarts, keep the regular-user
 desktop open. Use the observer's default X11 input for five launches and
 then run the worker page. Run from a terminal with the browser closed.
 

@@ -762,16 +762,21 @@ sides of the triangle diagonal. The GPU desktop sets
 for the shipped Xorg modesetting configuration without explicit modifiers.
 Both ordinary profiles and the GPU console keep their previous environment.
 
-The private Venus ICD can send a completed 32-bit X11 image through a
-read-only MIT-SHM attachment when the X server supports it. The queue
-manager waits for the present fence, copies visible pixels into one
-staging area per swapchain and waits for Xorg to consume the frame
-before reusing it. A missing extension, incompatible format, allocation
-failure or refused attach leaves ordinary X11 image uploads available.
-Set `MESA_VK_WSI_DEBUG=noshm` for the [socket control](../../tests/graphics/README.md#comparing-zink-window-systems).
-This changes the transfer to Xorg. Rendering still uses Vulkan and Xorg
-still presents through DRM/KMS. The copy path does not require DRI3 or
-provide hardware video decoding.
+On a local MIT-SHM 1.2 connection, the private Venus ICD can share the
+linear 32-bit transfer buffer for each swapchain image with Xorg. This
+requires a supervised renderer with exportable DMA-BUFs and cache-coherent
+host memory. The queue manager waits for the present fence. Xorg maps the
+buffer read-only and reads just the visible pixels, including on padded
+rows. The ICD brackets the read with DMA-BUF synchronization and waits
+for Xorg before recycling the image. This saves one full-frame CPU copy.
+Xorg still copies the pixels into its drawable and presents through DRM/KMS.
+
+If direct sharing is unavailable, the ICD can copy into a reusable
+System V segment or send the image over the X socket. A rejected shared
+upload retries the current frame on the socket. Use `NANAMI_X11_DMA_BUF=0`
+to test staging and `MESA_VK_WSI_DEBUG=noshm` for the
+[socket control](../../tests/graphics/README.md#comparing-zink-window-systems).
+All three paths render with Vulkan. Video decoding is a separate operation.
 
 When the imported graphics archive contains Debian's `libgallium-25.0.7-*.so`,
 the builder installs `/usr/share/drirc.d/98-nanami-zink.conf`. Mesa 25.0.7

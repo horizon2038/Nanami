@@ -260,15 +260,21 @@ For a transfer and resize check, keep the test window unobscured and run
 export NANAMI_CHECK_X11=1 NANAMI_CHECK_X11_UPLOAD=1
 for window in x11 glx; do
     gl-check venus-intel "$window"
+    NANAMI_X11_DMA_BUF=0 gl-check venus-intel "$window"
     MESA_VK_WSI_DEBUG=noshm gl-check venus-intel "$window"
 done
 ```
 
 The additional check submits nine changing frames at each size. It reads
 the first and last frames through Xorg, including the rightmost pixels of
-513- and 269-pixel rows. Both the normal path and the explicit socket
-control must pass. Use the X11 transfer counters or a protocol trace
-to distinguish shared uploads from socket uploads. Both use the same GPU.
+513- and 269-pixel rows. All three runs must pass. To distinguish them,
+trace the requests on the existing local X connection. A proxy that
+cannot pass file descriptors can change the result. On a compatible
+Nanami desktop expect a read-only `ShmAttachFd` per used swapchain
+image, then repeated `ShmPutImage` requests and a matching `ShmDetach`
+at teardown. The staging control uses a read-only `ShmAttach` per
+swapchain. The socket control uses `PutImage`. Ignore the small
+read-write segment used by the MIT-SHM availability probe.
 
 ## Comparing Zink readback paths
 

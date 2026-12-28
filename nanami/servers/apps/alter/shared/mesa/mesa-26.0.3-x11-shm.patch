@@ -1,6 +1,131 @@
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -81,6 +81,8 @@
+    bool supports_protected[VK_ICD_WSI_PLATFORM_MAX];
+
+    bool supports_modifiers;
++   /* Optional export of the dedicated, coherent CPU blit target. */
++   PFN_vkGetMemoryFdKHR get_cpu_blit_fd;
+    uint32_t maxImageDimension2D;
+    uint32_t optimalBufferCopyRowPitchAlignment;
+    VkPresentModeKHR override_present_mode;
+--- a/src/vulkan/wsi/wsi_common_private.h
++++ b/src/vulkan/wsi/wsi_common_private.h
+@@ -120,6 +120,7 @@
+
+    wsi_memory_type_select_cb select_image_memory_type;
+    wsi_memory_type_select_cb select_blit_dst_memory_type;
++   bool export_cpu_blit;
+
+    uint8_t *(*alloc_shm)(struct wsi_image *image, unsigned size);
+
+--- a/src/virtio/vulkan/vn_wsi.c
++++ b/src/virtio/vulkan/vn_wsi.c
+@@ -14,6 +14,7 @@
+ #include "wsi_common_entrypoints.h"
+
+ #include "vn_device.h"
++#include "vn_entrypoints.h"
+ #include "vn_image.h"
+ #include "vn_instance.h"
+ #include "vn_physical_device.h"
+@@ -192,6 +193,30 @@
+       });
+    if (result != VK_SUCCESS)
+       return result;
++
++   /* Only Nanami's supervised, shareable grants can be mapped by the
++    * local X server here. Keep the CPU WSI and its host-read fence.
++    * The fd only enables Xorg to read this buffer from the CPU.
++    */
++   if (use_sw_device &&
++       physical_dev->instance->renderer->info.has_supervised_blobs &&
++       physical_dev->instance->renderer->info.has_dma_buf_import &&
++       physical_dev->base.vk.supported_extensions.EXT_external_memory_dma_buf &&
++       physical_dev->base.vk.supported_extensions.KHR_external_memory_fd) {
++      const VkPhysicalDeviceExternalBufferInfo info = {
++         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
++         .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
++         .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++      };
++      VkExternalBufferProperties props = {
++         .sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES,
++      };
++      vn_GetPhysicalDeviceExternalBufferProperties(
++         vn_physical_device_to_handle(physical_dev), &info, &props);
++      if (props.externalMemoryProperties.externalMemoryFeatures &
++          VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT)
++         physical_dev->wsi_device.get_cpu_blit_fd = vn_GetMemoryFdKHR;
++   }
+
+    physical_dev->wsi_device.supports_scanout = false;
+    physical_dev->wsi_device.supports_modifiers =
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -2012,7 +2012,25 @@
+
+    VkMemoryRequirements reqs;
+    wsi->GetBufferMemoryRequirements(chain->device, image->blit.buffer, &reqs);
++   if (info->export_cpu_blit && reqs.size > info->linear_size)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
+    assert(reqs.size <= info->linear_size);
++
++   /* External buffers can have more restrictive memory types. Do not
++    * enter the CPU selector unless a compatible cached type exists.
++    */
++   if (info->export_cpu_blit) {
++      const VkMemoryPropertyFlags required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
++      uint32_t types = 0;
++      u_foreach_bit(t, reqs.memoryTypeBits) {
++         if ((wsi->memory_props.memoryTypes[t].propertyFlags & required) == required)
++            types |= 1u << t;
++      }
++      if (!types)
++         return VK_ERROR_FEATURE_NOT_PRESENT;
++      reqs.memoryTypeBits = types;
++   }
+
+    struct wsi_memory_allocate_info memory_wsi_info = {
+       .sType = VK_STRUCTURE_TYPE_WSI_MEMORY_ALLOCATE_INFO_MESA,
+@@ -2050,7 +2068,10 @@
+       };
+       __vk_append_struct(&buf_mem_info, &host_ptr_info);
+    } else if (handle_types != 0) {
+-      image->blit.to_foreign_queue = true;
++      /* XShm reads on the CPU after the present fence. No other queue
++       * takes ownership, so keep the TRANSFER_WRITE -> HOST_READ barrier.
++       */
++      image->blit.to_foreign_queue = !info->export_cpu_blit;
+       memory_export_info = (VkExportMemoryAllocateInfo) {
+          .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+          .handleTypes = handle_types,
+@@ -2470,7 +2491,9 @@
+ {
+    VkResult result;
+
+-   result = wsi_create_buffer_blit_context(chain, info, image, 0);
++   result = wsi_create_buffer_blit_context(
++      chain, info, image,
++      info->export_cpu_blit ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT : 0);
+    if (result != VK_SUCCESS)
+       return result;
+
 --- a/src/vulkan/wsi/wsi_common_x11.c
 +++ b/src/vulkan/wsi/wsi_common_x11.c
-@@ -87,6 +87,7 @@
+@@ -33,6 +33,11 @@
+ #include <xcb/dri3.h>
+ #include <xcb/present.h>
+ #include <xcb/shm.h>
++#ifdef __linux__
++#include <linux/dma-buf.h>
++#include <sys/ioctl.h>
++#include <sys/socket.h>
++#endif
+
+ #include "util/macros.h"
+ #include <stdatomic.h>
+@@ -87,6 +92,7 @@
     bool is_proprietary_x11;
     bool is_xwayland;
     bool has_mit_shm;
@@ -8,7 +133,7 @@
     bool has_xfixes;
  };
 
-@@ -352,9 +353,17 @@
+@@ -352,9 +358,17 @@
        wsi_conn->is_proprietary_x11 = true;
 
     wsi_conn->has_mit_shm = false;
@@ -27,7 +152,16 @@
     }
  #endif
 
-@@ -1111,6 +1120,9 @@
+@@ -1083,6 +1097,8 @@
+    uint32_t                                  sync_fence;
+    xcb_shm_seg_t                             shmseg;
+    int                                       shmid;
++   int                                       blit_fd;
++   xcb_shm_seg_t                             blit_seg;
+    uint8_t *                                 shmaddr;
+    uint64_t                                  present_id;
+    VkPresentModeKHR                          present_mode;
+@@ -1111,6 +1127,9 @@
     bool                                         has_dri3_modifiers;
     bool                                         has_mit_shm;
     bool                                         has_async_may_tear;
@@ -37,7 +171,7 @@
 
     xcb_connection_t *                           conn;
     xcb_window_t                                 window;
-@@ -1486,19 +1498,96 @@
+@@ -1486,19 +1505,208 @@
     return x11_swapchain_result(chain, VK_SUCCESS);
  }
  #endif
@@ -50,11 +184,11 @@
   */
 -static VkResult
 -x11_present_to_x11_sw(struct x11_swapchain *chain, uint32_t image_index)
+-{
+-   assert(!chain->base.image_info.explicit_sync);
 +static void
 +x11_finish_upload(struct x11_swapchain *chain)
- {
--   assert(!chain->base.image_info.explicit_sync);
--   struct x11_image *image = &chain->images[image_index];
++{
 +#ifdef HAVE_SYS_SHM_H
 +   if (chain->upload) {
 +      xcb_shm_detach(chain->conn, chain->upload_seg);
@@ -63,87 +197,201 @@
 +   }
 +#endif
 +}
-
--   /* Begin querying this before submitting the frame for improved async performance.
--    * In this _sw() mode we're expecting network round-trip delay, not just UNIX socket delay. */
--   xcb_get_geometry_cookie_t geom_cookie = xcb_get_geometry(chain->conn, chain->window);
++
++static bool
++x11_can_upload(struct x11_swapchain *chain)
++{
++   const uint32_t width = chain->extent.width, height = chain->extent.height;
++   if (!width || !height || width > UINT16_MAX || height > UINT16_MAX ||
++       (uint64_t)width * 4 * height > UINT32_MAX ||
++       vk_format_get_blocksize(chain->base.image_info.create.format) != 4)
++      return false;
++
++   xcb_format_iterator_t fmt = xcb_setup_pixmap_formats_iterator(xcb_get_setup(chain->conn));
++   while (fmt.rem && fmt.data->depth != chain->depth)
++      xcb_format_next(&fmt);
++   return fmt.rem && fmt.data->bits_per_pixel == 32 && fmt.data->scanline_pad <= 32;
++}
++
++/* ShmAttachFd accepts file descriptors on local connections since MIT-SHM 1.2. */
++static bool
++x11_can_share_blit(struct x11_swapchain *chain)
++{
++#if defined(__linux__) && defined(HAVE_SYS_SHM_H)
++   const struct wsi_image_info *info = &chain->base.image_info;
++   if (!chain->try_upload || chain->has_mit_shm || !chain->base.wsi->sw ||
++       !chain->base.wsi->get_cpu_blit_fd || info->alloc_shm ||
++       chain->base.blit.type != WSI_SWAPCHAIN_BUFFER_BLIT ||
++       (chain->base.create_flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR) ||
++       info->linear_stride % 4 || info->linear_stride / 4 > UINT16_MAX ||
++       info->linear_size > UINT32_MAX ||
++       !debug_get_bool_option("NANAMI_X11_DMA_BUF", true))
++      return false;
++
++   struct sockaddr_storage peer;
++   socklen_t len = sizeof(peer);
++   if (getpeername(xcb_get_file_descriptor(chain->conn),
++                   (struct sockaddr *)&peer, &len) || peer.ss_family != AF_UNIX)
++      return false;
++
++   xcb_shm_query_version_reply_t *version = xcb_shm_query_version_reply(
++      chain->conn, xcb_shm_query_version(chain->conn), NULL);
++   if (!version)
++      return false;
++   bool supported = version->major_version > 1 ||
++      (version->major_version == 1 && version->minor_version >= 2);
++   free(version);
++   return supported;
++#else
++   return false;
++#endif
++}
++
++#ifdef HAVE_SYS_SHM_H
++static bool
++x11_attach_blit(struct x11_swapchain *chain, struct x11_image *image)
++{
++   if (image->blit_seg != XCB_NONE)
++      return true;
++
++   const VkMemoryGetFdInfoKHR info = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
++      .memory = image->base.blit.memory,
++      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++   };
++   int fd;
++   if (chain->base.wsi->get_cpu_blit_fd(chain->base.device, &info, &fd) != VK_SUCCESS)
++      return false;
++
++   /* XCB consumes the descriptor. Keep our own for CPU access brackets. */
++   int copy = os_dupfd_cloexec(fd);
++   if (copy < 0) {
++      close(fd);
++      return false;
++   }
++   xcb_shm_seg_t seg = xcb_generate_id(chain->conn);
++   xcb_void_cookie_t attach = xcb_shm_attach_fd_checked(chain->conn, seg, copy, true);
++   xcb_generic_error_t *err = xcb_request_check(chain->conn, attach);
++   if (err || xcb_connection_has_error(chain->conn)) {
++      free(err);
++      close(fd);
++      return false;
++   }
++   image->blit_seg = seg;
++   image->blit_fd = fd;
++   return true;
++}
++#endif
++
++static bool
++x11_sync_blit(struct x11_image *image, bool end)
++{
++#ifdef __linux__
++   struct dma_buf_sync sync = {
++      .flags = DMA_BUF_SYNC_READ | (end ? DMA_BUF_SYNC_END : DMA_BUF_SYNC_START),
++   };
++   int ret;
++   do {
++      ret = ioctl(image->blit_fd, DMA_BUF_IOCTL_SYNC, &sync);
++   } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
++   return ret == 0;
++#else
++   return false;
++#endif
++}
++
++#ifdef HAVE_SYS_SHM_H
++static bool
++x11_create_upload(struct x11_swapchain *chain, size_t size)
++{
++   const int id = shmget(IPC_PRIVATE, size, IPC_CREAT | 0600);
++   if (id < 0)
++      return false;
++   void *ptr = shmat(id, NULL, 0);
++   /* Linux keeps an attached segment alive until the last detach. */
++   if (shmctl(id, IPC_RMID, NULL) < 0 || ptr == (void *)-1) {
++      if (ptr != (void *)-1)
++         shmdt(ptr);
++      return false;
++   }
++
++   chain->upload_seg = xcb_generate_id(chain->conn);
++   xcb_void_cookie_t attach =
++      xcb_shm_attach_checked(chain->conn, chain->upload_seg, id, true);
++   xcb_generic_error_t *err = xcb_request_check(chain->conn, attach);
++   if (err || xcb_connection_has_error(chain->conn)) {
++      free(err);
++      shmdt(ptr);
++      return false;
++   }
++   chain->upload = ptr;
++   return true;
++}
++#endif
++
 +static bool
 +x11_upload_image(struct x11_swapchain *chain, struct x11_image *image,
-+                  xcb_void_cookie_t *cookie)
++                  xcb_void_cookie_t *cookie, bool *direct)
 +{
 +#ifdef HAVE_SYS_SHM_H
 +   const uint32_t width = chain->extent.width, height = chain->extent.height;
 +   const uint32_t pitch = image->base.row_pitches[0];
-+   if (image->rectangle_count || width > UINT16_MAX || height > UINT16_MAX ||
-+       !width || !height || pitch < width * 4 || !image->base.cpu_map)
++   if (image->rectangle_count || !image->base.cpu_map ||
++       (!chain->try_upload && !chain->upload) || pitch < width * 4)
 +      return false;
 +
 +   if (chain->try_upload) {
-+      chain->try_upload = false;
-+      const uint64_t size = (uint64_t)width * 4 * height;
-+      if (size > UINT32_MAX ||
-+          vk_format_get_blocksize(chain->base.image_info.create.format) != 4)
-+         return false;
-+
-+      xcb_format_iterator_t fmt = xcb_setup_pixmap_formats_iterator(xcb_get_setup(chain->conn));
-+      while (fmt.rem && fmt.data->depth != chain->depth)
-+         xcb_format_next(&fmt);
-+      if (!fmt.rem || fmt.data->bits_per_pixel != 32 || fmt.data->scanline_pad > 32)
-+         return false;
-+
-+      const int id = shmget(IPC_PRIVATE, size, IPC_CREAT | 0600);
-+      if (id < 0)
-+         return false;
-+      void *ptr = shmat(id, NULL, 0);
-+      /* Linux keeps an attached segment alive until the last detach. */
-+      if (shmctl(id, IPC_RMID, NULL) < 0 || ptr == (void *)-1) {
-+         if (ptr != (void *)-1)
-+            shmdt(ptr);
-+         return false;
++      const size_t size = (size_t)width * 4 * height;
++      /* The present fence has completed. If the server can't map the
++       * coherent buffer, stage this frame and subsequent ones as before.
++       */
++      if (chain->base.image_info.export_cpu_blit &&
++          pitch == chain->base.image_info.linear_stride &&
++          x11_attach_blit(chain, image) && x11_sync_blit(image, false)) {
++         *direct = true;
++      } else {
++         chain->try_upload = false;
++         if (!x11_create_upload(chain, size))
++            return false;
 +      }
-+
-+      chain->upload_seg = xcb_generate_id(chain->conn);
-+      xcb_void_cookie_t attach =
-+         xcb_shm_attach_checked(chain->conn, chain->upload_seg, id, true);
-+      xcb_generic_error_t *err = xcb_request_check(chain->conn, attach);
-+      if (err || xcb_connection_has_error(chain->conn)) {
-+         free(err);
-+         shmdt(ptr);
-+         return false;
-+      }
-+      chain->upload = ptr;
-+   }
-+   if (!chain->upload)
-+      return false;
-+
-+   /* Zink can pad the pitch. Only copy visible pixels into the X segment. */
-+   const uint8_t *src = image->base.cpu_map;
-+   const size_t row = width * 4;
-+   if (pitch == row) {
-+      memcpy(chain->upload, src, row * height);
-+   } else {
-+      for (uint32_t y = 0; y < height; y++)
-+         memcpy(chain->upload + y * row, src + (size_t)y * pitch, row);
 +   }
 +
++   if (!*direct) {
++      const uint8_t *src = image->base.cpu_map;
++      const size_t row = width * 4;
++      if (pitch == row) {
++         memcpy(chain->upload, src, row * height);
++      } else {
++         for (uint32_t y = 0; y < height; y++)
++            memcpy(chain->upload + y * row, src + (size_t)y * pitch, row);
++      }
++   }
++   /* X stores the pitch in pixels, separately from the visible rectangle. */
++   const uint32_t total_width = *direct ? pitch / 4 : width;
++   const xcb_shm_seg_t seg = *direct ? image->blit_seg : chain->upload_seg;
 +   *cookie = xcb_shm_put_image_checked(chain->conn, chain->window, chain->gc,
-+                                       width, height, 0, 0, width, height, 0, 0,
++                                       total_width, height, 0, 0, width, height, 0, 0,
 +                                       chain->depth, XCB_IMAGE_FORMAT_Z_PIXMAP,
-+                                       false, chain->upload_seg, 0);
++                                       false, seg, 0);
 +   return true;
 +#else
 +   return false;
 +#endif
 +}
-
++
 +static void
 +x11_put_pixels(struct x11_swapchain *chain, uint32_t image_index)
 +{
-+   struct x11_image *image = &chain->images[image_index];
+    struct x11_image *image = &chain->images[image_index];
+-
+-   /* Begin querying this before submitting the frame for improved async performance.
+-    * In this _sw() mode we're expecting network round-trip delay, not just UNIX socket delay. */
+-   xcb_get_geometry_cookie_t geom_cookie = xcb_get_geometry(chain->conn, chain->window);
+-
     xcb_void_cookie_t cookie;
     void *myptr = image->base.cpu_map;
     size_t hdr_len = sizeof(xcb_put_image_request_t);
-@@ -1552,6 +1641,33 @@
+@@ -1552,6 +1760,43 @@
           y_todo -= this_lines;
        }
     }
@@ -156,18 +404,28 @@
 +   struct x11_image *image = &chain->images[image_index];
 +
 +   xcb_void_cookie_t upload;
-+   bool sent = x11_upload_image(chain, image, &upload);
++   bool direct = false;
++   bool sent = x11_upload_image(chain, image, &upload, &direct);
 +   /* The geometry reply follows the shared read. On the socket path keep
 +    * starting the round trip before sending the pixels.
 +    */
 +   xcb_get_geometry_cookie_t geom_cookie = xcb_get_geometry(chain->conn, chain->window);
 +   if (sent) {
-+      /* Finish the read before overwriting the single segment. If X
++      /* Wait for Xorg before reusing the buffer. If X
 +       * rejects it, send this frame and future frames over the socket.
 +       */
 +      xcb_generic_error_t *err = xcb_request_check(chain->conn, upload);
++      /* Xorg has either read the pixels or rejected this request. End
++       * CPU access before the image can be acquired by another frame.
++       */
++      if (direct && !x11_sync_blit(image, true)) {
++         free(err);
++         xcb_discard_reply(chain->conn, geom_cookie.sequence);
++         return VK_ERROR_SURFACE_LOST_KHR;
++      }
 +      if (err || xcb_connection_has_error(chain->conn)) {
 +         free(err);
++         chain->try_upload = false;
 +         x11_finish_upload(chain);
 +         sent = false;
 +      }
@@ -177,7 +435,42 @@
 
     xcb_flush(chain->conn);
 
-@@ -2437,6 +2553,8 @@
+@@ -2090,8 +2335,22 @@
+ {
+    VkResult result;
+
++   image->blit_seg = XCB_NONE;
+    result = wsi_create_image(&chain->base, &chain->base.image_info,
+                              &image->base);
++   /* wsi_create_image destroys partial resources on failure. A renderer
++    * can support external buffers without a usable cached memory type.
++    */
++   if (chain->base.image_info.export_cpu_blit &&
++       (result == VK_ERROR_FEATURE_NOT_PRESENT ||
++        result == VK_ERROR_MEMORY_MAP_FAILED ||
++        result == VK_ERROR_INVALID_EXTERNAL_HANDLE ||
++        result == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
++        result == VK_ERROR_TOO_MANY_OBJECTS)) {
++      chain->base.image_info.export_cpu_blit = false;
++      result = wsi_create_image(&chain->base, &chain->base.image_info,
++                                &image->base);
++   }
+    if (result != VK_SUCCESS)
+       return result;
+
+@@ -2248,6 +2507,11 @@
+                  const VkAllocationCallbacks* pAllocator,
+                  struct x11_image *image)
+ {
++   if (image->blit_seg != XCB_NONE) {
++      free(xcb_request_check(chain->conn,
++                             xcb_shm_detach_checked(chain->conn, image->blit_seg)));
++      close(image->blit_fd);
++   }
+    xcb_void_cookie_t cookie;
+    if (!chain->base.wsi->sw || chain->has_mit_shm) {
+ #ifdef HAVE_X11_DRM
+@@ -2437,6 +2701,8 @@
     wsi_queue_push(&chain->present_queue, UINT32_MAX);
     thrd_join(chain->queue_manager, NULL);
     thrd_join(chain->event_manager, NULL);
@@ -186,15 +479,16 @@
 
     if (!chain->base.image_info.explicit_sync)
        wsi_queue_destroy(&chain->acquire_queue);
-@@ -2728,6 +2846,7 @@
+@@ -2728,6 +2994,8 @@
     chain->status = VK_SUCCESS;
     chain->has_dri3_modifiers = wsi_conn->has_dri3_modifiers;
     chain->has_mit_shm = wsi_conn->has_mit_shm;
-+   chain->try_upload = wsi_conn->can_upload_shm;
++   chain->try_upload = wsi_conn->can_upload_shm && x11_can_upload(chain);
++   chain->base.image_info.export_cpu_blit = x11_can_share_blit(chain);
     chain->has_async_may_tear = present_caps & XCB_PRESENT_CAPABILITY_ASYNC_MAY_TEAR;
 
     /* When images in the swapchain don't fit the window, X can still present them, but it won't
-@@ -2854,7 +2973,8 @@
+@@ -2854,7 +3122,8 @@
        wsi_queue_destroy(&chain->acquire_queue);
 
  fail_init_images:

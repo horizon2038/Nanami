@@ -411,6 +411,34 @@ The four-vCPU sparse read time fell by 62.6%. Contiguous writes still
 use the existing run detector. Four forward writers took 2.9% longer
 on one vCPU and 3.7% less time on four.
 
+### First access in UtD mode
+
+Repeat the preceding four-vCPU experiment with `negoto run --mode utd`.
+Keep the same two images, CPU placement and UID. The order was new,
+old, old, new, old, new, new, old, old, new. The last eight boots
+followed a break for other tests. All 30 peer tests passed.
+
+| Operation | Before (ops/s) | After (ops/s) |
+| --- | ---: | ---: |
+| Untouched, 1 worker | 195,053 | 189,410 |
+| Untouched, 4 workers | 86,749 | 85,729 |
+| Two bytes, 1 worker | 27,299 | 26,123 |
+| Two bytes, 4 workers | 8,702 | 13,163 |
+| getpid, 4 workers | 1,780,516 | 1,750,241 |
+| UNIX 64 B, 4 workers | 137,020 | 139,955 |
+
+The four-worker two-byte test measured 8,890 / 8,738 / 7,430 / 8,702 /
+8,530 before and 7,701 / 13,227 / 12,843 / 13,333 / 13,163 after.
+The first pair alone showed a 13.4% drop. The median of all five
+rose 51.3%. With one worker it fell 4.3%. The getpid control also
+varied, from 889,388 in the first new boot to 1,745,497–1,847,468 in
+the next four. All samples are included.
+
+With four separate reservations, reading every 16th page took 4.699 ms
+before and 1.830 ms after (−61.1%). Writing every 16th page took
+4.398 ms and 4.366 ms. Contiguous forward reads took 2.151 ms and
+1.948 ms, and contiguous forward writes took 5.441 ms and 5.298 ms.
+
 ## Futex wakes and two-thread handoffs
 
 [futex-wake.c](../alter-linux/futex-wake.c) leaves up to 256 threads

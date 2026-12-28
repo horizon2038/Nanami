@@ -45,12 +45,12 @@ impl Runtime {
         }
         // These inherited values are captured before any service request or
         // process mutation. One lookup supplies the same parent for all fields.
-        let (rootfs, umask, comm, no_new_privs, keep_capabilities, argument_vector, argument_count, files, parent_group, nofile, data_limit, mode, cpu_mask) =
+        let (rootfs, umask, comm, no_new_privs, keep_capabilities, argument_vector, argument_count, files, parent_group, nofile, data_limit, mode, cpu_mask, dumpable) =
             if let Some(parent) = self.managed_process(parent_pid) {
                 (parent.rootfs, parent.umask, parent.comm, parent.no_new_privs, parent.keep_capabilities,
                  parent.argument_vector, parent.argument_count,
                  if share_files { Some(parent.files) } else { None }, parent.tgid,
-                 parent.nofile, parent.data_limit, parent.mode, parent.cpu_mask)
+                 parent.nofile, parent.data_limit, parent.mode, parent.cpu_mask, parent.dumpable)
             } else {
                 if share_files {
                     return false;
@@ -59,7 +59,7 @@ impl Runtime {
                 let count = image_name.len().min(15);
                 comm[..count].copy_from_slice(&image_name[..count]);
                 (super::super::context::RootfsContext::DEFAULT, 0o022, comm, false, false, 0, 0, None, 0,
-                 [LINUX_FD_DEFAULT, LINUX_FD_MAX], [Word::MAX; 2], nanami_uapi::alter::ExecutionMode::Isolated, 0)
+                 [LINUX_FD_DEFAULT, LINUX_FD_MAX], [Word::MAX; 2], nanami_uapi::alter::ExecutionMode::Isolated, 0, true)
             };
         // /proc starttime is a clock query. Use the same checked continuous
         // counter as clock_gettime, with a fresh service sample on fallback.
@@ -98,6 +98,7 @@ impl Runtime {
                     tgid: pid,
                     vm_group: pid,
                     vm_members: VmMembers::singleton(i),
+                    dumpable,
                     fs_group: pid,
                     umask,
                     nofile,

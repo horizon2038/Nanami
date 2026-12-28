@@ -18,7 +18,7 @@ pub(super) fn sys_positioned_io(
         return super::memfd::io(runtime, pid, file, buffer, len, Some(offset), write);
     }
     if !write && file.kind == LinuxFileKind::VirtualFile {
-        return super::virtual_files::pread(runtime, pid, file.resource, buffer, len, offset);
+        return super::virtual_files::pread(runtime, pid, file, buffer, len, offset);
     }
     if file.kind != LinuxFileKind::Posix {
         return Err(ESPIPE);

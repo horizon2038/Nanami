@@ -2,7 +2,7 @@
 use super::*;
 
 pub(super) fn chdir(runtime: &mut Runtime, pid: Word, input_bytes: Word) -> Result<Word, i32> {
-    let resolved = namespace::resolve_for_check(runtime, pid, LINUX_AT_FDCWD, input_bytes, true)?;
+    let resolved = namespace::resolve_directory(runtime, pid, LINUX_AT_FDCWD, input_bytes)?;
     let len = resolved.bytes;
     if len >= LINUX_CWD_MAX {
         return Err(ENAMETOOLONG);

@@ -48,6 +48,7 @@ struct LinuxSyscallContext {
     program_counter: Word,
 }
 struct Process {
+    dumpable: bool,
     comm: [u8; 16],
     no_new_privs: bool,
     keep_capabilities: bool,
@@ -87,6 +88,7 @@ impl Runtime {
             #[cfg(feature = "syscall-scope")]
             clock_reader: ClockReader,
             process: Process {
+                dumpable: true,
                 comm: [0; 16],
                 no_new_privs: false,
                 keep_capabilities: false,
@@ -114,6 +116,10 @@ impl Runtime {
         true
     }
     fn has_live_threads(&self, _: usize) -> bool { self.threads }
+    fn set_dumpable(&mut self, pid: Word, enabled: bool) -> Option<()> {
+        self.managed_process_mut(pid)?.dumpable = enabled;
+        Some(())
+    }
     fn thread_group(&self, pid: usize) -> usize {
         if pid == 17 { 1 } else { pid }
     }
@@ -241,18 +247,22 @@ fn clone(runtime: &mut Runtime, words: &[u64; 12], bytes: usize) -> Result<usize
 
 #[test]
 fn root_only_credentials_never_fake_a_privilege_drop() {
-    assert_eq!(prctl::setid(0), Ok(0));
+    assert_eq!(prctl::setid(70001, 70001), Ok(0));
+    assert_eq!(prctl::setid(70001, 0), Err(EPERM));
+    assert_eq!(prctl::setresid(70001, [70001, usize::MAX, 70001, 0, 0, 0]), Ok(0));
+    assert_eq!(prctl::setresid(70001, [usize::MAX, 0, usize::MAX, 0, 0, 0]), Err(EPERM));
+    assert_eq!(prctl::setid(0, 0), Ok(0));
     for id in [1, 1000, u32::MAX as usize, usize::MAX] {
-        assert_eq!(prctl::setid(id), Err(EOPNOTSUPP));
+        assert_eq!(prctl::setid(0, id), Err(EOPNOTSUPP));
     }
     assert_eq!(
-        prctl::setresid([0, 0xffff_ffff, usize::MAX, 0, 0, 0]),
+        prctl::setresid(0, [0, 0xffff_ffff, usize::MAX, 0, 0, 0]),
         Ok(0)
     );
     for index in 0..3 {
         let mut args = [0; 6];
         args[index] = 1000;
-        assert_eq!(prctl::setresid(args), Err(EOPNOTSUPP));
+        assert_eq!(prctl::setresid(0, args), Err(EOPNOTSUPP));
     }
 }
 #[test]
@@ -421,4 +431,35 @@ fn multithreaded_vfork_shares_the_vm_and_parks_only_the_original_caller() {
     assert_eq!((caller, child), (1, 77));
     assert_eq!(resumed.args, original.args);
     assert_eq!(resumed.program_counter, original.program_counter);
+}
+
+#[test]
+fn dumpable_is_checked_before_mutation_and_read_back() {
+    let mut r = Runtime::new();
+    let get = [3, 0, 0, 0, 0, 0];
+    let set = |v| [4, v, 0, 0, 0, 0];
+    assert_eq!(prctl::prctl(&mut r, 1, get), Ok(1));
+    for value in [0, 1] {
+        assert_eq!(prctl::prctl(&mut r, 1, set(value)), Ok(0));
+        for invalid in [2, 1 << 32, Word::MAX] {
+            assert_eq!(prctl::prctl(&mut r, 1, set(invalid)), Err(EINVAL));
+        }
+        assert_eq!(prctl::prctl(&mut r, 1, get), Ok(value));
+    }
+    assert_eq!(prctl::prctl(&mut r, 2, set(1)), Err(ESRCH));
+    assert_eq!(prctl::prctl(&mut r, 2, get), Err(ESRCH));
+}
+
+#[test]
+fn bounding_set_is_empty_and_drop_never_claims_privilege() {
+    let mut r = Runtime::new();
+    for cap in 0..=40 {
+        assert_eq!(prctl::prctl(&mut r, 1, [23, cap, 0, 0, 0, 0]), Ok(0));
+        assert_eq!(prctl::prctl(&mut r, 1, [24, cap, 0, 0, 0, 0]), Err(EPERM));
+    }
+    for cap in [41, usize::MAX] {
+        assert_eq!(prctl::prctl(&mut r, 1, [23, cap, 0, 0, 0, 0]), Err(EINVAL));
+        assert_eq!(prctl::prctl(&mut r, 1, [24, cap, 0, 0, 0, 0]), Err(EPERM));
+    }
+    assert_eq!(prctl::prctl(&mut r, 2, [23, 0, 0, 0, 0, 0]), Err(ESRCH));
 }

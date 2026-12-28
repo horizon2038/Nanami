@@ -45,6 +45,7 @@ impl Backend {
     pub fn prepare(
         &self,
         config: &Config,
+        credentials: nanami_client::vfs::PathCredentials,
         root: &str,
         executable: &str,
         terminal: Word,
@@ -80,6 +81,7 @@ impl Backend {
             executable: executable.as_bytes(),
             launch: &launch,
             flags,
+            credentials,
         };
         let output = unsafe { core::slice::from_raw_parts_mut(self.shm as *mut u8, self.bytes) };
         let len = wire

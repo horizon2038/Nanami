@@ -50,6 +50,7 @@ pub(super) fn sys_renameat(
     _: Word,
     _: Word,
     _: Word,
+    _: u32,
 ) -> Result<Word, i32> {
     Err(EOPNOTSUPP)
 }

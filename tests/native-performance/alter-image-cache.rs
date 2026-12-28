@@ -318,6 +318,26 @@ pub fn request_mapping_release(address: Word, size: Word) -> Result<(), RequestE
         Ok(())
     })
 }
+pub mod vfs {
+    use super::*;
+    pub use nanami_uapi::vfs::*;
+    pub enum PathError { Filesystem(Word), Transport }
+    pub fn posix_rooted_open_request(port: Word, offset: Word) -> Result<(Word, Word), PathError> {
+        assert_eq!(offset, 0);
+        let request = unsafe { (port as *const PathRequest).read_unaligned() };
+        let ids = unsafe { ((port + size_of::<PathRequest>()) as *const PathCredentials).read_unaligned() };
+        assert_eq!(request.operation, VFS_PATH_OPEN_EXECUTABLE);
+        assert_eq!(request.flags, VFS_PATH_FOLLOW_FINAL | VFS_PATH_WITH_CREDENTIALS);
+        assert_eq!(request.directory, VFS_PATH_DIRECTORY_ROOT);
+        assert_eq!(ids, PathCredentials { uid: 70001, gid: 70002 });
+        let data = |start, len| unsafe { core::slice::from_raw_parts((port + start) as *const u8, len) };
+        assert_eq!(data(request.root_offset, request.root_bytes), b"/root");
+        assert_eq!(data(request.path_offset, request.path_bytes), b"/elf");
+        assert_eq!(data(request.target_offset, request.target_bytes), &0usize.to_le_bytes());
+        if BACKEND.with_borrow(|b| b.deny_exec) { return Err(PathError::Filesystem(VFS_PATH_ERROR_ACCESS)); }
+        Ok((7, VFS_FILE_TYPE_REGULAR))
+    }
+}
 pub mod posix {
     use super::*;
     pub const POSIX_STAT_INCLUDE_VERSION: Word = 2;
@@ -788,6 +808,68 @@ fn load(runtime: &mut state::Runtime) -> loader::LoadedElfImage {
         std::ptr::copy_nonoverlapping(b"/elf".as_ptr(), runtime.client_shm as *mut u8, 4);
     }
     loader::load_linux_elf_image(runtime, 0, 4).unwrap_or_else(|_| panic!("ELF load failed"))
+}
+
+#[test]
+fn guest_exec_checks_the_backing_ids_on_each_open_even_with_a_cached_image() {
+    use loader::LoadError;
+    let mut window = vec![0; 65536];
+    let mut runtime = fixture(&mut window);
+    runtime.posix_port = runtime.posix_shm;
+    let ids = vfs::PathCredentials { uid: 70001, gid: 70002 };
+    let access = Some((b"/root".as_slice(), ids));
+    let mut exec = |native: &[u8]| {
+        window[..native.len()].copy_from_slice(native);
+        loader::load_checked_linux_elf(&mut runtime, 0, native.len(), None, access)
+    };
+    let initial = exec(b"/root/elf").ok().unwrap();
+    let reads = BACKEND.with_borrow(|b| b.reads);
+    assert_eq!(exec(b"/root/elf").ok().unwrap().identity, initial.identity);
+    let stats = BACKEND.with_borrow(|b| b.stat_calls);
+    BACKEND.with_borrow_mut(|b| b.deny_exec = true);
+    for path in [b"/root/elf".as_slice(), b"/rootfs/elf", b"/elf"] {
+        assert!(matches!(exec(path), Err(LoadError::PermissionDenied)));
+    }
+    window[..9].copy_from_slice(b"/root/elf");
+    assert!(matches!(loader::open_script(&runtime, 9, access), Err(LoadError::PermissionDenied)));
+    assert!(matches!(loader::load_interpreter_as(&mut runtime, b"/root/elf", initial.address, access),
+        Err(LoadError::PermissionDenied)));
+    BACKEND.with_borrow(|b| {
+        assert_eq!((b.opens, b.stat_calls, b.closes), (0, stats, 2));
+        assert_eq!(b.reads, reads);
+    });
+}
+
+#[test]
+fn reexec_checks_the_opened_identity_and_execute_permission_before_cache_use() {
+    let mut window = vec![0; 65536];
+    let mut runtime = fixture(&mut window);
+    let original = load(&mut runtime).identity;
+    assert_eq!(original, 1 << 32 | 7);
+    let mut reopen = |key| {
+        window[..4].copy_from_slice(b"/elf");
+        loader::load_checked_linux_elf(&mut runtime, 0, 4, Some(key), None)
+    };
+    assert_eq!(reopen(original).ok().unwrap().identity, original);
+    let reads = BACKEND.with_borrow(|b| b.reads);
+    for (old, now) in [
+        (original, original + 1),
+        (original, original + (1 << 32)),
+        (7, 7),
+    ] {
+        BACKEND.with_borrow_mut(|b| b.identity = now);
+        assert!(matches!(reopen(old), Err(loader::LoadError::NotFound)));
+    }
+    BACKEND.with_borrow_mut(|b| {
+        b.identity = original;
+        b.deny_exec = true;
+    });
+    assert!(matches!(reopen(original), Err(loader::LoadError::PermissionDenied)));
+    BACKEND.with_borrow(|b| {
+        assert_eq!(b.opens, 6);
+        assert_eq!(b.closes, b.opens);
+        assert_eq!(b.reads, reads);
+    });
 }
 
 fn small_owner_slots(runtime: &mut state::Runtime, start: usize, count: usize) {

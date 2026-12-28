@@ -25,12 +25,16 @@ mod loader {
         pub size: Word,
         pub metadata: elf::ElfMetadata,
     }
-    pub fn load_interpreter_elf_image(
+    pub fn load_interpreter_as(
         _: &mut state::Runtime,
         path: &[u8],
         _: Word,
+        access: Option<(&[u8], vfs::PathCredentials)>,
     ) -> Result<LoadedElfImage, LoadError> {
-        BACKEND.with_borrow_mut(|backend| backend.opened.push(path.to_vec()));
+        BACKEND.with_borrow_mut(|backend| {
+            backend.opened.push(path.to_vec());
+            backend.ids = access.map(|(root, ids)| (root.to_vec(), ids));
+        });
         LOADED.with(|image| image.borrow_mut().take().ok_or(LoadError::Io))
     }
 }
@@ -96,6 +100,7 @@ pub mod vfs {
 #[derive(Default)]
 struct Backend {
     opened: Vec<Vec<u8>>,
+    ids: Option<(Vec<u8>, vfs::PathCredentials)>,
     pages: BTreeMap<Word, Box<[u8; PAGE]>>,
     calls: usize,
     initialized: usize,
@@ -405,6 +410,23 @@ mod tests {
             assert_eq!(backend.opened.last().unwrap(), b"/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2");
         });
         (data, interpreter, metadata)
+    }
+
+    #[test]
+    fn credentialed_interpreter_open_keeps_the_guest_symlink_for_the_filesystem() {
+        let (_data, _, mut metadata) = fixture_with_metadata(&[segment(0, PAGE, PAGE)]);
+        let path = b"/lib64/ld-linux-x86-64.so.2\0";
+        metadata.has_interpreter = true;
+        metadata.interpreter_offset = 0;
+        metadata.interpreter_size = path.len();
+        let exe = LoadedElfImage { address: path.as_ptr() as Word, size: path.len(), metadata };
+        let ids = vfs::PathCredentials { uid: 1000, gid: 1000 };
+        // No second image is queued. The load failure must propagate.
+        assert!(prepare_as(&mut state::Runtime::new(), &exe, b"/guest", ids).is_err());
+        BACKEND.with_borrow(|backend| {
+            assert_eq!(backend.opened.last().unwrap(), b"/guest/lib64/ld-linux-x86-64.so.2");
+            assert_eq!(backend.ids, Some((b"/guest".to_vec(), ids)));
+        });
     }
 
     fn compare_legacy_contents(segments: &[LoadSegment]) {

@@ -1,7 +1,7 @@
 use super::{
     basename_in_bytes, close_cloexec_files, copy_current_path_to_client_shm,
-    current_elf_metadata_from_loaded, load_linux_elf_image, log_execve_load_error, map_load_error,
-    preferred_exec_image_base, resolve_path, rewrite_linux_stack, snapshot_exec_strings,
+    current_elf_metadata_from_loaded, log_execve_load_error, map_load_error,
+    preferred_exec_image_base, rewrite_linux_stack, snapshot_exec_strings,
     translate_guest_path_for_vfs, ExecError, OsPersonality, Runtime, Word, ENAMETOOLONG, ENOEXEC,
     ESRCH, LINUX_EXEC_PATH_MAX,
 };
@@ -25,7 +25,22 @@ pub(super) fn sys_execve(
     {
         return Err(ExecError::Errno(super::EOPNOTSUPP));
     }
-    let len = resolve_path(runtime, pid, path_ptr).map_err(|errno| {
+    // AT_EXECFN and the first script argument use the supplied name. Keep
+    // the same snapshot even if resolution follows a symlink or a proc link.
+    let execfn_len = super::read_c_string(runtime, pid, path_ptr)?;
+    let mut execfn = [0u8; LINUX_EXEC_PATH_MAX];
+    if execfn_len > execfn.len() {
+        return Err(ExecError::Errno(ENAMETOOLONG));
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            runtime.posix_shm as *const u8, execfn.as_mut_ptr(), execfn_len,
+        );
+    }
+    // Keep /proc/self/exe intact until the executable identity check.
+    let len = super::namespace::resolve_for_check(
+        runtime, pid, super::LINUX_AT_FDCWD, execfn_len, true,
+    ).map(|path| path.bytes).map_err(|errno| {
         log_execve_stage_error(runtime, pid, "resolve-path", 0, errno);
         errno
     })?;
@@ -46,12 +61,30 @@ pub(super) fn sys_execve(
             log_execve_stage_error(runtime, pid, "snapshot-strings", len, errno);
             errno
         })?;
-    let mut execfn = exec_path;
-    let mut execfn_len = path_len;
-    let mut script_path = exec_path;
-    let mut script_len = path_len;
+    let mut script_path = execfn;
+    let mut script_len = execfn_len;
+    let rootfs = runtime.managed_process(pid).ok_or(ESRCH)?.rootfs;
+    let root = if rootfs.root_len != 0 {
+        &rootfs.root[..rootfs.root_len]
+    } else {
+        b"/alter/linux"
+    };
+    let access = (rootfs.credentials != Default::default()).then_some((root, rootfs.credentials));
     let mut depth = 0;
     let loaded = loop {
+        // Keep the requested name for AT_EXECFN, and the actual executable
+        // path for the new image and subsequent readlink / exec operations.
+        let expected = if &exec_path[..path_len] == b"/proc/self/exe" {
+            let root = &rootfs;
+            if root.proc_root != 0 || root.root_len == 0 || root.executable_identity == 0 {
+                return Err(ExecError::Errno(super::ENOENT));
+            }
+            path_len = root.executable_len;
+            exec_path[..path_len].copy_from_slice(&root.executable[..path_len]);
+            Some(root.executable_identity)
+        } else {
+            None
+        };
         unsafe {
             core::ptr::copy_nonoverlapping(
                 exec_path.as_ptr(),
@@ -61,32 +94,17 @@ pub(super) fn sys_execve(
         }
         let vfs_len = translate_guest_path_for_vfs(runtime, pid, path_len)?;
         copy_current_path_to_client_shm(runtime, vfs_len)?;
-        match io_stage!(runtime, ExecImage, load_linux_elf_image(runtime, 0, vfs_len)) {
+        match io_stage!(runtime, ExecImage, crate::loader::load_checked_linux_elf(runtime, 0, vfs_len, expected, access)) {
             Ok(loaded) => break loaded,
-            Err(super::LoadError::InvalidElf) => {
+            Err(super::LoadError::InvalidElf) if expected.is_none() => {
                 if depth == super::exec_script::MAX_INTERPRETERS {
                     return Err(ExecError::Errno(super::ELOOP));
                 }
-                let (header, bytes) = read_script_header(runtime, vfs_len)?;
+                let (header, bytes) = read_script_header(runtime, vfs_len, access)?;
                 let script = super::exec_script::parse(&header[..bytes]).map_err(|errno| {
                     log_execve_load_error(runtime, pid, vfs_len, super::LoadError::InvalidElf);
                     errno
                 })?;
-                if depth == 0 {
-                    execfn_len = super::read_c_string(runtime, pid, path_ptr)?;
-                    if execfn_len > execfn.len() {
-                        return Err(ExecError::Errno(ENAMETOOLONG));
-                    }
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            runtime.posix_shm as *const u8,
-                            execfn.as_mut_ptr(),
-                            execfn_len,
-                        );
-                    }
-                    script_path = execfn;
-                    script_len = execfn_len;
-                }
                 super::exec_script::prepend(&mut snapshot, &script, &script_path[..script_len])?;
                 script_len = script.interpreter.len();
                 script_path[..script_len].copy_from_slice(script.interpreter);
@@ -124,14 +142,8 @@ pub(super) fn sys_execve(
     if loaded.metadata.has_interpreter && personality != OsPersonality::Linux {
         return Err(ExecError::Errno(ENOEXEC));
     }
-    let rootfs = runtime.managed_process(pid).ok_or(ESRCH)?.rootfs;
-    let root = if rootfs.root_len != 0 {
-        &rootfs.root[..rootfs.root_len]
-    } else {
-        b"/alter/linux"
-    };
     let interpreter =
-        io_stage!(runtime, ExecInterpreter, crate::common::dynamic::prepare_in_root(runtime, &loaded, root)).map_err(map_load_error)?;
+        io_stage!(runtime, ExecInterpreter, crate::common::dynamic::prepare_as(runtime, &loaded, root, rootfs.credentials)).map_err(map_load_error)?;
     let preferred_image_base = preferred_exec_image_base(personality, &loaded.metadata);
     let exec_elf = current_elf_metadata_from_loaded(&loaded.metadata, preferred_image_base);
     let main_may_share = personality == OsPersonality::Linux
@@ -201,15 +213,12 @@ pub(super) fn sys_execve(
         return Err(ExecError::ImageReplaced);
     }
     if rootfs.root_len != 0 {
-        if runtime
+        let context = &mut runtime
             .managed_process_mut(pid)
             .ok_or(ExecError::ImageReplaced)?
-            .rootfs
-            .set_executable(&exec_path[..path_len])
-            .is_none()
-        {
-            return Err(ExecError::ImageReplaced);
-        }
+            .rootfs;
+        context.set_executable(&exec_path[..path_len]).ok_or(ExecError::ImageReplaced)?;
+        context.executable_identity = loaded.identity;
     }
     if let Err(errno) = io_stage!(runtime, ExecStack, rewrite_linux_stack(
         runtime,
@@ -236,16 +245,9 @@ pub(super) fn sys_execve(
 fn read_script_header(
     runtime: &mut Runtime,
     path_len: Word,
+    access: crate::loader::ImageAccess<'_>,
 ) -> Result<([u8; super::exec_script::HEADER_BYTES], usize), i32> {
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            runtime.client_shm as *const u8,
-            runtime.posix_shm as *mut u8,
-            path_len,
-        );
-    }
-    let fd = super::posix::posix_open(runtime.posix_port, 0, path_len, 0)
-        .map_err(super::map_request_error)?;
+    let fd = crate::loader::open_script(runtime, path_len, access).map_err(map_load_error)?;
     let result = (|| {
         // The script path was reopened after the ELF probe. Check that
         // description too, since it may now name a replacement inode.

@@ -82,11 +82,23 @@ pub enum VirtualNode {
     ProcInotifyWatches,
     ProcInotifyInstances,
     ProcInotifyEvents,
+    ProcSysKernel,
+    ProcCapLastCap,
+    ProcUidMap,
+    ProcGidMap,
+    ProcSetgroups,
+    ProcNamespaces,
+    ProcUserNamespace,
+    ProcPidNamespace,
 }
 
 pub const PROC_ROOT_ENTRIES: Word = 9;
 
 impl VirtualNode {
+    pub const fn is_namespace(self) -> bool {
+        matches!(self, Self::ProcUserNamespace | Self::ProcPidNamespace)
+    }
+
     pub const fn id(self) -> Word {
         self as Word
     }
@@ -170,6 +182,14 @@ impl VirtualNode {
             75 => Some(Self::ProcInotifyWatches),
             76 => Some(Self::ProcInotifyInstances),
             77 => Some(Self::ProcInotifyEvents),
+            78 => Some(Self::ProcSysKernel),
+            79 => Some(Self::ProcCapLastCap),
+            80 => Some(Self::ProcUidMap),
+            81 => Some(Self::ProcGidMap),
+            82 => Some(Self::ProcSetgroups),
+            83 => Some(Self::ProcNamespaces),
+            84 => Some(Self::ProcUserNamespace),
+            85 => Some(Self::ProcPidNamespace),
             _ => None,
         }
     }
@@ -212,6 +232,7 @@ impl VirtualNode {
                 | Self::ProcSelf
                 | Self::ProcProcess
                 | Self::ProcTask
+                | Self::ProcNamespaces
                 | Self::ProcFd
                 | Self::ProcFdInfo
                 | Self::Sys
@@ -225,6 +246,7 @@ impl VirtualNode {
                 | Self::RootUsr
                 | Self::RootSbin
                 | Self::ProcNet
+                | Self::ProcSysKernel
         )
     }
 
@@ -233,6 +255,7 @@ impl VirtualNode {
             self,
             Self::ProcSelfExe
                 | Self::ProcVersion
+                | Self::ProcCapLastCap
                 | Self::ProcCpuInfo
                 | Self::ProcMemInfo
                 | Self::ProcMounts
@@ -248,6 +271,11 @@ impl VirtualNode {
                 | Self::ProcComm
                 | Self::ProcStatm
                 | Self::ProcFdInfoEntry
+                | Self::ProcUidMap
+                | Self::ProcGidMap
+                | Self::ProcSetgroups
+                | Self::ProcUserNamespace
+                | Self::ProcPidNamespace
                 | Self::ProcMaps
                 | Self::ProcUptime
                 | Self::ResolvConf
@@ -346,6 +374,8 @@ pub fn lookup(path: &[u8], graphics_enabled: bool) -> Option<VirtualNode> {
         b"/proc/sys/fs/inotify/max_user_watches" => Some(VirtualNode::ProcInotifyWatches),
         b"/proc/sys/fs/inotify/max_user_instances" => Some(VirtualNode::ProcInotifyInstances),
         b"/proc/sys/fs/inotify/max_queued_events" => Some(VirtualNode::ProcInotifyEvents),
+        b"/proc/sys/kernel" => Some(VirtualNode::ProcSysKernel),
+        b"/proc/sys/kernel/cap_last_cap" => Some(VirtualNode::ProcCapLastCap),
         b"/proc/meminfo" => Some(VirtualNode::ProcMemInfo),
         b"/proc/self/mountinfo" => Some(VirtualNode::ProcMountInfo),
         b"/proc/mounts" | b"/proc/self/mounts" => Some(VirtualNode::ProcMounts),
@@ -463,6 +493,14 @@ pub fn directory_entry(
             1 => DirectoryEntry { name: b"max_user_instances", node: VirtualNode::ProcInotifyInstances },
             2 => DirectoryEntry { name: b"max_queued_events", node: VirtualNode::ProcInotifyEvents },
             _ => return None,
+        },
+        VirtualNode::ProcSys if index == 1 => DirectoryEntry {
+            name: b"kernel",
+            node: VirtualNode::ProcSysKernel,
+        },
+        VirtualNode::ProcSysKernel if index == 0 => DirectoryEntry {
+            name: b"cap_last_cap",
+            node: VirtualNode::ProcCapLastCap,
         },
         VirtualNode::ProcSelf => match index {
             2 => DirectoryEntry { name: b"mounts", node: VirtualNode::ProcMounts },

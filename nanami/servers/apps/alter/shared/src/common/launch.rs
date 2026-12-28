@@ -13,7 +13,7 @@ use super::framebuffer_size::{
 use crate::abi::*;
 use crate::arch::PLATFORM_NUL;
 use crate::elf::ElfMetadata;
-use crate::loader::{load_linux_elf_image, map_request_error_to_status};
+use crate::loader::{load_checked_linux_elf, map_request_error_to_status};
 use crate::personality;
 use crate::process::{read_register_value, write_exec_registers, REG_PC, REG_RSP};
 use crate::state::{OsPersonality, ReplyAction, Runtime};
@@ -81,11 +81,12 @@ pub fn handle_prepare_context(runtime: &mut Runtime, request: ServiceRequest) ->
         {
             return None;
         }
-        let rootfs = RootfsContext::new(
+        let mut rootfs = RootfsContext::new(
             input.root,
             input.executable,
             input.flags & ALTER_CONTEXT_READONLY != 0,
         )?;
+        rootfs.credentials = input.credentials;
         let launch_offset = offset
             + ALTER_CONTEXT_HEADER_BYTES
             + input.root.len()
@@ -306,8 +307,15 @@ fn spawn_rootfs_linux_image(
         .as_ref()
         .map(|context| (context.executable_offset, context.executable_len))
         .unwrap_or((info.argv_offsets[0], info.argv_lens[0]));
+    let root = info
+        .context
+        .as_ref()
+        .map(|context| &context.rootfs.root[..context.rootfs.root_len])
+        .unwrap_or(b"/alter/linux");
+    let ids = info.context.as_ref().map(|context| context.rootfs.credentials).unwrap_or_default();
+    let access = (ids != Default::default()).then_some((root, ids));
     let loaded =
-        match load_linux_elf_image(runtime, executable_offset as Word, executable_len as Word) {
+        match load_checked_linux_elf(runtime, executable_offset as Word, executable_len as Word, None, access) {
             Ok(loaded) => loaded,
             Err(error) => {
                 return ReplyAction::Reply(crate::loader::map_load_error_to_status(error), 0, 0);
@@ -317,12 +325,7 @@ fn spawn_rootfs_linux_image(
     if loaded.metadata.has_interpreter && personality != OsPersonality::Linux {
         return ReplyAction::Reply(nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
     }
-    let root = info
-        .context
-        .as_ref()
-        .map(|context| &context.rootfs.root[..context.rootfs.root_len])
-        .unwrap_or(b"/alter/linux");
-    let interpreter = match crate::common::dynamic::prepare_in_root(runtime, &loaded, root) {
+    let interpreter = match crate::common::dynamic::prepare_as(runtime, &loaded, root, ids) {
         Ok(image) => image,
         Err(error) => {
             return ReplyAction::Reply(crate::loader::map_load_error_to_status(error), 0, 0)
@@ -430,6 +433,7 @@ fn spawn_rootfs_linux_image(
                     return ReplyAction::Reply(nanami_runtime::OS_RESPONSE_FATAL, 0, 0);
                 };
                 process.rootfs = context.rootfs;
+                process.rootfs.executable_identity = loaded.identity;
                 process.rootfs.leader = pid;
                 process.cwd[..context.cwd_len].copy_from_slice(&context.cwd[..context.cwd_len]);
                 process.cwd_len = context.cwd_len;

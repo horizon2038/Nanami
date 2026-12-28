@@ -1,7 +1,7 @@
 //! Persistent permission changes, using the same rooted namespace as open/stat.
 use super::*;
 use nanami_client::vfs::{
-    posix_fchmod, posix_fchown, VFS_PATH_CHMOD, VFS_PATH_CHOWN, VFS_PATH_DIRECTORY_ROOT, VFS_PATH_FOLLOW_FINAL,
+    posix_fchmod, posix_fchown, posix_fsetattr_as, PathCredentials, VFS_PATH_CHMOD, VFS_PATH_CHOWN, VFS_PATH_DIRECTORY_ROOT, VFS_PATH_FOLLOW_FINAL,
 };
 
 pub(super) const AT_SYMLINK_NOFOLLOW: Word = 0x100;
@@ -23,13 +23,19 @@ impl Update {
 
 pub(super) fn descriptor(runtime: &mut Runtime, pid: Word, fd: Word, update: Update) -> Result<Word, i32> {
     let file = runtime.linux_file(pid, fd).ok_or(EBADF)?;
-    if runtime.managed_process(pid).ok_or(ESRCH)?.rootfs.readonly {
+    let fs = &runtime.managed_process(pid).ok_or(ESRCH)?.rootfs;
+    if fs.readonly {
         return Err(EROFS);
     }
     if !file.has_posix_backend() {
         return Err(EOPNOTSUPP);
     }
-    let (_, value) = update.wire();
+    let (operation, value) = update.wire();
+    if fs.credentials != PathCredentials::default() {
+        posix_fsetattr_as(runtime.posix_port, file.posix_fd, operation, value, fs.credentials)
+            .map_err(namespace::path_error)?;
+        return Ok(0);
+    }
     let send = match update {
         Update::Mode(_) => posix_fchmod,
         Update::Owner { .. } => posix_fchown,

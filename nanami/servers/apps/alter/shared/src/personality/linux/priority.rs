@@ -28,7 +28,7 @@ pub(super) fn dispatch(
             2 => who == 0, // The POSIX identity is fixed to UID 0.
             _ => false,
         };
-        if selected {
+        if selected && pid_namespace::visible(runtime, caller, process.pid) != 0 {
             targets.push((process.pid, process.job.nice));
         }
     }

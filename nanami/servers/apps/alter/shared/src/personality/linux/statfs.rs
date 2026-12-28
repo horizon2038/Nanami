@@ -13,6 +13,7 @@ fn virtual_stats(kind: u64) -> FilesystemStats {
 
 fn node_stats(node: VirtualNode) -> FilesystemStats {
     let kind = match node {
+        VirtualNode::ProcUserNamespace | VirtualNode::ProcPidNamespace => 0x6e736673, // NSFS_MAGIC
         VirtualNode::Sys
         | VirtualNode::SysClass
         | VirtualNode::SysClassInput
@@ -25,6 +26,7 @@ fn node_stats(node: VirtualNode) -> FilesystemStats {
         | VirtualNode::ProcInotifyWatches
         | VirtualNode::ProcInotifyInstances
         | VirtualNode::ProcInotifyEvents
+        | VirtualNode::ProcNamespaces
         | VirtualNode::ProcSelf
         | VirtualNode::ProcSelfExe
         | VirtualNode::ProcVersion
@@ -42,10 +44,15 @@ fn node_stats(node: VirtualNode) -> FilesystemStats {
         | VirtualNode::ProcFdInfoEntry
         | VirtualNode::ProcStat
         | VirtualNode::ProcSystemStat
+        | VirtualNode::ProcSysKernel
+        | VirtualNode::ProcCapLastCap
         | VirtualNode::ProcStatus
         | VirtualNode::ProcCmdline
         | VirtualNode::ProcComm
         | VirtualNode::ProcStatm
+        | VirtualNode::ProcUidMap
+        | VirtualNode::ProcGidMap
+        | VirtualNode::ProcSetgroups
         | VirtualNode::ProcUptime => 0x9fa0,
         _ => 0x01021994, // RAM-backed synthetic namespace / devices.
     };

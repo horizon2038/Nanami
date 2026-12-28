@@ -1,6 +1,7 @@
 //! Linux PT_INTERP loading. The Linux dynamic linker, not Alter, resolves DSOs.
 use crate::elf::ElfMetadata;
-use crate::loader::{load_interpreter_elf_image, LoadError, LoadedElfImage};
+use crate::loader::{load_interpreter_as, LoadError, LoadedElfImage};
+use nanami_client::vfs::PathCredentials;
 use crate::state::Runtime;
 use nanami_runtime::Word;
 
@@ -28,6 +29,15 @@ pub fn prepare_in_root(
     runtime: &mut Runtime,
     executable: &LoadedElfImage,
     root: &[u8],
+) -> Result<Option<Interpreter>, LoadError> {
+    prepare_as(runtime, executable, root, PathCredentials::default())
+}
+
+pub(crate) fn prepare_as(
+    runtime: &mut Runtime,
+    executable: &LoadedElfImage,
+    root: &[u8],
+    credentials: PathCredentials,
 ) -> Result<Option<Interpreter>, LoadError> {
     let meta = &executable.metadata;
     if !meta.has_interpreter {
@@ -58,11 +68,16 @@ pub fn prepare_in_root(
     {
         return Err(LoadError::UnsupportedElf);
     }
-    // PT_INTERP is a guest pathname too. Resolve merged-/usr and absolute
-    // symlinks under this container root before using the canonical file API.
+    // A credentialed open resolves PT_INTERP (including absolute symlinks)
+    // in one rooted walk. Only legacy native opens need a canonical name.
+    let access = (credentials != PathCredentials::default()).then_some((root, credentials));
     let mut canonical = [0u8; 256];
-    let canonical_len = resolve_interpreter(runtime, root, path, &mut canonical)?;
-    let path = &canonical[..canonical_len];
+    let path = if access.is_none() {
+        let len = resolve_interpreter(runtime, root, path, &mut canonical)?;
+        &canonical[..len]
+    } else {
+        path
+    };
     let prefix = root;
     let mut host_path = [0u8; 256];
     let len = prefix
@@ -72,7 +87,7 @@ pub fn prepare_in_root(
         .ok_or(LoadError::InvalidArgument)?;
     host_path[..prefix.len()].copy_from_slice(prefix);
     host_path[prefix.len()..len].copy_from_slice(path);
-    let image = load_interpreter_elf_image(runtime, &host_path[..len], executable.address)?;
+    let image = load_interpreter_as(runtime, &host_path[..len], executable.address, access)?;
     if image.metadata.elf_type != 3 || image.metadata.has_interpreter {
         return Err(LoadError::UnsupportedElf);
     }

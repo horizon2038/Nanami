@@ -39,6 +39,7 @@ mod native {
         parent: Word,
         group: Word,
         cpu_mask: Word,
+        credentials: nanami_client::vfs::PathCredentials,
         files: &'a [LinuxFile],
     }
 
@@ -51,6 +52,7 @@ mod native {
             parent: task.parent_pid,
             group: task.job.group,
             cpu_mask: task.cpu_mask,
+            credentials: task.rootfs.credentials,
             files: &task.files,
         }
     }
@@ -72,9 +74,8 @@ mod native {
                 _ => {}
             }
             let field = identity::GETTERS.iter().find(|(nr, _)| *nr == number)?.1;
-            self.runtime
-                .identity_cache
-                .cached(self.runtime.posix_port, field)
+            identity::local(self.credentials, field)
+                .or_else(|| self.runtime.identity_cache.cached(self.runtime.posix_port, field))
         }
         fn descriptor(&self, fd: Word) -> Option<local::Descriptor> {
             let file = *self.files.get(fd).filter(|file| file.is_open())?;
@@ -151,7 +152,10 @@ mod native {
             return Ok(());
         };
         let task = &runtime.managed[slot];
+        // A peer can still install namespace ID maps, changing visible IDs.
         if task.pid != pid || task.trace_enabled
+            || task.rootfs.user_ids.serial != 0
+            || task.rootfs.pid_namespace.init != 0
             || task.diagnostics_enabled
             || task.exited
         {

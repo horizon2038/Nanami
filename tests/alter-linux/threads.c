@@ -59,11 +59,25 @@ static int group_exit_worker(void) {
     call(231, 77, 0, 0, 0);
     return 99;
 }
+/* Reuse one directory FD while the thread group grows and shrinks. */
+static int task_links(long fd, word expected) {
+    word st[18];
+    unsigned int sx[64];
+    if (call(5, fd, (word)st, 0, 0) || st[2] != expected || (unsigned int)st[3] != 0040555) {
+        return 0;
+    }
+    if (call(262, fd, (word)"", (word)st, 0x1000) || st[2] != expected) { return 0; }
+    return linux_call(332, (word)-100, (word)"/proc/self/task", 0, 4, (word)sx, 0) == 0
+        && (sx[0] & 4) && sx[4] == expected;
+}
+
 int test_main(void) {
     for (unsigned int i = 0; i < 64; ++i) {
         if (linux_call(24, (word)-1, (word)-1, (word)-1, (word)-1, (word)-1, (word)-1) != 0) { return 19; }
     }
     tgid = call(39, 0, 0, 0, 0);
+    long tasks = call(2, (word)"/proc/self/task", 0x10000, 0, 0);
+    if (tasks < 0 || !task_links(tasks, 3)) { return 50; }
     event = call(290, 0, 0x800, 0, 0);
     long stack = linux_call(9, 0, 65536, 3, 0x22, (word)-1, 0);
     if (event < 0 || stack < 0) { return 20; }
@@ -75,6 +89,7 @@ int test_main(void) {
         if (result != 0 && result != -11) { return 22; }
     }
     if (done != 0 || *(volatile word *)allocation != 0xabcdef) { return 23; }
+    int saw_worker = task_links(tasks, 4);
     if (call(95, 022, 0, 0, 0) != 077) { return 27; }
     word count = 0;
     if (call(0, event, (word)&count, 8, 0) != 8 || count != 1) { return 24; }
@@ -86,11 +101,19 @@ int test_main(void) {
     while (tid != 0) {
         unsigned int observed = tid;
         if (observed != 0) {
-            long result = call(202, (word)&tid, 128, observed, (word)timeout);
+            /* CLONE_CHILD_CLEARTID wakes a shared futex on Linux. */
+            long result = call(202, (word)&tid, 0, observed, (word)timeout);
             if (result != 0 && result != -11) { return 26; }
         }
     }
     if (done != 1 || call(0, event, (word)&count, 8, 0) != -9) { return 27; }
+    if (!saw_worker) { return 51; }
+    /* Linux may clear the child TID just before removing its proc entry. */
+    for (int retry = 0; !task_links(tasks, 3); ++retry) {
+        if (retry == 1000) { return 52; }
+        call(24, 0, 0, 0, 0);
+    }
+    if (call(3, tasks, 0, 0, 0) != 0) { return 53; }
     unsigned int status = 0;
     if (call(61, child, (word)&status, 1, 0) != -10) { return 28; }
     if (call(11, allocation, 4096, 0, 0) != 0 || call(11, stack, 65536, 0, 0) != 0) { return 29; }
@@ -106,7 +129,7 @@ int test_main(void) {
     call(202, (word)&ready, 129, 1, 0);
     while (tid != 0) {
         unsigned int observed = tid;
-        if (observed != 0) { call(202, (word)&tid, 128, observed, (word)timeout); }
+        if (observed != 0) { call(202, (word)&tid, 0, observed, (word)timeout); }
     }
     unsigned int record[32];
     if (done != 1 || call(0, signal_fd, (word)record, sizeof(record), 0) != -11) { return 32; }

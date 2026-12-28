@@ -87,8 +87,10 @@ fn abandon_lock(runtime: &mut Runtime, pid: Word, node: Word, offset: isize) {
         return;
     };
     let Ok(mut observed) = read_guest_u32(runtime, pid, address) else { return; };
+    let Some(owner) = runtime.managed_process(pid)
+        .map(|task| task.rootfs.pid_namespace.local(pid) as u32) else { return; };
     for _ in 0..8 {
-        if observed & TID_MASK != pid as u32 {
+        if observed & TID_MASK != owner {
             return;
         }
         let desired = (observed & WAITERS) | OWNER_DIED;

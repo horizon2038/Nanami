@@ -786,3 +786,7 @@ path = "alpha-vm-worker.rs"
 [[test]]
 name = "runtime-vm-worker"
 path = "runtime-vm-worker.rs"
+
+[[test]]
+name = "linux-user-namespace"
+path = "linux-user-namespace.rs"

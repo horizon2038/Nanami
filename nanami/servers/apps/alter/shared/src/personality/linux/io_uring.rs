@@ -338,19 +338,10 @@ fn execute(runtime: &mut Runtime, pid: Word, sqe: Submission) -> Result<Word, i3
             sys_statx(runtime, pid, sqe.fd, sqe.addr, sqe.op_flags, sqe.off)
         }
         29 => epoll::control(runtime, pid, sqe.fd, sqe.len, sqe.off, sqe.addr),
-        35 => {
-            if sqe.op_flags != 0 {
-                return Err(EOPNOTSUPP);
-            }
-            sys_renameat(
-                runtime,
-                pid,
-                sqe.fd,
-                sqe.addr,
-                sqe.len as i32 as isize as Word,
-                sqe.off,
-            )
-        }
+        35 => sys_renameat(
+            runtime, pid, sqe.fd, sqe.addr, sqe.len as i32 as isize as Word, sqe.off,
+            sqe.op_flags as u32,
+        ),
         36 => sys_unlinkat(runtime, pid, sqe.fd, sqe.addr, sqe.op_flags),
         37 => sys_mkdirat(runtime, pid, sqe.fd, sqe.addr, sqe.len),
         38 => super::namespace::symlink(runtime, pid, sqe.addr, sqe.fd, sqe.off),

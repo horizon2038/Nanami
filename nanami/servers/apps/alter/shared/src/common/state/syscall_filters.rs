@@ -50,6 +50,10 @@ impl Filters {
         !self.tasks.is_empty() && self.tasks.contains_key(&pid)
     }
 
+    pub fn count(&self, pid: usize) -> usize {
+        self.tasks.get(&pid).map_or(0, Vec::len)
+    }
+
     pub fn can_sync(&self, caller: usize, peer: usize) -> bool {
         let Some(theirs) = self.tasks.get(&peer) else {
             return true;

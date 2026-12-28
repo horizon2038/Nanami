@@ -142,10 +142,11 @@ pub(super) fn prepare_initial_stack(
         out = write_aux(stack_buffer, out, AT_HWCAP, 0);
         out = write_aux(stack_buffer, out, AT_CLKTCK, 100);
     }
-    out = write_aux(stack_buffer, out, AT_UID, 0);
-    out = write_aux(stack_buffer, out, AT_EUID, 0);
-    out = write_aux(stack_buffer, out, AT_GID, 0);
-    out = write_aux(stack_buffer, out, AT_EGID, 0);
+    let ids = info.context.as_ref().map(|ctx| ctx.rootfs.credentials).unwrap_or_default();
+    out = write_aux(stack_buffer, out, AT_UID, ids.uid as Word);
+    out = write_aux(stack_buffer, out, AT_EUID, ids.uid as Word);
+    out = write_aux(stack_buffer, out, AT_GID, ids.gid as Word);
+    out = write_aux(stack_buffer, out, AT_EGID, ids.gid as Word);
     if freebsd {
         for (key, value) in bsd::entries(
             execfn_guest,

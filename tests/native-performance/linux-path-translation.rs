@@ -5,9 +5,12 @@ const EINVAL: i32 = 22;
 const ENAMETOOLONG: i32 = 36;
 const EROFS: i32 = 30;
 const ESRCH: i32 = 3;
+const ENOENT: i32 = 2;
 const LINUX_AT_FDCWD: usize = (-100isize) as usize;
 const LINUX_CWD_MAX: usize = 4096;
 mod abi { pub const ALTER_PATH_MAX: usize = 256; }
+extern crate self as nanami_client;
+mod vfs { pub use nanami_uapi::vfs::PathCredentials; }
 #[path = "../../nanami/servers/apps/alter/shared/src/common/context.rs"]
 pub mod context;
 mod common { pub use crate::context; }

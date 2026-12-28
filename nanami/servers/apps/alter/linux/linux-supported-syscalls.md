@@ -57,22 +57,25 @@ contain up to 4096 bytes. Traversal from disk symlinks into personality-owned
 virtual mounts is not yet supported. `O_APPEND` is applied on each POSIX write (also on `pwrite64`, matching
 Linux), and `F_GETFL`/`F_SETFL` share append/nonblocking state across duplicates.
 
-Rooted VFS lookups and read-only opens accept an optional filesystem UID and
+Rooted VFS requests accept an optional filesystem UID and
 primary GID after the path descriptor. The POSIX proxy supplies the session's
 own effective IDs for a non-root session. A root supervisor can restrict a
 request to another identity. The ext2 walker checks search permission on
 each directory visited through the supplied path and any symlink expansions.
 It bypasses cached canonical paths for non-root callers. Read permission is
 checked on the final inode before allocating the handle or issuing a grant.
-Restricted requests for mutations or handle-name reconstruction fail with
-`EACCES`. This does not enable guest UID transitions. The current Linux session
-still runs as root, and supplemental groups and ACLs are not represented here.
+Prepared Linux trees can specify a fixed UID and primary GID. The default is
+zero for both. Creation checks write and search on the parent, applies umask
+and inherits the group of a setgid directory. Sticky directories constrain
+removal and replacement. File, group and other permissions are evaluated
+in that order using the backing IDs. There are no supplementary groups or ACLs.
 
 `/proc/self/exe` and visible `/proc/<pid>/exe` entries are symbolic links.
-Read-only open, access, stat and exec follow the recorded executable pathname
+Read-only open, access and stat follow the recorded executable pathname
 through the caller's rooted VFS. Readlink and lstat inspect the link itself.
-This is a pathname lookup. Replacing or removing a running executable can
-change the result because Alter does not pin the old inode for procfs.
+Alter does not pin the old inode for procfs. Re-executing `/proc/self/exe`
+also checks the recorded version against the reopened descriptor and fails
+with `ENOENT` if a different image has replaced it.
 `/proc/<pid>/task` reports a directory link count of two plus the live
 thread count, including on directory-relative stat calls.
 
@@ -101,16 +104,17 @@ creation permissions to ext2, including mode zero, and stat/fstat/statx report
 the actual persisted mode. Existing files are not chmodded by `O_CREAT`.
 
 `access`, `faccessat` and `faccessat2` query the final inode mode with
-the POSIX session identity. A regular file with no execute bit fails
+the backing filesystem identity. A regular file with no execute bit fails
 `X_OK` even for root. `faccessat2` accepts `AT_EACCESS`, `AT_EMPTY_PATH`
 and `AT_SYMLINK_NOFOLLOW`. These queries do not grant access to a later
-operation. Per-process credentials and supplementary groups remain unsupported.
+operation. The reported ID inside a user namespace does not affect this check.
 
-The ext2 loader checks execution on the open description when fetching
-the content identity of the executable or ELF interpreter. This includes
-cache hits and reopened script headers. Removing all execute bits makes
-a later exec fail with `EACCES`. It does not invalidate ordinary data reads
-or private file mappings. This check does not enable set-ID transitions.
+A credentialed loader open checks execute permission on the resolved inode
+and keeps the read description private to Alter. The version check still
+applies on cache hits and reopened script headers. Executable, shebang
+interpreter and PT_INTERP lookup all use the task's backing permissions.
+Removing the applicable execute bit makes a later exec fail with `EACCES`.
+Ordinary reads and private mappings retain their own access checks.
 
 `chown`, `lchown`, `fchown` and `fchownat` update the ext2 inode owner.
 The UID and GID are independent 32-bit fields. A value of -1 preserves
@@ -130,9 +134,9 @@ umask or changing file type, reported by stat/fstat/statx and flushed by the
 existing ext2 writeback/fsync path. Open-inode/handle caches update immediately.
 Readonly execution contexts return `EROFS`, invalid FDs/flags return
 `EBADF`/`EINVAL`, and personality-owned virtual mounts are not chmodded.
-Personality-local FD types return `EOPNOTSUPP`. The current root-only identity
-model remains: storing setuid/setgid/sticky metadata does not add multi-user
-DAC enforcement, setuid exec identity changes or inode ctime maintenance.
+Personality-local FD types return `EOPNOTSUPP`. The owner may change
+permissions and make permitted group changes. Set-ID bits do not change
+credentials at exec. Inode ctime maintenance remains unsupported.
 
 `flock` supports shared/exclusive locks, unlock, nonblocking contention and
 blocking waits interrupted by signals (including `SA_RESTART`). Locks are
@@ -304,7 +308,8 @@ traced and collected without retaining peers merely because they are connected.
 `MSG_TRUNC`, and `MSG_NOSIGNAL` are supported. Writing a closed stream queues
 `SIGPIPE` unless suppressed. Socket options include `SO_TYPE`, `SO_ERROR`,
 `SO_SNDBUF`, `SO_RCVBUF`, `SO_ACCEPTCONN`, `SO_PROTOCOL`, `SO_DOMAIN`, and
-`SO_PEERCRED`; credentials use Alter's current PID and uid/gid-zero identity.
+`SO_PEERCRED`. Peer credentials use the task group's PID and backing UID and
+GID translated into the receiver's namespaces.
 
 Limits are 128 local endpoints per Alter instance, 64 KiB queued payload,
 256 queued messages and 64 in-flight FDs per receiving endpoint, plus the
@@ -320,7 +325,7 @@ Process-relative terminal/evdev/framebuffer/virtual
 descriptions and legacy Internet/netlink socket descriptions return
 `EOPNOTSUPP` rather than transferring a copy of mutable per-FD state.
 Outgoing `SCM_CREDENTIALS` is accepted only for the caller's actual thread-group
-PID and uid/gid-zero identity; forged credentials fail before enqueueing data.
+PID and visible UID and GID. Forged credentials fail before enqueueing data.
 `SO_PASSCRED` enables per-message `SCM_CREDENTIALS` for local sockets. The
 sender is the task group that sent the data, even across fork and sender
 exit. A stream receive stops at a change of sender when this option is
@@ -572,10 +577,11 @@ Command lines retain NUL separators and are read from the guest argument vector
 installed at launch or exec; fork inherits that vector. State, parent/group/session IDs, terminal,
 thread count and virtual mapping size come from Alter state. Start time is
 sampled from the monotonic timer at task creation and preserved across exec.
-PIDs are not renumbered into Linux PID namespaces. CPU time, fault counters,
-resident-page accounting and aggregate idle time are not exported by A9N: their required
-numeric fields are zero, not fabricated usage measurements. `VmRSS` is omitted
-from `status` for the same reason.
+The initial proc mount uses outer PIDs and shows each task's nested IDs
+in `NSpid`. The namespace reaper sees its own PID as 1. Other tasks keep
+their non-recycled Alpha numbers. A9N does not export CPU time, fault
+counters, resident-page accounting or aggregate idle time. Required counter
+fields in proc stat are zero. `VmRSS` is omitted from `status`.
 
 ### Task lifecycle
 
@@ -612,9 +618,9 @@ only its address-space alias, without revoking the parent's VM. Other exec of a
 still-shared VM or from a non-owner raw task is rejected. `clone3` decodes the extensible
 64/80/88-byte clone_args ABI, checks unknown trailing bytes, translates stack
 base/size and architecture-specific TLS/TID arguments, and uses the same real
-fork/shared-VM implementation. CLONE_PIDFD, set_tid selection,
-cgroup and namespace creation are not provided; unsupported clone features
-retain `ENOSYS` so existing libc fallback paths remain available. No private
+fork/shared-VM implementation. User and PID namespaces support the subset
+below. CLONE_PIDFD, set_tid selection, cgroup selection and other namespace
+types remain unsupported. Unknown clone features retain `ENOSYS`. No private
 copy is advertised as a shared-VM vfork. `CLONE_SYSVSEM` is
 accepted for libc thread creation; there is no System V semaphore backend.
 
@@ -665,19 +671,34 @@ of this filter.
 
 ### Task identity and control
 
-`setresuid` and `setresgid` accept the current root identity (0) and the Linux
-32-bit unchanged sentinel (-1), in any combination. A nonzero identity returns
-`EOPNOTSUPP`: POSIX/OCI still use root-only credentials and do not implement
-multi-user DAC. A reported successful privilege drop would be misleading.
-`getgroups` reports the actual empty supplementary group set; `setgroups`
-cannot install nonempty groups. `setfsuid`/`setfsgid` return the fixed current
-identity without claiming an unsupported change. `capget` reports empty Linux
-capability sets with the requested versioned layout; `capset` cannot grant them.
+A prepared tree can select a UID and primary GID at launch. Fork and exec
+preserve them, including in the auxiliary vector. `setuid` and `setgid`
+accept the current visible ID only. `setresuid` and `setresgid` also
+accept -1 for unchanged fields. `getgroups` returns an empty set and
+`setgroups` cannot install nonempty groups. `setfsuid` and `setfsgid`
+return the fixed current identity.
+
+`CLONE_NEWUSER` and `unshare(CLONE_NEWUSER)` create a guest user namespace
+in a rooted context. The UID and GID maps support one ID apiece. GID map
+installation requires writing `deny` to `setgroups` first. Unmapped IDs
+have overflow values. Stat ownership, process IDs, proc status and socket
+credentials reflect the relevant namespace. The backing filesystem IDs
+stay unchanged even for a task mapped to UID 0.
+
+The only namespace capabilities are CAP_SYS_CHROOT and CAP_SYS_ADMIN.
+`capget` reports the task's sets and `capset` cannot restore dropped
+permitted bits. A CLONE_FS helper can confine the shared root and cwd to
+its own `/proc/self/fdinfo`. This does not provide general disk chroot.
+`CLONE_NEWPID` requires a new user namespace in the same clone or
+CAP_SYS_ADMIN in an existing guest user namespace. PID translation covers
+parent and child IDs, signal targeting, pidfds and waiting. Namespace init
+adopts orphans. Its exit terminates remaining members. User and PID nesting
+are each limited to 32 levels. Mount and network namespaces remain
+unsupported. These interfaces do not provide Linux-equivalent isolation.
+
 `name_to_handle_at` reports EOPNOTSUPP for an existing object, and
 `open_by_handle_at` denies access without CAP_DAC_READ_SEARCH. Exportable VFS
 handles are not fabricated.
-`setuid` and `setgid` likewise accept only 0; unlike their `setres*` counterparts,
-they do not accept -1 as an unchanged sentinel.
 
 `prctl` implements PR_SET_NAME/PR_GET_NAME with a separate 16-byte per-task
 comm, including truncation, NUL padding, fork inheritance and exec reset.
@@ -685,8 +706,8 @@ Procfs stat/status/comm reflect this name without changing executable identity.
 PR_SET_NO_NEW_PRIVS/PR_GET_NO_NEW_PRIVS store an irreversible flag inherited
 across fork/clone/exec; the current exec path never grants setuid/file capabilities.
 PR_SET_KEEPCAPS/PR_GET_KEEPCAPS store a flag inherited at fork and cleared at
-exec. This does not grant Linux capabilities or native authority; capset still
-rejects nonzero capability sets. It permits iputils' empty-capability setup.
+exec. This flag does not grant native authority or add permitted capabilities.
+It permits iputils' empty-capability setup.
 After `PR_SET_NO_NEW_PRIVS`, `seccomp(SECCOMP_SET_MODE_FILTER)` or
 `PR_SET_SECCOMP` can install a verified classic BPF program. Filters run
 before dispatch, including for locally eligible UtD calls. Fork and clone

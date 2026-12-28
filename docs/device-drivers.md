@@ -111,6 +111,14 @@ service connection. It does not implement per-function leases, driver sandbox
 isolation or a DMA IOMMU. Alpha still grants MMIO/DMA/IRQ capabilities. Packet,
 block, MMIO and DMA data paths do not traverse the PCI service.
 
+## Audio
+
+On x86_64, Driver Manager can select `intel-hd-audio-server` for an
+Intel PCI High Definition Audio controller. The server publishes the
+hardware-independent [PCM playback service](audio.md) after it finds
+a usable analog output. Other backends can implement the same
+[`PlaybackDevice` trait](../nanami/servers/libs/nanami-audio/src/device.rs).
+
 ## Intel Ethernet
 
 The manager selects `intel-net` only for explicitly supported Ethernet PCI IDs

@@ -56,6 +56,14 @@ Run Xfce as UID 1000 from the Nanami shell.
 negoto run -b /alter/linux/debian-desktop-user --resolution 1920x1080 desktop
 ```
 
+For [PCM playback](docs/audio.md), add `--with-audio` to include
+`aplay` in Debian and `--audio` to attach Intel HD Audio in QEMU.
+
+```sh
+./thirdparty/debian/build.py disk --with-browsers --with-audio --output out/debian-audio
+cargo xtask run --image out/debian-audio/nanami-debian.img --audio
+```
+
 See the [build options](thirdparty/debian/README.md#build-a-disk) and
 [physical Intel test guide](docs/gpu-bare-metal.md). The experimental
 Intel driver passed [draw and compute checks on an i3-8100T](docs/gpu-surf.md).

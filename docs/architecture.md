@@ -379,7 +379,7 @@ The default x86_64 configuration currently starts:
 
 `driver-manager` selects and starts the supported hardware drivers in its own
 server, outside Alpha. Its architecture backends choose PCI, timer, storage,
-input, display and network-device drivers. `pci-server` starts before PCI
+input, display, [audio](audio.md) and network-device drivers. `pci-server` starts before PCI
 discovery; `fb-server`, `ps2-server` and `virtio-net` are packaged with these
 drivers rather than launched unconditionally by system-manager.
 These names describe the checked-in configuration, not

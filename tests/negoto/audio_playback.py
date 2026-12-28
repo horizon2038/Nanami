@@ -1,4 +1,5 @@
 """ALSA playback check for a disposable Debian VM and a private WAV sink."""
+import struct
 import wave
 
 
@@ -25,6 +26,10 @@ def guest_commands(mode):
     commands = ["test -c /dev/snd/pcmC0D0p && aplay -l | grep -q Nanami"]
     for start, count, args in STREAMS:
         commands.append(f"seq {start} {start + count - 1} | aplay -q -t raw -r48000 {args}")
+    # 0.5 s at 44.1 kHz. The default resampler needs fractional
+    # microsecond period and buffer times from the hardware PCM.
+    commands.append("head -c 22050 /dev/zero | tr -c X z | "
+                    "aplay -q -t raw -D plughw:0 -f U8 -c1 -r44100")
     return commands
 
 
@@ -53,4 +58,12 @@ def verify(path):
             raise RuntimeError(f"Missing or misaligned ALSA frames for aplay {args} in {path}")
         results.append(dict(options=args, offset=offset // 4, frames=len(samples) // 4))
         cursor = offset + len(samples)
+    # Filter endpoints can differ. Count the stable part of the
+    # resampled plateau and reject passthrough at the wrong rate.
+    level = (ord("z") - 128) * 256
+    frames = sum(abs(left - level) <= 4 and abs(right - level) <= 4
+                 for left, right in struct.iter_unpack("<hh", recording[cursor:]))
+    if not 23_900 <= frames <= 24_100:
+        raise RuntimeError(f"Expected half a second of converted audio in {path}, got {frames} frames")
+    results.append(dict(options="U8 mono 44100 to stereo 48000", steady_frames=frames))
     return results

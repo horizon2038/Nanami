@@ -973,6 +973,12 @@ reports the mapped stack size, not infinity. `prlimit64` validates the resource
 and target; an unchanged limit may be supplied, while resource-policy changes
 return `EOPNOTSUPP` instead of claiming enforcement.
 
+When a native [audio provider](../../../../../docs/audio.md) is available,
+Alter/Linux exposes `/dev/snd/controlC0`, `/dev/snd/pcmC0D0p` and
+`/proc/asound`. ALSA playback supports profile negotiation, interleaved
+`write`, `WRITEI_FRAMES`, shared data `mmap` with `SYNC_PTR`, poll, drain
+and underrun recovery. There is one playback stream and no capture or mixer.
+
 With an explicit graphics grant, `/dev/tty0`, `/dev/tty1` and `/dev/console`
 provide one window-local Linux VT (`VT_*`, `KDGETMODE`/`KDSETMODE`,
 `KDGKBMODE`/`KDSKBMODE`, `KDGKBENT`, LEDs and termios). `K_OFF` disables VT

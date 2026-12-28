@@ -11,6 +11,7 @@ class PlaybackTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.path = pathlib.Path(tmp.name) / "pcm.wav"
+        self.plateau = b"\x00\xfa" * 2 * 24_000
         self.streams = [audio.expected(*stream) for stream in audio.STREAMS]
 
     def record(self, payload, rate=48000):
@@ -26,11 +27,12 @@ class PlaybackTests(unittest.TestCase):
 
     def test_all_stereo_samples_survive_wrap_and_conversion(self):
         silence = bytes(4096)
-        self.record(silence + silence.join(self.streams))
+        self.record(silence + silence.join(self.streams) + self.plateau)
         report = audio.verify(self.path)
-        self.assertEqual(len(report), 3)
+        self.assertEqual(len(report), 4)
+        self.assertEqual(report[-1]["steady_frames"], 24_000)
         self.assertEqual(report[0]["offset"], 1024)
-        self.assertEqual([x["frames"] for x in report], [32770, 32770, 16392])
+        self.assertEqual([x["frames"] for x in report[:3]], [32770, 32770, 16392])
         self.assertEqual(self.streams[0][:8], b"1000000\n")
         self.assertEqual(self.streams[2][:4], b"\x00\xb3" * 2)
 
@@ -40,10 +42,13 @@ class PlaybackTests(unittest.TestCase):
         for payload in [bytes(len(all_frames)), raw + mmap + mono[:-4],
                         raw + mmap[:-4] + mono, raw + mono + mmap,
                         raw + b"x" + mmap + mono + b"xxx"]:
-            self.record(payload)
+            self.record(payload + self.plateau)
             with self.assertRaises(RuntimeError):
                 audio.verify(self.path)
-        self.record(all_frames, rate=44100)
+        self.record(all_frames + self.plateau[:22_050 * 4])
+        with self.assertRaises(RuntimeError):
+            audio.verify(self.path)
+        self.record(all_frames + self.plateau, rate=44100)
         with self.assertRaises(RuntimeError):
             audio.verify(self.path)
 
@@ -55,3 +60,4 @@ class PlaybackTests(unittest.TestCase):
         self.assertIn("aplay -l", commands[0])
         self.assertIn("-M", commands[2])
         self.assertIn("plughw", commands[3])
+        self.assertIn("-r44100", commands[4])

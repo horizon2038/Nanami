@@ -78,7 +78,7 @@ and the driver verifies readiness before accepting a render session.
 Boot services and manager-selected hardware drivers live in `core-services/`.
 Their binaries and the architecture-specific `boot-list` are packaged in
 Rust-generated `initramfs.cpio`. Driver Manager selects platform PCI, timer,
-storage, input, display and network-device drivers; ext2-server and
+storage, input, display, audio and network-device drivers. The ext2-server and
 system-manager consume the mounted filesystem. In particular, `fb-server`,
 `ps2-server` and `virtio-net` are no longer unconditional rootfs services.
 PS/2 is gated by the FADT controller-present flag and status-port presence read. Supported Intel NICs select
@@ -87,6 +87,11 @@ SHM/batch/notification protocol as virtio networking. Only one network-device
 provider is published; see its [hardware guide](core-services/intel-net/README.md).
 `system-list` starts logical services, including input distribution, the network
 stack and Honoka, which connect to those selected hardware providers.
+
+The [audio service](../../docs/audio.md) accepts interleaved PCM frames.
+`libs/nanami-audio` handles IPC for playback providers, including
+`core-services/intel-hd-audio-server`. Native clients use
+`nanami_client::audio` and Alter/Linux exposes the selected profiles via ALSA.
 
 On x86_64/pc99, `pci-server` owns configuration I/O and caches enumeration.
 Clients use `nanami-client::pci`; DMA, MMIO and packet/block data paths remain

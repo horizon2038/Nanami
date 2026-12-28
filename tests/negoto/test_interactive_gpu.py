@@ -98,7 +98,8 @@ class WindowSequenceTests(unittest.TestCase):
         self.assertTrue(commands[0].startswith("id -u | grep -qx 1000"))
         self.assertIn("aplay -l", commands[0])
         self.assertEqual(commands[-1], "test $? -eq 0 && exit")
-        self.assertTrue(all(c.startswith("test $? -eq 0 && seq ") for c in commands[1:-1]))
+        self.assertTrue(all(c.startswith("test $? -eq 0 && seq ") for c in commands[1:-2]))
+        self.assertTrue(commands[-2].startswith("test $? -eq 0 && head "))
 
     def test_user_profile_requires_both_ids_and_writable_private_directories(self):
         for desktop in (None, Mock()):

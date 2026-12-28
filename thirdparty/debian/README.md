@@ -139,6 +139,24 @@ The include list applies when bootstrapping a new archive; reusing an older tar
 does not install newly added packages. Existing guests can use
 `apt install openssh-client inetutils-telnet iproute2 bind9-dnsutils netcat-openbsd wget`.
 
+### ALSA playback
+
+Use `--with-audio` to include `alsa-utils` and its `aplay` command.
+This works with or without `--with-browsers`. The disk builder caches
+`trixie-amd64-graphics-audio.tar` or
+`trixie-amd64-graphics-browsers-audio.tar` separately. A custom archive
+must contain an executable `/usr/bin/aplay` when this option is selected.
+
+```sh
+./thirdparty/debian/build.py disk --with-audio --output out/debian-audio
+cargo xtask run --image out/debian-audio/nanami-debian.img --audio
+```
+
+Start `negoto run -b /alter/linux/debian-user d` in Nanami, then run
+`aplay -l` in Debian. The Intel HDA provider currently offers one
+48 kHz S16_LE stereo playback stream. See [PCM playback](../../docs/audio.md)
+for QEMU host backends, recording to a WAV file and guest tests.
+
 ### Browsers in Xfce
 
 To include Chromium, Surf, the tools for Surf's URL prompt and a fallback

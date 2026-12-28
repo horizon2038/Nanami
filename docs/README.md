@@ -8,6 +8,7 @@ To boot a published image, start with [Releases and prebuilt images](releases.md
 - [Boot tracing](boot-trace.md)
 - [Expanding a flashed USB filesystem](usb-capacity.md)
 - [Fullscreen and maximized windows in Honoka](honoka-fullscreen.md)
+- [PCM playback, the audio service and ALSA](audio.md)
 - [IPv4 configuration and HTTP serving](network.md)
 - [Debian and Xfce](../thirdparty/debian/README.md) and [Tiny Core](../thirdparty/tinycore/README.md)
 

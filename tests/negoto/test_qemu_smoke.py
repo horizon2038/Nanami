@@ -181,15 +181,19 @@ class LaunchObservationTests(unittest.TestCase):
         check = self.runner_function("check_memory_retry", re=re)
         reject = "vkAllocateMemory ctx=5 id=10 bytes=16777216 type=0 import=0 result=-2\n"
         small = reject.replace("16777216", "1921024").replace("id=10", "id=12")
+        webkit = "Observer allocated 42840132 bytes with three FHD targets\n"
         resized = "Observer resized three images from 1280x720 to 1920x1080 and back\n"
         exhausted = "Observer device OOM after 4 allocations of 16777216 bytes\n"
-        guest = resized + exhausted
+        guest = webkit + resized + exhausted
         bound = "Observer bound image with 1921024 bytes after device OOM\n"
         check(reject * 2 + small * 2 + guest + bound)
         for text in [reject * 2 + small * 2 + guest, reject * 2 + small * 2 + bound,
-                     reject * 2 + small * 2 + exhausted + bound,
-                     reject * 2 + small * 2 + exhausted + resized + bound,
-                     reject * 2 + small * 2 + resized + bound,
+                     reject * 2 + small * 2 + resized + exhausted + bound,
+                     reject * 2 + small * 2 + resized + webkit + exhausted + bound,
+                     reject * 2 + small * 2 + guest.replace("42840132", "42844160") + bound,
+                     reject * 2 + small * 2 + webkit + exhausted + bound,
+                     reject * 2 + small * 2 + webkit + exhausted + resized + bound,
+                     reject * 2 + small * 2 + webkit + resized + bound,
                      reject * 2 + guest + bound, reject + small * 2 + guest + bound,
                      small * 2 + reject * 2 + guest + bound,
                      reject * 2 + small + guest + bound, reject * 2 + small * 3 + guest + bound,

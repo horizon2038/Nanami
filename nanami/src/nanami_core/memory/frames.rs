@@ -52,19 +52,46 @@ impl FrameRange {
     }
 }
 
+// A successful revoke leaves the Generic and its empty destination node,
+// but none of the old Frame descriptors may be used again.
+pub(super) struct RetiredFramePool {
+    pub(super) owner: directory::Slot,
+    pub(super) node: CapabilityDescriptor,
+    first: usize,
+    bytes: usize,
+}
+
 impl MemoryManager {
     // A Frame capability cache is not RAM ownership. Once the buddy allocator
     // can reserve the ENTIRE range, no live allocation/alias may retain it.
     // Revoke the owning Generic before retyping; never touch bootstrap pools,
     // private-huge records, a partly busy range, or a failed conversion.
-    pub(crate) fn reclaim_frame_pool_for_metadata(&mut self) -> Result<(), CapabilityError> {
+    // A private allocation can use only its exact candidate. Refilling the
+    // metadata pool can use any sufficiently large range.
+    pub(super) fn take_free_frame_pool(&mut self, large_at: Option<usize>)
+        -> Result<Option<RetiredFramePool>, CapabilityError>
+    {
+        let keys = match large_at {
+            Some(first) => first..=first,
+            None => 0..=usize::MAX,
+        };
         let mut selected = None;
-        for (&first, range) in &self.physical_frames {
-            if !range.ready || range.failed || range.device || range.source == 0
-                || range.page_count < (1 << (PROCESS_ARENA_RADIX - PAGE_BITS))
-                || range.node.is_none_or(|node| self.private_large.contains_node(node))
-                || range.node.is_some_and(|node| self.pool_has_temporary_aliases(node))
+        for (&first, range) in self.physical_frames.range(keys) {
+            let Some(node) = range.node else { continue; };
+            if !range.ready || range.failed || range.quarantined || range.device || range.source == 0
+                || self.private_large.contains_node(node) || self.pool_has_temporary_aliases(node)
             {
+                continue;
+            }
+            if large_at.is_some() {
+                // Retype only one complete, aligned 2 MiB owner. Its existing
+                // node must also be usable for a later split into 4 KiB leaves.
+                if range.page_count != private_large::PAGES || first & (private_large::PAGES - 1) != 0
+                    || range.radix != private_large::BITS - PAGE_BITS
+                {
+                    continue;
+                }
+            } else if range.page_count < (1 << (PROCESS_ARENA_RADIX - PAGE_BITS)) {
                 continue;
             }
             let owner = directory::Slot::from_descriptor(range.source)
@@ -73,27 +100,32 @@ impl MemoryManager {
             let bytes = range.page_count.checked_mul(PAGE_SIZE).ok_or(CapabilityError::InvalidArgument)?;
             let allocator = self.physical_allocator.as_mut().ok_or(CapabilityError::InvalidArgument)?;
             if allocator.allocate_at(address, bytes, false).is_ok() {
-                selected = Some((first, *range, owner, bytes));
+                selected = Some((*range, RetiredFramePool { owner, node, first, bytes }));
                 break;
             }
         }
-        let (first, mut range, owner, bytes) = selected.ok_or(CapabilityError::InvalidArgument)?;
+        let Some((mut range, pool)) = selected else { return Ok(None); };
         // Clear both identity hints even on an ambiguous/partial revoke error.
         self.ready_frame_range.set(None);
         self.ready_frame_range_other.set(None);
-        if let Err(error) = arch::node::revoke(owner.node, owner.index as Word) {
+        if let Err(error) = arch::node::revoke(pool.owner.node, pool.owner.index as Word) {
             range.ready = false;
             range.failed = true;
             range.quarantined = true;
-            self.physical_frames.insert(first, range);
+            self.physical_frames.insert(pool.first, range);
             // Keep the complete physical reservation quarantined: a failed
             // revoke must not expose stale Frame identities or recycled RAM.
             return Err(error);
         }
-        self.physical_frames.remove(&first);
-        self.node_pool = NodePool::from_range(range.source, bytes);
+        self.physical_frames.remove(&pool.first);
+        Ok(Some(pool))
+    }
+
+    pub(crate) fn reclaim_frame_pool_for_metadata(&mut self) -> Result<(), CapabilityError> {
+        let pool = self.take_free_frame_pool(None)?.ok_or(CapabilityError::InvalidArgument)?;
+        self.node_pool = NodePool::from_range(pool.owner.descriptor(), pool.bytes);
         crate::info!("memory: free Frame pool retyped for metadata paddr={:#x} bytes={}",
-            first * PAGE_SIZE, bytes);
+            pool.first * PAGE_SIZE, pool.bytes);
         Ok(())
     }
 

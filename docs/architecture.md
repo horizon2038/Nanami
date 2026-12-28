@@ -220,6 +220,16 @@ revokes succeed can another slot reuse the borrowed arenas. If any revoke
 fails, the complete set stays assigned to the old root so a retry cannot
 affect another process.
 
+When Alpha breaks up a private 2 MiB Frame during physical release, it
+remembers up to eight recent base page numbers. These are hints for the
+next large allocation. A pool may have moved to metadata or supplied
+individual 4 KiB pages since then. Alpha checks its current type, excludes
+live mappings and temporary aliases, and reserves all 512 pages with the
+buddy allocator. Only a successful revoke of the pool's Generic permits
+reuse of its node for a large Frame. An uncertain revoke invalidates both
+cached frame identities and leaves the entire reservation quarantined.
+The new owner still initializes the complete mapping before publication.
+
 The launcher records whole Generic reservation units before converting their
 contents. Image/BSS, private IPC/TLS, stack, archive, configuration, page tables,
 nodes and PCB backing are consequently excluded from later physical allocation.

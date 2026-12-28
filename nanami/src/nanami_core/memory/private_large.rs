@@ -9,6 +9,7 @@ pub(crate) const BYTES: usize = 1 << BITS;
 pub(crate) const PAGES: usize = BYTES / PAGE_SIZE;
 const SLICE: usize = 1 << (usize::BITS - 1);
 const TEMP: usize = 0x6a00_0000;
+const RECENT_DEMOTIONS: usize = 8;
 
 pub(super) fn is_slice_key(key: usize) -> bool { key & SLICE != 0 }
 
@@ -54,6 +55,9 @@ struct Alias { space: usize, frame: usize, ready: bool }
 pub(super) struct PrivateLarge {
     // Node identity makes hot slice lookup logarithmic, independently of RAM.
     records: BTreeMap<usize, Record>,
+    // Recent demotions are lookup hints only. Any subset may have been
+    // allocated as small pages or repurposed as metadata in the meantime.
+    returned: [Option<usize>; RECENT_DEMOTIONS],
     address_space: usize,
     aliases: [Option<Alias>; 2],
     supported: bool,
@@ -63,7 +67,8 @@ pub(super) struct PrivateLarge {
 
 impl PrivateLarge {
     pub(super) fn new(address_space: usize) -> Self {
-        Self { records: BTreeMap::new(), address_space, aliases: [None; 2],
+        Self { records: BTreeMap::new(), returned: [None; RECENT_DEMOTIONS],
+            address_space, aliases: [None; 2],
             supported: cfg!(target_arch = "x86_64"),
             #[cfg(test)]
             free_candidates: core::cell::Cell::new(0),
@@ -128,12 +133,19 @@ impl MemoryManager {
         (record.huge && !record.failed).then(|| range.logical_descriptor(page).map(|key| key | SLICE)).flatten()
     }
 
-    /// Reserve still-untyped, aligned RAM. Every error after reservation keeps
-    /// a quarantined physical range; absence of authority alone is a fallback.
+    /// Prefer an idle 2 MiB pool over splitting another untyped source.
+    /// Never walk all materialized ranges for a private allocation.
     pub(crate) fn allocate_private_large_frame(&mut self)
         -> Result<Option<PrivateLargeAllocation>, CapabilityError>
     {
         if !self.private_large.supported { return Ok(None); }
+        for i in 0..self.private_large.returned.len() {
+            let Some(first) = self.private_large.returned[i] else { continue; };
+            if let Some(pool) = self.take_free_frame_pool(Some(first))? {
+                self.private_large.returned[i] = None;
+                return self.install_private_large_frame(first, pool.owner, pool.node).map(Some);
+            }
+        }
         self.ensure_metadata_capacity()?;
         let mut selected = None;
         for (&(index, start), source) in &self.physical_sources {
@@ -183,6 +195,12 @@ impl MemoryManager {
         self.node_pool.create_node(9, node_slot)?;
         let node = node_slot.descriptor();
         let owner = self.take_physical_source_slot(index, first * PAGE_SIZE, BITS)?;
+        self.install_private_large_frame(first, owner, node)
+    }
+
+    fn install_private_large_frame(&mut self, first: usize, owner: directory::Slot, node: usize)
+        -> Result<PrivateLargeAllocation, CapabilityError>
+    {
         self.record_private_large_range(first, owner.descriptor(), Some(node), false, true);
         self.private_large.records.insert(node, Record { first, owner, huge: true, failed: true,
             quarantined: false, mapping: None });
@@ -567,6 +585,8 @@ impl MemoryManager {
             let Some((_, record)) = self.private_large_free_record(first, end_page) else { break; };
             if record.mapping.is_some() { return Err(CapabilityError::IllegalOperation); }
             self.demote_private_large_pool(record.first)?;
+            self.private_large.returned.rotate_right(1);
+            self.private_large.returned[0] = Some(record.first);
         }
         // A failed node/source preparation may have only a sentinel, without
         // a private-large record. Check interior chunks of a larger owner too.

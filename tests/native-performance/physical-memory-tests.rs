@@ -176,6 +176,110 @@ fn interior_large_preparation_failure_prevents_releasing_the_containing_owner() 
 }
 
 #[test]
+fn private_large_frames_reuse_the_same_ram_and_node_across_launches() {
+    let (mut memory, _) = boot(28, true);
+    memory.emulate_private_large_support_for_test();
+    let initial = memory.allocate_private_large_frame().unwrap().unwrap();
+    let first = initial.first;
+    let key = memory.physical_frame_descriptor_from_index(first + 511).unwrap();
+    let nodes = FAKE.with_borrow(|f| f.nodes);
+    let free = memory.physical_memory_info().unwrap().free_pages;
+    for _ in 0..64 {
+        memory.free_physical(first * 4096, 2 << 20).unwrap();
+        let small = memory.physical_frame_descriptor_from_index(first + 511).unwrap();
+        assert_ne!(small, key);
+        assert_eq!(memory.physical_memory_info().unwrap().free_pages, free + 512);
+        let allocation = memory.allocate_private_large_frame().unwrap().unwrap();
+        assert!(allocation.large);
+        assert_eq!(allocation.first, first);
+        assert_eq!(memory.physical_frame_descriptor_from_index(first + 511), Some(key));
+        assert_eq!(memory.physical_memory_info().unwrap().free_pages, free);
+        assert_eq!(FAKE.with_borrow(|f| f.nodes), nodes);
+    }
+}
+
+#[test]
+fn a_busy_page_or_temporary_alias_prevents_private_large_reuse() {
+    let (mut memory, _) = boot(28, true);
+    memory.emulate_private_large_support_for_test();
+    let first = memory.allocate_private_large_frame().unwrap().unwrap().first;
+    memory.free_physical(first * 4096, 2 << 20).unwrap();
+    let frame = memory.physical_frame_descriptor_from_index(first + 201).unwrap();
+    let page = (first + 511) * 4096;
+    memory.allocate_physical_at(page, 4096, false).unwrap();
+    assert_ne!(memory.allocate_private_large_frame().unwrap().unwrap().first, first);
+    assert_eq!(memory.physical_frame_descriptor_from_index(first + 201), Some(frame));
+    memory.retain_temporary_pool_alias(frame).unwrap();
+    memory.retain_temporary_pool_alias(frame).unwrap();
+    memory.free_physical(page, 4096).unwrap();
+    for _ in 0..2 {
+        assert_ne!(memory.allocate_private_large_frame().unwrap().unwrap().first, first);
+        assert_eq!(memory.physical_frame_descriptor_from_index(first + 201), Some(frame));
+        memory.release_temporary_pool_alias(frame);
+    }
+    assert_eq!(memory.allocate_private_large_frame().unwrap().unwrap().first, first);
+}
+
+#[test]
+fn failed_private_pool_revoke_quarantines_all_512_pages() {
+    for after in [false, true] {
+        let (mut memory, _) = boot(28, true);
+        memory.emulate_private_large_support_for_test();
+        let first = memory.allocate_private_large_frame().unwrap().unwrap().first;
+        memory.free_physical(first * 4096, 2 << 20).unwrap();
+        memory.physical_frame_descriptor_from_index(first + 511).unwrap();
+        let free = memory.physical_memory_info().unwrap().free_pages;
+        FAKE.with_borrow_mut(|f| {
+            f.fail_revoke = !after;
+            f.fail_revoke_after = after;
+        });
+        assert!(matches!(memory.allocate_private_large_frame(), Err(CapabilityError::IllegalOperation)));
+        assert_eq!(memory.physical_memory_info().unwrap().free_pages, free - 512);
+        for page in [first, first + 511] {
+            assert!(memory.physical_frame_descriptor_from_index(page).is_none());
+            assert!(memory.ensure_alpha_frame_at_physical_index(page).is_err());
+            assert!(memory.allocate_physical_at(page * 4096, 4096, false).is_err());
+            assert!(memory.free_physical(page * 4096, 4096).is_err());
+        }
+    }
+}
+
+#[test]
+fn a_private_pool_converted_to_metadata_is_no_longer_a_reuse_candidate() {
+    let (mut memory, _) = boot(28, true);
+    memory.emulate_private_large_support_for_test();
+    let first = memory.allocate_private_large_frame().unwrap().unwrap().first;
+    memory.free_physical(first * 4096, 2 << 20).unwrap();
+    production::reclaim_metadata(&mut memory).unwrap();
+    assert_ne!(memory.allocate_private_large_frame().unwrap().unwrap().first, first);
+    assert_eq!(memory.physical_frame_descriptor_from_index(first), None);
+    assert!(memory.allocate_physical_at(first * 4096, 4096, false).is_err());
+}
+
+#[test]
+fn reused_large_pool_can_fall_back_to_small_frames_after_partial_conversion() {
+    let (mut memory, _) = boot(28, true);
+    memory.emulate_private_large_support_for_test();
+    let first = memory.allocate_private_large_frame().unwrap().unwrap().first;
+    let peer = memory.allocate_private_large_frame().unwrap().unwrap().first;
+    memory.free_physical(first * 4096, 2 << 20).unwrap();
+    memory.free_physical(peer * 4096, 2 << 20).unwrap();
+    let frame = memory.physical_frame_descriptor_from_index(peer).unwrap();
+    let other = memory.physical_frame_descriptor_from_index(first).unwrap();
+    let free = memory.physical_memory_info().unwrap().free_pages;
+    FAKE.with_borrow_mut(|f| f.huge_failure = Some((1, CapabilityError::InvalidDepth)));
+    let allocation = memory.allocate_private_large_frame().unwrap().unwrap();
+    assert!(!allocation.large);
+    assert_eq!(allocation.first, peer);
+    assert_eq!(memory.physical_memory_info().unwrap().free_pages, free - 512);
+    assert_eq!(memory.physical_frame_descriptor_from_index(peer), Some(frame));
+    assert_eq!(memory.physical_frame_descriptor_from_index(first), Some(other));
+    assert!(memory.allocate_private_large_frame().unwrap().is_none());
+    memory.free_physical(peer * 4096, 2 << 20).unwrap();
+    assert_eq!(memory.physical_memory_info().unwrap().free_pages, free);
+}
+
+#[test]
 fn small_physical_free_selection_skips_unrelated_private_large_records() {
     let (mut memory, _) = boot(32, true);
     // Exercise production metadata on both host architectures. Only the mock

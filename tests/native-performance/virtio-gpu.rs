@@ -1322,6 +1322,31 @@ fn pci_host_memory_capability_uses_64_bit_fields_and_an_unambiguous_id() {
 
 
 #[test]
+fn unref_can_wake_its_supervisor_without_fence_interrupts() {
+    use nanami_uapi::gpu::venus::render::FIRST_EVENT;
+    reset();
+    let mut q = queue();
+    assert!(!q.fence_events());
+    assert!(q.watch(7, 101).is_err());
+    assert!(q.listen(0, 101).is_err());
+    assert!(q.listen(7, 0).is_err());
+    assert_eq!(q.listen(7, 101), Ok(FIRST_EVENT));
+    assert_eq!(q.listen(7, 101), Ok(FIRST_EVENT));
+    assert_eq!(q.listen(8, 102), Ok(FIRST_EVENT << 1));
+    q.notify_release(8);
+    q.unwatch(8);
+    q.notify_release(8);
+    q.notify_release(0);
+    q.notify_release(7);
+    assert_eq!(model(|m| m.notices.clone()), [81, 80]);
+    assert_eq!(q.listen(9, 103), Ok(FIRST_EVENT << 1));
+    assert_eq!(model(|m| m.watches.clone()), [
+        (101, 80, FIRST_EVENT), (102, 81, FIRST_EVENT << 1), (103, 81, FIRST_EVENT << 1),
+    ]);
+    assert!(!q.fence_events());
+}
+
+#[test]
 fn fence_events_cover_inline_interrupt_and_display_races_without_false_retirement() {
     use nanami_uapi::gpu::venus::render::FIRST_EVENT;
     reset();

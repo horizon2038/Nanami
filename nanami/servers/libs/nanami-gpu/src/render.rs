@@ -23,6 +23,7 @@ pub trait Driver {
     /// The driver distinguishes work queued in software from posted DMA.
     const DRAIN_UNPOSTED: bool = false;
     const CLIENT_USAGE: bool = false;
+    fn unref_events(&self) -> bool { false }
     fn usage(&self, _: &Self::Context) -> Option<nanami_uapi::gpu::renderer::ClientUsage> {
         None
     }
@@ -59,6 +60,11 @@ pub trait Driver {
         fence: Option<u32>,
     ) -> Result<(), RequestError>;
     fn unref(&mut self, c: &mut Self::Context, id: u32) -> Result<(), RequestError>;
+    /// Only a validated owner without live imports may get an early
+    /// reply. Any later failure must leave the context sealed for cleanup.
+    fn unref_notify(&mut self, c: &mut Self::Context, id: u32, _peer: Word) -> Result<(), RequestError> {
+        self.unref(c, id)
+    }
     fn close(&mut self, c: &mut Self::Context) -> Result<(), RequestError>;
 }
 
@@ -290,6 +296,7 @@ impl<C: Default> Server<C> {
             if op == api::FEATURES {
                 let mut bits = if D::SHARED_BLOBS { api::SHARED_BLOBS } else { 0 };
                 if D::CLIENT_USAGE { bits |= api::CLIENT_USAGE; }
+                if driver.unref_events() { bits |= api::UNREF_EVENTS; }
                 if driver.context_fences() {
                     bits |= api::CONTEXT_FENCES;
                     if driver.fence_events() { bits |= api::FENCE_EVENTS; }
@@ -402,7 +409,7 @@ impl<C: Default> Server<C> {
                 driver.submit(&mut slot.driver, &self.words, ring)?;
                 slot.failed = false;
             }
-            api::UNREF if size == 0 => {
+            api::UNREF if size == 0 || (size == api::NOTIFY_UNREF && driver.unref_events()) => {
                 let resource = u32::try_from(value).map_err(|_| RequestError::InvalidArgument)?;
                 if slot.attachments.contains_key(&resource) {
                     self.detach(driver, id, resource)?;
@@ -417,7 +424,12 @@ impl<C: Default> Server<C> {
                 }
                 // Revocation can fail after retiring only part of the
                 // resource. Keep cleanup possible, never resume execution.
-                driver.unref(&mut slot.driver, resource).inspect_err(|_| slot.failed = true)?;
+                let released = if size == api::NOTIFY_UNREF {
+                    driver.unref_notify(&mut slot.driver, resource, peer)
+                } else {
+                    driver.unref(&mut slot.driver, resource)
+                };
+                released.inspect_err(|_| slot.failed = true)?;
                 slot.resident -= grant.bytes;
                 slot.resources.remove(&resource);
             }

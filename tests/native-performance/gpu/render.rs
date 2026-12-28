@@ -17,6 +17,8 @@ struct Device {
     duplicate: bool,
     fail_submit: bool,
     fail_unref: bool,
+    unref_events: bool,
+    notified: Vec<(Word, u32)>,
     fail_close: bool,
     fail_attachment: Option<bool>,
     attachments: Vec<(u32, u32, bool)>,
@@ -105,6 +107,11 @@ impl Driver for Device {
             Ok(())
         }
     }
+    fn unref_events(&self) -> bool { self.unref_events }
+    fn unref_notify(&mut self, c: &mut Context, id: u32, owner: Word) -> Result<(), RequestError> {
+        self.notified.push((owner, id));
+        self.unref(c, id)
+    }
     fn unref(&mut self, _: &mut Context, id: u32) -> Result<(), RequestError> {
         if self.fail_unref {
             return Err(RequestError::Transport);
@@ -128,6 +135,39 @@ fn setup() -> (Server<Context>, Device, Word, Word) {
     let (id, control) = server.request(&mut d, 11, [OPEN, 0, 0, 0]).unwrap();
     assert_eq!(id, FIRST_CONTEXT as Word);
     (server, d, id, control)
+}
+
+#[test]
+fn unref_events_require_ownership_and_a_final_lease_and_keep_late_errors_terminal() {
+    let (mut s, mut d, src, src_control) = setup();
+    let (dst, dst_control) = s.request(&mut d, 11, [OPEN, 0, 0, 0]).unwrap();
+    let (resource, _) = s.request(&mut d, 11, [BLOB, src, 9, PAGE | MAPPABLE | SHAREABLE]).unwrap();
+    let release = [UNREF, src, resource, NOTIFY_UNREF];
+    assert_eq!(s.request(&mut d, 11, release), Err(RequestError::InvalidArgument));
+    d.unref_events = true;
+    let caps = s.request(&mut d, 11, [FEATURES, 0, 0, 0]).unwrap().0;
+    assert_eq!(caps, SHARED_BLOBS | CLIENT_USAGE | UNREF_EVENTS);
+    assert!(s.request(&mut d, 12, release).is_err());
+    assert!(s.request(&mut d, 11, [UNREF, src, resource, 2]).is_err());
+    assert!(s.request(&mut d, 11, [UNREF, src, resource + 1, NOTIFY_UNREF]).is_err());
+    s.request(&mut d, 11, [ATTACH, dst, src, resource]).unwrap();
+    assert!(s.request(&mut d, 11, release).is_err());
+    s.request(&mut d, 11, [UNREF, dst, resource, NOTIFY_UNREF]).unwrap();
+    assert!(d.notified.is_empty() && d.released.is_empty());
+    d.fail_unref = true;
+    assert_eq!(s.request(&mut d, 11, release), Err(RequestError::Transport));
+    assert_eq!(d.notified, [(11, resource as u32)]);
+    assert!(s.request(&mut d, 11, [BLOB, src, 10, PAGE | MAPPABLE]).is_err());
+    assert!(s.request(&mut d, 11, [SUBMIT, src, 1, 0]).is_err());
+    d.fail_unref = false;
+    s.request(&mut d, 11, [UNREF, src, resource, 0]).unwrap();
+    assert_eq!(d.released, [resource as u32]);
+    assert_eq!(d.notified.len(), 1);
+    assert!(s.request(&mut d, 11, release).is_err());
+    for handle in [src, dst] {
+        s.request(&mut d, 11, [CLOSE, handle, 0, 0]).unwrap();
+    }
+    release_controls(&[src_control, dst_control]);
 }
 
 fn release_controls(controls: &[Word]) {

@@ -116,8 +116,18 @@ impl<T: Transport> Queue<T> {
     }
 
     pub fn watch(&mut self, context: u32, owner: Word) -> Result<Word, RequestError> {
+        if !self.fence_events() {
+            self.ensure_healthy()?;
+            return Err(RequestError::Unsupported);
+        }
+        self.listen(context, owner)
+    }
+
+    // A synchronous control command can wake a supervisor directly,
+    // even on devices without interrupts for independent timelines.
+    pub fn listen(&mut self, context: u32, owner: Word) -> Result<Word, RequestError> {
         self.ensure_healthy()?;
-        if !self.fence_events() || context == 0 || owner == 0 {
+        if context == 0 || owner == 0 {
             return Err(RequestError::Unsupported);
         }
         if let Some(index) = self.timelines.listener(context) {
@@ -130,6 +140,18 @@ impl<T: Transport> Queue<T> {
         )?;
         self.timelines.listeners[index] = context;
         Ok(badge)
+    }
+
+    pub fn notify_release(&self, context: u32) {
+        if context == 0 { return; }
+        if let Some(index) = self.timelines.listener(context) {
+            Self::notify_listener(index);
+        }
+    }
+
+    fn notify_listener(index: usize) {
+        let port = nanami_runtime::ipc::process_slot_descriptor(EVENT_SLOTS + index);
+        let _ = nanami_runtime::ipc::notification_notify(port);
     }
 
     // Called only after every pending descriptor of this context was
@@ -176,8 +198,7 @@ impl<T: Transport> Queue<T> {
             self.timelines.ready &= self.timelines.ready - 1;
             // A dead peer cannot affect queue health. Live peers also
             // have a watchdog and must validate completion using POLL.
-            let port = nanami_runtime::ipc::process_slot_descriptor(EVENT_SLOTS + index);
-            let _ = nanami_runtime::ipc::notification_notify(port);
+            Self::notify_listener(index);
         }
         Ok(())
     }

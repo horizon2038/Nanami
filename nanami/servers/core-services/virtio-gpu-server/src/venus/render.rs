@@ -33,6 +33,7 @@ impl Context {
 pub(super) struct Device<'a> {
     pub display: &'a mut Display,
     pub aperture: &'a mut Aperture,
+    pub revoked: &'a mut dyn FnMut(Word),
 }
 
 impl nanami_gpu::render::Driver for Device<'_> {
@@ -122,20 +123,13 @@ impl nanami_gpu::render::Driver for Device<'_> {
     }
 
     fn unref(&mut self, c: &mut Context, id: u32) -> Result<(), RequestError> {
-        let r = c
-            .resources
-            .get_mut(&id)
-            .ok_or(RequestError::InvalidArgument)?;
-        if let Some(slot) = &r.slot {
-            r.blob.release(&mut self.display.queue, c.id, &slot.window)?;
-        } else {
-            r.blob.detach(&mut self.display.queue, c.id)?;
-        }
-        let r = c.resources.remove(&id).ok_or(RequestError::Protocol)?;
-        if let Some(slot) = r.slot {
-            self.aperture.recycle(slot);
-        }
-        Ok(())
+        self.release(c, id, None)
+    }
+
+    fn unref_events(&self) -> bool { true }
+
+    fn unref_notify(&mut self, c: &mut Context, id: u32, peer: Word) -> Result<(), RequestError> {
+        self.release(c, id, Some(peer))
     }
 
     fn close(&mut self, c: &mut Context) -> Result<(), RequestError> {
@@ -146,6 +140,38 @@ impl nanami_gpu::render::Driver for Device<'_> {
             send(&mut self.display.queue, &packet::<24>(CTX_DESTROY, c.id))?;
             self.display.queue.unwatch(c.id);
             c.id = 0;
+        }
+        Ok(())
+    }
+}
+
+impl Device<'_> {
+    fn release(&mut self, c: &mut Context, id: u32, peer: Option<Word>) -> Result<(), RequestError> {
+        let r = c
+            .resources
+            .get_mut(&id)
+            .ok_or(RequestError::InvalidArgument)?;
+        if let Some(slot) = &r.slot {
+            let queue = &mut self.display.queue;
+            let mut notified = false;
+            let released = r.blob.release_with(queue, c.id, &slot.window, |q| {
+                // No other call can reach the device until this one
+                // returns. If subscription fails, reply synchronously.
+                if let Some(badge) = peer.and_then(|owner| q.listen(c.id, owner).ok()) {
+                    (self.revoked)(badge);
+                    notified = true;
+                }
+            });
+            if notified {
+                queue.notify_release(c.id);
+            }
+            released?;
+        } else {
+            r.blob.detach(&mut self.display.queue, c.id)?;
+        }
+        let r = c.resources.remove(&id).ok_or(RequestError::Protocol)?;
+        if let Some(slot) = r.slot {
+            self.aperture.recycle(slot);
         }
         Ok(())
     }

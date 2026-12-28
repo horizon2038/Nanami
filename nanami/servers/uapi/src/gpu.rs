@@ -222,6 +222,13 @@ pub mod venus {
         pub const FENCE_EVENTS: Word = 4;
         pub const DRAIN_UNPOSTED: Word = 8;
         pub const CLIENT_USAGE: Word = 16;
+        /// A supervisor may request [UNREF, context, resource, NOTIFY_UNREF].
+        /// A zero reply is synchronous. A single event bit acknowledges
+        /// revocation of all page grants. The provider finishes teardown
+        /// before accepting more work and signals that bit when ready.
+        /// The signal is a scheduling hint, never proof of DMA completion.
+        pub const UNREF_EVENTS: Word = 32;
+        pub const NOTIFY_UNREF: Word = 1;
         // Each active render context has a distinct bit below the IRQ
         // badge range. Multiple simultaneous completions may coalesce.
         pub const FIRST_EVENT: Word = 1 << 24;

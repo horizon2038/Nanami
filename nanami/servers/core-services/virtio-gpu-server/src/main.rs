@@ -111,8 +111,18 @@ fn serve(display: &mut gpu::Display<pci::Pci>) -> Result<(), RequestError> {
         };
         let mut badges = 0;
         if let ServiceEvent::Request(message) = event {
+            let mut sent = None;
             let result = if message.code == nanami_client::gpu::venus::REQUEST {
-                renderer.request(display, message.identifier, [message.arg0, message.arg1, message.arg2, message.arg3])
+                renderer.request(
+                    display,
+                    message.identifier,
+                    [message.arg0, message.arg1, message.arg2, message.arg3],
+                    &mut |badge| {
+                        sent = Some(nanami_runtime::ipc::service_reply(
+                            port, nanami_runtime::OS_RESPONSE_OK, badge, 0,
+                        ));
+                    },
+                )
             } else if nanami_gpu::Service::handles(message.code) {
                 service.request(
                     message.identifier,
@@ -123,10 +133,19 @@ fn serve(display: &mut gpu::Display<pci::Pci>) -> Result<(), RequestError> {
             } else {
                 legacy(message, display)
             };
-            reply = Some(match result {
-                Ok((a, b)) => (nanami_runtime::OS_RESPONSE_OK, a, b),
-                Err(error) => (status(error), 0, 0),
-            });
+            if let Some(early) = sent {
+                // Teardown runs to completion even if the caller went
+                // away. Never reply twice to the same request.
+                early?;
+                if let Err(error) = result {
+                    nanami_runtime::println!("[virtio-gpu] release after revocation failed {}", error);
+                }
+            } else {
+                reply = Some(match result {
+                    Ok((a, b)) => (nanami_runtime::OS_RESPONSE_OK, a, b),
+                    Err(error) => (status(error), 0, 0),
+                });
+            }
         } else if let ServiceEvent::Notification { identifier, .. } = event {
             badges = identifier;
         }

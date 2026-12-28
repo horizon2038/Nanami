@@ -119,7 +119,18 @@ impl Blob {
         context: u32,
         window: &Window,
     ) -> Result<(), RequestError> {
+        self.release_with(queue, context, window, |_| {})
+    }
+
+    pub(super) fn release_with(
+        &mut self,
+        queue: &mut Queue<Pci>,
+        context: u32,
+        window: &Window,
+        revoked: impl FnOnce(&mut Queue<Pci>),
+    ) -> Result<(), RequestError> {
         self.loan.revoke(window)?;
+        revoked(queue);
         if self.mapped {
             self.unmap(queue)?;
         }

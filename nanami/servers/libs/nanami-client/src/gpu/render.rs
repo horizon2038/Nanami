@@ -7,7 +7,7 @@ use super::{
     RequestError, Word,
 };
 use alloc::{rc::Rc, vec::Vec};
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::{cell::Cell, sync::atomic::{AtomicU32, AtomicU64, Ordering}};
 
 fn valid(address: Word, bytes: Word) -> bool {
     address != 0 && address % api::PAGE == 0 && address.checked_add(bytes).is_some()
@@ -21,7 +21,7 @@ fn call(port: Word, args: [Word; 4]) -> Result<(Word, Word), RequestError> {
 pub fn features(port: Word) -> Word {
     match call(port, [api::FEATURES, 0, 0, 0]) {
         Ok((bits, 0)) => bits & (api::SHARED_BLOBS | api::CONTEXT_FENCES | api::FENCE_EVENTS
-            | api::DRAIN_UNPOSTED | api::CLIENT_USAGE),
+            | api::DRAIN_UNPOSTED | api::CLIENT_USAGE | api::UNREF_EVENTS),
         _ => 0,
     }
 }
@@ -53,6 +53,7 @@ pub struct Context {
     port: Word,
     id: Word,
     control: Word,
+    release: Option<Rc<Cell<Word>>>,
 }
 
 pub struct Blob {
@@ -93,6 +94,16 @@ impl Context {
     /// A trusted GPU service owns the other end of the port. Reserve the
     /// slot and leave the mapping untouched up to the last blob release.
     pub unsafe fn open(port: Word) -> Result<Rc<Self>, RequestError> {
+        unsafe { Self::open_with_release(port, None) }
+    }
+
+    /// With UNREF_EVENTS, all contexts on one service can share the
+    /// outstanding notification bit. The service accepts one call at a
+    /// time, so a new reply supersedes any earlier hint.
+    ///
+    /// # Safety
+    /// As for open. Supply a cell only after negotiating UNREF_EVENTS.
+    pub unsafe fn open_with_release(port: Word, release: Option<Rc<Cell<Word>>>) -> Result<Rc<Self>, RequestError> {
         let (id, control) = call(port, [api::OPEN, 0, 0, 0])?;
         if id == 0 || !valid(control, api::CONTROL_BYTES) {
             if id != 0 {
@@ -100,7 +111,7 @@ impl Context {
             }
             return Err(RequestError::Protocol);
         }
-        Ok(Rc::new(Self { port, id, control }))
+        Ok(Rc::new(Self { port, id, control, release }))
     }
 
     pub fn submit(&self, command: &[u8], ring: Option<u32>) -> Result<(), RequestError> {
@@ -224,7 +235,14 @@ impl Drop for Blob {
     fn drop(&mut self) {
         // A failed UNREF remains on the service's ledger for CLOSE.
         let c = &self.context;
-        let _ = call(c.port, [api::UNREF, c.id, self.id as Word, 0]);
+        let events = c.release.as_ref().filter(|_| self.mappable);
+        let flags = if events.is_some() { api::NOTIFY_UNREF } else { 0 };
+        let result = call(c.port, [api::UNREF, c.id, self.id as Word, flags]);
+        if let (Some(signal), Ok((badge, 0))) = (events, result) {
+            if badge == 0 || (badge.is_power_of_two() && badge & api::EVENT_MASK != 0) {
+                signal.set(badge);
+            }
+        }
     }
 }
 

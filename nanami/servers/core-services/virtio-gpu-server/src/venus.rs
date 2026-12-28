@@ -139,6 +139,7 @@ impl Renderer {
         display: &mut Display,
         owner: Word,
         args: [Word; 4],
+        revoked: &mut dyn FnMut(Word),
     ) -> Result<(Word, Word), RequestError> {
         display.queue.ensure_healthy()?;
         if owner != 0 && args == [nanami_gpu::venus::STATUS, 0, 0, 0] {
@@ -153,6 +154,7 @@ impl Renderer {
                 &mut render::Device {
                     display,
                     aperture: &mut self.aperture,
+                    revoked,
                 },
                 owner,
                 args,

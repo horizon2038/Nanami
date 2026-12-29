@@ -2141,6 +2141,37 @@ to `Nanami-Video-Single`. Choose **All streams** to repeat the full check.
 Check the actual video decoder and GPU activity separately. Verify visible
 frames and key-to-screen latency at the display before claiming 1080p60.
 
+### YouTube replay on a Full HD desktop
+
+Run `nanami-youtube-check` in an Xfce terminal on the ordinary
+`debian-desktop-user` profile of a disk built with `--with-browsers`.
+Use a 1920×1080 desktop, 100% scaling and a network connection.
+For an older image with Python 3, copy [the script](chromium-youtube.py)
+to the guest and run `python3 -IS chromium-youtube.py`.
+
+This manual check opens [a numbered 60 fps clip](https://www.youtube.com/watch?v=OLxY0HDakRk)
+in Chromium with a temporary profile. It controls this instance through
+inherited pipes. It uses the desktop's normal graphics configuration
+and opens no debugging port. Handle any consent screen yourself.
+The player controls must be in English or Japanese and include the
+ordinary 1080p option. Let the clip play once, then keep the window
+visible and untouched for both replays. Use `--replays 1` for one replay.
+
+* Check `renderer`, `compositor` and `vulkan` before and after playback.
+  In `players`, look for `kResolution` of `1920x1080` and the decoder name.
+  A Vulkan renderer can still use a CPU decoder such as Dav1dVideoDecoder.
+* Each row needs a fresh increment of 1800 frames at normal speed.
+  `nonDroppedFps` divides the increment minus Chromium's dropped frames
+  by elapsed wall time from the replay request to the end event.
+  This includes startup and stalls. `waits` counts waiting events.
+  `callbacks` and `maxCallbackGapMs` describe JavaScript callbacks, which
+  can lag behind playback.
+* Exit zero means the measurements completed. To confirm display cadence,
+  record the changing numbers on the actual screen independently.
+  Capture `nanami-info display --gpu` in Nanami Shell after the run.
+  The clip checks video timing. Use the local sources above for audio
+  continuity and key latency.
+
 ### Isolating the OpenGL video upload
 
 Use the same 1080p60 server. In the GPU desktop terminal run this in a

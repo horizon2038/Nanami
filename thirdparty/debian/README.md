@@ -311,6 +311,12 @@ chromium https://example.com
 surf https://example.com
 ```
 
+On a 1920×1080 desktop, run `nanami-youtube-check` from the terminal
+to measure [YouTube replay](../../tests/alter-linux/README.md#youtube-replay-on-a-full-hd-desktop).
+It starts Chromium with a temporary profile, warms up the clip once and
+reports dropped frames, the renderer and the video decoder. The check
+requires Python 3, included in fresh browser builds.
+
 The launchers retain Chromium's sandbox settings. Alter implements a
 [subset of Linux namespaces and filters](../../nanami/servers/apps/alter/linux/linux-supported-syscalls.md#task-identity-and-control).
 It lacks network and mount namespaces. Treat this as experimental browser

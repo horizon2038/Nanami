@@ -28,7 +28,7 @@ PACKAGES = ["systemd-sysv", "xserver-xorg", "xinit", "xfce4", "xfce4-terminal",
             "netcat-openbsd", "wget"]
 GRAPHICS_PACKAGES = ["mesa-vulkan-drivers", "libgl1-mesa-dri", "libegl-mesa0",
                      "vulkan-tools", "mesa-utils", "x11-utils"]
-BROWSER_PACKAGES = ["chromium", "chromium-sandbox", "surf", "suckless-tools", "x11-utils",
+BROWSER_PACKAGES = ["python3", "chromium", "chromium-sandbox", "surf", "suckless-tools", "x11-utils",
                     "fonts-droid-fallback", "gstreamer1.0-plugins-base", "gstreamer1.0-plugins-good",
                     "gstreamer1.0-plugins-bad", "gstreamer1.0-libav", "gstreamer1.0-gl", "gstreamer1.0-tools"]
 BROWSER_CACHE_SUFFIX = "-browsers-media"
@@ -572,6 +572,13 @@ def assemble(archive, output, shared_linux=None, graphics=False, venus_build=Non
             sys.modules[specification.name] = module
             specification.loader.exec_module(module)
             payload = module.install_shared_linux(root, shared_linux)
+        # Manual only. Existing browser archives without Python remain usable.
+        if browsers and "usr/bin/python3" in entries:
+            check = root / "usr/local/bin/nanami-youtube-check"
+            check.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(REPO / "tests/alter-linux/chromium-youtube.py", check)
+            check.chmod(0o755)
+            profile_paths.add(check.relative_to(root).as_posix())
         profiles = [("debian", False, auto_graphics), ("debian-desktop", True, auto_graphics)]
         if graphics:
             install_graphics(entries, root, venus_build)

@@ -1,0 +1,260 @@
+#!/usr/bin/python3 -IS
+"""Measure a visible 1080p60 YouTube replay in an isolated Debian Chromium."""
+import argparse
+import contextlib
+import json
+import os
+import select
+import signal
+import sys
+import tempfile
+import time
+
+VIDEO = "OLxY0HDakRk"  # 1800 numbered frames, about 30 seconds
+
+
+@contextlib.contextmanager
+def chromium():
+    with tempfile.TemporaryDirectory(prefix="nanami-youtube-") as profile:
+        # DevTools uses two inherited pipes. Never open a debugging port.
+        read_cmd, write_cmd = os.pipe()
+        read_reply, write_reply = os.pipe()
+        pid = os.fork()
+        if not pid:
+            try:
+                # os.pipe() returns close-on-exec fds. dup2(fd, fd) can be a no-op.
+                os.dup2(read_cmd, 3)
+                os.set_inheritable(3, True)
+                os.dup2(write_reply, 4)
+                os.set_inheritable(4, True)
+                os.execv("/usr/bin/chromium", [
+                    "chromium", "--remote-debugging-pipe", "--user-data-dir=" + profile,
+                    "--no-first-run", "--kiosk", "--window-size=1920,1080", "about:blank"])
+            finally:
+                os._exit(127)
+        os.close(read_cmd)
+        os.close(write_reply)
+        browser = Browser(write_cmd, read_reply)
+        try:
+            yield browser
+        finally:
+            with contextlib.suppress(OSError, RuntimeError):
+                browser.call("Browser.close", timeout=5)
+            os.close(write_cmd)
+            os.close(read_reply)
+            deadline = time.monotonic() + 10
+            while not os.waitpid(pid, os.WNOHANG)[0]:
+                if time.monotonic() >= deadline:
+                    os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+                    raise RuntimeError("Chromium did not exit")
+                time.sleep(0.1)
+
+
+class Browser:
+    def __init__(self, tx, rx):
+        self.tx, self.rx = tx, rx
+        self.buffer = bytearray()
+        self.seq = 0
+        self.session = None
+        self.players = {}
+
+    def call(self, method, params=None, timeout=30):
+        self.seq += 1
+        cmd = dict(id=self.seq, method=method, params=params or {})
+        if method.split(".")[0] in ("Media", "Runtime", "Page"):
+            cmd["sessionId"] = self.session
+        data = memoryview(json.dumps(cmd).encode() + b"\0")
+        while data:
+            data = data[os.write(self.tx, data):]
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            end = self.buffer.find(b"\0")
+            if end < 0:
+                if len(self.buffer) > 4 << 20:
+                    raise RuntimeError("oversized DevTools message")
+                if not select.select([self.rx], [], [], max(0, deadline - time.monotonic()))[0]:
+                    break
+                part = os.read(self.rx, 65536)
+                if not part:
+                    raise RuntimeError("Chromium closed the pipe")
+                self.buffer.extend(part)
+                continue
+            event = json.loads(self.buffer[:end])
+            del self.buffer[:end + 1]
+            if event.get("id") == self.seq:
+                if "error" in event:
+                    raise RuntimeError(f"{method} failed ({event['error']['code']})")
+                return event["result"]
+            if (event.get("method") == "Media.playerPropertiesChanged" and
+                    event.get("sessionId") == self.session):
+                item = event["params"]
+                for p in item["properties"]:
+                    if p["name"] in ("kResolution", "kVideoDecoderName", "kIsPlatformVideoDecoder"):
+                        self.players.setdefault(item["playerId"], {})[p["name"]] = p.get("value")
+        raise RuntimeError(f"{method} timed out")
+
+    def evaluate(self, script, timeout=15):
+        reply = self.call("Runtime.evaluate", {
+            "expression": "(()=>{" + PLAYER + script + "})()",
+            "userGesture": True, "awaitPromise": True, "returnByValue": True,
+        }, timeout=timeout)
+        if "exceptionDetails" in reply:
+            raise RuntimeError("player script failed")
+        return reply["result"].get("value")
+
+    def gpu(self):
+        gpu = self.call("SystemInfo.getInfo")["gpu"]
+        flags = gpu["featureStatus"]
+        print(json.dumps(dict(renderer=gpu["auxAttributes"].get("glRenderer"),
+                              compositor=flags.get("gpu_compositing"),
+                              rasterization=flags.get("rasterization"),
+                              vulkan=flags.get("vulkan"))), flush=True)
+
+
+PLAYER = """
+const p = document.getElementById('movie_player');
+const v = p?.querySelector('video.html5-main-video');
+const clip = () => p?.getVideoData?.()?.video_id === '%s' && !p.classList.contains('ad-showing');
+const hd = () => v.videoWidth === 1920 && v.videoHeight === 1080;
+""" % VIDEO
+
+# Operate the ordinary player controls. Leave ads, consent and login to the user.
+PREPARE = """
+if (!v || !clip()) return 'waiting for test video';
+if (v.ended) return hd() && window.nanamiWarmup ? 'ready' : 'unexpected end';
+if (!v.readyState && p.getPlayerState?.() === 5) p.playVideo();
+if (!v.readyState) return 'loading';
+if (v.paused && v.readyState < 2 && !window.nanamiSelected) { p.playVideo(); return 'starting'; }
+if (window.nanamiWarmup) return 'warmup';
+if (!v.paused && (!window.nanamiSelected || hd())) { v.pause(); return 'pause'; }
+if (!hd()) {
+    if (window.nanamiSelected) {
+        if (v.paused && v.readyState >= 3 && !v.seeking) p.playVideo();
+        return 'switching resolution';
+    }
+    const menu = [...p.querySelectorAll('.ytp-settings-menu .ytp-menuitem')]
+        .filter(x => x.getBoundingClientRect().width > 0);
+    const option = menu.find(x => /^1080p/.test(x.textContent.trim()) &&
+        !/Premium|プレミアム/i.test(x.textContent));
+    if (option) { option.click(); window.nanamiSelected = true; return '1080p'; }
+    const quality = menu.find(x => /Quality|画質/.test(x.querySelector('.ytp-menuitem-label')?.textContent));
+    if (quality) { quality.click(); return 'quality'; }
+    if (!menu.length) p.querySelector('.ytp-settings-button')?.click();
+    return 'settings';
+}
+if (!document.fullscreenElement) {
+    p.querySelector('.ytp-fullscreen-button')?.click();
+    return 'fullscreen';
+}
+if (p.querySelector('.ytp-autonav-toggle-button')?.getAttribute('aria-checked') === 'true')
+    p.querySelector('.ytp-autonav-toggle-button').click();
+window.nanamiWarmup = true;
+v.currentTime = 0;
+p.playVideo();
+return 'warmup';
+"""
+
+REPLAY = """
+const valid = () => v && clip() && hd() && v.playbackRate === 1 &&
+    document.fullscreenElement && !document.hidden &&
+    v.clientWidth === 1920 && v.clientHeight === 1080;
+if (!valid() || !v.ended) return {error:'expected visible fullscreen 1920x1080, 1x'};
+return new Promise(resolve => {
+    const listeners = new AbortController();
+    const before = v.getVideoPlaybackQuality();
+    const start = performance.now();
+    let frames = 0, longest = 0, previous = start, waits = 0;
+    function finish(error) {
+        listeners.abort();
+        const after = v.getVideoPlaybackQuality();
+        resolve({error, duration:v.duration, seconds:(performance.now()-start)/1000,
+            total:after.totalVideoFrames-before.totalVideoFrames,
+            dropped:after.droppedVideoFrames-before.droppedVideoFrames,
+            callbacks:frames, maxCallbackGapMs:Math.round(longest), waits});
+    }
+    function frame(now) {
+        if (listeners.signal.aborted) return;
+        if (!valid()) return finish('playback conditions changed');
+        longest = Math.max(longest, now - previous);
+        previous = now;
+        frames++;
+        v.requestVideoFrameCallback(frame);
+    }
+    for (const name of ['resize','ratechange','emptied','error','ended','waiting',
+                        'fullscreenchange','visibilitychange']) {
+        const target = ['fullscreenchange','visibilitychange'].includes(name) ? document : v;
+        target.addEventListener(name, () => {
+            if (!valid() || name === 'error' || name === 'emptied') finish('interrupted by ' + name);
+            else if (name === 'ended') finish(null);
+            else if (name === 'waiting') waits++;
+        }, {signal:listeners.signal});
+    }
+    v.requestVideoFrameCallback(frame);
+    p.playVideo();
+});
+"""
+
+
+def measure(report):
+    if not isinstance(report, dict):
+        raise RuntimeError("missing replay results")
+    if report.get("error"):
+        raise RuntimeError(report["error"])
+    if not (29.75 < report["duration"] < 30.3 and report["seconds"] > 29.5 and
+            report["total"] == 1800 and 0 <= report["dropped"] <= 1800 and
+            report["callbacks"] > 0):
+        raise RuntimeError(f"unexpected replay counters {report!r}")
+    # Include the replay start and stalls. Only an independent display
+    # recording can establish which of these frames reached the screen.
+    return round((report["total"] - report["dropped"]) / report["seconds"], 2)
+
+
+def run(replays):
+    with chromium() as browser:
+        print(browser.call("Browser.getVersion", timeout=60)["product"], flush=True)
+        browser.gpu()
+        tabs = browser.call("Target.getTargets")["targetInfos"]
+        tab = next((t for t in tabs if t["type"] == "page" and t["url"] in ("", "about:blank")), None)
+        if not tab:
+            raise RuntimeError("no blank tab")
+        browser.session = browser.call("Target.attachToTarget", {
+            "targetId": tab["targetId"], "flatten": True})["sessionId"]
+        browser.call("Media.enable")
+        browser.call("Page.bringToFront")
+        browser.call("Page.navigate", {"url": "https://www.youtube.com/watch?v=" + VIDEO}, timeout=60)
+        deadline = time.monotonic() + 180
+        last = None
+        while time.monotonic() < deadline:
+            time.sleep(1)
+            state = browser.evaluate(PREPARE)
+            if state == "ready":
+                break
+            if state == "unexpected end":
+                raise RuntimeError("warmup ended before 1080p was available")
+            if state != last:
+                print(state, flush=True)
+                last = state
+        else:
+            raise RuntimeError(f"no full HD replay available ({last})")
+        for i in range(replays):
+            report = browser.evaluate(REPLAY, timeout=120)
+            report["nonDroppedFps"] = measure(report)
+            del report["error"]
+            report["seconds"] = round(report["seconds"], 3)
+            report["replay"] = i + 1
+            print(json.dumps(report), flush=True)
+        print(json.dumps(dict(players=list(browser.players.values()))), flush=True)
+        browser.gpu()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--replays", type=int, choices=range(1, 6), default=2)
+    args = parser.parse_args()
+    if os.getuid() == 0:
+        parser.error("use the ordinary desktop account")
+    try:
+        run(args.replays)
+    except (OSError, RuntimeError) as failure:
+        sys.exit(str(failure))

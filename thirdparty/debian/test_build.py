@@ -98,7 +98,7 @@ class DebianBuild(unittest.TestCase):
                 self.assertEqual("checks passed" in text, not fail)
 
     def test_browser_packages_are_optional_for_both_bootstrap_backends(self):
-        browsers = {"chromium", "chromium-sandbox", "surf", "suckless-tools", "fonts-droid-fallback",
+        browsers = {"python3", "chromium", "chromium-sandbox", "surf", "suckless-tools", "fonts-droid-fallback",
                     "gstreamer1.0-plugins-base", "gstreamer1.0-plugins-good", "gstreamer1.0-plugins-bad",
                     "gstreamer1.0-gl", "gstreamer1.0-libav", "gstreamer1.0-tools"}
         for graphics in (False, True):
@@ -146,19 +146,26 @@ class DebianBuild(unittest.TestCase):
             manifest = json.loads((output / "manifest.json").read_text())
             self.assertIn("debian-desktop-user", manifest["profiles"])
             self.assertIn("suckless-tools", manifest["bootstrap_include"])
+            self.assertIn("python3", manifest["bootstrap_include"])
             self.assertIn("gstreamer1.0-gl", manifest["bootstrap_include"])
             self.assertNotIn("gstreamer1.0-alsa", manifest["bootstrap_include"])
             with tarfile.open(output / "overlay.tar") as image:
                 config = json.load(image.extractfile("debian-desktop-user/config.json"))
                 self.assertEqual(config["process"]["user"]["uid"], 1000)
+                check = "debian/rootfs/usr/local/bin/nanami-youtube-check"
+                self.assertNotIn(check, image.getnames())
                 for path, _, _ in programs:
                     member = image.getmember("debian/rootfs/" + path)
                     self.assertEqual(member.mode & 0o6001, 1)
-            archive(source, accounts + programs + [("usr/bin/aplay", b"test", None),
+            archive(source, accounts + programs + [("usr/bin/python3", b"", (tarfile.SYMTYPE, "python3.13")),
+                                                   ("usr/bin/aplay", b"test", None),
                                                    (build.GST_ALSA, b"plugin", None)])
             combined = build.assemble(source, root / "combined", audio=True, browsers=True)
             with tarfile.open(combined / "overlay.tar") as image:
                 self.assertEqual(image.extractfile("debian/rootfs/" + build.GST_ALSA).read(), b"plugin")
+                self.assertEqual(image.getmember(check).mode, 0o755)
+                self.assertEqual(image.extractfile(check).read(),
+                                 (build.REPO / "tests/alter-linux/chromium-youtube.py").read_bytes())
 
     def test_user_profiles_get_private_directories_and_no_host_ownership(self):
         with tempfile.TemporaryDirectory() as tmp:

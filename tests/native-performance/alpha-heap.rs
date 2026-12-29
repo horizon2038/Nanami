@@ -137,3 +137,72 @@ fn alpha_parallel_allocate_free_coalesces_without_overlapping_live_blocks() {
         allocator.dealloc(pointer, large);
     }
 }
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn a_busy_heap_prepares_one_small_step_and_keeps_the_reserve_for_workers() {
+    use heap::Growth;
+    const MIB: usize = 1024 * 1024;
+    let bootstrap = Region::new(32 * MIB);
+    let allocator = bootstrap.allocator();
+    let layout = Layout::from_size_align(MIB, 16).unwrap();
+    assert_eq!(allocator.next_growth(0), Growth::Idle);
+    let mut live = Vec::new();
+    for _ in 0..14 {
+        let pointer = unsafe { allocator.alloc(layout) };
+        assert!(!pointer.is_null());
+        live.push(pointer);
+    }
+    assert_eq!(allocator.growth_bytes(), 0);
+    let mut staged = 0;
+    while let Growth::Prepare(bytes) = allocator.next_growth(staged) {
+        assert!(bytes > 0 && bytes <= 256 * 1024);
+        staged += bytes.div_ceil(4096) * 4096;
+        assert!(staged < 9 * MIB);
+    }
+    assert!(staged >= 8 * MIB);
+    assert_eq!(allocator.next_growth(staged), Growth::Idle);
+    // A release pauses preparation. The unpublished pages remain available.
+    for _ in 0..3 { unsafe { allocator.dealloc(live.pop().unwrap(), layout); } }
+    assert_eq!(allocator.next_growth(0), Growth::Idle);
+    while live.len() < 16 {
+        let pointer = unsafe { allocator.alloc(layout) };
+        assert!(!pointer.is_null());
+        live.push(pointer);
+    }
+    let need = allocator.growth_bytes();
+    assert!((8 * MIB..9 * MIB).contains(&need));
+    assert_eq!(allocator.next_growth(staged), Growth::Publish(0));
+    assert_eq!(allocator.next_growth(staged / 2), Growth::Publish(need - staged / 2));
+    // The whole contiguous pool has to be visible to TLSF in one operation.
+    let extension = Region::new(staged);
+    unsafe {
+        assert!(allocator.extend(extension.pointer as usize, staged));
+        assert_eq!(allocator.growth_bytes(), 0);
+        for p in live { allocator.dealloc(p, layout); }
+    }
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn a_jump_past_the_watermark_restores_the_full_reserve_in_one_request() {
+    const MIB: usize = 1024 * 1024;
+    let bootstrap = Region::new(32 * MIB);
+    let allocator = bootstrap.allocator();
+    let layout = Layout::from_size_align(MIB, 16).unwrap();
+    let mut live = Vec::new();
+    for _ in 0..28 {
+        let p = unsafe { allocator.alloc(layout) };
+        assert!(!p.is_null());
+        live.push(p);
+    }
+    let staged = MIB;
+    let heap::Growth::Publish(missing) = allocator.next_growth(staged) else { panic!() };
+    assert!(missing + staged >= 24 * MIB);
+    let extension = Region::new(staged + missing.div_ceil(4096) * 4096);
+    unsafe {
+        assert!(allocator.extend(extension.pointer as usize, extension.layout.size()));
+        assert_eq!(allocator.growth_bytes(), 0);
+        for p in live { allocator.dealloc(p, layout); }
+    }
+}

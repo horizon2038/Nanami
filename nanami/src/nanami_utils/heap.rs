@@ -16,6 +16,36 @@ struct HeapState {
     largest: usize,
 }
 
+const MIN_POOL: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Growth {
+    Idle,
+    Prepare(usize),
+    Publish(usize),
+}
+
+impl HeapState {
+    fn headroom(&self) -> (usize, usize) {
+        (self.mapped.saturating_sub(self.charged), self.charged.max(self.largest.saturating_mul(2)))
+    }
+
+    fn pool_bytes(&self, free: usize, reserve: usize) -> usize {
+        // Thousands of small allocations can make the reserve very large.
+        // Restore the deficit and allow the largest allocation to double
+        // without mapping another copy of the entire live heap.
+        let bytes = if cfg!(target_arch = "x86_64") {
+            reserve.saturating_sub(free).max(self.largest.saturating_mul(2))
+        } else {
+            reserve
+        }.max(MIN_POOL);
+        // TLSF rounds its search up to a size class. A pool with only
+        // header space to spare can occupy the preceding class.
+        bytes.saturating_add(bytes / SECOND_LEVEL_CLASSES)
+            .saturating_add(GRANULARITY * 2)
+    }
+}
+
 pub struct LockedHeapAllocator {
     lock: AtomicBool,
     state: UnsafeCell<HeapState>,
@@ -101,20 +131,32 @@ impl LockedHeapAllocator {
         })
     }
 
-    /// Keep room for metadata growth and allocator overhead before entering a
-    /// request. This is a growth watermark, not a byte or process-count limit.
+    /// The workers only need to decline when the reserve is exhausted.
+    /// A partially prepared extension does not count toward that reserve.
     pub fn growth_bytes(&self) -> usize {
         self.with_state(|state| {
-            let reserve = state.charged.max(state.largest.saturating_mul(2));
-            if state.mapped.saturating_sub(state.charged) >= reserve {
-                return 0;
+            let (free, reserve) = state.headroom();
+            if free >= reserve { 0 } else { state.pool_bytes(free, reserve) }
+        })
+    }
+
+    /// Prepare a contiguous pool over several requests. A sudden allocation
+    /// can overtake preparation. In that case provide the missing suffix
+    /// before dispatch, including room for one contiguous realloc.
+    pub(crate) fn next_growth(&self, staged: usize) -> Growth {
+        self.with_state(|state| {
+            let (free, reserve) = state.headroom();
+            if free < reserve {
+                return Growth::Publish(state.pool_bytes(free, reserve).saturating_sub(staged));
             }
-            let bytes = reserve.max(8 * 1024 * 1024);
-            // TLSF rounds the allocation search up to a size class. A pool
-            // merely a few header bytes larger than the payload can still
-            // occupy the preceding class and be skipped by that search.
-            bytes.saturating_add(bytes / SECOND_LEVEL_CLASSES)
-                .saturating_add(GRANULARITY * 2)
+            if !cfg!(target_arch = "x86_64") || reserve < MIN_POOL {
+                return Growth::Idle;
+            }
+            let pool = state.pool_bytes(free, reserve);
+            if free - reserve >= pool || staged >= pool {
+                return Growth::Idle;
+            }
+            Growth::Prepare((pool - staged).min(256 * 1024))
         })
     }
 

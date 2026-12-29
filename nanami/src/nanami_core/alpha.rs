@@ -212,6 +212,8 @@ pub struct Alpha {
     kernel_version: alloc::string::String,
     platform_rsdp_address: usize,
     heap_next_va: usize,
+    // Unpublished, page-aligned prefix ending at heap_next_va.
+    heap_prepared: usize,
     heap_vm_space: crate::nanami_core::vm_space::VmSpace,
     copy_window: alloc::boxed::Box<memory_copy::CopyWindow>,
     initialization_window: alloc::boxed::Box<memory_init::InitializationWindow>,
@@ -381,6 +383,7 @@ impl Alpha {
             kernel_version: version_info::kernel_version(&environment.platform.kernel),
             platform_rsdp_address: environment.platform.rsdp_address,
             heap_next_va: ALPHA_HEAP_EXTENSION_BASE,
+            heap_prepared: 0,
             heap_vm_space: crate::nanami_core::vm_space::VmSpace::new(),
             copy_window: alloc::boxed::Box::new(memory_copy::CopyWindow::new()),
             initialization_window: alloc::boxed::Box::new(memory_init::InitializationWindow::new()),

@@ -4,23 +4,53 @@ impl Alpha {
     /// Expand between requests, while there are no borrowed VM/ownership
     /// records. Mapping metadata is allocated from the existing reserve.
     pub(super) fn grow_heap(&mut self) -> Result<(), CapabilityError> {
-        let allocator = &crate::nanami_utils::heap::GLOBAL_ALLOCATOR;
-        let bytes = allocator.growth_bytes();
-        if bytes == 0 {
-            return Ok(());
-        }
+        use crate::nanami_utils::heap::{Growth, GLOBAL_ALLOCATOR};
+        let (bytes, publish) = match GLOBAL_ALLOCATOR.next_growth(self.heap_prepared) {
+            Growth::Idle => return Ok(()),
+            Growth::Prepare(bytes) => (bytes, false),
+            Growth::Publish(bytes) => (bytes, true),
+        };
         let bytes = align_up_checked(bytes, PAGE_SIZE).ok_or(CapabilityError::InvalidArgument)?;
         let start = self.heap_next_va;
         let end = start.checked_add(bytes).ok_or(CapabilityError::InvalidArgument)?;
-        let space = self.processes.alpha_entry().address_space;
-        // Never reuse a range whose failed rollback could retain a leaf.
-        self.heap_next_va = end;
-        let _first = self.memory.map_permanent_heap(space, start, bytes, &mut self.heap_vm_space)?;
-        #[cfg(all(target_arch = "x86_64", feature = "alpha-entry"))]
-        self.mirror_worker_heaps(start, _first, bytes);
-        // The complete range is now initialized, writable, and permanently
-        // owned. Never return its RAM to the process allocator after publishing.
-        if !unsafe { allocator.extend(start, bytes) } {
+        if bytes != 0 {
+            // Leave scarce RAM for the request itself. Only the primary
+            // prepares backing, and it does so outside the allocator lock.
+            if !publish && self.memory.physical_memory_info()?.free_pages / 2
+                < (self.heap_prepared + bytes) / PAGE_SIZE
+            {
+                return Ok(());
+            }
+            let space = self.processes.alpha_entry().address_space;
+            // A failed rollback can retain a leaf. Skip that entire attempt
+            // and publish only the previously initialized contiguous prefix.
+            self.heap_next_va = end;
+            let _first = match self.memory.map_permanent_heap(space, start, bytes, &mut self.heap_vm_space) {
+                Ok(first) => first,
+                Err(error) => {
+                    self.publish_heap_prefix(start)?;
+                    return Err(error);
+                }
+            };
+            #[cfg(all(target_arch = "x86_64", feature = "alpha-entry"))]
+            self.mirror_worker_heaps(start, _first, bytes);
+            self.heap_prepared += bytes;
+        }
+        if publish {
+            self.publish_heap_prefix(end)?;
+        }
+        Ok(())
+    }
+
+    fn publish_heap_prefix(&mut self, end: usize) -> Result<(), CapabilityError> {
+        let bytes = core::mem::take(&mut self.heap_prepared);
+        if bytes == 0 {
+            return Ok(());
+        }
+        let start = end - bytes;
+        // Every step is initialized, mirrored for all enabled workers and
+        // permanently reserved. TLSF needs the whole range as a single pool.
+        if !unsafe { crate::nanami_utils::heap::GLOBAL_ALLOCATOR.extend(start, bytes) } {
             return Err(CapabilityError::Fatal);
         }
         crate::force_info!("[alpha.heap] expanded bytes={} va={:#x}", bytes, start);

@@ -707,11 +707,18 @@ memory cloning, shared memory, MMIO, DMA, and explicit mapping release.
 
 Native heaps request anonymous regions from Alpha. `nanami_runtime` manages multiple
 heap regions and can grow the allocator without assuming a single fixed heap.
-Alpha itself uses TLSF over its fixed 32-MiB bootstrap-mapped heap. Temporary
-process/VM allocations are returned to that heap on deallocation, so repeated
-fork/exec does not consume a new bump region for every released buffer. Heap
-bookkeeping is serialized within Alpha; this does not change Kernel memory
-attributes, physical backing reclamation or IPC paths.
+Alpha starts with 128 MiB of RAM for TLSF. Deallocation returns temporary
+process and VM storage to TLSF. Between requests the primary checks that
+free space covers the charged allocations and a doubling of the largest
+request. Workers decline when the primary must extend the heap.
+
+On x86_64, as free space approaches that threshold, the primary maps up to
+256 KiB of the next pool per request. These pages stay outside TLSF until
+the primary can publish one contiguous pool. If demand jumps, the primary
+maps the remaining suffix immediately. The new pool covers the reserve
+deficit or a doubling of the largest allocation, whichever is larger, with
+an 8 MiB minimum and space for TLSF rounding. If a map fails, only the
+initialized prefix can be used. Later pools start beyond the failed range.
 
 ### Capability Lifecycle Contract
 

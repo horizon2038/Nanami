@@ -333,7 +333,7 @@ fn clock_query_samples_once_per_event_and_irqs_get_a_fresh_sample() {
 fn event_completion_fires_due_timers_even_during_repeated_clock_queries() {
     let mut state = reset();
     let mut timer = arch::PreparedTimer { ticks: 0 };
-    set_alarm(&mut state, &mut timer, 19, 1, 18, Some(20)).unwrap();
+    set_alarm(&mut state, &mut timer, 19, 1, 18, Alarm::At(20)).unwrap();
     complete_event(&mut state, &mut timer).unwrap();
     timer.ticks = 20;
     refresh_clock(&mut state, &mut timer, 19).unwrap();
@@ -481,26 +481,46 @@ fn replaceable_alarm_does_not_accumulate_or_cancel_independent_timers() {
     let mut timer = arch::PreparedTimer { ticks: 0 };
     schedule(&mut state, 1, 5000, 0).unwrap();
     for deadline in (1..2000).rev() {
-        set_alarm(&mut state, &mut timer, 19, 1, 18, Some(deadline)).unwrap();
+        set_alarm(&mut state, &mut timer, 19, 1, 18, Alarm::At(deadline)).unwrap();
     }
     assert_eq!(state.pending_timers.next(), Some(1));
-    set_alarm(&mut state, &mut timer, 19, 1, 18, None).unwrap();
+    set_alarm(&mut state, &mut timer, 19, 1, 18, Alarm::Cancel).unwrap();
     assert_eq!(state.pending_timers.next(), Some(5000));
     tick(&mut state, 6000);
     assert_eq!(state.fire_count, 1);
 }
 
 #[test]
+fn relative_alarm_samples_once_and_shares_absolute_replacement_and_cancellation() {
+    let mut state = reset();
+    let mut timer = arch::PreparedTimer { ticks: 10 };
+    set_alarm(&mut state, &mut timer, 19, 1, 18, Alarm::At(100)).unwrap();
+    timer.ticks = 30;
+    set_alarm(&mut state, &mut timer, 19, 1, 18, Alarm::After(5)).unwrap();
+    complete_event(&mut state, &mut timer).unwrap();
+    assert_eq!(state.pending_timers.next(), Some(35));
+    FAKE.with_borrow(|f| assert_eq!(f.clock_reads, 2));
+    set_alarm(&mut state, &mut timer, 19, 1, 18, Alarm::After(0)).unwrap();
+    assert_eq!(state.pending_timers.next(), None);
+    FAKE.with_borrow(|f| assert_eq!(f.notified, [32]));
+    set_alarm(&mut state, &mut timer, 19, 1, 18, Alarm::After(u64::MAX)).unwrap();
+    assert_eq!(state.pending_timers.next(), Some(u64::MAX));
+    set_alarm(&mut state, &mut timer, 19, 1, 18, Alarm::Cancel).unwrap();
+    assert_eq!(state.pending_timers.next(), None);
+    FAKE.with_borrow(|f| assert_eq!(f.clock_reads, 4));
+}
+
+#[test]
 fn alarm_replacement_works_at_capacity_and_past_deadline_notifies_immediately() {
     let mut state = reset();
     let mut timer = arch::PreparedTimer { ticks: 10 };
-    set_alarm(&mut state, &mut timer, 19, 1, 18, Some(200)).unwrap();
+    set_alarm(&mut state, &mut timer, 19, 1, 18, Alarm::At(200)).unwrap();
     for _ in 1..MAX_PENDING_ASYNC_TIMERS {
         schedule(&mut state, 1, 100, 0).unwrap();
     }
-    set_alarm(&mut state, &mut timer, 19, 1, 18, Some(50)).unwrap();
+    set_alarm(&mut state, &mut timer, 19, 1, 18, Alarm::At(50)).unwrap();
     assert_eq!(state.pending_timers.next(), Some(50));
-    set_alarm(&mut state, &mut timer, 19, 1, 18, Some(9)).unwrap();
+    set_alarm(&mut state, &mut timer, 19, 1, 18, Alarm::At(9)).unwrap();
     assert_eq!(state.pending_timers.next(), Some(110));
     FAKE.with(|fake| assert_eq!(fake.borrow().notified, [32]));
 }

@@ -437,6 +437,7 @@ VFSのdelegated I/Oでは、file handleのownerとbufferのpeerを分離する�
 | clock query | `0x4004` | `OK, ticks, tick_hz` |
 | alarm | `0x4005, absolute_tick, notification_slot, enabled` | alarmの設定・取消の受理 |
 | counter source（任意） | `0x4006, kind` | `OK, physical_block_base, period_fs`（kind=1の場合） |
+| 相対alarm（任意） | `0x4007, delay_ticks, notification_slot` | alarmの置換の受理 |
 
 古い`0x4001`のsleep requestも現在は予約を受理して返し、満了をNotificationで知らせる。server自身を満了までblockingさせる方式ではない。
 
@@ -445,6 +446,8 @@ timer-serverはclientの指定Notificationのaliasを保持し、Timer badgeで�
 x86_64のAlphaでは`OS_REQUEST_NANAMI_INFO, NANAMI_INFO_TSC_HZ`（`0x1023, 9`）に`OK, hz, 0`を返す。Hzは起動時に検査したinvariant TSCの周波数候補で、利用できない場合は0。各コアで同じ周波数を取得し、起動直後のVM workerとAlphaが共有する制御ページを通じて、別コアのカウンター値が読み取りの前後に収まることを128回検査する。2µs以内の往復が32回未満の場合、応答の欠落、時刻の逆行、周波数の不一致がある場合は使わない。検査の待ち時間は有限で、失敗時もworkerは起動する。未対応のAlphaからのエラーも利用不可として扱う。起点やタイマーの権限は返さない。利用側で連続したタイマーと照合してから使う。
 
 同じNotificationには複数のsleep / interval / alarmが同居し得る。badgeだけではどの予約が完了したか分からない。共有bound Notificationを使うsleep helperはclockとdeadlineを再確認し、無関係なbadgeを後でevent loopへ戻す。
+
+相対alarmは同じNotificationの絶対alarmと予約枠を共有する。timer-serverが予約時に読んだ現在値に`delay_ticks`を加え、上限を超える場合は最大tickで飽和させる。0は即時通知で、取消には`0x4005`の`enabled=0`を用いる。Alter/LinuxのTSC経路では予約ごとに残り時間を渡し、古いserverが未対応を明示した場合のみ、HPETを読んで絶対alarmを使う。応答が失われた予約は再送しない。
 
 専用delay用Notificationでは、その用途以外のinterval / IRQ等を混ぜないという追加前提がある。alarmの取消後でも既に配送済みbadgeは取り消せず、intervalの取りこぼし回数もNotificationからは得られない。
 

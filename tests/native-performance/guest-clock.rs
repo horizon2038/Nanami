@@ -4,7 +4,7 @@
 extern crate self as nanami_client;
 extern crate self as nanami_runtime;
 type Word = usize;
-pub use nanami_uapi::RequestError;
+pub use nanami_uapi::{os::OS_RESPONSE_INVALID_ARGUMENT, RequestError};
 
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/guest_clock.rs"]
 mod guest_clock;
@@ -22,6 +22,9 @@ struct Fake {
     hpet_reads: usize,
     queries: usize,
     lost: bool,
+    delays: Vec<Word>,
+    alarms: Vec<Option<Word>>,
+    fail: Option<RequestError>,
 }
 impl Default for Fake {
     fn default() -> Self {
@@ -34,6 +37,9 @@ impl Default for Fake {
             hpet_reads: 0,
             queries: 0,
             lost: false,
+            delays: Vec::new(),
+            alarms: Vec::new(),
+            fail: None,
         }
     }
 }
@@ -56,6 +62,26 @@ mod diagnostics {
 
 mod timer {
     use super::*;
+    pub fn timer_service_set_alarm_after_ticks(
+        port: Word,
+        slot: Word,
+        delay: Word,
+    ) -> Result<(), RequestError> {
+        assert_eq!((port, slot), (PORT, 9));
+        F.with_borrow_mut(|f| {
+            f.delays.push(delay);
+            f.fail.map_or(Ok(()), Err)
+        })
+    }
+    pub fn timer_service_set_alarm_ticks(
+        port: Word,
+        slot: Word,
+        deadline: Option<Word>,
+    ) -> Result<(), RequestError> {
+        assert_eq!((port, slot), (PORT, 9));
+        F.with_borrow_mut(|f| f.alarms.push(deadline));
+        Ok(())
+    }
     pub struct HpetSource;
     pub struct MonotonicReader;
     impl MonotonicReader {
@@ -192,4 +218,52 @@ fn lost_counter_during_calibration_never_publishes_a_stale_device_mapping() {
     let mut reader = GuestClock::new();
     assert!(reader.vdso_clock(PORT).is_none());
     assert!(!reader.uses_tsc());
+}
+
+#[test]
+fn relative_alarm_and_cancel_avoid_all_client_side_hpet_loads() {
+    let mut reader = GuestClock::new();
+    reader.vdso_clock(PORT).unwrap();
+    let (start, _) = reader.sample(PORT).unwrap();
+    let count = F.with_borrow(|f| f.hpet_reads);
+    reader.set_alarm(PORT, 9, Some(start + 1_000_000)).unwrap();
+    reader.set_alarm(PORT, 9, Some(start)).unwrap();
+    reader.set_alarm(PORT, 9, None).unwrap();
+    F.with_borrow(|f| {
+        assert_eq!(f.hpet_reads, count);
+        if opted_out() {
+            assert!(f.delays.is_empty());
+            assert_eq!(f.alarms, [Some(start + 1_000_000), Some(start), None]);
+        } else {
+            assert_eq!(f.delays, [998_000, 0]);
+            assert_eq!(f.alarms, [None]);
+        }
+    });
+}
+
+#[test]
+fn only_explicit_protocol_rejection_uses_older_alarm_api() {
+    if opted_out() {
+        return;
+    }
+    let mut reader = GuestClock::new();
+    reader.vdso_clock(PORT).unwrap();
+    let (start, _) = reader.sample(PORT).unwrap();
+    let end = start + 1_000_000;
+    F.with_borrow_mut(|f| f.fail = Some(RequestError::Transport));
+    assert_eq!(
+        reader.set_alarm(PORT, 9, Some(end)),
+        Err(RequestError::Transport)
+    );
+    F.with_borrow_mut(|f| {
+        assert!(f.alarms.is_empty());
+        f.fail = Some(RequestError::Status(OS_RESPONSE_INVALID_ARGUMENT));
+        f.offset += 100_000;
+    });
+    reader.set_alarm(PORT, 9, Some(end)).unwrap();
+    reader.set_alarm(PORT, 9, Some(end + 100)).unwrap();
+    F.with_borrow(|f| {
+        assert_eq!(f.delays, [998_000, 996_000]);
+        assert_eq!(f.alarms, [Some(end + 102_000), Some(end + 102_100)]);
+    });
 }

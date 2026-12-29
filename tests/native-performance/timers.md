@@ -40,6 +40,20 @@ per client notification slot. `arg0` is the deadline in `monotonic_ticks` units,
 notifications cannot be recalled, so clients must recheck the clock. Replacing
 an alarm does not cancel independent sleep/interval requests on that slot.
 
+The optional `TIMER_SERVICE_REQUEST_ALARM_AFTER_TICKS` (0x4007) uses
+the same replaceable slot. The caller sends a delay in provider ticks
+and a notification slot. The server adds that delay to its fresh
+sample, saturating on overflow. A zero delay notifies immediately.
+Cancel through 0x4005 as usual. The existing sleep and interval queues
+remain independent.
+
+When Linux clocks run on a checked TSC, each alarm sends the remaining
+duration. This avoids a second HPET sample in the client and accounts
+for clock drift between successive alarms. Only an explicit rejection
+of this optional operation selects the absolute API for this provider.
+Transport errors propagate without repeating the set. An older timer
+still gets a fresh absolute deadline in its own timebase.
+
 Alter/Linux samples the clock for `clock_gettime`, uses absolute deadlines for
 `nanosleep`, and arms only the earliest sleeper or mapped-framebuffer presentation
 deadline. Reading the clock alone no longer starts a permanent 10 ms interval.

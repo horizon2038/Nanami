@@ -206,6 +206,29 @@ pub fn timer_service_set_alarm_ticks(
     Ok(())
 }
 
+/// Replace this notification's one-shot, relative to a fresh sample
+/// taken by the provider. A zero delay fires immediately. Cancel with
+/// `timer_service_set_alarm_ticks(..., None)`.
+pub fn timer_service_set_alarm_after_ticks(
+    timer_service_port: CapabilityDescriptor,
+    notification_slot: Word,
+    ticks: Word,
+) -> Result<(), RequestError> {
+    let (status, _, _) = call_port(
+        timer_service_port,
+        TIMER_SERVICE_REQUEST_ALARM_AFTER_TICKS,
+        ticks,
+        notification_slot,
+        0,
+        0,
+        3,
+    )?;
+    if status != OS_RESPONSE_OK {
+        return Err(RequestError::Status(status));
+    }
+    Ok(())
+}
+
 pub fn timer_service_sleep_async_seconds(
     timer_service_port: CapabilityDescriptor,
     seconds: Word,

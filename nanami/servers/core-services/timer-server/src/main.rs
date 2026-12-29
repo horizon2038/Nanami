@@ -177,14 +177,23 @@ fn handle_request(
                 None => (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0),
             }
         }
-        nanami_client::timer::TIMER_SERVICE_REQUEST_ALARM_TICKS => {
+        nanami_client::timer::TIMER_SERVICE_REQUEST_ALARM_TICKS
+        | nanami_client::timer::TIMER_SERVICE_REQUEST_ALARM_AFTER_TICKS => {
+            let alarm =
+                if request.code == nanami_client::timer::TIMER_SERVICE_REQUEST_ALARM_AFTER_TICKS {
+                    Alarm::After(request.arg0 as u64)
+                } else if request.arg2 != 0 {
+                    Alarm::At(request.arg0 as u64)
+                } else {
+                    Alarm::Cancel
+                };
             match set_alarm(
                 state,
                 timer,
                 irq_desc,
                 request.identifier,
                 request.arg1,
-                (request.arg2 != 0).then_some(request.arg0 as u64),
+                alarm,
             ) {
                 Ok(()) => (nanami_runtime::OS_RESPONSE_OK, 0, 0),
                 Err(e) => (map_request_error_to_status(e), 0, 0),

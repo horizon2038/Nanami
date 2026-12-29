@@ -62,9 +62,11 @@ exec. HPET is the default when any check below fails.
    to the syscall path. The supervisor rejects invalid conversions.
 
 Linux deadlines use this same timebase. The alarm service keeps its own
-hardware epoch. Alter converts the remaining interval at each replacement
-and checks guest time again on every notification. An early or stale wake
-can only rearm an unexpired deadline. It cannot complete a sleep early.
+hardware epoch. With a TSC clock, Alter sends the remaining interval to
+the provider using [a relative one-shot](timers.md). Older servers that
+reject the operation use a freshly sampled HPET deadline. Alter checks
+guest time again on every notification and rearms any unexpired deadline.
+An early or stale wake cannot complete a sleep early.
 
 For a local, non-migrating KVM run use `--cpu host,+invtsc` on a host with
 a stable invariant counter. An explicit `--cpu host` can hide the invariant

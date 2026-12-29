@@ -68,6 +68,7 @@ impl Calibration {
 pub struct GuestClock {
     native: MonotonicReader,
     selected: bool,
+    absolute_only: bool,
     tsc: Option<(Word, Calibration)>,
 }
 
@@ -76,6 +77,7 @@ impl GuestClock {
         Self {
             native: MonotonicReader::new(),
             selected: false,
+            absolute_only: false,
             tsc: None,
         }
     }
@@ -166,7 +168,41 @@ impl GuestClock {
         self.tsc.is_some()
     }
 
-    pub fn native_deadline(&mut self, port: Word, deadline: Word) -> Result<Word, RequestError> {
+    pub fn set_alarm(
+        &mut self,
+        port: Word,
+        slot: Word,
+        deadline: Option<Word>,
+    ) -> Result<(), RequestError> {
+        if let Some(end) = deadline {
+            if self.uses_tsc() && !self.absolute_only {
+                let (now, _) = self.sample(port)?;
+                // The provider already samples its clock to arm a one-shot.
+                // Supply the remaining duration so only that sample is needed.
+                match nanami_client::timer::timer_service_set_alarm_after_ticks(
+                    port,
+                    slot,
+                    end.saturating_sub(now),
+                ) {
+                    Err(RequestError::Status(nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT)) => {
+                        self.absolute_only = true;
+                    }
+                    // An ambiguous transport failure must never replay a set.
+                    other => return other,
+                }
+            }
+        }
+        let native = deadline
+            .map(|end| self.native_deadline(port, end))
+            .transpose()?;
+        nanami_client::timer::timer_service_set_alarm_ticks(port, slot, native)
+    }
+
+    pub(super) fn native_deadline(
+        &mut self,
+        port: Word,
+        deadline: Word,
+    ) -> Result<Word, RequestError> {
         if self.tsc.is_none() {
             return Ok(deadline);
         }

@@ -54,16 +54,14 @@ pub(super) fn arm_clock_timer(runtime: &mut Runtime) -> Result<(), i32> {
         .chain(super::futex::next_deadline(runtime))
         .min();
     if runtime.clock_deadline != deadline {
-        let native = deadline
-            .map(|end| runtime.clock_reader.native_deadline(runtime.timer_port, end))
-            .transpose()
+        runtime
+            .clock_reader
+            .set_alarm(
+                runtime.timer_port,
+                nanami_runtime::PROCESS_SLOT_NOTIFICATION,
+                deadline,
+            )
             .map_err(map_request_error)?;
-        nanami_client::timer::timer_service_set_alarm_ticks(
-            runtime.timer_port,
-            nanami_runtime::PROCESS_SLOT_NOTIFICATION,
-            native,
-        )
-        .map_err(map_request_error)?;
         runtime.clock_deadline = deadline;
     }
     Ok(())

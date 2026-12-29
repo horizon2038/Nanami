@@ -14,6 +14,9 @@ pub const TIMER_SERVICE_REQUEST_ALARM_TICKS: Word = 0x4005;
 /// reply details describe its physical block and counter period. Information
 /// alone grants no mapping, interrupt or device-programming authority.
 pub const TIMER_SERVICE_REQUEST_COUNTER_SOURCE: Word = 0x4006;
+/// Replace the same one-shot as ALARM_TICKS using a relative duration.
+/// arg0 is the delay in provider ticks, arg1 the notification slot.
+pub const TIMER_SERVICE_REQUEST_ALARM_AFTER_TICKS: Word = 0x4007;
 /// A running wide HPET: details are block base and femtoseconds per cycle.
 /// Its clock is the same absolute nanosecond clock used by timer-service.
 /// Narrow HPET/PIT/unsupported backends decline; clients must retain RPC.

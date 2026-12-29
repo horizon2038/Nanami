@@ -39,6 +39,12 @@ pub fn call_port(
 ) -> Result<(Word, Word, Word), RequestError> {
     STATE.with_borrow_mut(|s| {
         s.calls.push(code);
+        if code == timer::TIMER_SERVICE_REQUEST_ALARM_AFTER_TICKS {
+            assert_eq!((port, arg2, arg3, words), (24, 0, 0, 3));
+            s.requested = delay;
+            s.requested_slot = source_slot;
+            return Ok(s.counter.unwrap_or((0, 0, 0)));
+        }
         if code == timer::TIMER_SERVICE_REQUEST_COUNTER_SOURCE {
             assert_eq!((source_slot, arg2, arg3), (0, 0, 0));
             s.counter_request = Some((port, delay, words));
@@ -201,4 +207,19 @@ fn explicit_default_slot_uses_the_shared_notification_rules() {
     timer::timer_service_sleep_on_notification_milliseconds(24, 100, 21).unwrap();
     STATE.with_borrow(|s| assert_eq!(s.now, 100));
     assert_eq!(ipc::notification_wait(21), Ok(IRQ));
+}
+
+#[test]
+fn relative_alarm_uses_tick_units_and_preserves_rejection() {
+    STATE.with_borrow_mut(|s| *s = State::default());
+    assert_eq!(timer::timer_service_set_alarm_after_ticks(24, 31, 1_002_345), Ok(()));
+    STATE.with_borrow_mut(|s| {
+        assert_eq!((s.requested, s.requested_slot), (1_002_345, 31));
+        s.counter = Some((2, 0, 0));
+    });
+    assert_eq!(timer::timer_service_set_alarm_after_ticks(24, 9, 0), Err(RequestError::Status(2)));
+    STATE.with_borrow(|s| {
+        assert_eq!((s.requested, s.requested_slot), (0, 9));
+        assert_eq!(s.calls, [timer::TIMER_SERVICE_REQUEST_ALARM_AFTER_TICKS; 2]);
+    });
 }

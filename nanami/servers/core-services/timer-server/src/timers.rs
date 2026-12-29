@@ -111,7 +111,13 @@ pub(super) fn complete_event(
     Ok(())
 }
 
-// One replaceable absolute alarm per client notification. Existing sleep and
+pub(super) enum Alarm {
+    Cancel,
+    At(u64),
+    After(u64),
+}
+
+// One replaceable alarm per client notification. Existing sleep and
 // interval requests remain independent, including on the same notification.
 pub(super) fn set_alarm(
     state: &mut TimerState,
@@ -119,7 +125,7 @@ pub(super) fn set_alarm(
     irq_desc: Word,
     requester_pid: Word,
     source_slot: Word,
-    deadline: Option<u64>,
+    alarm: Alarm,
 ) -> Result<(), RequestError> {
     if requester_pid == 0 {
         return Err(RequestError::InvalidArgument);
@@ -130,12 +136,14 @@ pub(super) fn set_alarm(
         source_slot
     };
     let descriptor = ensure_client_notification_descriptor(state, requester_pid, source_slot)?;
-    if deadline.is_some() {
+    if !matches!(alarm, Alarm::Cancel) {
         refresh_clock(state, timer, irq_desc)?;
     }
     state.pending_timers.remove_alarm(descriptor);
-    let Some(target_tick) = deadline else {
-        return Ok(());
+    let target_tick = match alarm {
+        Alarm::Cancel => return Ok(()),
+        Alarm::At(tick) => tick,
+        Alarm::After(ticks) => state.ticks.saturating_add(ticks),
     };
     if target_tick <= state.ticks {
         return nanami_runtime::ipc::notification_notify(descriptor);

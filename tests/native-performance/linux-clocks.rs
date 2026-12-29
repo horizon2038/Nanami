@@ -280,8 +280,9 @@ pub mod timer {
     pub struct MonotonicReader { pub native_offset: Option<Word> }
     impl MonotonicReader {
         pub fn uses_tsc(&self) -> bool { self.native_offset.is_some() }
-        pub fn native_deadline(&mut self, _: Word, end: Word) -> Result<Word, i32> {
-            Ok(end.saturating_add(self.native_offset.unwrap_or(0)))
+        pub fn set_alarm(&mut self, port: Word, slot: Word, deadline: Option<Word>) -> Result<(), i32> {
+            timer_service_set_alarm_ticks(port, slot,
+                deadline.map(|end| end.saturating_add(self.native_offset.unwrap_or(0))))
         }
         pub fn continuous_tick_hz(&self, port: Word) -> Option<Word> {
             if port == 0 { return None; }

@@ -80,8 +80,26 @@ timer notification in A9N's receive path. After 32 consecutive faults or
 requests, Alter/Linux checks the notification port once before receiving
 again. A saved badge follows the normal event path after the outstanding
 reply. An ordinary notification starts a fresh batch. This bounds the
-number of dispatches between checks during a syscall burst. A single
-slow dispatch can still delay delivery.
+number of dispatches between checks during a syscall burst.
+
+When the guest uses the calibrated TSC, the supervisor also checks
+its local alarm deadline after three dispatches and before each
+subsequent receive in the batch. If it is due, it polls the port and
+combines the timer bit with pending input and other notifications.
+The normal handler reads the clock again. An interrupt for an alarm
+already handled cannot complete a new wait before its deadline.
+Clocks that require IPC keep the 32-event poll. A single slow dispatch
+can still delay delivery.
+
+A four-vCPU KVM test used a 30 s, 1920 × 1080 YouTube video with visible
+frame numbers, AV1 CPU decoding and ANGLE on Venus. After a warmup it
+interleaved four runs per mode in one boot. For 800 µs sleeps the mean
+overrun was 877 µs with the 32-event poll, 843 µs when polling the port
+early at the local deadline and 400 µs when including the timer bit.
+The host observed 6,620, 6,628 and 6,719 distinct frames respectively
+out of 7,200 per mode. The last mode also issued more alarm changes,
+about 23,100 per run compared with 18,400. These are measurements on an
+Intel N150 with diagnostics enabled and include scheduling delays.
 
 Alter/Linux samples the clock for `clock_gettime` and uses absolute deadlines for
 `nanosleep`. Reading the clock alone no longer starts a permanent 10 ms interval.

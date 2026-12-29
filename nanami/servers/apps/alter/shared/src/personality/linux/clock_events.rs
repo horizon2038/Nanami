@@ -108,6 +108,20 @@ fn next_frame(runtime: &Runtime) -> Word {
         .min(Word::MAX as u128) as Word
 }
 
+/// The alarm and the TSC sample use the same guest epoch. Defer delivery
+/// until after the pending reply and let the handler recheck every deadline.
+/// Never issue a clock IPC from the receive path.
+pub fn elapsed_alarm_hint(runtime: &mut Runtime) -> Word {
+    let Some(deadline) = runtime.clock_deadline else { return 0; };
+    if runtime.clock_reader.uses_tsc()
+        && runtime.clock_reader.sample(runtime.timer_port).is_ok_and(|(now, _)| now >= deadline)
+    {
+        nanami_client::timer::TIMER_NOTIFICATION_IDENTIFIER_BIT
+    } else {
+        0
+    }
+}
+
 pub fn handle_timer_notification(runtime: &mut Runtime, identifier: Word) {
     if identifier & nanami_client::timer::TIMER_NOTIFICATION_IDENTIFIER_BIT == 0 {
         return;

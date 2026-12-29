@@ -1397,7 +1397,7 @@ pub fn dispatch_syscall(
     action
 }
 
-pub use clock_events::handle_timer_notification;
+pub use clock_events::{elapsed_alarm_hint, handle_timer_notification};
 pub use descriptors::{close_process_files, close_process_files_checked};
 pub use input_device::wake_device_readers;
 pub use network_wait::wake_network_waiters;

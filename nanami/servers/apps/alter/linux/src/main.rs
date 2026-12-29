@@ -118,7 +118,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
 
     loop {
         runtime.finish_task_changes();
-        notifications.before_receive(notification);
+        notifications.before_receive(notification, || linux::elapsed_alarm_hint(&mut runtime));
         #[cfg(feature = "syscall-scope")]
         let receive_scope = common::scope_events::sample(&mut runtime);
         #[cfg(feature = "syscall-scope")]

@@ -262,6 +262,43 @@ fn receive_error_after_standalone_reply_does_not_replay_the_reply() {
 }
 
 #[test]
+fn linux_elapsed_alarm_hint_merges_with_input_after_the_pending_reply() {
+    let _guard = setup();
+    let mut budget = notifications::Notifications::default();
+    for _ in 0..notifications::CLOCK_CHECK {
+        budget.before_receive(BOUND, || panic!("sampled before the check interval"));
+    }
+    FAKE.with(|fake| fake.borrow_mut().notification = 4);
+    incoming(MessageInfo::normal(true, 0, 0), 71);
+    budget.before_receive(BOUND, || 1);
+    assert_notification(service_reply_receive_event(SERVICE, 0, 3, 5).unwrap(), 5);
+    FAKE.with(|fake| {
+        let fake = fake.borrow();
+        assert_eq!(fake.polls, [BOUND]);
+        assert_eq!(fake.replies, [vec![0, 3, 5]]);
+        assert_eq!(fake.operations.last(), Some(&"reply"));
+    });
+    budget.delivered();
+    budget.before_receive(BOUND, || panic!("budget did not reset"));
+    assert!(matches!(service_receive_event(SERVICE).unwrap(),
+        ServiceEvent::Request(ServiceRequest { identifier: 71, .. })));
+}
+
+#[test]
+fn linux_local_deadline_can_wake_without_a_hardware_badge() {
+    let _guard = setup();
+    for error in [None, Some(CapabilityError::Other)] {
+        FAKE.with(|fake| fake.borrow_mut().poll_error = error);
+        let mut budget = notifications::Notifications::default();
+        for _ in 0..notifications::CLOCK_CHECK {
+            budget.before_receive(BOUND, || 0);
+        }
+        budget.before_receive(BOUND, || 2);
+        assert_notification(service_receive_event(SERVICE).unwrap(), 2);
+    }
+}
+
+#[test]
 fn linux_busy_fault_stream_delivers_the_badge_before_the_next_sender() {
     let _guard = setup();
     let mut budget = notifications::Notifications::default();
@@ -272,7 +309,7 @@ fn linux_busy_fault_stream_delivers_the_badge_before_the_next_sender() {
         incoming(MessageInfo::new(false, 8, 0, a9n_types::MessageSource::Fault), pid);
     }
     for pid in 1..=batch {
-        budget.before_receive(BOUND);
+        budget.before_receive(BOUND, || 0);
         let event = if pid == 1 {
             service_receive_event(SERVICE)
         } else {
@@ -280,7 +317,7 @@ fn linux_busy_fault_stream_delivers_the_badge_before_the_next_sender() {
         };
         assert!(matches!(event.unwrap(), ServiceEvent::Fault { identifier, .. } if identifier == pid));
     }
-    budget.before_receive(BOUND);
+    budget.before_receive(BOUND, || 0);
     assert_notification(service_fault_continue_receive_event(SERVICE, &regs).unwrap(), 5);
     budget.delivered();
     FAKE.with(|fake| {
@@ -290,7 +327,7 @@ fn linux_busy_fault_stream_delivers_the_badge_before_the_next_sender() {
         assert!(fake.replies.iter().all(|reply| reply == &regs));
         assert_eq!(fake.operations.last(), Some(&"reply"));
     });
-    budget.before_receive(BOUND);
+    budget.before_receive(BOUND, || 0);
     assert!(matches!(service_receive_event(SERVICE).unwrap(),
         ServiceEvent::Fault { identifier, .. } if identifier == batch + 1));
 }
@@ -301,22 +338,22 @@ fn linux_ordinary_badges_restart_the_budget_and_empty_polls_keep_reply_receive()
     let mut budget = notifications::Notifications::default();
     for _ in 0..3 {
         for _ in 0..notifications::BATCH {
-            budget.before_receive(BOUND);
+            budget.before_receive(BOUND, || 0);
         }
         budget.delivered();
     }
     FAKE.with(|fake| assert!(fake.borrow().polls.is_empty()));
     for _ in 0..notifications::BATCH {
-        budget.before_receive(BOUND);
+        budget.before_receive(BOUND, || 0);
     }
     for error in [Some(CapabilityError::Other), None] {
         FAKE.with(|fake| fake.borrow_mut().poll_error = error);
-        budget.before_receive(BOUND);
+        budget.before_receive(BOUND, || 0);
         incoming(MessageInfo::normal(true, 0, 0), 17);
         assert!(matches!(service_reply_receive_event(SERVICE, 0, 1, 2).unwrap(),
             ServiceEvent::Request(ServiceRequest { identifier: 17, .. })));
         for _ in 1..notifications::BATCH {
-            budget.before_receive(BOUND);
+            budget.before_receive(BOUND, || 0);
         }
     }
     FAKE.with(|fake| {

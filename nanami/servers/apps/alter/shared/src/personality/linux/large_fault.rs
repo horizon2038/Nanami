@@ -4,7 +4,7 @@ use super::{guest_views, private_memory, Runtime, Word, EFAULT};
 
 pub(super) const LARGE_PAGE: Word = 2 << 20;
 
-fn fresh_page_supported(runtime: &Runtime) -> bool {
+pub(super) fn fresh_page_supported(runtime: &Runtime) -> bool {
     runtime.fresh_page_support.get().unwrap_or_else(|| {
         let supported = nanami_runtime::request_process_fresh_anonymous_fault_supported() == Ok(true);
         runtime.fresh_page_support.set(Some(supported));

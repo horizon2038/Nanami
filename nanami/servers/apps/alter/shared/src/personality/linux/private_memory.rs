@@ -225,8 +225,8 @@ pub(crate) fn materialize_private_write_fault(
     { return None; }
     runtime.readonly_mapping.set(runtime.vm_group(pid), crate::state::ReadonlyMapping::EMPTY);
     // A missing anonymous write often has no shared backing to detach.
-    // Try a fresh cluster if the VMA and consecutive faults allow it.
-    // Otherwise keep one barrier across DETACH and population.
+    // Try fresh backing before stopping other VM users. If Alpha
+    // declines, keep one barrier across DETACH and population.
     let anonymous = option_env!("NANAMI_COMBINED_ANONYMOUS_FAULT") != Some("0")
         && architecture_code & 1 == 0
         && runtime.mapping_at(pid, page).is_some_and(|mapping| mapping.anonymous);
@@ -237,7 +237,22 @@ pub(crate) fn materialize_private_write_fault(
     let tip = if fused { anonymous_run_tip(runtime, pid, page, base, CLUSTER) } else { None };
     let mut repaired = page;
     let views = super::guest_views::BeforeMmap::capture(runtime, pid);
-    let live = tip.map(|last| try_fresh_cluster(runtime, pid, page, base, last).map(|ok| (last, ok)));
+    let live = match tip {
+        Some(last) => Some(try_fresh_cluster(runtime, pid, page, base, last).map(|ok| (last, ok))),
+        None if fused && has_active_peer(runtime, pid, runtime.vm_group(pid))
+            && runtime.memory_access_allowed(pid, page, PAGE, 3)
+            && super::large_fault::fresh_page_supported(runtime) =>
+        {
+            // A non-present write can also be a deferred fork page.
+            // Only Alpha can prove that no backing exists. Invalidate
+            // before publication, and never retry a lost MAP reply.
+            super::guest_views::invalidate_range(runtime, pid, page, PAGE);
+            runtime.managed_process(pid)?.mappings.invalidate_views();
+            Some(nanami_runtime::request_process_try_fresh_anonymous_fault(pid, page)
+                .map(|ok| (page, ok)).map_err(map_request_error))
+        }
+        None => None,
+    };
     let mut stopped = || with_vm_quiescence(runtime, pid, || {
         super::guest_views::invalidate_range(runtime, pid, base, CLUSTER);
         if fused {

@@ -3,6 +3,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import unittest
 from unittest import mock
 
@@ -22,6 +24,60 @@ class YouTube(unittest.TestCase):
                         dict(dropped=1801), dict(callbacks=0)]:
             with self.subTest(changes=changes), self.assertRaises(RuntimeError):
                 youtube.measure(dict(sample, **changes))
+
+    @unittest.skipUnless(shutil.which("node"), "use Node to exercise the player scripts")
+    def test_wait_for_fullscreen_and_reject_resizes_during_replay(self):
+        scripts = "const prepare = () => {\n" + youtube.PLAYER + youtube.PREPARE + "}\n"
+        scripts += "const replay = () => {\n" + youtube.PLAYER + youtube.REPLAY + "}\n"
+        scenario = """
+const assert = require('node:assert/strict');
+let clock = 0, clicks = 0, starts = 0, frame;
+const performance = {now: () => clock};
+const video = {paused:true, readyState:4, videoWidth:1920, videoHeight:1080,
+    clientWidth:1348, clientHeight:758, playbackRate:1, ended:false,
+    requestVideoFrameCallback(cb) { frame = cb; },
+    getVideoPlaybackQuality: () => ({}), addEventListener() {}};
+const player = {getVideoData: () => ({video_id:VIDEO}), classList:{contains: () => false},
+    playVideo() { starts++; },
+    querySelector(sel) {
+        if (sel === 'video.html5-main-video') return video;
+        if (sel === '.ytp-fullscreen-button') return {click() { clicks++; }};
+    }};
+const window = {};
+const document = {getElementById: () => player, hidden:false, addEventListener() {}};
+prepare();
+clock = 1000;
+prepare();
+assert.equal(clicks, 1);
+document.fullscreenElement = player;
+prepare();
+assert.equal(starts, 0);
+video.clientWidth = 1920;
+video.clientHeight = 1080;
+assert.equal(prepare(), 'warmup');
+assert.equal(starts, 1);
+video.ended = true;
+document.fullscreenElement = null;
+clock = 32000;
+assert.notEqual(prepare(), 'ready');
+assert.equal(clicks, 2);
+document.fullscreenElement = player;
+assert.equal(prepare(), 'ready');
+const result = replay();
+frame(clock + 105);
+frame(clock + 122);
+video.clientWidth = 1919;
+frame(clock + 139);
+result.then(report => {
+    assert.match(report.error, /box=1919x1080/);
+    assert.equal(report.firstCallbackMs, 105);
+    assert.equal(report.maxBetweenCallbacksMs, 17);
+    assert.equal(report.maxCallbackGapMs, 105);
+});
+"""
+        subprocess.run(["node", "--unhandled-rejections=strict", "-e",
+                        "const VIDEO = " + json.dumps(youtube.VIDEO) + ";\n" + scripts + scenario],
+                       check=True, timeout=10)
 
     def test_only_expected_session_media_properties_appear(self):
         browser = youtube.Browser(12, 13)

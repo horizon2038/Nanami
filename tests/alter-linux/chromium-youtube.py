@@ -117,17 +117,25 @@ const p = document.getElementById('movie_player');
 const v = p?.querySelector('video.html5-main-video');
 const clip = () => p?.getVideoData?.()?.video_id === '%s' && !p.classList.contains('ad-showing');
 const hd = () => v.videoWidth === 1920 && v.videoHeight === 1080;
+const full = () => document.fullscreenElement && !document.hidden &&
+    v.clientWidth === 1920 && v.clientHeight === 1080;
+const layout = () => v ? `video=${v.videoWidth}x${v.videoHeight} ` +
+    `box=${v.clientWidth}x${v.clientHeight} fullscreen=${!!document.fullscreenElement} ` +
+    `hidden=${document.hidden} rate=${v.playbackRate}` : 'no video';
 """ % VIDEO
 
 # Operate the ordinary player controls. Leave ads, consent and login to the user.
 PREPARE = """
 if (!v || !clip()) return 'waiting for test video';
-if (v.ended) return hd() && window.nanamiWarmup ? 'ready' : 'unexpected end';
+if (v.ended && (!hd() || !window.nanamiWarmup)) return 'unexpected end';
+if (window.nanamiWarmup && !hd()) return 'warmup';
 if (!v.readyState && p.getPlayerState?.() === 5) p.playVideo();
 if (!v.readyState) return 'loading';
 if (v.paused && v.readyState < 2 && !window.nanamiSelected) { p.playVideo(); return 'starting'; }
-if (window.nanamiWarmup) return 'warmup';
-if (!v.paused && (!window.nanamiSelected || hd())) { v.pause(); return 'pause'; }
+if (!window.nanamiWarmup && !v.paused && (!window.nanamiSelected || hd())) {
+    v.pause();
+    return 'pause';
+}
 if (!hd()) {
     if (window.nanamiSelected) {
         if (v.paused && v.readyState >= 3 && !v.seeking) p.playVideo();
@@ -143,10 +151,18 @@ if (!hd()) {
     if (!menu.length) p.querySelector('.ytp-settings-button')?.click();
     return 'settings';
 }
-if (!document.fullscreenElement) {
-    p.querySelector('.ytp-fullscreen-button')?.click();
-    return 'fullscreen';
+// The player may briefly report a fullscreen element while still resizing,
+// or return to the normal layout during warmup. Space out button presses.
+if (!full()) {
+    const now = performance.now();
+    if (!document.hidden && !document.fullscreenElement &&
+            now >= (window.nanamiNextFullscreen ?? 0)) {
+        window.nanamiNextFullscreen = now + 5000;
+        p.querySelector('.ytp-fullscreen-button')?.click();
+    }
+    return 'waiting for fullscreen ' + layout();
 }
+if (window.nanamiWarmup) return v.ended ? 'ready' : 'warmup';
 if (p.querySelector('.ytp-autonav-toggle-button')?.getAttribute('aria-checked') === 'true')
     p.querySelector('.ytp-autonav-toggle-button').click();
 window.nanamiWarmup = true;
@@ -156,27 +172,28 @@ return 'warmup';
 """
 
 REPLAY = """
-const valid = () => v && clip() && hd() && v.playbackRate === 1 &&
-    document.fullscreenElement && !document.hidden &&
-    v.clientWidth === 1920 && v.clientHeight === 1080;
-if (!valid() || !v.ended) return {error:'expected visible fullscreen 1920x1080, 1x'};
+const valid = () => v && clip() && hd() && full() && v.playbackRate === 1;
+if (!valid() || !v.ended) return {error:'replay needs an ended fullscreen 1080p video at 1x, ' + layout()};
 return new Promise(resolve => {
     const listeners = new AbortController();
     const before = v.getVideoPlaybackQuality();
     const start = performance.now();
-    let frames = 0, longest = 0, previous = start, waits = 0;
+    let frames = 0, previous = start, waits = 0;
+    let first = 0, between = 0;
     function finish(error) {
         listeners.abort();
         const after = v.getVideoPlaybackQuality();
         resolve({error, duration:v.duration, seconds:(performance.now()-start)/1000,
             total:after.totalVideoFrames-before.totalVideoFrames,
             dropped:after.droppedVideoFrames-before.droppedVideoFrames,
-            callbacks:frames, maxCallbackGapMs:Math.round(longest), waits});
+            callbacks:frames, maxCallbackGapMs:Math.round(Math.max(first, between)), waits,
+            firstCallbackMs:Math.round(first), maxBetweenCallbacksMs:Math.round(between)});
     }
     function frame(now) {
         if (listeners.signal.aborted) return;
-        if (!valid()) return finish('playback conditions changed');
-        longest = Math.max(longest, now - previous);
+        if (!valid()) return finish('playback conditions changed, ' + layout());
+        if (frames === 0) first = Math.max(0, now - start);
+        else between = Math.max(between, now - previous);
         previous = now;
         frames++;
         v.requestVideoFrameCallback(frame);
@@ -185,8 +202,9 @@ return new Promise(resolve => {
                         'fullscreenchange','visibilitychange']) {
         const target = ['fullscreenchange','visibilitychange'].includes(name) ? document : v;
         target.addEventListener(name, () => {
-            if (!valid() || name === 'error' || name === 'emptied') finish('interrupted by ' + name);
-            else if (name === 'ended') finish(null);
+            if (!valid() || name === 'error' || name === 'emptied') {
+                finish('interrupted by ' + name + ', ' + layout());
+            } else if (name === 'ended') finish(null);
             else if (name === 'waiting') waits++;
         }, {signal:listeners.signal});
     }

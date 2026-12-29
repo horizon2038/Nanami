@@ -2184,8 +2184,15 @@ visible and untouched for both replays. Use `--replays 1` for one replay.
   `nonDroppedFps` divides the increment minus Chromium's dropped frames
   by elapsed wall time from the replay request to the end event.
   This includes startup and stalls. `waits` counts waiting events.
-  `callbacks` and `maxCallbackGapMs` describe JavaScript callbacks, which
-  can lag behind playback.
+  `callbacks` counts JavaScript video frame callbacks, which can lag
+  behind playback. `firstCallbackMs` measures the gap from the replay
+  request to the first callback timestamp. `maxBetweenCallbacksMs` is
+  the longest gap between subsequent timestamps. `maxCallbackGapMs`
+  includes the initial gap as well.
+* The warmup waits for a visible 1920×1080 video box and can re-enter
+  fullscreen if the player exits it. A layout change during a measured
+  replay fails that run. Compare the video dimensions and the displayed
+  box in the error message when checking desktop size and scaling.
 * Exit zero means the measurements completed. To confirm display cadence,
   record the changing numbers on the actual screen independently.
   Capture `nanami-info display --gpu` in Nanami Shell after the run.

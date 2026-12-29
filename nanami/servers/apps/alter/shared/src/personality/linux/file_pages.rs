@@ -24,8 +24,11 @@ pub(super) fn materialize(runtime: &Runtime, id: Word, mapping: MemoryMapping,
         // Restrict read-ahead to a single current VMA. Neither mprotect
         // boundaries nor existing (including Pending) aliases may be crossed.
         let vma = runtime.mapping_at(mapping.pid, page).ok_or(EFAULT)?;
+        // A header touch on a large shared buffer often remains the only
+        // access. Share one batch there and keep the larger window for data.
+        let pages = if page == mapping.base { nanami_runtime::OS_MAPPING_SHARE_PAGES_MAX } else { 128 };
         let limit = (mapping.base + mapping.bytes).min(vma.base + vma.size)
-            .min(page.saturating_add(128 * LINUX_PAGE_SIZE));
+            .min(page.saturating_add(pages * LINUX_PAGE_SIZE));
         let end = memory.resident.borrow().range(key..(key.0, limit))
             .next().map_or(limit, |(&(_, address), _)| address);
         let bytes = end - page;

@@ -5322,6 +5322,23 @@ mod sealed_ram_tests {
     }
 
     #[test]
+    fn header_access_needs_a_single_share_batch_then_streaming_faults_read_ahead() {
+        let (mut r, file, base) = fixture();
+        r.memfd_batch.borrow_mut().0 = Ok(true);
+        let batch = OS_MAPPING_SHARE_PAGES_MAX;
+        let next = base + batch * PAGE;
+        assert!(memfd::materialize_file_fault(&r, 1, base + 12, 6));
+        assert_eq!(r.poll_objects.memory_mut(file.resource).unwrap().resident.get_mut().len(), batch);
+        assert!(alias_pointer(1, next - PAGE, 1).is_some());
+        assert!(alias_pointer(1, next, 1).is_none());
+        assert_eq!(memfd::prepare_read(&r, 1, base, (batch + 1) * PAGE), Ok(true));
+        assert!(alias_pointer(1, next + 127 * PAGE, 1).is_some());
+        assert!(alias_pointer(1, next + 128 * PAGE, 1).is_none());
+        assert_eq!(r.poll_objects.memory_mut(file.resource).unwrap().resident.get_mut().len(), batch + 128);
+        memfd::unmap(&mut r, 1, base, SIZE).unwrap();
+    }
+
+    #[test]
     fn populate_stops_at_existing_aliases_and_uncertain_pages_block_fork() {
         let (mut r, file, base) = fixture();
         r.memfd_batch.borrow_mut().0 = Ok(true);

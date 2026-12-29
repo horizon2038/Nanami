@@ -1904,6 +1904,14 @@ bit mask or unaligned address must still produce EINVAL. Check for
 `FUTEX-WAKE-RACE-PASS` with at least 24 blocked waits and 48 total
 blocked and raced waits.
 
+Build `futex-registers.c` with the same GCC flags on x86-64. With Clang,
+use `-fno-pie` in place of `-no-pie`. A peer retries each wake until it
+releases exactly one waiter. The waiter alternates
+between an absolute deadline and an untimed wait for 256 rounds. It
+checks all six syscall argument registers on return, including after
+a timeout and an immediate `EAGAIN` on a mismatched word. Expect
+`FUTEX-REGISTERS-PASS` on Linux and on Alter/Linux.
+
 Build `receiver-sync.c` with the same compiler options to check filter
 synchronization. Two running peers first issue 128 `getpgrp` or private
 wake calls. The main thread installs a TSYNC filter that rejects those

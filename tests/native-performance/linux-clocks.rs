@@ -277,8 +277,12 @@ thread_local! { static FAKE: RefCell<Fake> = RefCell::new(Fake::default()); }
 pub mod timer {
     use super::*;
     #[derive(Default)]
-    pub struct MonotonicReader;
+    pub struct MonotonicReader { pub native_offset: Option<Word> }
     impl MonotonicReader {
+        pub fn uses_tsc(&self) -> bool { self.native_offset.is_some() }
+        pub fn native_deadline(&mut self, _: Word, end: Word) -> Result<Word, i32> {
+            Ok(end.saturating_add(self.native_offset.unwrap_or(0)))
+        }
         pub fn continuous_tick_hz(&self, port: Word) -> Option<Word> {
             if port == 0 { return None; }
             FAKE.with_borrow(|f| f.continuous_hz)
@@ -1205,6 +1209,24 @@ fn nanosleep_uses_backend_units_and_never_wakes_before_deadline() {
         assert_eq!(runtime.clock_deadline, None);
         FAKE.with(|fake| assert_eq!(fake.borrow().resumed, [1]));
     }
+}
+
+#[test]
+fn translated_alarm_rearms_early_notification_and_expires_at_guest_deadline() {
+    let mut runtime = runtime(1_000_000_000);
+    runtime.clock_reader.native_offset = Some(100);
+    assert_eq!(sleep(&mut runtime, 1, 1_000_000), EmulationAction::Park);
+    assert_eq!(runtime.clock_deadline, Some(1_000_000));
+    runtime.clock_reader.native_offset = Some(101);
+    notify(&mut runtime, 999_999);
+    assert!(runtime.managed[0].sleep_waiting);
+    assert_eq!(runtime.clock_deadline, Some(1_000_000));
+    notify(&mut runtime, 1_000_000);
+    assert_eq!(runtime.clock_deadline, None);
+    FAKE.with_borrow(|fake| {
+        assert_eq!(fake.resumed, [1]);
+        assert_eq!(fake.alarms, [Some(1_000_100), Some(1_000_101)]);
+    });
 }
 
 #[test]

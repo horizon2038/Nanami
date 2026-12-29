@@ -36,6 +36,27 @@
     cmp qword ptr [rip + 38f], -1
     je 24f
 20:
+    mov r8, qword ptr [rip + 49f]
+    test r8, r8
+    jz 51f
+    // Same origin and checked conversion as GuestClock. No CPU state
+    // is shared or updated by this image. On failure use the syscall.
+    lfence
+    rdtsc
+    lfence
+    shl rdx, 32
+    or rax, rdx
+    sub rax, qword ptr [rip + 47f]
+    jc 24f
+    mov ecx, 1000000000
+    mul rcx
+    cmp rdx, r8
+    jae 24f
+    div r8
+    add rax, qword ptr [rip + 48f]
+    jc 24f
+    jmp 50f
+51:
     mov r8, qword ptr [rip + 25f]
     test r8, r8
     jz 24f
@@ -79,6 +100,7 @@
     cmp rdx, rcx
     jae 24f
     div rcx
+50:
     test r11d, r11d
     jz 34f
     // Subtract the exact nanosecond origin before splitting seconds.
@@ -150,6 +172,9 @@
     syscall
     ret
     .balign 8
+47: .quad 0 // TSC reference
+48: .quad 0 // reference in nanoseconds
+49: .quad 0 // TSC Hz, zero for HPET
 38: .quad 0
 39: .quad 0
 25: .quad 0

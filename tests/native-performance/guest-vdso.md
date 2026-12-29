@@ -1,15 +1,13 @@
 # Direct guest clock reads
 
-Alter/Linux can now supply a real, versioned x86_64 vDSO, instead of trapping
-every glibc monotonic-clock call into the supervisor. The hot path has no PID,
-VMA or Frame lookup, guest copyout, heap allocation or IPC. It reads the current
-HPET value and stores the caller's result directly. Kernel and ABI crates are
-unchanged; timer policy and device mappings remain userland responsibilities.
+Alter/Linux supplies a versioned x86_64 vDSO. The hot path has no PID,
+VMA or frame lookup, guest copyout, heap allocation or IPC. Each call
+takes a fresh counter sample and stores the result directly. Clock
+selection and alarm delivery stay in Nanami user space.
 
 ## Source and epoch
 
-Native `MonotonicReader` was already HPET-local; this is not another claim to
-remove native clock RPCs. Its new optional source accessor requires a separate
+The native `MonotonicReader` accessor requires a separate
 `TIMER_COUNTER_SOURCE_HPET64_CONTINUOUS` query (kind2), whose physical address
 and period must exactly match the previously validated native mapping. Query
 results are reader/provider-local; a transport failure is retryable. Merely
@@ -31,6 +29,47 @@ Alpha-query errors do not permanently cache unsupported status. Once device
 alias construction starts, any failure aborts spawn/new exec installation,
 using existing cleanup/reap ownership. It is not silently replayed or treated
 as proof that nothing was mapped.
+
+## Checked TSC on Intel x86_64
+
+An Alter runtime chooses its clock once, before publishing an image. Both
+the supervisor and all its Linux tasks keep that choice through fork and
+exec. HPET is the default when any check below fails.
+
+1. Alpha requires the TSC and invariant-TSC bits. On Intel hardware it
+   uses the crystal and ratio from CPUID leaf 0x15. With a valid ratio
+   and no reported crystal it treats the base frequency from leaf 0x16
+   as a candidate. A KVM guest requires the hypervisor's explicit virtual
+   rate in leaf 0x40000010. The host processor's model gives no guest
+   rate. See [Linux TSC calibration](https://github.com/torvalds/linux/blob/master/arch/x86/kernel/tsc.c)
+   and [QEMU KVM CPUID configuration](https://github.com/qemu/qemu/blob/v11.0.0/target/i386/kvm/kvm.c).
+2. All online processors must agree on that rate. During VM worker
+   startup the primary checks 128 ordered TSC round trips per worker.
+   Each worker sample must be strictly between two primary samples.
+   At least 32 must have a bracket no wider than 2 µs. A finite spin
+   budget bounds both sides. Missing workers disable this optimization.
+   These checks detect observed skew at boot. They cannot compensate
+   for later clock changes, suspend, hardware resets or VM migration.
+3. Alter still requires a validated continuous HPET. It compares two
+   groups of 16 readings, about 25 ms apart. Each reference uses the
+   narrowest pair of fenced TSC reads around one HPET query, up to 50 µs
+   wide. The elapsed times must agree within 500 ppm plus the bracket
+   uncertainty and two HPET ticks. The rate always comes from CPUID.
+4. The final midpoint, its HPET nanoseconds and the rate go into the
+   immutable vDSO parameters. The glibc and syscall paths both compute
+   `origin_ns + floor((cycles - reference) * 1_000_000_000 / hz)` with
+   a full-width intermediate. Underflow or overflow transfers control
+   to the syscall path. The supervisor rejects invalid conversions.
+
+Linux deadlines use this same timebase. The alarm service keeps its own
+hardware epoch. Alter converts the remaining interval at each replacement
+and checks guest time again on every notification. An early or stale wake
+can only rearm an unexpired deadline. It cannot complete a sleep early.
+
+For a local, non-migrating KVM run use `--cpu host,+invtsc` on a host with
+a stable invariant counter. An explicit `--cpu host` can hide the invariant
+bit and clock rate. Rebuild with `NANAMI_GUEST_TSC=0` for an HPET-only
+comparison, leaving vDSO support enabled.
 
 ## Guest image and lifetime
 
@@ -56,8 +95,8 @@ API from `a93d971`, never as RAM/COW or an ordinary RW temporary mapping.
 Normal VMA tracking includes the image and source. Shared-object retirement
 splits at the known source-page boundary before issuing effects.
 
-The machine code uses caller-saved integer registers only. On x86_64 it
-takes two aligned 64-bit counter samples. A coherent advancing pair
+The machine code uses caller-saved integer registers only. The HPET
+path takes two aligned 64-bit counter samples. A coherent advancing pair
 establishes that the continuous counter ran during the call. This path
 uses the width and period validated at installation and needs just the
 two MMIO loads. Equal samples also require a live check of the width,
@@ -128,7 +167,9 @@ not a replacement libc or a standard package. It verifies `getauxval(33)`,
 clock comparisons and invalid-ID fallback, fork, parent alias removal/cap retirement, child
 survival and new exec. A copied private code image and mock register RAM test
 disabled/narrow/period-mismatch/overflow/null-source fallback without ever
-changing real HPET registers. The `wall` argument runs just the three wall
+changing real HPET registers. The probe also exercises TSC underflow
+and overflow in the copy, then reports the live TSC rate (zero for HPET).
+The `wall` argument runs just the three wall
 time checks.
 
 On x86_64, pass `bench` to the same dynamically linked executable on

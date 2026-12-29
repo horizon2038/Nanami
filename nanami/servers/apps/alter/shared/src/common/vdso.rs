@@ -22,7 +22,7 @@ pub fn install(runtime: &mut Runtime, pid: Word, personality: OsPersonality) -> 
     let Ok((_, hz)) = runtime.clock_reader.sample(runtime.timer_port) else { return Ok(0); };
     // The image also publishes the backend's nanosecond clock_getres ABI.
     if hz != 1_000_000_000 { return Ok(0); }
-    let Some(source) = runtime.clock_reader.continuous_hpet_source() else { return Ok(0); };
+    let Some((source, tsc)) = runtime.clock_reader.vdso_clock(runtime.timer_port) else { return Ok(0); };
     let supported = match runtime.vdso_supported {
         Some(supported) => supported,
         None => {
@@ -44,7 +44,7 @@ pub fn install(runtime: &mut Runtime, pid: Word, personality: OsPersonality) -> 
     let anchor = if runtime.monotonic_tick_hz == hz {
         runtime.realtime_anchor
     } else { None };
-    if !image::build(&mut page, (DEVICE + source.offset) as u64, source.period_fs, anchor) {
+    if !image::build(&mut page, (DEVICE + source.offset) as u64, source.period_fs, anchor, tsc) {
         return Err(RequestError::Protocol);
     }
     // Any failure after starting installation belongs to spawn/exec rollback.

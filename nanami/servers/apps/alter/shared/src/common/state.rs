@@ -1,3 +1,5 @@
+#[path = "state/guest_clock.rs"]
+mod guest_clock;
 #[path = "state/clients.rs"]
 mod clients;
 #[path = "state/cpu_time.rs"]
@@ -631,7 +633,7 @@ pub struct Runtime {
     pub terminal_shm_size: Word,
     pub terminal_input_notification_id: Word,
     pub timer_port: Word,
-    pub clock_reader: nanami_client::timer::MonotonicReader,
+    pub clock_reader: guest_clock::GuestClock,
     cpu_accounting: cpu_time::Accounting,
     pub vdso_supported: Option<bool>,
     pub mapping_share_pages_supported: core::cell::Cell<Option<bool>>,
@@ -771,7 +773,7 @@ impl Runtime {
             terminal_shm_size,
             terminal_input_notification_id: 0,
             timer_port: 0,
-            clock_reader: nanami_client::timer::MonotonicReader::new(),
+            clock_reader: guest_clock::GuestClock::new(),
             cpu_accounting: cpu_time::Accounting::new(),
             vdso_supported: None,
             mapping_share_pages_supported: core::cell::Cell::new(None),

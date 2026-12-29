@@ -1,6 +1,9 @@
 //! Small relocation-free ELF64 DSO. All offsets are checked by parser tests.
 pub const PAGE: usize = 4096;
 pub const CODE: usize = 640;
+// Clock constants at the end of clock-x86_64.S, outside the symbols.
+#[cfg(target_arch = "x86_64")]
+const PARAMETERS: usize = 7 * 8;
 const DYNAMIC: usize = 176;
 const SYMBOLS: usize = 336;
 const SYMBOL_COUNT: usize = 5; // STN_UNDEF and four public functions
@@ -31,14 +34,15 @@ fn instructions() -> (&'static [u8], usize, usize, usize) {
     }
 }
 
-pub fn build(page: &mut [u8; PAGE], counter: u64, period: u64, anchor: Option<(usize, usize)>) -> bool {
+pub fn build(page: &mut [u8; PAGE], counter: u64, period: u64, anchor: Option<(usize, usize)>,
+    tsc: Option<[u64; 3]>) -> bool {
     #[cfg(not(target_arch = "x86_64"))]
-    { let _ = (page, counter, period, anchor); false }
+    { let _ = (page, counter, period, anchor, tsc); false }
     #[cfg(target_arch = "x86_64")]
     {
         let (code, time, timeval, resolution) = instructions();
-        if code.len() < 32 || CODE + code.len() > 2048 || STRINGS + NAMES.len() > CODE
-            || period == 0 || period > 100_000_000 {
+        if code.len() < PARAMETERS || CODE + code.len() > 2048 || STRINGS + NAMES.len() > CODE
+            || period == 0 || period > 100_000_000 || tsc.is_some_and(|[_, _, hz]| hz == 0) {
             return false;
         }
         page.fill(0);
@@ -66,7 +70,7 @@ pub fn build(page: &mut [u8; PAGE], counter: u64, period: u64, anchor: Option<(u
         // The first three entries share the counter reader and fallback tail.
         for (index, (name, start, stop)) in [
             (1, 0, time), (48, time, timeval), (60, timeval, resolution),
-            (80, resolution, code.len() - 32),
+            (80, resolution, code.len() - PARAMETERS),
         ].into_iter().enumerate() {
             let at = SYMBOLS + 24 * (index + 1);
             u32_at(page, at, name);
@@ -86,6 +90,11 @@ pub fn build(page: &mut [u8; PAGE], counter: u64, period: u64, anchor: Option<(u
         u32_at(page, DEFINITION + 12, 20); u32_at(page, DEFINITION + 20, version);
         page[STRINGS..STRINGS + NAMES.len()].copy_from_slice(NAMES);
         page[CODE..CODE + code.len()].copy_from_slice(code);
+        if let Some(values) = tsc {
+            for (i, word) in values.into_iter().enumerate() {
+                u64_at(page, CODE + code.len() - PARAMETERS + i * 8, word);
+            }
+        }
         let (epoch, origin) = anchor.unwrap_or((usize::MAX, 0));
         u64_at(page, CODE + code.len() - 32, epoch as u64);
         u64_at(page, CODE + code.len() - 24, origin as u64);

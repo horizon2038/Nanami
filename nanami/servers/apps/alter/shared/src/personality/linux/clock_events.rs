@@ -54,10 +54,14 @@ pub(super) fn arm_clock_timer(runtime: &mut Runtime) -> Result<(), i32> {
         .chain(super::futex::next_deadline(runtime))
         .min();
     if runtime.clock_deadline != deadline {
+        let native = deadline
+            .map(|end| runtime.clock_reader.native_deadline(runtime.timer_port, end))
+            .transpose()
+            .map_err(map_request_error)?;
         nanami_client::timer::timer_service_set_alarm_ticks(
             runtime.timer_port,
             nanami_runtime::PROCESS_SLOT_NOTIFICATION,
-            deadline,
+            native,
         )
         .map_err(map_request_error)?;
         runtime.clock_deadline = deadline;
@@ -84,9 +88,11 @@ pub fn handle_timer_notification(runtime: &mut Runtime, identifier: Word) {
         return;
     }
     // A queued notification can outlive replacement/cancellation of its alarm.
-    if runtime
-        .clock_deadline
-        .is_some_and(|deadline| deadline <= runtime.monotonic_ticks)
+    // A translated one-shot may arrive before the guest deadline if
+    // the clocks drift. Recheck all due work and rearm the remainder,
+    // even if this was a stale notification for a replaced alarm.
+    if runtime.clock_reader.uses_tsc()
+        || runtime.clock_deadline.is_some_and(|deadline| deadline <= runtime.monotonic_ticks)
     {
         runtime.clock_deadline = None;
     }

@@ -1,0 +1,195 @@
+//! Exercise the real per-runtime choice of Linux timebase with controlled
+//! hardware and TSC observations. A tick here represents two nanoseconds.
+#![cfg(target_arch = "x86_64")]
+extern crate self as nanami_client;
+extern crate self as nanami_runtime;
+type Word = usize;
+pub use nanami_uapi::RequestError;
+
+#[path = "../../nanami/servers/apps/alter/shared/src/common/state/guest_clock.rs"]
+mod guest_clock;
+use guest_clock::GuestClock;
+
+const PORT: usize = 42;
+const RATE: u64 = 500_000_000;
+const NS: usize = 1_000_000_000;
+struct Fake {
+    ns: usize,
+    step: usize,
+    offset: usize,
+    candidate: Option<u64>,
+    continuous: bool,
+    hpet_reads: usize,
+    queries: usize,
+    lost: bool,
+}
+impl Default for Fake {
+    fn default() -> Self {
+        Self {
+            ns: 12 * NS,
+            step: 2000,
+            offset: NS,
+            candidate: Some(RATE),
+            continuous: true,
+            hpet_reads: 0,
+            queries: 0,
+            lost: false,
+        }
+    }
+}
+thread_local! { static F: std::cell::RefCell<Fake> = Default::default(); }
+pub fn request_nanami_info_tsc_hz() -> Result<Option<u64>, RequestError> {
+    F.with_borrow_mut(|f| {
+        f.queries += 1;
+        Ok(f.candidate)
+    })
+}
+
+mod diagnostics {
+    pub fn local_stamp() -> Option<u64> {
+        super::F.with_borrow_mut(|f| {
+            f.ns += f.step;
+            Some(f.ns as u64 / 2)
+        })
+    }
+}
+
+mod timer {
+    use super::*;
+    pub struct HpetSource;
+    pub struct MonotonicReader;
+    impl MonotonicReader {
+        pub const fn new() -> Self {
+            Self
+        }
+        pub fn continuous_tick_hz(&self, port: Word) -> Option<Word> {
+            assert_eq!(port, PORT);
+            F.with_borrow(|f| f.continuous.then_some(NS))
+        }
+        pub fn continuous_hpet_source(&mut self) -> Option<HpetSource> {
+            F.with_borrow(|f| f.continuous.then_some(HpetSource))
+        }
+        pub fn sample_query(&mut self, port: Word) -> Result<(Word, Word), RequestError> {
+            self.sample(port)
+        }
+        pub fn sample(&mut self, port: Word) -> Result<(Word, Word), RequestError> {
+            assert_eq!(port, PORT);
+            F.with_borrow_mut(|f| {
+                f.hpet_reads += 1;
+                f.ns += f.step;
+                if f.lost {
+                    f.continuous = false;
+                }
+                Ok((f.ns + f.offset, NS))
+            })
+        }
+    }
+}
+
+fn opted_out() -> bool {
+    option_env!("NANAMI_GUEST_TSC") == Some("0")
+        || option_env!("NANAMI_ALTER_LOCAL_CLOCK").is_some_and(|v| v != "1")
+}
+
+#[test]
+fn one_conversion_survives_exec_and_serves_queries_and_deadlines() {
+    if opted_out() {
+        let mut reader = GuestClock::new();
+        assert!(reader.vdso_clock(PORT).unwrap().1.is_none());
+        assert!(!reader.uses_tsc());
+        F.with_borrow(|f| assert_eq!((f.queries, f.hpet_reads), (0, 0)));
+        return;
+    }
+    let mut reader = GuestClock::new();
+    let before = reader.sample(PORT).unwrap().0;
+    let (_, Some([cycles, origin, hz])) = reader.vdso_clock(PORT).unwrap() else {
+        panic!()
+    };
+    assert_eq!(hz, RATE);
+    assert!(reader.uses_tsc());
+    assert!(origin as usize > before);
+    let reads = F.with_borrow(|f| f.hpet_reads);
+    F.with_borrow_mut(|f| {
+        f.ns += 600 * NS;
+        f.offset += 19_000_000;
+        f.candidate = None;
+    });
+    assert_eq!(
+        reader.vdso_clock(PORT).unwrap().1,
+        Some([cycles, origin, hz])
+    );
+    assert_eq!(reader.continuous_tick_hz(PORT), Some(NS));
+    let query = reader.sample_query(PORT).unwrap();
+    F.with_borrow(|f| {
+        assert_eq!(f.queries, 1);
+        assert_eq!(f.hpet_reads, reads);
+        assert_eq!(query, (f.ns + NS, NS));
+        assert_eq!(query.0 as u64, origin + 2 * (f.ns as u64 / 2 - cycles));
+    });
+    let target = query.0 + 1_500_000;
+    assert_eq!(
+        reader.native_deadline(PORT, target),
+        Ok(target + 19_000_000 + 2000)
+    );
+    let past = reader.native_deadline(PORT, 0).unwrap();
+    F.with_borrow(|f| assert_eq!(past, f.ns + f.offset));
+    assert_eq!(reader.native_deadline(PORT, Word::MAX), Ok(Word::MAX));
+    assert!(reader.sample(999).is_err());
+    F.with_borrow_mut(|f| f.ns = 0);
+    assert_eq!(reader.sample(PORT), Err(RequestError::Protocol));
+}
+
+#[test]
+fn no_continuous_source_does_not_start_discovery() {
+    let mut reader = GuestClock::new();
+    F.with_borrow_mut(|f| f.continuous = false);
+    assert!(reader.vdso_clock(PORT).is_none());
+    F.with_borrow(|f| assert_eq!((f.queries, f.hpet_reads), (0, 0)));
+}
+
+#[test]
+fn failed_or_unreliable_check_cannot_switch_published_hpet_images_later() {
+    if opted_out() {
+        return;
+    }
+    for (step, candidate) in [
+        (0, Some(RATE)),
+        (2000, None),
+        (2000, Some(2 * RATE)),
+        (2000, Some(RATE + RATE / 50)),
+        (30_000, Some(RATE)),
+    ] {
+        F.with_borrow_mut(|f| {
+            *f = Fake {
+                step,
+                candidate,
+                ..Fake::default()
+            }
+        });
+        let mut reader = GuestClock::new();
+        assert_eq!(reader.vdso_clock(PORT).unwrap().1, None);
+        assert!(!reader.uses_tsc());
+        F.with_borrow_mut(|f| {
+            f.candidate = Some(RATE);
+            f.step = 2000;
+        });
+        assert_eq!(reader.vdso_clock(PORT).unwrap().1, None);
+        assert_eq!(reader.native_deadline(PORT, 7), Ok(7));
+        let now = reader.sample_query(PORT).unwrap();
+        F.with_borrow(|f| {
+            assert_eq!(f.queries, 1);
+            assert_eq!(now, (f.ns + f.offset, NS));
+        });
+    }
+}
+
+#[test]
+fn lost_counter_during_calibration_never_publishes_a_stale_device_mapping() {
+    if opted_out() {
+        return;
+    }
+    F.with_borrow_mut(|f| f.lost = true);
+    let mut reader = GuestClock::new();
+    assert!(reader.vdso_clock(PORT).is_none());
+    assert!(!reader.uses_tsc());
+}

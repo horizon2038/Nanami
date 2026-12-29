@@ -655,6 +655,10 @@ name = "native-clock"
 path = "native-clock.rs"
 
 [[test]]
+name = "guest-clock"
+path = "guest-clock.rs"
+
+[[test]]
 name = "vdso-image"
 path = "vdso-image.rs"
 

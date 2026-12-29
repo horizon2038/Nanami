@@ -15,7 +15,9 @@ struct Source { page: usize, offset: usize, period_fs: u64 }
 struct Clock { hz: usize, source: Option<Source> }
 impl Clock {
     fn sample(&mut self, _: usize) -> Result<(usize, usize), RequestError> { Ok((0,self.hz)) }
-    fn continuous_hpet_source(&mut self) -> Option<Source> { self.source }
+    fn vdso_clock(&mut self, _: usize) -> Option<(Source, Option<[u64; 3]>)> {
+        self.source.map(|s| (s, None))
+    }
 }
 mod state {
     #[derive(Clone, Copy, PartialEq)]

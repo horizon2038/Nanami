@@ -126,8 +126,9 @@ static int clock_latency(int (*direct)(int, struct timespec *)) {
 }
 #endif
 
-/* The HPET pointer and period are the final two words of .text. Several
- * public entry points share that section, each with its own symbol size. */
+/* .text ends with TSC reference, reference ns, Hz, RTC epoch, origin,
+ * HPET pointer and period. Return the last pair, also used by HPET-only
+ * images. Several public entry points share this section. */
 static word *clock_info(unsigned char *elf, void *function) {
     word sections = *(word *)(elf + 40);
     unsigned count = *(unsigned short *)(elf + 60);
@@ -136,7 +137,7 @@ static word *clock_info(unsigned char *elf, void *function) {
         word *entry = (void *)(elf + sections + i * 64);
         if (!(entry[1] & 4)) { continue; }
         word offset = entry[3], size = entry[4];
-        if (offset > 4096 || size < 32 || size > 4096 - offset
+        if (offset > 4096 || size < 56 || size > 4096 - offset
             || (word)function - (word)elf - offset >= size - 16) { return 0; }
         return (void *)(elf + offset + size - 16);
     }
@@ -190,8 +191,11 @@ static int fallback_cases(unsigned char *elf, void *function, word *original_inf
     word *info = (void *)(memory + ((word)original_info - (word)elf));
     word *registers = (void *)(memory + 4096);
     int (*copy)(int, struct timespec *) = (void *)(memory + (word)function - (word)elf);
-    for (int variant = 0; variant < 6; ++variant) {
+    for (int variant = 0; variant < 8; ++variant) {
         if (syscall(10, memory, 4096UL, 3UL)) { return 31; }
+        /* Exercise both readers in the private image even if the live
+         * vDSO selected the other one. Never change its constants. */
+        info[-3] = 0;
         info[0] = (word)registers;
         info[1] = 10000000;
         registers[0] = (info[1] << 32) | 0x2000;
@@ -206,6 +210,11 @@ static int fallback_cases(unsigned char *elf, void *function, word *original_inf
             registers[0xf0 / 8] = (word)-1;
         }
         if (variant == 5) { info[0] = 0; }
+        if (variant >= 6) {
+            info[-5] = variant == 6 ? (word)-1 : 0;
+            info[-4] = (word)-1;
+            info[-3] = 1000000000;
+        }
         if (syscall(10, memory, 4096UL, 5UL)) { return 32; }
         struct timespec value;
         word before = stamp();
@@ -217,6 +226,7 @@ static int fallback_cases(unsigned char *elf, void *function, word *original_inf
     }
     if (syscall(11, memory, 8192UL)) { return 36; }
     printf("VDSO-FALLBACK-PASS disabled/narrow/period/overflow/null-source\n");
+    printf("VDSO-TSC-PASS underflow/overflow hz=%lu\n", original_info[-3]);
     return 0;
 }
 static word nanos(struct timespec value) { return (word)value.sec * 1000000000 + (word)value.nsec; }

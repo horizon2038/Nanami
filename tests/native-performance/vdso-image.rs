@@ -10,7 +10,7 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 { u64::from_le_bytes(bytes[at..at+8].t
 #[test]
 fn elf_has_a_prelinked_rx_load_dynamic_versioned_symbol_and_no_tls_or_relocations() {
     let mut page = [0xa5; image::PAGE];
-    assert!(image::build(&mut page, 0x8000, 10_000_000, None));
+    assert!(image::build(&mut page, 0x8000, 10_000_000, None, None));
     assert_eq!(&page[..7], b"\x7fELF\x02\x01\x01");
     assert_eq!((u16_at(&page,16),u16_at(&page,18)),(3,62));
     assert_eq!((u16_at(&page,52),u16_at(&page,54),u16_at(&page,56)),(64,56,2));
@@ -88,7 +88,7 @@ fn executable_fast_path_matches_wide_femtosecond_oracle_and_never_writes_mmio() 
     let mut page=[0u8;4096];
     for period in [1, 9_999_999, 10_000_000, 100_000_000] {
         registers[0]=(period<<32)|0x2000;registers[2]=1;
-        assert!(image::build(&mut page,registers.as_ptr() as u64,period,None));
+        assert!(image::build(&mut page,registers.as_ptr() as u64,period,None,None));
         let flags=if cfg!(target_os="macos") {0x1002} else {0x22};
         let memory=unsafe {mmap(core::ptr::null_mut(),4096,3,flags,-1,0)};
         assert_ne!(memory as usize,usize::MAX);
@@ -168,7 +168,7 @@ fn check_split_counter(registers: &mut [u64; 512], call: unsafe extern "C" fn(i3
 #[test]
 fn unsupported_architecture_does_not_publish_an_x86_image_or_modify_the_buffer() {
     let mut page=[0xa5;image::PAGE];
-    assert!(!image::build(&mut page,0x8000,10_000_000,None));
+    assert!(!image::build(&mut page,0x8000,10_000_000,None,None));
     assert_eq!(page,[0xa5;image::PAGE]);
 }
 
@@ -187,7 +187,7 @@ fn wall_clock_exports_share_the_origin_and_fall_back_on_unavailable_samples() {
     let origin = 100_000_007;
     for anchor in [Some((1_545_000_000, origin)), None] {
         let mut page = [0; 4096];
-        assert!(image::build(&mut page, regs.as_ptr() as u64, period, anchor));
+        assert!(image::build(&mut page, regs.as_ptr() as u64, period, anchor, None));
         let section = u64_at(&page, 40) as usize + 2 * 64;
         let symbols = u64_at(&page, section + 24) as usize;
         let entry = |index: usize| u64_at(&page, symbols + 24 * index + 8) as usize;
@@ -242,5 +242,73 @@ fn wall_clock_exports_share_the_origin_and_fall_back_on_unavailable_samples() {
             }
             assert_eq!(munmap(p, 4096), 0);
         }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn executable_tsc_path_uses_the_shared_epoch_and_checked_wide_division() {
+    unsafe extern "C" {
+        fn mmap(address: *mut u8, size: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+        fn mprotect(address: *mut u8, size: usize, prot: i32) -> i32;
+        fn munmap(address: *mut u8, size: usize) -> i32;
+        fn clock_gettime(clock: i32, result: *mut u64) -> i32;
+    }
+    fn stamp() -> u64 {
+        unsafe {
+            core::arch::x86_64::_mm_lfence();
+            let t = core::arch::x86_64::_rdtsc();
+            core::arch::x86_64::_mm_lfence();
+            t
+        }
+    }
+    let mut page = [0; image::PAGE];
+    assert!(!image::build(&mut page, 0, 10_000_000, None, Some([0; 3])));
+    let (epoch, origin) = (1_700_000_000, 12_345_678_900);
+    let base = 3_000_000_000_123u64;
+    let reference = stamp();
+    let hz = 2_113_333_333u64;
+    // A null device guarantees that accidentally entering the HPET path
+    // will take the syscall path rather than reading the expected values.
+    assert!(image::build(&mut page, 0, 10_000_000, Some((epoch, origin)),
+        Some([reference, base, hz])));
+    let scale = |delta: u64| base as u128 + delta as u128 * 1_000_000_000 / hz as u128;
+    let read = |ts: [u64; 2]| ts[0] as u128 * 1_000_000_000 + ts[1] as u128;
+    unsafe {
+        let p = mmap(core::ptr::null_mut(), 4096, 3, 0x22, -1, 0);
+        assert_ne!(p as usize, usize::MAX);
+        core::ptr::copy_nonoverlapping(page.as_ptr(), p, 4096);
+        assert_eq!(mprotect(p, 4096, 5), 0);
+        let clock: extern "C" fn(i32, &mut [u64; 2], u64) -> i32 =
+            core::mem::transmute(p.add(image::CODE));
+        let mut ts = [0; 2];
+        let before = stamp();
+        assert_eq!(clock(1, &mut ts, 0), 0);
+        let after = stamp();
+        assert!((scale(before - reference)..=scale(after - reference)).contains(&read(ts)));
+        // Replace only LFENCE/RDTSC/LFENCE with the supplied third
+        // argument split into EDX:EAX. Keep the entire conversion intact.
+        assert_eq!(mprotect(p, 4096, 3), 0);
+        let load = [0x0f,0xae,0xe8,0x0f,0x31,0x0f,0xae,0xe8];
+        let at = page.windows(load.len()).position(|w| w == load).unwrap();
+        let supplied = [0x89u8,0xd0,0x48,0xc1,0xea,0x20,0x90,0x90];
+        core::ptr::copy_nonoverlapping(supplied.as_ptr(), p.add(at), load.len());
+        assert_eq!(mprotect(p, 4096, 5), 0);
+        for delta in [0, 1, hz - 1, hz, 8 * 3600 * hz, 28_000_000_000_001] {
+            for id in [0,1,4,5,6,7,8,9] {
+                assert_eq!(clock(id, &mut ts, reference + delta), 0);
+                let expected = if matches!(id, 0 | 5 | 8) {
+                    epoch as u128 * 1_000_000_000 + scale(delta) - origin as u128
+                } else { scale(delta) };
+                assert_eq!(read(ts), expected);
+                assert!(ts[1] < 1_000_000_000);
+            }
+        }
+        let (mut low, mut high) = ([0;2], [0;2]);
+        assert_eq!(clock_gettime(1, low.as_mut_ptr()), 0);
+        assert_eq!(clock(1, &mut ts, reference - 1), 0);
+        assert_eq!(clock_gettime(1, high.as_mut_ptr()), 0);
+        assert!((low..=high).contains(&ts));
+        assert_eq!(munmap(p, 4096), 0);
     }
 }

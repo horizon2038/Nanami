@@ -7,9 +7,7 @@ pub const SLOT_RTC_SERVICE: Word = 25;
 pub const SLOT_EXEC_SERVICE: Word = 26;
 pub const SLOT_VFS_SERVICE: Word = 27;
 pub const SLOT_RENDER_NOTIFICATION: Word = 28;
-// Slots 29..=31 belong to Vulkan composition. This notification is
-// private to the compositor's sequential scanout alarms.
-pub const SLOT_SCANOUT_NOTIFICATION: Word = 32;
+// Slots 29..=31 belong to Vulkan composition.
 pub const SLOT_SERVICE_PORT: Word = 20;
 pub const SLOT_NOTIFICATION: Word = 21;
 pub const SLOT_WINDOW_INPUT_NOTIFICATION_BASE: Word = 40;

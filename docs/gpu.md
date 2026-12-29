@@ -108,8 +108,12 @@ When a verified local renderer shares the service and a measured period
 is available, Intel also offers QUEUED_SCANOUT (bit 8). QUEUE_SCANOUT
 (0x5021) accepts the same arguments as SCANOUT. It returns a reservation
 and an advisory delay in milliseconds. Keep both allocations immutable.
-The compositor can park outside the service, allowing other producers
-to submit work. WAIT_SCANOUT (0x5022) takes the image ID and reservation.
+After establishing the first display lease Honoka can return to its
+event loop to process input, move the independent cursor, answer window
+requests and collect damage while other GPU clients submit work. Its
+panel and optional fbdev alarm also track the pending flip. A timer
+failure makes Honoka finish the pending request synchronously.
+WAIT_SCANOUT (0x5022) takes the image ID and reservation.
 It returns the two regular SCANOUT points only after a confirmed latch.
 The service permits one outstanding primary flip. Closing an image that
 could be on screen first resolves the pending flip. A failed latch
@@ -180,10 +184,11 @@ the last vblank, rounding down to whole milliseconds. If timing is missing
 or inconsistent, or the surface is still pending, the driver checks again
 at 1-ms intervals. Total requested sleep stays bounded at 200 ms. See the
 [register model measurements](gpu-linux-kvm.md#intel-plane-flip-waits).
-For queued flips, Honoka sleeps once on its own private Notification.
-An early wake still requires a successful WAIT_SCANOUT. A failed alarm
-retires that notification and later frames use synchronous SCANOUT.
-The latch profile covers the whole interval including the client sleep.
+For queued flips, the delay rounds up to the next whole millisecond.
+Honoka checks the deadline on each timer wake, including any early
+panel or fbdev notification. It requests proof of the latch before
+rendering again. The latch profile includes the time spent servicing
+other events. Honoka's own present time ends when the request returns.
 The driver sleep profile counts only waits inside the display service.
 Intel driver waits use a Notification reserved exclusively for sequential sleeps.
 Each successful sleep needs one timer reservation RPC and a Notification wait,

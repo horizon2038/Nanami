@@ -29,7 +29,19 @@ pub fn run(
             }
         }
         if let Some(clock) = clock.as_mut() {
-            let _ = clock.update_visibility(compositor.has_visible_polled_fbdev());
+            let delay = compositor.scanout_delay();
+            if clock.update(compositor.has_visible_polled_fbdev(), delay).is_err()
+                && delay.is_some()
+            {
+                // Do not wait for a wake that may never come. Reply before
+                // falling back to the driver's bounded synchronous wait.
+                if let Some((status, first, second)) = pending_reply.take() {
+                    ipc::service_reply(service, status, first, second)
+                        .map_err(|e| log_error("[honoka] reply failed: ", e))?;
+                }
+                compositor.retire_scanout();
+                continue;
+            }
         }
 
         let event = if let Some((status, first, second)) = pending_reply.take() {
@@ -47,7 +59,8 @@ pub fn run(
                     compositor.note_request();
                 }
                 pending_reply = Some(reply);
-                if compositor.has_pending_render() {
+                let waiting = compositor.scanout_delay().is_some();
+                if compositor.has_pending_render() || waiting {
                     requests += 1;
                     if requests == MAX_REQUESTS_PER_RENDER {
                         // A continuous caller stream must not starve input or painting.
@@ -62,7 +75,7 @@ pub fn run(
                         }
                         render_notification_event(identifier, rtc_port, input_queue, compositor, clock.as_mut());
                         requests = 0;
-                    } else if !render_queued {
+                    } else if !waiting && !render_queued {
                         // Coalesce dirty RPCs behind their replies. When no sender is
                         // queued, Reply-Receive consumes this wake without blocking.
                         ipc::notification_notify(render_notification)

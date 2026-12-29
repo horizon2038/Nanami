@@ -4,15 +4,14 @@ use super::{gpu, Framebuffer, Rect};
 use core::sync::atomic::{fence, Ordering};
 use nanami_runtime::{RequestError, Word};
 
-type Park = fn(Word) -> Result<(), RequestError>;
-
 pub(super) struct Front {
     pub(super) surface: gpu::Surface,
     image: gpu::display::Image,
     point: u64,
     damage: [gpu::Rect; gpu::display::MAX_DAMAGE],
     count: usize,
-    park: Option<Park>,
+    queued: bool,
+    pending: Option<gpu::display::QueuedScanout>,
 }
 
 impl Front {
@@ -34,7 +33,8 @@ impl Front {
             surface,
             image,
             point: 0,
-            park: None,
+            queued: false,
+            pending: None,
             damage: [gpu::Rect::default(); gpu::display::MAX_DAMAGE],
             count: 0,
         })
@@ -82,15 +82,27 @@ impl Front {
 }
 
 impl Framebuffer {
-    pub(crate) fn configure_scanout_wait(
-        &mut self, setup: impl FnOnce() -> Result<Park, RequestError>,
-    ) -> Result<(), RequestError> {
+    pub(crate) fn supports_queued_scanout(&self) -> bool {
+        self.direct.as_ref().is_some_and(|front| {
+            front.image.features & gpu::display::QUEUED_SCANOUT != 0
+        })
+    }
+
+    pub(crate) fn enable_queued_scanout(&mut self) {
         if let Some(front) = &mut self.direct {
-            if front.image.features & gpu::display::QUEUED_SCANOUT != 0 {
-                front.park = Some(setup()?);
-            }
+            front.queued = front.image.features & gpu::display::QUEUED_SCANOUT != 0;
         }
-        Ok(())
+    }
+
+    pub(crate) fn scanout_delay(&self) -> Option<Word> {
+        Some(self.direct.as_ref()?.pending.as_ref()?.delay_ms())
+    }
+
+    pub(crate) fn retire_scanout(&mut self) -> Result<(), RequestError> {
+        let Some(flip) = self.direct.as_mut().and_then(|front| front.pending.take()) else {
+            return Ok(());
+        };
+        self.finish_scanout(flip.wait())
     }
 
     // Called only for a fresh screen before composition. Keep the
@@ -125,7 +137,7 @@ impl Framebuffer {
     // frame's changes that won't be painted over. Never write the front.
     pub(crate) fn prepare_scanout(&self, repaint: &[Rect]) {
         let Some(front) = &self.direct else { return };
-        if self.gpu_failed.get() {
+        if !self.writable() {
             return;
         }
         let stride = self.screen.stride_bytes;
@@ -159,7 +171,7 @@ impl Framebuffer {
         if self.direct.is_none() {
             return self.present(rects);
         }
-        if self.gpu_failed.get() {
+        if !self.writable() {
             return Err(RequestError::Transport);
         }
         if rects.len() > self.present_batch_size() {
@@ -175,22 +187,36 @@ impl Framebuffer {
             return Ok(());
         }
         let front = self.direct.as_mut().ok_or(RequestError::Protocol)?;
-        let image = self.image.as_mut().ok_or(RequestError::Protocol)?;
-        let surface = self.gpu.as_mut().ok_or(RequestError::Protocol)?;
+        let image = self.image.as_ref().ok_or(RequestError::Protocol)?;
         fence(Ordering::Release);
         let (writes, write_count) = front.writes(&damage[..count], image.max_damage());
         let writes = &writes[..write_count];
-        let submitted = if let Some(park) = front.park {
-            image.scanout_with_wait(writes, |ms| {
-                if park(ms).is_err() {
-                    // The alarm might still arrive. Never reuse its slot.
-                    // The driver will finish this flip synchronously.
-                    front.park = None;
+        // Keep the damage with the pending point. Both images are immutable
+        // until the driver acknowledges it. New damage stays on the live list.
+        front.damage = damage;
+        front.count = count;
+        let submitted = if front.queued && front.point != 0 {
+            match image.queue_scanout(writes) {
+                Ok(flip) if flip.delay_ms() != 0 => {
+                    front.pending = Some(flip);
+                    return Ok(());
                 }
-            })
+                Ok(flip) => flip.wait(),
+                Err(error) => Err(error),
+            }
         } else {
+            // Establish the display lease and cursor before the event loop.
             image.scanout_writes(writes)
         };
+        self.finish_scanout(submitted)
+    }
+
+    fn finish_scanout(
+        &mut self, submitted: Result<gpu::display::PresentResult, RequestError>,
+    ) -> Result<(), RequestError> {
+        let front = self.direct.as_mut().ok_or(RequestError::Protocol)?;
+        let image = self.image.as_mut().ok_or(RequestError::Protocol)?;
+        let surface = self.gpu.as_mut().ok_or(RequestError::Protocol)?;
         let result = match submitted {
             Ok(result) if result.released == front.point => result,
             other => {
@@ -209,8 +235,6 @@ impl Framebuffer {
             nanami_runtime::println!("[honoka] first direct scanout latched point={}", result.presented);
         }
         front.point = result.presented;
-        front.damage = damage;
-        front.count = count;
         if first {
             if let Some(refresh) = option_env!("NANAMI_HONOKA_REFRESH_MILLIHZ")
                 .and_then(|s| s.parse::<u32>().ok()).filter(|&v| v != 0)
@@ -232,7 +256,7 @@ impl Framebuffer {
         use gpu::display::{mode, ATOMIC_COMMIT, MODESET};
         let image = self.image.as_ref().ok_or(RequestError::Unsupported)?;
         let port = self.gpu.as_ref().ok_or(RequestError::Unsupported)?.port;
-        if self.gpu_failed.get() || refresh == 0
+        if !self.writable() || refresh == 0
             || image.features & (MODESET | ATOMIC_COMMIT) != (MODESET | ATOMIC_COMMIT)
             || self.direct.as_ref().is_none_or(|front| front.point == 0)
         {

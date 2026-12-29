@@ -3275,8 +3275,10 @@ With display and RCS in the same Intel process, any sleep while
 servicing SCANOUT holds up independent RPCs to both endpoints. For
 a provider with a verified local renderer and measured display rate,
 advertise QUEUED_SCANOUT. QUEUE_SCANOUT returns a reservation and
-an optional delay, with both primary buffers still pinned. Honoka
-sleeps on a dedicated notification. WAIT_SCANOUT rechecks the caller,
+an optional delay, with both primary buffers still pinned. The original
+implementation parked Honoka on a dedicated notification. Honoka now
+serves input and window requests until its shared timer reaches the
+flip deadline. WAIT_SCANOUT rechecks the caller,
 image and exact reservation. Only SURFLIVE can advance the presentation
 and release points. The ordinary synchronous path remains available.
 

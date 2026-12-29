@@ -271,8 +271,12 @@ impl Framebuffer {
         result
     }
 
+    fn writable(&self) -> bool {
+        self.healthy() && self.scanout_delay().is_none()
+    }
+
     pub fn copy_rect_from(&self, source: &Self, rect: Rect) {
-        if self.gpu_failed.get() || !source.healthy() {
+        if !self.writable() || !source.healthy() {
             return;
         }
         if rect.is_empty() || rect.x < 0 || rect.y < 0 {
@@ -375,7 +379,7 @@ impl Framebuffer {
 
     pub fn present(&self, rects: &[Rect]) -> Result<(), nanami_runtime::RequestError> {
         use nanami_runtime::RequestError;
-        if self.gpu_failed.get() {
+        if !self.writable() {
             return Err(RequestError::Transport);
         }
         if self.direct.is_some() || rects.len() > self.present_batch_size() {
@@ -420,7 +424,7 @@ impl Framebuffer {
     }
 
     pub fn fill_rect(&self, x: i32, y: i32, width: i32, height: i32, color: u32) {
-        if self.gpu_failed.get() || width <= 0 || height <= 0 {
+        if !self.writable() || width <= 0 || height <= 0 {
             return;
         }
 
@@ -493,7 +497,7 @@ impl Framebuffer {
             self.fill_rect(x, y, width, height, color);
             return;
         }
-        if self.gpu_failed.get() || alpha == 0 || width <= 0 || height <= 0 {
+        if !self.writable() || alpha == 0 || width <= 0 || height <= 0 {
             return;
         }
 
@@ -555,7 +559,7 @@ impl Framebuffer {
 
     #[cfg(honoka_vulkan)]
     pub fn composition_plane(&self, area: Rect) -> Option<crate::vulkan::Plane> {
-        if self.gpu_failed.get() || !self.screen.packed_rgb888() || area.is_empty()
+        if !self.writable() || !self.screen.packed_rgb888() || area.is_empty()
             || area.x < 0 || area.y < 0
             || area.x as usize + area.width as usize > self.screen.width
             || area.y as usize + area.height as usize > self.screen.height
@@ -580,7 +584,7 @@ impl Framebuffer {
         src_y: usize,
         alpha: u8,
     ) {
-        if self.gpu_failed.get()
+        if !self.writable()
             || width <= 0
             || height <= 0
             || src_vaddr == 0
@@ -739,7 +743,7 @@ impl Framebuffer {
         if offset.checked_add(bytes).is_none_or(|end| end > self.bytes)
             || self.vaddr.checked_add(offset).and_then(|base| base.checked_add(bytes)).is_none()
         { return false; }
-        if self.gpu_failed.get() { return true; }
+        if !self.writable() { return true; }
         let reverse = self.screen.red_position == 0;
         let destination = (self.vaddr + offset) as *mut u32;
         for (index, rgb) in source.chunks_exact(3).enumerate() {
@@ -752,7 +756,7 @@ impl Framebuffer {
     }
 
     pub fn put_pixel(&self, x: i32, y: i32, color: u32) {
-        if self.gpu_failed.get() || x < 0 || y < 0 {
+        if !self.writable() || x < 0 || y < 0 {
             return;
         }
         let x = x as usize;
@@ -793,7 +797,7 @@ impl Framebuffer {
     }
 
     fn pixel_ptr(&self, x: i32, y: i32) -> Option<*mut u32> {
-        if self.gpu_failed.get() || x < 0 || y < 0 {
+        if !self.writable() || x < 0 || y < 0 {
             return None;
         }
         let x = x as usize;
@@ -896,7 +900,8 @@ pub fn parse_screen_info(detail0: Word, detail1: Word) -> ScreenInfo {
 
 impl Drop for Framebuffer {
     fn drop(&mut self) {
-        if !self.gpu_failed.get() {
+        // A lost acknowledgement leaves both images pinned.
+        if self.retire_scanout().is_ok() && self.healthy() {
             if let Some(front) = self.direct.take() {
                 front.release();
             }

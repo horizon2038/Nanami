@@ -18,8 +18,16 @@ mod event_loop;
 mod fbdev_clock {
     pub struct Clock;
     impl Clock {
-        pub fn update_visibility(&mut self, _: bool) -> Result<(), ()> {
-            Ok(())
+        pub fn update(&mut self, _: bool, delay: Option<usize>) -> Result<(), ()> {
+            super::STATE.with_borrow_mut(|s| {
+                if delay.is_some() {
+                    if s.fail_alarm_after == Some(s.handled.len()) {
+                        return Err(());
+                    }
+                    s.pending |= nanami_uapi::timer::TIMER_NOTIFICATION_IDENTIFIER_BIT;
+                }
+                Ok(())
+            })
         }
     }
 }
@@ -46,6 +54,8 @@ struct State {
     inject_late_wake: bool,
     fail_notify: bool,
     fail_reply: Option<Word>,
+    fail_alarm_after: Option<usize>,
+    retired_at: Vec<(usize, usize)>,
 }
 thread_local! { static STATE: RefCell<State> = RefCell::default(); }
 
@@ -56,8 +66,19 @@ pub mod compositor {
     #[derive(Default)]
     pub struct Compositor {
         pub dirty: bool,
+        pub waiting: bool,
     }
     impl Compositor {
+        pub fn scanout_delay(&self) -> Option<usize> {
+            self.waiting.then_some(8)
+        }
+        pub fn retire_scanout(&mut self) {
+            super::STATE.with_borrow_mut(|s| {
+                assert!(s.caller.is_none());
+                s.retired_at.push((s.replies.len(), s.processed_input));
+            });
+            self.waiting = false;
+        }
         pub fn has_pending_render(&self) -> bool {
             self.dirty
         }
@@ -225,10 +246,13 @@ fn handle_notification(
     }
     compositor.dirty |= is_present_notification(identifier);
     pump_input(input, compositor);
+    if is_timer_notification(identifier) && compositor.waiting {
+        compositor.retire_scanout();
+    }
     is_timer_notification(identifier)
 }
 fn render_until_idle(compositor: &mut compositor::Compositor) {
-    if compositor.dirty {
+    if compositor.dirty && !compositor.waiting {
         STATE.with_borrow_mut(|s| {
             assert!(s.caller.is_none(), "vblank wait held an unanswered RPC");
             assert_eq!(s.input, 0, "rendering ignored queued input");
@@ -429,4 +453,24 @@ fn failed_self_wake_is_reported_without_blocking_for_an_event_that_was_not_queue
         assert_eq!(s.handled, [1]);
         assert!(s.renders.is_empty());
     });
+}
+
+#[test]
+fn read_only_streams_cannot_starve_a_queued_flip_and_input_runs_before_wait() {
+    for fail_after in [None, Some(4)] {
+        setup((1..=MAX_REQUESTS_PER_RENDER + 1).map(|id| request(id, 0)));
+        STATE.with_borrow_mut(|s| {
+            s.fail_alarm_after = fail_after;
+            s.input = 3;
+        });
+        let mut compositor = compositor::Compositor { waiting: true, dirty: false };
+        assert_eq!(event_loop::run(25, &mut compositor, &mut input::InputEventQueue,
+                                  Some(fbdev_clock::Clock)), Err(RequestError::End));
+        STATE.with_borrow(|s| {
+            assert_eq!(s.retired_at, [(fail_after.unwrap_or(MAX_REQUESTS_PER_RENDER), 3)]);
+            assert_eq!(s.renders, [fail_after.unwrap_or(MAX_REQUESTS_PER_RENDER)]);
+            assert_eq!(s.replies.len(), MAX_REQUESTS_PER_RENDER + 1);
+            assert_eq!(s.wakes, 0);
+        });
+    }
 }

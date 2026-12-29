@@ -183,6 +183,30 @@ pub struct PresentResult {
     pub released: u64,
 }
 
+/// One queued flip. The delay is a scheduling hint. Only wait() proves
+/// the previous image can be written again.
+#[must_use = "wait for the latch before reusing either image"]
+pub struct QueuedScanout {
+    port: Word,
+    image: Word,
+    point: Word,
+    delay: Word,
+}
+
+impl QueuedScanout {
+    pub fn delay_ms(&self) -> Word {
+        self.delay
+    }
+
+    pub fn wait(self) -> Result<PresentResult, RequestError> {
+        let result = request(self.port, WAIT_SCANOUT, [self.image, self.point, 0, 0], 3)?;
+        if result.0 != self.point {
+            return Err(RequestError::Protocol);
+        }
+        Image::direct_result(result)
+    }
+}
+
 impl Image {
     pub fn import(surface: &Surface) -> Result<Self, RequestError> {
         let port = surface.port;
@@ -291,27 +315,32 @@ impl Image {
         Self::direct_result(self.submit_scanout(SCANOUT, writes)?)
     }
 
-    /// Park outside a combined display/render service. The sleep is only
-    /// a hint. Even if the caller cannot park, always request proof of the
-    /// latch. Do not retry an uncertain queue request via SCANOUT.
+    /// Queue once and return control to the caller's event loop. On error
+    /// leave both images pinned, even if the provider did not reply.
+    pub fn queue_scanout(&self, writes: &[Rect]) -> Result<QueuedScanout, RequestError> {
+        if self.features & QUEUED_SCANOUT == 0 {
+            return Err(RequestError::Unsupported);
+        }
+        let (point, delay) = self.submit_scanout(QUEUE_SCANOUT, writes)?;
+        if point == 0 || delay > MAX_SCANOUT_WAIT_MS {
+            return Err(RequestError::Protocol);
+        }
+        Ok(QueuedScanout { port: self.port, image: self.id, point, delay })
+    }
+
+    /// Synchronous convenience for clients that park outside the provider.
+    /// Even a failed or interrupted park still requires the latch reply.
     pub fn scanout_with_wait(
         &self, writes: &[Rect], park: impl FnOnce(Word),
     ) -> Result<PresentResult, RequestError> {
         if self.features & QUEUED_SCANOUT == 0 {
             return self.scanout_writes(writes);
         }
-        let (point, delay) = self.submit_scanout(QUEUE_SCANOUT, writes)?;
-        if point == 0 || delay > MAX_SCANOUT_WAIT_MS {
-            return Err(RequestError::Protocol);
+        let queued = self.queue_scanout(writes)?;
+        if queued.delay_ms() != 0 {
+            park(queued.delay_ms());
         }
-        if delay != 0 {
-            park(delay);
-        }
-        let result = request(self.port, WAIT_SCANOUT, [self.id, point, 0, 0], 3)?;
-        if result.0 != point {
-            return Err(RequestError::Protocol);
-        }
-        Self::direct_result(result)
+        queued.wait()
     }
 
     fn submit_scanout(&self, code: Word, writes: &[Rect]) -> Result<(Word, Word), RequestError> {

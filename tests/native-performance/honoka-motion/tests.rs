@@ -717,41 +717,99 @@ fn configured_screen(
 }
 
 #[test]
-fn compositor_parks_outside_the_driver_and_retires_once_even_if_the_alarm_fails() {
+fn queued_primary_keeps_both_planes_immutable_until_the_acknowledgement() {
     use gpu::display::{QUEUE_SCANOUT, SCANOUT, WAIT_SCANOUT};
-    fn park(delay: Word) -> Result<(), RequestError> {
-        assert_eq!(delay, 9);
-        gpu_mock::FAKE.with_borrow(|f| {
-            assert!(f.pending_plane.is_some());
-            assert_ne!(f.pending_plane, f.scanout);
-        });
-        // An unrelated client can query the provider inside the wait.
-        gpu::info(1)?;
-        Err(RequestError::Transport)
-    }
     let rect = [framebuffer::Rect::new(1, 2, 6, 5)];
     for delay in [None, Some(0), Some(9)] {
         let mut fb = configured_screen(true, false, None, delay);
-        fb.configure_scanout_wait(|| {
-            assert!(delay.is_some());
-            Ok(park)
-        }).unwrap();
+        assert_eq!(fb.supports_queued_scanout(), delay.is_some());
+        fb.present_composited(&rect).unwrap();
+        fb.enable_queued_scanout();
         gpu_mock::FAKE.with_borrow_mut(|f| f.calls.clear());
-        for _ in 0..2 {
-            fb.prepare_scanout(&rect);
-            fb.present_composited(&rect).unwrap();
+        let back = fb.vaddr();
+        fb.prepare_scanout(&rect);
+        fb.fill_rect(1, 2, 6, 5, 1234);
+        fb.present_composited(&rect).unwrap();
+        assert_eq!(fb.scanout_delay(), delay.filter(|&ms| ms > 0));
+        if delay == Some(9) {
+            assert_eq!(fb.vaddr(), back);
+            let front = gpu_mock::FAKE.with_borrow(|f| {
+                assert!(f.pending_plane.is_some());
+                assert_ne!(f.pending_plane, f.scanout);
+                f.scanout_address
+            });
+            gpu::info(1).unwrap();
+            assert!(fb.present_composited(&rect).is_err());
+            assert!(fb.select_refresh(50_000).is_err());
+            fb.prepare_scanout(&[]);
+            fb.put_pixel(1, 2, 99);
+            fb.fill_rect(1, 2, 6, 5, 55);
+            let offset = 2 * gpu_screen().stride_bytes + 4;
+            assert_eq!(unsafe { ((back + offset) as *const u32).read() }, 1234);
+            assert_eq!(unsafe { ((front + offset) as *const u32).read() }, 0);
+            fb.retire_scanout().unwrap();
         }
+        fb.retire_scanout().unwrap();
+        assert!(fb.scanout_delay().is_none());
+        assert_ne!(fb.vaddr(), back);
         gpu_mock::FAKE.with_borrow(|f| {
             let calls: Vec<_> = f.calls.iter().map(|x| x.0).collect();
             match delay {
-                None => assert_eq!(calls, [SCANOUT, SCANOUT]),
-                Some(0) => assert_eq!(calls, [QUEUE_SCANOUT, WAIT_SCANOUT, QUEUE_SCANOUT, WAIT_SCANOUT]),
-                _ => assert_eq!(calls, [QUEUE_SCANOUT, gpu::GET_INFO, WAIT_SCANOUT, SCANOUT]),
+                None => assert_eq!(calls, [SCANOUT]),
+                Some(0) => assert_eq!(calls, [QUEUE_SCANOUT, WAIT_SCANOUT]),
+                _ => assert_eq!(calls, [QUEUE_SCANOUT, gpu::GET_INFO, WAIT_SCANOUT]),
             }
-            assert!(f.scanout.is_some());
+            assert_eq!(f.scanout_address, back);
             assert!(f.pending_plane.is_none());
         });
     }
+}
+
+#[test]
+fn input_during_a_queued_flip_is_composited_on_the_next_released_plane() {
+    let (mut cpu, expected) = setup_with_vblank(true);
+    let mut compositor = setup_framebuffer(configured_screen(true, false, None, Some(9)));
+    compositor.enable_queued_scanout();
+    for (i, event) in [move_by(-300, -210), button(true), move_by(42, 8),
+                       move_by(32, -7), button(false)].into_iter().enumerate() {
+        cpu.process_input(event);
+        while cpu.render_if_needed() {}
+        compositor.process_input(event);
+        assert!(!compositor.render_if_needed());
+        assert_eq!(compositor.scanout_delay(), Some(9));
+        if i != 0 {
+            assert!(compositor.has_pending_render());
+        }
+    }
+    compositor.retire_scanout();
+    assert!(compositor.scanout_delay().is_none());
+    assert!(!compositor.render_if_needed());
+    assert_eq!(compositor.scanout_delay(), Some(9));
+    compositor.retire_scanout();
+    assert!(!compositor.has_pending_render());
+    gpu_mock::FAKE.with_borrow(|f| {
+        let pixels = unsafe {
+            core::slice::from_raw_parts(f.scanout_address as *const u32, expected.len())
+        };
+        assert!(pixels == expected.as_slice());
+    });
+}
+
+#[test]
+fn lost_queued_flip_acknowledgement_pins_both_allocations() {
+    let mut fb = configured_screen(true, false, None, Some(8));
+    let area = [framebuffer::Rect::new(0, 0, 16, 16)];
+    fb.present_composited(&area).unwrap();
+    fb.enable_queued_scanout();
+    let back = fb.vaddr();
+    fb.present_composited(&area).unwrap();
+    gpu_mock::FAKE.with_borrow_mut(|f| f.fail_work = true);
+    assert!(fb.retire_scanout().is_err());
+    assert!(!fb.healthy());
+    fb.put_pixel(0, 0, 0xff);
+    assert_eq!(unsafe { (back as *const u32).read() }, 0);
+    drop(fb);
+    assert_eq!(gpu_mock::live(), 2);
 }
 
 #[test]

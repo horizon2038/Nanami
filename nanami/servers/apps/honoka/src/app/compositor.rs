@@ -327,10 +327,29 @@ impl Compositor {
         Ok(result)
     }
 
+    pub fn enable_queued_scanout(&mut self) {
+        self.framebuffer.enable_queued_scanout();
+    }
+
+    pub fn scanout_delay(&self) -> Option<Word> {
+        self.framebuffer.scanout_delay()
+    }
+
+    pub fn retire_scanout(&mut self) {
+        if let Err(error) = self.framebuffer.retire_scanout() {
+            nanami_runtime::println!("[honoka] display latch failed: {}", error);
+        }
+    }
+
     pub fn render_if_needed(&mut self) -> bool {
         // A display cursor does not need the primary's in-flight tiles.
         if matches!(self.cursor_plane, CursorPlane::Active(_)) {
             self.flush_cursor_motion();
+        }
+        // A queued primary owns both buffers. Keep accumulating live damage
+        // while servicing input, window RPCs and the independent cursor.
+        if self.scanout_delay().is_some() {
+            return false;
         }
         #[cfg(honoka_vulkan)]
         if let Some(worker) = &mut self.framebuffer.vulkan {

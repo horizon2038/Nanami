@@ -1,5 +1,6 @@
-//! A single Honoka alarm covers the panel clock and the next visible legacy
-//! framebuffer poll. Native damage queues keep their existing event path.
+//! One Honoka alarm covers the panel clock, visible legacy framebuffer polls
+//! and direct scanout completion. An early wake is only
+//! a hint. No timer can release a buffer on behalf of the display.
 use nanami_client::timer::{timer_service_monotonic_ticks, timer_service_set_alarm_ticks};
 use nanami_runtime::{RequestError, Word};
 
@@ -12,6 +13,7 @@ pub struct Clock {
     hz: Word,
     wall_due: Word,
     frame_due: Option<Word>,
+    scanout_due: Option<Word>,
     armed: Option<Word>,
 }
 
@@ -26,28 +28,51 @@ impl Clock {
             hz,
             wall_due: now.saturating_add(hz),
             frame_due: None,
+            scanout_due: None,
             armed: None,
         };
         clock.arm()?;
         Ok(clock)
     }
 
-    pub fn update_visibility(&mut self, visible: bool) -> Result<(), RequestError> {
-        match (visible, self.frame_due) {
-            (true, None) => {
-                let (now, _) = timer_service_monotonic_ticks(self.port)?;
+    fn now(&mut self) -> Result<Word, RequestError> {
+        match timer_service_monotonic_ticks(self.port) {
+            Ok((now, _)) => Ok(now),
+            Err(error) => {
+                self.armed = None;
+                self.scanout_due = None;
+                Err(error)
+            }
+        }
+    }
+
+    pub fn update(
+        &mut self, visible: bool, scanout_ms: Option<Word>,
+    ) -> Result<(), RequestError> {
+        if !visible {
+            self.frame_due = None;
+        }
+        let start_poll = visible && self.frame_due.is_none();
+        let delay = scanout_ms.filter(|_| self.scanout_due.is_none());
+        if start_poll || delay.is_some() {
+            let now = self.now()?;
+            if start_poll {
                 self.frame_due = Some(next_frame(now, self.hz));
             }
-            (false, Some(_)) => self.frame_due = None,
-            _ => {}
+            // Input and IPC can run many times per flip. Never move an
+            // existing deadline forward when the loop observes it again.
+            if let Some(ms) = delay {
+                let ticks = (ms as u128 * self.hz as u128).div_ceil(1000);
+                self.scanout_due = Some(now.saturating_add(ticks.min(Word::MAX as u128) as Word));
+            }
         }
         self.arm()
     }
 
     /// An already delivered badge may outlive detach or an alarm replacement.
-    /// Check both deadlines before touching any window or polling the RTC.
-    pub fn timer_event(&mut self, visible: bool) -> Result<(bool, bool), RequestError> {
-        let (now, _) = timer_service_monotonic_ticks(self.port)?;
+    /// Return independent deadlines for the RTC, legacy fbdev and queued flip.
+    pub fn timer_event(&mut self, visible: bool) -> Result<(bool, bool, bool), RequestError> {
+        let now = self.now()?;
         if self.armed.is_some_and(|deadline| deadline <= now) {
             self.armed = None;
         }
@@ -61,17 +86,31 @@ impl Clock {
         } else if frame {
             self.frame_due = Some(next_frame(now, self.hz));
         }
+        let scanout = self.scanout_due.is_some_and(|deadline| deadline <= now);
+        if scanout {
+            self.scanout_due = None;
+        }
         self.arm()?;
-        Ok((panel, frame))
+        Ok((panel, frame, scanout))
     }
 
     fn arm(&mut self) -> Result<(), RequestError> {
-        let deadline = Some(
-            self.frame_due
-                .map_or(self.wall_due, |frame| frame.min(self.wall_due)),
-        );
+        let mut next = self.wall_due;
+        if let Some(frame) = self.frame_due {
+            next = next.min(frame);
+        }
+        if let Some(scanout) = self.scanout_due {
+            next = next.min(scanout);
+        }
+        let deadline = Some(next);
         if deadline != self.armed {
-            timer_service_set_alarm_ticks(self.port, SLOT_NOTIFICATION, deadline)?;
+            if let Err(error) = timer_service_set_alarm_ticks(self.port, SLOT_NOTIFICATION, deadline) {
+                // The caller will wait synchronously. Forget the hint even
+                // if a stale notification can still arrive.
+                self.scanout_due = None;
+                self.armed = None;
+                return Err(error);
+            }
             self.armed = deadline;
         }
         Ok(())

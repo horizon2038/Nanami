@@ -661,6 +661,32 @@ fn modeset_revalidates_the_owner_image_and_timing_before_atomic_scanout() {
 }
 
 #[test]
+fn blocking_scanout_client_waits_for_a_latch_with_or_without_an_alarm() {
+    for delay in [None, Some(0), Some(9)] {
+        mock::reset();
+        mock::FAKE.with_borrow_mut(|fake| {
+            fake.direct = true;
+            fake.queue_delay = delay;
+        });
+        let a = surface();
+        let image = display::Image::import(&a).unwrap();
+        let mut waited = None;
+        let point = image.scanout_with_wait(&[rect(1, 2, 8, 9)], |ms| {
+            mock::FAKE.with_borrow(|f| {
+                assert_eq!(f.pending_plane, Some(a.id));
+                assert_eq!(f.scanout, None);
+            });
+            waited = Some(ms);
+        }).unwrap();
+        assert_eq!(waited, delay.filter(|&ms| ms > 0));
+        assert_eq!((point.presented, point.released), (1, 0));
+        mock::FAKE.with_borrow(|f| assert_eq!(f.scanout, Some(a.id)));
+        image.release().unwrap();
+        destroy(&a).unwrap();
+    }
+}
+
+#[test]
 fn scanout_negotiates_a_separate_lease_and_only_retires_the_previous_point() {
     mock::reset();
     let a = surface();

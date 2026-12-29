@@ -2,7 +2,7 @@ use nanami_runtime::Word;
 
 use crate::constants::{
     CONNECT_RETRY_MS, SLOT_DISPLAY_SERVICE, SLOT_EXEC_SERVICE, SLOT_INPUT_SERVICE,
-    SLOT_RTC_SERVICE, SLOT_SCANOUT_NOTIFICATION, SLOT_TIMER_SERVICE, SLOT_VFS_SERVICE,
+    SLOT_RTC_SERVICE, SLOT_TIMER_SERVICE, SLOT_VFS_SERVICE,
 };
 use crate::framebuffer::{parse_screen_info, Framebuffer};
 use crate::logging::{busy_delay, log_error, log_request_error};
@@ -177,14 +177,6 @@ fn trim_ascii(mut value: &[u8]) -> &[u8] {
     value
 }
 
-fn park_scanout(ms: Word) -> Result<(), nanami_runtime::RequestError> {
-    nanami_client::timer::timer_service_sleep_on_notification_milliseconds(
-        nanami_runtime::ipc::process_slot_descriptor(SLOT_TIMER_SERVICE),
-        ms,
-        SLOT_SCANOUT_NOTIFICATION,
-    )
-}
-
 pub fn prepare_framebuffer(display_port: Word) -> Result<Framebuffer, nanami_runtime::NanamiError> {
     let (detail0, detail1) = nanami_client::gfx::display_service_get_screen_info(display_port)
         .map_err(|e| log_error("[honoka] get screen info failed: ", e))?;
@@ -212,15 +204,6 @@ pub fn prepare_framebuffer(display_port: Word) -> Result<Framebuffer, nanami_run
                                 "[honoka] display transactions ready kind={}",
                                 framebuffer.transaction_kind().unwrap_or("unknown")
                             );
-                            if let Err(error) = framebuffer.configure_scanout_wait(|| {
-                                nanami_runtime::request_notification_port_create(
-                                    SLOT_SCANOUT_NOTIFICATION,
-                                    nanami_client::timer::TIMER_NOTIFICATION_IDENTIFIER_BIT,
-                                )?;
-                                Ok(park_scanout)
-                            }) {
-                                nanami_runtime::println!("[honoka] using synchronous scanout: {}", error);
-                            }
                         }
                         Err(error) => nanami_runtime::println!(
                             "[honoka] display transaction setup failed: {}", error

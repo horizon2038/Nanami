@@ -126,6 +126,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
     let mut theme_data = [0u8; THEME_DATA_MAX];
     let theme_len = load_honoka_theme(&ports, &mut theme_data)?;
     nanami_runtime::println!("[honoka] theme loaded bytes={:#x}", theme_len);
+    let can_queue = framebuffer.supports_queued_scanout();
     let mut compositor = Compositor::new(
         framebuffer,
         text,
@@ -141,13 +142,17 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         nanami_runtime::NanamiError::INVALID_ARGUMENT
     })?;
     refresh_clock(ports.rtc, &mut compositor);
-    let clock = if option_env!("NANAMI_HONOKA_FBDEV_TIMER") == Some("1") {
+    let poll_fbdev = option_env!("NANAMI_HONOKA_FBDEV_TIMER") == Some("1");
+    let clock = if can_queue || poll_fbdev {
         fbdev_clock::Clock::start(ports.timer).ok()
     } else {
         None
     };
     if clock.is_some() {
-        compositor.set_fbdev_poll_available();
+        if poll_fbdev {
+            compositor.set_fbdev_poll_available();
+        }
+        compositor.enable_queued_scanout();
     } else {
         start_clock_timer(ports.timer);
     }
@@ -168,15 +173,15 @@ fn handle_notification(
     compositor: &mut Compositor,
     clock: Option<&mut fbdev_clock::Clock>,
 ) -> bool {
-    let (panel, frame) = if is_timer_notification(identifier) {
+    let (panel, frame, scanout) = if is_timer_notification(identifier) {
         match clock {
             Some(clock) => clock
                 .timer_event(compositor.has_visible_polled_fbdev())
-                .unwrap_or((false, false)),
-            None => (true, false),
+                .unwrap_or((false, false, true)),
+            None => (true, false, false),
         }
     } else {
-        (false, false)
+        (false, false, false)
     };
     if panel {
         compositor.reap_dead_windows();
@@ -194,6 +199,9 @@ fn handle_notification(
         }
     }
     pump_input(input_queue, compositor);
+    if scanout {
+        compositor.retire_scanout();
+    }
     panel
 }
 

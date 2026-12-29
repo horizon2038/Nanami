@@ -1,5 +1,5 @@
 //! Exercise the real per-runtime choice of Linux timebase with controlled
-//! hardware and TSC observations. A tick here represents two nanoseconds.
+//! hardware and TSC observations. A tick defaults to two nanoseconds.
 #![cfg(target_arch = "x86_64")]
 extern crate self as nanami_client;
 extern crate self as nanami_runtime;
@@ -18,6 +18,7 @@ struct Fake {
     step: usize,
     offset: usize,
     candidate: Option<u64>,
+    actual_rate: u64,
     continuous: bool,
     hpet_reads: usize,
     queries: usize,
@@ -33,6 +34,7 @@ impl Default for Fake {
             step: 2000,
             offset: NS,
             candidate: Some(RATE),
+            actual_rate: RATE,
             continuous: true,
             hpet_reads: 0,
             queries: 0,
@@ -55,7 +57,7 @@ mod diagnostics {
     pub fn local_stamp() -> Option<u64> {
         super::F.with_borrow_mut(|f| {
             f.ns += f.step;
-            Some(f.ns as u64 / 2)
+            Some((f.ns as u128 * f.actual_rate as u128 / super::NS as u128) as u64)
         })
     }
 }
@@ -171,6 +173,24 @@ fn no_continuous_source_does_not_start_discovery() {
     F.with_borrow_mut(|f| f.continuous = false);
     assert!(reader.vdso_clock(PORT).is_none());
     F.with_borrow(|f| assert_eq!((f.queries, f.hpet_reads), (0, 0)));
+}
+
+#[test]
+fn hpet_cross_check_distinguishes_the_exact_ratio_from_rounded_mhz() {
+    if opted_out() { return; }
+    let exact = 3_096_000_000;
+    for candidate in [3_100_000_000, exact] {
+        F.with_borrow_mut(|f| {
+            *f = Fake {
+                candidate: Some(candidate),
+                actual_rate: exact,
+                ..Fake::default()
+            }
+        });
+        let mut reader = GuestClock::new();
+        let (_, params) = reader.vdso_clock(PORT).unwrap();
+        assert_eq!(params.map(|data| data[2]), (candidate == exact).then_some(exact));
+    }
 }
 
 #[test]

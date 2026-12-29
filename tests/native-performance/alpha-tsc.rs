@@ -52,6 +52,43 @@ fn intel_requires_a_nonzero_ratio_and_a_rate() {
 }
 
 #[test]
+fn intel_client_ratio_survives_missing_crystal_and_rounded_base_mhz() {
+    // Model 9E with a non-integral number of 100 MHz units.
+    for model in [0x4e, 0x5e, 0x8e, 0x9e] {
+        for stepping in [0, 10, 15] {
+            let signature = ((model & 0xf0) << 12) | (6 << 8) | ((model & 15) << 4) | stepping;
+            let candidate = tsc::frequency(|leaf| match leaf {
+                1 => [signature, 0, 0, 1 << 4],
+                0x15 => [2, 258, 0, 0],
+                0x16 => panic!("used rounded base frequency"),
+                _ => intel(leaf),
+            });
+            assert_eq!(candidate, Some(3_096_000_000));
+        }
+    }
+}
+
+#[test]
+fn fixed_crystal_never_overrides_an_explicit_rate_or_the_guest_clock() {
+    let rate = |signature, data| tsc::frequency(|leaf| match leaf {
+        1 => [signature, 0, 0, 1 << 4],
+        0x15 => data,
+        _ => intel(leaf),
+    });
+    assert_eq!(rate(0x906ea, [2, 258, 25_000_000, 0]), Some(3_225_000_000));
+    assert_eq!(rate(0x906ea, [0, 258, 0, 0]), None);
+    assert_eq!(rate(0x906ea, [2, 0, 0, 0]), None);
+    assert_eq!(rate(0x906ea, [7, 900, 0, 0]), None);
+    for signature in [0x50654, 0x906fa, 0x90fea, 0x905ea] {
+        assert_eq!(rate(signature, [2, 258, 0, 0]), Some(3_100_000_000));
+    }
+    assert_eq!(tsc::frequency(|leaf| match leaf {
+        1 => [0x906ea, 0, 1 << 31, 1 << 4],
+        _ => kvm(leaf),
+    }), Some(2_431_123_000));
+}
+
+#[test]
 fn kvm_requires_explicit_virtual_frequency_and_invariance() {
     assert_eq!(tsc::frequency(kvm), Some(2_431_123_000));
     for absent in [0, 1, 0x8000_0000, 0x8000_0007, 0x4000_0000, 0x4000_0010] {

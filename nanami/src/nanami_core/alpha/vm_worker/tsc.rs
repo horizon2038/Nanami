@@ -8,7 +8,7 @@ pub(super) fn frequency(cpuid: impl Fn(u32) -> [u32; 4]) -> Option<u64> {
     if max < 1 || [b, d, c] != [0x756e6547, 0x49656e69, 0x6c65746e] {
         return None;
     }
-    let [_, _, flags, features] = cpuid(1);
+    let [signature, _, flags, features] = cpuid(1);
     if features & (1 << 4) == 0
         || cpuid(0x8000_0000)[0] < 0x8000_0007
         || cpuid(0x8000_0007)[3] & (1 << 8) == 0
@@ -31,9 +31,17 @@ pub(super) fn frequency(cpuid: impl Fn(u32) -> [u32; 4]) -> Option<u64> {
         if divisor == 0 || multiplier == 0 {
             return None;
         }
-        // Some Intel clients report the ratio but omit the crystal.
-        // The nominal rate is just a candidate. The reader must verify
-        // this against its continuous hardware clock before using it.
+        // Some client parts omit the crystal but still supply the ratio.
+        // Leaf 16H can round away several MHz. Use the client crystal
+        // only for known models (Intel SDM Vol. 3B, Table 22-95). The
+        // reader must still verify the candidate against continuous HPET.
+        let family = (signature >> 8) & 15;
+        let model = ((signature >> 12) & 0xf0) | ((signature >> 4) & 15);
+        let crystal = if crystal == 0 && family == 6 && matches!(model, 0x4e | 0x5e | 0x8e | 0x9e) {
+            24_000_000
+        } else {
+            crystal
+        };
         if crystal == 0 {
             if max < 0x16 {
                 return None;

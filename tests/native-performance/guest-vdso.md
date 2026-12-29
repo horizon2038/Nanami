@@ -37,9 +37,16 @@ the supervisor and all its Linux tasks keep that choice through fork and
 exec. HPET is the default when any check below fails.
 
 1. Alpha requires the TSC and invariant-TSC bits. On Intel hardware it
-   uses the crystal and ratio from CPUID leaf 0x15. With a valid ratio
-   and no reported crystal it treats the base frequency from leaf 0x16
-   as a candidate. A KVM guest requires the hypervisor's explicit virtual
+   uses the crystal and ratio from CPUID leaf 0x15. When the ratio is
+   valid but the crystal field is zero, family 6 models 4E, 5E, 8E and
+   9E use a 24 MHz crystal candidate. See [Intel SDM Vol. 3B, Table
+   22-95](https://cdrdv2-public.intel.com/874250/253669-090-sdm-vol-3b.pdf#page=377),
+   the [Linux model IDs](https://github.com/torvalds/linux/blob/master/arch/x86/include/asm/intel-family.h)
+   and the [turbostat platform table](https://github.com/torvalds/linux/blob/master/tools/power/x86/turbostat/turbostat.c).
+   The test ratio 258/2 gives 3,096 MHz. A rounded 3,100 MHz base
+   frequency can fail the HPET cross-check. Other models with a missing
+   crystal keep the base frequency from leaf 0x16 as a candidate.
+   A KVM guest requires the hypervisor's explicit virtual
    rate in leaf 0x40000010. The host processor's model gives no guest
    rate. See [Linux TSC calibration](https://github.com/torvalds/linux/blob/master/arch/x86/kernel/tsc.c)
    and [QEMU KVM CPUID configuration](https://github.com/qemu/qemu/blob/v11.0.0/target/i386/kvm/kvm.c).
@@ -54,7 +61,8 @@ exec. HPET is the default when any check below fails.
    groups of 16 readings, about 25 ms apart. Each reference uses the
    narrowest pair of fenced TSC reads around one HPET query, up to 50 µs
    wide. The elapsed times must agree within 500 ppm plus the bracket
-   uncertainty and two HPET ticks. The rate always comes from CPUID.
+   uncertainty and two HPET ticks. The check never derives a rate
+   from the short measurement.
 4. The final midpoint, its HPET nanoseconds and the rate go into the
    immutable vDSO parameters. The glibc and syscall paths both compute
    `origin_ns + floor((cycles - reference) * 1_000_000_000 / hz)` with

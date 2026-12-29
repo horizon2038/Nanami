@@ -136,6 +136,12 @@ fn waiting(runtime: &Runtime, pid: Word) -> bool {
 }
 
 pub(super) fn next_deadline(runtime: &Runtime) -> Option<Word> {
+    let (end, pid) = runtime.tasks.first_timeout()?;
+    if waiting(runtime, pid) {
+        return Some(end);
+    }
+    // Interruption can leave a stale entry until the next completion
+    // pass. Include ties and every other live timer in that case.
     runtime
         .tasks
         .candidates(WaitSet::Timed)

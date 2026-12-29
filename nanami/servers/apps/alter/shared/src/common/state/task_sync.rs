@@ -35,7 +35,7 @@ pub struct FutexWait {
 
 #[derive(Default)]
 pub struct Task {
-    pub pid: Word,
+    pid: Word,
     pub clear_tid: Word,
     pub robust_list: Word,
     wait: Option<FutexWait>,
@@ -50,9 +50,9 @@ struct WaitMasks {
     by_key: [u64; 32],
     waiting: u64,
     timed: u64,
-    // Meaningful while timed != 0. An earlier active alarm can cover the
-    // entire group without pulling each waiting task into cache.
-    earliest: Word,
+    // (deadline, pid), meaningful while timed != 0. The PID lets the
+    // supervisor validate just the first timeout when arming an alarm.
+    earliest: (Word, Word),
     ready: u64,
 }
 
@@ -86,14 +86,14 @@ impl WaitMasks {
             self.ready &= !bit;
             if self.timed & bit != 0 {
                 self.timed &= !bit;
-                if wait.deadline == Some(self.earliest) {
-                    self.earliest = Word::MAX;
+                if self.earliest.1 == entries[slot].pid {
+                    self.earliest = (Word::MAX, Word::MAX);
                     let base = slot - slot % SLOTS;
                     let mut rows = self.timed;
                     while rows != 0 {
                         let index = base + rows.trailing_zeros() as usize;
                         let end = entries[index].wait.unwrap().deadline.unwrap();
-                        self.earliest = self.earliest.min(end);
+                        self.earliest = self.earliest.min((end, entries[index].pid));
                         rows &= rows - 1;
                     }
                 }
@@ -105,7 +105,8 @@ impl WaitMasks {
             if wait.result.is_some() {
                 self.ready |= bit;
             } else if let Some(end) = wait.deadline {
-                self.earliest = if self.timed == 0 { end } else { self.earliest.min(end) };
+                let key = (end, entries[slot].pid);
+                self.earliest = if self.timed == 0 { key } else { self.earliest.min(key) };
                 self.timed |= bit;
             }
         }
@@ -115,7 +116,7 @@ impl WaitMasks {
         match set {
             WaitSet::All => self.waiting,
             WaitSet::Timed => self.timed,
-            WaitSet::Completions { through } if self.earliest > through => self.ready,
+            WaitSet::Completions { through } if self.earliest.0 > through => self.ready,
             WaitSet::Completions { .. } => self.timed | self.ready,
             WaitSet::Key(key) => self.by_key[key.bucket()],
         }
@@ -248,6 +249,12 @@ impl Tasks {
         self.candidates(WaitSet::All)
     }
 
+    /// The minimum queued timeout may belong to an interrupted task.
+    /// Check its live signal context before using this hint.
+    pub fn first_timeout(&self) -> Option<(Word, Word)> {
+        self.masks.iter().filter(|m| m.timed != 0).map(|m| m.earliest).min()
+    }
+
     /// A key bucket is a filter. Always compare the complete futex key
     /// and, where applicable, the bitset before taking action.
     pub fn candidates(&self, set: WaitSet) -> impl Iterator<Item = (Word, FutexWait)> + '_ {
@@ -372,17 +379,20 @@ mod tests {
             key, bitset: 1, deadline: None, result: None, timeout_errno: 110,
         };
         let check = |tasks: &Tasks| {
+            let mut first = None;
             for (rows, masks) in tasks.entries.chunks(SLOTS).zip(&tasks.masks) {
                 let earliest = rows.iter().filter_map(|task| {
                     let wait = task.wait?;
-                    wait.result.is_none().then_some(wait.deadline?)
+                    wait.result.is_none().then_some((wait.deadline?, task.pid))
                 }).min();
                 assert_eq!(earliest, (masks.timed != 0).then_some(masks.earliest));
-                if let Some(end) = earliest {
+                if let Some((end, pid)) = earliest {
+                    first = Some(first.map_or((end, pid), |old| (end, pid).min(old)));
                     assert_eq!(masks.candidates(WaitSet::Completions { through: end - 1 }), masks.ready);
                     assert_eq!(masks.candidates(WaitSet::Completions { through: end }), masks.ready | masks.timed);
                 }
             }
+            assert_eq!(tasks.first_timeout(), first);
             for set in [WaitSet::All, WaitSet::Key(key), WaitSet::Timed, WaitSet::Completions { through: Word::MAX }] {
                 let expected: Vec<_> = tasks.entries.iter().filter_map(|task| {
                     let row = task.wait?;
@@ -420,6 +430,32 @@ mod tests {
         assert!(tasks.masks.is_empty());
         tasks.replace_wait(17, Some(wait)).unwrap();
         check(&tasks);
+    }
+
+    #[test]
+    fn first_timeout_handles_ties_extreme_values_and_moving_the_last_row() {
+        let mut tasks = Tasks::new();
+        let wait = FutexWait {
+            key: FutexKey { queue: WaitQueue::Address, scope: 1, address: 4096,
+                domain: FutexDomain::Private },
+            bitset: 1, deadline: Some(Word::MAX), result: None, timeout_errno: 110,
+        };
+        for pid in 0..SLOTS { tasks.ensure(pid).unwrap(); }
+        tasks.replace_wait(Word::MAX, Some(wait)).unwrap();
+        assert_eq!(tasks.first_timeout(), Some((Word::MAX, Word::MAX)));
+        tasks.replace_wait(0, Some(wait)).unwrap();
+        tasks.replace_wait(1, Some(wait)).unwrap();
+        assert_eq!(tasks.first_timeout(), Some((Word::MAX, 0)));
+        tasks.remove(0);
+        assert_eq!(tasks.first_timeout(), Some((Word::MAX, 1)));
+        tasks.cancel_wait(1);
+        assert_eq!(tasks.first_timeout(), Some((Word::MAX, Word::MAX)));
+        tasks.replace_wait(1, Some(FutexWait { deadline: Some(0), ..wait })).unwrap();
+        assert_eq!(tasks.first_timeout(), Some((0, 1)));
+        tasks.replace_wait(1, Some(FutexWait { result: Some(0), ..wait })).unwrap();
+        assert_eq!(tasks.first_timeout(), Some((Word::MAX, Word::MAX)));
+        tasks.remove(Word::MAX);
+        assert_eq!(tasks.first_timeout(), None);
     }
 
     #[test]

@@ -54,6 +54,13 @@ of this optional operation selects the absolute API for this provider.
 Transport errors propagate without repeating the set. An older timer
 still gets a fresh absolute deadline in its own timebase.
 
+Each group of 64 task slots tracks its earliest pending futex
+deadline and the PID that supplied it. When choosing an alarm, Alter
+validates the first candidate against the live process and its signal
+context. An interrupted or exited task can still have a queued wait.
+In that case Alter examines all timed waits, including ties, to find
+the earliest live one. The PID only breaks ties in the lookup.
+
 A timer notification visits futex groups with pending results or a
 timeout at or before the sampled time. Within each group it skips
 later deadlines before looking up a process. Timeouts and results

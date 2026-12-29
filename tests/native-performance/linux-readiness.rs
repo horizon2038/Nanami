@@ -7588,6 +7588,40 @@ fn futex_registration_benchmark() {
 }
 
 #[test]
+fn first_live_futex_deadline_does_not_resolve_every_waiter() {
+    let mut r = futex_waiters_for_wake(|pid| Some(500 - pid));
+    FUTEX_DEADLINE_PROCESS_LOOKUPS.with(|count| count.set(0));
+    assert_eq!(futex::next_deadline(&r), Some(436));
+    assert_eq!(FUTEX_DEADLINE_PROCESS_LOOKUPS.with(|count| count.get()), 1);
+
+    // Interrupted, exited and repurposed signal slots can keep a stale
+    // Task.wait. They must not obscure a later live deadline.
+    r.managed[63].signal_waiting = false;
+    r.managed[62].exited = true;
+    r.managed[61].signal_context.number = 0;
+    assert_eq!(futex::next_deadline(&r), Some(439));
+    r.managed[63].signal_waiting = true;
+    assert_eq!(futex::next_deadline(&r), Some(436));
+    for p in &mut r.managed { p.signal_waiting = false; }
+    assert_eq!(futex::next_deadline(&r), None);
+}
+
+#[test]
+fn interrupted_futex_deadline_does_not_hide_a_tie_in_another_group() {
+    let mut r = futex_waiters_for_wake(|pid| Some(400 + pid));
+    let first = r.tasks.get(1).unwrap().wait();
+    r.tasks.replace_wait(65, first).unwrap();
+    r.managed[64].signal_waiting = true;
+    r.managed[0].signal_waiting = false;
+    assert_eq!(futex::next_deadline(&r), Some(401));
+    r.managed[64].signal_waiting = false;
+    assert_eq!(futex::next_deadline(&r), Some(402));
+    r.tasks.remove(1);
+    r.managed[64].signal_waiting = true;
+    assert_eq!(futex::next_deadline(&r), Some(401));
+}
+
+#[test]
 fn timer_ticks_only_check_due_or_completed_futex_waiters() {
     let mut r = futex_waiters_for_wake(|pid| match pid {
         3 => Some(100),

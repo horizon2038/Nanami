@@ -3570,8 +3570,8 @@ The Coffee Lake fault report includes 17 consecutive user BOs at
 `0x540000000`, with 64 KiB alignment and sizes from 1,032 to 2,700 KiB.
 Several span shared leaves. The first run of at least 128 pages
 installed in an empty render leaf now stays eligible for reuse when
-a disjoint neighbor arrives. Retirement and rollback remove BOs from
-high to low virtual addresses using the order already checked by bind.
+a disjoint neighbor arrives. Retirement and rollback remove BOs in
+reverse installation order after bind has validated all addresses.
 The batch still comes from the last entry supplied by the caller.
 
 A neighbor's PTEs are cleared before its space can be reused.
@@ -3596,6 +3596,31 @@ Four alternating control pairs on a single 4 KiB BO with changing
 backing went from 367 to 354 ns with one worker and 500 to 512 ns
 with four. This test measures CPU page table edits. It cannot establish
 UHD 630 execution time, fault recovery or playback cadence.
+
+Between validation and mapping, the Core render path now checks
+each shared leaf for the longest run of at least 128 pages. For
+example, when a 48-page suffix is followed by 464 pages of the next
+BO, the second BO is installed first. Reversing only the affected
+chains keeps this pass linear, with no additional allocation.
+Reverse retirement clears the suffix before detaching the large run.
+The caller's list and choice of batch do not change.
+
+In the same 17-BO layout, 6,724 of 8,019 PTEs are eligible for
+reuse across identical submissions, up from 3,678 in ascending VA
+order. Eight new alternating pairs compared the two orders on
+the same host, in µs.
+
+| Workers | Input order | Ascending VA p50 | Longest run p50 | Ascending VA p95 | Longest run p95 |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | Ascending | 16.07 | 7.85 | 17.17 | 8.58 |
+| 1 | Descending | 16.05 | 7.87 | 17.77 | 8.50 |
+| 4 | Ascending | 27.83 | 10.29 | 29.52 | 11.38 |
+| 4 | Descending | 27.91 | 10.51 | 29.78 | 11.41 |
+
+A single BO skips the two sorts and the new pass. With a 4 KiB BO
+and changing backing, the median went from 354 to 356 ns for one
+worker and 560 to 430 ns for four. These are CPU bind and retire
+costs in independent VMs. The test does not run the GPU.
 
 ### Debian and queue setup checks
 

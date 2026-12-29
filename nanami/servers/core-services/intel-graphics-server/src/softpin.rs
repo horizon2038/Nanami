@@ -194,6 +194,10 @@ impl Object<'_> {
         self.offset & MASK
     }
 
+    fn end(&self) -> Word {
+        self.address() + self.buffer.run.bytes
+    }
+
     fn validate(&self) -> Result<(), RequestError> {
         if self.flags & PINNED == 0
             || self.flags & !(WRITE | ADDRESS_48 | PINNED | ASYNC | CAPTURE) != 0
@@ -214,6 +218,44 @@ impl Object<'_> {
         }
         Ok(())
     }
+}
+
+// A render leaf can retain its first mapping when it is the last one
+// retired. Give that position to the longest reusable run, including
+// when a small suffix of a previous BO occupies the start of the leaf.
+// The input is already validated, disjoint and in ascending VA order.
+fn prefer_reusable_runs(objects: &mut [&Object<'_>]) {
+    let mut start = 0;
+    let mut i = 0;
+    while i + 1 < objects.len() {
+        // Only the last leaf of this object can contain a later object.
+        let end = objects[i].end().next_multiple_of(ppgtt::LEAF_SIZE);
+        let base = end - ppgtt::LEAF_SIZE;
+        let mut first = i;
+        let mut longest = (objects[i].end() - objects[i].address().max(base))
+            .max(ppgtt::MIN_REUSE_BYTES - 1);
+        while i + 1 < objects.len() && objects[i + 1].address() < end {
+            i += 1;
+            let bytes = objects[i].end().min(end) - objects[i].address();
+            if bytes > longest {
+                longest = bytes;
+                first = i;
+            }
+        }
+        // Only the final BO can cross into the next leaf. If it won,
+        // leave the chain open so its next neighbor can precede it too.
+        // Each reversal covers a disjoint slice, even for a long chain.
+        if first < i {
+            objects[start..=first].reverse();
+            start = i;
+        }
+        if objects[i].end() <= end {
+            objects[start..=i].reverse();
+            i += 1;
+            start = i;
+        }
+    }
+    objects[start..].reverse();
 }
 
 // A successful bind does not imply retirement. In particular, do not
@@ -248,22 +290,24 @@ impl<'a> Submission<'a> {
             object.validate()?;
             sorted.push(object);
         }
-        sorted.sort_unstable_by_key(|o| o.buffer.run.physical);
-        if sorted
-            .windows(2)
-            .any(|p| p[0].buffer.run.physical == p[1].buffer.run.physical)
-        {
-            return Err(RequestError::InvalidArgument);
-        }
-        sorted.sort_unstable_by_key(|o| o.address());
-        if sorted
-            .windows(2)
-            .any(|p| p[0].address() + p[0].buffer.run.bytes > p[1].address())
-        {
-            return Err(RequestError::InvalidArgument);
+        let snooped = tables.render_snoops_cpu();
+        if sorted.len() > 1 {
+            sorted.sort_unstable_by_key(|o| o.buffer.run.physical);
+            if sorted
+                .windows(2)
+                .any(|p| p[0].buffer.run.physical == p[1].buffer.run.physical)
+            {
+                return Err(RequestError::InvalidArgument);
+            }
+            sorted.sort_unstable_by_key(|o| o.address());
+            if sorted.windows(2).any(|p| p[0].end() > p[1].address()) {
+                return Err(RequestError::InvalidArgument);
+            }
+            if snooped {
+                prefer_reusable_runs(&mut sorted);
+            }
         }
         let root = tables.root();
-        let snooped = tables.render_snoops_cpu();
         let mut edit = tables.edit();
         for (index, obj) in sorted.iter().enumerate() {
             if let Err(e) = edit.map(obj.address(), obj.buffer.run.physical, obj.buffer.run.bytes) {
@@ -296,9 +340,8 @@ impl<'a> Submission<'a> {
         }
         let snooped = tables.render_snoops_cpu();
         let mut edit = tables.edit();
-        // Remove higher addresses first, so the first run installed in
-        // each leaf is the last one to leave. The batch address still
-        // comes from the last BO in the caller's original order.
+        // Reverse installation order so each first run leaves last.
+        // The batch still comes from the caller's final BO.
         for object in self.objects.into_iter().rev() {
             edit.unmap(object.address(), object.buffer.run.bytes);
             // Persistent aliases do not call cpu_access on each read.

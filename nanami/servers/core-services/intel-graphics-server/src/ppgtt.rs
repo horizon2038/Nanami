@@ -10,7 +10,10 @@ use nanami_uapi::intel_graphics::{Generation, Platform};
 const PAGE: Word = 4096;
 const ENTRY: Word = core::mem::size_of::<u64>();
 const ENTRIES: Word = PAGE / ENTRY;
-const LEAF_SIZE: Word = PAGE * ENTRIES;
+pub(crate) const LEAF_SIZE: Word = PAGE * ENTRIES;
+// Short writes are cheaper than replacing an upper-level entry.
+// Compare with render_binding_latency on the target cache hierarchy.
+pub(crate) const MIN_REUSE_BYTES: Word = 128 * PAGE;
 const VA_SIZE: Word = 1 << 48;
 // Unmapping a private DMA extent defers physical reclamation in Alpha.
 // Bound the high-water mark and reuse empty tables for repeated binds.

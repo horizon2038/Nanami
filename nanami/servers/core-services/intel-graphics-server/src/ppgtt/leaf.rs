@@ -3,10 +3,6 @@
 //! private to an idle RCS address space, never the firmware or scanout.
 use super::{put, Table, Word, ENTRIES, ENTRY, PAGE};
 
-// Short writes are cheaper than replacing an upper-level entry.
-// Compare with render_binding_latency on the target cache hierarchy.
-const MIN_PAGES: Word = 128;
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Run {
     physical: Word,
@@ -80,7 +76,9 @@ impl Table {
         // map() has already ruled out any overlap. A neighbor cannot
         // change the first run, even if it fills the rest of this leaf.
         if !matches!(self.image, Image::First(_)) {
-            self.image = if render && count >= MIN_PAGES && self.slots.iter().all(|&s| s == 0) {
+            self.image = if render && count * PAGE >= super::MIN_REUSE_BYTES
+                && self.slots.iter().all(|&s| s == 0)
+            {
                 Image::First(run)
             } else {
                 Image::Ordinary

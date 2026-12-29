@@ -118,6 +118,71 @@ fn invalid_objects_and_batches_are_rejected_before_mapping() {
 }
 
 #[test]
+fn packed_render_chains_reconnect_the_long_run_in_each_shared_leaf() {
+    use nanami_uapi::intel_graphics::{Generation, Platform};
+
+    let hardware = reset();
+    let mut vm = ppgtt::PageTables::for_render(8, Platform::Gen9(Generation::CoffeeLake)).unwrap();
+    let base = 0x540000000;
+    let lookup = |vm: &ppgtt::PageTables, page| {
+        hardware.0.borrow().translation(vm.root(), base + page * PAGE).unwrap()
+    };
+    let empty = lookup(&vm, 0);
+    // A short tail followed by 464 pages of the next BO, twice. The
+    // third leaf has two small prefixes and a larger object after a gap.
+    let parts = [(0usize, 48), (48, 512), (560, 512), (1072, 8), (1104, 430)];
+    let buffers = parts.map(|(_, n)| GpuBuffer::allocate(n * PAGE).unwrap());
+    for batch in [4, 0, 1] {
+        let mut entries = core::array::from_fn::<_, 5, _>(|i| {
+            object(&buffers[i], base + parts[i].0 * PAGE)
+        });
+        entries.swap(batch, 4);
+        hardware.0.borrow_mut().flushes.clear();
+        let work = Submission::bind(&mut vm, &entries, 8, 8).unwrap();
+        assert_eq!(work.batch, base + parts[batch].0 * PAGE + 8);
+        for page in 0..3 * 512 {
+            let expected = parts.iter().zip(&buffers).find_map(|(&(first, n), b)| {
+                (first..first + n).contains(&page).then(|| (b.local() + (page - first) * PAGE, true))
+            });
+            assert_eq!(lookup(&vm, page), expected.unwrap_or(empty), "page {page}");
+        }
+        work.retire(&mut vm).unwrap();
+        assert!(vm.vacant());
+        for page in 0..3 * 512 {
+            assert_eq!(lookup(&vm, page), empty);
+        }
+        if batch != 4 {
+            // Only short prefixes and the directory links need writing.
+            assert!(hardware.0.borrow().flushes.iter().all(|&(_, len)| len <= 48 * 8));
+        }
+    }
+}
+
+#[test]
+fn a_conflict_after_reordering_keeps_the_prior_mapping_and_discards_new_runs() {
+    use nanami_uapi::intel_graphics::{Generation, Platform};
+
+    let hardware = reset();
+    let mut vm = ppgtt::PageTables::for_render(8, Platform::Gen9(Generation::CoffeeLake)).unwrap();
+    let (physical, local) = request_dma(PAGE).unwrap();
+    let batch = GpuBuffer::allocate(PAGE).unwrap();
+    let packed = GpuBuffer::allocate(400 * PAGE).unwrap();
+    let base = 0x540000000;
+    let tail = base + PAGE * 64;
+    let empty = hardware.0.borrow().translation(vm.root(), base);
+    let objects = [object(&packed, tail), object(&batch, base)];
+    Submission::bind(&mut vm, &objects, 0, 8).unwrap().retire(&mut vm).unwrap();
+    vm.map(base, physical, PAGE).unwrap();
+    assert!(matches!(Submission::bind(&mut vm, &objects, 0, 8), Err(RequestError::Protocol)));
+    assert_eq!(hardware.0.borrow().translation(vm.root(), base), Some((local, true)));
+    for page in 1..512 {
+        assert_eq!(hardware.0.borrow().translation(vm.root(), base + PAGE * page), empty);
+    }
+    vm.unmap(base, PAGE);
+    assert!(vm.vacant());
+}
+
+#[test]
 fn packed_objects_reuse_the_first_run_without_restoring_its_neighbors() {
     use nanami_uapi::intel_graphics::{Generation, Platform};
 

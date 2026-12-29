@@ -2,6 +2,7 @@
 //! images. Copy from guest GEM pages directly to the released image. Only
 //! display servers without packed-image support need a shared legacy canvas.
 use super::*;
+use crate::abi::SLOT_DISPLAY_SERVICE;
 use alloc::collections::BTreeMap;
 use nanami_client::gpu::{self, resource::PACKED_IMAGE};
 
@@ -9,8 +10,6 @@ use nanami_client::gpu::{self, resource::PACKED_IMAGE};
 mod queue;
 #[path = "drm_repair.rs"]
 mod repair;
-
-const SLOT_DISPLAY: Word = 38; // Services and worker ports occupy 20..37, PCB slots start at 40.
 
 #[derive(Default)]
 pub(crate) struct Surfaces {
@@ -46,9 +45,9 @@ impl Surfaces {
         if let Some(port) = self.display {
             return Ok(port);
         }
-        nanami_client::registry::connect_display_service(SLOT_DISPLAY)
+        nanami_client::registry::connect_display_service(SLOT_DISPLAY_SERVICE)
             .map_err(map_request_error)?;
-        let port = nanami_runtime::ipc::process_slot_descriptor(SLOT_DISPLAY);
+        let port = nanami_runtime::ipc::process_slot_descriptor(SLOT_DISPLAY_SERVICE);
         let features = gpu::session::features(port).map_err(map_request_error)?;
         let port = if features & PACKED_IMAGE != 0 {
             port

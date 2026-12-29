@@ -1,15 +1,11 @@
 //! VirtGPU render device backed by the supervisor's GPU service. Device
 //! discovery does not acquire DRM master, open a context or create a window.
 use super::*;
+use crate::abi::{SLOT_GPU_RING_WAKE, SLOT_GPU_SERVICE};
 use alloc::{collections::BTreeMap, rc::Weak};
 use core::cell::RefCell;
 use crate::state::poll_objects::MemoryFile;
 use nanami_client::gpu::{render as service, GPU_SERVICE};
-
-// Slot 38 is the display, slot 15 is audio and 16..19 are native
-// graphics worker aliases. Managed guest PCBs start at slot 40.
-const RING_WAKE: Word = 14;
-const SLOT: Word = 39;
 
 pub(super) fn adapter(r: &Runtime) -> Result<&Adapter, i32> {
     let objects = &r.poll_objects;
@@ -24,8 +20,8 @@ pub(super) fn adapter(r: &Runtime) -> Result<&Adapter, i32> {
         } else {
             GPU_SERVICE
         };
-        let owner = nanami_runtime::connect_service_by_name_with_pid(name, SLOT).map_err(|_| ENODEV)?;
-        objects.render_port.set((nanami_runtime::ipc::process_slot_descriptor(SLOT), owner));
+        let owner = nanami_runtime::connect_service_by_name_with_pid(name, SLOT_GPU_SERVICE).map_err(|_| ENODEV)?;
+        objects.render_port.set((nanami_runtime::ipc::process_slot_descriptor(SLOT_GPU_SERVICE), owner));
     }
     let (port, owner) = objects.render_port.get();
     // SAFETY: the registry supplies the trusted port. Only this supervisor
@@ -38,7 +34,7 @@ pub(super) fn adapter(r: &Runtime) -> Result<&Adapter, i32> {
     let mut features = service::features(port);
     if features & RING_NOTIFICATIONS != 0 && (owner == 0 ||
         nanami_runtime::request_notification_port_copy(
-            owner, nanami_runtime::PROCESS_SLOT_NOTIFICATION, RING_WAKE, RING_EVENT,
+            owner, nanami_runtime::PROCESS_SLOT_NOTIFICATION, SLOT_GPU_RING_WAKE, RING_EVENT,
         ).is_err())
     {
         features &= !RING_NOTIFICATIONS;
@@ -120,7 +116,7 @@ impl Renderer for Context {
     fn submit_unfenced(&self, control: &[u8]) -> Result<(), i32> {
         use nanami_runtime::ipc;
         self.client.submit_unfenced(control, || {
-            ipc::notification_notify(ipc::process_slot_descriptor(RING_WAKE))
+            ipc::notification_notify(ipc::process_slot_descriptor(SLOT_GPU_RING_WAKE))
         }).map_err(|e| {
             nanami_runtime::println!("[alter.gpu] submit bytes={} ring=None error={}", control.len(), e);
             EIO

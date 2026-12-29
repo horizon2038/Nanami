@@ -9,6 +9,25 @@ mod record_lock_tests;
 extern crate self as a9n_abi;
 extern crate self as nanami_client;
 extern crate self as nanami_runtime;
+#[path = "../../nanami/servers/apps/alter/shared/src/common/abi.rs"]
+mod abi;
+
+#[test]
+fn vm_worker_does_not_replace_a_graphics_endpoint() {
+    use abi::*;
+    let mut live = std::collections::BTreeSet::new();
+    // The VM worker can bind before either DRM node opens. Keep its
+    // capability alive through display, render and audio initialization.
+    for slot in [
+        SLOT_VM_WORKER, SLOT_GPU_RING_WAKE, SLOT_AUDIO_SERVICE,
+        SLOT_DISPLAY_SERVICE, SLOT_GPU_SERVICE,
+    ].into_iter().chain(SLOT_GRAPHICS_WORKER_BASE..SLOT_GRAPHICS_WORKER_BASE + 4) {
+        assert!((8..ALTER_MANAGED_PCB_SLOT_BASE).contains(&slot));
+        // 20..=37 belong to service, notification and I/O worker ports.
+        assert!(!(SLOT_SERVICE_PORT..=37).contains(&slot));
+        assert!(live.insert(slot), "duplicate endpoint slot {slot}");
+    }
+}
 
 thread_local! {
     static GPU_LAUNCHER: std::cell::Cell<usize> = const { std::cell::Cell::new(42) };

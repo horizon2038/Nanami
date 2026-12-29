@@ -2,18 +2,16 @@
 //! Only short context commands (ring setup, waits and teardown) transit
 //! the supervisor. Vulkan calls go directly through the shared vkr ring.
 use super::*;
+use crate::abi::SLOT_GRAPHICS_WORKER_BASE;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use nanami_uapi::alter::venus as wire;
 
-// Slots 16..19 correspond one-to-one with the four graphics sessions.
 // A new owner replaces only the notification alias for this session.
-const SLOT_BASE: Word = 16;
-
 fn slot(session: Word) -> Result<Word, i32> {
     if !(1..=4).contains(&session) {
         return Err(ENODEV);
     }
-    Ok(SLOT_BASE + session - 1)
+    Ok(SLOT_GRAPHICS_WORKER_BASE + session - 1)
 }
 
 pub(crate) fn wake(session: Word) -> Result<(), i32> {

@@ -1239,18 +1239,9 @@ impl Compositor {
             { continue; }
             let Some(center) = intersect_rect(window.content_rect(), dirty) else { continue; };
             if contains_rect_fully(window.content_rect(), dirty) { break; }
-            let right = center.x.saturating_add(center.width);
-            let bottom = center.y.saturating_add(center.height);
-            let dirty_right = dirty.x.saturating_add(dirty.width);
-            let dirty_bottom = dirty.y.saturating_add(dirty.height);
             *budget -= 1;
             self.render_rect_unpartitioned(center);
-            for part in [
-                Rect::new(dirty.x, dirty.y, dirty.width, center.y - dirty.y),
-                Rect::new(dirty.x, bottom, dirty.width, dirty_bottom - bottom),
-                Rect::new(dirty.x, center.y, center.x - dirty.x, center.height),
-                Rect::new(right, center.y, dirty_right - right, center.height),
-            ] {
+            for part in dirty.outside(center) {
                 self.render_rect_partitioned(part, index, budget);
             }
             return;

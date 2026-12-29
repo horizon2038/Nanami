@@ -93,6 +93,20 @@ impl Rect {
         self.width <= 0 || self.height <= 0
     }
 
+    // The caller has intersected the inner rectangle with this one.
+    pub(crate) fn outside(self, center: Self) -> [Self; 4] {
+        let right = center.x.saturating_add(center.width);
+        let bottom = center.y.saturating_add(center.height);
+        let outer_right = self.x.saturating_add(self.width);
+        let outer_bottom = self.y.saturating_add(self.height);
+        [
+            Self::new(self.x, self.y, self.width, center.y - self.y),
+            Self::new(self.x, bottom, self.width, outer_bottom - bottom),
+            Self::new(self.x, center.y, center.x - self.x, center.height),
+            Self::new(right, center.y, outer_right - right, center.height),
+        ]
+    }
+
     pub fn inflate(self, amount: i32) -> Self {
         Self {
             x: self.x.saturating_sub(amount),

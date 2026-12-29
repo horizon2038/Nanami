@@ -140,29 +140,44 @@ impl Framebuffer {
         if !self.writable() {
             return;
         }
-        let stride = self.screen.stride_bytes;
+        let to_rect = |r: gpu::Rect| {
+            Rect::new(r.x as i32, r.y as i32, r.width as i32, r.height as i32)
+        };
         for old in &front.damage[..front.count] {
-            if repaint
-                .iter()
-                .filter_map(|&r| self.clip_present_rect(r))
-                .any(|r| {
-                    r.x <= old.x
-                        && r.y <= old.y
-                        && r.x + r.width >= old.x + old.width
-                        && r.y + r.height >= old.y + old.height
-                })
-            {
-                continue;
-            }
-            for y in old.y..old.y + old.height {
-                let offset = stride * y + old.x * 4;
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        (front.surface.address + offset) as *const u8,
-                        (self.vaddr + offset) as *mut u8,
-                        old.width * 4,
-                    );
+            let mut repairs = [Rect::EMPTY; 16];
+            repairs[0] = to_rect(*old);
+            let mut n = 1;
+            for r in repaint.iter().filter_map(|&r| self.clip_present_rect(r)).map(to_rect) {
+                // Traverse backwards. Swapping in the tail only moves a
+                // piece already checked against this repaint.
+                for i in (0..n).rev() {
+                    let Some(overlap) = super::intersect_rect(repairs[i], r) else { continue };
+                    let parts = repairs[i].outside(overlap);
+                    let count = parts.iter().filter(|p| !p.is_empty()).count();
+                    if n - 1 + count > repairs.len() {
+                        // A fragmented frame can copy extra pixels. The
+                        // normal repaint still overwrites them.
+                        continue;
+                    }
+                    n -= 1;
+                    repairs[i] = repairs[n];
+                    for part in parts.into_iter().filter(|p| !p.is_empty()) {
+                        repairs[n] = part;
+                        n += 1;
+                    }
                 }
+                if n == 0 {
+                    break;
+                }
+            }
+            // Both planes have the same validated 32-bit linear layout.
+            // Use the packed-frame path for any full-width bands left over.
+            for r in &repairs[..n] {
+                self.blit_bgra32_from_alpha(
+                    r.x, r.y, r.width, r.height, front.surface.address,
+                    front.surface.layout.bytes, front.surface.layout.stride / 4,
+                    r.x as usize, r.y as usize, u8::MAX,
+                );
             }
         }
     }

@@ -893,6 +893,47 @@ fn direct_compositor_alternates_two_planes_and_repairs_incremental_damage() {
 }
 
 #[test]
+fn direct_scanout_repairs_only_pixels_left_uncovered_by_combined_repaint() {
+    use framebuffer::Rect;
+    let mut fb = direct_screen(true, false);
+    let full = Rect::new(0, 0, 800, 600);
+    fb.fill_rect_clip(full, 1234);
+    fb.present_composited(&[full]).unwrap();
+    let repaint = [
+        Rect::new(-10, -9, 410, 609),
+        Rect::new(400, 0, 401, 297),
+        Rect::new(360, 240, 437, 370),
+        Rect::new(0, 0, 800, 0),
+    ];
+    fb.prepare_scanout(&repaint);
+    let pixels = unsafe { core::slice::from_raw_parts(fb.vaddr() as *const u32, 800 * 600) };
+    for (i, &pixel) in pixels.iter().enumerate() {
+        let visible = i % 800 >= 797 && i / 800 >= 297;
+        assert_eq!(pixel, if visible { 1234 } else { 0 }, "index {i}");
+    }
+}
+
+#[test]
+fn direct_scanout_preserves_old_damage_after_repair_fragment_budget_exhaustion() {
+    use framebuffer::Rect;
+    let mut fb = direct_screen(false, false);
+    let full = Rect::new(0, 0, 800, 600);
+    fb.fill_rect_clip(full, 1);
+    fb.present_composited(&[full]).unwrap();
+    let repaint: Vec<_> = (0..64).map(|i| Rect::new(5 + 12 * i, 17, 4, 560)).collect();
+    fb.prepare_scanout(&repaint);
+    for &r in &repaint {
+        fb.fill_rect_clip(r, 2);
+    }
+    let pixels = unsafe { core::slice::from_raw_parts(fb.vaddr() as *const u32, 800 * 600) };
+    for (i, &pixel) in pixels.iter().enumerate() {
+        let x = i % 800;
+        let changed = x < 768 && (5..9).contains(&(x % 12)) && (17..577).contains(&(i / 800));
+        assert_eq!(pixel, if changed { 2 } else { 1 }, "index {i}");
+    }
+}
+
+#[test]
 fn direct_cache_ranges_cover_repairs_without_accumulating_history() {
     let mut fb = direct_screen(true, false);
     let paint = |x| framebuffer::Rect::new(x, 0, 4, 8);

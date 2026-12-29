@@ -123,10 +123,13 @@ use the synchronous request.
 Honoka tests two imports at startup before enabling the path. It
 rotates the drawing surface only after the live plane address and
 previous release point are confirmed. Before composing a new frame
-it repairs stale pixels in the idle buffer unless repaint covers them.
-It includes these repairs in the cache hints, then retains just this
-frame's changes for the next repair. Releasing a displayed image
-first returns the display to a private copy. On an uncertain flip
+it subtracts the new repaint rectangles from each stale region on
+the idle buffer. Each region has space for 16 pieces. If a split would
+exceed that limit Honoka keeps the unsplit piece for repair. Repairs
+use the opaque row copy path, including packed full-width spans.
+Honoka includes repairs in the cache hints and retains only the current
+frame's changes for the next repair. Releasing a displayed image first
+returns the display to a private copy. On an uncertain flip
 the driver keeps both GGTT ranges and DMA allocations pinned and
 Honoka stops using both mappings. A successful direct presentation
 of Honoka's canvas still includes composition of visible windows.

@@ -152,6 +152,19 @@ from the last clock reading before the service call to a fresh reading
 at the pointer query. An old bound shortens the reuse interval. An
 early stop threshold requires a position check before the write.
 
+The x86 [boot list](../nanami/servers/boot-list) gives the Intel HD
+Audio driver the same CPU preference as Alter. This keeps synchronous
+calls local when the preferred CPU is available. The driver's priority
+stays at 23. Other providers can choose their own placement.
+
+In two four-vCPU KVM runs of Chromium playing a 1080p60 clip on an
+Intel N150, the supervisor spent 743 ms in `SYNC_PTR`, `WRITEI_FRAMES`
+and `DELAY` over a 14.30 s sample with the driver on another CPU
+(2,408 calls). With the driver local, the total was 520 ms over
+14.19 s (2,365 calls). These elapsed times include scheduling delays.
+The median request cost depends on the operation and on whether the
+adapter already has a recent position.
+
 ## Verify a disk
 
 The following checks use a snapshot and require no host sound service.

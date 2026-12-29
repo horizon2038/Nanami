@@ -554,6 +554,7 @@ The x86_64 boot list sets two priority-class placement preferences.
 @placement 21 0
 @placement 22 0
 @process ./bin/ext2-server placement=21
+@process ./bin/intel-hd-audio-server priority=23 placement=21
 @process ./bin/hpet-server priority=30 placement=21
 ```
 
@@ -567,9 +568,11 @@ Linux guests at priority 4, rendering and disk drivers keep their existing
 placement rules. Requests from a guest running on another CPU still cross
 cores, and competing for CPU 0 may cost more on other workloads.
 
-The x86 boot list gives ext2 and HPET the CPU preference of their POSIX
-and Alter clients. Alter makes a synchronous call to HPET whenever its
-earliest alarm changes. Keeping that call local avoids a cross-core
+The x86 boot list gives ext2, Intel HD Audio and HPET the CPU preference
+of their POSIX and Alter clients. The audio driver runs at priority 23
+and handles synchronous [ALSA writes and position queries](audio.md#alsa-playback).
+Alter also makes a synchronous call to HPET whenever its earliest alarm
+changes. Keeping that call local avoids a cross-core
 round trip on the path that arms sleeps, futex waits and audio playback.
 HPET still runs at priority 30. The periodic timer fallback keeps its
 automatic placement.

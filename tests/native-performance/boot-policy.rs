@@ -250,7 +250,6 @@ fn virtio_net_follows_the_network_service_without_moving_other_drivers() {
         assert_eq!((cpu, slots), (expected, 1));
         for path in [
             "./bin/intel-net",
-            "./bin/intel-hd-audio-server",
             "./bin/ahci-server",
             "./bin/virtio-blk-server",
         ] {
@@ -262,7 +261,7 @@ fn virtio_net_follows_the_network_service_without_moving_other_drivers() {
 }
 
 #[test]
-fn hpet_follows_alter_without_changing_irq_priority_or_periodic_fallback() {
+fn hpet_and_hda_follow_alter_without_changing_priorities_or_periodic_fallback() {
     let boot = include_str!("../../nanami/servers/boot-list");
     let service = include_str!("../../nanami/servers/system-list")
         .lines()
@@ -273,16 +272,19 @@ fn hpet_follows_alter_without_changing_irq_priority_or_periodic_fallback() {
     for (config, cores, expected) in [(boot, 4, 0), (&moved, 4, 2), (&moved, 2, 1), (&moved, 1, 0)]
     {
         let rules = ProcessPolicies::parse(config, cores).unwrap();
-        let timer = rules.for_image("./bin/hpet-server");
-        assert_eq!(timer.priority(None).unwrap(), 30);
-        assert_eq!(timer.placement_class(30), class);
-        assert_eq!(timer.affinity, None);
-        let mut slots = 0;
-        let cpu = rules.select_affinity(timer.placement_class(30), timer.affinity, || {
-            slots += 1;
-            cores - 1
-        });
-        assert_eq!((cpu, slots), (expected, 1));
+        for (image, priority) in [("./bin/hpet-server", 30), ("./bin/intel-hd-audio-server", 23)] {
+            let driver = rules.for_image(image);
+            assert_eq!(driver.priority(None).unwrap(), priority);
+            assert_eq!(driver.placement_class(priority), class, "{image}");
+            assert_eq!(driver.affinity, None);
+            assert!(!driver.platform_information && !driver.service_admin);
+            let mut slots = 0;
+            let cpu = rules.select_affinity(driver.placement_class(priority), driver.affinity, || {
+                slots += 1;
+                cores - 1
+            });
+            assert_eq!((cpu, slots), (expected, 1), "{image}");
+        }
         let fallback = rules.for_image("./bin/timer-server");
         assert_eq!(fallback.placement_class(30), 30);
     }

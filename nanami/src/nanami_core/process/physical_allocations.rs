@@ -10,6 +10,32 @@ const PAGE_WORD_COUNTS: bool = match option_env!("NANAMI_PFN_WORD_COUNTS") {
     None => true,
 };
 
+/// Collect a request-local snapshot from newest-first ownership records.
+/// A failed hint keeps incremental growth. It never limits the number of rows.
+pub(super) fn page_snapshot<T>(
+    rows: impl Iterator<Item = T>, capacity: usize, address: impl Fn(&T) -> usize,
+) -> Vec<T> {
+    let mut pages = Vec::new();
+    let _ = pages.try_reserve_exact(capacity);
+    let mut descending = true;
+    let mut previous = None;
+    for row in rows {
+        let va = address(&row);
+        if previous.is_some_and(|prev| prev <= va) { descending = false; }
+        previous = Some(va);
+        pages.push(row);
+    }
+    // Strict descending order proves uniqueness. Stable sorting on any
+    // other order preserves the newest record at a duplicated address.
+    if descending {
+        pages.reverse();
+    } else {
+        pages.sort_by_key(&address);
+        pages.dedup_by_key(|row| address(row));
+    }
+    pages
+}
+
 #[derive(Default)]
 pub(super) struct PhysicalAllocations {
     active: Index<usize>,
@@ -569,24 +595,8 @@ impl PhysicalAllocations {
     pub(super) fn page_references_reserved(
         &self, pid: usize, start: usize, end: usize, capacity: usize,
     ) -> Vec<PhysicalPageReference> {
-        let mut references = Vec::new();
-        // A failed optimization reservation retains the original incremental
-        // growth path. The hint is neither a row limit nor ownership proof.
-        let _ = references.try_reserve_exact(capacity);
-        let mut descending = true;
-        let mut previous = None;
-        for reference in self.page_reference_walk(pid, start, end) {
-            let allocation = reference.allocation;
-            if previous.is_some_and(|va| va <= allocation.base_va) { descending = false; }
-            previous = Some(allocation.base_va);
-            references.push(reference);
-        }
-        // Strict order proves unique VAs. Duplicates must retain the original
-        // stable sort so their newest chain entry continues to win dedup.
-        if descending { references.reverse(); }
-        else { references.sort_by_key(|reference| reference.allocation.base_va); }
-        references.dedup_by_key(|reference| reference.allocation.base_va);
-        references
+        page_snapshot(self.page_reference_walk(pid, start, end), capacity,
+            |reference| reference.allocation.base_va)
     }
 
     /// Active records, borrowed only for this metadata walk. The indexed path

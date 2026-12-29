@@ -483,6 +483,56 @@ fn optional_owner_lookup_allocation_failure_keeps_the_original_complete_walk() {
 }
 
 #[test]
+fn fork_snapshot_keeps_exact_sparse_keys_and_the_newest_owner_after_hint_failure() {
+    use nanami_core::process::ProcessPhysicalAllocation;
+    let mut m = manager();
+    for pid in 1..=3 { install(&mut m, pid, 200 + pid); }
+    m.share_address_space(2, 1).unwrap();
+    let base = 0x400000;
+    for (slot, offset) in [0, 1, 0x3000, 0x5000, 0x3000, 0x2000].into_iter().enumerate() {
+        m.register_pool_alias(1, base + offset, slot, 80000 + slot).unwrap();
+    }
+    m.register_pool_alias(3, base, 10, 300000).unwrap();
+    m.register_pool_allocation(1, base + 0x1000, 12, 500000, 2).unwrap();
+    let end = base + 0x5000;
+    let expected = m.private_page_references(1, base, end);
+    let bytes = size_of::<ProcessPhysicalAllocation>();
+    assert!(bytes < size_of::<nanami_core::process::PhysicalPageReference>());
+    COUNT_LAYOUT.with(|count| count.set(Some((41 * bytes, 0))));
+    let compact = m.fork_page_allocations(2, base, end, 41);
+    assert_eq!(COUNT_LAYOUT.with(|count| count.take()), Some((41 * bytes, 1)));
+    assert!(compact.iter().copied().eq(expected.iter().map(|row| row.allocation)));
+    assert_eq!(expected.len(), 4);
+    assert_eq!(expected[1].allocation.base_va, base + 1);
+    assert_eq!(expected[3].allocation.base_page, 80004);
+    for capacity in [0, 1, 41] {
+        if capacity == 41 {
+            FAIL_LOOKUP_BYTES.with(|fail| fail.set(capacity * bytes));
+        }
+        let pages = m.fork_page_allocations(2, base, end, capacity);
+        assert_eq!(FAIL_LOOKUP_BYTES.with(|fail| fail.replace(0)), 0);
+        assert!(pages.iter().copied().eq(expected.iter().map(|row| row.allocation)));
+    }
+}
+
+#[test]
+fn fork_reservation_filter_follows_the_vm_owner_and_only_excludes_exact_single_pages() {
+    let mut m = manager();
+    for pid in 1..=3 { install(&mut m, pid, 200 + pid); }
+    m.share_address_space(2, 1).unwrap();
+    let single = m.reserve_shared_memory(1, 1, usize::MAX).unwrap();
+    let pair = m.reserve_shared_memory(2, 2, usize::MAX).unwrap();
+    let reserved = m.single_page_reservations(2);
+    assert!(reserved(single.base_va));
+    assert!(!reserved(single.base_va + 1));
+    assert!(!reserved(pair.base_va));
+    assert!(!reserved(pair.base_va + 4096));
+    assert!(!m.single_page_reservations(3)(single.base_va));
+    m.recycle_shared_memory(1, single);
+    assert!(!m.single_page_reservations(2)(single.base_va));
+}
+
+#[test]
 fn page_ranges_keep_exact_owner_keys_duplicates_holes_and_limits() {
     let mut m = manager();
     install(&mut m, 1, 201);

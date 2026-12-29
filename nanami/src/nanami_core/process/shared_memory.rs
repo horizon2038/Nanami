@@ -420,6 +420,13 @@ impl ProcessManager {
         Ok(reservation)
     }
 
+    /// Resolve the VM owner once for the immutable fork eligibility pass.
+    /// As in shared_memory_reservation(pid, va, 1), both keys must match.
+    pub(crate) fn single_page_reservations(&self, pid: usize) -> impl Fn(usize) -> bool + Copy + '_ {
+        let space = self.shared_memory.get(&self.memory_owner_pid(pid));
+        move |va| space.and_then(|s| s.active.get(&va)).is_some_and(|r| r.page_count == 1)
+    }
+
     pub fn shared_memory_reservation(
         &self,
         pid: usize,

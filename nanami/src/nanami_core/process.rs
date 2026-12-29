@@ -1198,34 +1198,9 @@ impl ProcessManager {
         if let Some(pages) = self.physical_allocations.small_indexed_pages(pid, base_va, end_va, usize::MAX) {
             return pages;
         }
-        let mut pages = Vec::new();
-        let mut descending = true;
-        let mut previous = None;
-        for allocation in self
-            .physical_allocations
-            .pages_in_range(pid, base_va, end_va)
-            .filter(|allocation| {
-                allocation.page_count == 1
-                    && allocation.base_va >= base_va
-                    && allocation.base_va < end_va
-                    && (allocation.base_va - base_va) % USER_PAGE_SIZE == 0
-            })
-        {
-            if previous.is_some_and(|va| va <= allocation.base_va) { descending = false; }
-            previous = Some(allocation.base_va);
-            pages.push(allocation);
-        }
-        // Stable sorting retains the newest reference at a duplicated VA,
-        // matching find_active_physical_allocation_reference's existing rule.
-        // Strict descending order also proves uniqueness. Normal sequential
-        // page construction prepends these nodes; reverse without sort scratch.
-        // Duplicates/other order retain stable sorting and newest-VA selection.
-        if descending { pages.reverse(); }
-        else {
-            pages.sort_by_key(|allocation| allocation.base_va);
-            pages.dedup_by_key(|allocation| allocation.base_va);
-        }
-        pages
+        let rows = self.physical_allocations.pages_in_range(pid, base_va, end_va)
+            .filter(|row| (row.base_va - base_va) % USER_PAGE_SIZE == 0);
+        physical_allocations::page_snapshot(rows, 0, |row| row.base_va)
     }
 
     /// Bounded, request-local optimization metadata. Allocation failure, excess
@@ -1256,6 +1231,16 @@ impl ProcessManager {
             return None;
         }
         Some(pages)
+    }
+
+    /// Fork only reads ownership. Avoid carrying a mutation handle for
+    /// every page and size the hint from actual candidates across sparse VAs.
+    pub(crate) fn fork_page_allocations(
+        &self, pid: usize, start: usize, end: usize, candidates: usize,
+    ) -> Vec<ProcessPhysicalAllocation> {
+        let rows = self.private_page_reference_walk(pid, start, end)
+            .map(|reference| reference.allocation);
+        physical_allocations::page_snapshot(rows, candidates, |row| row.base_va)
     }
 
     pub fn private_page_references(

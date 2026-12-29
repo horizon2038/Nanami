@@ -1244,6 +1244,11 @@ This is a user-level authority boundary, not a Kernel ABI change or COW itself.
 The x86_64 Linux fork path additionally opts into private-page sharing.
 Alpha aliases only tracked, owned backing; eligible writable runs use COW,
 while the stack, hot allocator prefix and PROT_NONE pages retain eager copies.
+The fork snapshot stores a 40-byte allocation record on x86_64. Detaching a
+page still needs the 56-byte reference with an owner and slot index. The
+snapshot uses the number of candidate pages as an initial capacity hint,
+keeps the newest record at duplicate addresses, and checks single-page
+reservations against the same VM owner throughout the eligibility pass.
 A separate VM index records shared private backing without
 changing R/W/X bits or capability descriptors. Normal native and FreeBSD forks
 retain the zero-option eager protocol, as do production non-x86 backends.

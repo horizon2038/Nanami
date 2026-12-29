@@ -132,8 +132,9 @@ impl Alpha {
             // Only exact ownership records at candidate VAs can be shared.
             // Keep the original stable/newest selection inside this span,
             // without collecting writable heap/stack tails outside it.
-            self.processes.private_page_references(
+            self.processes.fork_page_allocations(
                 source, candidates[0].0, candidates[candidates.len() - 1].0.saturating_add(1),
+                candidates.len(),
             )
         } else { Vec::new() };
         #[cfg(not(test))]
@@ -143,6 +144,7 @@ impl Alpha {
         let mut source_pages = if has_candidates {
             self.processes.vm_space(source).map(|vm| vm.snapshot_page_cursor())
         } else { None };
+        let reserved = self.processes.single_page_reservations(source);
         let mut reference_index = 0;
         let mut shared_count = 0;
         for &(va, permissions) in candidates {
@@ -152,14 +154,14 @@ impl Alpha {
             // Both snapshots are in ascending VA order. Consume ownership
             // gaps once rather than restarting a search at every backed page.
             while reference_index < references.len()
-                && references[reference_index].allocation.base_va < va
+                && references[reference_index].base_va < va
             {
                 reference_index += 1;
             }
             let candidate = references.get(reference_index)
-                .filter(|r| r.allocation.base_va == va).map(|_| reference_index);
+                .filter(|r| r.base_va == va).map(|_| reference_index);
             let eligible = if let Some(index) = candidate {
-                let allocation = references[index].allocation;
+                let allocation = references[index];
                 let count = self.processes.physical_reference_count(allocation);
                 let cursor = source_pages.as_mut().ok_or(CapabilityError::InvalidArgument)?;
                 let expected = if allocation.owns_frame_cap {
@@ -168,17 +170,14 @@ impl Alpha {
                 // Fork accepts only the descriptor selected by ownership,
                 // even if there is also a pool alias for the same page.
                 expected.is_some_and(|frame| cursor.page_matches(va, frame, frame, count))
-                    && self
-                        .processes
-                        .shared_memory_reservation(source, va, 1)
-                        .is_none()
+                    && !reserved(va)
             } else {
                 false
             };
             if eligible {
                 // Only overwrite an already-consumed prefix: shared_count is
-                // never greater than reference_index. Keep exact ownership
-                // handles in VA order without a second per-page allocation.
+                // never greater than reference_index. Keep exact allocations
+                // in VA order without a second per-page allocation.
                 references[shared_count] = references[candidate.unwrap()];
                 shared_count += 1;
             }
@@ -203,13 +202,13 @@ impl Alpha {
                 continue;
             }
             let share = references.get(shared_cursor)
-                .is_some_and(|reference| reference.allocation.base_va == pages[begin].0);
+                .is_some_and(|reference| reference.base_va == pages[begin].0);
             let mut end = begin + 1;
             while end < pages.len()
                 && devices.get(device_cursor).is_none_or(|(va, _)| *va != pages[end].0)
                 && pages[end - 1].0.checked_add(PAGE_SIZE) == Some(pages[end].0)
                 && references.get(shared_cursor + if share { end - begin } else { 0 })
-                    .is_some_and(|reference| reference.allocation.base_va == pages[end].0) == share
+                    .is_some_and(|reference| reference.base_va == pages[end].0) == share
                 && (share || pages[end].1 == pages[begin].1)
             {
                 end += 1;
@@ -270,7 +269,7 @@ impl Alpha {
                     first,
                     references[shared_cursor..shared_cursor + run.len()]
                         .iter()
-                        .map(|reference| reference.allocation.base_page),
+                        .map(|reference| reference.base_page),
                 )?;
                 let deferred_kind = |permissions| match permissions {
                     1 | 4 | 5 if DEFER_FORK_READONLY => 1,
@@ -332,14 +331,13 @@ impl Alpha {
     /// child references. Keep process cap nodes distinct from pool nodes.
     fn downgrade_fork_prefix(
         &mut self, pid: usize, context: &ProcessMemoryContext, pages: &[(usize, usize)],
-        aliases: &[PhysicalPageReference],
+        aliases: &[ProcessPhysicalAllocation],
     ) -> Result<usize, CapabilityError> {
         let (base, rights) = pages[0];
-        let first = aliases[0].allocation;
+        let first = aliases[0];
         let vm = self.processes.vm_space(pid).ok_or(CapabilityError::Fatal)?;
         let limit = (FRAME_WORD_BYTES - base % FRAME_WORD_BYTES) / PAGE_SIZE;
-        let len = pages.iter().zip(aliases).take(limit).enumerate().take_while(|&(i, (&(va, p), r))| {
-            let a = r.allocation;
+        let len = pages.iter().zip(aliases).take(limit).enumerate().take_while(|&(i, (&(va, p), a))| {
             p == rights && a.owns_frame_cap == first.owns_frame_cap
                 && (if a.owns_frame_cap { a.start_slot == first.start_slot + i }
                     else { a.base_page == first.base_page + i })
@@ -385,16 +383,16 @@ impl Alpha {
     /// has one set of logical rights and fits in a single leaf table.
     fn publish_fork_aliases(
         &mut self, target: usize, space: CapabilityDescriptor, base: usize, permissions: usize,
-        aliases: &[PhysicalPageReference], deferred: bool,
+        aliases: &[ProcessPhysicalAllocation], deferred: bool,
     ) -> Result<(), CapabilityError> {
         let mut storage = [0; FRAME_WORD_PAGES];
         let frames = &mut storage[..aliases.len()];
-        let first = aliases[0].allocation.base_page;
+        let first = aliases[0].base_page;
         let contiguous = aliases.iter().enumerate()
-            .all(|(i, row)| row.allocation.base_page == first + i);
+            .all(|(i, row)| row.base_page == first + i);
         if !contiguous || self.memory.read_ready_pool_frames(first, frames).is_err() {
             for (frame, row) in frames.iter_mut().zip(aliases) {
-                *frame = self.memory.physical_frame_descriptor_from_index(row.allocation.base_page)
+                *frame = self.memory.physical_frame_descriptor_from_index(row.base_page)
                     .ok_or(CapabilityError::Fatal)?;
             }
         }
@@ -421,9 +419,9 @@ impl Alpha {
         let mut offset = 0;
         while offset < frames.len() {
             let va = base + offset * PAGE_SIZE;
-            let start = aliases[offset].allocation.base_page;
+            let start = aliases[offset].base_page;
             let mut len = 1;
-            while offset + len < frames.len() && aliases[offset + len].allocation.base_page == start + len {
+            while offset + len < frames.len() && aliases[offset + len].base_page == start + len {
                 len += 1;
             }
             if let Some((node, slot, count)) = map_prefix(va, len, |n| self.memory.ready_ram_slots(start, n)) {

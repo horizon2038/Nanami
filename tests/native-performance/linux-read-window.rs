@@ -130,9 +130,11 @@ fn replacement_releases_all_victims_once_before_publishing_any_grant() {
     for failure in 0..4 {
         let reader = ReadWindow::new();
         let mut machine = Machine { batch: true, ..Machine::default() };
-        for page in 1..=68 {
+        // Start on a set boundary to fill all 64 slots before testing eviction.
+        let base = 64;
+        for page in base..base + 68 {
             machine.page(7, page * PAGE, page as u8);
-            if page <= 64 {
+            if page < base + 64 {
                 assert!(reader.copy_into(7, 1, 7, page * PAGE,
                     &mut [MaybeUninit::uninit()], &mut machine));
             }
@@ -141,7 +143,7 @@ fn replacement_releases_all_victims_once_before_publishing_any_grant() {
         machine.lost_release_reply = failure == 2;
         machine.bad_release_reply = failure == 3;
         let mut bytes = [MaybeUninit::new(0xa5); 4 * PAGE];
-        let copied = reader.copy_into(7, 1, 7, 65 * PAGE, &mut bytes, &mut machine);
+        let copied = reader.copy_into(7, 1, 7, (base + 64) * PAGE, &mut bytes, &mut machine);
         assert_eq!(machine.release_batches, 1);
         assert_eq!(machine.releases, 4);
         assert_eq!(copied, failure == 0);
@@ -157,10 +159,10 @@ fn replacement_releases_all_victims_once_before_publishing_any_grant() {
             assert!(!reader.has_owner(7));
             assert_eq!(machine.releases, 4 + if failure == 1 { 61 } else { 64 });
             assert!(machine.maps.is_empty());
-            assert!(reader.copy_into(7, 1, 7, 65 * PAGE, &mut bytes, &mut machine));
+            assert!(reader.copy_into(7, 1, 7, (base + 64) * PAGE, &mut bytes, &mut machine));
         }
         for (i, fragment) in bytes.chunks(PAGE).enumerate() {
-            assert!(fragment.iter().all(|b| unsafe { b.assume_init() } == (65 + i) as u8));
+            assert!(fragment.iter().all(|b| unsafe { b.assume_init() } == (base + 64 + i) as u8));
         }
     }
 }
@@ -173,7 +175,7 @@ fn full_lease_invalidation_batches_all_slots_without_touching_source_bytes() {
             let writer = WriteWindow::new();
             let mut machine = Machine::default();
             for index in 0..pages {
-                let page = (index + 1) * PAGE;
+                let page = (index + 64) * PAGE;
                 machine.page(7, page, index as u8);
                 if write { assert!(writer.copy_from(7, 1, 7, page, &[index as u8], &mut machine)); }
                 else { assert!(reader.copy_into(7, 1, 7, page, &mut [MaybeUninit::uninit()], &mut machine)); }
@@ -185,7 +187,7 @@ fn full_lease_invalidation_batches_all_slots_without_touching_source_bytes() {
             assert_eq!(machine.releases, pages);
             assert!(machine.maps.is_empty());
             assert!(!reader.has_owner(7)); assert!(!writer.has_owner(7));
-            for index in 0..pages { assert!(machine.pages[&(7, (index + 1) * PAGE)].borrow().iter().all(|&byte| byte == index as u8)); }
+            for index in 0..pages { assert!(machine.pages[&(7, (index + 64) * PAGE)].borrow().iter().all(|&byte| byte == index as u8)); }
         }
     }
 }
@@ -360,6 +362,53 @@ fn invalid_ranges_clear_the_owner_and_failed_range_releases_remain_inert_and_own
     machine.fail_release = false;
     writer.clear_owner(7, &mut machine);
     assert!(!writer.has_owner(7));
+    assert!(machine.maps.is_empty());
+}
+
+#[test]
+fn spaced_reads_do_not_contend_for_one_set() {
+    for stride in [16, 256, 512, 4096, 65536, 1 << 20] {
+        let window = ReadWindow::new();
+        let mut machine = Machine::default();
+        for i in 0..16 {
+            machine.page(7, (1 + i * stride) * PAGE, i as u8);
+        }
+        for _ in 0..4 {
+            for i in 0..16 {
+                let page = (1 + i * stride) * PAGE;
+                assert_eq!(read(&window, &mut machine, 7, 1, 7, page), Some([i as u8; 32]));
+            }
+        }
+        if option_env!("NANAMI_LEASE_OWNER_HASH") != Some("0") {
+            assert_eq!((machine.grants, machine.releases), (16, 0), "stride={stride}");
+        }
+        window.clear_owner(7, &mut machine);
+        assert!(machine.maps.is_empty());
+    }
+}
+
+#[test]
+fn recent_single_page_read_survives_the_next_collision() {
+    let window = ReadWindow::new();
+    let mut machine = Machine::default();
+    // The page numbers 0x11, 0x22, ... fold into the same set.
+    let stride = if option_env!("NANAMI_LEASE_OWNER_HASH") == Some("0") { 16 } else { 17 };
+    for i in 1..=5 {
+        let page = i * stride * PAGE;
+        machine.page(7, page, i as u8);
+        if i == 5 {
+            assert_eq!(read(&window, &mut machine, 7, 1, 7, stride * PAGE), Some([1; 32]));
+        }
+        assert_eq!(read(&window, &mut machine, 7, 1, 7, page), Some([i as u8; 32]));
+    }
+    assert_eq!((machine.grants, machine.releases), (5, 1));
+    assert!(window.resident(7, 1, stride * PAGE));
+    assert!(!window.resident(7, 1, 2 * stride * PAGE));
+    // A hit resamples guest data, and never carries a lease into a new epoch.
+    machine.pages[&(7, stride * PAGE)].borrow_mut()[..32].fill(42);
+    assert_eq!(read(&window, &mut machine, 7, 1, 7, stride * PAGE), Some([42; 32]));
+    assert!(!window.resident(7, 2, stride * PAGE));
+    window.clear_owner(7, &mut machine);
     assert!(machine.maps.is_empty());
 }
 

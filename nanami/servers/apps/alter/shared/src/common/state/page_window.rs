@@ -105,20 +105,31 @@ struct Cache {
     state: RefCell<State>,
 }
 impl Cache {
-    fn set(owner: Word, page: Word) -> usize {
+    fn set(&self, owner: Word, page: Word) -> usize {
         if option_env!("NANAMI_LEASE_OWNER_HASH") == Some("0") {
             return ((page / PAGE) ^ owner.rotate_right(3)) & (SETS - 1);
         }
-        // Mix the whole VM owner: adjacent PIDs must not force their identical
-        // stack VAs into one four-way set. Keep page bits separate so each
-        // consecutive run of SETS pages still occupies distinct sets. The
-        // generation is deliberately excluded for preserve_disjoint's leases.
+        // Spread identical stack VAs across owners. Keep the generation
+        // out of the index so preserve_disjoint can advance it in place.
         let mut hash = owner as u64;
         hash ^= hash >> 30;
         hash = hash.wrapping_mul(0xbf58476d1ce4e5b9);
         hash ^= hash >> 27;
         hash = hash.wrapping_mul(0x94d049bb133111eb);
-        ((page / PAGE) ^ (hash ^ (hash >> 31)) as Word) & (SETS - 1)
+        let mut index = (page / PAGE) as u64;
+        if self.base == READ_BASE {
+            // Thread stacks and allocator spans often repeat the same
+            // page offset at multiples of 64 KiB. Fold higher bits into
+            // the set number. Reads consume a scalar lease immediately
+            // or pin all hits before reserving slots for a vector.
+            // Writes rely on distinct sets for ANY run of SETS pages.
+            const _: () = assert!(SETS == 16);
+            index ^= index >> 32;
+            index ^= index >> 16;
+            index ^= index >> 8;
+            index ^= index >> 4;
+        }
+        ((index ^ hash ^ (hash >> 31)) as Word) & (SETS - 1)
     }
 
     #[cfg(not(test))]
@@ -131,7 +142,7 @@ impl Cache {
     }
 
     fn cached(&self, state: &State, owner: Word, generation: Word, page: Word) -> Option<Word> {
-        let set = Self::set(owner, page);
+        let set = self.set(owner, page);
         let first = set * WAYS;
         state.leases[first..first + WAYS].iter().position(|lease| {
             lease.occupied && lease.ready && lease.owner == owner
@@ -174,7 +185,7 @@ impl Cache {
         page: Word,
         effects: &mut impl LeaseEffects,
     ) -> Option<Word> {
-        let set = Self::set(owner, page);
+        let set = self.set(owner, page);
         let first = set * WAYS;
         let found = state.leases[first..first + WAYS].iter().position(|lease| {
             lease.ready
@@ -183,6 +194,11 @@ impl Cache {
                 && lease.page == page
         });
         let index = if let Some(way) = found {
+            // Give the next victim a second chance on a single-page
+            // read. Keep replacement order stable for write preflight.
+            if self.base == READ_BASE && state.next[set] == way {
+                state.next[set] = (way + 1) % WAYS;
+            }
             first + way
         } else {
             let way = state.leases[first..first + WAYS]
@@ -259,7 +275,7 @@ impl Cache {
                 locals[position] = locals[prior];
                 continue;
             }
-            let set = Self::set(owner, page);
+            let set = self.set(owner, page);
             let first = set * WAYS;
             let available = |way: usize| protected & (1u64 << (first + way)) == 0;
             let way = (0..WAYS).find(|&way| available(way) && !state.leases[first + way].occupied)

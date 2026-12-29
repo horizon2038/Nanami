@@ -22,15 +22,15 @@ meson setup "$out/build" "$out/source" --wrap-mode=nodownload --prefix=/usr \
     -Dgles1=enabled -Dgles2=enabled -Dopengl=true -Dgallium-va=disabled \
     -Dbuild-tests=false -Dvideo-codecs= -Dvalgrind=disabled
 ninja -C "$out/build" -j"${JOBS:-3}"
-# The install step removes build-tree RUNPATHs. Only the three DSOs and
-# private EGL descriptor listed in zink.toml go into the image.
+# Strip build-tree RUNPATHs before packaging the private vendor and its GBM backend.
 meson install -C "$out/build" --no-rebuild --destdir "$(realpath "$out")/stage" --tags runtime --strip
 cd "$out/stage/usr/lib/x86_64-linux-gnu"
-for lib in libGLX_nanami.so.0 libEGL_nanami.so.0 libgallium_nanami.so; do
+for lib in libGLX_nanami.so.0 libEGL_nanami.so.0 libgallium_nanami.so gbm/dri_gbm.so; do
     readelf -d "$lib" > "$lib.dynamic"
-    grep -Fq "Library soname: [$lib]" "$lib.dynamic"
+    grep -Fq "Library soname: [${lib##*/}]" "$lib.dynamic"
     if grep -Eq '\((RPATH|RUNPATH)\)' "$lib.dynamic"; then
         echo "Unexpected library search path in $lib" >&2
         exit 1
     fi
 done
+grep -Fq "Shared library: [libgallium_nanami.so]" gbm/dri_gbm.so.dynamic

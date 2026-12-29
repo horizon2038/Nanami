@@ -223,8 +223,16 @@ for host image copies. See the [WebGL texture test](../../tests/alter-linux/READ
 and the [video upload check](../../tests/alter-linux/README.md#isolating-the-opengl-video-upload).
 
 Debian's Chromium launcher sources `/etc/chromium.d/nanami-zink`. Surf's
-launcher sets the same variables. Both respect existing GLVND overrides,
-and other desktop clients retain Debian's GL vendor.
+launcher sets the same variables. When using private GLX and EGL, they
+also select the matching GBM backend under `/usr/lib/nanami/venus/gbm`.
+Explicit `GBM_BACKEND`, `GBM_BACKENDS_PATH` and GLVND overrides take
+precedence. Other desktop clients retain Debian's GL vendor.
+
+The supervised Venus driver requests write access when exporting a
+shareable buffer for GPU import. A device-only buffer still cannot
+be mapped by the CPU. Zink needs external semaphore file descriptors
+to synchronize access across clients. It skips DMA-BUF sharing if
+Vulkan lacks this feature, keeping ordinary GPU rendering available.
 
 On this GPU profile [Chromium](chromium-vulkan) requests Vulkan directly
 for ANGLE and the compositor. It enables sync point graph validation so
@@ -244,7 +252,7 @@ Debian's defaults.
 To compare with the distro driver on the same GPU, quit the browser
 completely and run `/usr/lib/nanami/surf/libexec/surf` or
 `__GLX_VENDOR_LIBRARY_NAME=mesa __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json chromium`
-from a fresh terminal. The image manifest records checksums of the three
+from a fresh terminal. The image manifest records checksums of the four
 private libraries and the EGL descriptor under `zink_sha256`.
 
 The WebKitGTK media pipeline uses GStreamer. The browser archive includes

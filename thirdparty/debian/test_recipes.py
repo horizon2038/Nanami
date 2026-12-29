@@ -275,6 +275,23 @@ class RecipeTest(unittest.TestCase):
             output = subprocess.check_output(["/bin/sh", "-eu", "-c", probe, "browser", *args], env=env, text=True)
             self.assertEqual(output.splitlines(), expected + args)
 
+    def test_browser_gbm_uses_only_the_matching_private_backend(self):
+        script = (build.HERE / "browser-zink").read_text()
+        probe = script + '\nprintf "%s\\n" "${GBM_BACKENDS_PATH-unset}" "${GBM_BACKEND-unset}"'
+        gpu = {"GALLIUM_DRIVER": "zink"}
+        for env, expected in (
+                ({}, "unset"),
+                ({"GALLIUM_DRIVER": "llvmpipe"}, "unset"),
+                (gpu, "/usr/lib/nanami/venus/gbm"),
+                (dict(gpu, __GLX_VENDOR_LIBRARY_NAME="mesa"), "unset"),
+                (dict(gpu, __EGL_VENDOR_LIBRARY_FILENAMES="/override"), "unset"),
+                (dict(gpu, GBM_BACKENDS_PATH="/custom path"), "/custom path"),
+                (dict(gpu, GBM_BACKENDS_PATH=""), ""),
+                (dict(gpu, GBM_BACKEND="custom"), "unset")):
+            with self.subTest(env=env):
+                output = subprocess.check_output(["/bin/sh", "-eu", "-c", probe], env=env, text=True)
+                self.assertEqual(output.splitlines(), [expected, env.get("GBM_BACKEND", "unset")])
+
     def test_chromium_gpu_defaults_preserve_overrides_and_browser_arguments(self):
         script = "".join((build.HERE / name).read_text() for name in ("browser-zink", "chromium-vulkan"))
         probe = script + """\nprintf '%s\\n' "${CHROMIUM_FLAGS:-}" "$@" """
@@ -306,11 +323,13 @@ class RecipeTest(unittest.TestCase):
         vendor.mkdir(parents=True)
         root = self.cache / "root"
         first = build.ZINK_LIBRARIES[0]
-        for name in build.ZINK_LIBRARIES:
+        for name in (*build.ZINK_LIBRARIES, "dri_gbm.so"):
             (vendor / name).write_bytes(b"\x7fELF\x02\x01" + bytes(12) + b"\x3e\x00")
         (vendor / "zink.json").write_text('{"ICD":{"library_path":"libEGL_mesa.so.0"}}')
         with self.assertRaisesRegex(ValueError, "conflicts with packaged"):
             build.install_zink({"usr/lib/x86_64-linux-gnu/" + first: None}, root, vendor, set())
+        with self.assertRaisesRegex(ValueError, "private GLVND vendor conflicts"):
+            build.install_zink({"usr/lib/nanami/venus/gbm/dri_gbm.so": None}, root, vendor, set())
         with self.assertRaisesRegex(ValueError, "unexpected private EGL vendor"):
             build.install_zink({}, root, vendor, set())
         self.assertFalse((root / build.SURF_DIR / "bin/surf").exists())
@@ -327,7 +346,7 @@ class RecipeTest(unittest.TestCase):
         zink = self.cache / "zink"
         zink.mkdir()
         checksums = {}
-        for name in build.ZINK_LIBRARIES:
+        for name in (*build.ZINK_LIBRARIES, "dri_gbm.so"):
             (zink / name).write_bytes(binary)
             checksums[name] = hashlib.sha256(binary).hexdigest()
         (zink / "zink.json").write_text('{"ICD":{"library_path":"libEGL_nanami.so.0"}}')
@@ -372,6 +391,10 @@ class RecipeTest(unittest.TestCase):
                     member = overlay.getmember(base + "usr/lib/x86_64-linux-gnu/" + lib)
                     self.assertEqual(overlay.extractfile(member).read(), binary)
                     self.assertFalse(member.mode & 0o022)
+                backend = overlay.getmember(base + "usr/lib/nanami/venus/gbm/dri_gbm.so")
+                self.assertEqual(overlay.extractfile(backend).read(), binary)
+                self.assertFalse(backend.mode & 0o022)
+                self.assertNotIn(base + "usr/lib/x86_64-linux-gnu/gbm/dri_gbm.so", overlay.getnames())
                 egl = overlay.extractfile(base + "usr/lib/nanami/venus/zink.json")
                 self.assertEqual(hashlib.sha256(egl.read()).hexdigest(), checksums["zink.json"])
                 self.assertNotIn(base + "usr/share/glvnd/egl_vendor.d/50_nanami.json", overlay.getnames())

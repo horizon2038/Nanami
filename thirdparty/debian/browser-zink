@@ -2,4 +2,11 @@
 if [ "${GALLIUM_DRIVER:-}" = zink ]; then
     export __EGL_VENDOR_LIBRARY_FILENAMES="${__EGL_VENDOR_LIBRARY_FILENAMES:-/usr/lib/nanami/venus/zink.json}"
     export __GLX_VENDOR_LIBRARY_NAME="${__GLX_VENDOR_LIBRARY_NAME:-nanami}"
+    # The GBM backend shares Mesa's internal DRI interface with Gallium.
+    # Keep it in the same build as EGL, including in WebKit subprocesses.
+    if [ "$__GLX_VENDOR_LIBRARY_NAME" = nanami ] &&
+       [ "$__EGL_VENDOR_LIBRARY_FILENAMES" = /usr/lib/nanami/venus/zink.json ] &&
+       [ -z "${GBM_BACKEND+x}${GBM_BACKENDS_PATH+x}" ]; then
+        export GBM_BACKENDS_PATH=/usr/lib/nanami/venus/gbm
+    fi
 fi

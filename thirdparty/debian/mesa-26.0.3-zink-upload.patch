@@ -60,3 +60,18 @@
            zink_resource_usage_check_completion(screen, res, ZINK_RESOURCE_ACCESS_RW)) {
        /* uninit images are always supported */
        bool change_layout = res->layout == VK_IMAGE_LAYOUT_UNDEFINED || res->layout == VK_IMAGE_LAYOUT_PREINITIALIZED;
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -3457,4 +3457,12 @@
+
++   /* Sharing a dma-buf in Zink also imports and exports its sync files.
++    * A supervised Vulkan device may support memory sharing without
++    * semaphore fds. Avoid both advertising PRIME and creating shared
++    * resources that need unavailable queue synchronization.
++    */
++   if (!screen->info.have_KHR_external_semaphore_fd)
++      screen->info.have_EXT_external_memory_dma_buf = false;
++
+    if (!screen->info.rb2_feats.nullDescriptor) {
+       mesa_loge("Zink requires the nullDescriptor feature of KHR/EXT robustness2.");
+       goto fail;

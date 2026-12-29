@@ -13,7 +13,46 @@
     bool has_implicit_fencing;
 --- a/src/virtio/vulkan/vn_renderer_virtgpu.c
 +++ b/src/virtio/vulkan/vn_renderer_virtgpu.c
-@@ -1473,9 +1473,17 @@
+@@ -691,18 +691,18 @@
+ static int
+ virtgpu_ioctl_prime_handle_to_fd(struct virtgpu *gpu,
+                                  uint32_t gem_handle,
+-                                 bool mappable)
++                                 bool writable)
+ {
+    struct drm_prime_handle args = {
+       .handle = gem_handle,
+-      .flags = DRM_CLOEXEC | (mappable ? DRM_RDWR : 0),
++      .flags = DRM_CLOEXEC | (writable ? DRM_RDWR : 0),
+    };
+
+    const int ret = virtgpu_ioctl(gpu, DRM_IOCTL_PRIME_HANDLE_TO_FD, &args);
+    if (ret) {
+       vn_log(gpu->instance,
+-             "PRIME_HANDLE_TO_FD failed: handle=%u, mappable=%d, err=%s",
+-             gem_handle, mappable, strerror(errno));
++             "PRIME_HANDLE_TO_FD failed: handle=%u, writable=%d, err=%s",
++             gem_handle, writable, strerror(errno));
+       return -1;
+    }
+
+@@ -1131,8 +1131,14 @@
+    const bool mappable = bo->blob_flags & VIRTGPU_BLOB_FLAG_USE_MAPPABLE;
+    const bool shareable = bo->blob_flags & VIRTGPU_BLOB_FLAG_USE_SHAREABLE;
+
++   /* Supervised render nodes check GPU write access on PRIME import.
++    * CPU mapping of device-only memory stays disabled by the grant.
++    */
++   const bool writable = mappable || (renderer->info.has_supervised_blobs &&
++                                      renderer->info.has_dma_buf_import);
++
+    return shareable
+-             ? virtgpu_ioctl_prime_handle_to_fd(gpu, bo->gem_handle, mappable)
++             ? virtgpu_ioctl_prime_handle_to_fd(gpu, bo->gem_handle, writable)
+              : -1;
+ }
+
+@@ -1473,9 +1479,17 @@
        };
     }
 

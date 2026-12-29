@@ -15,6 +15,7 @@ commands = [
 ]
 
 [outputs]
+"dri_gbm.so" = "zink/stage/usr/lib/x86_64-linux-gnu/gbm/dri_gbm.so"
 "libGLX_nanami.so.0" = "zink/stage/usr/lib/x86_64-linux-gnu/libGLX_nanami.so.0"
 "libEGL_nanami.so.0" = "zink/stage/usr/lib/x86_64-linux-gnu/libEGL_nanami.so.0"
 "libgallium_nanami.so" = "zink/stage/usr/lib/x86_64-linux-gnu/libgallium_nanami.so"

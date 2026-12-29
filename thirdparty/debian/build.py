@@ -359,6 +359,7 @@ def install_graphics(entries, root, venus_build):
 
 def install_zink(entries, root, binaries, profile_paths):
     libraries = {name: f"usr/lib/x86_64-linux-gnu/{name}" for name in ZINK_LIBRARIES}
+    libraries["dri_gbm.so"] = "usr/lib/nanami/venus/gbm/dri_gbm.so"
     descriptor = "usr/lib/nanami/venus/zink.json"
     for relative in (*libraries.values(), descriptor):
         if relative in entries:

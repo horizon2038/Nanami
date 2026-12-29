@@ -220,7 +220,7 @@ impl Object<'_> {
 // tear down GPU mappings in Drop after an ambiguous timeout or reset.
 #[must_use]
 pub struct Submission<'a> {
-    objects: &'a [Object<'a>],
+    objects: Vec<&'a Object<'a>>,
     root: Word,
     pub batch: Word,
 }
@@ -267,7 +267,7 @@ impl<'a> Submission<'a> {
         let mut edit = tables.edit();
         for (index, obj) in sorted.iter().enumerate() {
             if let Err(e) = edit.map(obj.address(), obj.buffer.run.physical, obj.buffer.run.bytes) {
-                for prior in &sorted[..index] {
+                for prior in sorted[..index].iter().rev() {
                     edit.unmap(prior.address(), prior.buffer.run.bytes);
                 }
                 return Err(e);
@@ -281,7 +281,7 @@ impl<'a> Submission<'a> {
         }
         drop(edit);
         Ok(Self {
-            objects,
+            objects: sorted,
             root,
             batch: canonical(last.address() + batch_offset),
         })
@@ -296,7 +296,10 @@ impl<'a> Submission<'a> {
         }
         let snooped = tables.render_snoops_cpu();
         let mut edit = tables.edit();
-        for object in self.objects {
+        // Remove higher addresses first, so the first run installed in
+        // each leaf is the last one to leave. The batch address still
+        // comes from the last BO in the caller's original order.
+        for object in self.objects.into_iter().rev() {
             edit.unmap(object.address(), object.buffer.run.bytes);
             // Persistent aliases do not call cpu_access on each read.
             // Invalidate only after definite retirement. The table edit's

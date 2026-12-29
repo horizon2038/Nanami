@@ -118,6 +118,40 @@ fn invalid_objects_and_batches_are_rejected_before_mapping() {
 }
 
 #[test]
+fn packed_objects_reuse_the_first_run_without_restoring_its_neighbors() {
+    use nanami_uapi::intel_graphics::{Generation, Platform};
+
+    let hardware = reset();
+    let mut vm = ppgtt::PageTables::for_render(8, Platform::Gen9(Generation::CoffeeLake)).unwrap();
+    let large = GpuBuffer::allocate(320 * PAGE).unwrap();
+    let batch = GpuBuffer::allocate(PAGE).unwrap();
+    let base = 0x540000000;
+    let hole = hardware.0.borrow().translation(vm.root(), base).unwrap();
+    assert!(!hole.1);
+    for index in [397, 411] {
+        let at = base + index * PAGE;
+        let objects = [object(&large, base), object(&batch, at)];
+        hardware.0.borrow_mut().flushes.clear();
+        let work = Submission::bind(&mut vm, &objects, 8, 0).unwrap();
+        assert_eq!(work.batch, at + 8);
+        let lookup = |addr| hardware.0.borrow().translation(vm.root(), addr);
+        assert_eq!(lookup(base), Some((large.local(), true)));
+        assert_eq!(lookup(base + 319 * PAGE), Some((large.local() + 319 * PAGE, true)));
+        assert_eq!(lookup(base + 320 * PAGE), Some(hole));
+        assert_eq!(lookup(at), Some((batch.local(), true)));
+        if index == 411 {
+            assert_eq!(lookup(base + 397 * PAGE), Some(hole));
+            assert!(hardware.0.borrow().flushes.iter().all(|&(_, bytes)| bytes <= 8));
+        }
+        work.retire(&mut vm).unwrap();
+        assert!(vm.vacant());
+        for addr in [base, at] {
+            assert_eq!(hardware.0.borrow().translation(vm.root(), addr), Some(hole));
+        }
+    }
+}
+
+#[test]
 fn late_conflict_rolls_back_only_new_mappings_and_batch_order_is_preserved() {
     let hardware = reset();
     let mut tables = ppgtt::PageTables::new(8).unwrap();
@@ -478,5 +512,47 @@ pub(super) fn mesa_run(
         );
         assert!(stdout.contains(&format!("vendor=0x8086 pci=0x{pci}")));
         inspect(pci, &trace);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "optimized private render VM measurements with no GPU execution"]
+fn packed_binding_latency() {
+    use nanami_uapi::intel_graphics::{Generation, Platform};
+    crate::host_cache::initialize();
+    // Consecutive buffer sizes from a Coffee Lake WebKit submission, in KiB.
+    let sizes = [
+        2048, 2048, 2048, 2700, 1912, 2700, 1912, 1032, 2048,
+        2048, 2048, 1876, 1912, 1876, 1308, 1308, 1252,
+    ];
+    for workers in [1, 4] {
+        for reverse in [false, true] {
+            let (median, p95, rate) = measure_edits(workers, |timer| {
+                let mut vm = ppgtt::PageTables::for_render(
+                    8, Platform::Gen9(Generation::CoffeeLake),
+                ).unwrap();
+                let buffers = sizes.map(|kb| GpuBuffer::allocate(kb * 1024).unwrap());
+                let mut address = 0x540000000;
+                let mut objects: Vec<_> = buffers.iter().zip(sizes).map(|(buffer, kb)| {
+                    let entry = object(buffer, address);
+                    address += (kb * 1024).next_multiple_of(64 * 1024);
+                    entry
+                }).collect();
+                if reverse {
+                    objects.reverse();
+                }
+                let run = timer.run(|| {
+                    let work = Submission::bind(&mut vm, &objects, 0, 8).unwrap();
+                    std::hint::black_box(work.batch);
+                    work.retire(&mut vm).unwrap();
+                });
+                assert!(vm.vacant());
+                run
+            });
+            std::println!(
+                "packed workers={workers} reverse={reverse} ns p50={median} p95={p95} pairs/s={rate}"
+            );
+        }
     }
 }

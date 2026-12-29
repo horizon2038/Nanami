@@ -3481,10 +3481,10 @@ directory entry after retirement. Each producer still has a private
 root. Every bind checks grants, objects, VM ranges, alignment, conflicts
 and physical extent again. An identical physical run can reconnect the
 link, a different backing is rewritten, and a changed span or recycle
-into another branch clears the old entries first. Shared leaves, small
-runs and BCS keep ordinary PTE updates. A newly connected mapping is
-ordered by the edit barrier and the RCS TLB invalidation. Uncertain
-retirement never makes a VM reusable.
+into another branch clears the old entries first. In the first version,
+shared leaves, small runs and BCS kept ordinary PTE updates. A newly
+connected mapping is ordered by the edit barrier and the RCS TLB
+invalidation. Uncertain retirement never makes a VM reusable.
 
 The first paired CPU measurements after separating render role from
 cache policy used six alternating before/after pairs on the N150.
@@ -3545,6 +3545,39 @@ the actual directory writes. Combined release suites passed 327
 tests. The Linux initial state comparison and the resident ICD
 negative checks were rerun with the final implementation. Hardware
 cache behavior on Gen8/9 and TLB retirement remain to be measured.
+
+### Adjacent WebKit buffers
+
+The Coffee Lake fault report includes 17 consecutive user BOs at
+`0x540000000`, with 64 KiB alignment and sizes from 1,032 to 2,700 KiB.
+Several span shared leaves. The first run of at least 128 pages
+installed in an empty render leaf now stays eligible for reuse when
+a disjoint neighbor arrives. Retirement and rollback remove BOs from
+high to low virtual addresses using the order already checked by bind.
+The batch still comes from the last entry supplied by the caller.
+
+A neighbor's PTEs are cleared before its space can be reused.
+A partial removal of the first run discards the cached span. Only an
+exact removal with no other live slots can replace the parent entry
+with the read-only scratch mapping. Rebinding at a different offset,
+changing the backing and recycling the page keep the checks above.
+
+The `packed_binding_latency` release test uses the same host settings
+as `render_binding_latency`. Each worker repeatedly binds and retires
+the 17 BOs in its own simulated VM. On the N150, medians of eight
+alternating before and after pairs gave the following times in µs.
+
+| Workers | Input order | Before p50 | After p50 | Before p95 | After p95 |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | Ascending | 20.45 | 16.24 | 22.26 | 17.39 |
+| 1 | Descending | 20.35 | 16.16 | 22.27 | 17.51 |
+| 4 | Ascending | 36.01 | 28.18 | 38.48 | 29.99 |
+| 4 | Descending | 37.39 | 28.14 | 39.59 | 29.72 |
+
+Four alternating control pairs on a single 4 KiB BO with changing
+backing went from 367 to 354 ns with one worker and 500 to 512 ns
+with four. This test measures CPU page table edits. It cannot establish
+UHD 630 execution time, fault recovery or playback cadence.
 
 ### Debian and queue setup checks
 

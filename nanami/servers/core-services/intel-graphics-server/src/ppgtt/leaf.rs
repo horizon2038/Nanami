@@ -1,4 +1,4 @@
-//! Reuse the contents of a retired, single-run leaf **off** the active
+//! Reuse the first run in a retired render leaf **off** the active
 //! page walk. A directory entry is the unit of publication. This is
 //! private to an idle RCS address space, never the firmware or scanout.
 use super::{put, Table, Word, ENTRIES, ENTRY, PAGE};
@@ -32,8 +32,8 @@ fn clear(base: Word, count: Word, empty: u64) {
 pub(super) enum Image {
     #[default]
     Ordinary,
-    // Exactly this run and no other BO in the leaf.
-    Single(Run),
+    // Installed in an empty leaf. Other mappings may coexist with it.
+    First(Run),
     // Only the fallback PDE. Software still reserves the parent slot.
     Detached(Run),
 }
@@ -77,11 +77,15 @@ impl Table {
                 old.erase(self.local, self.empty);
             }
         }
-        self.image = if render && count >= MIN_PAGES && self.slots.iter().all(|&s| s == 0) {
-            Image::Single(run)
-        } else {
-            Image::Ordinary
-        };
+        // map() has already ruled out any overlap. A neighbor cannot
+        // change the first run, even if it fills the rest of this leaf.
+        if !matches!(self.image, Image::First(_)) {
+            self.image = if render && count >= MIN_PAGES && self.slots.iter().all(|&s| s == 0) {
+                Image::First(run)
+            } else {
+                Image::Ordinary
+            };
+        }
         for (slot, bits) in self.masks(base, count) {
             self.slots[slot] |= bits;
         }
@@ -105,15 +109,20 @@ impl Table {
         for (slot, bits) in self.masks(base, count) {
             self.slots[slot] &= !bits;
         }
-        if let Image::Single(run) = self.image {
-            if self.local + run.first as Word * ENTRY == base && run.count as Word == count {
-                debug_assert!(self.slots.iter().all(|&s| s == 0));
+        if let Image::First(run) = self.image {
+            let start = self.local + run.first as Word * ENTRY;
+            let pages = run.count as Word;
+            if start == base && pages == count && self.slots.iter().all(|&s| s == 0) {
                 self.link(self.parent_empty);
                 self.image = Image::Detached(run);
                 return;
             }
+            // Any overlap that cannot detach the entire leaf invalidates
+            // the cached span. Disjoint removals still clear their PTEs.
+            if base < start + pages * ENTRY && start < base + count * ENTRY {
+                self.image = Image::Ordinary;
+            }
         }
-        self.image = Image::Ordinary;
         clear(base, count, self.empty);
     }
 }

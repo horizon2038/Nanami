@@ -300,12 +300,24 @@ Actual reset behavior still needs validation on the affected GPU.
 The [Venus presentation patch](../nanami/servers/apps/alter/shared/mesa/mesa-26.0.3-x11-shm.patch)
 waits for the transfer into the CPU-readable image before Xorg or a
 fallback copy can read it. On supervised X11 swapchains with exportable
-blit buffers and no external or implicit fencing, the X11 presentation
-thread waits on each image's transfer fence. For a single swapchain,
-Venus submits the work in queue order without starting another worker
-or submitting an extra empty batch. The application can prepare the
-next frame while X11 waits. The image stays out of the acquisition
+blit buffers, the X11 presentation thread can wait on each image's
+transfer fence. Even when the device supports external sync, an X11
+CPU blit can use the image fence alone. Swapchains with explicit sync
+or a DMA-BUF semaphore and drivers using implicit fencing keep the
+original wait path. For a single eligible swapchain, Venus submits the
+work in queue order without starting another worker. The application
+can prepare the next frame while X11 waits. The image stays out of the acquisition
 queue until the upload finishes.
+
+On a four-vCPU Intel N150 KVM desktop with QEMU 11.1.4, virglrenderer
+1.3.0 and VirtIO context fences enabled, the exported CPU blit had
+neither explicit sync nor a DMA-BUF semaphore. The old device-level
+check kept the wait on the Venus worker. In three consecutive runs
+of an eight-second 1080p60 VP9 clip in Chromium, counting distinct
+frame numbers on the display gave 44.7, 32.6 and 48.0 frames/s with
+the new, old and new check respectively. This test keeps Vulkan
+enabled and does not change [VirtIO context fence defaults](gpu-linux-kvm.md#optional-context-fences).
+The physical Intel service needs a separate measurement.
 
 A failed wait leaves the image contents undefined. Mesa skips the
 window update and reports the failure through the swapchain. An
@@ -321,7 +333,9 @@ wait in place. Count calls to `x11_upload_image` while running
 The original build uploaded 65 frames and returned success under this
 injection. With the check, `vkAcquireNextImageKHR` returned `-4` for
 queued presentation and `vkQueuePresentKHR` returned `-4` for inline
-presentation. Both uploaded zero frames. The GPU keeps running during
+presentation. Both uploaded zero frames. With context fences enabled,
+the queued case also reported `-4` on a present call and uploaded zero
+frames. The GPU keeps running during
 this check. Hardware reset needs separate validation.
 
 ## Repeated keys during successful allocations

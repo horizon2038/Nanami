@@ -41,7 +41,7 @@
  #include "vn_image.h"
  #include "vn_instance.h"
  #include "vn_physical_device.h"
-@@ -192,6 +193,35 @@
+@@ -192,6 +193,34 @@
        });
     if (result != VK_SUCCESS)
        return result;
@@ -72,12 +72,11 @@
 +
 +   physical_dev->wsi_device.allow_queued_blit_wait =
 +      physical_dev->wsi_device.get_cpu_blit_fd && !VN_PERF(NO_ASYNC_PRESENT) &&
-+      !physical_dev->instance->renderer->info.has_implicit_fencing &&
-+      !physical_dev->instance->renderer->info.has_external_sync;
++      !physical_dev->instance->renderer->info.has_implicit_fencing;
 
     physical_dev->wsi_device.supports_scanout = false;
     physical_dev->wsi_device.supports_modifiers =
-@@ -992,6 +1022,16 @@
+@@ -992,6 +1021,16 @@
     if (!dev->renderer->info.has_implicit_fencing &&
         !VN_PERF(NO_ASYNC_PRESENT)) {
        struct vn_queue *queue = vn_queue_from_handle(_queue);
@@ -96,7 +95,7 @@
 
 --- a/src/vulkan/wsi/wsi_common.c
 +++ b/src/vulkan/wsi/wsi_common.c
-@@ -1172,6 +1172,14 @@
+@@ -1172,6 +1172,18 @@
     return VK_SUCCESS;
  }
 
@@ -104,14 +103,18 @@
 +wsi_cpu_blit_wait_queued(VkSwapchainKHR _swapchain)
 +{
 +   VK_FROM_HANDLE(wsi_swapchain, chain, _swapchain);
++   /* External sync support on the device need not imply a sync file on
++    * this swapchain. Queue only blits synchronized by the image fence alone.
++    */
 +   return chain->image_info.export_cpu_blit &&
-+          chain->wsi->allow_queued_blit_wait && !chain->image_info.explicit_sync;
++          chain->wsi->allow_queued_blit_wait &&
++          !chain->image_info.explicit_sync && !chain->dma_buf_semaphore;
 +}
 +
  VkDeviceMemory
  wsi_common_get_memory(VkSwapchainKHR _swapchain, uint32_t index)
  {
-@@ -1775,9 +1783,13 @@
+@@ -1775,9 +1787,13 @@
  #endif
        }
 
@@ -128,7 +131,7 @@
        }
 
        const VkPresentRegionKHR *region = NULL;
-@@ -2012,7 +2024,25 @@
+@@ -2012,7 +2028,25 @@
 
     VkMemoryRequirements reqs;
     wsi->GetBufferMemoryRequirements(chain->device, image->blit.buffer, &reqs);
@@ -154,7 +157,7 @@
 
     struct wsi_memory_allocate_info memory_wsi_info = {
        .sType = VK_STRUCTURE_TYPE_WSI_MEMORY_ALLOCATE_INFO_MESA,
-@@ -2050,7 +2080,10 @@
+@@ -2050,7 +2084,10 @@
        };
        __vk_append_struct(&buf_mem_info, &host_ptr_info);
     } else if (handle_types != 0) {
@@ -166,7 +169,7 @@
        memory_export_info = (VkExportMemoryAllocateInfo) {
           .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
           .handleTypes = handle_types,
-@@ -2470,7 +2503,9 @@
+@@ -2470,7 +2507,9 @@
  {
     VkResult result;
 

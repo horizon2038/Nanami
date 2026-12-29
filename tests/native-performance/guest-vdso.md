@@ -30,6 +30,16 @@ alias construction starts, any failure aborts spawn/new exec installation,
 using existing cleanup/reap ownership. It is not silently replayed or treated
 as proof that nothing was mapped.
 
+## Inspecting the active reader
+
+`cat /sys/devices/system/clocksource/clocksource0/current_clocksource`
+reports the Alter/Linux monotonic reader. `tsc` is the checked CPU
+counter, `hpet` reads the local HPET mapping, and `timer-server`
+queries the native timer service. A guest with a syscall-only vDSO can
+still use the local HPET reader in its supervisor. The read does not
+sample a clock or initiate calibration. The guest cannot switch sources,
+so `available_clocksource` lists only the active one.
+
 ## Checked TSC on Intel x86_64
 
 An Alter runtime chooses its clock once, before publishing an image. Both

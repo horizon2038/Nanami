@@ -164,6 +164,17 @@ impl GuestClock {
         None
     }
 
+    /// Describe the active reader without sampling or starting calibration.
+    pub fn clocksource(&self) -> &'static str {
+        if self.uses_tsc() {
+            "tsc"
+        } else if self.native.uses_local_counter() {
+            "hpet"
+        } else {
+            "timer-server"
+        }
+    }
+
     pub fn uses_tsc(&self) -> bool {
         self.tsc.is_some()
     }

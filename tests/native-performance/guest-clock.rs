@@ -90,6 +90,9 @@ mod timer {
         pub const fn new() -> Self {
             Self
         }
+        pub fn uses_local_counter(&self) -> bool {
+            F.with_borrow(|f| f.continuous)
+        }
         pub fn continuous_tick_hz(&self, port: Word) -> Option<Word> {
             assert_eq!(port, PORT);
             F.with_borrow(|f| f.continuous.then_some(NS))
@@ -117,6 +120,21 @@ mod timer {
 fn opted_out() -> bool {
     option_env!("NANAMI_GUEST_TSC") == Some("0")
         || option_env!("NANAMI_ALTER_LOCAL_CLOCK").is_some_and(|v| v != "1")
+}
+
+#[test]
+fn clocksource_reports_only_the_active_reader_without_a_clock_query() {
+    let mut reader = GuestClock::new();
+    F.with_borrow_mut(|f| f.continuous = false);
+    assert_eq!(reader.clocksource(), "timer-server");
+    F.with_borrow_mut(|f| f.continuous = true);
+    assert_eq!(reader.clocksource(), "hpet");
+    F.with_borrow(|f| assert_eq!((f.queries, f.hpet_reads), (0, 0)));
+    let (_, tsc) = reader.vdso_clock(PORT).unwrap();
+    assert_eq!(tsc.is_some(), !opted_out());
+    let counts = F.with_borrow(|f| (f.queries, f.hpet_reads));
+    assert_eq!(reader.clocksource(), if opted_out() { "hpet" } else { "tsc" });
+    F.with_borrow(|f| assert_eq!((f.queries, f.hpet_reads), counts));
 }
 
 #[test]

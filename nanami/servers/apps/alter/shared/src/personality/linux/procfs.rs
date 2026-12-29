@@ -412,7 +412,7 @@ pub(super) fn namespace_inode(runtime: &Runtime, caller: Word, value: Word) -> R
         .filter(|&inode| inode != 0).ok_or(EOVERFLOW)
 }
 
-pub(super) fn namespace_stat(inode: Word) -> (Word, Word, Word, Word, Word) {
+pub(super) fn read_only_stat(inode: Word) -> (Word, Word, Word, Word, Word) {
     (inode | (0o100444 << 32) | (1 << 48), 0, posix::POSIX_FILE_TYPE_REGULAR, 0, 0)
 }
 
@@ -623,6 +623,13 @@ pub(super) fn read(
     if node == VirtualNode::ProcCpuInfo {
         // At most 32 KiB with Alpha's 64-CPU limit.
         return cpu_info(runtime, 512, offset, out);
+    }
+    if node.is_clocksource_file() {
+        // Linux guests share one monotonic reader. No other clock is
+        // selectable while applications can read an existing vDSO.
+        let mut text = Window { bytes: out, skip: offset, used: 0 };
+        writeln!(text, "{}", runtime.clock_reader.clocksource()).map_err(|_| EIO)?;
+        return Ok(text.used);
     }
     if node.is_cpu_list() {
         // Alpha assigns consecutive IDs at boot and has no CPU hotplug.

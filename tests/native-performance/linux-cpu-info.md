@@ -61,8 +61,10 @@ of rounds 2–8 for each case.
 After timing, the program restricts itself to the last CPU and repeats
 the count and file checks. The `--sysfs` option also checks directory
 enumeration, relative opens, `fstatfs`, short reads, positioned reads
-and rejection of writes. Omit that option only to time revisions
-without the CPU list files.
+and rejection of writes. It reads both clocksource files, verifies their
+read-only modes and prints the selected source. Alter keeps a single
+clock for a running guest, so both files must name the same source.
+Omit that option to time older revisions without these sysfs files.
 
 ## Debian guest timings
 

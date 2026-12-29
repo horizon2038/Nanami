@@ -322,7 +322,7 @@ fn stat_current_path_with_follow(
     if let Some(resource) = super::procfs::lookup(runtime, pid, path) {
         if follow && super::procfs::node(resource).is_some_and(VirtualNode::is_namespace) {
             let inode = super::procfs::namespace_inode(runtime, pid, resource)?;
-            return Ok(super::procfs::namespace_stat(inode));
+            return Ok(super::procfs::read_only_stat(inode));
         }
         return super::procfs::stat(runtime, pid, resource);
     }
@@ -460,7 +460,7 @@ pub(super) fn virtual_node_stat(
     file: LinuxFile,
 ) -> Result<(Word, Word, Word, Word, Word), i32> {
     if file.kind == LinuxFileKind::VirtualFile && VirtualNode::from_id(file.resource).is_some_and(VirtualNode::is_namespace) {
-        return Ok(super::procfs::namespace_stat(file.posix_fd));
+        return Ok(super::procfs::read_only_stat(file.posix_fd));
     }
     if matches!(
         file.kind,
@@ -489,6 +489,9 @@ pub(super) fn virtual_node_stat_from_node(
     pid: Word,
     node: VirtualNode,
 ) -> Result<(Word, Word, Word, Word, Word), i32> {
+    if node.is_clocksource_file() {
+        return Ok(super::procfs::read_only_stat(node.id()));
+    }
     let (size, major, minor) = match node {
         VirtualNode::DevFramebuffer => {
             let session = ensure_graphics_session(runtime, pid)?;

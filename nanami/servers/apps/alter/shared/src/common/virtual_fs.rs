@@ -107,6 +107,10 @@ pub enum VirtualNode {
     ProcAsoundVersion,
     ProcAsoundCard,
     ProcAsoundId,
+    SysClocksource,
+    SysClocksource0,
+    SysCurrentClocksource,
+    SysAvailableClocksource,
 }
 
 pub const PROC_ROOT_ENTRIES: Word = 9;
@@ -224,6 +228,10 @@ impl VirtualNode {
             100 => Some(Self::ProcAsoundVersion),
             101 => Some(Self::ProcAsoundCard),
             102 => Some(Self::ProcAsoundId),
+            103 => Some(Self::SysClocksource),
+            104 => Some(Self::SysClocksource0),
+            105 => Some(Self::SysCurrentClocksource),
+            106 => Some(Self::SysAvailableClocksource),
             _ => None,
         }
     }
@@ -275,6 +283,8 @@ impl VirtualNode {
                 | Self::Sys
                 | Self::SysDevices
                 | Self::SysSystem
+                | Self::SysClocksource
+                | Self::SysClocksource0
                 | Self::SysCpu
                 | Self::SysClass
                 | Self::SysClassInput
@@ -294,8 +304,12 @@ impl VirtualNode {
         matches!(self, Self::SysCpuOnline | Self::SysCpuPossible | Self::SysCpuPresent | Self::SysCpuOffline)
     }
 
+    pub const fn is_clocksource_file(self) -> bool {
+        matches!(self, Self::SysCurrentClocksource | Self::SysAvailableClocksource)
+    }
+
     pub const fn is_regular_file(self) -> bool {
-        self.is_cpu_list() || matches!(
+        self.is_cpu_list() || self.is_clocksource_file() || matches!(
             self,
             Self::ProcSelfExe
                 | Self::ProcVersion
@@ -434,6 +448,10 @@ pub fn lookup(path: &[u8], graphics_enabled: bool) -> Option<VirtualNode> {
         b"/sys" => Some(VirtualNode::Sys),
         b"/sys/devices" => Some(VirtualNode::SysDevices),
         b"/sys/devices/system" => Some(VirtualNode::SysSystem),
+        b"/sys/devices/system/clocksource" => Some(VirtualNode::SysClocksource),
+        b"/sys/devices/system/clocksource/clocksource0" => Some(VirtualNode::SysClocksource0),
+        b"/sys/devices/system/clocksource/clocksource0/current_clocksource" => Some(VirtualNode::SysCurrentClocksource),
+        b"/sys/devices/system/clocksource/clocksource0/available_clocksource" => Some(VirtualNode::SysAvailableClocksource),
         b"/sys/devices/system/cpu" => Some(VirtualNode::SysCpu),
         b"/sys/devices/system/cpu/online" => Some(VirtualNode::SysCpuOnline),
         b"/sys/devices/system/cpu/possible" => Some(VirtualNode::SysCpuPossible),
@@ -589,8 +607,18 @@ pub fn directory_entry(
         VirtualNode::SysDevices if index == 0 => DirectoryEntry {
             name: b"system", node: VirtualNode::SysSystem,
         },
-        VirtualNode::SysSystem if index == 0 => DirectoryEntry {
-            name: b"cpu", node: VirtualNode::SysCpu,
+        VirtualNode::SysSystem => match index {
+            0 => DirectoryEntry { name: b"cpu", node: VirtualNode::SysCpu },
+            1 => DirectoryEntry { name: b"clocksource", node: VirtualNode::SysClocksource },
+            _ => return None,
+        },
+        VirtualNode::SysClocksource if index == 0 => DirectoryEntry {
+            name: b"clocksource0", node: VirtualNode::SysClocksource0,
+        },
+        VirtualNode::SysClocksource0 => match index {
+            0 => DirectoryEntry { name: b"current_clocksource", node: VirtualNode::SysCurrentClocksource },
+            1 => DirectoryEntry { name: b"available_clocksource", node: VirtualNode::SysAvailableClocksource },
+            _ => return None,
         },
         VirtualNode::SysCpu => match index {
             0 => DirectoryEntry { name: b"online", node: VirtualNode::SysCpuOnline },

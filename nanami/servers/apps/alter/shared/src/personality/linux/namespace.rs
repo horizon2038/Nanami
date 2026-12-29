@@ -395,6 +395,8 @@ fn virtual_directory(node: VirtualNode) -> Option<&'static [u8]> {
         VirtualNode::Sys => Some(b"/sys"),
         VirtualNode::SysDevices => Some(b"/sys/devices"),
         VirtualNode::SysSystem => Some(b"/sys/devices/system"),
+        VirtualNode::SysClocksource => Some(b"/sys/devices/system/clocksource"),
+        VirtualNode::SysClocksource0 => Some(b"/sys/devices/system/clocksource/clocksource0"),
         VirtualNode::SysCpu => Some(b"/sys/devices/system/cpu"),
         VirtualNode::SysClass => Some(b"/sys/class"),
         VirtualNode::SysClassInput => Some(b"/sys/class/input"),

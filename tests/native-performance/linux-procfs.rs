@@ -173,6 +173,48 @@ fn sysfs_cpu_directories_coexist_with_graphics_and_render_entries() {
 }
 
 #[test]
+fn sysfs_clocksource_reads_follow_the_selected_clock_without_sampling_it() {
+    use virtual_fs::{directory_entry, lookup};
+    let mut path = String::from("/sys/devices/system");
+    let mut parent = lookup(path.as_bytes(), false).unwrap();
+    for (index, name) in [(1, "clocksource"), (0, "clocksource0")] {
+        path.push('/');
+        path.push_str(name);
+        let node = lookup(path.as_bytes(), false).unwrap();
+        assert!(node.is_directory() && VirtualNode::from_id(node.id()) == Some(node));
+        let child = directory_entry(parent, index, false).unwrap();
+        assert_eq!(child.name, name.as_bytes());
+        assert!(child.node == node);
+        parent = node;
+    }
+    let mut r = Runtime::new();
+    for (index, name) in ["current_clocksource", "available_clocksource"].iter().enumerate() {
+        let file = lookup(format!("{path}/{name}").as_bytes(), true).unwrap();
+        assert!(file.is_regular_file() && !file.is_directory());
+        assert!(VirtualNode::from_id(file.id()) == Some(file));
+        let child = directory_entry(parent, index, true).unwrap();
+        assert!(child.node == file);
+        assert_eq!(child.name, name.as_bytes());
+        assert!(file.is_clocksource_file());
+        let (inode, bytes, kind, _, _) = procfs::read_only_stat(file.id());
+        assert_eq!((inode & 0xffff_ffff, inode >> 32, bytes, kind),
+            (file.id(), 1 << 16 | 0o100444, 0, posix::POSIX_FILE_TYPE_REGULAR));
+        for source in ["timer-server", "hpet", "tsc"] {
+            r.clock_reader.0 = source;
+            let expected = format!("{source}\n");
+            for offset in 0..=expected.len() + 1 {
+                let mut out = [0xa5; 3];
+                let n = procfs::read(&mut r, 9, file.id(), offset, &mut out).unwrap();
+                let suffix = &expected.as_bytes()[offset.min(expected.len())..];
+                assert_eq!(&out[..n], &suffix[..3.min(suffix.len())]);
+                assert!(out[n..].iter().all(|&b| b == 0xa5));
+            }
+        }
+    }
+    assert!(directory_entry(parent, 2, false).is_none());
+}
+
+#[test]
 fn sysfs_cpu_lists_cover_the_machine_even_when_a_thread_has_a_smaller_mask() {
     for (cores, expected) in [(1, "0\n"), (2, "0-1\n"), (4, "0-3\n"), (64, "0-63\n")] {
         let mut runtime = Runtime::new();
@@ -394,8 +436,14 @@ struct Terminal {
     id: usize,
     foreground: usize,
 }
+struct TestClock(&'static str);
+impl TestClock {
+    fn clocksource(&self) -> &'static str { self.0 }
+}
+
 struct Runtime {
     online_cores: Word,
+    clock_reader: TestClock,
     proc_cpu_info: Vec<u8>,
     syscall_filters: syscall_filters::Filters,
     managed: Vec<Process>,
@@ -414,6 +462,7 @@ impl Runtime {
         let mut shm = Box::new([0u8; 4096]);
         Self {
             online_cores: 0,
+            clock_reader: TestClock("timer-server"),
             proc_cpu_info: Vec::new(),
             syscall_filters: syscall_filters::Filters::new(),
             managed: vec![
@@ -1422,7 +1471,7 @@ fn user_namespace_link_is_scoped_to_the_task_and_names_the_shared_namespace() {
     assert_ne!(child, original);
     let len = procfs::namespace_link(child, &mut bytes).unwrap();
     assert_eq!(&bytes[..len], format!("user:[{child}]").as_bytes());
-    assert_eq!(procfs::namespace_stat(child).0 & 0xffff_ffff, child);
+    assert_eq!(procfs::read_only_stat(child).0 & 0xffff_ffff, child);
     assert_eq!(procfs::stat(&rt, 9, link).unwrap().2, posix::POSIX_FILE_TYPE_SYMLINK);
     rt.managed[1].dumpable = false;
     assert_eq!(procfs::namespace_inode(&rt, 9, link), Err(EACCES));

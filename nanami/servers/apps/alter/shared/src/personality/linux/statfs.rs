@@ -17,6 +17,10 @@ fn node_stats(node: VirtualNode) -> FilesystemStats {
         VirtualNode::Sys
         | VirtualNode::SysDevices
         | VirtualNode::SysSystem
+        | VirtualNode::SysClocksource
+        | VirtualNode::SysClocksource0
+        | VirtualNode::SysCurrentClocksource
+        | VirtualNode::SysAvailableClocksource
         | VirtualNode::SysCpu
         | VirtualNode::SysCpuOnline
         | VirtualNode::SysCpuPossible

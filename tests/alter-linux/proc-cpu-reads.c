@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/statfs.h>
 #include <time.h>
 #include <unistd.h>
@@ -56,6 +57,33 @@ static uint64_t now(void) {
     struct timespec t;
     CHECK(!clock_gettime(CLOCK_MONOTONIC, &t));
     return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+static void check_clocksource(void) {
+    DIR *dir = opendir("/sys/devices/system/clocksource/clocksource0");
+    CHECK(dir);
+    const char *names[] = {"current_clocksource", "available_clocksource"};
+    char current[32] = {0};
+    for (size_t i = 0; i < 2; ++i) {
+        int fd = openat(dirfd(dir), names[i], O_RDONLY | O_CLOEXEC);
+        CHECK(fd >= 0);
+        struct statfs fs;
+        struct stat info;
+        CHECK(!fstatfs(fd, &fs) && fs.f_type == 0x62656572);
+        CHECK(!fstat(fd, &info) && S_ISREG(info.st_mode) && (info.st_mode & 0777) == 0444);
+        ssize_t n = read(fd, sample, sizeof current - 1);
+        CHECK(n > 0 && read(fd, sample + n, 1) == 0);
+        sample[n] = 0;
+        CHECK(!strcmp(sample, "tsc\n") || !strcmp(sample, "hpet\n") || !strcmp(sample, "timer-server\n"));
+        if (!i) memcpy(current, sample, n + 1);
+        CHECK(!strcmp(current, sample));
+        CHECK(pread(fd, sample, sizeof current, 1) == n - 1);
+        CHECK(!memcmp(sample, current + 1, n - 1));
+        CHECK(!close(fd));
+        CHECK(openat(dirfd(dir), names[i], O_WRONLY) == -1 && errno == EROFS);
+    }
+    CHECK(!closedir(dir));
+    printf("clocksource %s", current);
 }
 
 static void check_sets(int cpus) {
@@ -140,7 +168,10 @@ int main(int argc, char **argv) {
     CHECK(snapshot(cpuinfo, 7) == len && !memcmp(sample, reference, len));
     snapshot(stat_file, 37);
     check_rows("cpu", cpus);
-    if (argc == 2) check_sets(cpus);
+    if (argc == 2) {
+        check_sets(cpus);
+        check_clocksource();
+    }
     puts("PROC-CPU-PASS");
     return 0;
 }

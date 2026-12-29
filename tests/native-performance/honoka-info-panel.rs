@@ -3,6 +3,9 @@
 extern crate alloc;
 extern crate self as nanami_client;
 extern crate self as nanami_runtime;
+#[cfg(target_arch = "x86_64")]
+#[path = "../../nanami/servers/libs/nanami-runtime/src/streaming.rs"]
+pub mod streaming;
 pub use std::println;
 pub type Word = usize;
 pub struct NanamiError;

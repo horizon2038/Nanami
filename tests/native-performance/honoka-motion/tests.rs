@@ -358,6 +358,49 @@ fn opaque_row_copy_matches_scalar_prefix_bounds_with_stride_and_offsets() {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn packed_frames_require_a_whole_page_source_and_aligned_output() {
+    use nanami_runtime::streaming::{eligible, PAGE_BYTES};
+    let full = 1920 * 1080 * 4;
+    assert!(eligible(0, 64, full));
+    assert!(eligible(PAGE_BYTES, 0, 1024 * 1024));
+    assert!(!eligible(64, 64, full));
+    assert!(!eligible(0, 4, full));
+    assert!(!eligible(0, 64, full - 64));
+    assert!(!eligible(0, 64, 1024 * 1024 - PAGE_BYTES));
+}
+
+#[test]
+fn large_opaque_copies_preserve_tail_pages_and_guard_rows() {
+    // 1 MiB, one extra page, every partial group, and a partial last page.
+    for rows in 256..=264 {
+        let width = if rows == 264 { 1008 } else { 1024 };
+        let screen = framebuffer::ScreenInfo {
+            width, height: rows + 2, stride_bytes: width * 4, bits_per_pixel: 32,
+            red_position: 16, red_size: 8, green_position: 8, green_size: 8,
+            blue_position: 0, blue_size: 8,
+        };
+        let len = width * screen.height;
+        let source: Vec<u32> = (0..len + 1024)
+            .map(|i| (i as u32).wrapping_mul(0x9e3779b9)).collect();
+        let start = source.as_ptr().align_offset(4096);
+        for (src, dst) in [(0, 0), (1, 0), (0, 1)] {
+            let mut actual = vec![0x12345678u32; len + 17];
+            let offset = actual.as_ptr().align_offset(64) + dst;
+            let fb = framebuffer::Framebuffer::new(1, actual[offset..].as_mut_ptr() as Word,
+                len * 4, screen).ok().unwrap();
+            let pixels = &source[start + src..][..rows * width];
+            fb.blit_bgra32_from_alpha(0, 1, width as i32, rows as i32, pixels.as_ptr() as Word,
+                pixels.len() * 4, width, 0, 0, 255);
+            let first = offset + width;
+            let end = first + pixels.len();
+            assert!(actual[..first].iter().chain(&actual[end..]).all(|&p| p == 0x12345678));
+            assert!(actual[first..end] == *pixels, "rows={rows} src={src} dst={dst}");
+        }
+    }
+}
+
 #[test]
 fn overlapping_whole_copy_extents_keep_sequential_disjoint_row_semantics() {
     let width = 7usize;

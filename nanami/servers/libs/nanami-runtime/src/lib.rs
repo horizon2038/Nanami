@@ -7,6 +7,8 @@ pub mod hal;
 pub mod heap;
 pub mod io;
 pub mod ipc;
+#[cfg(target_arch = "x86_64")]
+pub mod streaming;
 mod mmio;
 mod device_views;
 pub use device_views::{

@@ -632,6 +632,12 @@ impl Framebuffer {
                 Some((source, destination, bytes))
             })();
             if let Some((source, destination, bytes)) = flat {
+                #[cfg(target_arch = "x86_64")]
+                if nanami_runtime::streaming::eligible(source, destination, bytes) {
+                    // The complete extents above are checked and disjoint.
+                    unsafe { nanami_runtime::streaming::copy_contiguous(source, destination, bytes) };
+                    return;
+                }
                 unsafe {
                     core::ptr::copy_nonoverlapping(source as *const u8, destination as *mut u8, bytes);
                 }

@@ -523,3 +523,28 @@ reduced it to 1.27–1.37 ms. The 95th percentile went from
 These measurements cover the copy inside Alter. They exclude
 decode, texture upload, the X server, Honoka composition and the time to
 scan out the result.
+
+### Copying opaque content in Honoka
+
+When a window covers the complete width of the destination, Honoka
+can copy opaque pixels in a single span. It first checks both extents
+and requires matching packed strides. A pair of extents that overlap
+can still have disjoint rows, so those copies keep their sequential
+row order. On x86-64 the large aligned case uses the
+[same streaming stores](../nanami/servers/libs/nanami-runtime/src/streaming.rs)
+as Alter. Honoka reads contiguous input in groups of eight pages.
+DRM still resolves up to sixteen scattered pages per lookup.
+Both paths require a whole number of pages, a page-aligned start
+in the source, a 64-byte aligned destination and at least 1 MiB.
+The [pixel tests](../tests/native-performance/honoka-motion/tests.rs)
+check guard rows, short final groups and unaligned starts.
+
+On a four-vCPU Intel N150 KVM guest running three full-screen Chromium
+VP9 clips, a diagnostic build rotated eight methods across 1,120
+opaque 1920 × 1080 updates. Mean copy time was 2.33 ms with the standard
+copy, 1.52 ms with eight pages and 1.63 ms with sixteen pages
+(140 updates per method). A second build alternated the original copy
+and the shared implementation on the same workload. Across ten complete
+log records (600 updates per method) their means were 2.23 and 1.60 ms.
+An interleaved serial record was excluded. These timings cover just
+the copy into Honoka's canvas, before presentation.

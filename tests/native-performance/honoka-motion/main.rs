@@ -4,6 +4,9 @@ extern crate alloc;
 extern crate self as a9n_abi;
 extern crate self as nanami_client;
 extern crate self as nanami_runtime;
+#[cfg(target_arch = "x86_64")]
+#[path = "../../../nanami/servers/libs/nanami-runtime/src/streaming.rs"]
+pub mod streaming;
 use std::cell::RefCell;
 pub use std::println;
 #[path = "../../../nanami/servers/libs/nanami-runtime/src/diagnostics.rs"]

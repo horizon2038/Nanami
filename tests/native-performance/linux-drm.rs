@@ -4,6 +4,9 @@ extern crate alloc;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/drm/refresh.rs"]
 mod drm_refresh;
 extern crate self as nanami_runtime;
+#[cfg(target_arch = "x86_64")]
+#[path = "../../nanami/servers/libs/nanami-runtime/src/streaming.rs"]
+pub mod streaming;
 type Word = usize;
 const LINUX_FD_MAX: usize = 64;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/constants.rs"]

@@ -1,6 +1,8 @@
 """Require actual Linux i915 execution in QEMU's Venus renderer children."""
+import os
 import pathlib
 import re
+import stat
 import threading
 
 
@@ -27,15 +29,36 @@ def venus_identity(text, service, expected):
 
 
 def descendants(process):
-    for children in process.glob("task/*/children"):
+    tasks = process / "task"
+    try:
+        tids = os.listdir(tasks)
+    except (FileNotFoundError, ProcessLookupError):
+        return
+    for tid in tids:
         try:
-            pids = children.read_text().split()
+            with open(f"{tasks}/{tid}/children", "rb") as children:
+                pids = children.read().split()
         except (FileNotFoundError, ProcessLookupError):
             continue
         for pid in pids:
-            child = process.parent / pid
+            child = process.parent / pid.decode("ascii")
             yield child
             yield from descendants(child)
+
+
+def _read_render_ns(proc, number, pci):
+    # Avoid opening fdinfo for every file, pipe and socket in the renderer.
+    # When fd metadata isn't accessible, rely on the fdinfo fields alone.
+    try:
+        if not stat.S_ISCHR(os.stat(f"{proc}/fd/{number}").st_mode):
+            return None
+    except OSError:
+        pass
+    with open(f"{proc}/fdinfo/{number}", "rb") as fd:
+        data = fd.read()
+    if b"drm-driver:" in data:
+        return render_ns(data.decode(errors="replace"), pci)
+    return None
 
 
 def render_ns(data, pci):
@@ -86,11 +109,11 @@ class IntelEngine:
         sample = {}
         for proc in descendants(self.qemu):
             try:
-                if "libvulkan_intel.so" not in (proc / "maps").read_text(errors="replace"):
+                if b"libvulkan_intel.so" not in (proc / "maps").read_bytes():
                     continue
-                for fd in proc.glob("fdinfo/*"):
+                for number in os.listdir(proc / "fdinfo"):
                     try:
-                        reading = render_ns(fd.read_text(), self.pci)
+                        reading = _read_render_ns(proc, number, self.pci)
                     except (FileNotFoundError, ProcessLookupError):
                         continue
                     if reading:

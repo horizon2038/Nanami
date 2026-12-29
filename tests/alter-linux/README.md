@@ -2077,6 +2077,13 @@ desktop and Honoka clients. For direct Intel see the
 [hardware guide](../../docs/gpu-bare-metal.md). Rendering the triangles
 does not establish hardware video decoding.
 
+Keep the sampling interval and the capture method fixed when comparing
+runs. Scanning QEMU's renderer processes competes with the guest for host
+CPU time. The sampler waits 25 ms between scans. It checks the Vulkan
+library mapping, skips known non-device descriptors and reads the i915
+driver, PCI address, client ID and render time from Linux fdinfo. A client
+must advance its own counter during the observation window.
+
 ## GBM scanout import
 
 Run this optional check on the GPU browser image with Venus, linear DRM

@@ -231,12 +231,17 @@ Zink's estimate of available Vulkan memory was several GiB. The private
 Intel heap on the UHD 630 has a separate budget.
 
 The browser's [Zink build](../thirdparty/debian/mesa-26.0.3-zink-upload.patch)
-requests an early batch submission without waiting for GPU completion.
-In a repeat with Mesa 26.0.3 and GStreamer 1.26.2, both 1080p pipelines
-delivered all 480 frames to the sink. With one decoder thread,
-`gst-launch-1.0` reported 6.78 s for VP9 and 7.81 s for H.264.
-Pipeline time excludes browser composition, screen presentation and
-teardown. Measure those separately on the target hardware.
+requests an early submission when the batch references 24 MiB. Checking
+only the next pending batch after each submission let a burst of already
+completed uploads hold on to their buffers. On Venus, Zink now checks
+the timeline semaphore when several batches are outstanding and retires
+work through the value reported by the driver.
+
+On the same KVM setup, two runs of five H.264 and three VP9 clocked
+1080p clips each reached end of stream with `glimagesink` and no allocation
+failure. The sink still reported late and dropped frames. Use the
+browser's playback counters and the displayed frame numbers to check
+cadence separately from memory use.
 
 ## Render stalls after closing WebKit processes
 

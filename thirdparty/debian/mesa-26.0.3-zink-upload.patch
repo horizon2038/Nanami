@@ -1,6 +1,25 @@
 --- a/src/gallium/drivers/zink/zink_batch.c
 +++ b/src/gallium/drivers/zink/zink_batch.c
-@@ -1024,10 +1024,19 @@
+@@ -623,6 +623,18 @@
+    } else if (bs->ctx->batch_states_count > 5000) {
+       /* throttle in case something crazy is happening */
+       zink_screen_timeline_wait(screen, bs->fence.batch_id - 2500, OS_TIMEOUT_INFINITE);
++   } else if (zink_driver_is_venus(screen)) {
++      /* This screen has a single timeline. A nonblocking wait for
++       * last_finished + 1 can retire only one batch, even if a whole
++       * burst of uploads has finished. Reuse all completed batches
++       * before the next upload needs another mapped allocation.
++       */
++      if (!screen->device_lost && screen->curr_batch - screen->last_finished > 1) {
++         uint64_t completed = 0;
++         VkResult ret = VKSCR(GetSemaphoreCounterValue)(screen->dev, screen->sem, &completed);
++         if (zink_screen_handle_vkresult(screen, ret) && completed && completed <= UINT32_MAX)
++            zink_screen_update_last_finished(screen, completed);
++      }
+    } else if (screen->curr_batch - screen->last_finished > 5) {
+       /* try to avoid ooming by regularly checking for batch completion */
+       zink_screen_timeline_wait(screen, screen->last_finished + 1, 0);
+@@ -1024,10 +1036,19 @@
  check_oom_flush(struct zink_context *ctx)
  {
     const VkDeviceSize resource_size = ctx->bs->resource_size;
@@ -12,7 +31,7 @@
 +   if (resource_size >= screen->clamp_video_mem) {
 +      ctx->oom_flush = true;
 +      ctx->oom_stall = true;
-+   } else if (resource_size >= 64 * 1024 * 1024 && zink_driver_is_venus(screen)) {
++   } else if (resource_size >= 24 * 1024 * 1024 && zink_driver_is_venus(screen)) {
 +      /* Nanami caps shared resources at 128 MiB per Venus context,
 +       * independently of the Vulkan heap. Submit at the next safe point
 +       * so staging buffers can be reused while another batch is recorded.

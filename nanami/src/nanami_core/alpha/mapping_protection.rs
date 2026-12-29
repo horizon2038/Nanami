@@ -32,16 +32,18 @@ pub(super) struct LargeProtection {
     pub(super) permissions: usize,
 }
 
+const INLINE_PAGES: usize = 4;
+
 /// Request-local rollback records. Small permission changes need no heap;
 /// larger ranges keep the original Vec growth/reservation and visit order.
 enum ProtectionSnapshot {
-    Inline { rows: [ProtectionPage; 4], len: usize },
+    Inline { rows: [ProtectionPage; INLINE_PAGES], len: usize },
     Heap(Vec<ProtectionPage>),
 }
 
 impl ProtectionSnapshot {
     fn new(pages: usize) -> Self {
-        if pages <= 4 { Self::Inline { rows: [ProtectionPage::EMPTY; 4], len: 0 } }
+        if pages <= INLINE_PAGES { Self::Inline { rows: [ProtectionPage::EMPTY; INLINE_PAGES], len: 0 } }
         else { Self::Heap(Vec::new()) }
     }
 
@@ -53,7 +55,7 @@ impl ProtectionSnapshot {
     }
 
     fn reserve_exact(&mut self, count: usize) -> Result<(), CapabilityError> {
-        // The backed-range snapshot is only used for at least 16 pages.
+        // Inline requests use point lookups and have room for every page.
         match self {
             Self::Inline { .. } => unreachable!(),
             Self::Heap(rows) => rows.try_reserve_exact(count).map_err(|_| CapabilityError::Fatal),
@@ -191,7 +193,10 @@ impl Alpha {
         // Large fully backed ranges need no materialization. Keep one stable
         // metadata borrow for the ordered rollback snapshot, rather than
         // finding the VM, Frame and permissions again for every page.
-        let snapshot = if ordinary_pages >= 16 {
+        // A sparse edit can be entirely empty even in a short range.
+        // Once it exceeds inline capacity, count the resident pages
+        // in bulk instead of resolving the VM again for every hole.
+        let snapshot = if ordinary_pages >= 16 || (sparse && ordinary_pages > INLINE_PAGES) {
             let vm = self.processes.vm_space_mut(pid).ok_or(CapabilityError::InvalidArgument)?;
             if !sparse && ordinary().any(|range| !vm.fully_backed_aligned_range(range.start, range.end)) {
                 false

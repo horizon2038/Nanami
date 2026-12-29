@@ -252,6 +252,55 @@ fn supervise(alpha: &mut Alpha, sealed: bool) {
 }
 
 #[test]
+fn small_sparse_protection_skips_empty_words_but_still_invalidates_views() {
+    for pages in [5, 8, 12, 15, 16, 64] {
+        let mut a = Alpha::new(3);
+        let base = VA + 45 * PAGE_SIZE;
+        let end = base + pages * PAGE_SIZE;
+        a.page(1, base - PAGE_SIZE, 3);
+        a.page(1, end, 3);
+        supervise(&mut a, true);
+        for fail in [false, true] {
+            a.fail_invalidation = fail;
+            protection::take_protection_page_visits();
+            let result = a.handle_mapping_protect_request(OsRequestEvent {
+                identifier: 2, arg0: 1, arg1: base, arg2: pages * PAGE_SIZE,
+                arg3: 3 | nanami_uapi::os::OS_MAPPING_PROTECT_BACKED_ONLY,
+            });
+            assert_eq!(result, if fail { Err(CapabilityError::Fatal) } else { Ok(()) });
+            assert_eq!(a.invalidations, 1 + usize::from(fail));
+            assert_eq!(protection::take_protection_page_visits(), 0);
+            let vm = a.processes.vm_space(1).unwrap();
+            assert!(!vm.has_backed_aligned_pages(base, end));
+            assert_eq!(vm.permissions(base - PAGE_SIZE), 3);
+            assert_eq!(vm.permissions(end), 3);
+            KERNEL.with_borrow(|k| assert_eq!((k.maps, k.unmaps), (0, 0)));
+        }
+    }
+}
+
+#[test]
+fn small_sparse_protection_rolls_back_the_only_backed_page() {
+    for fail in [false, true] {
+        let mut a = Alpha::new(3);
+        supervise(&mut a, true);
+        let base = VA - 5 * PAGE_SIZE;
+        if fail {
+            KERNEL.with_borrow_mut(|kernel| kernel.map_failure = Some(Failure::After));
+        }
+        let result = a.handle_mapping_protect_request(OsRequestEvent {
+            identifier: 2, arg0: 1, arg1: base, arg2: 12 * PAGE_SIZE,
+            arg3: 1 | nanami_uapi::os::OS_MAPPING_PROTECT_BACKED_ONLY,
+        });
+        assert_eq!(result.is_err(), fail);
+        let vm = a.processes.vm_space(1).unwrap();
+        assert_eq!(vm.permissions(VA), if fail { 3 } else { 1 });
+        assert_eq!(vm.count_backed_aligned_pages(base, base + 12 * PAGE_SIZE), 1);
+        assert!(a.owns_page());
+    }
+}
+
+#[test]
 fn sparse_protection_of_128_gib_visits_only_backing_and_preserves_holes() {
     for permissions in 0..8 {
         let mut alpha = Alpha::new(3);

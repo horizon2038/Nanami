@@ -160,7 +160,9 @@ pub struct Epoll {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EpollSources {
     pub sources: Word,
-    pub unix: (Word, Word),
+    // Pipe and UNIX socket interests share read/write buckets. Collisions
+    // only admit another live watch query. Keep this cache at three words.
+    pub endpoints: (Word, Word),
 }
 
 pub struct IoUring {

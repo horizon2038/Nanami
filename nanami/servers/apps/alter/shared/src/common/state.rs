@@ -14,7 +14,7 @@ mod pipe;
 pub use pipe::LinuxPipe;
 #[path = "state/pipe_limits.rs"]
 mod pipe_limits;
-pub use pipe_limits::{LINUX_PIPE_BUF, LINUX_PIPE_BYTES};
+pub use pipe_limits::{pipe_target, LINUX_PIPE_BUF, LINUX_PIPE_BYTES};
 #[path = "state/tcp_receive.rs"]
 pub mod tcp_receive;
 #[path = "state/syscall_filters.rs"]
@@ -640,6 +640,7 @@ pub struct Runtime {
     pub mapping_release_pages_supported: core::cell::Cell<Option<bool>>,
     pub clock_deadline: Option<Word>,
     pub readiness_changes: Word,
+    pub pipe_wake_targets: Word,
     pub record_locks: record_locks::Table,
     pub readiness_waiters: readiness::WaiterSlots,
     pub unix_wake_targets: readiness::UnixWakeTargets,
@@ -781,6 +782,7 @@ impl Runtime {
             mapping_release_pages_supported: core::cell::Cell::new(None),
             clock_deadline: None,
             readiness_changes: 0,
+            pipe_wake_targets: 0,
             record_locks: record_locks::Table::default(),
             readiness_waiters: readiness::WaiterSlots::new(),
             unix_wake_targets: readiness::UnixWakeTargets::EMPTY,

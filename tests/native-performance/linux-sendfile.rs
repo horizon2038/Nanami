@@ -6,6 +6,7 @@ pub use std::{print, println};
 type RequestError = i32;
 type Word = usize;
 mod state {
+    pub use crate::pipe_limits::pipe_target;
     pub const LINUX_FD_MAX: usize = 64;
     pub mod readiness {
         pub const READY_PIPE: usize = 8;
@@ -87,6 +88,7 @@ struct Runtime {
     pipe: Pipe,
     pipe_storage: Box<[u8; LINUX_PIPE_BYTES]>,
     readiness_changes: usize,
+    pipe_wake_targets: usize,
 }
 #[derive(Default)]
 struct Backend {
@@ -321,6 +323,7 @@ fn setup() -> (Box<[u8; 128]>, Runtime) {
         },
         pipe_storage,
         readiness_changes: 0,
+        pipe_wake_targets: 0,
     };
     (memory, runtime)
 }
@@ -376,10 +379,12 @@ fn sendfile_pipe_burst_preserves_bytes_and_counts_readable_notifications() {
     let (_memory, mut r) = setup();
     r.output.kind = LinuxFileKind::PipeWrite;
     let mut notifications = 0;
-    for _ in 0..20 {
+    for i in 0..20 {
+        r.pipe_wake_targets = 0;
         r.readiness_changes = 0x8000;
         assert_eq!(production::sys_sendfile(&mut r, 1, 4, 3, 0, 4), Ok(4));
         assert_ne!(r.readiness_changes & 0x8000, 0);
+        assert_eq!(r.pipe_wake_targets, usize::from(i == 0) << r.output.posix_fd);
         notifications += usize::from(r.readiness_changes
             & (state::readiness::READY_PIPE | state::readiness::READY_PIPE_READ) != 0);
     }

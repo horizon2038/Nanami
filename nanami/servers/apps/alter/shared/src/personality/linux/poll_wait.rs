@@ -263,7 +263,7 @@ fn complete_wait(runtime: &mut Runtime, pid: Word, wait: &ReadinessWait, wide: &
 }
 
 pub fn wake_readiness_waiters(runtime: &mut Runtime, sources: Word) {
-    wake_readiness_targets(runtime, sources, UnixWakeTargets::default());
+    wake_readiness_targets(runtime, sources, UnixWakeTargets::default(), 0);
 }
 
 fn unix_wait_selection(runtime: &Runtime, index: usize, wait: &ReadinessWait,
@@ -328,7 +328,41 @@ fn unix_wait_selection(runtime: &Runtime, index: usize, wait: &ReadinessWait,
     { Some(selected) } else { None }
 }
 
-fn wake_readiness_targets(runtime: &mut Runtime, sources: Word, targets: UnixWakeTargets) {
+// A pipe transition cannot change an unrelated waiter. Check current epoll
+// registrations even with a stable fd table. Keep mixed wakes, close, unknown
+// descriptions and wide polls on the ordinary scan path.
+fn unrelated_pipes(
+    runtime: &Runtime, index: usize, wait: &ReadinessWait, targets: Word,
+) -> bool {
+    if wait.files_generation == 0 || wait.count == 0 || wait.count > PollFd::INLINE
+        || option_env!("NANAMI_STABLE_FD_WAKE_FILTER") == Some("0")
+    {
+        return false;
+    }
+    let Some((files, generation)) = runtime.linux_files_at(index) else { return false };
+    if generation != wait.files_generation { return false; }
+    for entry in &wait.entries[..wait.count] {
+        if entry.revents != 0 { return false; }
+        if entry.fd < 0 { continue; }
+        let Some(file) = files.get(entry.fd as usize) else { return false };
+        match file.kind {
+            super::LinuxFileKind::Empty => return false,
+            super::LinuxFileKind::PipeRead | super::LinuxFileKind::PipeWrite => {
+                if targets & crate::state::pipe_target(file.posix_fd) != 0 { return false; }
+            }
+            super::LinuxFileKind::Epoll => {
+                if super::epoll::pipe_targets_match(runtime, file.resource, targets) { return false; }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn wake_readiness_targets(
+    runtime: &mut Runtime, sources: Word, targets: UnixWakeTargets, pipes: Word,
+) {
+    let pipe_only = pipes != 0 && sources & !(READY_PIPE_READ | READY_PIPE_WRITE) == 0;
     let timer = sources & READY_TIMER != 0;
     let mut clock_sampled = timer;
     let mut deadline_changed = false;
@@ -362,6 +396,9 @@ fn wake_readiness_targets(runtime: &mut Runtime, sources: Word, targets: UnixWak
             sources
         };
         if !expired && wait.sources & sources == 0 {
+            continue;
+        }
+        if pipe_only && unrelated_pipes(runtime, index, wait, pipes) {
             continue;
         }
         let selected = if !expired && targets.qualified(sources)
@@ -543,7 +580,8 @@ pub fn handle_readiness_changes(runtime: &mut Runtime) {
             break;
         }
         let targets = ::core::mem::take(&mut runtime.unix_wake_targets);
-        wake_readiness_targets(runtime, sources, targets);
+        let pipes = ::core::mem::take(&mut runtime.pipe_wake_targets);
+        wake_readiness_targets(runtime, sources, targets, pipes);
     }
 }
 

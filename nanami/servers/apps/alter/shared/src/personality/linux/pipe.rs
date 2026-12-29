@@ -42,6 +42,7 @@ pub(super) fn sys_pipe_read(
     pipe.len -= count;
     // Atomic writes can remain blocked even while some space is available.
     // Every consuming read must notify writers, but cannot help readers.
+    runtime.pipe_wake_targets |= crate::state::pipe_target(pipe_id);
     runtime.readiness_changes |= crate::state::readiness::READY_PIPE_WRITE;
     Ok(count as Word)
 }
@@ -91,6 +92,7 @@ pub(super) fn sys_pipe_write(
         pipe.copy_in(source);
     }
     if became_readable {
+        runtime.pipe_wake_targets |= crate::state::pipe_target(pipe_id);
         runtime.readiness_changes |= crate::state::readiness::READY_PIPE_READ;
     }
     Ok(accepted as Word)

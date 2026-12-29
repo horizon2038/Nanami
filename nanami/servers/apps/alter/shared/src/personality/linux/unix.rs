@@ -504,7 +504,7 @@ pub(super) fn notify_edge(runtime: &mut Runtime, id: Word, events: i16) -> bool 
         events |= LINUX_POLLRDHUP;
     }
     runtime.poll_objects.notify_file_if(file(id, 0), events as u16 as u32, |mask| {
-        source == 0 || targets.intersects(source, mask.unix)
+        source == 0 || targets.intersects(source, mask.endpoints)
     })
 }
 

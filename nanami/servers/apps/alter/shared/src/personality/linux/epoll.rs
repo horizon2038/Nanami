@@ -186,12 +186,17 @@ pub(super) fn sources(runtime: &Runtime, id: Word) -> Word {
 fn interests(runtime: &Runtime, id: Word) -> Result<EpollSources, i32> {
     let epoll = object(runtime, id)?;
     if let Some(interests) = epoll.source_mask.get() { return Ok(interests); }
-    let mut interests = EpollSources { sources: READY_OBJECT, unix: (0, 0) };
+    let mut interests = EpollSources { sources: READY_OBJECT, endpoints: (0, 0) };
     let mut unix = UnixWakeTargets::EMPTY;
+    let mut pipes = (0, 0);
     for watch in epoll.watches.iter().filter(|watch| watch.armed) {
         let events = watch.events as i16;
         interests.sources |= super::readiness::file_sources(watch.file, events);
-        if watch.file.kind == LinuxFileKind::SocketUnix {
+        if watch.file.kind == LinuxFileKind::PipeRead {
+            pipes.0 |= crate::state::pipe_target(watch.file.posix_fd);
+        } else if watch.file.kind == LinuxFileKind::PipeWrite {
+            pipes.1 |= crate::state::pipe_target(watch.file.posix_fd);
+        } else if watch.file.kind == LinuxFileKind::SocketUnix {
             if events & (LINUX_POLLIN | LINUX_POLLRDNORM) != 0 {
                 unix.note_read(watch.file.resource);
             }
@@ -200,9 +205,19 @@ fn interests(runtime: &Runtime, id: Word) -> Result<EpollSources, i32> {
             }
         }
     }
-    interests.unix = unix.masks();
+    // Offset small pipe IDs from small UNIX socket IDs.
+    let (read, write) = unix.masks();
+    interests.endpoints = (read | pipes.0.rotate_left(Word::BITS / 2),
+                           write | pipes.1.rotate_left(Word::BITS / 2));
     epoll.source_mask.set(Some(interests));
     Ok(interests)
+}
+
+pub(super) fn pipe_targets_match(runtime: &Runtime, id: Word, targets: Word) -> bool {
+    interests(runtime, id).map_or(true, |interests| {
+        let (read, write) = interests.endpoints;
+        (read | write) & targets.rotate_left(Word::BITS / 2) != 0
+    })
 }
 
 pub(super) fn unix_targets_match(runtime: &Runtime, id: Word, sources: Word,
@@ -210,7 +225,7 @@ pub(super) fn unix_targets_match(runtime: &Runtime, id: Word, sources: Word,
 {
     // The caller excludes general close/state, object and timer notifications.
     // Unknown objects retain the ordinary error/readiness path.
-    interests(runtime, id).map_or(true, |interests| targets.intersects(sources, interests.unix))
+    interests(runtime, id).map_or(true, |interests| targets.intersects(sources, interests.endpoints))
 }
 
 fn watch_events(

@@ -157,6 +157,7 @@ fn transfer(
             let became_readable = pipe.len == 0;
             pipe.copy_in(source);
             if became_readable {
+                runtime.pipe_wake_targets |= crate::state::pipe_target(output.posix_fd);
                 runtime.readiness_changes |= crate::state::readiness::READY_PIPE_READ;
             }
             bytes

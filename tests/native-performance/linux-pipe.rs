@@ -8,6 +8,7 @@ use constants::*;
 mod pipe_limits;
 use pipe_limits::{LINUX_PIPE_BUF, LINUX_PIPE_BYTES};
 mod state {
+    pub use crate::pipe_limits::pipe_target;
     pub const LINUX_FD_MAX: usize = 64;
     pub mod readiness {
         pub const READY_PIPE: usize = 8;
@@ -59,6 +60,7 @@ struct Runtime {
     posix_shm: Word,
     copy_quantum: usize,
     readiness_changes: Word,
+    pipe_wake_targets: Word,
     fail_copy: bool,
     partial_copy: usize,
     releases: usize,
@@ -76,6 +78,7 @@ impl Runtime {
             posix_shm,
             copy_quantum: 8192,
             readiness_changes: 0,
+            pipe_wake_targets: 0,
             fail_copy: false,
             partial_copy: 0,
             releases: 0,
@@ -215,9 +218,11 @@ fn pipe_write_burst_preserves_bytes_and_counts_readable_notifications() {
     let mut notifications = 0;
     for sequence in 0..128u64 {
         r.readiness_changes = 0x8000;
+        r.pipe_wake_targets = 0;
         let bytes = sequence.to_ne_bytes();
         assert_eq!(pipe::sys_pipe_write(&mut r, 1, 0, bytes.as_ptr() as Word, bytes.len()), Ok(8));
         assert_ne!(r.readiness_changes & 0x8000, 0);
+        assert_eq!(r.pipe_wake_targets, usize::from(sequence == 0));
         notifications += usize::from(r.readiness_changes
             & (state::readiness::READY_PIPE | state::readiness::READY_PIPE_READ) != 0);
     }
@@ -225,6 +230,7 @@ fn pipe_write_burst_preserves_bytes_and_counts_readable_notifications() {
     r.readiness_changes = 0;
     assert_eq!(pipe::sys_pipe_read(&mut r, 1, 0, output.as_mut_ptr() as Word, output.len()), Ok(output.len()));
     assert_ne!(r.readiness_changes & (state::readiness::READY_PIPE | state::readiness::READY_PIPE_WRITE), 0);
+    assert_eq!(r.pipe_wake_targets, 1);
     for (sequence, bytes) in output.chunks_exact(8).enumerate() {
         assert_eq!(bytes, (sequence as u64).to_ne_bytes());
     }

@@ -1270,7 +1270,7 @@ fn stream_edges_skip_unrelated_watch_lists_but_preserve_collisions_and_close() {
         }],
         cursor: 0,
         source_mask: core::cell::Cell::new(Some(EpollSources {
-            sources: READY_UNIX_READ, unix: interests.masks(),
+            sources: READY_UNIX_READ, endpoints: interests.masks(),
         })),
     })).unwrap();
 
@@ -1292,7 +1292,7 @@ fn stream_edges_skip_unrelated_watch_lists_but_preserve_collisions_and_close() {
     assert_eq!(epoll.watches[0].pending, LINUX_POLLWRNORM as u32);
     interests = UnixWakeTargets::EMPTY;
     interests.note_write(Some(file.resource));
-    epoll.source_mask.set(Some(EpollSources { sources: READY_UNIX_WRITE, unix: interests.masks() }));
+    epoll.source_mask.set(Some(EpollSources { sources: READY_UNIX_WRITE, endpoints: interests.masks() }));
     assert!(!unix::notify_edge(&mut r, file.resource, LINUX_POLLIN));
     assert_eq!(r.poll_objects.edge_watch_visits, 3);
     assert!(unix::notify_edge(&mut r, file.resource, LINUX_POLLHUP));

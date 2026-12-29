@@ -2859,6 +2859,40 @@ fn fork_candidates_after_an_eager_prefix_keep_their_positions_across_holes() {
 }
 
 #[test]
+fn repeated_fork_checks_only_the_remaining_writable_leaves_in_each_cow_word() {
+    let pages = 256;
+    let base = 0x400000;
+    let (mut a, original) = readonly_private_pair(pages, 3);
+    a.processes.install_process(4, 3, 204, 104, 15, 25, 0, 4, 0, 0, 0x100000, 0x1000000).unwrap();
+    a.processes.ensure_vm_space_for_pid(4).unwrap();
+    a.processes.seal_capabilities(4).unwrap();
+    let mut changed = original.clone();
+    for i in [0, 62, 63, 64, 131, pages - 1] {
+        let va = base + i * PAGE_SIZE;
+        a.handle_process_private_write(OsRequestEvent {
+            identifier: 3, code: 0, arg0: 2, arg1: va, arg2: PAGE_SIZE,
+            arg3: nanami_uapi::os::OS_PRIVATE_WRITE_DETACH,
+        }).unwrap();
+        let page = a.processes.find_active_physical_allocation_reference(2, va, 1).unwrap();
+        a.memory.pages.get_mut(&page.base_page).unwrap()[0] = 0xfa;
+        changed[i * PAGE_SIZE] = 0xfa;
+        assert_eq!(a.processes.vm_space(2).unwrap().hardware_permissions(va), 3);
+    }
+    a.processes.take_immutable_vm_lookups();
+    a.clone_process_vm_private_cow(2, 4).unwrap();
+    let lookups = a.processes.take_immutable_vm_lookups();
+    assert_eq!(transfer_bytes(&a, 1, base, pages * PAGE_SIZE), original);
+    assert_eq!(transfer_bytes(&a, 4, base, pages * PAGE_SIZE), changed);
+    for i in 0..pages {
+        let va = base + i * PAGE_SIZE;
+        let vm = a.processes.vm_space(2).unwrap();
+        assert_eq!(vm.hardware_permissions(va), 1);
+        assert!(vm.private_page_cow_write(va));
+    }
+    assert!(lookups < 64, "{lookups}");
+}
+
+#[test]
 fn private_fork_registers_one_alias_batch_with_independently_releasable_pages() {
     for pages in [1, 31, 32, 129, 512] {
         for permissions in [1, 3, 5, 7] {

@@ -2855,3 +2855,26 @@ fn deferred_snapshot_keeps_logical_backing_but_never_invents_a_pte_or_table() {
         let a=base+first*4096;let b=base+last*4096;
         assert_eq!(vm.has_deferred_mappings(a,b),a<b && (a..b).step_by(4096).any(|va|vm.mapping_deferred(va)));}}
 }
+
+#[test]
+fn cow_prefix_stops_at_holes_word_edges_and_unaligned_addresses() {
+    let mut vm = VmSpace::new();
+    let base = 0x400000;
+    for i in 0..128 {
+        vm.mark_private_page_cow_write(base + i * 4096, true);
+    }
+    for i in 0..128 {
+        let va = base + i * 4096;
+        assert_eq!(vm.private_cow_write_prefix(va), 64 - i % 64);
+        assert_eq!(vm.private_cow_write_prefix(va + 1), 0);
+    }
+    for i in [0, 1, 2, 31, 63, 64, 126, 127] {
+        vm.mark_private_page_cow_write(base + i * 4096, false);
+        for j in 0..130 {
+            let span = (j..(j / 64 + 1) * 64)
+                .take_while(|&k| vm.private_page_cow_write(base + k * 4096)).count();
+            assert_eq!(vm.private_cow_write_prefix(base + j * 4096), span);
+        }
+        vm.mark_private_page_cow_write(base + i * 4096, true);
+    }
+}

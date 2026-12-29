@@ -190,14 +190,19 @@ impl Alpha {
                 // A failed downgrade restores that leaf through the old path;
                 // already-downgraded sole-owner pages remain safe COW pages.
                 let mut next = 0;
-                for (index, &(va, permissions)) in run.iter().enumerate() {
-                    if index < next { continue; }
-                    if permissions & 2 != 0 && !self.processes.vm_space(source)
-                        .is_some_and(|vm| vm.private_page_cow_write(va))
-                    {
-                        let deferred = self.processes.vm_space(source)
-                            .ok_or(CapabilityError::Fatal)?.mapping_deferred(va);
-                        if !deferred {
+                while let Some(&(va, permissions)) = run.get(next) {
+                    let index = next;
+                    next += 1;
+                    if permissions & 2 != 0 {
+                        let vm = self.processes.vm_space(source).ok_or(CapabilityError::Fatal)?;
+                        // The run is VA-contiguous. Skip only pages that were
+                        // already downgraded, stopping at the first detached page.
+                        let protected = vm.private_cow_write_prefix(va);
+                        if protected != 0 {
+                            next = index + protected;
+                            continue;
+                        }
+                        if !vm.mapping_deferred(va) {
                             if run.len() - index >= 3 {
                                 let length = self.downgrade_fork_prefix(source, &source_memory, &run[index..],
                                     &references[shared_cursor + index..shared_cursor + run.len()])?;

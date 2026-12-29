@@ -1013,6 +1013,14 @@ impl VmSpace {
         }
     }
 
+    /// Number of consecutive COW pages starting here in this bitmap word.
+    /// A hole, an unaligned address or the next word ends the proof.
+    pub(crate) fn private_cow_write_prefix(&self, va: usize) -> usize {
+        if va & 4095 != 0 { return 0; }
+        self.private_cow_write.get(&(va >> 18))
+            .map_or(0, |bits| (bits >> ((va >> 12) & 63)).trailing_ones() as usize)
+    }
+
     pub fn private_page_cow_write(&self, va: usize) -> bool {
         va & 4095 == 0 && self.private_cow_write.get(&(va >> 18))
             .is_some_and(|bits| bits & (1u64 << ((va >> 12) & 63)) != 0)

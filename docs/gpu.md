@@ -182,6 +182,13 @@ the session explicitly. Profiling adds no clock reads while disabled.
 The Intel driver additionally separates copy-plus-cache-flush time, flip-latch
 wait time, and actual elapsed time per flip timer wait. Other display
 providers can decline these optional counters without disabling Honoka profiling.
+On Intel, the report also counts positive changes of the hardware frame
+counter between successful plane latch observations. It shows how many
+intervals lasted exactly one refresh, the total number of refreshes and
+the longest gap. A queued flip only counts after its live surface is
+verified. Modesetting starts a new sequence. Idle time and late checks
+can lengthen a gap, and two buffers can contain the same video frame.
+Use these figures alongside the browser's dropped-frame counter.
 Intel estimates the first sleep from the measured refresh rate and age of
 the last vblank, rounding down to whole milliseconds. If timing is missing
 or inconsistent, or the surface is still pending, the driver checks again

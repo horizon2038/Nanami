@@ -236,6 +236,52 @@ fn plane(display: &mut hardware::Scanout, id: Word, color: u8) -> Buffer {
 }
 
 #[test]
+fn flip_intervals_count_latches_across_wrap_and_freeze_after_stop() {
+    reset();
+    let mut display = scanout();
+    display.mode.refresh_millihz = 60_000;
+    display.render_service = true;
+    let a = plane(&mut display, 101, 1);
+    let b = plane(&mut display, 102, 2);
+    let intervals = DISPLAY_PROFILE_FLIP_INTERVALS;
+    let span = DISPLAY_PROFILE_FLIP_SPAN;
+    display.profile_request(DISPLAY_PROFILE_START).unwrap();
+
+    // Latch at a known hardware count independently of the sleep estimate.
+    let latch = |display: &mut hardware::Scanout, buffer: Buffer, frame| {
+        MODEL.with_borrow_mut(|m| {
+            m.mmio[FRAME / 4] = frame;
+            m.mmio[LIVE / 4] = m.mmio[SURFACE / 4];
+        });
+        display.wait_scanout(buffer).unwrap();
+    };
+    display.queue_scanout_us(a, &[]).unwrap();
+    latch(&mut display, a, u32::MAX);
+    display.queue_scanout_us(b, &[]).unwrap();
+    assert_eq!(display.profile_request(intervals), Ok((0, 0)));
+    latch(&mut display, b, 0);
+    assert_eq!(display.profile_request(intervals), Ok((1, 1)));
+    display.queue_scanout_us(a, &[]).unwrap();
+    latch(&mut display, a, 3);
+
+    // Neither a repeated sample nor a counter reset is a forward interval.
+    display.queue_scanout_us(b, &[]).unwrap();
+    latch(&mut display, b, 3);
+    display.queue_scanout_us(a, &[]).unwrap();
+    latch(&mut display, a, 1);
+    display.profile_request(DISPLAY_PROFILE_STOP).unwrap();
+    assert_eq!(display.profile_request(intervals), Ok((2, 1)));
+    assert_eq!(display.profile_request(span), Ok((4, 3)));
+    display.scanout(b, &[]).unwrap();
+    assert_eq!(display.profile_request(span), Ok((4, 3)));
+
+    display.profile_request(DISPLAY_PROFILE_START).unwrap();
+    display.scanout(a, &[]).unwrap();
+    assert_eq!(display.profile_request(intervals), Ok((0, 0)));
+    assert_eq!(display.profile_request(span), Ok((0, 0)));
+}
+
+#[test]
 fn direct_scanout_service_time_before_an_independent_request() {
     const FLIPS: usize = 240;
     let periods = [20_000u32, 16_667, 8_333, 6_944];
@@ -459,6 +505,7 @@ fn service_pins_the_live_ggtt_range_and_latches_without_copying() {
 fn missing_surflive_keeps_both_possible_scanout_readers_pinned() {
     reset();
     let mut display = scanout();
+    display.profile_request(DISPLAY_PROFILE_START).unwrap();
     let a = plane(&mut display, 1, 0x10);
     let b = plane(&mut display, 2, 0x42);
     display.scanout(a, &[]).unwrap();
@@ -466,6 +513,7 @@ fn missing_surflive_keeps_both_possible_scanout_readers_pinned() {
     MODEL.with_borrow_mut(|m| m.latch = false);
     assert_eq!(display.scanout(b, &[]), Err(RequestError::Transport));
     assert!(!display.direct_available());
+    assert_eq!(display.profile_request(DISPLAY_PROFILE_FLIP_INTERVALS), Ok((0, 0)));
     for candidate in [a, b] {
         assert_eq!(
             display.release_surface(candidate),

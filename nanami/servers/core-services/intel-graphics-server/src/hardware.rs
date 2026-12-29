@@ -520,7 +520,9 @@ impl Scanout {
         loop {
             if gen9::latched(&self.hardware, self.mode, surface) {
                 fence(Ordering::Release);
-                return Ok(gen9::frame(&self.hardware, self.mode) as Word);
+                let frame = gen9::frame(&self.hardware, self.mode);
+                self.profile.observe_latch(frame);
+                return Ok(frame as Word);
             }
             if remaining == 0 {
                 break;

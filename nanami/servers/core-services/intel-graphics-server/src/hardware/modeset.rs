@@ -146,6 +146,8 @@ impl Scanout {
         crate::cache::flush(buffer.allocation.local, self.mode.bytes);
         self.pending_direct = Some(buffer.allocation.gpu);
         let timer = self.timer;
+        // An attempted modeset can stop or reset the pipe even on rollback.
+        self.profile.break_sequence();
         let result = plan.commit(&mut self.hardware, output, |_| {
             nanami_client::timer::timer_service_sleep_milliseconds(timer, 1)
         });

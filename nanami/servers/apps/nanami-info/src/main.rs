@@ -367,6 +367,17 @@ fn write_driver_profile(text: &mut FixedText, operation: Word) {
                     max / 1000
                 );
             }
+            if let (Ok((intervals, adjacent)), Ok((span, longest))) = (
+                display_service_profile(port, DISPLAY_PROFILE_FLIP_INTERVALS),
+                display_service_profile(port, DISPLAY_PROFILE_FLIP_SPAN),
+            ) {
+                if intervals != 0 {
+                    let _ = writeln!(text,
+                        "  Latch intervals {} across {} refreshes, {} consecutive, longest {}",
+                        intervals, span, adjacent, longest
+                    );
+                }
+            }
         }
         Ok(())
     })();

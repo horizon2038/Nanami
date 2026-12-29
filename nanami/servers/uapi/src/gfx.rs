@@ -28,6 +28,11 @@ pub const DISPLAY_PROFILE_STOP: Word = 1;
 pub const DISPLAY_PROFILE_TRANSFER: Word = 2;
 pub const DISPLAY_PROFILE_LATCH: Word = 3;
 pub const DISPLAY_PROFILE_SLEEP: Word = 4;
+/// Hardware frame counter deltas between successful latch observations.
+/// INTERVALS returns (positive intervals, intervals of one refresh).
+/// SPAN returns (sum of refreshes, longest interval in refreshes).
+pub const DISPLAY_PROFILE_FLIP_INTERVALS: Word = 5;
+pub const DISPLAY_PROFILE_FLIP_SPAN: Word = 6;
 
 /// The selected display supports versioned, fixed-mode image transactions.
 pub const DISPLAY_CAP_TRANSACTIONS: Word = 1 << 7;

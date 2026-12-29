@@ -10,7 +10,36 @@ struct Stage {
 }
 
 #[derive(Default)]
+struct Cadence {
+    previous: Option<u32>,
+    intervals: Word,
+    adjacent: Word,
+    total: Word,
+    longest: Word,
+}
+
+impl Cadence {
+    fn observe(&mut self, frame: u32) {
+        let Some(last) = self.previous.replace(frame) else { return; };
+        // Read the same 32-bit pipe counter used by the vblank query.
+        // A repeated sample or backwards discontinuity cannot establish
+        // a positive interval. An ordinary wrap still advances it.
+        let delta = frame.wrapping_sub(last);
+        if delta == 0 || delta > i32::MAX as u32 {
+            return;
+        }
+        self.intervals = self.intervals.saturating_add(1);
+        if delta == 1 {
+            self.adjacent = self.adjacent.saturating_add(1);
+        }
+        self.total = self.total.saturating_add(delta as Word);
+        self.longest = self.longest.max(delta as Word);
+    }
+}
+
+#[derive(Default)]
 pub struct Profile {
+    cadence: Cadence,
     enabled: bool,
     failed: bool,
     clock: MonotonicReader,
@@ -19,6 +48,16 @@ pub struct Profile {
 }
 
 impl Profile {
+    pub fn observe_latch(&mut self, frame: u32) {
+        if self.enabled && !self.failed {
+            self.cadence.observe(frame);
+        }
+    }
+
+    pub fn break_sequence(&mut self) {
+        self.cadence.previous = None;
+    }
+
     pub fn request(&mut self, timer: Word, operation: Word) -> Result<(Word, Word), RequestError> {
         match operation {
             DISPLAY_PROFILE_START => {
@@ -33,14 +72,22 @@ impl Profile {
             DISPLAY_PROFILE_STOP => {
                 self.enabled = false;
             }
-            DISPLAY_PROFILE_TRANSFER | DISPLAY_PROFILE_LATCH | DISPLAY_PROFILE_SLEEP => {}
+            DISPLAY_PROFILE_TRANSFER | DISPLAY_PROFILE_LATCH | DISPLAY_PROFILE_SLEEP
+            | DISPLAY_PROFILE_FLIP_INTERVALS | DISPLAY_PROFILE_FLIP_SPAN => {}
             _ => return Err(RequestError::InvalidArgument),
         }
         if self.failed {
             return Err(RequestError::Protocol);
         }
-        if operation == DISPLAY_PROFILE_STOP {
-            return Ok((self.stages[0].samples, self.stages[1].samples));
+        match operation {
+            DISPLAY_PROFILE_STOP => return Ok((self.stages[0].samples, self.stages[1].samples)),
+            DISPLAY_PROFILE_FLIP_INTERVALS => {
+                return Ok((self.cadence.intervals, self.cadence.adjacent));
+            }
+            DISPLAY_PROFILE_FLIP_SPAN => {
+                return Ok((self.cadence.total, self.cadence.longest));
+            }
+            _ => {}
         }
         let stage = &self.stages[operation - DISPLAY_PROFILE_TRANSFER];
         Ok((

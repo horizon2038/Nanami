@@ -633,13 +633,13 @@ impl Alpha {
         Ok(true)
     }
 
-    /// Construct exactly one new aligned RW word while other VM users
-    /// may run. No scalar publication or backing replacement is permitted.
-    pub(super) fn try_fresh_cluster(
-        &mut self, caller: Word, pid: Word, base: Word,
+    /// Construct fresh RW pages in one validated word while VM peers may
+    /// run. No scalar publication or backing replacement is permitted.
+    pub(super) fn try_fresh_run(
+        &mut self, caller: Word, pid: Word, base: Word, pages: Word,
     ) -> Result<bool, CapabilityError> {
         const _: () = assert!(FRAME_WORD_BYTES == nanami_uapi::os::OS_PRIVATE_WRITE_POPULATE_WINDOW);
-        let pages = FRAME_WORD_PAGES;
+        let bytes = pages * PAGE_SIZE;
         if !self.prepare_anonymous_run(caller, pid, base, pages)? { return Ok(false); }
         let attributes = nun::capability_call::address_space::Attribute::from_bits(3)
             .ok_or(CapabilityError::InvalidArgument)?;
@@ -651,7 +651,7 @@ impl Alpha {
         let mut attempted = false;
         let result = (|| {
             self.process_root_slot(root)?;
-            let first = match self.memory.allocate_physical_any(FRAME_WORD_BYTES) {
+            let first = match self.memory.allocate_physical_any(bytes) {
                 Ok(first) => first,
                 Err(CapabilityError::InvalidArgument) => return Ok(false),
                 Err(error) => return Err(error),
@@ -661,11 +661,11 @@ impl Alpha {
             if self.memory.ready_ram_slots(first, pages).is_none() { return Ok(false); }
             self.processes.register_pool_page_run(pid, base, slot, first, pages)?;
             registered = true;
-            self.try_fresh_zero_word(range, first, attributes, Some(&mut attempted))
+            self.try_fresh_zero_run(range, first, attributes, Some(&mut attempted))
         })();
         if !registered {
             if let Some(first) = allocation {
-                if let Err(error) = self.memory.free_physical(first * PAGE_SIZE, FRAME_WORD_BYTES) {
+                if let Err(error) = self.memory.free_physical(first * PAGE_SIZE, bytes) {
                     // Failed frees retain RAM. Keep ownership for teardown.
                     self.processes.register_pool_page_run(pid, base, slot, first, pages)?;
                     return Err(error);
@@ -676,7 +676,7 @@ impl Alpha {
             // Ownership may precede zeroing, page tables and VM metadata.
             self.handle_mapping_release_request(OsRequestEvent {
                 identifier: pid, code: nanami_uapi::os::OS_REQUEST_MAPPING_RELEASE,
-                arg0: base, arg1: FRAME_WORD_BYTES, arg2: pid,
+                arg0: base, arg1: bytes, arg2: pid,
                 arg3: nanami_uapi::os::OS_MAPPING_RELEASE_ALLOW_HOLES,
             })?;
         }
@@ -708,33 +708,35 @@ impl Alpha {
         Ok(true)
     }
 
-    /// Publish one aligned word of newly owned RW pages. No page in this
-    /// word is visible until all bytes have been initialized. A missing slot
-    /// run is the only fallback and is detected before any MAP is attempted.
-    fn try_fresh_zero_word(
+    /// Publish a new run within a single frame word. All bytes in the run
+    /// must be initialized before the first MAP. A missing slot run is the
+    /// only fallback and is detected before any MAP is attempted.
+    fn try_fresh_zero_run(
         &mut self, range: ProcessPageRange, first: usize,
         attributes: nun::capability_call::address_space::Attribute,
         live: Option<&mut bool>,
     ) -> Result<bool, CapabilityError> {
-        let Some((node, slot)) = self.memory.ready_ram_slots(first, FRAME_WORD_PAGES) else {
+        let pages = range.pages;
+        let Some((node, slot)) = self.memory.ready_ram_slots(first, pages) else {
             return Ok(false);
         };
-        let mut frames = [0; FRAME_WORD_PAGES];
-        self.memory.read_ready_pool_frames(first, &mut frames)?;
-        self.zero_physical_pages(first, FRAME_WORD_PAGES)?;
+        let mut storage = [0; FRAME_WORD_PAGES];
+        let frames = &mut storage[..pages];
+        self.memory.read_ready_pool_frames(first, frames)?;
+        self.zero_physical_pages(first, pages)?;
         let base = range.base;
         let vm = self.processes.vm_space_mut(range.pid).ok_or(CapabilityError::Fatal)?;
         if !vm.page_tables_ready(base) {
             self.memory.ensure_page_tables(range.space, base, vm)?;
         }
         // Reject device pages, existing backing and uncertain leaves. The
-        // entire word starts with absent PTEs and zero recorded rights.
-        vm.record_pending_small_frame_word(base, &frames).map_err(|_| CapabilityError::Fatal)?;
+        // checked pages start absent. Neighbouring PTEs remain untouched.
+        vm.record_pending_small_frame_run(base, frames).map_err(|_| CapabilityError::Fatal)?;
         vm.record_frame(base, frames[0]).map_err(|_| CapabilityError::Fatal)?;
         let retain = live.is_some();
         if let Some(attempted) = live { *attempted = true; }
-        let mapped = self.memory.map_initialized_frames(range.space, base, attributes, node, slot, FRAME_WORD_PAGES);
-        if let Err(failure) = super::range_status::RangeFailure::check(mapped) {
+        let mapped = self.memory.map_initialized_frames(range.space, base, attributes, node, slot, pages);
+        if let Err(failure) = super::range_status::RangeFailure::check_count(mapped, pages) {
             for index in 0..failure.confirmed {
                 vm.set_permissions(base + index * PAGE_SIZE, range.permissions);
             }
@@ -744,7 +746,11 @@ impl Alpha {
             }
             return Err(failure.error);
         }
-        vm.set_permission_words(base, base + FRAME_WORD_BYTES, range.permissions);
+        if pages == FRAME_WORD_PAGES {
+            vm.set_permission_words(base, base + FRAME_WORD_BYTES, range.permissions);
+        } else {
+            for index in 0..pages { vm.set_permissions(base + index * PAGE_SIZE, range.permissions); }
+        }
         Ok(true)
     }
 
@@ -881,7 +887,7 @@ impl Alpha {
                 if let Some(first) = zero_run {
                     if (base_va + i * PAGE_SIZE) % FRAME_WORD_BYTES == 0
                         && page_count - i >= FRAME_WORD_PAGES
-                        && self.try_fresh_zero_word(range.part(i, FRAME_WORD_PAGES), first + i, attributes, None)?
+                        && self.try_fresh_zero_run(range.part(i, FRAME_WORD_PAGES), first + i, attributes, None)?
                     {
                         pages.start += FRAME_WORD_PAGES - 1;
                         continue;

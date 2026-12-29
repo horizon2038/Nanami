@@ -504,6 +504,19 @@ pub const OS_PRIVATE_WRITE_ZERO_PREFIX_MAGIC: Word = 0x5a50_0001;
 pub const OS_PRIVATE_WRITE_FRESH_CLUSTER: Word = 10;
 pub const OS_PRIVATE_WRITE_FRESH_CLUSTER_MAGIC: Word = 0x4643_0001;
 
+/// Fresh RW run of 3 to 64 pages in one window with potentially running peers.
+/// Like ANONYMOUS_RUN, arg1 and arg2 name the first and last fault pages
+/// in either direction. Unlike that operation, this never detaches or
+/// retries a scalar publication. Probing and replies follow FRESH_CLUSTER.
+pub const OS_PRIVATE_WRITE_FRESH_RUN: Word = 11;
+pub const OS_PRIVATE_WRITE_FRESH_RUN_MAGIC: Word = 0x4652_0001;
+
+// Shorter writes use the existing single-page or stopped-VM path.
+// Live publication requires the range operation for the entire run.
+pub fn fresh_fault_run(page: Word, last: Word) -> Option<(Word, Word)> {
+    anonymous_fault_run(page, last).filter(|&(_, pages)| pages >= 3)
+}
+
 pub fn anonymous_fault_run(page: Word, last: Word) -> Option<(Word, Word)> {
     let base = page.min(last);
     let high = page.max(last);

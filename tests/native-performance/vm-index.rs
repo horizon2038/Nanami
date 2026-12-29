@@ -365,7 +365,7 @@ fn pending_small_frame_words_keep_all_existing_table_hints_without_creating_read
     // existing page. No hardware operation has occurred in this metadata API.
     for word in 1..8 {
         let base = word * FRAME_WORD_BYTES;
-        vm.record_pending_small_frame_word(base, &frames).unwrap();
+        vm.record_pending_small_frame_run(base, &frames).unwrap();
         for region in 0..8 {
             assert!(vm.page_tables_ready(region * (1 << 21)));
         }
@@ -378,12 +378,38 @@ fn pending_small_frame_words_keep_all_existing_table_hints_without_creating_read
         }
     }
     let cold = 16 * (1 << 21);
-    vm.record_pending_small_frame_word(cold, &frames).unwrap();
+    vm.record_pending_small_frame_run(cold, &frames).unwrap();
     assert!(!vm.page_tables_ready(cold));
-    assert!(vm.record_pending_small_frame_word(cold, &frames).is_err());
-    assert!(vm.record_pending_small_frame_word(cold + 4096, &frames).is_err());
+    assert!(vm.record_pending_small_frame_run(cold, &frames).is_err());
+    assert!(vm.record_pending_small_frame_run(cold + 4096, &frames).is_err());
     vm.record_unmapped_frame_word(8 * FRAME_WORD_BYTES + FRAME_WORD_BYTES, &frames).unwrap();
     assert!(!vm.page_tables_ready(1 << 21));
+}
+
+#[test]
+fn pending_frame_run_checks_every_boundary_before_recording_a_partial_word() {
+    use vm_space::{VmSpace, VmTracker, FRAME_WORD_BYTES};
+    let base = 0x400000;
+    let mut vm = VmSpace::new();
+    let frames = [1001, 1002, 1003];
+    vm.record_frame(base, 77).unwrap();
+    vm.set_permissions(base, 1);
+    vm.mark_mapping_uncertain(base + 4 * 4096);
+    for start in [base, base + 1, base + 2 * 4096, base + FRAME_WORD_BYTES - 4096, usize::MAX - 4095] {
+        assert!(vm.record_pending_small_frame_run(start, &frames).is_err());
+    }
+    assert!(vm.record_pending_small_frame_run(base + 4096, &[]).is_err());
+    assert!(vm.record_pending_small_frame_run(base + FRAME_WORD_BYTES, &[32; 65]).is_err());
+    for page in 1..=65 { assert!(vm.find_frame(base + page * 4096).is_none()); }
+    vm.record_pending_small_frame_run(base + 4096, &frames).unwrap();
+    for (offset, frame) in frames.into_iter().enumerate() {
+        let va = base + (offset + 1) * 4096;
+        assert_eq!(vm.find_frame(va), Some(frame));
+        assert!(!vm.frame_may_be_present(va));
+    }
+    assert_eq!(vm.find_frame(base), Some(77));
+    assert_eq!(vm.permissions(base), 1);
+    assert!(vm.mapping_is_uncertain(base + 4 * 4096));
 }
 
 #[test]

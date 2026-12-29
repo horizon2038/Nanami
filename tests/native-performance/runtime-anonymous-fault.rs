@@ -236,3 +236,43 @@ fn live_cluster_requires_its_own_probe_and_an_unambiguous_reply() {
         });
     }
 }
+
+#[test]
+fn fresh_run_needs_a_versioned_probe_and_an_exact_publication_reply() {
+    use production::{request_process_try_fresh_run as publish, request_process_fresh_run_supported as probe};
+    let start = 0x423000;
+    let end = 0x42a000;
+    for (magic, expected) in [
+        (OS_PRIVATE_WRITE_FRESH_CLUSTER_MAGIC, Err(RequestError::Protocol)),
+        (OS_PRIVATE_WRITE_ANONYMOUS_RUN_MAGIC, Err(RequestError::Protocol)),
+        (OS_PRIVATE_WRITE_FRESH_RUN_MAGIC, Ok(true)),
+    ] {
+        REPLY.with_borrow_mut(|r| *r = Ok((OS_RESPONSE_OK, magic, 0)));
+        assert_eq!(probe(), expected);
+    }
+    CALLS.with_borrow_mut(Vec::clear);
+    for (pid, first, last) in [(0, end, start), (1, 0, end), (1, start, start),
+        (1, end, start + 1), (1, start, start + 4096), (1, start, 0x440000), (1, Word::MAX - 4095, Word::MAX - 8191)]
+    {
+        assert_eq!(publish(pid, first, last), Err(RequestError::InvalidArgument));
+    }
+    CALLS.with_borrow(|calls| assert!(calls.is_empty()));
+    for (first, last) in [(start, end), (end, start)] {
+        for (reply, expected) in [
+            (Ok((OS_RESPONSE_OK, 0, 0)), Ok(false)),
+            (Ok((OS_RESPONSE_OK, 1, 0)), Ok(true)),
+            (Ok((OS_RESPONSE_OK, 8, 0)), Err(RequestError::Protocol)),
+            (Ok((OS_RESPONSE_OK, 1, 1)), Err(RequestError::Protocol)),
+            (Ok((9, 0, 0)), Err(RequestError::Status(9))),
+            (Err(RequestError::Transport), Err(RequestError::Transport)),
+        ] {
+            REPLY.with_borrow_mut(|r| *r = reply);
+            assert_eq!(publish(7, first, last), expected);
+            CALLS.with_borrow_mut(|calls| {
+                assert_eq!(calls.as_slice(), &[(OS_REQUEST_PROCESS_PRIVATE_WRITE, 7, first, last,
+                    OS_PRIVATE_WRITE_FRESH_RUN, 5)]);
+                calls.clear();
+            });
+        }
+    }
+}

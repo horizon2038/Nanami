@@ -164,8 +164,27 @@ pub fn request_process_try_fresh_cluster(pid: Word, base: Word) -> Result<bool, 
     if pid == 0 || base == 0 || base % SIZE != 0 || base.checked_add(SIZE).is_none() {
         return Err(RequestError::InvalidArgument);
     }
+    publish_fresh(pid, base, SIZE, OS_PRIVATE_WRITE_FRESH_CLUSTER)
+}
+
+pub fn request_process_fresh_run_supported() -> Result<bool, RequestError> {
+    use nanami_uapi::os::{OS_PRIVATE_WRITE_FRESH_RUN, OS_PRIVATE_WRITE_FRESH_RUN_MAGIC};
+    fault_supported(OS_PRIVATE_WRITE_FRESH_RUN, OS_PRIVATE_WRITE_FRESH_RUN_MAGIC)
+}
+
+/// Both endpoints are inclusive, in fault order. The supervisor verifies
+/// and invalidates just these RW pages before publication with running peers.
+pub fn request_process_try_fresh_run(pid: Word, page: Word, last: Word) -> Result<bool, RequestError> {
+    use nanami_uapi::os::{fresh_fault_run, OS_PRIVATE_WRITE_FRESH_RUN};
+    if pid == 0 || fresh_fault_run(page, last).is_none() {
+        return Err(RequestError::InvalidArgument);
+    }
+    publish_fresh(pid, page, last, OS_PRIVATE_WRITE_FRESH_RUN)
+}
+
+fn publish_fresh(pid: Word, base: Word, arg2: Word, operation: Word) -> Result<bool, RequestError> {
     let (status, completed, reserved) = call_os_port(OS_REQUEST_PROCESS_PRIVATE_WRITE,
-        pid, base, SIZE, OS_PRIVATE_WRITE_FRESH_CLUSTER, 5)?;
+        pid, base, arg2, operation, 5)?;
     if status != OS_RESPONSE_OK { return Err(RequestError::Status(status)); }
     if completed > 1 || reserved != 0 { return Err(RequestError::Protocol); }
     Ok(completed == 1)

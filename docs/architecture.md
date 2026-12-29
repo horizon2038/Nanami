@@ -151,14 +151,15 @@ TIDs with the same memory owner conflict.
    operation prevents reuse. An incomplete ownership handoff disables the
    worker and quarantines the affected VM group.
 
-For sequential anonymous writes, Alter can also request one aligned
-256 KiB cluster while peers run. The entire interval must be inside a
-private RW mapping. Alter invalidates its views and Alpha checks for
-sealed users, unmapped pages and absent backing. It initializes all
-64 pages before one range map. A decline permits the ordinary stopped
-path. After any attempted map, Alpha retains every page, including
-possible writes by peers. Alter never retries an ambiguous reply.
-Older services without this operation keep the stopped path.
+For sequential anonymous writes, Alter can request 3 to 64 fresh pages
+inside a single aligned 256 KiB window while peers run. The entire run
+must be inside a private RW mapping. Alter invalidates its views and
+Alpha checks for sealed users, unmapped pages and absent backing. It
+initializes the exact interval before one range map. A decline permits
+the ordinary stopped path. After any attempted map, Alpha retains every
+page in the run, including possible writes by peers. Alter never retries
+an ambiguous reply. Short runs have their own version probe, so older
+services can still handle a full window with peers running.
 
 The local Alpha accepts fork, thread creation, placement, process queries,
 kill, reap, private snapshots and CoW through the identified Alter endpoint.

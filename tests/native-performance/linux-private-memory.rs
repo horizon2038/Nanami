@@ -130,6 +130,7 @@ struct Runtime {
     anonymous_fault_support: Cell<u8>,
     anonymous_run_support: core::cell::Cell<Option<bool>>,
     fresh_cluster_support: core::cell::Cell<Option<bool>>,
+    fresh_run_support: core::cell::Cell<Option<bool>>,
     fresh_page_support: bool,
     anonymous_writes: write_streams::WriteStreams,
     anonymous_write_history: [core::cell::Cell<(Word, Word, u64)>; 64],
@@ -158,6 +159,7 @@ enum Call {
     Fused,
     Run(Word, Word),
     Cluster(Word),
+    FreshRun(Word, Word),
     Point(Word),
     Suspend(Word),
     Detach,
@@ -192,6 +194,13 @@ mod large_fault {
 pub fn request_process_try_fresh_anonymous_fault(_: Word, page: Word) -> Result<bool, ()> {
     BACKEND.with_borrow_mut(|backend| {
         backend.calls.push(Call::Point(page));
+        if backend.fail_fused { Err(()) } else { Ok(!backend.decline_run) }
+    })
+}
+pub fn request_process_fresh_run_supported() -> Result<bool, ()> { Ok(false) }
+pub fn request_process_try_fresh_run(_: Word, page: Word, last: Word) -> Result<bool, ()> {
+    BACKEND.with_borrow_mut(|backend| {
+        backend.calls.push(Call::FreshRun(page, last));
         if backend.fail_fused { Err(()) } else { Ok(!backend.decline_run) }
     })
 }
@@ -336,6 +345,7 @@ fn setup() -> Runtime {
         anonymous_fault_support: Cell::new(0),
         anonymous_run_support: core::cell::Cell::new(None),
         fresh_cluster_support: core::cell::Cell::new(None),
+        fresh_run_support: core::cell::Cell::new(None),
         fresh_page_support: false,
         anonymous_writes: write_streams::WriteStreams::new(),
         anonymous_write_history: [const { Cell::new((0, 0, 0)) }; 64],
@@ -1672,7 +1682,7 @@ fn unrelated_or_superseded_write_history_cannot_suppress_faults() {
 
 // Test both directions and the exact order of the live and stopped paths.
 #[test]
-fn only_a_complete_fresh_cluster_can_bypass_the_peer_barrier() {
+fn full_clusters_use_the_original_peer_safe_operation() {
     if !cfg!(target_arch = "x86_64") || option_env!("NANAMI_FUSED_ANONYMOUS_FAULT") == Some("0") {
         return;
     }
@@ -1704,6 +1714,57 @@ fn only_a_complete_fresh_cluster_can_bypass_the_peer_barrier() {
             assert_eq!(r.anonymous_writes.get(1, 1).unwrap().page, tip);
         }
     }
+}
+
+#[test]
+fn short_fresh_runs_invalidate_just_the_hint_and_stop_peers_only_on_decline() {
+    if !cfg!(target_arch = "x86_64") || option_env!("NANAMI_FUSED_ANONYMOUS_FAULT") == Some("0") {
+        return;
+    }
+    for (prev, page, last) in [(0x43000, 0x44000, 0x4b000), (0x50000, 0x4f000, 0x48000)] {
+        for case in 0..4 {
+            let mut r = anonymous_fault_fixture();
+            r.managed[0].mappings.1[0].size = 0x60000;
+            r.anonymous_writes.record(1, 1, prev, false);
+            if case != 3 { r.fresh_run_support.set(Some(true)); }
+            BACKEND.with_borrow_mut(|b| {
+                b.fused_supported = true;
+                b.fail_fused = case == 1;
+                b.decline_run = case == 2;
+            });
+            RANGE_INVALIDATIONS.with_borrow_mut(Vec::clear);
+            let ok = production::materialize_private_write_fault(&r, 1, page + 81, 6);
+            assert_eq!(ok, Some(case != 1));
+            let mut expected = vec![];
+            if case != 3 {
+                RANGE_INVALIDATIONS.with_borrow(|v| assert_eq!(v[0], (page.min(last), 8 * 4096, vec![])));
+                expected.extend([Call::Invalidate, Call::FreshRun(page, last)]);
+            }
+            if case >= 2 {
+                expected.extend([Call::Suspend(102), Call::Suspend(103), Call::Invalidate,
+                    Call::Run(page, last), Call::Resume(103), Call::Resume(102)]);
+            }
+            calls(&expected);
+            let tip = match case { 1 => prev, 2 => page, _ => last };
+            assert_eq!(r.anonymous_writes.get(1, 1).unwrap().page, tip);
+        }
+    }
+}
+
+#[test]
+fn two_pages_use_the_stopped_constructor_even_with_live_range_support() {
+    if !cfg!(target_arch = "x86_64") || option_env!("NANAMI_FUSED_ANONYMOUS_FAULT") == Some("0") {
+        return;
+    }
+    let mut r = anonymous_fault_fixture();
+    r.managed[0].mappings.1[0].size = 0x400000;
+    r.fresh_cluster_support.set(Some(true));
+    r.fresh_run_support.set(Some(true));
+    r.anonymous_writes.record(1, 1, 0x7d000, false);
+    BACKEND.with_borrow_mut(|b| b.fused_supported = true);
+    assert!(private_repaired(&r, 1, 0x7e000, 6));
+    calls(&[Call::Suspend(102), Call::Suspend(103), Call::Invalidate,
+        Call::Run(0x7e000, 0x7f000), Call::Resume(103), Call::Resume(102)]);
 }
 
 #[test]

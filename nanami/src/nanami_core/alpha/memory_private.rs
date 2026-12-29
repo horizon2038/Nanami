@@ -481,7 +481,18 @@ impl Alpha {
             {
                 return Err(CapabilityError::InvalidArgument);
             }
-            return self.try_fresh_cluster(request.identifier, request.arg0, request.arg1)
+            return self.try_fresh_run(request.identifier, request.arg0, request.arg1, SIZE / PAGE_SIZE)
+                .map(usize::from);
+        }
+        if request.arg3 == os::OS_PRIVATE_WRITE_FRESH_RUN {
+            if request.arg0 == 0 && request.arg1 == 0 && request.arg2 == 0 {
+                self.authorize_private_fault_support_query(request.identifier)?;
+                return Ok(os::OS_PRIVATE_WRITE_FRESH_RUN_MAGIC);
+            }
+            let (base, pages) = os::fresh_fault_run(request.arg1, request.arg2)
+                .ok_or(CapabilityError::InvalidArgument)?;
+            if request.arg0 == 0 { return Err(CapabilityError::InvalidArgument); }
+            return self.try_fresh_run(request.identifier, request.arg0, base, pages)
                 .map(usize::from);
         }
         if request.arg3 == nanami_uapi::os::OS_PRIVATE_WRITE_ANONYMOUS_RUN {

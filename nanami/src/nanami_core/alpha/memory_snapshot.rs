@@ -251,7 +251,7 @@ impl Alpha {
                 if !vm.page_tables_ready(va) { self.memory.ensure_page_tables(space, va, vm)?; }
                 let dense = eager_word && count == FRAME_WORD_PAGES;
                 if dense {
-                    vm.record_pending_small_frame_word(va, &storage).map_err(|_| CapabilityError::Fatal)?;
+                    vm.record_pending_small_frame_run(va, &storage).map_err(|_| CapabilityError::Fatal)?;
                     vm.record_frame(va, storage[0]).map_err(|_| CapabilityError::Fatal)?;
                 }
                 let ack = arch::address_space::map_range(space, va, attributes, node, slot, count);

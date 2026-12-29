@@ -842,29 +842,36 @@ impl VmSpace {
     pub fn record_unmapped_frame_word(
         &mut self, base: usize, frames: &[CapabilityDescriptor; FRAME_WORD_PAGES],
     ) -> Result<(), ()> {
-        self.record_pending_frame_word(base, frames, false)
+        self.record_pending_frame_run(base, frames, false)
     }
 
     /// Initialized small-page backing, with no PTE presence or new table
     /// readiness inferred. Installing these records does not replace a leaf
     /// table; unlike preparation for a huge MAP, retain existing table hints.
-    pub fn record_pending_small_frame_word(
-        &mut self, base: usize, frames: &[CapabilityDescriptor; FRAME_WORD_PAGES],
+    pub fn record_pending_small_frame_run(
+        &mut self, base: usize, frames: &[CapabilityDescriptor],
     ) -> Result<(), ()> {
-        self.record_pending_frame_word(base, frames, true)
+        self.record_pending_frame_run(base, frames, true)
     }
 
-    fn record_pending_frame_word(
-        &mut self, base: usize, frames: &[CapabilityDescriptor; FRAME_WORD_PAGES],
-        preserve_tables: bool,
+    fn record_pending_frame_run(
+        &mut self, base: usize, frames: &[CapabilityDescriptor], preserve_tables: bool,
     ) -> Result<(), ()> {
-        let end = base.checked_add(FRAME_WORD_BYTES).ok_or(())?;
-        if base & (FRAME_WORD_BYTES - 1) != 0 || self.has_backed_aligned_pages(base, end)
+        if frames.is_empty() || frames.len() > FRAME_WORD_PAGES || base & 4095 != 0 {
+            return Err(());
+        }
+        let end = base.checked_add(frames.len() * 4096).ok_or(())?;
+        if base / FRAME_WORD_BYTES != (end - 1) / FRAME_WORD_BYTES
+            || self.has_backed_aligned_pages(base, end)
             || self.has_uncertain_mappings(base, end) || self.has_device_pages(base, end)
         { return Err(()); }
         self.frame_by_va.insert_word_slice(base, frames)?;
         if !preserve_tables { self.invalidate_page_table_region(base); }
-        self.set_permission_words(base, end, 0);
+        if frames.len() == FRAME_WORD_PAGES {
+            self.set_permission_words(base, end, 0);
+        } else {
+            for va in (base..end).step_by(4096) { self.set_permissions(va, 0); }
+        }
         Ok(())
     }
 

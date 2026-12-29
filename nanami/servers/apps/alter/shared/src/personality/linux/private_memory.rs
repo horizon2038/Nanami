@@ -178,27 +178,40 @@ pub(super) fn mark_readonly_shared(runtime: &mut Runtime, pid: Word) {
     }
 }
 
-// Only a full aligned cluster of missing RW data pages is eligible. A
-// shorter hint, a stale VMA or a decline still needs the stopped-VM path.
-// Invalidate local leases before requesting publication, just as for an
-// isolated fresh page. A peer can already be writing after an IPC error.
-fn try_fresh_cluster(
-    runtime: &Runtime, pid: Word, page: Word, base: Word, last: Word,
+// Alpha must be able to initialize the entire run before publishing
+// any of it to a live VM. A shorter run has a separate version probe.
+// Never extend a hint past the checked RW interval or retry a lost reply.
+fn try_fresh_run(
+    runtime: &Runtime, pid: Word, page: Word, last: Word,
 ) -> Result<bool, i32> {
-    if page.abs_diff(last) != CLUSTER - 4096
-        || !has_active_peer(runtime, pid, runtime.vm_group(pid))
-        || !runtime.memory_access_allowed(pid, base, CLUSTER, 3)
-        || !runtime.fresh_cluster_support.get().unwrap_or_else(|| {
-            let supported = nanami_runtime::request_process_fresh_cluster_supported() == Ok(true);
-            runtime.fresh_cluster_support.set(Some(supported));
-            supported
-        })
+    let Some((start, pages)) = nanami_uapi::os::fresh_fault_run(page, last) else { return Ok(false); };
+    let bytes = pages * 4096;
+    if !has_active_peer(runtime, pid, runtime.vm_group(pid))
+        || !runtime.memory_access_allowed(pid, start, bytes, 3)
     {
         return Ok(false);
     }
-    super::guest_views::invalidate_range(runtime, pid, base, CLUSTER);
+    let supported = if bytes == CLUSTER {
+        runtime.fresh_cluster_support.get().unwrap_or_else(|| {
+            let yes = nanami_runtime::request_process_fresh_cluster_supported() == Ok(true);
+            runtime.fresh_cluster_support.set(Some(yes));
+            yes
+        })
+    } else {
+        runtime.fresh_run_support.get().unwrap_or_else(|| {
+            let yes = nanami_runtime::request_process_fresh_run_supported() == Ok(true);
+            runtime.fresh_run_support.set(Some(yes));
+            yes
+        })
+    };
+    if !supported { return Ok(false); }
+    super::guest_views::invalidate_range(runtime, pid, start, bytes);
     runtime.managed_process(pid).ok_or(super::EFAULT)?.mappings.invalidate_views();
-    nanami_runtime::request_process_try_fresh_cluster(pid, base).map_err(map_request_error)
+    if bytes == CLUSTER {
+        nanami_runtime::request_process_try_fresh_cluster(pid, start).map_err(map_request_error)
+    } else {
+        nanami_runtime::request_process_try_fresh_run(pid, page, last).map_err(map_request_error)
+    }
 }
 
 /// Repair an ordinary present or missing write fault on logically writable
@@ -238,7 +251,7 @@ pub(crate) fn materialize_private_write_fault(
     let mut repaired = page;
     let views = super::guest_views::BeforeMmap::capture(runtime, pid);
     let live = match tip {
-        Some(last) => Some(try_fresh_cluster(runtime, pid, page, base, last).map(|ok| (last, ok))),
+        Some(last) => Some(try_fresh_run(runtime, pid, page, last).map(|ok| (last, ok))),
         None if fused && has_active_peer(runtime, pid, runtime.vm_group(pid))
             && runtime.memory_access_allowed(pid, page, PAGE, 3)
             && super::large_fault::fresh_page_supported(runtime) =>

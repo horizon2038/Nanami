@@ -6339,6 +6339,129 @@ fn zero_tail_keeps_the_prefix_and_defers_later_pte_windows() {
     assert_eq!(transfer_bytes(&a, 2, base, PAGE_SIZE), vec![0x4d; PAGE_SIZE]);
 }
 
+fn live_run(base: usize, pages: usize) -> OsRequestEvent {
+    OsRequestEvent {
+        arg2: base + (pages - 1) * PAGE_SIZE,
+        arg3: nanami_uapi::os::OS_PRIVATE_WRITE_FRESH_RUN,
+        ..fused_fault(2, base)
+    }
+}
+
+#[test]
+fn fresh_run_rejects_invalid_bounds_owners_and_overlaps() {
+    let mut a = fresh_range_fixture();
+    let base = 0x403000;
+    let request = live_run(base, 8);
+    let probe = OsRequestEvent { arg0: 0, arg1: 0, arg2: 0, ..request };
+    assert_eq!(a.handle_process_private_write(probe),
+        Ok(nanami_uapi::os::OS_PRIVATE_WRITE_FRESH_RUN_MAGIC));
+    for invalid in [
+        OsRequestEvent { identifier: 2, ..probe },
+        OsRequestEvent { identifier: 2, ..request },
+        OsRequestEvent { arg0: 0, ..request },
+        OsRequestEvent { arg1: 0, ..request },
+        OsRequestEvent { arg2: base, ..request },
+        OsRequestEvent { arg2: base + PAGE_SIZE, ..request },
+        OsRequestEvent { arg1: base + 1, ..request },
+        OsRequestEvent { arg2: 0x440000, ..request },
+        OsRequestEvent { arg1: usize::MAX - 8191, arg2: usize::MAX - 4095, ..request },
+    ] {
+        assert!(a.handle_process_private_write(invalid).is_err());
+    }
+    assert!(a.memory.allocation_requests.is_empty());
+    a.map_process_initialized_pages_protected(2, Some(base + PAGE_SIZE), 1, None, 3).unwrap();
+    let calls = a.memory.allocation_requests.len();
+    assert_eq!(a.handle_process_private_write(request), Ok(0));
+    assert_eq!(a.memory.allocation_requests.len(), calls);
+}
+
+#[test]
+fn fresh_run_publishes_just_the_checked_interval_between_live_neighbors() {
+    for (index, pages) in [(0, 3), (4, 5), (11, 8), (1, 62), (7, 57), (0, 64)] {
+        for reverse in [false, true] {
+            let mut a = fresh_range_fixture();
+            let base = 0x400000 + index * PAGE_SIZE;
+            let end = base + pages * PAGE_SIZE;
+            let mut request = live_run(base, pages);
+            if reverse { core::mem::swap(&mut request.arg1, &mut request.arg2); }
+            for va in [base - PAGE_SIZE, end] {
+                a.map_process_initialized_pages_protected(2, Some(va), 1, None, 1).unwrap();
+            }
+            a.memory.audit_initialization_maps = true;
+            for _ in 0..2 {
+                a.memory.attempted_publications.clear();
+                snapshot_range::CALLS.with(|n| n.set(0));
+                assert_eq!(a.handle_process_private_write(request), Ok(1));
+                assert_eq!(snapshot_range::CALLS.with(|n| n.get()), 1);
+                assert_eq!(a.memory.attempted_publications.len(), pages);
+                let vm = a.processes.vm_space(2).unwrap();
+                for (i, (va, _, rights, data)) in a.memory.attempted_publications.iter().enumerate() {
+                    assert_eq!((*va, *rights), (base + i * PAGE_SIZE, 3));
+                    assert_eq!(vm.permissions(*va), 3);
+                    assert!(data.iter().all(|&b| b == 0));
+                }
+                for va in [base - PAGE_SIZE, end] {
+                    assert!(vm.frame_may_be_present(va));
+                    assert_eq!(vm.permissions(va), 1);
+                }
+                assert_eq!(a.handle_process_private_write(request), Ok(0));
+                release_range(&mut a, base, pages * PAGE_SIZE).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn fresh_run_failed_initialization_releases_only_its_own_interval() {
+    for offset in [0, 1, 8] {
+        let mut a = fresh_range_fixture();
+        let base = 0x40a000;
+        let request = live_run(base, 9);
+        let neighbor = base + 9 * PAGE_SIZE;
+        a.map_process_initialized_pages_protected(2, Some(neighbor), 1, None, 3).unwrap();
+        let retained = a.processes.find_active_physical_allocation_reference(2, neighbor, 1).unwrap();
+        a.memory.pages.get_mut(&retained.base_page).unwrap()[0] = 0x42;
+        a.fail_initialization_map = Some(a.memory.next + 1 + offset);
+        assert_eq!(a.handle_process_private_write(request), Err(CapabilityError::Fatal));
+        let vm = a.processes.vm_space(2).unwrap();
+        for i in 0..9 { assert!(!vm.frame_may_be_present(base + i * PAGE_SIZE)); }
+        assert!(vm.frame_may_be_present(neighbor));
+        assert_eq!(transfer_bytes(&a, 2, neighbor, 1), [0x42]);
+        a.fail_initialization_map = None;
+        assert_eq!(a.handle_process_private_write(request), Ok(1));
+        assert_eq!(transfer_bytes(&a, 2, neighbor, 1), [0x42]);
+    }
+}
+
+#[test]
+fn fresh_run_ambiguous_map_preserves_peer_bytes_and_never_replays() {
+    for failure in [0, 2, 6, 7] {
+        let mut a = fresh_range_fixture();
+        let base = 0x411000;
+        let request = live_run(base, 7);
+        a.memory.peer_write_after_map = Some((base, 0x96));
+        if failure < 7 {
+            a.memory.fail_map = Some(failure);
+            a.memory.fail_after_map = true;
+        } else {
+            snapshot_range::RESULT.with(|r| r.set(Some((5, true))));
+        }
+        assert!(a.handle_process_private_write(request).is_err());
+        let owner = a.processes.find_active_physical_allocation_reference(2, base, 1).unwrap();
+        assert_eq!(a.memory.pages[&owner.base_page][0], 0x96);
+        assert_eq!(a.memory.freed_pages, 0);
+        let vm = a.processes.vm_space(2).unwrap();
+        assert!(vm.mapping_is_uncertain(base));
+        assert!(!vm.mapping_is_uncertain(base + 7 * PAGE_SIZE));
+        assert_eq!(a.handle_process_private_write(request), Ok(0));
+        KERNEL.with_borrow(|k| {
+            assert_eq!(k.unmaps, 0);
+            assert_eq!(k.ptes.len(), (failure + 1).min(7));
+        });
+        assert_eq!(a.memory.pages[&owner.base_page][0], 0x96);
+    }
+}
+
 fn live_cluster(base: usize) -> OsRequestEvent {
     OsRequestEvent {
         arg2: 64 * PAGE_SIZE, arg3: nanami_uapi::os::OS_PRIVATE_WRITE_FRESH_CLUSTER,

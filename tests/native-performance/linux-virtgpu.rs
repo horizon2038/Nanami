@@ -1374,6 +1374,135 @@ fn gpu_only_prime_import_does_not_grant_cpu_access() {
 }
 
 #[test]
+fn early_prime_rejects_private_blobs_and_releases_closed_handles() {
+    use nanami_uapi::gpu::venus::render as api;
+    for shared in [false, true] {
+        gpu::TRACE.with_borrow_mut(|trace| {
+            *trace = Default::default();
+            trace.shared_blobs = true;
+        });
+        let mut r = runtime();
+        let origin = virtgpu::open(&mut r, 1, 0).unwrap();
+        let gbm = virtgpu::open(&mut r, 1, 0).unwrap();
+        let params = [1u64, 4];
+        let mut args = [1, params.as_ptr() as u64];
+        assert_eq!(call(&mut r, origin, CONTEXT, &mut args), Ok(Some(0)));
+        let flags = if shared { 3 } else { 1 };
+        let mut create = [2 | (flags << 32), 0, 8192, 0, 0, 32];
+        assert_eq!(call(&mut r, origin, BLOB, &mut create), Ok(Some(0)));
+        let handle = create[1] as u32;
+        let view = r.poll_objects.drm_mut(r.files[origin].resource).unwrap().buffers[&handle].view;
+        let fd = eventfd::allocate(&mut r, 1, LinuxFileKind::DmaBuf, Object::DmaBuf(view), 0).unwrap();
+        let mut prime = [0, fd as u64];
+        let result = call(&mut r, gbm, PRIME_IMPORT, &mut prime);
+        release_window(&mut r, fd);
+        close_mapped_blob(&mut r, origin, handle);
+        if shared {
+            assert_eq!(result, Ok(Some(0)));
+            assert!(r.poll_objects.render_leases.contains_key(&view.memory));
+            assert_eq!(close_mapped_blob(&mut r, gbm, prime[0] as u32), view.memory);
+        } else {
+            assert_eq!(result, Err(EACCES));
+            assert_eq!(prime[0], 0);
+        }
+        assert!(r.poll_objects.render_leases.is_empty());
+        assert_eq!(call(&mut r, gbm, CONTEXT, &mut args), Ok(Some(0)));
+        gpu::TRACE.with_borrow(|t| {
+            assert!(!t.calls.iter().any(|c| c[0] == api::ATTACH));
+            assert_eq!(t.calls.iter().filter(|c| c[0] == api::UNREF).count(), 1);
+        });
+    }
+}
+
+#[test]
+fn render_prime_on_a_fresh_file_holds_the_grant_without_opening_an_extra_context() {
+    use nanami_uapi::gpu::venus::render as api;
+    use poll_objects::DmaBuf;
+
+    for (init, reject_attach) in [(false, false), (true, false), (true, true)] {
+        gpu::TRACE.with_borrow_mut(|t| {
+            *t = Default::default();
+            t.shared_blobs = true;
+        });
+        let mut r = runtime();
+        let origin = virtgpu::open(&mut r, 1, 0).unwrap();
+        let gbm = virtgpu::open(&mut r, 1, 0).unwrap();
+        let params = [1u64, 4, 2, 1];
+        let mut args = [2, params.as_ptr() as u64];
+        assert_eq!(call(&mut r, origin, CONTEXT, &mut args), Ok(Some(0)));
+        // The resource can be rendered into, but CPU mappings are forbidden.
+        let mut create = [2 | (2 << 32), 0, 8192, 0, 0, 99];
+        assert_eq!(call(&mut r, origin, BLOB, &mut create), Ok(Some(0)));
+        let view = r.poll_objects.drm_mut(r.files[origin].resource).unwrap()
+            .buffers[&(create[1] as u32)].view;
+        let memory = view.memory;
+        let id = r.files[gbm].resource;
+        for bad in [DmaBuf { writable: false, ..view }, DmaBuf { bytes: 4096, ..view },
+                    DmaBuf { offset: 4096, bytes: 4096, ..view }] {
+            let fd = eventfd::allocate(&mut r, 1, LinuxFileKind::DmaBuf, Object::DmaBuf(bad), 0).unwrap();
+            assert_eq!(call(&mut r, gbm, PRIME_IMPORT, &mut [0, fd as u64]), Err(EACCES));
+            release_window(&mut r, fd);
+        }
+        let fd = eventfd::allocate(&mut r, 1, LinuxFileKind::DmaBuf, Object::DmaBuf(view), 0).unwrap();
+        let mut first = [0, fd as u64];
+        COPYOUT_FAIL_AT.set(Some(COPYOUT_ATTEMPTS.get()));
+        assert_eq!(call(&mut r, gbm, PRIME_IMPORT, &mut first), Err(EFAULT));
+        COPYOUT_FAIL_AT.set(None);
+        assert_eq!(first[0], 0);
+        assert!(r.poll_objects.drm_mut(id).unwrap().buffers.is_empty());
+        assert_eq!(call(&mut r, gbm, PRIME_IMPORT, &mut first), Ok(Some(0)));
+        let mut again = [0, fd as u64];
+        assert_eq!(call(&mut r, gbm, PRIME_IMPORT, &mut again), Ok(Some(0)));
+        assert_eq!(first, again);
+        let handle = first[0] as u32;
+        assert_eq!(r.poll_objects.drm_mut(id).unwrap().buffers[&handle].view, view);
+        assert_eq!(call(&mut r, gbm, 0xc0106445, &mut [handle as u64, 0]), Err(EINVAL));
+        close_linux_fd(&mut r, 1, origin).unwrap();
+        release_window(&mut r, fd);
+        memfd::collect(&mut r, memory);
+        assert!(r.poll_objects.render_leases.contains_key(&memory));
+        assert_eq!(memfd::page(&r, memory, 0), Err(EFAULT));
+        gpu::TRACE.with_borrow(|t| {
+            assert_eq!(t.calls.iter().filter(|c| c[0] == api::OPEN).count(), 1);
+            assert!(!t.calls.iter().any(|c| matches!(c[0], api::UNREF | api::ATTACH)));
+        });
+        if init {
+            // A failed context creation leaves the file's handles intact.
+            gpu::TRACE.with_borrow_mut(|t| t.open_error = Some(RequestError::Transport));
+            assert_eq!(call(&mut r, gbm, CONTEXT, &mut args), Err(EIO));
+            gpu::TRACE.with_borrow_mut(|t| {
+                t.open_error = None;
+                t.shared_blobs = !reject_attach;
+            });
+            let result = call(&mut r, gbm, CONTEXT, &mut args);
+            let mut info = [handle as u64, 0];
+            if reject_attach {
+                assert_eq!(result, Err(EIO));
+                assert_eq!(call(&mut r, gbm, 0xc0106445, &mut info), Err(EINVAL));
+                assert_eq!(r.poll_objects.drm_mut(id).unwrap().buffers[&handle].view, view);
+                gpu::TRACE.with_borrow(|t| {
+                    assert!(t.calls.iter().any(|c| c[0] == api::CLOSE && c[1] == 94));
+                    assert!(!t.calls.iter().any(|c| c[0] == api::UNREF));
+                });
+            } else {
+                assert_eq!(result, Ok(Some(0)));
+                assert_eq!(call(&mut r, gbm, 0xc0106445, &mut info), Ok(Some(0)));
+                assert_eq!(info, [(78 << 32) | handle as u64, (2 << 32) | 8192]);
+            }
+            assert_eq!(memfd::page(&r, memory, 0), Err(EFAULT));
+        }
+        close_linux_fd(&mut r, 1, gbm).unwrap();
+        memfd::collect(&mut r, memory);
+        assert!(r.poll_objects.render_leases.is_empty());
+        gpu::TRACE.with_borrow(|t| {
+            assert_eq!(t.calls.iter().filter(|c| c[0] == api::ATTACH).count(), usize::from(init));
+            let retired: Vec<_> = t.calls.iter().filter(|c| c[0] == api::UNREF).map(|c| c[1]).collect();
+            assert_eq!(retired, if init && !reject_attach { vec![94, 93] } else { vec![93] });
+        });
+    }
+}
+
+#[test]
 fn service_prime_attaches_the_same_memory_and_retires_destination_before_source() {
     use nanami_uapi::gpu::venus::render as api;
     use poll_objects::DmaBuf;

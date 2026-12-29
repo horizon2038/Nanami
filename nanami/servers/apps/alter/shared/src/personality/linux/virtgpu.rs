@@ -47,8 +47,8 @@ const MAX_BYTES: Word = 64 * 1024 * 1024;
 
 pub(super) fn is_request(r: &Runtime, pid: Word, ctx: &LinuxSyscallContext) -> bool {
     let request = ctx.args[1];
-    // KMS imports stay synchronous. Only render nodes need an attached
-    // virgl resource before the caller can use the returned GEM handle.
+    // The render path also owns handles imported before CONTEXT_INIT.
+    // KMS imports still require CPU access.
     if request as u32 == 0xc00c_642e {
         return r.linux_file(pid, ctx.args[0]).is_some_and(|file| {
             file.kind == LinuxFileKind::Drm
@@ -274,6 +274,7 @@ pub(super) fn ioctl(
     }
     let mut data = [0; 64];
     copyin_bytes(r, pid, address, &mut data[..size])?;
+    let early_import = number == 0x2e && broker.abi == DRIVER_ABI;
     match number {
         0x43 => {
             let value: u32 = match wide(&data, 0) {
@@ -336,7 +337,7 @@ pub(super) fn ioctl(
             };
             return enqueue(r, pid, ctx, id, &broker, header, Vec::new(), Submission::default());
         }
-        _ if render.rings == 0 => return Err(EINVAL),
+        _ if render.rings == 0 && !early_import => return Err(EINVAL),
         0x41 => {
             let handle = word(&data, 8);
             if word(&data, 12) != 0 || !render.resources.contains_key(&handle) {
@@ -394,6 +395,12 @@ pub(super) fn ioctl(
             }
             if let Some(handle) = imported_handle(device, view) {
                 copyout_owned(r, pid, address, &handle.to_le_bytes())?;
+                return Ok(Some(0));
+            }
+            if render.rings == 0 {
+                // GBM also opens a render file just to obtain GEM handles.
+                // It must not need an extra Venus context or CPU mapping.
+                driver::import_without_context(r, pid, id, address, view)?;
                 return Ok(Some(0));
             }
             let header = Header {

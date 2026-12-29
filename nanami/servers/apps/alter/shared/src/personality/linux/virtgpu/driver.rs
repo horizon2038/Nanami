@@ -182,13 +182,42 @@ fn renderer(r: &Runtime, header: Header, broker: &Rc<Broker>) -> Result<Rc<dyn R
     render.driver.clone().ok_or(ENODEV)
 }
 
+fn import_source(r: &Runtime, view: DmaBuf) -> Result<&Rc<dyn Lease>, i32> {
+    if !view.writable || view.offset != 0 || !matches!(r.poll_objects.get(view.memory),
+        Some(Object::Memory(file)) if file.size == view.bytes)
+    {
+        return Err(EACCES);
+    }
+    r.poll_objects.render_leases.get(&view.memory)
+        .filter(|lease| lease.origin().is_some()).ok_or(EACCES)
+}
+
+// The file's buffer table holds the original grant alive just as it does
+// after a normal import. No renderer can submit it until OPEN attaches it.
+pub(super) fn import_without_context(
+    r: &mut Runtime, pid: Word, id: Word, address: Word, view: DmaBuf,
+) -> Result<(), i32> {
+    import_source(r, view)?;
+    let device = card(r, id)?;
+    if device.buffers.len() >= MAX_RESOURCES {
+        return Err(ENOSPC);
+    }
+    let handle = device.next_handle;
+    let next = handle.checked_add(1).ok_or(ENOSPC)?;
+    copyout_owned(r, pid, address, &handle.to_le_bytes())?;
+    let device = r.poll_objects.drm_mut(id).ok_or(EBADF)?;
+    device.next_handle = next;
+    device.buffers.insert(handle, Buffer { view, open: true });
+    Ok(())
+}
+
 pub(super) fn control(r: &mut Runtime, broker: &Rc<Broker>, mut header: Header, pending: &Pending)
     -> Result<(), i32> {
     if header.op == OPEN {
         let port = r.poll_objects.render_port.get().0;
         let signal = release_badge(r).cloned();
-        let render = r.poll_objects.drm_mut(header.context as Word).ok_or(EBADF)?
-            .render.as_mut().ok_or(ENODEV)?;
+        let device = card(r, header.context as Word)?;
+        let render = device.render.as_ref().ok_or(ENODEV)?;
         if render.driver.is_some() || !render.broker.ptr_eq(&Rc::downgrade(broker)) || port == 0 {
             return Err(EACCES);
         }
@@ -204,25 +233,33 @@ pub(super) fn control(r: &mut Runtime, broker: &Rc<Broker>, mut header: Header, 
         broker.queue.borrow_mut().open_errors = None;
         let events = broker.features & nanami_uapi::gpu::venus::render::FENCE_EVENTS != 0;
         let drain = broker.features & nanami_uapi::gpu::venus::render::DRAIN_UNPOSTED != 0;
-        render.driver = Some(Rc::new(Context {
+        let driver = Rc::new(Context {
             client, notification: Cell::new((!events).then_some(0)), draining: drain.then(|| Cell::new(false)),
             imports: Default::default(),
-        }));
+        });
+        // Reuse the original handles. On error the temporary attachments
+        // drop before the new context and the GEM table remains unchanged.
+        let mut resources = BTreeMap::new();
+        for (&handle, buffer) in &device.buffers {
+            let guard = driver.attach(Rc::clone(import_source(r, buffer.view)?))?;
+            resources.insert(handle, Resource {
+                id: guard.resource(), linear: None, attachment: Some(guard),
+            });
+        }
+        let render = r.poll_objects.drm_mut(header.context as Word).ok_or(EBADF)?
+            .render.as_mut().ok_or(ENODEV)?;
+        render.resources = resources;
+        render.driver = Some(driver);
         render.context = header.context;
         render.rings = header.flags;
         return Ok(());
     }
     if header.op == IMPORT {
         let view = pending.import.ok_or(EINVAL)?;
-        if !broker.imports() || !view.writable || view.offset != 0
-            || view.bytes as u64 != header.bytes
-            || !matches!(r.poll_objects.get(view.memory),
-                Some(Object::Memory(file)) if file.size == view.bytes)
-        {
+        if !broker.imports() || view.bytes as u64 != header.bytes {
             return Err(EACCES);
         }
-        let origin = r.poll_objects.render_leases.get(&view.memory).ok_or(EACCES)?;
-        let guard = renderer(r, header, broker)?.attach(Rc::clone(origin))?;
+        let guard = renderer(r, header, broker)?.attach(Rc::clone(import_source(r, view)?))?;
         header.resource = guard.resource();
         return install(r, broker, header, Backing::Attachment(guard), pending);
     }

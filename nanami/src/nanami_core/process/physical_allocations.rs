@@ -62,12 +62,14 @@ impl Link {
     fn get(self) -> Option<usize> { self.0.map(|index| index.get() - 1) }
 }
 
+// Request-local snapshot. Changes to links, including bucket chains,
+// are always applied to the stored slot by index.
 #[derive(Clone)]
 struct Node {
     allocation: ProcessPhysicalAllocation,
     next: Link,
     previous: Link,
-    lookup_next: core::cell::Cell<Link>,
+    lookup_next: Link,
     owner: usize,
     state: AllocationState,
     // Set only by the post-UNMAP transition. Prepared CoW replacements,
@@ -80,66 +82,11 @@ struct Node {
     pages: PageBounds,
 }
 
-// Indices stay stable without copying every live ownership record on growth.
-// A flat Vec doubled a 40-MiB allocation to 80 MiB while the old buffer was
-// still live. Chunks bound individual metadata allocations, not record count.
-const NODES_PER_CHUNK: usize = 256;
-
-#[derive(Default)]
-struct Nodes {
-    chunks: Vec<Vec<Node>>,
-    len: usize,
-}
-
-impl Nodes {
-    fn len(&self) -> usize { self.len }
-
-    #[cfg(test)]
-    fn capacity(&self) -> usize { self.chunks.len() * NODES_PER_CHUNK }
-
-    fn try_reserve(&mut self, additional: usize) -> Result<(), ()> {
-        let required = self.len.checked_add(additional).ok_or(())?;
-        let chunks = required.div_ceil(NODES_PER_CHUNK);
-        self.chunks.try_reserve(chunks.saturating_sub(self.chunks.len())).map_err(|_| ())?;
-        while self.chunks.len() < chunks {
-            let mut chunk = Vec::new();
-            chunk.try_reserve_exact(NODES_PER_CHUNK).map_err(|_| ())?;
-            self.chunks.push(chunk);
-        }
-        Ok(())
-    }
-
-    fn push(&mut self, node: Node) {
-        self.try_reserve(1).expect("physical ownership metadata exhausted");
-        self.chunks[self.len / NODES_PER_CHUNK].push(node);
-        self.len += 1;
-    }
-
-    fn get(&self, index: usize) -> Option<&Node> {
-        if index >= self.len {
-            return None;
-        }
-        self.chunks[index / NODES_PER_CHUNK].get(index % NODES_PER_CHUNK)
-    }
-
-    #[cfg(test)]
-    fn iter(&self) -> impl Iterator<Item = &Node> {
-        self.chunks.iter().flat_map(|chunk| chunk.iter())
-    }
-}
-
-impl core::ops::Index<usize> for Nodes {
-    type Output = Node;
-    fn index(&self, index: usize) -> &Node {
-        &self.chunks[index / NODES_PER_CHUNK][index % NODES_PER_CHUNK]
-    }
-}
-
-impl core::ops::IndexMut<usize> for Nodes {
-    fn index_mut(&mut self, index: usize) -> &mut Node {
-        &mut self.chunks[index / NODES_PER_CHUNK][index % NODES_PER_CHUNK]
-    }
-}
+#[path = "allocation_nodes.rs"]
+mod allocation_nodes;
+use allocation_nodes::Nodes;
+#[cfg(test)]
+use allocation_nodes::{Slot, NODES_PER_CHUNK};
 
 // Activate optional buckets only after an expensive ownership walk. This is
 // a work threshold, not a limit on process mappings or physical allocations.
@@ -211,11 +158,11 @@ impl AllocationLookup {
         for head in &table.buckets {
             let mut next = head.get();
             while let Some(index) = next {
-                let node = &nodes[index];
-                next = node.lookup_next.get().get();
+                let node = nodes.read(index);
+                next = node.lookup_next.get();
                 let hash = Self::hash(node.owner, node.allocation.base_va, node.allocation.page_count);
                 let bucket = hash & (capacity - 1);
-                node.lookup_next.set(buckets[bucket]);
+                nodes[index].lookup_next.set(buckets[bucket]);
                 buckets[bucket] = Link::new(Some(index));
             }
         }
@@ -224,7 +171,7 @@ impl AllocationLookup {
     }
 
     fn insert_raw(&mut self, nodes: &Nodes, index: usize) -> Result<(), ()> {
-        let node = &nodes[index];
+        let node = nodes.read(index);
         let hash = Self::hash(node.owner, node.allocation.base_va, node.allocation.page_count);
         let partition = Self::partition(hash);
         self.try_reserve(nodes, partition, 1)?;
@@ -243,7 +190,7 @@ impl AllocationLookup {
                 let mut previous: Option<usize> = None;
                 while let Some(index) = next {
                     let following = nodes[index].lookup_next.get();
-                    if nodes[index].owner == pid {
+                    if nodes.read(index).owner == pid {
                         if let Some(previous) = previous { nodes[previous].lookup_next.set(following); }
                         else { table.buckets[bucket] = following; }
                         nodes[index].lookup_next.set(Link::new(None));
@@ -259,14 +206,15 @@ impl AllocationLookup {
     }
 
     fn insert(&mut self, nodes: &Nodes, index: usize) {
-        let pid = nodes[index].owner;
+        let node = nodes.read(index);
+        let pid = node.owner;
         let Some(count) = self.owners.get(pid) else { return; };
-        if node_is_unaligned(&nodes[index]) && self.unaligned.get(pid).is_none()
+        if node_is_unaligned(&node) && self.unaligned.get(pid).is_none()
             && self.unaligned.try_reserve(1).is_err() {
             self.drop_owner(nodes, pid);
             return;
         }
-        if nodes[index].allocation.page_count != 1 && self.extents.get(pid).is_none()
+        if node.allocation.page_count != 1 && self.extents.get(pid).is_none()
             && self.extents.try_reserve(1).is_err()
         {
             self.drop_owner(nodes, pid);
@@ -279,10 +227,10 @@ impl AllocationLookup {
             return;
         }
         self.owners.insert(pid, count + 1);
-        if node_is_unaligned(&nodes[index]) {
+        if node_is_unaligned(&node) {
             self.unaligned.update(pid, |count| count.unwrap_or(0) + 1);
         }
-        if nodes[index].allocation.page_count != 1 {
+        if node.allocation.page_count != 1 {
             self.extents.update(pid, |count| count.unwrap_or(0) + 1);
         }
     }
@@ -290,7 +238,7 @@ impl AllocationLookup {
     // Unlink just the bucket entry. A rekey of a single aligned page
     // preserves the owner count, extent count and alignment.
     fn remove_raw(&mut self, nodes: &Nodes, index: usize) {
-        let node = &nodes[index];
+        let node = nodes.read(index);
         let hash = Self::hash(node.owner, node.allocation.base_va, node.allocation.page_count);
         let table = &mut self.partitions[Self::partition(hash)];
         let bucket = hash & (table.buckets.len() - 1);
@@ -315,10 +263,10 @@ impl AllocationLookup {
     }
 
     fn remove(&mut self, nodes: &Nodes, index: usize) {
-        let node = &nodes[index];
+        let node = nodes.read(index);
         let Some(count) = self.owners.get(node.owner) else { return; };
         self.remove_raw(nodes, index);
-        if node_is_unaligned(node) {
+        if node_is_unaligned(&node) {
             let unaligned = self.unaligned.get(node.owner).unwrap();
             if unaligned == 1 { self.unaligned.remove(node.owner); }
             else { self.unaligned.insert(node.owner, unaligned - 1); }
@@ -366,7 +314,7 @@ impl Iterator for IndexedPageWalk<'_> {
                 AllocationState::Active, self.pid, va, 1)
                 .expect("unique range preflight under immutable borrow");
             if let Some(index) = index {
-                return Some((index, self.allocations.nodes[index].allocation));
+                return Some((index, self.allocations.nodes.read(index).allocation));
             }
         }
         None
@@ -550,7 +498,8 @@ impl PhysicalAllocations {
             }
             if !PAGE_WORD_COUNTS { additional[ReferenceCounts::partition(key)] += 1; }
         }
-        self.nodes.try_reserve(pages - 1).map_err(|_| ())?;
+        self.nodes.try_reserve(pages - 1)?;
+        self.nodes.prepare_reuse(self.free, pages - 1)?;
         if PAGE_WORD_COUNTS {
             self.references.pages.reserve_range(allocation.base_page, pages)?;
         } else {
@@ -665,7 +614,7 @@ impl PhysicalAllocations {
         let old = self.nodes.get(reference.index)?.allocation;
         let head = self.deferred.get(reference.owner)?;
         if old != reference.allocation
-            || self.nodes[head].allocation != replacement
+            || self.nodes.read(head).allocation != replacement
             || old.base_va != replacement.base_va
             || old.page_count != 1
             || replacement.page_count != 1
@@ -674,8 +623,8 @@ impl PhysicalAllocations {
         }
         // Swap list ownership, then retire the old backing's now-head deferred
         // record. Both physical reference totals remain correct throughout.
-        self.nodes[reference.index].allocation = replacement;
-        self.nodes[head].allocation = old;
+        self.nodes[reference.index].set_backing(replacement);
+        self.nodes[head].set_backing(old);
         self.take(AllocationState::Deferred, reference.owner, old.base_va, 1)
             .map(|(_, last)| last)
     }
@@ -739,14 +688,14 @@ impl PhysicalAllocations {
         allocation: ProcessPhysicalAllocation, previous: Option<usize>,
     ) -> usize {
         let mut node = Node { allocation, next: Link::new(previous), previous: Link::new(None), pages: PageBounds::EMPTY,
-            lookup_next: core::cell::Cell::new(Link::new(None)), owner: pid, state, unmapped: false };
+            lookup_next: Link::new(None), owner: pid, state, unmapped: false };
         if matches!(state, AllocationState::Active) {
             if let Some(next) = previous { node.pages = nodes[next].pages; }
             if allocation.page_count == 1 { node.pages.include(allocation.base_va); }
         }
         let index = if let Some(index) = *free {
             *free = nodes[index].next.get();
-            nodes[index] = node;
+            nodes.replace(index, node);
             index
         } else {
             nodes.push(node);
@@ -765,7 +714,7 @@ impl PhysicalAllocations {
     ) -> impl Iterator<Item = ProcessPhysicalAllocation> + '_ {
         let mut next = self.heads(state).get(pid);
         core::iter::from_fn(move || {
-            let node = &self.nodes[next?];
+            let node = self.nodes.read(next?);
             next = node.next.get();
             Some(node.allocation)
         })
@@ -866,7 +815,7 @@ impl PhysicalAllocations {
         let mut next = if start < end { self.active.get(pid) } else { None };
         core::iter::from_fn(move || loop {
             let index = next?;
-            let node = &self.nodes[index];
+            let node = self.nodes.read(index);
             #[cfg(test)]
             self.range_visits.set(self.range_visits.get() + 1);
             if !node.pages.intersects(start, end) {
@@ -977,7 +926,7 @@ impl PhysicalAllocations {
         let mut next = self.heads(state).get(pid);
         let mut inspected = 0;
         while let Some(index) = next {
-            let node = &self.nodes[index];
+            let node = self.nodes.read(index);
             #[cfg(test)]
             self.point_visits.set(self.point_visits.get() + 1);
             if node.allocation.base_va == base && node.allocation.page_count == pages {
@@ -1074,7 +1023,7 @@ impl PhysicalAllocations {
         let mut previous = end;
         let mut pages = Vec::new();
         while let Some(index) = next {
-            let node = &self.nodes[index];
+            let node = self.nodes.read(index);
             if !node.pages.intersects(start, end) { break; }
             let page = node.allocation;
             if !Self::page_in_range(page, start, previous) { return None; }
@@ -1118,7 +1067,7 @@ impl PhysicalAllocations {
         pid: usize, base_va: usize, page_count: usize,
     ) -> Result<Option<ProcessPhysicalAllocation>, ()> {
         self.unique_position(lookup, state, pid, base_va, page_count)
-            .map(|index| index.map(|index| self.nodes[index].allocation))
+            .map(|index| index.map(|index| self.nodes.read(index).allocation))
     }
 
     fn unique_position(
@@ -1133,10 +1082,10 @@ impl PhysicalAllocations {
         let mut next = table.buckets[hash & (table.buckets.len() - 1)].get();
         let mut found = None;
         while let Some(index) = next {
-            let node = &self.nodes[index];
+            let node = self.nodes.read(index);
             #[cfg(test)]
             self.point_visits.set(self.point_visits.get() + 1);
-            next = node.lookup_next.get().get();
+            next = node.lookup_next.get();
             if node.owner == pid && node.state == state
                 && node.allocation.base_va == base_va && node.allocation.page_count == page_count
             {
@@ -1182,7 +1131,7 @@ impl PhysicalAllocations {
         ready: impl FnOnce(usize) -> Option<T>,
     ) -> Option<(usize, T)> {
         let head = self.deferred.get(pid)?;
-        let first = self.nodes[head].allocation;
+        let first = self.nodes.read(head).allocation;
         if pages == 0 || first.page_count != 1 || first.owns_frame_cap { return None; }
         let backing = ready(first.base_page)?;
         if (base | first.base_va) % super::USER_PAGE_SIZE != 0 { return None; }
@@ -1193,7 +1142,7 @@ impl PhysicalAllocations {
         }
         let mut next = Some(head);
         for i in 0..pages {
-            let node = &self.nodes[next?];
+            let node = self.nodes.read(next?);
             let allocation = node.allocation;
             if !node.unmapped || node.owner != pid || node.state != AllocationState::Deferred
                 || allocation.owns_frame_cap || allocation.page_count != 1
@@ -1204,6 +1153,7 @@ impl PhysicalAllocations {
             {
                 return None;
             }
+            self.nodes.prepare_edit(next?).ok()?;
             next = node.next.get();
         }
         if self.active.get(pid).is_none() { self.active.try_reserve(1).ok()?; }
@@ -1233,10 +1183,10 @@ impl PhysicalAllocations {
             node.next = Link::new(active);
             node.state = AllocationState::Active;
             node.unmapped = false;
-            node.allocation.base_va = base + i * super::USER_PAGE_SIZE;
-            node.allocation.start_slot = slot + i;
-            bounds.include(node.allocation.base_va);
+            let va = base + i * super::USER_PAGE_SIZE;
+            bounds.include(va);
             node.pages = bounds;
+            self.nodes.rebind(index, va, slot + i);
             if indexed && lookup.insert_raw(&self.nodes, index).is_err() {
                 lookup.drop_owner(&self.nodes, pid);
                 indexed = false;
@@ -1253,7 +1203,7 @@ impl PhysicalAllocations {
         release: impl FnOnce(ProcessPhysicalAllocation, bool) -> Result<(), E>,
     ) -> Result<Option<ProcessPhysicalAllocation>, E> {
         let Some(index) = self.position(state, pid, base, pages) else { return Ok(None); };
-        let allocation = self.nodes[index].allocation;
+        let allocation = self.nodes.read(index).allocation;
         let reference = self.references.entry(Self::key(allocation));
         release(allocation, reference.count == 1)?;
         self.unlink(index);
@@ -1270,7 +1220,7 @@ impl PhysicalAllocations {
         let Some(i) = self.position(AllocationState::Deferred, pid, base, 1) else {
             return Ok(None);
         };
-        let page = self.nodes[i].allocation;
+        let page = self.nodes.read(i).allocation;
         if !self.nodes[i].unmapped || page.owns_frame_cap { return Ok(None); }
         let reference = self.references.entry(Self::key(page));
         if reference.count == 1 { free(page.base_page)?; }
@@ -1296,7 +1246,7 @@ impl PhysicalAllocations {
         self.prepare_deferral(pid).ok()?;
         self.unlink(index);
         self.prepend_deferred(pid, index);
-        Some(self.nodes[index].allocation)
+        Some(self.nodes.read(index).allocation)
     }
 
     fn prepend_deferred(&mut self, pid: usize, index: usize) {
@@ -1314,14 +1264,14 @@ impl PhysicalAllocations {
     // merely an address fingerprint. Check both live links before using a
     // position for constant-time unlink. Ambiguous keys retain chain order.
     fn linked(&self, index: usize) -> bool {
-        let node = &self.nodes[index];
+        let node = self.nodes.read(index);
         let previous = if let Some(previous) = node.previous.get() {
-            let previous = &self.nodes[previous];
+            let previous = self.nodes.read(previous);
             previous.owner == node.owner && previous.state == node.state
                 && previous.next.get() == Some(index)
         } else { self.heads(node.state).get(node.owner) == Some(index) };
         previous && node.next.get().is_none_or(|next| {
-            let next = &self.nodes[next];
+            let next = self.nodes.read(next);
             next.owner == node.owner && next.state == node.state
                 && next.previous.get() == Some(index)
         })
@@ -1352,7 +1302,7 @@ impl PhysicalAllocations {
                 || previous.is_some_and(|va| va >= page.base_va) { return None; }
             let index = self.unique_position(&lookup, AllocationState::Active, pid, page.base_va, 1)
                 .ok()??;
-            if self.nodes[index].allocation != page || !self.linked(index) { return None; }
+            if self.nodes.read(index).allocation != page || !self.linked(index) { return None; }
             if offset < positions.len() { positions[offset] = index; }
             previous = Some(page.base_va);
         }
@@ -1374,7 +1324,7 @@ impl PhysicalAllocations {
         let prefix = pages.len() > SMALL_INDEXED_RANGE_PAGES && pages.len() <= 512
             && pages.iter().rev().all(|&page| {
                 let Some(index) = next else { return false; };
-                let node = &self.nodes[index];
+                let node = self.nodes.read(index);
                 next = node.next.get();
                 node.allocation == page && Self::page_in_range(page, start, end)
             });
@@ -1407,7 +1357,7 @@ impl PhysicalAllocations {
         let mut deferred = self.deferred.get(pid);
         let mut remaining = pages.len();
         while let Some(index) = next {
-            let node = self.nodes[index].clone();
+            let node = self.nodes.read(index);
             if selected(node.allocation) {
                 if let Some(previous) = previous {
                     self.nodes[previous].next = Link::new(node.next.get());
@@ -1455,7 +1405,7 @@ impl PhysicalAllocations {
         let mut remaining = pages.len();
         let mut next = self.active.get(pid);
         while let Some(index) = next {
-            let node = self.nodes[index].clone();
+            let node = self.nodes.read(index);
             #[cfg(test)]
             self.unlink_visits.set(self.unlink_visits.get() + 1);
             if Self::page_in_range(node.allocation, start, end) {
@@ -1482,7 +1432,7 @@ impl PhysicalAllocations {
                 let index = positions.get(offset).copied().unwrap_or_else(||
                     self.position(AllocationState::Active, pid, page.base_va, 1)
                         .expect("preflighted page remains active"));
-                let allocation = self.nodes[index].allocation;
+                let allocation = self.nodes.read(index).allocation;
                 let reference = self.references.entry(Self::key(allocation));
                 release(allocation, reference.count == 1)?;
                 self.unlink(index);
@@ -1500,7 +1450,7 @@ impl PhysicalAllocations {
         let mut previous: Option<usize> = None;
         let mut remaining = pages.len();
         while let Some(index) = next {
-            let node = self.nodes[index].clone();
+            let node = self.nodes.read(index);
             if Self::page_in_range(node.allocation, start, end) {
                 let reference = self.references.entry(Self::key(node.allocation));
                 release(node.allocation, reference.count == 1)?;
@@ -1534,7 +1484,7 @@ impl PhysicalAllocations {
         require_unique: bool,
     ) -> Option<usize> {
         let index = self.position(state, pid, base_va, page_count)?;
-        if require_unique && self.count(self.nodes[index].allocation) != 1 {
+        if require_unique && self.count(self.nodes.read(index).allocation) != 1 {
             return None;
         }
         self.unlink(index);
@@ -1547,7 +1497,7 @@ impl PhysicalAllocations {
         // Most scalar retirement removes the newest record. Keep that case
         // free of a bucket search, even when this owner has an active index.
         if let Some(head) = next {
-            let allocation = self.nodes[head].allocation;
+            let allocation = self.nodes.read(head).allocation;
             if allocation.base_va == base_va && allocation.page_count == page_count {
                 return Some(head);
             }
@@ -1561,7 +1511,7 @@ impl PhysicalAllocations {
         }
         let mut inspected = 0;
         while let Some(index) = next {
-            let node = &self.nodes[index];
+            let node = self.nodes.read(index);
             #[cfg(test)]
             self.unlink_visits.set(self.unlink_visits.get() + 1);
             if node.allocation.base_va == base_va && node.allocation.page_count == page_count {
@@ -1581,7 +1531,7 @@ impl PhysicalAllocations {
     }
 
     fn unlink(&mut self, index: usize) {
-        let node = &self.nodes[index];
+        let node = self.nodes.read(index);
         let (previous, next, owner, state) = (node.previous.get(), node.next, node.owner, node.state);
         if let Some(previous) = previous {
             self.nodes[previous].next = next;
@@ -1623,7 +1573,7 @@ impl PhysicalAllocations {
     ) -> Result<(), E> {
         let mut next = self.deferred.get(pid);
         while let Some(index) = next {
-            let node = &self.nodes[index];
+            let node = self.nodes.read(index);
             next = node.next.get();
             let allocation = node.allocation;
             if !node.unmapped || allocation.owns_frame_cap { continue; }
@@ -1654,7 +1604,7 @@ impl PhysicalAllocations {
         let (mut removed, mut unaligned, mut extents) = (0, 0, 0);
         let mut result = Ok(());
         while let Some(index) = next {
-            let node = &self.nodes[index];
+            let node = self.nodes.read(index);
             let reference = self.references.entry(Self::key(node.allocation));
             if let Err(error) = release(node.allocation, reference.count == 1) {
                 result = Err(error);
@@ -1666,10 +1616,10 @@ impl PhysicalAllocations {
             if indexed {
                 lookup.remove_raw(&self.nodes, index);
                 removed += 1;
-                unaligned += usize::from(node_is_unaligned(node));
+                unaligned += usize::from(node_is_unaligned(&node));
                 extents += usize::from(node.allocation.page_count != 1);
             }
-            Self::push_free(&mut self.nodes[index], index, &mut self.free);
+            self.nodes.push_free(index, &mut self.free);
         }
         // Both active and deferred chains contribute to these counters.
         // Commit just the successful prefix, including on a failed release.
@@ -1683,14 +1633,8 @@ impl PhysicalAllocations {
         result
     }
 
-    fn push_free(node: &mut Node, index: usize, free: &mut Option<usize>) {
-        node.previous = Link::new(None);
-        node.next = Link::new(*free);
-        *free = Some(index);
-    }
-
     fn recycle(&mut self, index: usize) -> (ProcessPhysicalAllocation, bool) {
-        let reference = self.references.entry(Self::key(self.nodes[index].allocation));
+        let reference = self.references.entry(Self::key(self.nodes.read(index).allocation));
         self.recycle_reference(index, reference)
     }
 
@@ -1699,11 +1643,11 @@ impl PhysicalAllocations {
     // PID head updates touch separate indexes. Each next alias obtains a fresh
     // location/count after the preceding deletion and any backward shifts.
     fn recycle_reference(&mut self, index: usize, reference: ReferenceEntry) -> (ProcessPhysicalAllocation, bool) {
-        let allocation = self.nodes[index].allocation;
+        let allocation = self.nodes.read(index).allocation;
         let last = reference.count == 1;
         self.references.retire(reference);
         self.lookup.get_mut().remove(&self.nodes, index);
-        Self::push_free(&mut self.nodes[index], index, &mut self.free);
+        self.nodes.push_free(index, &mut self.free);
         (allocation, last)
     }
 }
@@ -1852,6 +1796,143 @@ impl<K: Key> Index<K> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn page_chunks_share_keys_without_sharing_backing_or_recycled_state() {
+        use super::*;
+        let owner = usize::MAX - 3;
+        let n = NODES_PER_CHUNK;
+        for backwards in [false, true] {
+            let mut a = PhysicalAllocations::default();
+            let page = |i: usize| ProcessPhysicalAllocation {
+                base_va: usize::MAX - (if backwards { i } else { n - i - 1 }) * 4096 - 4095,
+                base_page: 0x12340 + i % 79,
+                start_slot: usize::MAX - i,
+                page_count: 1,
+                owns_frame_cap: i % 2 != 0,
+            };
+            a.insert_many(AllocationState::Active, owner, (0..n).map(page));
+            assert_eq!(a.nodes.explicit_keys(), 0);
+            assert!(a.nodes.storage_bytes() <= n * 66);
+            assert!(a.index_owner(owner));
+            let mut expected: Vec<_> = (0..n).rev().map(page).collect();
+            assert!(a.for_pid(AllocationState::Active, owner).eq(expected.iter().copied()));
+            let old = page(27);
+            let replacement = ProcessPhysicalAllocation {
+                owns_frame_cap: !old.owns_frame_cap, base_page: 999, start_slot: 72, ..old
+            };
+            a.insert(AllocationState::Deferred, owner, replacement);
+            let reference = PhysicalPageReference { allocation: old, owner, index: 27 };
+            assert_eq!(a.replace_backing(reference, replacement), Some(false));
+            expected[n - 28] = replacement;
+            assert!(a.for_pid(AllocationState::Active, owner).eq(expected.iter().copied()));
+            assert_eq!(a.nodes.explicit_keys(), 1);
+            assert!(a.take(AllocationState::Active, owner, page(73).base_va, 1).is_some());
+            expected.remove(n - 74);
+            let different = ProcessPhysicalAllocation { base_va: 13, page_count: 5, ..old };
+            a.insert(AllocationState::Active, 4, different);
+            assert_eq!(a.nodes.explicit_keys(), n + 1);
+            assert!(a.find(AllocationState::Active, 4, 13, 5) == Some(different));
+            assert!(a.for_pid(AllocationState::Active, owner).eq(expected.iter().copied()));
+            for p in expected {
+                assert!(a.find(AllocationState::Active, owner, p.base_va, 1) == Some(p));
+            }
+        }
+    }
+
+    #[test]
+    fn split_reuses_an_entire_compact_free_list_before_growing_the_tail() {
+        use super::*;
+        let n = NODES_PER_CHUNK;
+        let mut a = PhysicalAllocations::default();
+        let extent = sample(0x1000000, 0x10000, n + 9);
+        a.insert_many(Active, 1, (0..n).map(|i| sample(i * 4096, i, 1)));
+        a.insert(Active, 2, extent);
+        assert!(a.index_owner(2));
+        a.remove_pid(Active, 1, |_, last| assert!(last));
+        assert_eq!(a.nodes.explicit_keys(), 1);
+        a.split_unique_extent(2, extent).unwrap();
+        assert_eq!(a.nodes.len(), extent.page_count);
+        assert_eq!(a.nodes.explicit_keys(), extent.page_count - n);
+        for i in 0..extent.page_count {
+            let va = extent.base_va + i * 4096;
+            let page = a.find(Active, 2, va, 1).unwrap();
+            assert!(page == sample(va, extent.base_page + i, 1));
+            assert_eq!(a.count(page), 1);
+        }
+        assert_lookup_integrity(&a, &[1, 2]);
+    }
+
+    #[test]
+    fn recycled_runs_retain_compact_keys_across_new_addresses_and_owners() {
+        use super::*;
+        let n = NODES_PER_CHUNK;
+        let mut a = PhysicalAllocations::default();
+        for round in 0..4 {
+            let first = 1000 + round * n;
+            let owner = round + 3;
+            let base = round * 0x800000;
+            a.insert_many(Active, owner, (0..n).map(|i| sample(base + i * 4096, first + i, 1)));
+            assert_eq!(a.nodes.len(), n);
+            assert_eq!(a.nodes.explicit_keys(), 0);
+            assert!(a.index_owner(owner));
+            assert_lookup_integrity(&a, &[owner]);
+            a.remove_pid(Active, owner, |row, last| {
+                assert_eq!(row.base_page, first + (row.base_va - base) / 4096);
+                assert!(last);
+            });
+        }
+    }
+
+    #[test]
+    fn page_numbers_fit_in_the_slot_even_for_sparse_or_duplicate_keys() {
+        let n = NODES_PER_CHUNK;
+        let top = usize::MAX & !4095;
+        let mut a = PhysicalAllocations::default();
+        let page = |i: usize| sample(top - (i % 47) * 32768, i, 1);
+        a.insert_many(Active, 9, (0..n).map(page));
+        assert_eq!(a.nodes.explicit_keys(), 0);
+        assert!(a.index_owner(9));
+        assert!(a.for_pid(Active, 9).eq((0..n).rev().map(page)));
+        for i in 0..n {
+            assert!(a.nodes.read(i).allocation == page(i));
+        }
+        // An index hit on a duplicate must still return the newest.
+        let last = page(n - 1);
+        assert!(a.find(Active, 9, last.base_va, 1) == Some(last));
+        assert!(a.take(Active, 9, last.base_va, 1) == Some((last, true)));
+        assert!(a.find(Active, 9, last.base_va, 1) == Some(page(n - 48)));
+        // Reuse one slot at the same low page number and a different
+        // high address. Live neighbours must keep the original prefix.
+        let other = sample(last.base_va ^ (1usize << 44), n + 1, 1);
+        a.insert(Active, 9, other);
+        assert_eq!(a.nodes.explicit_keys(), n);
+        assert!(a.find(Active, 9, last.base_va, 1) == Some(page(n - 48)));
+        assert!(a.find(Active, 9, other.base_va, 1) == Some(other));
+        assert_lookup_integrity(&a, &[9]);
+    }
+
+    #[test]
+    fn page_keys_preserve_full_width_mixed_extents_unaligned_addresses_and_wrap() {
+        use super::*;
+        for case in 0..5 {
+            let mut a = PhysicalAllocations::default();
+            let n = NODES_PER_CHUNK;
+            for i in 0..n {
+                let base = match case {
+                    0 if i == 4 => i + (1usize << 32),
+                    1 if i == 8 => i - 1,
+                    2 => i.wrapping_sub(2),
+                    _ => i,
+                };
+                let owner = if case == 3 && i == 7 { 2 } else { 1 };
+                let pages = if case == 4 && i == 7 { 2 } else { 1 };
+                let va = base.wrapping_mul(4096) + usize::from(case == 1 && i == 8);
+                a.insert(AllocationState::Active, owner, sample(va, i, pages));
+            }
+            assert_eq!(a.nodes.explicit_keys(), n);
+        }
+    }
+
+    #[test]
     fn worker_reclaim_needs_ack_and_preserves_live_references() {
         use super::*;
         let page = ProcessPhysicalAllocation { base_va: 4096, base_page: 501,
@@ -1917,7 +1998,7 @@ mod tests {
                     assert!(a.position(AllocationState::Deferred, 1, entry.base_va, 1).is_none());
                     let va = 0xc00000 + i * 4096;
                     let index = a.position(AllocationState::Active, 1, va, 1).unwrap();
-                    assert!(a.nodes[index].allocation == ProcessPhysicalAllocation {
+                    assert!(a.nodes.read(index).allocation == ProcessPhysicalAllocation {
                         base_va: va, start_slot: 2048 + i, ..entry
                     });
                     assert!(a.linked(index));
@@ -1956,7 +2037,7 @@ mod tests {
         assert_lookup_integrity(&a, &[1]);
         for i in 0..512 {
             let index = a.position(AllocationState::Active, 1, base + i * 4096, 1).unwrap();
-            assert_eq!(a.nodes[index].allocation.base_page, 512 + i);
+            assert_eq!(a.nodes.read(index).allocation.base_page, 512 + i);
             assert_eq!(a.count(page(i)), 1);
         }
     }
@@ -2123,7 +2204,7 @@ mod tests {
             if !a.page_prefix_matches(pid,start,end,pages) { return Ok(false); }
             let mut next=a.active.get(pid); let mut previous:Option<usize>=None; let mut remaining=pages.len();
             while let Some(index)=next {
-                let node=a.nodes[index].clone();
+                let node=a.nodes.read(index);
                 if PhysicalAllocations::page_in_range(node.allocation,start,end) {
                     let reference=a.references.entry(PhysicalAllocations::key(node.allocation));
                     release(node.allocation,reference.count==1)?;
@@ -2199,13 +2280,13 @@ mod tests {
         fn old_insert(a: &mut PhysicalAllocations, state: AllocationState, pid: usize, allocation: ProcessPhysicalAllocation) {
             a.references.increment(PhysicalAllocations::key(allocation));
             let mut node=Node { allocation,next:Link::new(a.heads(state).get(pid)),previous:Link::new(None),pages:PageBounds::EMPTY,
-                lookup_next:core::cell::Cell::new(Link::new(None)),owner:pid,state,unmapped:false };
+                lookup_next:Link::new(None),owner:pid,state,unmapped:false };
             if matches!(state,AllocationState::Active) {
                 if let Some(next)=node.next.get() { node.pages=a.nodes[next].pages; }
                 if allocation.page_count==1 { node.pages.include(allocation.base_va); }
             }
             let index=if let Some(free)=a.free {
-                a.free=a.nodes[free].next.get(); a.nodes[free]=node; free
+                a.free=a.nodes[free].next.get(); a.nodes.replace(free,node); free
             } else { a.nodes.push(node); a.nodes.len()-1 };
             if let Some(next)=a.nodes[index].next.get() { a.nodes[next].previous=Link::new(Some(index)); }
             a.lookup.get_mut().insert(&a.nodes,index);
@@ -2307,7 +2388,7 @@ mod tests {
         }
         assert_eq!(core::mem::size_of::<OldNode>() - core::mem::size_of::<Node>(), core::mem::size_of::<usize>());
         assert_eq!(core::mem::size_of::<PageBounds>(), 16);
-        if usize::BITS == 64 { assert_eq!(core::mem::size_of::<Node>(), 96); }
+        if usize::BITS == 64 { assert_eq!(core::mem::size_of::<Slot>(), 64); }
         let mut allocations = PhysicalAllocations::default();
         for page in 0..513 {
             let mut allocation = sample((page + 1) * 4096, 100 + page % 17, 1);
@@ -2339,9 +2420,11 @@ mod tests {
         }
         assert_eq!(allocations.nodes.len(), 513);
         assert_eq!(allocations.nodes.capacity(), capacity);
-        println!("OWNERSHIP-LINK old-node={} new-node={} capacity={capacity} saved-bytes={}",
-            core::mem::size_of::<OldNode>(), core::mem::size_of::<Node>(),
-            capacity * (core::mem::size_of::<OldNode>() - core::mem::size_of::<Node>()));
+        let bytes = allocations.nodes.storage_bytes();
+        assert!(bytes < capacity * core::mem::size_of::<Node>());
+        println!("OWNERSHIP-LINK old-node={} page-slot={} capacity={capacity} saved-bytes={}",
+            core::mem::size_of::<OldNode>(), core::mem::size_of::<Slot>(),
+            capacity * core::mem::size_of::<OldNode>() - bytes);
     }
 
     use super::*;
@@ -2358,13 +2441,13 @@ mod tests {
                 while let Some(index) = next {
                     assert!(!indexed[index], "duplicate or cyclic lookup node");
                     indexed[index] = true;
-                    let node = &a.nodes[index];
+                    let node = a.nodes.read(index);
                     counts[pids.iter().position(|&pid| pid == node.owner).unwrap()] += 1;
                     let hash = AllocationLookup::hash(node.owner, node.allocation.base_va, node.allocation.page_count);
                     assert_eq!(AllocationLookup::partition(hash), partition);
                     assert_eq!(hash & (table.buckets.len() - 1), bucket);
                     count += 1;
-                    next = node.lookup_next.get().get();
+                    next = node.lookup_next.get();
                 }
             }
             assert_eq!(count, table.len);
@@ -2389,7 +2472,7 @@ mod tests {
                 while let Some(index) = next {
                     assert!(!live[index]);
                     live[index] = true;
-                    assert_eq!(a.nodes[index].owner, pid);
+                    assert_eq!(a.nodes.read(index).owner, pid);
                     assert!(a.nodes[index].state == state);
                     assert_eq!(a.nodes[index].previous.get(), previous);
                     assert!(a.linked(index));
@@ -2746,7 +2829,7 @@ mod tests {
         assert!(small.find(Active, 1, 0, 1).is_some());
         assert!(small.find(Active, 1, 0, 2).is_none());
         assert!(small.lookup.borrow().owners.len == 0);
-        assert_eq!(core::mem::size_of::<Node>(), 96);
+        assert_eq!(core::mem::size_of::<Slot>(), 64);
         let pages = 16384;
         let mut a = PhysicalAllocations::default();
         for page in 0..pages {
@@ -2765,8 +2848,12 @@ mod tests {
         let visits = a.take_point_visits();
         // Includes index construction, not only warmed lookups.
         assert!(visits < pages * 256, "{visits} allocation inspections");
-        println!("ADAPTIVE-OWNERSHIP-LOOKUP owners=2 pages={pages} queries={} old-positive-visits={} new-total-visits={visits} node-bytes={}",
-            pages * 8, pages * (pages + 1), core::mem::size_of::<Node>());
+        // Interleaved owners always use explicit keys. Include every key
+        // and the chunk array when checking even this storage cost.
+        let bytes = a.nodes.storage_bytes();
+        assert!(bytes < a.nodes.len() * core::mem::size_of::<Node>());
+        println!("ADAPTIVE-OWNERSHIP-LOOKUP owners=2 pages={pages} queries={} old-positive-visits={} new-total-visits={visits} storage-bytes={bytes}",
+            pages * 8, pages * (pages + 1));
     }
 
     #[test]
@@ -2913,7 +3000,7 @@ mod tests {
                 let mut expected = Vec::new();
                 let mut next = a.active.get(pid);
                 while let Some(index) = next {
-                    let node = a.nodes[index].clone();
+                    let node = a.nodes.read(index);
                     if node.allocation.page_count == 1 && node.allocation.base_va >= start
                         && node.allocation.base_va < end {
                         expected.push((node.allocation.base_va, fields(node.allocation), index));
@@ -2947,7 +3034,7 @@ mod tests {
             for (offset, reference) in actual.iter().enumerate() {
                 assert_eq!(reference.allocation.base_va, start + offset * 4096);
                 assert_eq!(reference.allocation.base_page, offset + 2);
-                assert!(a.nodes[reference.index].allocation == reference.allocation);
+                assert!(a.nodes.read(reference.index).allocation == reference.allocation);
                 assert_eq!(a.count(reference.allocation), 1);
             }
             if option_env!("NANAMI_INDEXED_PAGE_RANGES") != Some("0") {

@@ -1271,6 +1271,16 @@ Linux shared-VM tasks use the same priority4 as ordinary Linux tasks and fork
 children. The former priority20 let a syscall-free child starve its priority4
 parent on a single CPU; the running-peer regression covers this case.
 
+Alpha stores process ownership in chunks of 256 stable indices. A full
+chunk of aligned single pages can share one owner and the upper bits of
+their virtual page numbers. The lower 32 bits fit in each slot alongside
+its physical backing, capability ownership, links and release state.
+Gaps and duplicate virtual addresses preserve their exact lookup keys.
+An incompatible reuse or a rebind restores the full keys before the
+change. Extent splitting prepares the affected tables before removing
+the original reference. Changing copy-on-write backing alone needs no
+key allocation.
+
 Alpha keeps one physical-reference count across active mappings and deferred
 private allocations. Releasing a private mapping moves its existing ownership
 record to the deferred list; it does not release the underlying RAM reference.

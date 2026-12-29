@@ -55,7 +55,11 @@ Transport errors propagate without repeating the set. An older timer
 still gets a fresh absolute deadline in its own timebase.
 
 Each group of 64 task slots tracks its earliest pending futex
-deadline and the PID that supplied it. When choosing an alarm, Alter
+deadline, the PID that supplied it and all slots tied at that deadline.
+When a wake checks through exactly this deadline, the candidates are
+those slots plus any results waiting for delivery, in slot order. If
+the deadline has passed, later timeouts can also be due and Alter
+checks the whole timed set. When choosing an alarm, Alter
 validates the first candidate against the live process and its signal
 context. An interrupted or exited task can still have a queued wait.
 In that case Alter examines all timed waits, including ties, to find
@@ -67,6 +71,10 @@ later deadlines before looking up a process. Timeouts and results
 still complete in task order. A signal that interrupts a parked wait
 clears its futex entry immediately. Continuing a stopped task retains
 the full pass, including stale slot cleanup.
+
+For a wake, check through the armed deadline or the current guest time,
+whichever is later. This includes an interrupted wait holding a future
+alarm. With no alarm, the wake still checks all timed waits.
 
 When a wake removes the earliest wait, Alter can keep the existing
 one-shot for a later deadline if a fresh local TSC sample confirms the

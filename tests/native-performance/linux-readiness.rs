@@ -7508,16 +7508,18 @@ fn an_earlier_alarm_covers_each_group_only_until_its_first_deadline() {
     let first = r.tasks.get(1).unwrap().wait().unwrap();
     let second = r.tasks.get(2).unwrap().wait().unwrap();
     assert!(rows(&r, 400).is_empty());
-    assert_eq!(rows(&r, 401).len(), 64);
+    assert_eq!(rows(&r, 401), [1]);
     let equal = task_sync::FutexWait { deadline: first.deadline, ..second };
     r.tasks.replace_wait(2, Some(equal)).unwrap();
+    assert_eq!(rows(&r, 401), [1, 2]);
     r.tasks.replace_wait(1, None).unwrap();
-    assert_eq!(rows(&r, 401).len(), 63);
+    assert_eq!(rows(&r, 401), [2]);
     r.tasks.replace_wait(2, Some(task_sync::FutexWait { result: Some(0), ..equal })).unwrap();
     assert_eq!(rows(&r, 402), [2]);
-    assert_eq!(rows(&r, 403).len(), 63);
+    assert_eq!(rows(&r, 403), [2, 3]);
+    assert_eq!(rows(&r, 404).len(), 63);
     r.tasks.replace_wait(1, Some(task_sync::FutexWait { deadline: Some(0), ..first })).unwrap();
-    assert_eq!(rows(&r, 0).len(), 64);
+    assert_eq!(rows(&r, 0), [1, 2]);
     r.tasks.remove(1);
     assert_eq!(rows(&r, 402), [2]);
 }
@@ -7713,6 +7715,31 @@ fn unrelated_futex_wakes_skip_waiters_covered_by_an_earlier_alarm() {
     assert!(r.tasks.get(2).unwrap().wait().is_none());
     assert_eq!(futex::next_deadline(&r), Some(204));
     RETURNS.with(|returns| assert_eq!(*returns.borrow(), [(101, 0), (164, 0), (103, -(ETIMEDOUT as isize))]));
+}
+
+#[test]
+fn futex_wake_after_an_elapsed_alarm_checks_due_ties_and_pending_results_only() {
+    let mut r = futex_waiters_for_wake(|pid| Some(match pid {
+        1 => 99,
+        3 | 62 => 100,
+        _ => 101,
+    }));
+    r.clock_deadline = Some(99);
+    r.monotonic_ticks = 100;
+    let ready = r.tasks.get(4).unwrap().wait().unwrap();
+    r.tasks.replace_wait(4, Some(task_sync::FutexWait { result: Some(0), ..ready })).unwrap();
+    let wake = LinuxSyscallContext { number: SYS_FUTEX, args: [2 * 4096, 129, 1, 0, 0, 0] };
+
+    FUTEX_DEADLINE_PROCESS_LOOKUPS.with(|count| count.set(0));
+    assert_eq!(futex::dispatch(&mut r, 65, wake), EmulationAction::Return(1));
+    let lookups = FUTEX_DEADLINE_PROCESS_LOOKUPS.with(|count| count.get());
+    let timeout = -(ETIMEDOUT as isize);
+    RETURNS.with(|returns| assert_eq!(*returns.borrow(), [
+        (101, timeout), (102, 0), (103, timeout), (104, 0), (162, timeout),
+    ]));
+    assert_eq!(r.arms, [Some(101)]);
+    assert_eq!(r.tasks.waiters().count(), 59);
+    assert!(lookups < 20, "{lookups} lookups for five completions");
 }
 
 #[test]

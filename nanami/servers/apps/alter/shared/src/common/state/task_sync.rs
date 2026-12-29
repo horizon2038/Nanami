@@ -53,6 +53,8 @@ struct WaitMasks {
     // (deadline, pid), meaningful while timed != 0. The PID lets the
     // supervisor validate just the first timeout when arming an alarm.
     earliest: (Word, Word),
+    // All slots tied at the minimum, including the cached PID.
+    earliest_slots: u64,
     ready: u64,
 }
 
@@ -76,6 +78,16 @@ pub enum WaitSet {
 }
 
 impl WaitMasks {
+    fn include_timeout(&mut self, bit: u64, end: Word, pid: Word) {
+        if self.earliest_slots == 0 || end < self.earliest.0 {
+            self.earliest = (end, pid);
+            self.earliest_slots = bit;
+        } else if end == self.earliest.0 {
+            self.earliest.1 = self.earliest.1.min(pid);
+            self.earliest_slots |= bit;
+        }
+    }
+
     fn replace(
         &mut self, entries: &[Task], slot: usize, old: Option<FutexWait>, new: Option<FutexWait>,
     ) {
@@ -86,14 +98,20 @@ impl WaitMasks {
             self.ready &= !bit;
             if self.timed & bit != 0 {
                 self.timed &= !bit;
+                self.earliest_slots &= !bit;
                 if self.earliest.1 == entries[slot].pid {
-                    self.earliest = (Word::MAX, Word::MAX);
                     let base = slot - slot % SLOTS;
-                    let mut rows = self.timed;
+                    // A remaining tie covers all later deadlines.
+                    let mut rows = if self.earliest_slots != 0 {
+                        self.earliest_slots
+                    } else {
+                        self.timed
+                    };
+                    self.earliest_slots = 0;
                     while rows != 0 {
                         let index = base + rows.trailing_zeros() as usize;
                         let end = entries[index].wait.unwrap().deadline.unwrap();
-                        self.earliest = self.earliest.min((end, entries[index].pid));
+                        self.include_timeout(1 << (index % SLOTS), end, entries[index].pid);
                         rows &= rows - 1;
                     }
                 }
@@ -105,8 +123,7 @@ impl WaitMasks {
             if wait.result.is_some() {
                 self.ready |= bit;
             } else if let Some(end) = wait.deadline {
-                let key = (end, entries[slot].pid);
-                self.earliest = if self.timed == 0 { key } else { self.earliest.min(key) };
+                self.include_timeout(bit, end, entries[slot].pid);
                 self.timed |= bit;
             }
         }
@@ -117,6 +134,9 @@ impl WaitMasks {
             WaitSet::All => self.waiting,
             WaitSet::Timed => self.timed,
             WaitSet::Completions { through } if self.earliest.0 > through => self.ready,
+            WaitSet::Completions { through } if self.earliest.0 == through => {
+                self.earliest_slots | self.ready
+            }
             WaitSet::Completions { .. } => self.timed | self.ready,
             WaitSet::Key(key) => self.by_key[key.bucket()],
         }
@@ -389,7 +409,13 @@ mod tests {
                 if let Some((end, pid)) = earliest {
                     first = Some(first.map_or((end, pid), |old| (end, pid).min(old)));
                     assert_eq!(masks.candidates(WaitSet::Completions { through: end - 1 }), masks.ready);
-                    assert_eq!(masks.candidates(WaitSet::Completions { through: end }), masks.ready | masks.timed);
+                    let due = rows.iter().enumerate().fold(0u64, |bits, (slot, task)| {
+                        match task.wait {
+                            Some(w) if w.result.is_some() || w.deadline == Some(end) => bits | (1 << slot),
+                            _ => bits,
+                        }
+                    });
+                    assert_eq!(masks.candidates(WaitSet::Completions { through: end }), due);
                 }
             }
             assert_eq!(tasks.first_timeout(), first);
@@ -430,6 +456,36 @@ mod tests {
         assert!(tasks.masks.is_empty());
         tasks.replace_wait(17, Some(wait)).unwrap();
         check(&tasks);
+    }
+
+    #[test]
+    fn completion_cursor_checks_earliest_ties_and_ready_slots_in_order() {
+        let mut tasks = Tasks::new();
+        for slot in 0..2 * SLOTS + 1 {
+            let wait = FutexWait {
+                key: FutexKey {
+                    queue: WaitQueue::Address, scope: 1, address: 4096,
+                    domain: FutexDomain::Private,
+                },
+                bitset: 1, timeout_errno: 110,
+                deadline: Some(if slot % 19 == 0 { 42 } else { 99 }),
+                result: (slot % 23 == 0).then_some(0),
+            };
+            tasks.replace_wait(slot, Some(wait)).unwrap();
+        }
+        let select = WaitSet::Completions { through: 42 };
+        let want: Vec<_> = (0..=2 * SLOTS)
+            .filter(|i| i % 19 == 0 || i % 23 == 0).collect();
+        let mut seen = Vec::new();
+        let mut cursor = 0;
+        while let Some((pid, _)) = tasks.next_waiter(&mut cursor, select) {
+            seen.push(pid);
+            tasks.set_wait_at(cursor - 1, pid, None);
+        }
+        assert_eq!(seen, want);
+        assert_eq!(tasks.first_timeout(), Some((99, 1)));
+        let later = WaitSet::Completions { through: 99 };
+        assert_eq!(tasks.candidates(later).count(), 2 * SLOTS + 1 - want.len());
     }
 
     #[test]

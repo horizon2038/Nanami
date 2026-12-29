@@ -260,7 +260,11 @@ fn wake_matching(
         handoff = waker.map(|by| (by, pid));
         woken += 1;
     }
-    let through = runtime.clock_deadline.filter(|&end| runtime.monotonic_ticks < end).unwrap_or(Word::MAX);
+    // Also check the wait holding a future alarm in case it was
+    // interrupted. For an elapsed alarm the current sample covers every
+    // due timeout. A wake with no alarm still cleans up stale waits.
+    let through = runtime.clock_deadline
+        .map_or(Word::MAX, |end| end.max(runtime.monotonic_ticks));
     if pump_waiters(runtime, handoff, WaitSet::Completions { through }) {
         arm_clock_timer(runtime)?;
     }

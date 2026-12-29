@@ -77,7 +77,10 @@ impl MonotonicReader {
         Self
     }
     pub fn sample(&mut self, _: Word) -> Result<(Word, Word), RequestError> {
-        model(|m| Ok((m.clock, 1000)))
+        model(|m| {
+            m.clock_reads += 1;
+            Ok((m.clock, 1000))
+        })
     }
 }
 

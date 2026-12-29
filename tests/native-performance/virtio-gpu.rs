@@ -108,6 +108,7 @@ struct Model {
     notices: Vec<Word>,
     alarm: usize,
     clock: usize,
+    clock_reads: usize,
     complete_on_alarm: bool,
 }
 impl Default for Model {
@@ -162,6 +163,7 @@ impl Default for Model {
             notices: Vec::new(),
             alarm: 0,
             clock: 0,
+            clock_reads: 0,
             complete_on_alarm: false,
         }
     }
@@ -1160,6 +1162,9 @@ fn shared_irq_preserves_ring_wakes_across_display_waits_and_timeouts() {
             assert!(m.interrupt_badges.is_empty());
             assert_eq!(m.deferred_badges, RING_EVENT);
             assert_eq!(m.acks, if timeout { 1 } else { 2 });
+            // Initial budget and two unrelated wakes. Only the timeout
+            // needs one more sample to establish that its budget expired.
+            assert_eq!(m.clock_reads, if timeout { 4 } else { 3 });
         });
         q.reset().unwrap();
     }
@@ -1206,6 +1211,8 @@ fn delayed_queue_rechecks_after_arm_and_ignores_early_interrupts() {
         assert!(wire::display_info(reply).is_ok());
         model(|m| {
             assert_eq!(m.acks, if complete_on_alarm { 1 } else { 3 });
+            // A stale MSI with no used entry must still recheck time.
+            assert_eq!(m.clock_reads, if complete_on_alarm { 1 } else { 2 });
             assert_eq!(m.alarm, 250);
             assert_eq!(m.regs[26], 0);
             let flags = m.local(m.address(40), 2);
@@ -1251,6 +1258,7 @@ fn message_receiver_requires_the_granted_badge_and_bounds_a_missing_message() {
     receiver.wait_message(24).unwrap();
     model(|m| {
         assert_eq!(m.acks, 2);
+        assert_eq!(m.clock_reads, 1);
         m.fault = Fault::Stuck;
     });
     assert_eq!(receiver.wait_message(24), Err(RequestError::Transport));

@@ -307,6 +307,15 @@ submissions and failed interrupt waits keep their original deadline.
 Retirement still requires the matching context save, breadcrumb and idle
 engine.
 
+The [message receiver](../nanami/servers/libs/nanami-client/src/device/message.rs)
+can return as soon as it acknowledges the expected MSI and the caller's
+condition holds. This skips one clock sample before checking RCS retirement.
+VirtIO shares the receiver and checks its used index at that point. An
+early interrupt with an unchanged index still takes the clock sample
+and checks the timeout. The [queue tests](../tests/native-performance/virtio-gpu.rs)
+count clock reads on both paths, including unrelated wakes and a missing
+interrupt.
+
 The [RCS model](../tests/native-performance/gpu/rcs.rs) advances the
 local clock by 350 µs in the interrupt handler. With a further 12 polls
 before the save appears, the first job previously entered the sleep

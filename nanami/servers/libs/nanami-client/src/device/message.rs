@@ -114,6 +114,12 @@ impl<const NOTIFICATION: Word, const INTERRUPT: Word> Receiver<NOTIFICATION, INT
             *deferred |= badges & !(self.badge | nanami_uapi::timer::TIMER_NOTIFICATION_IDENTIFIER_BIT);
             if self.acknowledge(badges)? {
                 interrupted = true;
+                // A confirmed delivery can finish this wait without another
+                // HPET read or timer RPC. A stale MSI still needs the timeout
+                // check and a fresh queue check after sampling the clock.
+                if ready(true) {
+                    break;
+                }
             }
             now = self.clock.sample(timer)?.0;
         }

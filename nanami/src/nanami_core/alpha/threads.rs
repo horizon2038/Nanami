@@ -30,6 +30,20 @@ impl Alpha {
         )
     }
 
+    pub(super) fn handle_balance_local_worker(
+        &mut self, request: OsRequestEvent,
+    ) -> Result<(), CapabilityError> {
+        if request.arg2 | request.arg3 != 0 {
+            return Err(CapabilityError::InvalidArgument);
+        }
+        #[cfg(target_arch = "x86_64")]
+        self.require_receiver_detached(request.arg0)?;
+        self.processes.balance_local_worker(
+            request.identifier, request.arg0, request.arg1,
+            super::process_requests::configure_pcb_affinity,
+        )
+    }
+
     pub(super) fn handle_prefer_supervisor(
         &mut self, request: OsRequestEvent,
     ) -> Result<(), CapabilityError> {
@@ -347,7 +361,9 @@ impl Alpha {
             self.processes.remember_fork_home(pid, home);
         }
         if shared_vm {
-            if worker && affinity != caller.affinity {
+            // A worker starting on the supervisor CPU may later wake
+            // beside a busy peer. Keep the same policy as its siblings.
+            if worker {
                 self.processes.remember_worker_placement(pid);
             }
             self.processes.finish_fork_placement(

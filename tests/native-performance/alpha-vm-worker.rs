@@ -248,7 +248,8 @@ fn supervisor_port_rejects_truncated_requests_and_unrelated_authority() {
     }
     for code in [OS_REQUEST_EXIT, OS_REQUEST_PROCESS_EXEC_MEMORY, OS_REQUEST_PROCESS_SPAWN,
                  OS_REQUEST_MAPPING_SHARE, OS_REQUEST_PROCESS_MAP_ANONYMOUS,
-                 OS_REQUEST_PROCESS_SEAL_CAPABILITIES, VM_RECEIVER_FAULT, OS_REQUEST_VM_WORKER_BIND, OS_REQUEST_VM_WORKER_PAGE] {
+                 OS_REQUEST_PROCESS_SEAL_CAPABILITIES, OS_REQUEST_PROCESS_BALANCE_LOCAL_WORKER,
+                 VM_RECEIVER_FAULT, OS_REQUEST_VM_WORKER_BIND, OS_REQUEST_VM_WORKER_PAGE] {
         for n in 0..=6 { assert!(!vm_supervisor_request(code, n)); }
     }
 }

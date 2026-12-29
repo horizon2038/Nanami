@@ -195,7 +195,7 @@ pub fn handle_spawn_linux(runtime: &mut Runtime, request: ServiceRequest) -> Rep
 
     match nanami_runtime::request_process_spawn_fault_handler_suspended(image_name, pcb_slot) {
         Ok(pid) => {
-            let (cpu_mask, cpu) = match seal_guest_capabilities(pid) {
+            let (cpu_mask, cpu) = match seal_guest_capabilities(runtime, pid) {
                 Ok(placement) => placement,
                 Err(status) => {
                     discard_spawned_process(pid);
@@ -337,7 +337,7 @@ fn spawn_rootfs_linux_image(
         pcb_slot,
     ) {
         Ok((pid, initial_permissions)) => {
-            let (cpu_mask, cpu) = match seal_guest_capabilities(pid) {
+            let (cpu_mask, cpu) = match seal_guest_capabilities(runtime, pid) {
                 Ok(placement) => placement,
                 Err(status) => {
                     discard_spawned_process(pid);
@@ -494,9 +494,13 @@ fn discard_spawned_process(pid: Word) {
 
 // Both personalities execute unprivileged guest code, including
 // anonymous COW mappings that require a sealed, supervised process.
-fn seal_guest_capabilities(pid: Word) -> Result<(Word, Option<Word>), Word> {
-    nanami_runtime::supervised::seal_with_affinity(pid)
-        .map_err(map_request_error_to_status)
+fn seal_guest_capabilities(
+    runtime: &mut Runtime, pid: Word,
+) -> Result<(Word, Option<Word>), Word> {
+    let (mask, placement) = nanami_runtime::supervised::seal_with_placement(pid)
+        .map_err(map_request_error_to_status)?;
+    runtime.note_supervisor_cpu(placement.source_cpu);
+    Ok((mask, placement.cpu))
 }
 
 fn ensure_terminal_client(runtime: &mut Runtime, terminal_id: Word) -> Result<(), Word> {

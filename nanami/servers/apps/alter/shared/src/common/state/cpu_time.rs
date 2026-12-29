@@ -158,6 +158,9 @@ pub(super) struct Accounting {
     changes: [Change; MAX_CHANGES],
     len: usize,
     wake: Option<Wake>,
+    supervisor: usize,
+    #[cfg(target_arch = "x86_64")]
+    next_balance_ns: Word,
 }
 
 impl Default for Accounting {
@@ -174,6 +177,9 @@ impl Accounting {
             changes: [Change { stamp: 0, index: 0, transition: Transition::Pause }; MAX_CHANGES],
             len: 0,
             wake: None,
+            supervisor: UNKNOWN,
+            #[cfg(target_arch = "x86_64")]
+            next_balance_ns: 0,
         }
     }
 
@@ -248,6 +254,71 @@ impl Runtime {
                 from + (elapsed / (stop - start) as u128) as Word
             });
             self.apply_runnable(change.index, change.transition, at);
+        }
+    }
+
+    /// Alpha fixes the supervisor's placement at startup. Older seal replies
+    /// leave it unspecified, so they never enable idle CPU hints.
+    pub(crate) fn note_supervisor_cpu(&mut self, cpu: Option<Word>) {
+        self.cpu_accounting.supervisor = cpu.filter(|&cpu| cpu < MAX_CPUS).unwrap_or(UNKNOWN);
+    }
+
+    /// A wake on the supervisor CPU may sit behind a compute-bound peer.
+    /// Only consider stopped workers outside a guest fault. The current
+    /// receiver, guest affinity and actual PCB state are rechecked in Alpha.
+    #[cfg(target_arch = "x86_64")]
+    fn balance_local_worker(&mut self, pid: Word) {
+        // Don't move workers on brief overlaps or consecutive wakes.
+        const BUSY_NS: Word = 1_000_000;
+        const BALANCE_INTERVAL_NS: Word = 100_000_000;
+
+        let local = self.cpu_accounting.supervisor;
+        let count = self.online_cores;
+        if self.current_fault_pid != 0 || local >= count || !(2..=MAX_CPUS).contains(&count)
+            || !self.clock_reader.uses_tsc()
+        {
+            return;
+        }
+        let Some(index) = self.managed_slot(pid) else { return };
+        let task = &self.managed[index];
+        if task.cpu_time.cpu != local || task.tgid == pid || task.exited
+            || task.personality != super::OsPersonality::Linux
+            || task.cpu_mask != Word::MAX >> (MAX_CPUS - count)
+            || self.fault_routes[index].get() == super::FaultRoute::Local
+        {
+            return;
+        }
+
+        // Settle deferred joins and leaves before inspecting any run set.
+        let Some(now) = self.cpu_sample() else { return };
+        if self.managed[index].cpu_time.since.is_some() {
+            return;
+        }
+        let accounting = &mut self.cpu_accounting;
+        let source = &accounting.cores[local];
+        let Some(since) = source.last_ns else { return };
+        if now < accounting.next_balance_ns || now.saturating_sub(since) < BUSY_NS
+            || source.runnable == [0; PRIORITIES]
+        {
+            return;
+        }
+        let mut idle = 0;
+        for (cpu, clock) in accounting.cores[..count].iter().enumerate() {
+            if clock.runnable == [0; PRIORITIES] {
+                idle |= 1 << cpu;
+            }
+        }
+        if idle == 0 {
+            return;
+        }
+        accounting.next_balance_ns = now.saturating_add(BALANCE_INTERVAL_NS);
+        use nanami_runtime::RequestError;
+        match nanami_runtime::supervised::balance_local_worker(pid, idle) {
+            Ok(cpu) => self.note_guest_cpu(pid, cpu),
+            // A lost reply can conceal a successful move. Leave affinity
+            // discovery to sched_getaffinity instead of guessing a CPU.
+            Err(RequestError::Transport | RequestError::Protocol) => self.note_guest_cpu(pid, None),
+            Err(_) => {}
         }
     }
 
@@ -420,6 +491,10 @@ impl Runtime {
         pcb: Word,
         waker: Option<Word>,
     ) -> a9n_abi::CapabilityResult {
+        #[cfg(target_arch = "x86_64")]
+        if waker.is_none() {
+            self.balance_local_worker(pid);
+        }
         let result = a9n_abi::arch::process_control_block::resume(pcb);
         if result.is_ok() {
             self.change_runnable(pid, Transition::Resume { waker });

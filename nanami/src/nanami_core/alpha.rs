@@ -846,6 +846,10 @@ impl Alpha {
                 response_from_details_result(self.handle_supervised_affinity(request)
                     .map(|mask| (mask, self.placement_word(request.arg0, None))))
             }
+            nanami_uapi::os::OS_REQUEST_PROCESS_BALANCE_LOCAL_WORKER => {
+                response_from_details_result(self.handle_balance_local_worker(request)
+                    .map(|()| (0, self.placement_word(request.arg0, None))))
+            }
             nanami_uapi::os::OS_REQUEST_PROCESS_PREFER_SUPERVISOR => {
                 response_from_details_result(self.handle_prefer_supervisor(request)
                     .map(|()| (0, self.placement_word(request.arg0, None))))
@@ -856,7 +860,7 @@ impl Alpha {
             }
             nanami_uapi::os::OS_REQUEST_PROCESS_SEAL_CAPABILITIES => {
                 response_from_details_result(self.handle_process_seal_capabilities(request)
-                    .map(|mask| (mask, self.placement_word(request.arg0, None))))
+                    .map(|mask| (mask, self.placement_word(request.arg0, Some(request.identifier)))))
             }
             nanami_uapi::os::OS_REQUEST_PROCESS_PRIVATE_WRITE => {
                 response_from_detail_result(self.handle_process_private_write(request))

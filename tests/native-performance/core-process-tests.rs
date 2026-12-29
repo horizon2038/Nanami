@@ -1386,6 +1386,68 @@ fn worker_cycles_are_private_to_each_creator_and_follow_its_cpu_set() {
 }
 
 #[test]
+fn only_an_unconstrained_local_worker_can_use_an_idle_cpu_hint() {
+    use CapabilityError::*;
+    let mut m = manager();
+    // A nonzero home checks that locality follows the supervisor.
+    m.install_process(4, 0, 204, 240, 241, 242, 0, 4, 2, 0, 4096, 8192).unwrap();
+    install(&mut m, 2, 202);
+    m.install_process(3, 4, 203, 230, 231, 232, 0, 3, 2, 0, 4096, 8192).unwrap();
+    let stay = |_, _| panic!("must leave the task alone");
+    assert_eq!(m.balance_local_worker(4, 3, 1, stay), Err(PermissionDenied));
+    m.seal_capabilities(3).unwrap();
+    // Fixed boot placement and private fork children are ineligible.
+    m.balance_local_worker(4, 3, 1, stay).unwrap();
+    m.initialize_guest_cpus(3, None).unwrap();
+    m.balance_local_worker(4, 3, 1, stay).unwrap();
+    m.remember_worker_placement(3);
+    assert_eq!(m.balance_local_worker(2, 3, 1, stay), Err(PermissionDenied));
+    for mask in [0, 4, 5, 16, 17, Word::MAX] {
+        assert_eq!(m.balance_local_worker(4, 3, mask, stay), Err(InvalidArgument));
+    }
+    m.supervised_affinity(4, 3, 5, stay).unwrap();
+    m.balance_local_worker(4, 3, 1, stay).unwrap();
+    m.supervised_affinity(4, 3, 15, stay).unwrap();
+    if nanami_core::process::SAME_CORE_DIAGNOSTIC {
+        m.balance_local_worker(4, 3, 1, stay).unwrap();
+        return;
+    }
+
+    assert_eq!(m.balance_local_worker(4, 3, 8, |_, _| Err(IllegalOperation)), Err(IllegalOperation));
+    assert_eq!(m.find_entry_by_pid(3).unwrap().affinity, 2);
+    m.balance_local_worker(4, 3, 8, |pcb, cpu| {
+        assert_eq!((pcb, cpu), (231, 3));
+        Ok(())
+    }).unwrap();
+    // No ping pong, no persistent narrowing, even during a temporary return.
+    m.balance_local_worker(4, 3, 1, stay).unwrap();
+    assert_eq!(m.find_entry_by_pid(3).unwrap().affinity, 3);
+    assert_eq!(m.supervised_affinity(4, 3, 0, stay), Ok(15));
+    assert_eq!(m.burst_placement(4, 3, true, |_, _| Ok(())), Ok(true));
+    m.balance_local_worker(4, 3, 1, stay).unwrap();
+    assert_eq!(m.burst_placement(4, 3, false, |_, _| Ok(())), Ok(false));
+    assert_eq!(m.find_entry_by_pid(3).unwrap().affinity, 3);
+}
+
+#[test]
+fn local_workers_can_leave_any_supervisor_on_a_full_word_cpu_set() {
+    if nanami_core::process::SAME_CORE_DIAGNOSTIC { return; }
+    for (local, other) in [(0, 63), (63, 0), (31, 32)] {
+        let mut m = ProcessManager::new_alpha(1, 2, 99, 3, 4096, &[], 64).unwrap();
+        m.install_process(4, 0, 204, 240, 241, 242, 0, 4, local, 0, 4096, 8192).unwrap();
+        m.install_process(3, 4, 203, 230, 231, 232, 0, 3, local, 0, 4096, 8192).unwrap();
+        m.seal_capabilities(3).unwrap();
+        m.initialize_guest_cpus(3, None).unwrap();
+        m.remember_worker_placement(3);
+        m.balance_local_worker(4, 3, 1 << other, |_, cpu| {
+            assert_eq!(cpu, other);
+            Ok(())
+        }).unwrap();
+        assert_eq!(m.find_entry_by_pid(3).unwrap().affinity, other);
+    }
+}
+
+#[test]
 fn supervised_cpu_sets_require_the_native_owner_and_a_successful_transfer() {
     use CapabilityError::*;
     let mut m = manager();

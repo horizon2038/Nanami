@@ -51,6 +51,12 @@ mod namespace;
 struct Context { leader: Word, pid_namespace: namespace::PidNamespace }
 #[derive(Default, Clone, Copy)]
 struct Job { nice: i32 }
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum OsPersonality {
+    #[default]
+    Linux,
+    FreeBsd,
+}
 #[derive(Default, Clone, Copy)]
 struct Process {
     cpu_time: cpu_time::ThreadTime,
@@ -61,7 +67,7 @@ struct Process {
     rootfs: Context,
     pid: Word,
     pcb: Word,
-    personality: Word,
+    personality: OsPersonality,
     sleep_waiting: bool,
     sleep_deadline: Word,
     sleep_context: LinuxSyscallContext,
@@ -156,8 +162,17 @@ impl wait_slots::WaitSlots {
     }
 }
 
+#[path = "../../nanami/servers/apps/alter/shared/src/common/state/fault_route.rs"]
+mod fault_route;
+use fault_route::FaultRoute;
+#[derive(Clone, Copy, Debug)]
+pub enum RequestError { Status(Word), Transport, Protocol }
+
 #[derive(Default)]
 struct Runtime {
+    current_fault_pid: Word,
+    online_cores: Word,
+    fault_routes: [std::cell::Cell<FaultRoute>; 4],
     sleepers: wait_slots::WaitSlots,
     readiness_waiters: wait_slots::WaitSlots,
     process_timers: bool,
@@ -200,6 +215,8 @@ impl Runtime {
 }
 #[derive(Default)]
 struct Fake {
+    moves: Vec<(Word, Word, usize)>,
+    move_error: Option<RequestError>,
     cores: Word,
     masks: [Word; 4],
     mask_requests: Vec<(Word, Option<Word>)>,
@@ -344,7 +361,7 @@ mod process {
         _: Word,
         _: LinuxSyscallContext,
         _: isize,
-        _: Word,
+        _: OsPersonality,
     ) -> Result<(), ()> {
         Ok(())
     }
@@ -364,6 +381,15 @@ fn map_request_error(error: i32) -> i32 {
 
 mod supervised {
     use super::*;
+    pub fn balance_local_worker(pid: Word, idle: Word) -> Result<Option<Word>, RequestError> {
+        FAKE.with_borrow_mut(|f| {
+            f.moves.push((pid, idle, f.resumed.len()));
+            if let Some(error) = f.move_error {
+                return Err(error);
+            }
+            Ok(Some(idle.trailing_zeros() as Word))
+        })
+    }
     pub fn affinity(pid: Word, mask: Option<Word>) -> Result<(Word, Option<Word>), i32> {
         let effective = request_process_affinity(pid, mask)?;
         Ok((effective, Some(effective.trailing_zeros() as Word)))
@@ -920,6 +946,173 @@ fn migration_settles_both_cores_at_one_boundary_and_keeps_parked_tasks_idle() {
     assert_eq!(r.guest_cpu(2), Some(0));
     assert_eq!(r.guest_cpu(3), Some(63));
     assert_eq!(r.guest_cpu(4), None);
+}
+
+#[cfg(target_arch = "x86_64")]
+fn loaded_supervisor() -> Runtime {
+    // CPU 2 hosts the supervisor and a spinning peer. CPU 0 is busy too.
+    let mut r = runtime(1_000_000_000);
+    r.online_cores = 4;
+    r.clock_reader.native_offset = Some(0);
+    r.note_supervisor_cpu(Some(2));
+    for (pid, cpu) in [(1, 2), (2, 2), (3, 0), (4, 2)] {
+        r.managed[pid - 1].cpu_mask = 15;
+        r.note_guest_cpu(pid, Some(cpu));
+    }
+    r.managed[1].tgid = 1;
+    r.managed[3].tgid = 1;
+    r.resume_guest(1, 1).unwrap();
+    r.resume_guest(3, 3).unwrap();
+    FAKE.with_borrow_mut(|f| {
+        f.ticks = 2_000_000;
+        f.resumed.clear();
+    });
+    r
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn idle_cpu_hint_precedes_resume_preserving_the_mask_and_parked_time() {
+    let mut r = loaded_supervisor();
+    r.resume_guest(2, 2).unwrap();
+    assert_eq!(r.guest_cpu(2), Some(1));
+    assert_eq!(r.managed[1].cpu_mask, 15);
+    FAKE.with_borrow(|f| {
+        assert_eq!(f.moves, [(2, 0b1010, 0)]);
+        assert_eq!(f.resumed, [2]);
+    });
+    assert_eq!(r.thread_cpu_ns(2, 5_000_000, 1_000_000_000), Some(3_000_000));
+    assert_eq!(r.thread_cpu_ns(1, 5_000_000, 1_000_000_000), Some(5_000_000));
+    FAKE.with_borrow_mut(|f| f.ticks = 6_000_000);
+    r.resume_guest(4, 4).unwrap();
+    r.pause_guest(2);
+    r.pause_guest(4);
+    FAKE.with_borrow_mut(|f| f.ticks = 102_000_000);
+    r.resume_guest(2, 2).unwrap();
+    FAKE.with_borrow(|f| assert_eq!(f.moves.len(), 1));
+    r.resume_guest(4, 4).unwrap();
+    assert_eq!(r.guest_cpu(4), Some(3));
+    FAKE.with_borrow(|f| assert_eq!(f.moves, [(2, 0b1010, 0), (4, 8, 3)]));
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn idle_cpu_hints_require_a_busy_supervisor_and_an_unconstrained_stopped_worker() {
+    #[track_caller]
+    fn stays(change: impl FnOnce(&mut Runtime)) {
+        let mut r = loaded_supervisor();
+        change(&mut r);
+        r.resume_guest(2, 2).unwrap();
+        assert!(FAKE.with_borrow(|f| f.moves.is_empty()));
+    }
+
+    stays(|r| r.note_supervisor_cpu(None));
+    stays(|r| r.note_supervisor_cpu(Some(64)));
+    stays(|r| r.online_cores = 0);
+    stays(|r| r.online_cores = 65);
+    stays(|r| r.clock_reader.native_offset = None);
+    stays(|r| r.managed[1].tgid = 2);
+    stays(|r| r.managed[1].personality = OsPersonality::FreeBsd);
+    stays(|r| r.managed[1].cpu_mask = 4);
+    stays(|r| r.managed[1].cpu_mask = 12);
+    stays(|r| r.note_guest_cpu(2, None));
+    stays(|r| r.note_guest_cpu(2, Some(3)));
+    stays(|r| r.fault_routes[1].set(FaultRoute::Local));
+    stays(|r| r.current_fault_pid = 1);
+    stays(|r| r.pause_guest(1));
+    stays(|r| r.managed[1].exited = true);
+    stays(|_| FAKE.with_borrow_mut(|f| f.ticks = 999_999));
+    stays(|_| FAKE.with_borrow_mut(|f| f.clock_error = true));
+    stays(|r| {
+        // No idle destination.
+        r.online_cores = 3;
+        r.managed[1].cpu_mask = 7;
+        r.note_guest_cpu(4, Some(1));
+        r.resume_guest(4, 4).unwrap();
+    });
+    stays(|r| {
+        // A repeated resume must never treat an active task as parked.
+        r.current_fault_pid = 1;
+        r.resume_guest(2, 2).unwrap();
+        r.current_fault_pid = 0;
+        FAKE.with_borrow_mut(|f| f.ticks += 2_000_000);
+    });
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn idle_hints_use_the_actual_cpu_sets_after_pending_joins_and_leaves() {
+    for leaving in [false, true] {
+        let mut r = loaded_supervisor();
+        r.note_guest_cpu(4, Some(1));
+        if leaving {
+            r.resume_guest(4, 4).unwrap();
+        }
+        FAKE.with_borrow_mut(|f| {
+            f.continuous_hz = Some(f.hz);
+            f.local_stamp = Some(1);
+        });
+        // Anchor the local clock and then defer a change on CPU 1.
+        r.thread_cpu_ns(3, 2_000_000, 1_000_000_000).unwrap();
+        FAKE.with_borrow_mut(|f| f.local_stamp = Some(101));
+        if leaving {
+            r.pause_guest(4);
+        } else {
+            r.resume_guest(4, 4).unwrap();
+        }
+        FAKE.with_borrow_mut(|f| {
+            f.ticks = 2_000_200;
+            f.local_stamp = Some(201);
+        });
+        r.resume_guest(2, 2).unwrap();
+        let expected = if leaving { 0b1010 } else { 0b1000 };
+        FAKE.with_borrow(|f| assert_eq!(f.moves, [(2, expected, 1)]));
+        assert_eq!(r.thread_cpu_ns(4, 2_000_300, 1_000_000_000), Some(if leaving { 100 } else { 200 }));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn the_highest_cpu_can_be_the_supervisor_or_an_idle_destination() {
+    let mut r = loaded_supervisor();
+    r.online_cores = 64;
+    r.managed[1].cpu_mask = Word::MAX;
+    r.resume_guest(2, 2).unwrap();
+    FAKE.with_borrow(|f| assert_eq!(f.moves, [(2, !0b101, 0)]));
+
+    let mut r = loaded_supervisor();
+    r.online_cores = 64;
+    r.note_supervisor_cpu(Some(63));
+    for pid in [1, 2] {
+        r.managed[pid - 1].cpu_mask = Word::MAX;
+        r.note_guest_cpu(pid, Some(63));
+    }
+    FAKE.with_borrow_mut(|f| f.ticks += 2_000_000);
+    r.resume_guest(2, 2).unwrap();
+    FAKE.with_borrow(|f| assert_eq!(f.moves, [(2, Word::MAX ^ (1 << 63) ^ 1, 0)]));
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn a_rejected_hint_cannot_break_a_wake_and_lost_replies_invalidate_placement() {
+    for err in [RequestError::Status(1), RequestError::Transport, RequestError::Protocol] {
+        let mut r = loaded_supervisor();
+        FAKE.with_borrow_mut(|f| f.move_error = Some(err));
+        r.resume_guest(2, 2).unwrap();
+        if matches!(err, RequestError::Status(_)) {
+            assert_eq!(r.guest_cpu(2), Some(2));
+            assert_eq!(r.managed[1].cpu_mask, 15);
+        } else {
+            assert_eq!(r.guest_cpu(2), None);
+            assert_eq!(r.managed[1].cpu_mask, 0);
+        }
+        FAKE.with_borrow(|f| assert_eq!(f.resumed, [2]));
+    }
+    let mut r = loaded_supervisor();
+    FAKE.with_borrow_mut(|f| f.resume_error = true);
+    assert!(r.resume_guest(2, 2).is_err());
+    assert_eq!(r.guest_cpu(2), Some(1));
+    assert_eq!(r.thread_cpu_ns(2, 3_000_000, 1_000_000_000), Some(0));
 }
 
 #[test]

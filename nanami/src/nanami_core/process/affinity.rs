@@ -83,6 +83,34 @@ impl ProcessManager {
         Some(next + Word::from(next >= first))
     }
 
+    /// A supervised wake can leave a busy local CPU once. The supervisor
+    /// supplies a snapshot of idle CPUs, never a new affinity constraint.
+    /// Alpha owns the shared-task policy and decides the destination.
+    pub(crate) fn balance_local_worker(
+        &mut self,
+        caller: Word,
+        pid: Word,
+        idle: Word,
+        configure: impl FnOnce(CapabilityDescriptor, Word) -> Result<(), CapabilityError>,
+    ) -> Result<(), CapabilityError> {
+        let all = self.online_cpu_mask();
+        let (local, task) = self.supervised_for_placement(caller, pid)?;
+        if local >= Word::BITS as Word || idle == 0 || idle & !all != 0 || idle & (1 << local) != 0 {
+            return Err(CapabilityError::InvalidArgument);
+        }
+        // Exclude fixed placement, partial guest sets, private forks and
+        // tasks temporarily local for a burst of system calls.
+        if SAME_CORE_DIAGNOSTIC || task.guest_cpus != all || task.affinity != local
+            || task.fork_placement != ForkPlacement::Worker
+        {
+            return Ok(());
+        }
+        let cpu = choose_cpu(idle, pid);
+        configure(task.pcb, cpu)?;
+        task.affinity = cpu;
+        Ok(())
+    }
+
     pub(crate) fn supervised_affinity(
         &mut self,
         caller: Word,

@@ -660,6 +660,25 @@ share of runnable time credited to each thread. A legacy zero detail
 keeps the placement unknown. Alter then shares one clock among those
 tasks and declines requests for a specific CPU number.
 
+A seal also identifies the supervisor CPU. On x86_64 with a calibrated
+TSC, Alter/Linux can suggest idle CPUs before resuming a parked worker
+on that CPU. Group leaders are excluded. Alter first settles deferred
+changes to the per-CPU clocks. The local clock must have a runnable
+peer and at least 1 ms since its last sample or membership change.
+The candidate CPUs have no runnable tasks in this supervisor's
+accounting. Other services can still be active there. Alter sends at
+most one hint per 100 ms, outside a guest fault and without a direct
+futex handoff.
+
+Alpha checks supervision and the task's original placement policy.
+Only a shared-VM worker with its full CPU set, currently assigned to
+the supervisor CPU, can acquire a new home. Temporarily co-located
+tasks and tasks with an attached local receiver stay put.
+The kernel must accept the move while the PCB is stopped. The guest
+CPU set and nice value stay unchanged. A lost reply invalidates the
+cached CPU and mask. The worker resumes even if the hint failed.
+An older Alpha leaves the supervisor CPU unknown and receives no hints.
+
 ### Temporary placement for synchronous Linux requests
 
 On x86_64 SMP, Alter can ask Alpha to move a supervised guest to the

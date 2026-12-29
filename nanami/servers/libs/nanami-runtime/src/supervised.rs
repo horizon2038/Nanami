@@ -19,8 +19,17 @@ pub fn seal(pid: Word) -> Result<Option<Word>, RequestError> {
 /// The CPU set is optional. A legacy reply leaves its discovery to
 /// the first affinity query. Never repeat the seal to fill this cache.
 pub fn seal_with_affinity(pid: Word) -> Result<(Word, Option<Word>), RequestError> {
+    seal_with_placement(pid).map(|(mask, placement)| (mask, placement.cpu))
+}
+
+pub fn seal_with_placement(pid: Word) -> Result<(Word, TaskPlacement), RequestError> {
     request(OS_REQUEST_PROCESS_SEAL_CAPABILITIES, [pid, 0, 0, 0], 2)
-        .map(|(mask, placement)| (mask, placement.cpu))
+}
+
+/// Return the CPU after the hint, even when Alpha kept the old placement.
+pub fn balance_local_worker(pid: Word, idle: Word) -> Result<Option<Word>, RequestError> {
+    request(OS_REQUEST_PROCESS_BALANCE_LOCAL_WORKER, [pid, idle, 0, 0], 5)
+        .map(|(_, placement)| placement.cpu)
 }
 
 pub fn prefer_supervisor(pid: Word) -> Result<Option<Word>, RequestError> {

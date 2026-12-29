@@ -302,10 +302,14 @@ pub const OS_REQUEST_PROCESS_BURST_PLACEMENT: Word = 0x1045;
 /// Supervised sealed task (arg0). Query with arg1=0, otherwise constrain
 /// the CPU set of the stopped task. The reply contains the effective mask.
 pub const OS_REQUEST_PROCESS_AFFINITY: Word = 0x1050;
+/// Hint for a parked worker on its supervisor's CPU. arg0 = task ID,
+/// arg1 = idle online CPUs excluding the supervisor. No CPU set change.
+pub const OS_REQUEST_PROCESS_BALANCE_LOCAL_WORKER: Word = 0x1052;
 
 /// detail1 of a successful seal, placement, affinity, fork or thread
 /// creation reply. Creating a thread can also move the parent off the
-/// supervisor CPU. Zero in either byte means no placement was reported.
+/// supervisor CPU. A seal reports the supervisor in source_cpu.
+/// Zero in either byte means no placement was reported.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TaskPlacement {
     pub cpu: Option<Word>,

@@ -2988,6 +2988,14 @@ with a hard limit of at least 65536. Require status zero and
 eventfd, UNIX sockets and pipes, grows a shared FD table while a thread is
 live, and uses a high FD after its peer lowers the shared soft limit.
 
+Build `poll-snapshot.c` with
+`cc -O2 tests/alter-linux/poll-snapshot.c -o poll-snapshot`. Run it in a
+fresh process with at least 385 free descriptors below FD_SETSIZE. Require
+status zero and `POLL-SNAPSHOT-PASS`. It tests poll, ppoll, select and
+pselect across the 64-entry inline snapshot and 256-entry wake filter
+boundaries. Every alias of the same timerfd must become readable. Reading
+one expiration through any alias must clear readiness for the whole set.
+
 On the default ext2 build require `SHARED-TEMPORARY-PASS` from the
 temporary-file fixture. It uses two independent opens, unlink, a partial last page, fork,
 read/write, msync and final unmap. A mapping made before unlink shares

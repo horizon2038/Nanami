@@ -32,6 +32,10 @@ pub fn renderer_activity(port: Word) -> Result<renderer::Activity, RequestError>
     let (counts, details) = request(port, venus::REQUEST, [venus::ACTIVITY, 0, 0, 0], 5)?;
     renderer::Activity::decode(counts, details).ok_or(RequestError::Protocol)
 }
+pub fn renderer_queue_frequency(port: Word) -> Result<renderer::QueueFrequency, RequestError> {
+    let (status, rates) = request(port, venus::REQUEST, [venus::QUEUE_FREQUENCY, 0, 0, 0], 5)?;
+    renderer::QueueFrequency::decode(status, rates).ok_or(RequestError::Protocol)
+}
 pub fn renderer_queue_stall(port: Word) -> Result<renderer::QueueStall, RequestError> {
     let (status, sleeps) = request(port, venus::REQUEST, [venus::QUEUE_STALL, 0, 0, 0], 5)?;
     renderer::QueueStall::decode(status, sleeps).ok_or(RequestError::Protocol)

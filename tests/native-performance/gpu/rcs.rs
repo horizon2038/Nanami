@@ -350,6 +350,9 @@ impl Render {
 
 impl Registers for Render {
     fn read(&self, offset: Word) -> u32 {
+        if matches!(offset, 0x145998 | 0xa01c | 0xa008) {
+            assert!(!self.broadwell);
+        }
         if self.port.len() == 8 * 4 {
             match (self.fault, offset) {
                 (Fault::Runtime(Incident::Moving), 0x2074) => {
@@ -543,6 +546,43 @@ fn only_a_switch_to_idle_can_retire_a_single_element_list() {
             "switch type {kind:#x}"
         );
         assert_eq!(hw.port.len(), 4);
+    }
+}
+
+#[test]
+fn render_frequency_sample_requires_good_caps_and_retirement() {
+    use nanami_uapi::gpu::{renderer::QueueFrequency, venus::QUEUE_FREQUENCY};
+    let counters = rcs::Counters::default();
+    let query = [QUEUE_FREQUENCY, 0, 0, 0];
+    let caps = 6 << 16 | 15 << 8 | 22;
+    assert_eq!(counters.query(query), None);
+    for (fault, cap, actual, request, valid) in [
+        (Fault::None, caps, 59 << 23 | 0x5a, 60 << 23, true),
+        (Fault::None, caps, 0, 60 << 23, false),
+        (Fault::None, caps, u32::MAX, 60 << 23, false),
+        (Fault::None, caps, 59 << 23, u32::MAX, false),
+        (Fault::None, 0, 59 << 23, 60 << 23, false),
+        (Fault::None, u32::MAX, 59 << 23, 60 << 23, false),
+        (Fault::None, 22 << 16 | 6, 59 << 23, 60 << 23, false),
+        (Fault::NoFence, caps, 59 << 23, 60 << 23, false),
+    ] {
+        let (mut hw, owner, topology) = Render::setup(fault);
+        let queue = rcs::prepare(&mut hw, 8192, 0, &topology, &owner).unwrap();
+        let registers = [(0x145998, cap), (0xa01c, actual), (0xa008, request)];
+        hw.hardware.0.borrow_mut().regs.extend(registers);
+        let res = rcs::with_device(&mut hw, queue, 0, rcs::Probe::Poll, 2 * PAGE, &counters, |_| Ok(()));
+        assert_eq!(res.is_ok(), fault == Fault::None);
+        for (addr, value) in registers {
+            assert_eq!(hw.read(addr), value);
+        }
+        hw.hardware.0.borrow_mut().regs.clear();
+        assert_eq!(counters.query([query[0], 0, 1, 0]), None);
+        let expected = valid.then_some(QueueFrequency {
+            samples: 1, last: 983, requested: 1000, minimum: 300, rated: 1100, peak: 983, mean: 983,
+        });
+        let result = counters.query(query);
+        assert_eq!(result, expected.map(QueueFrequency::encode));
+        assert_eq!(result.and_then(|(a, b)| QueueFrequency::decode(a, b)), expected);
     }
 }
 

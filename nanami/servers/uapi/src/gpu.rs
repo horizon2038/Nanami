@@ -186,6 +186,8 @@ pub mod venus {
     pub const BUFFER_MEMORY: Word = QUERY | 13;
     /// Optional evidence captured before attempting a queue reset.
     pub const QUEUE_STALL: Word = QUERY | 14;
+    /// Optional render clock samples in MHz. See renderer::QueueFrequency.
+    pub const QUEUE_FREQUENCY: Word = QUERY | 15;
     pub const RING: usize = 0;
     pub const REPLY: usize = 8;
     pub const RESOURCE: usize = 16;

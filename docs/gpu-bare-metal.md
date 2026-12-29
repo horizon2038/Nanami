@@ -187,6 +187,20 @@ Nanami に戻ったら、ほかの描画アプリを停止した状態で
 フェンスとアイドルの確認までの時間で、割り込み配送や CPU の待ち時間も含む。
 この表示のないビルドでも、完了件数と描画結果は検査できる。
 
+対応する Gen9 機では `GPU clock (MHz)` も確認する。最初の描画バッチの
+完了時と以後 32 件ごとに GPU の動作周波数を読み、起動時の描画検査を
+含めて最終値、平均、最高値、有効な標本数を表示する。`min` と `rated` は
+ハードウェアの公称範囲、`request` は最後に読んだソフトウェアの要求値
+（0 は指定なし）。再生前後で標本数が増えても平均と最高値が下限付近に
+留まる場合、GPU のクロック制御も調べる。完了時の標本から、描画中の
+平均周波数や電力制限の有無までは判定できない。読み出し専用で、
+問い合わせ時に GPU のレジスターにアクセスする必要はない。
+
+周波数の換算は Linux v6.12 の [i915 の処理](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/gt/intel_rps.c#L1053-L1084)、
+[GT のレジスター](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/gt/intel_gt_regs.h#L697-L722)、
+[能力値の位置](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/intel_mchbar_regs.h#L192)
+を参照。Broadwell ではこの計測を行わない。
+
 ### 転送速度を比較する
 
 転送検査を含むビルドで `nanami-gpu-check --local --transfer` を実行する。

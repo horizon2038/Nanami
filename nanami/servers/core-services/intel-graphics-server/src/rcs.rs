@@ -1,6 +1,8 @@
 //! Broadwell and Gen9 render command streamer. Only a trusted, in-process producer
 //! may follow the MI readback test on the private queue.
 extern crate alloc;
+#[path = "rcs/frequency.rs"]
+mod frequency;
 #[path = "rcs/recovery.rs"]
 mod recovery;
 use recovery::Recovery;
@@ -185,6 +187,7 @@ pub struct Counters {
     pub activity: Cell<Activity>,
     pub timing: Cell<QueueTiming>,
     stall: Cell<Option<QueueStall>>,
+    frequency: Cell<frequency::Sampler>,
     pub last_memory: Cell<Option<nanami_uapi::gpu::renderer::BufferMemory>>,
     pub memory_failure: Cell<Option<StartupFailure>>,
 }
@@ -198,6 +201,7 @@ impl Counters {
             [venus::ACTIVITY, 0, 0, 0] => Some(self.activity.get().encode()),
             [venus::QUEUE_TIMING, 0, 0, 0] => Some(self.timing.get().encode()),
             [venus::QUEUE_STALL, 0, 0, 0] => self.stall.get().map(QueueStall::encode),
+            [venus::QUEUE_FREQUENCY, 0, 0, 0] => self.frequency.get().snapshot().map(|s| s.encode()),
             _ => None,
         }
     }
@@ -314,6 +318,13 @@ impl<R: Registers> exec::Engine for RenderEngine<'_, '_, R> {
         }
         // A lost MSI fails the probe even when the fence and context
         // save permit unbinding. Never reset an already retired streamer.
+        // Sample the first completed batch and then one in 32. Keep
+        // MMIO outside the timed portion, before releasing forcewake.
+        if stats.completed % 32 == 0 {
+            let mut sample = self.counters.frequency.get();
+            sample.record(regs);
+            self.counters.frequency.set(sample);
+        }
         stats.completed = stats.completed.saturating_add(1);
         if delivery.is_err() {
             stats.fault = QueueFault::InterruptDelivery;
@@ -549,12 +560,14 @@ pub fn with_device<R: Registers, T>(
     counters.recovery.set(Recovery::Disabled);
     counters.timing.set(QueueTiming::default());
     counters.stall.set(None);
+    counters.frequency.set(frequency::Sampler::default());
     counters.memory_failure.set(None);
     counters.last_memory.set(None);
     if !matches!(mode, Probe::Poll) {
         counters.activity.set(Activity { interrupt_mode: true, fault: QueueFault::InterruptSetup, ..Activity::default() });
     }
     let mut message = mode.start(regs, queue.broadwell())?;
+    counters.frequency.set(frequency::Sampler::start(regs, queue.broadwell()));
     counters.activity.set(Activity { interrupt_mode: message.is_some(), ..Activity::default() });
     let result = {
         let engine = RenderEngine {

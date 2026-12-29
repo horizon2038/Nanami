@@ -154,6 +154,12 @@ pub fn write(text: &mut impl Write, port: Word, status: renderer::Status) {
                 }
             }
             if stats.completed != 0 {
+                if let Ok(clock) = gpu::renderer_queue_frequency(port) {
+                    let _ = writeln!(text, "  GPU clock (MHz) last={} mean={} peak={} samples={}",
+                                     clock.last, clock.mean, clock.peak, clock.samples);
+                    let _ = writeln!(text, "  GPU clock (MHz) min={} rated={} request={}",
+                                     clock.minimum, clock.rated, clock.requested);
+                }
                 if let Ok(timing) = gpu::renderer_queue_timing(port) {
                     if let Some(mean) = timing.total_ns.checked_div(timing.samples as u64) {
                         let _ = writeln!(text, "  Queue retirement {} ns mean, {} timed, {} needed sleep",

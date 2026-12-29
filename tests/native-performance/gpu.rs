@@ -985,6 +985,20 @@ fn queue_timing_is_optional_and_never_inferred_from_successful_posting() {
     assert!(text.contains("GPU batches completed 12 / submitted 13"));
     assert!(!text.contains("Queue retirement"));
     assert!(!text.contains("Render buffers"));
+    assert!(!text.contains("GPU clock"));
+    use gpu::renderer::QueueFrequency;
+    let clock = QueueFrequency {
+        samples: 10, last: 333, requested: 0, minimum: 300, rated: 1100, peak: 950, mean: 589,
+    };
+    let (sample, rates) = clock.encode();
+    assert_eq!(QueueFrequency::decode(sample, rates), Some(clock));
+    for (s, r) in [
+        (sample & !0xffff_ffff, rates), (sample & !0xffff_ffff | 1, rates), (10, rates),
+        (sample, rates | 0xffff), (sample, rates | 0xffff << 48), (sample, rates & !(0xffff << 32)),
+    ] {
+        assert_eq!(QueueFrequency::decode(s, r), None);
+    }
+    mock::FAKE.with_borrow_mut(|f| f.diagnostics.insert(venus::QUEUE_FREQUENCY, (sample, rates)));
     use gpu::renderer::BufferMemory;
     let memory = BufferMemory { live: 12, peak: 701, reserved: 720, budget: 32768 };
     let (usage, capacity) = memory.encode();
@@ -1004,6 +1018,8 @@ fn queue_timing_is_optional_and_never_inferred_from_successful_posting() {
     renderer_info::write(&mut text, 20, status);
     assert!(text.contains("Queue retirement 500000000 ns mean, 10 timed, 3 needed sleep"));
     assert!(text.contains("Total measured queue time 5000000000 ns"));
+    assert!(text.contains("GPU clock (MHz) last=333 mean=589 peak=950 samples=10"));
+    assert!(text.contains("GPU clock (MHz) min=300 rated=1100 request=0"));
     assert!(text.contains("Render buffers (KiB) live=48 peak=2804 reserved=2880 budget=131072"));
 }
 

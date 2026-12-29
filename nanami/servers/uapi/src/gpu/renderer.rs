@@ -170,6 +170,49 @@ impl QueueStall {
     }
 }
 
+/// Device-wide clock readings at queue retirement in MHz. The requested
+/// rate is the last sampled software request (zero if unset). The rated
+/// maximum is a hardware capability, not a limit on individual readings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QueueFrequency {
+    pub samples: u32,
+    pub last: u16,
+    pub requested: u16,
+    pub minimum: u16,
+    pub rated: u16,
+    pub peak: u16,
+    pub mean: u16,
+}
+
+impl QueueFrequency {
+    pub fn encode(self) -> (usize, usize) {
+        (
+            self.samples as usize | (self.last as usize) << 32 | (self.requested as usize) << 48,
+            self.minimum as usize | (self.rated as usize) << 16
+                | (self.peak as usize) << 32 | (self.mean as usize) << 48,
+        )
+    }
+
+    pub fn decode(status: usize, rates: usize) -> Option<Self> {
+        let value = Self {
+            samples: status as u32,
+            last: (status >> 32) as u16,
+            requested: (status >> 48) as u16,
+            minimum: rates as u16,
+            rated: (rates >> 16) as u16,
+            peak: (rates >> 32) as u16,
+            mean: (rates >> 48) as u16,
+        };
+        if value.samples == 0 || value.minimum == 0 || value.minimum > value.rated
+            || value.last == 0 || value.last > value.peak || value.mean == 0 || value.mean > value.peak
+            || (value.samples == 1 && (value.mean != value.peak || value.last != value.peak))
+        {
+            return None;
+        }
+        Some(value)
+    }
+}
+
 /// Lifetime totals for successfully timed retirements. A delayed job
 /// needed a timer sleep while waiting for the context, fence or idle.
 /// This includes CPU scheduling and interrupt delivery, not just GPU work.

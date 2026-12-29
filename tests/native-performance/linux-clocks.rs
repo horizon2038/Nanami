@@ -1213,6 +1213,57 @@ fn nanosleep_uses_backend_units_and_never_wakes_before_deadline() {
 }
 
 #[test]
+fn translated_alarm_can_cover_a_later_wait_after_the_first_wait_is_removed() {
+    let mut r = runtime(1_000_000_000);
+    r.clock_reader.native_offset = Some(100);
+    r.audio.deadline = Some(1_000_000);
+    assert_eq!(sleep(&mut r, 1, 5_000_000), EmulationAction::Park);
+    r.audio.deadline = None;
+    arm_clock_timer(&mut r).unwrap();
+    assert_eq!(r.clock_deadline, Some(1_000_000));
+    FAKE.with_borrow(|f| assert_eq!(f.alarms, [Some(1_000_100)]));
+
+    r.clock_reader.native_offset = Some(115);
+    notify(&mut r, 1_000_000);
+    assert!(r.managed[0].sleep_waiting);
+    assert_eq!(r.clock_deadline, Some(5_000_000));
+    notify(&mut r, 5_000_000);
+    FAKE.with_borrow(|f| {
+        assert_eq!(f.alarms, [Some(1_000_100), Some(5_000_115)]);
+        assert_eq!(f.resumed, [1]);
+    });
+}
+
+#[test]
+fn translated_alarm_retention_still_advances_cancels_and_rechecks_the_clock() {
+    let mut r = runtime(1_000_000_000);
+    r.clock_reader.native_offset = Some(10);
+    for (end, armed) in [(500, 500), (600, 500), (400, 400)] {
+        r.audio.deadline = Some(end);
+        arm_clock_timer(&mut r).unwrap();
+        assert_eq!(r.clock_deadline, Some(armed));
+    }
+    // The cached guest time is stale. The local clock has reached the alarm.
+    FAKE.with_borrow_mut(|f| f.ticks = 400);
+    r.audio.deadline = Some(800);
+    arm_clock_timer(&mut r).unwrap();
+    assert_eq!(r.clock_deadline, Some(800));
+
+    FAKE.with_borrow_mut(|f| {
+        f.clock_error = true;
+        f.alarm_error = true;
+    });
+    r.audio.deadline = Some(900);
+    assert_eq!(arm_clock_timer(&mut r), Err(EIO));
+    assert_eq!(r.clock_deadline, Some(800));
+    FAKE.with_borrow_mut(|f| f.alarm_error = false);
+    r.audio.deadline = None;
+    arm_clock_timer(&mut r).unwrap();
+    assert_eq!(r.clock_deadline, None);
+    FAKE.with_borrow(|f| assert_eq!(f.alarms, [Some(510), Some(410), Some(810), None]));
+}
+
+#[test]
 fn translated_alarm_rearms_early_notification_and_expires_at_guest_deadline() {
     let mut runtime = runtime(1_000_000_000);
     runtime.clock_reader.native_offset = Some(100);

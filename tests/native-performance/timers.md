@@ -54,9 +54,15 @@ of this optional operation selects the absolute API for this provider.
 Transport errors propagate without repeating the set. An older timer
 still gets a fresh absolute deadline in its own timebase.
 
-Alter/Linux samples the clock for `clock_gettime`, uses absolute deadlines for
-`nanosleep`, and arms only the earliest sleeper or mapped-framebuffer presentation
-deadline. Reading the clock alone no longer starts a permanent 10 ms interval.
+When a wake removes the earliest wait, Alter can keep the existing
+one-shot for a later deadline if a fresh local TSC sample confirms the
+alarm is still in the future. Its notification checks guest time and
+rearms the remaining waits. An earlier deadline still replaces the
+alarm immediately, and removing the last deadline cancels it. This
+also applies when another thread interrupts a timed poll.
+
+Alter/Linux samples the clock for `clock_gettime` and uses absolute deadlines for
+`nanosleep`. Reading the clock alone no longer starts a permanent 10 ms interval.
 Framebuffer presentation retains its 60 Hz phase, independent of clock queries.
 Guest register-return handling is unchanged.
 

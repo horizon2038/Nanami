@@ -53,6 +53,17 @@ pub(super) fn arm_clock_timer(runtime: &mut Runtime) -> Result<(), i32> {
         .chain(runtime.poll_objects.render_release_deadline)
         .chain(super::futex::next_deadline(runtime))
         .min();
+    // A wake can remove the earliest timed wait. Keep the outstanding
+    // one-shot if it still covers the next deadline. The notification
+    // handler checks guest time and re-arms all remaining work. Sample
+    // only the local clock here, since the last syscall's time can be stale.
+    if let (Some(armed), Some(next)) = (runtime.clock_deadline, deadline) {
+        if armed < next && runtime.clock_reader.uses_tsc()
+            && runtime.clock_reader.sample(runtime.timer_port).is_ok_and(|(now, _)| now < armed)
+        {
+            return Ok(());
+        }
+    }
     if runtime.clock_deadline != deadline {
         runtime
             .clock_reader

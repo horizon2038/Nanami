@@ -15,11 +15,24 @@ impl Alpha {
     pub(super) fn handle_mapping_share_pages_request(
         &mut self, request: OsRequestEvent,
     ) -> Result<(Word, Word), CapabilityError> {
+        self.share_page_list(request, false)
+    }
+
+    pub(super) fn handle_mapping_share_rw_pages_request(
+        &mut self, request: OsRequestEvent,
+    ) -> Result<(Word, Word), CapabilityError> {
+        self.share_page_list(request, true)
+    }
+
+    fn share_page_list(
+        &mut self, request: OsRequestEvent, rw_only: bool,
+    ) -> Result<(Word, Word), CapabilityError> {
         use nanami_uapi::os::{OS_MAPPING_SHARE_PAGES_MAGIC, OS_MAPPING_SHARE_PAGES_MAX,
-            OS_MAPPING_SHARE_PAGES_VERSION};
+            OS_MAPPING_SHARE_PAGES_VERSION, OS_MAPPING_SHARE_RW_PAGES_MAGIC};
         if request.identifier == 0 { return Err(CapabilityError::PermissionDenied); }
         if request.arg0 == 0 && request.arg1 == 0 && request.arg2 == 0 && request.arg3 == 0 {
-            return Ok((OS_MAPPING_SHARE_PAGES_MAGIC, OS_MAPPING_SHARE_PAGES_VERSION));
+            let magic = if rw_only { OS_MAPPING_SHARE_RW_PAGES_MAGIC } else { OS_MAPPING_SHARE_PAGES_MAGIC };
+            return Ok((magic, OS_MAPPING_SHARE_PAGES_VERSION));
         }
         if request.arg0 == 0 || request.arg0 == request.identifier || request.arg1 == 0
             || request.arg2 == 0 || request.arg2 > OS_MAPPING_SHARE_PAGES_MAX
@@ -45,7 +58,7 @@ impl Alpha {
         for (index, &source) in sources.iter().enumerate() {
             let single = OsRequestEvent { arg1: source, arg2: PAGE_SIZE,
                 arg3: request.arg3 + index * PAGE_SIZE, ..request };
-            if let Err(error) = self.handle_mapping_share_request(single) {
+            if let Err(error) = self.map_ram_extent(single, None, rw_only) {
                 return Ok((index, response_from_status_result(Err(error)).0));
             }
         }
@@ -279,7 +292,7 @@ impl Alpha {
         &mut self,
         request: OsRequestEvent,
     ) -> Result<(usize, usize), CapabilityError> {
-        self.share_ram_extent(request, None, false)
+        self.map_ram_extent(request, None, false)
     }
 
     /// A private DMA run is validated by the owner request handler. A
@@ -287,6 +300,14 @@ impl Alpha {
     pub(super) fn share_ram_extent(&mut self, request: OsRequestEvent,
         dma: Option<ProcessPhysicalAllocation>, supervised: bool)
         -> Result<(Word, Word), CapabilityError> {
+        self.map_ram_extent(request, dma.map(|allocation| (allocation, supervised)), false)
+    }
+
+    fn map_ram_extent(&mut self, request: OsRequestEvent,
+        lease: Option<(ProcessPhysicalAllocation, bool)>, rw_only: bool)
+        -> Result<(Word, Word), CapabilityError> {
+        let supervised = lease.is_some_and(|(_, supervised)| supervised);
+        let dma = lease.map(|(allocation, _)| allocation);
         let pid = request.identifier;
         let peer_pid = request.arg0;
         let source_va = request.arg1;
@@ -313,7 +334,7 @@ impl Alpha {
         let allocation = match dma.or_else(|| self.processes
             .find_active_physical_allocation_reference(pid, source_va, pages)) {
             Some(physical) => physical,
-            None if pages == 1 && request.arg3 != 0 && request.arg2 == PAGE_SIZE
+            None if !rw_only && pages == 1 && request.arg3 != 0 && request.arg2 == PAGE_SIZE
                 && self.processes.vm_space(pid).is_some_and(|vm| vm.device_page(source_va).is_some()) =>
                 return self.share_render_device_page(request),
             None => return Err(CapabilityError::PermissionDenied),
@@ -376,7 +397,9 @@ impl Alpha {
                 return Err(CapabilityError::IllegalOperation);
             }
         }
-        let attributes = nun::capability_call::address_space::Attribute::from_bits(if loan { 3 } else { 7 })
+        // Restrict ordinary RAM without turning its reservation into a DMA loan.
+        let rights = if loan || rw_only { 3 } else { 7 };
+        let attributes = nun::capability_call::address_space::Attribute::from_bits(rights)
             .ok_or(CapabilityError::InvalidArgument)?;
         let mut peer = if request.arg3 == 0 {
             self.reserve_shared_mapping(peer_pid, pages, false)?
@@ -474,7 +497,7 @@ impl Alpha {
                     vm.mark_mapping_uncertain(va);
                     return Err(error);
                 }
-                if loan { vm.set_permissions(va, 3); }
+                if rights != 7 { vm.set_permissions(va, rights); }
             }
             Ok(())
         })();

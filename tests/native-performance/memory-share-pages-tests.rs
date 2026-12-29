@@ -91,6 +91,7 @@ fn share_pages_do_not_expand_partial_source_or_supervision_authority() {
         entry.next_frame_slot, entry.user_heap_next_va, entry.user_heap_limit_va).unwrap();
     let req = request(&mut alpha, &sources);
     assert_eq!(alpha.handle_mapping_share_pages_request(req), Ok((0, OS_RESPONSE_PERMISSION_DENIED)));
+    assert_eq!(alpha.handle_mapping_share_rw_pages_request(req), Ok((0, OS_RESPONSE_PERMISSION_DENIED)));
     finish(&mut alpha, &sources, 0);
 
     let mut alpha = super::alpha();
@@ -141,4 +142,58 @@ fn share_pages_failed_rollback_retains_the_failing_owner_but_never_touches_suffi
     assert!(alpha.processes.shared_memory_reservation(2, DEST + 2 * PAGE_SIZE, 1).is_none());
     machine(|m| { m.fail_at = None; m.fail_unmap = false; });
     finish(&mut alpha, &sources, 2);
+}
+
+#[test]
+fn read_write_page_batches_install_final_rights_and_keep_the_same_frames() {
+    let (mut alpha, sources) = setup(OS_MAPPING_SHARE_PAGES_MAX);
+    let query = OsRequestEvent { identifier: 1, arg0: 0, arg1: 0, arg2: 0, arg3: 0 };
+    assert_eq!(alpha.handle_mapping_share_rw_pages_request(query),
+        Ok((OS_MAPPING_SHARE_RW_PAGES_MAGIC, OS_MAPPING_SHARE_PAGES_VERSION)));
+    assert_eq!(alpha.descriptor_reads, 0);
+    let req = request(&mut alpha, &sources);
+    let space = alpha.processes.memory_entry(2).unwrap().address_space;
+    assert_eq!(alpha.handle_mapping_share_rw_pages_request(req), Ok((sources.len(), 0)));
+    let vm = alpha.processes.vm_space(2).unwrap();
+    for (i, &source) in sources.iter().enumerate() {
+        let target = DEST + i * PAGE_SIZE;
+        assert_eq!(vm.find_frame(target), alpha.processes.vm_space(1).unwrap().find_frame(source));
+        assert_eq!(vm.permissions(target), 3);
+        machine(|m| assert_eq!(m.permissions.get(&(space, target)), Some(&3)));
+    }
+    finish(&mut alpha, &sources, OS_MAPPING_SHARE_PAGES_MAX);
+}
+
+#[test]
+fn read_write_page_batches_validate_sources_and_report_failures_without_replay() {
+    let (mut alpha, sources) = setup(3);
+    let req = request(&mut alpha, &[sources[0], sources[1], 3]);
+    assert_eq!(alpha.handle_mapping_share_rw_pages_request(req), Err(CapabilityError::InvalidArgument));
+    assert!(alpha.processes.shared_memory_reservation(2, DEST, 1).is_none());
+    let req = request(&mut alpha, &sources);
+    machine(|m| m.fail_at = Some(m.operation + 2));
+    assert_eq!(alpha.handle_mapping_share_rw_pages_request(req), Ok((1, OS_RESPONSE_ILLEGAL_OPERATION)));
+    machine(|m| m.fail_at = None);
+    assert_eq!(alpha.processes.vm_space(2).unwrap().permissions(DEST), 3);
+    assert!(alpha.processes.shared_memory_reservation(2, DEST + 2 * PAGE_SIZE, 1).is_none());
+    finish(&mut alpha, &sources, 1);
+}
+
+#[test]
+fn read_write_page_batches_reject_immutable_sources_and_device_views() {
+    use crate::nanami_core::vm_space::DevicePage;
+    let (mut alpha, sources) = setup(1);
+    let (immutable, _) = alpha.handle_memory_source_request(
+        owned_request(PAGE_SIZE, sources[0], PAGE_SIZE)).unwrap();
+    let device = 0x20000;
+    let page = DevicePage { frame: 77, canonical: 99, cache: 0, maximum: 1, view: true };
+    alpha.processes.vm_space_mut(1).unwrap().record_device_page(device, page).unwrap();
+    for va in [immutable, device] {
+        let req = request(&mut alpha, &[va]);
+        assert_eq!(alpha.handle_mapping_share_rw_pages_request(req), Ok((0, OS_RESPONSE_PERMISSION_DENIED)));
+        assert!(alpha.processes.shared_memory_reservation(2, DEST, 1).is_none());
+        assert!(alpha.processes.vm_space(2).unwrap().find_frame(DEST).is_none());
+    }
+    release(&mut alpha, 1, immutable, 1).unwrap();
+    finish(&mut alpha, &sources, 0);
 }

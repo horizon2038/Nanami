@@ -13,7 +13,7 @@ thread_local! { static FAKE: RefCell<Fake> = RefCell::new(Fake::default()); }
 fn call_os_port(code: Word, pid: Word, pointer: Word, count: Word, target: Word, length: u8)
     -> Result<(Word, Word, Word), RequestError> {
     assert_eq!(length, 5);
-    assert_eq!(code, OS_REQUEST_MAPPING_SHARE_PAGES);
+    assert!(matches!(code, OS_REQUEST_MAPPING_SHARE_PAGES | OS_REQUEST_MAPPING_SHARE_RW_PAGES));
     FAKE.with_borrow_mut(|fake| {
         fake.calls.push([code, pid, pointer, count, target]);
         if pid == 0 {
@@ -95,5 +95,35 @@ fn vector_preserves_failure_prefix_without_replaying_and_rejects_bad_replies() {
             Err(error)
         } else { Ok((OS_RESPONSE_FATAL, 0, 0)) }));
         assert_eq!(production::request_mapping_share_pages(7, &[0x8000; 3], 0x400000), Err(error));
+    }
+}
+
+#[test]
+fn read_write_pages_require_explicit_support_and_check_each_reply() {
+    for (reply, result) in [
+        (Ok((0, OS_MAPPING_SHARE_RW_PAGES_MAGIC, OS_MAPPING_SHARE_PAGES_VERSION)), Ok(true)),
+        (Ok((OS_RESPONSE_INVALID_ARGUMENT, 0, 0)), Ok(false)),
+        (Ok((0, OS_MAPPING_SHARE_PAGES_MAGIC, OS_MAPPING_SHARE_PAGES_VERSION)), Err(RequestError::Protocol)),
+        (Err(RequestError::Transport), Err(RequestError::Transport)),
+    ] {
+        reset();
+        FAKE.with_borrow_mut(|f| f.reply = Some(reply));
+        assert_eq!(production::request_mapping_share_rw_pages_supported(), result);
+        FAKE.with_borrow(|f| assert_eq!(f.calls, [[OS_REQUEST_MAPPING_SHARE_RW_PAGES, 0, 0, 0, 0]]));
+    }
+    let pages = [0x1000, 0x3000];
+    for (reply, expected) in [
+        (Ok((0, 2, 0)), Ok((2, 0))),
+        (Ok((0, 1, OS_RESPONSE_FATAL)), Ok((1, OS_RESPONSE_FATAL))),
+        (Ok((0, 1, 0)), Err(RequestError::Protocol)),
+        (Err(RequestError::Transport), Err(RequestError::Transport)),
+    ] {
+        reset();
+        FAKE.with_borrow_mut(|f| f.reply = Some(reply));
+        assert_eq!(production::request_mapping_share_rw_pages(7, &pages, 0x400000), expected);
+        FAKE.with_borrow(|f| {
+            assert_eq!(f.calls, [[OS_REQUEST_MAPPING_SHARE_RW_PAGES, 7, pages.as_ptr() as Word, 2, 0x400000]]);
+            assert_eq!(f.sources, pages);
+        });
     }
 }

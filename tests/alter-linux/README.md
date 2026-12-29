@@ -853,6 +853,26 @@ cc -O2 -Wall -Wextra -Werror -std=gnu11 -pthread -static -fno-pie \
   tests/alter-linux/timer-load.c -o out/timer-load
 ```
 
+Use `timer-placement.c` to check a different kind of load. It pins a
+compute-bound thread to the waiting thread's initial CPU. The waiter
+first runs with a single allowed CPU, then repeats with its inherited
+CPU set. Both it and the peer check their CPU placement. The waiter
+also checks that its allowed set survived all three kinds of wait.
+
+```sh
+cc -O2 -Wall -Wextra -Werror -std=gnu11 -pthread -static -fno-pie \
+  tests/alter-linux/timer-placement.c -o out/timer-placement
+```
+
+Run on one and four vCPUs. Each trial alternates 1.6 ms sleeps, one-shot
+timerfd polls and private futex timeouts for up to 96 rounds. The peer
+stops after 850 ms or when the waiter finishes. `n` counts waits started
+under load. `late-us` gives the median, 95th percentile and maximum excess
+time in microseconds. `moves` counts observed CPU changes between samples.
+A fixed waiter must stay on its initial CPU. No migration or latency
+threshold is required for an unrestricted waiter. Look for
+`TIMER-PLACEMENT-PASS` at the end.
+
 `posix-timers.c` links against the guest's unmodified glibc. It repeatedly
 arms/disarms a `SIGEV_THREAD` timer and checks real callback threads, then
 checks `SIGEV_SIGNAL`, full-width `sigval`, `SI_TIMER`, periodic overruns,

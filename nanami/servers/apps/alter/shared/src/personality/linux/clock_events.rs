@@ -3,6 +3,48 @@ use super::{
     LinuxSyscallContext, Runtime, Word, ALTER_FB_PRESENT_HZ,
 };
 
+// Wait slots are hints. Cancellation, exec or slot reuse may leave a
+// sleeper bit set. Always consult the current row, even on a timer IRQ.
+fn task_deadline(runtime: &mut Runtime) -> Option<Word> {
+    let mut next = None;
+    let mut include = |end: Word| next = Some(end.min(next.unwrap_or(end)));
+    let mut cursor = 0;
+    while let Some(index) = runtime.sleepers.next(cursor, runtime.managed.len()) {
+        cursor = index + 1;
+        let task = &runtime.managed[index];
+        if task.pid == 0 || !task.sleep_waiting {
+            runtime.sleepers.remove(index);
+        } else if !task.signal_stopped() {
+            include(task.sleep_deadline);
+        }
+    }
+    // Walk all parked descriptors, including indefinite waits. A PTY can
+    // acquire an inter-byte deadline after the original park.
+    cursor = 0;
+    while let Some(index) = runtime.readiness_waiters.next(cursor, runtime.managed.len()) {
+        cursor = index + 1;
+        let task = &runtime.managed[index];
+        if task.pid == 0 || task.exited { continue; }
+        if let Some(end) = task.readiness_wait.as_ref().and_then(|wait| wait.deadline) {
+            if !task.signal_stopped() { include(end); }
+        }
+    }
+    // Process timers are shared across threads and run while stopped.
+    // Do not key them to a particular thread, which may already be gone.
+    if runtime.process_timers {
+        runtime.process_timers = false;
+        for task in &runtime.managed {
+            if task.pid == 0 || task.exited { continue; }
+            if let Some(state) = task.signals() {
+                let (end, armed) = state.timer_status();
+                runtime.process_timers |= armed;
+                if let Some(end) = end { include(end); }
+            }
+        }
+    }
+    next
+}
+
 pub(super) fn arm_clock_timer(runtime: &mut Runtime) -> Result<(), i32> {
     if runtime
         .graphics
@@ -20,30 +62,7 @@ pub(super) fn arm_clock_timer(runtime: &mut Runtime) -> Result<(), i32> {
     let file_io_deadline = runtime.queued_file_io.deadline;
     #[cfg(not(target_os = "none"))]
     let file_io_deadline = None;
-    let deadline = runtime
-        .managed
-        .iter()
-        .filter_map(|process| {
-            if process.pid == 0 { return None; }
-            let sleep = process.sleep_waiting.then_some(process.sleep_deadline);
-            let readiness = if process.exited { None } else {
-                process.readiness_wait.as_ref().and_then(|wait| wait.deadline)
-            };
-            let deadline = match (sleep, readiness) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (Some(deadline), None) | (None, Some(deadline)) => Some(deadline),
-                (None, None) => None,
-            };
-            // The current row already owns the stopped state; do not resolve
-            // its PID again while walking the task array.
-            let wait = deadline.filter(|_| !process.signal_stopped());
-            // Visit each task once for all its alarms. A stopped task's
-            // interval and POSIX timers can still generate signals.
-            let timer = if process.exited { None } else {
-                process.signals().and_then(|state| state.timer_deadline())
-            };
-            wait.into_iter().chain(timer).min()
-        })
+    let deadline = task_deadline(runtime).into_iter()
         .chain(runtime.framebuffer_deadline)
         .chain(runtime.audio.deadline)
         .chain(runtime.deferred_mmap.deadline)
@@ -116,16 +135,18 @@ pub fn handle_timer_notification(runtime: &mut Runtime, identifier: Word) {
     if runtime.audio.deadline.is_some_and(|end| end <= runtime.monotonic_ticks) {
         runtime.audio.deadline = None;
     }
-    super::signal_timers::expire(runtime);
+    if runtime.process_timers { super::signal_timers::expire(runtime); }
     super::deferred_mmap::watchdog(runtime);
     #[cfg(target_os = "none")]
     super::queued_io::watchdog(runtime);
-    super::posix_timers::expire(runtime);
+    if runtime.process_timers { super::posix_timers::expire(runtime); }
     super::virtgpu::driver::poll_timelines(runtime);
     let drm_ready = runtime.poll_objects.expire_timers(runtime.monotonic_ticks);
     super::futex::pump_deadlines(runtime);
     super::signals_runtime::pump(runtime, 0);
-    for index in 0..runtime.managed.len() {
+    let mut cursor = 0;
+    while let Some(index) = runtime.sleepers.next(cursor, runtime.managed.len()) {
+        cursor = index + 1;
         let process = &runtime.managed[index];
         if process.pid == 0
             || !process.sleep_waiting
@@ -140,6 +161,7 @@ pub fn handle_timer_notification(runtime: &mut Runtime, identifier: Word) {
             process.sleep_context,
             process.personality,
         );
+        runtime.sleepers.remove(index);
         runtime.managed[index].sleep_waiting = false;
         runtime.managed[index].sleep_deadline = 0;
         runtime.managed[index].sleep_context = LinuxSyscallContext::EMPTY;

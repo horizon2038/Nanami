@@ -185,20 +185,30 @@ fn sleep_action(
         Ok(None) => return EmulationAction::Return(0),
         Err(errno) => return EmulationAction::Return(-(errno as isize)),
     };
-    let Some(process) = runtime.managed_process_mut(pid) else {
-        return EmulationAction::Return(-(ESRCH as isize));
-    };
+    match park_sleep(runtime, pid, context, deadline) {
+        Ok(()) => EmulationAction::Park,
+        Err(errno) => EmulationAction::Return(-(errno as isize)),
+    }
+}
+
+pub(super) fn park_sleep(
+    runtime: &mut Runtime, pid: Word, context: LinuxSyscallContext, deadline: Word,
+) -> Result<(), i32> {
+    let index = runtime.managed_slot(pid).ok_or(ESRCH)?;
+    let process = &mut runtime.managed[index];
     process.sleep_waiting = true;
     process.sleep_deadline = deadline;
     process.sleep_context = context;
+    runtime.sleepers.insert(index);
     if let Err(errno) = arm_clock_timer(runtime) {
-        let process = runtime.managed_process_mut(pid).unwrap();
+        let process = &mut runtime.managed[index];
         process.sleep_waiting = false;
         process.sleep_deadline = 0;
         process.sleep_context = LinuxSyscallContext::EMPTY;
-        return EmulationAction::Return(-(errno as isize));
+        runtime.sleepers.remove(index);
+        return Err(errno);
     }
-    EmulationAction::Park
+    Ok(())
 }
 
 pub(super) fn sleep_deadline(

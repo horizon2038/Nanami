@@ -72,7 +72,7 @@ struct Process {
 }
 impl Process {
     fn signals(&self) -> Option<&Self> { self.timer.map(|_| self) }
-    fn timer_deadline(&self) -> Option<Word> { self.timer }
+    fn timer_status(&self) -> (Option<Word>, bool) { (self.timer, self.timer.is_some()) }
     fn signal_stopped(&self) -> bool {
         self.stopped
     }
@@ -144,8 +144,14 @@ struct Graphics {
     guest_framebuffer: Word,
     honoka_polls_framebuffer: bool,
 }
+#[path = "../../nanami/servers/apps/alter/shared/src/common/state/wait_slots.rs"]
+mod wait_slots;
+
 #[derive(Default)]
 struct Runtime {
+    sleepers: wait_slots::WaitSlots,
+    readiness_waiters: wait_slots::WaitSlots,
+    process_timers: bool,
     cpu_accounting: cpu_time::Accounting,
     audio: deferred_mmap::Controller,
     deferred_mmap: deferred_mmap::Controller,
@@ -1082,6 +1088,9 @@ fn unavailable_and_tai_clocks_fail_without_timer_ipc() {
 #[test]
 fn clock_deadlines_exclude_stopped_sleep_and_readiness_waiters() {
     let mut r = runtime(1000);
+    r.sleepers.insert(0);
+    r.sleepers.insert(2);
+    r.readiness_waiters.insert(1);
     r.managed[0].sleep_waiting = true;
     r.managed[0].sleep_deadline = 40;
     r.managed[1].readiness_wait = Some(ReadinessWait { deadline: Some(30) });
@@ -1099,12 +1108,14 @@ fn clock_deadlines_exclude_stopped_sleep_and_readiness_waiters() {
 }
 
 #[test]
-fn fused_managed_deadline_pass_preserves_old_minimum_and_alarm_deduplication() {
+fn indexed_task_deadlines_match_full_scan_and_preserve_alarm_deduplication() {
     let mut idle = runtime(1000);
     STOPPED_QUERIES.with(|count| count.set(0));
     arm_clock_timer(&mut idle).unwrap();
     let idle_queries = STOPPED_QUERIES.with(|count| count.get());
     let mut dual = runtime(1000);
+    dual.sleepers.insert(0);
+    for index in [0, 1, 3] { dual.readiness_waiters.insert(index); }
     dual.managed[0].sleep_waiting = true;
     dual.managed[0].sleep_deadline = 50;
     dual.managed[0].readiness_wait = Some(ReadinessWait { deadline: Some(40) });
@@ -1129,6 +1140,9 @@ fn fused_managed_deadline_pass_preserves_old_minimum_and_alarm_deduplication() {
             process.stopped = shape & 8 != 0;
             process.timer = (shape & 64 != 0).then_some((shape as usize >> 16) % 101);
             process.sleep_deadline = ((random >> 8) % 101) as usize;
+            if process.sleep_waiting { r.sleepers.insert(index); }
+            if (shape >> 4) & 3 != 0 { r.readiness_waiters.insert(index); }
+            r.process_timers |= process.timer.is_some();
             process.readiness_wait = match (shape >> 4) & 3 {
                 0 => None,
                 1 => Some(ReadinessWait { deadline: None }),
@@ -1152,6 +1166,32 @@ fn fused_managed_deadline_pass_preserves_old_minimum_and_alarm_deduplication() {
 }
 
 #[test]
+fn task_clock_rechecks_cancelled_slots_pty_updates_and_stopped_timers() {
+    let mut r = runtime(1000);
+    assert_eq!(sleep(&mut r, 1, 2_000_000), EmulationAction::Park);
+    assert_eq!(r.sleepers.next(0, 4), Some(0));
+    r.managed[0].sleep_waiting = false;
+    r.managed[0].pid = 9;
+    r.managed[1].readiness_wait = Some(ReadinessWait { deadline: None });
+    r.readiness_waiters.insert(1);
+    r.process_timers = true;
+    r.managed[2].stopped = true;
+    r.managed[2].timer = Some(15);
+    arm_clock_timer(&mut r).unwrap();
+    assert_eq!(r.clock_deadline, Some(15));
+    assert_eq!(r.sleepers.next(0, 4), None);
+    assert!(r.process_timers);
+    r.managed[1].readiness_wait.as_mut().unwrap().deadline = Some(7);
+    arm_clock_timer(&mut r).unwrap();
+    assert_eq!(r.clock_deadline, Some(7));
+    r.managed[2].exited = true;
+    r.managed[1].readiness_wait = None;
+    arm_clock_timer(&mut r).unwrap();
+    assert_eq!(r.clock_deadline, None);
+    assert!(!r.process_timers);
+}
+
+#[test]
 fn timer_does_not_complete_a_stopped_sleep_until_continue() {
     let mut r = runtime(1000);
     assert_eq!(sleep(&mut r, 1, 1_000_000), EmulationAction::Park);
@@ -1168,6 +1208,8 @@ fn timer_does_not_complete_a_stopped_sleep_until_continue() {
 #[test]
 fn poll_sleep_and_framebuffer_share_the_earliest_deadline() {
     let mut runtime = runtime(1000);
+    runtime.readiness_waiters.insert(0);
+    runtime.sleepers.insert(1);
     runtime.managed[0].readiness_wait = Some(ReadinessWait { deadline: Some(50) });
     runtime.managed[1].sleep_waiting = true;
     runtime.managed[1].sleep_deadline = 100;
@@ -1186,6 +1228,7 @@ fn continuation_health_deadline_shares_the_alarm_and_idle_work_has_no_polling_ti
     runtime.deferred_mmap.deadline = Some(5000);
     arm_clock_timer(&mut runtime).unwrap();
     assert_eq!(runtime.clock_deadline, Some(5000));
+    runtime.readiness_waiters.insert(0);
     runtime.managed[0].readiness_wait = Some(ReadinessWait { deadline: Some(50) });
     arm_clock_timer(&mut runtime).unwrap();
     assert_eq!(runtime.clock_deadline, Some(50));

@@ -151,7 +151,9 @@ pub(super) fn set(
     proposed = previous;
     proposed.arm(deadline, interval);
     *timers.borrow_mut().get_mut(id(timer_id)).ok_or(EINVAL)? = proposed;
+    runtime.process_timers |= deadline.is_some();
     if let Err(errno) = arm_clock_timer(runtime) {
+        runtime.process_timers |= previous.deadline.is_some();
         *timers.borrow_mut().get_mut(id(timer_id)).ok_or(EINVAL)? = previous;
         return Err(errno);
     }

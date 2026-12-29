@@ -106,7 +106,9 @@ pub(super) fn set(
     state
         .timer
         .set(crate::common::signals::Timer { interval, deadline });
+    runtime.process_timers |= deadline.is_some();
     if let Err(errno) = arm_clock_timer(runtime) {
+        runtime.process_timers |= previous.deadline.is_some();
         let state = runtime.managed_process_mut(pid).unwrap().signals_mut();
         state.timer.set(previous);
         return Err(errno);
@@ -134,7 +136,9 @@ pub(super) fn alarm(runtime: &mut Runtime, pid: Word, seconds: Word) -> Result<W
         interval: 0,
         deadline,
     });
+    runtime.process_timers |= deadline.is_some();
     if let Err(errno) = arm_clock_timer(runtime) {
+        runtime.process_timers |= previous.deadline.is_some();
         let state = runtime.managed_process_mut(pid).unwrap().signals_mut();
         state.timer.set(previous);
         return Err(errno);

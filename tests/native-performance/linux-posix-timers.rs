@@ -36,7 +36,7 @@ mod x86;
 fn timers_deadline(runtime: &Runtime) -> Option<Word> {
     runtime.managed.iter()
         .filter(|p| p.pid != 0 && !p.exited)
-        .filter_map(|p| p.signals().and_then(|s| s.timer_deadline()))
+        .filter_map(|p| p.signals().and_then(|s| s.timer_status().0))
         .min()
 }
 
@@ -70,6 +70,7 @@ struct Runtime {
     copy_error: bool,
     alarms: Vec<Option<Word>>,
     clock_deadline: Option<Word>,
+    process_timers: bool,
 }
 impl Runtime {
     fn new() -> Self {
@@ -110,6 +111,7 @@ impl Runtime {
             copy_error: false,
             alarms: vec![],
             clock_deadline: None,
+            process_timers: false,
         }
     }
     fn managed_process(&self, pid: Word) -> Option<&Process> {
@@ -139,6 +141,8 @@ fn refresh_clock(runtime: &mut Runtime) -> Result<(), i32> {
 }
 fn arm_clock_timer(runtime: &mut Runtime) -> Result<(), i32> {
     if runtime.alarm_error {
+        // Exercise rollback after the last active timer was disarmed.
+        runtime.process_timers = false;
         return Err(EIO);
     }
     let deadline = timers_deadline(runtime);
@@ -318,8 +322,10 @@ fn pending_periodic_timer_has_no_wake_storm_and_counts_lazy_overruns() {
         set(&mut runtime, id, 0, &[0, 10_000_000, 0, 20_000_000]),
         Ok(0)
     );
+    assert!(runtime.process_timers);
     runtime.monotonic_ticks = 120;
     posix_timers::expire(&mut runtime);
+    assert_eq!(runtime.managed[1].signals.timer_status(), (None, true));
     assert_eq!(timers_deadline(&runtime), None);
     runtime.monotonic_ticks = 159;
     posix_timers::refresh_pending(&mut runtime, 11);
@@ -463,6 +469,7 @@ fn invalid_input_copyout_and_alarm_errors_do_not_install_new_settings() {
     assert_eq!(set(&mut runtime, id, 2, &[0; 4]), Err(EINVAL));
     runtime.alarm_error = true;
     assert_eq!(set(&mut runtime, id, 0, &[0; 4]), Err(EIO));
+    assert!(runtime.process_timers);
     assert_eq!(runtime.timer(id).deadline, original);
     runtime.alarm_error = false;
     runtime.copy_error = true;
@@ -590,12 +597,29 @@ fn interval_timer_scheduling_failure_preserves_the_old_timer_and_alarm() {
         itimer_set(&mut runtime, 10, &[0, 8_000, 0, 20_000]),
         Err(EIO)
     );
+    assert!(runtime.process_timers);
     let actual = runtime.managed[0].signals.timer.get();
     assert_eq!(
         (actual.deadline, actual.interval),
         (previous.deadline, previous.interval)
     );
     assert_eq!(runtime.clock_deadline, Some(110));
+}
+
+#[test]
+fn alarm_hint_survives_thread_exit_and_failed_disarm() {
+    let mut runtime = Runtime::new();
+    assert_eq!(interval_timers::alarm(&mut runtime, 11, 2), Ok(0));
+    assert!(runtime.process_timers);
+    runtime.managed[1].exited = true;
+    assert_eq!(timers_deadline(&runtime), Some(2100));
+    runtime.alarm_error = true;
+    assert_eq!(interval_timers::alarm(&mut runtime, 10, 0), Err(EIO));
+    assert!(runtime.process_timers);
+    assert_eq!(timers_deadline(&runtime), Some(2100));
+    runtime.alarm_error = false;
+    assert_eq!(interval_timers::alarm(&mut runtime, 10, 0), Ok(2));
+    assert_eq!(timers_deadline(&runtime), None);
 }
 
 #[test]

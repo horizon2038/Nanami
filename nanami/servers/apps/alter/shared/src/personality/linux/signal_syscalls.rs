@@ -145,11 +145,7 @@ pub(super) fn sys_rt_sigtimedwait(
             else {
                 return Err(EAGAIN);
             };
-            let process = runtime.managed_process_mut(pid).ok_or(ESRCH)?;
-            process.sleep_waiting = true;
-            process.sleep_deadline = deadline;
-            process.sleep_context = context;
-            if let Err(errno) = arm_clock_timer(runtime) {
+            if let Err(errno) = clocks::park_sleep(runtime, pid, context, deadline) {
                 runtime.cancel_signal_wait(pid);
                 return Err(errno);
             }

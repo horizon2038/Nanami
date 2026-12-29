@@ -227,11 +227,18 @@ pub struct Timer {
 impl Signals {
     /// The process timers keep advancing while ordinary task waits are stopped.
     /// Pending POSIX notifications suppress further alarms until delivery.
-    pub fn timer_deadline(&self) -> Option<usize> {
-        self.posix_timers.borrow().entries.iter()
-            .filter_map(|timer| timer.next_deadline())
-            .chain(self.timer.get().deadline)
-            .min()
+    /// Return the earliest wake and whether any timer remains armed.
+    /// A periodic timer can become eligible again after signal delivery.
+    pub fn timer_status(&self) -> (Option<usize>, bool) {
+        let mut next = self.timer.get().deadline;
+        let mut armed = next.is_some();
+        for timer in &self.posix_timers.borrow().entries {
+            armed |= timer.deadline.is_some();
+            if let Some(end) = timer.next_deadline() {
+                next = Some(next.map_or(end, |old| old.min(end)));
+            }
+        }
+        (next, armed)
     }
 
     pub fn new() -> Self {

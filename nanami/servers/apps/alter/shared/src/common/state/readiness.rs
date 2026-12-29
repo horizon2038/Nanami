@@ -56,7 +56,9 @@ pub fn counter_writable(id: Word) -> Word {
     counter_readable(id) << COUNTER_BUCKETS
 }
 
-const WAITER_WORDS: usize = 7;
+#[path = "wait_slots.rs"]
+mod wait_slots;
+pub(crate) use wait_slots::WaitSlots;
 
 /// Sparse hints for the common task-slot prefix. The unindexed tail is always
 /// scanned, so this is neither a task limit nor an allocation requirement.
@@ -66,16 +68,16 @@ pub struct WaiterSlots {
     pub retired_imports: Vec<Word>,
     pub gpu: alloc::collections::BTreeMap<usize, alloc::rc::Rc<super::poll_objects::virtgpu::Pending>>,
     pub drm_sync: alloc::collections::BTreeMap<usize, super::poll_objects::drm::SyncWait>,
-    words: [Word; WAITER_WORDS],
+    slots: WaitSlots,
     // Large poll snapshots live only for the duration of a parked wait.
     // ManagedProcess copies never own or retain pointers to these buffers.
     wide: Vec<Vec<PollFd>>,
 }
 
 impl WaiterSlots {
-    pub const PREFIX: usize = WAITER_WORDS * Word::BITS as usize;
+    pub const PREFIX: usize = WaitSlots::PREFIX;
 
-    pub const fn new() -> Self { Self { retired_imports: Vec::new(), words: [0; WAITER_WORDS], wide: Vec::new(), drm_sync: alloc::collections::BTreeMap::new(), gpu: alloc::collections::BTreeMap::new() } }
+    pub const fn new() -> Self { Self { retired_imports: Vec::new(), slots: WaitSlots::new(), wide: Vec::new(), drm_sync: alloc::collections::BTreeMap::new(), gpu: alloc::collections::BTreeMap::new() } }
 
     pub fn store_entries(&mut self, slot: usize, entries: Vec<PollFd>) -> bool {
         if entries.is_empty() { return true; }
@@ -92,9 +94,7 @@ impl WaiterSlots {
     }
 
     pub fn insert(&mut self, slot: usize) {
-        if slot < Self::PREFIX {
-            self.words[slot / Word::BITS as usize] |= 1 << (slot % Word::BITS as usize);
-        }
+        self.slots.insert(slot);
     }
 
     pub fn remove(&mut self, slot: usize) {
@@ -103,31 +103,17 @@ impl WaiterSlots {
         if let Some(view) = self.gpu.remove(&slot).and_then(|pending| pending.import) {
             self.retired_imports.push(view.memory);
         }
-        if slot < Self::PREFIX {
-            self.words[slot / Word::BITS as usize] &= !(1 << (slot % Word::BITS as usize));
-        }
+        self.slots.remove(slot);
     }
 
     /// Read live bits rather than snapshotting them: a provider may install a
     /// later-slot waiter during this pass. Earlier slots wait for the next pass,
     /// preserving the existing ascending process-table traversal semantics.
     pub fn next(&self, from: usize, limit: usize) -> Option<usize> {
-        if option_env!("NANAMI_SPARSE_READINESS") == Some("0") || from >= Self::PREFIX {
+        if option_env!("NANAMI_SPARSE_READINESS") == Some("0") {
             return (from < limit).then_some(from);
         }
-        let mut word = from / Word::BITS as usize;
-        let mut bits = self.words[word] & (Word::MAX << (from % Word::BITS as usize));
-        loop {
-            if bits != 0 {
-                let slot = word * Word::BITS as usize + bits.trailing_zeros() as usize;
-                return (slot < limit).then_some(slot);
-            }
-            word += 1;
-            if word == self.words.len() || word * Word::BITS as usize >= limit {
-                return (Self::PREFIX < limit).then_some(Self::PREFIX);
-            }
-            bits = self.words[word];
-        }
+        self.slots.next(from, limit)
     }
 }
 

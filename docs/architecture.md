@@ -492,7 +492,18 @@ the pending reply is sent, and never starts a prepared OCI process while
 delivering an ordinary signal. Default stop/continue actions preserve wait state
 or a suspended user context, and wait4/SIGCHLD distinguish stops,
 continuations and signal termination. Real-time interval alarms share the
-existing one-shot deadline scheduler. Handler frames and sigreturn use the
+existing one-shot deadline scheduler.
+
+Alter/Linux records the task slots parked for sleep and descriptor readiness
+in separate bitmaps. Both walks recheck the current task, preserve slot
+order and inspect every slot beyond the bitmap. A PTY read can acquire an
+inter-byte deadline after parking. Timers shared by a thread group keep
+running while its tasks are stopped. The scheduler skips the process timer
+scan only when none remain armed, including periodic timers with a signal
+pending. Failed alarm updates restore the previous timer and its eligibility
+for the next scan.
+
+Handler frames and sigreturn use the
 Linux architecture ABI with privileged register fields kept under server
 control. On x86_64 a lazy, per-address-space RX trampoline saves x87, SSE
 and AVX to a 64-byte-aligned area on the interrupted task's stack. It calls
@@ -571,8 +582,9 @@ cores, and competing for CPU 0 may cost more on other workloads.
 The x86 boot list gives ext2, Intel HD Audio and HPET the CPU preference
 of their POSIX and Alter clients. The audio driver runs at priority 23
 and handles synchronous [ALSA writes and position queries](audio.md#alsa-playback).
-Alter also makes a synchronous call to HPET whenever its earliest alarm
-changes. Keeping that call local avoids a cross-core
+Alter makes a synchronous call to HPET when it needs to change the active
+one-shot. With a calibrated TSC it can keep a pending earlier wake and
+recheck the deadlines on notification. Keeping that call local avoids a cross-core
 round trip on the path that arms sleeps, futex waits and audio playback.
 HPET still runs at priority 30. The periodic timer fallback keeps its
 automatic placement.

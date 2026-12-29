@@ -132,10 +132,7 @@ impl Alpha {
             // Only exact ownership records at candidate VAs can be shared.
             // Keep the original stable/newest selection inside this span,
             // without collecting writable heap/stack tails outside it.
-            self.processes.fork_page_allocations(
-                source, candidates[0].0, candidates[candidates.len() - 1].0.saturating_add(1),
-                candidates.len(),
-            )
+            self.processes.fork_page_allocations(source, candidates)
         } else { Vec::new() };
         #[cfg(not(test))]
         profile.collected();

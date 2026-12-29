@@ -498,20 +498,43 @@ fn fork_snapshot_keeps_exact_sparse_keys_and_the_newest_owner_after_hint_failure
     let expected = m.private_page_references(1, base, end);
     let bytes = size_of::<ProcessPhysicalAllocation>();
     assert!(bytes < size_of::<nanami_core::process::PhysicalPageReference>());
+    let mut candidates = vec![(base, 5), (base + 1, 1)];
+    candidates.extend((1..=40).filter(|&i| i != 5).map(|i| (base + i * 4096, 5)));
     COUNT_LAYOUT.with(|count| count.set(Some((41 * bytes, 0))));
-    let compact = m.fork_page_allocations(2, base, end, 41);
+    let compact = m.fork_page_allocations(2, &candidates);
     assert_eq!(COUNT_LAYOUT.with(|count| count.take()), Some((41 * bytes, 1)));
     assert!(compact.iter().copied().eq(expected.iter().map(|row| row.allocation)));
     assert_eq!(expected.len(), 4);
     assert_eq!(expected[1].allocation.base_va, base + 1);
     assert_eq!(expected[3].allocation.base_page, 80004);
-    for capacity in [0, 1, 41] {
-        if capacity == 41 {
-            FAIL_LOOKUP_BYTES.with(|fail| fail.set(capacity * bytes));
-        }
-        let pages = m.fork_page_allocations(2, base, end, capacity);
-        assert_eq!(FAIL_LOOKUP_BYTES.with(|fail| fail.replace(0)), 0);
-        assert!(pages.iter().copied().eq(expected.iter().map(|row| row.allocation)));
+    FAIL_LOOKUP_BYTES.with(|fail| fail.set(41 * bytes));
+    let pages = m.fork_page_allocations(2, &candidates);
+    assert_eq!(FAIL_LOOKUP_BYTES.with(|fail| fail.replace(0)), 0);
+    assert!(pages.iter().copied().eq(expected.iter().map(|row| row.allocation)));
+    let keys = [(base, 1), (base + 0x1000, 5), (base + 0x3000, 7)];
+    let subset = m.fork_page_allocations(2, &keys);
+    assert!(subset.iter().copied().eq([expected[0].allocation, expected[3].allocation]));
+    assert!(m.fork_page_allocations(1, &[]).is_empty());
+}
+
+#[test]
+fn fork_snapshot_matches_stable_selection_for_reordered_owners_and_sparse_candidates() {
+    let mut m = manager();
+    install(&mut m, 1, 200);
+    let va = |index: usize| (index / 127) * (1 << 33) + (1 + index % 127) * 4096;
+    for slot in 0..3200 {
+        let i = if slot < 1900 { slot } else { slot * 3571 % 2048 };
+        m.register_pool_alias(1, va(i), slot, 80000 + slot).unwrap();
+    }
+    let latest = m.private_page_references(1, 0, usize::MAX);
+    for step in [1, 2, 7, 1100] {
+        let candidates = (0..2111).step_by(step).map(|i| (va(i), 5)).collect::<Vec<_>>();
+        let expected = latest.iter().map(|r| r.allocation).filter(|a|
+            candidates.binary_search_by_key(&a.base_va, |row| row.0).is_ok());
+        PROTECT_ALLOCATIONS.with(|c| c.set(Some(0)));
+        let snapshot = m.fork_page_allocations(1, &candidates);
+        assert_eq!(PROTECT_ALLOCATIONS.with(|c| c.take()), Some(1));
+        assert!(snapshot.into_iter().eq(expected));
     }
 }
 

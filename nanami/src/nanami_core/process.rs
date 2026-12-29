@@ -1233,14 +1233,42 @@ impl ProcessManager {
         Some(pages)
     }
 
-    /// Fork only reads ownership. Avoid carrying a mutation handle for
-    /// every page and size the hint from actual candidates across sparse VAs.
+    /// Match newest-first ownership to the VM's sorted, unique backed pages.
+    /// Only exact addresses qualify. The buffer size follows the number of
+    /// candidates even when consecutive entries are many GiB apart.
     pub(crate) fn fork_page_allocations(
-        &self, pid: usize, start: usize, end: usize, candidates: usize,
+        &self, pid: usize, candidates: &[(usize, usize)],
     ) -> Vec<ProcessPhysicalAllocation> {
+        let Some(&(start, _)) = candidates.first() else { return Vec::new(); };
+        let end = candidates[candidates.len() - 1].0.saturating_add(1);
         let rows = self.private_page_reference_walk(pid, start, end)
             .map(|reference| reference.allocation);
-        physical_allocations::page_snapshot(rows, candidates, |row| row.base_va)
+        let mut slots = Vec::new();
+        if slots.try_reserve_exact(candidates.len()).is_err() {
+            // A failed hint must not lose owners. Keep the incremental path.
+            let matches = rows.filter(|owner|
+                candidates.binary_search_by_key(&owner.base_va, |page| page.0).is_ok());
+            return physical_allocations::page_snapshot(matches, 0, |owner| owner.base_va);
+        }
+        slots.resize(candidates.len(), None);
+        let mut next = candidates.len();
+        for row in rows {
+            // Mappings normally arrive in descending VA order. Check that
+            // position first, then resynchronize at a hole or a new run.
+            let index = if next != 0 && candidates[next - 1].0 == row.base_va {
+                next - 1
+            } else if let Ok(i) = candidates.binary_search_by_key(&row.base_va, |page| page.0) {
+                i
+            } else {
+                continue;
+            };
+            next = index;
+            // Never let an older record supersede the first exact match.
+            slots[index].get_or_insert(row);
+        }
+        // filter_map lets alloc reuse the slot storage when it packs the
+        // matches. Flatten would grow another vector of ownership records.
+        slots.into_iter().filter_map(core::convert::identity).collect()
     }
 
     pub fn private_page_references(

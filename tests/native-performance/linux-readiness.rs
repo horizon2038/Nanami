@@ -7183,6 +7183,35 @@ fn futex_wake_miss_benchmark() {
 }
 
 #[test]
+fn timer_ticks_only_check_due_or_completed_futex_waiters() {
+    let mut r = futex_waiters_for_wake(|pid| match pid {
+        3 => Some(100),
+        4..=32 => Some(200),
+        _ => None,
+    });
+    let ready = r.tasks.get(57).unwrap().wait().unwrap();
+    r.tasks.replace_wait(57, Some(task_sync::FutexWait { result: Some(0), ..ready })).unwrap();
+    FUTEX_DEADLINE_PROCESS_LOOKUPS.with(|count| count.set(0));
+    futex::pump_deadlines(&mut r);
+    RETURNS.with(|returns| assert_eq!(*returns.borrow(), [(103, -(ETIMEDOUT as isize)), (157, 0)]));
+    let lookups = FUTEX_DEADLINE_PROCESS_LOOKUPS.with(|count| count.get());
+    assert!(lookups <= 8, "{lookups} process lookups for two completions");
+    assert_eq!(r.tasks.waiters().count(), 62);
+
+    // Neither a future timeout in the same mask nor an untimed task
+    // needs a process lookup on the following empty clock tick.
+    FUTEX_DEADLINE_PROCESS_LOOKUPS.with(|count| count.set(0));
+    r.monotonic_ticks = 199;
+    futex::pump_deadlines(&mut r);
+    assert_eq!(FUTEX_DEADLINE_PROCESS_LOOKUPS.with(|count| count.get()), 0);
+    r.monotonic_ticks = 200;
+    futex::pump_deadlines(&mut r);
+    assert_eq!(r.tasks.waiters().count(), 33);
+    assert_eq!(futex::next_deadline(&r), None);
+    RETURNS.with(|returns| assert_eq!(returns.borrow().len(), 31));
+}
+
+#[test]
 fn unrelated_untimed_futex_wakes_skip_task_lookups_but_drain_stopped_results() {
     let mut r = futex_waiters_for_wake(|_| None);
     let wake = LinuxSyscallContext { number: SYS_FUTEX, args: [4096, 10 | 128, 1, 0, 0, 2] };

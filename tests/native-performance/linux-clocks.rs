@@ -103,7 +103,7 @@ mod futex {
     pub fn next_deadline(_: &super::Runtime) -> Option<usize> {
         None
     }
-    pub fn pump(_: &mut super::Runtime) {}
+    pub fn pump_deadlines(_: &mut super::Runtime) {}
 }
 struct Timeline {
     deadline: Word,

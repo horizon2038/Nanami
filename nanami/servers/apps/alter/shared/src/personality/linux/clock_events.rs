@@ -123,7 +123,7 @@ pub fn handle_timer_notification(runtime: &mut Runtime, identifier: Word) {
     super::posix_timers::expire(runtime);
     super::virtgpu::driver::poll_timelines(runtime);
     let drm_ready = runtime.poll_objects.expire_timers(runtime.monotonic_ticks);
-    super::futex::pump(runtime);
+    super::futex::pump_deadlines(runtime);
     super::signals_runtime::pump(runtime, 0);
     for index in 0..runtime.managed.len() {
         let process = &runtime.managed[index];

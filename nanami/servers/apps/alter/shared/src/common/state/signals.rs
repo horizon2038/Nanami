@@ -63,7 +63,11 @@ impl Runtime {
     pub fn cancel_signal_wait(&mut self, pid: Word) {
         self.clear_readiness_wait(pid);
         if let Some(process) = self.managed_process_mut(pid) {
+            let waiting = process.signal_waiting;
             process.cancel_signal_wait();
+            if waiting {
+                self.tasks.cancel_wait(pid);
+            }
         }
     }
 

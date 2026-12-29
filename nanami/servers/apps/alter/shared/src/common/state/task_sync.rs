@@ -208,6 +208,15 @@ impl Tasks {
         true
     }
 
+    // Signal delivery can interrupt a wait without removing the task.
+    // Preserve its robust list and clear_tid. Other signal waiters may
+    // have no task row, so cancellation must never allocate one.
+    pub fn cancel_wait(&mut self, pid: Word) {
+        if let Some(index) = self.entries.iter().position(|task| task.pid == pid) {
+            self.replace(index, None);
+        }
+    }
+
     pub fn remove(&mut self, pid: Word) {
         if let Some(index) = self.entries.iter().position(|task| task.pid == pid) {
             let last = self.entries.len() - 1;
@@ -285,6 +294,29 @@ mod tests {
         assert!(tasks.set_wait_at(1, Word::MAX, None));
         assert!(tasks.get(99).unwrap().wait.is_some());
         assert!(tasks.get(Word::MAX).unwrap().wait.is_none());
+    }
+
+    #[test]
+    fn cancellation_removes_the_wait_without_creating_or_losing_task_state() {
+        let mut tasks = Tasks::new();
+        tasks.cancel_wait(3);
+        assert!(tasks.get(3).is_none());
+        let wait = FutexWait {
+            key: FutexKey { queue: WaitQueue::Address, scope: 1, address: 4, domain: FutexDomain::Private },
+            bitset: 1, timeout_errno: 110, deadline: None, result: None,
+        };
+        tasks.ensure(7).unwrap().clear_tid = 24;
+        tasks.ensure(7).unwrap().robust_list = 72;
+        for waiter in [wait, FutexWait { deadline: Some(99), ..wait }, FutexWait { result: Some(0), ..wait }] {
+            tasks.replace_wait(7, Some(waiter)).unwrap();
+            tasks.cancel_wait(7);
+            let row = tasks.get(7).unwrap();
+            assert_eq!((row.clear_tid, row.robust_list), (24, 72));
+            assert!(row.wait.is_none());
+            assert_eq!(tasks.masks[0].waiting, 0);
+            assert_eq!(tasks.masks[0].timed | tasks.masks[0].ready, 0);
+            assert_eq!(tasks.masks[0].candidates(WaitSet::Key(waiter.key)), 0);
+        }
     }
 
     #[test]

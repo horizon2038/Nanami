@@ -162,11 +162,11 @@ pub(super) fn pump(runtime: &mut Runtime) {
     pump_waiters(runtime, None, WaitSet::All);
 }
 
-// A targeted wake only needs pending completions and waits which
-// could be due or change the active alarm. Leave covered stale rows
-// for the next full sweep, replacement at park, or task removal.
-fn needs_completion_check(runtime: &Runtime, wait: &FutexWait) -> bool {
-    wait.result.is_some() || poll_wait::can_change_alarm(runtime, wait.deadline)
+// The timer handler recomputes the next alarm after all providers
+// have run. Only deliver existing results and timeouts due at this tick.
+pub(super) fn pump_deadlines(runtime: &mut Runtime) {
+    let through = runtime.monotonic_ticks;
+    pump_waiters(runtime, None, WaitSet::Completions { through });
 }
 
 /// Report when removing a wait could change the active alarm, including
@@ -180,9 +180,12 @@ fn pump_waiters(
     // This walk only updates existing Task.wait fields. No helper inserts or
     // removes task rows, so slot order stays stable without a snapshot Vec.
     while let Some((pid, wait)) = runtime.tasks.next_waiter(&mut cursor, set) {
-        // A targeted wake has marked every selected row.
-        if matches!(set, WaitSet::Completions { .. }) && !needs_completion_check(runtime, &wait) {
-            continue;
+        // The index can return a whole group of timed waits when just
+        // one is due. Check each deadline before resolving its process.
+        if let WaitSet::Completions { through } = set {
+            if wait.result.is_none() && wait.deadline.is_none_or(|end| end > through) {
+                continue;
+            }
         }
         if !waiting(runtime, pid) {
             rearm |= poll_wait::can_change_alarm(runtime, wait.deadline);

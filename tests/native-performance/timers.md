@@ -54,6 +54,13 @@ of this optional operation selects the absolute API for this provider.
 Transport errors propagate without repeating the set. An older timer
 still gets a fresh absolute deadline in its own timebase.
 
+A timer notification visits futex groups with pending results or a
+timeout at or before the sampled time. Within each group it skips
+later deadlines before looking up a process. Timeouts and results
+still complete in task order. A signal that interrupts a parked wait
+clears its futex entry immediately. Continuing a stopped task retains
+the full pass, including stale slot cleanup.
+
 When a wake removes the earliest wait, Alter can keep the existing
 one-shot for a later deadline if a fresh local TSC sample confirms the
 alarm is still in the future. Its notification checks guest time and

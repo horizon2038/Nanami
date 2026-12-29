@@ -29,6 +29,8 @@ struct Fake {
     copy_requests: Vec<(Word, Word, Word, Word)>,
     copy_fails: bool,
     arm_fails: bool,
+    after_write: Option<u64>,
+    checked: usize,
     notified: Vec<Word>,
     failed_descriptor: Option<Word>,
     copies: usize,
@@ -92,6 +94,19 @@ mod arch {
         pub fn now(&mut self) -> u64 {
             FAKE.with(|state| state.borrow_mut().clock_reads += 1);
             self.ticks
+        }
+        pub fn arm_or_expired(&mut self, deadline: Option<u64>) -> Result<Option<u64>, RequestError> {
+            let expired = FAKE.with(|f| {
+                let mut f = f.borrow_mut();
+                f.checked += 1;
+                f.after_write.take().filter(|&now| deadline.is_some_and(|end| now >= end))
+            });
+            if expired.is_some() {
+                FAKE.with(|f| f.borrow_mut().arms.push(deadline));
+            } else {
+                self.arm(deadline)?;
+            }
+            Ok(expired)
         }
         pub fn arm(&mut self, deadline: Option<u64>) -> Result<(), RequestError> {
             FAKE.with(|state| {
@@ -326,6 +341,50 @@ fn clock_query_samples_once_per_event_and_irqs_get_a_fresh_sample() {
     FAKE.with(|f| {
         assert_eq!(f.borrow().clock_reads, 4);
         assert_eq!(f.borrow().starts, 1);
+    });
+}
+
+#[test]
+fn elapsed_during_arm_delivers_all_due_clients_then_rearms_once() {
+    let mut state = reset();
+    schedule(&mut state, 1, 20, 5).unwrap();
+    schedule(&mut state, 2, 26, 0).unwrap();
+    schedule(&mut state, 3, 28, 0).unwrap();
+    let mut timer = arch::PreparedTimer { ticks: 0 };
+    FAKE.with(|f| f.borrow_mut().after_write = Some(27));
+    complete_event(&mut state, &mut timer).unwrap();
+    assert_eq!(state.ticks, 27);
+    assert_eq!(state.pending_timers.next(), Some(28));
+    FAKE.with(|f| {
+        let f = f.borrow();
+        assert_eq!(f.notified, [32, 33]);
+        assert_eq!(f.arms, [Some(20), Some(28)]);
+        assert_eq!(f.checked, 1);
+    });
+    // The old comparator's queued edge cannot fire a second notification.
+    timer.ticks = 27;
+    complete_event(&mut state, &mut timer).unwrap();
+    FAKE.with(|f| assert_eq!(f.borrow().notified, [32, 33]));
+    tick(&mut state, 28);
+    assert_eq!(state.pending_timers.next(), Some(30));
+}
+
+#[test]
+fn elapsed_during_arm_propagates_a_failed_final_rearm() {
+    let mut state = reset();
+    schedule(&mut state, 1, 10, 0).unwrap();
+    let mut timer = arch::PreparedTimer { ticks: 0 };
+    FAKE.with(|f| {
+        let mut f = f.borrow_mut();
+        f.after_write = Some(10);
+        f.arm_fails = true;
+    });
+    assert_eq!(complete_event(&mut state, &mut timer), Err(RequestError::Transport));
+    FAKE.with(|f| {
+        let f = f.borrow();
+        assert_eq!(f.notified, [32]);
+        assert_eq!(f.arms, [Some(10), None]);
+        assert_eq!(f.checked, 1);
     });
 }
 

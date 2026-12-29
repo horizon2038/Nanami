@@ -10,6 +10,13 @@ mod imp;
 
 pub use imp::*;
 
+#[cfg(not(all(target_arch = "x86_64", feature = "hpet")))]
+impl PreparedTimer {
+    pub fn arm_or_expired(&mut self, deadline: Option<u64>) -> Result<Option<u64>, nanami_runtime::RequestError> {
+        self.arm(deadline).map(|()| None)
+    }
+}
+
 pub fn configure_receiver(timer: &mut PreparedTimer, receiver: &nanami_runtime::InterruptReceiver) -> Result<(), nanami_runtime::RequestError> {
     #[cfg(all(target_arch = "x86_64", feature = "hpet"))]
     { return timer.configure_receiver(receiver); }

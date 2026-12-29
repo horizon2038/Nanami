@@ -102,7 +102,17 @@ pub(super) fn complete_event(
         state
             .init_trace
             .record(format_args!("stage=hpet-arm.begin deadline={:?}", deadline));
-        let armed = timer.arm(deadline);
+        let armed = timer.arm_or_expired(deadline).and_then(|expired| {
+            if let Some(now) = expired {
+                // Catch up at most once per event so short periodic timers
+                // cannot keep us here while other clients are waiting.
+                state.ticks = now;
+                fire_expired_async_timers(state);
+                timer.arm(state.pending_timers.next())
+            } else {
+                Ok(())
+            }
+        });
         state
             .init_trace
             .record(format_args!("stage=hpet-arm.end ok={}", armed.is_ok()));

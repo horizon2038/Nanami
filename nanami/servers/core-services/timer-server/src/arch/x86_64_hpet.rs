@@ -231,6 +231,16 @@ impl PreparedTimer {
     }
 
     pub fn arm(&mut self, deadline: Option<u64>) -> Result<(), RequestError> {
+        self.program(deadline, false).map(|_| ())
+    }
+
+    /// A check after programming can reveal that the requested instant
+    /// has passed. Let the service expire that timer before a second arm.
+    pub fn arm_or_expired(&mut self, deadline: Option<u64>) -> Result<Option<u64>, RequestError> {
+        self.program(deadline, true)
+    }
+
+    fn program(&mut self, deadline: Option<u64>, report_due: bool) -> Result<Option<u64>, RequestError> {
         if deadline.is_none() && self.clock.wide {
             if self.armed {
                 unsafe {
@@ -238,13 +248,13 @@ impl PreparedTimer {
                 }
                 self.armed = false;
             }
-            return Ok(());
+            return Ok(None);
         }
         // The service samples now() for every event before arming. Reuse that
         // observation when the existing comparator is still in the future.
         // New comparator values are always checked against a fresh sample.
         if self.armed && self.deadline == deadline && self.clock.last_cycles() < self.comparator {
-            return Ok(());
+            return Ok(None);
         }
         // A 32-bit counter needs wrap maintenance even when clients are idle;
         // a 32-bit comparator also needs bounded steps for distant deadlines.
@@ -295,10 +305,21 @@ impl PreparedTimer {
             // HPET compares for equality. Check for a missed write even
             // when the requested deadline was far ahead at event entry.
             now = self.counter();
+            if let Some(end) = deadline.filter(|_| report_due && now >= target) {
+                // A narrow comparator can target a maintenance step
+                // well before the client's actual deadline.
+                let observed = self.clock.nanoseconds(now);
+                if observed >= end {
+                    // The write replaced any previous comparator. Invalidate
+                    // its cached target even if the next deadline matches it.
+                    self.comparator = 0;
+                    return Ok(Some(observed));
+                }
+            }
             if comparator.saturating_sub(now) >= lead / 2 {
                 self.deadline = deadline;
                 self.comparator = comparator;
-                return Ok(());
+                return Ok(None);
             }
             // Account for preemption/SMI between reading and programming HPET.
             lead = lead.saturating_mul(2).min(max_lead);

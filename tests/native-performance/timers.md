@@ -20,8 +20,12 @@ hardware resolution; actual resolution is the HPET capability's period.
   if an interrupt from the old comparator was already in flight.
 - Comparator programming rounds up to hardware cycles and starts with a
   10 µs guard. A wide timer uses the event sample for the first estimate.
-  Every write is checked against a fresh counter sample. A missed equality
-  comparison triggers a retry with more lead time. Persistent failure
+  The driver checks each write against a fresh counter sample. If the
+  requested deadline passed during programming, the service fires all
+  timers due at that sample and arms the new minimum. This extra pass is
+  allowed once per event to keep short periodic timers from starving other
+  clients. An elapsed 32-bit maintenance step alone cannot fire a timer.
+  Further missed comparisons retry with more lead time. Persistent failure
   disables the comparator interrupt and returns an error.
 - Split 64-bit counter reads use high/low/high validation. A 32-bit counter is
   software-extended and needs maintenance interrupts at most 2^30 cycles apart;

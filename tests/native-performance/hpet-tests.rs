@@ -246,6 +246,50 @@ fn replacing_an_enabled_one_shot_writes_only_the_comparator() {
 }
 
 #[test]
+fn elapsed_during_arm_uses_the_observed_counter_and_replaces_the_old_target() {
+    for wide in [false, true] {
+        let mut mmio = device(wide);
+        let mut timer = hpet::prepare(16).unwrap();
+        timer.start().unwrap();
+        timer.arm(Some(5_000_000)).unwrap();
+        mmio[0xf0 / 8] = 123_456;
+        assert_eq!(timer.arm_or_expired(Some(1_000_000)).unwrap(), Some(1_234_560));
+        // This was the previously armed later deadline. It must be written back.
+        timer.arm(Some(5_000_000)).unwrap();
+        assert_eq!(mmio[0x108 / 8], 500_000);
+    }
+}
+
+#[test]
+fn elapsed_during_arm_never_uses_the_guard_as_an_expiry_time() {
+    let mut mmio = device(true);
+    let mut timer = hpet::prepare(16).unwrap();
+    timer.start().unwrap();
+    mmio[0xf0 / 8] = 100_000;
+    assert_eq!(timer.arm_or_expired(Some(1_000_001)).unwrap(), None);
+    assert!(mmio[0x108 / 8] > 100_000);
+    mmio[0xf0 / 8] = 100_001;
+    assert_eq!(timer.now(), 1_000_010);
+    assert_eq!(timer.arm_or_expired(Some(1_000_000)).unwrap(), Some(1_000_010));
+}
+
+#[test]
+fn elapsed_during_arm_does_not_expire_a_distant_32_bit_maintenance_step() {
+    let mut mmio = device(false);
+    let mut timer = hpet::prepare(16).unwrap();
+    timer.start().unwrap();
+    mmio[0xf0 / 8] = u64::from(u32::MAX) - 5;
+    let ticks = timer.now();
+    let end = ticks + 50_000_000_000;
+    assert_eq!(timer.arm_or_expired(Some(end)).unwrap(), None);
+    assert_eq!(mmio[0x108 / 8], (1 << 30) - 6);
+    mmio[0xf0 / 8] = (1 << 30) - 6;
+    assert_eq!(timer.now(), ticks + (1 << 30) * 10);
+    assert_eq!(timer.arm_or_expired(Some(end)).unwrap(), None);
+    assert_eq!(mmio[0x108 / 8], (2 << 30) - 6);
+}
+
+#[test]
 fn failed_rearm_disables_the_comparator_interrupt() {
     let mut mmio = device(true);
     let mut timer = hpet::prepare(16).unwrap();

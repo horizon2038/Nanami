@@ -143,6 +143,31 @@ success or failure. WATCH notifications may coalesce. POLL consumes
 both masks. A watchdog covers lost notifications. Each renderer owns
 its pending requests independently of other applications.
 
+A provider with `RING_NOTIFICATIONS` and `BLOB_EVENTS` can lend a
+mappable blob while Alter/Linux serves other tasks. Both the VirtIO
+and Intel providers use the following protocol on `OPEN_QUEUED`
+contexts.
+
+1. Alter reserves space for the reply and sends `QUEUE_BLOB` for a
+   mapping of at least 256 KiB. The provider drains earlier ring
+   notifications, checks the request and registers a listener. A zero
+   reply indicates no listener and allows a synchronous `BLOB`. A
+   single event bit reserves the control directory for this request.
+2. Alter signals `RING_EVENT`. The service creates the resource once
+   and signals the listener. The request stays charged to the queue
+   until collection. Other operations needing the port wait in order.
+3. An event can coincide with a fence or an earlier allocation.
+   Alter always calls `TAKE_BLOB` to get the resource ID and checked
+   directory. A failed kick or the 128 ms watchdog also leads to
+   `TAKE_BLOB`, which can finish the original request synchronously.
+   A transport error cannot trigger a second allocation.
+4. Alter installs the mapping only for the original renderer and
+   pending ioctl. A late grant after cancellation is released. Closing
+   the context retires any uncollected loan in the provider.
+
+See the [provider tests](../tests/native-performance/gpu/render.rs)
+and [Linux ioctl tests](../tests/native-performance/linux-virtgpu.rs).
+
 The optional private Mesa builds for Linux and FreeBSD share a
 [feedback barrier patch](../nanami/servers/apps/alter/shared/mesa/mesa-26.0.3-feedback.patch). Two timeline
 updates on the same Vulkan queue can overwrite the same eight-byte

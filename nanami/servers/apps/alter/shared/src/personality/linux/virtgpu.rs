@@ -502,7 +502,7 @@ fn enqueue(
 ) -> Result<Option<Word>, i32> {
     let lost = card(r, id)?.render.as_ref().ok_or(ENODEV)?.lost.clone();
     if broker.abi == DRIVER_ABI && matches!(header.op, OPEN | BLOB | LINEAR | IMPORT)
-        && !driver::releasing(r)
+        && !driver::queue_allocation(broker, header) && !driver::releasing(r)
         && !broker.queue.borrow().jobs.iter().any(|j| j.header.context == header.context) {
         let pending = Pending {
             broker: Rc::downgrade(broker), token: 0, pid, output: ctx.args[2], import: submission.import,

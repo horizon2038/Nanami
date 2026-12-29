@@ -135,6 +135,26 @@ map, unmap and close a mappable HOST3D blob at five sizes from 4 KiB to
 checked between mapping and unmapping. The timed intervals exclude
 these accesses. This exercises memory management without GPU work.
 
+To measure whether the supervisor can serve another thread during
+allocation, run [venus-blob-timer](venus-blob-timer.c) inside the
+graphics-enabled Alter/Linux session. It needs the same DRM UAPI
+headers and an accessible Venus render node.
+
+```sh
+cc -std=c11 -Wall -Wextra -Werror -O2 -pthread -static \
+    tests/graphics/venus-blob-timer.c -o out/venus-blob-timer
+```
+
+The second thread sleeps for 750 µs between monotonic timestamps.
+Each row gives the size in KiB, time in the allocation ioctl, number
+of timestamps inside the interval, and longest gap between successive
+timestamps including the two ioctl boundaries. Times are in ns.
+A short call can finish before the peer wakes. The test checks every
+page, unmaps it and closes its handle outside that interval. A previous
+unmap can still delay the next create. Compare repeated runs on the
+same CPU count. Scheduling, clock access and device activity all
+affect these measurements. See [queued allocations](../../docs/gpu-venus.md#direct-render-service).
+
 Run `--venus-service --venus-drm record --venus-cpu-wsi` to submit
 a fill and data updates of up to 256 KiB with the patched guest ICD.
 Each pass checks every updated word and a trailing marker after a

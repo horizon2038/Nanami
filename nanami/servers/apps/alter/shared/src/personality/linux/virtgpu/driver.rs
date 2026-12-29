@@ -95,12 +95,24 @@ impl Renderer for Context {
         self.client.usage().map_err(|_| EIO)
     }
 
-    fn blob(&self, blob: u64, bytes: Word, flags: u32)
-        -> Result<(Box<dyn Lease>, Vec<Word>), i32> {
+    fn blob(&self, blob: u64, bytes: Word, flags: u32) -> Result<BlobGrant, i32> {
         // SAFETY: memfd collection retains the lease until every
         // description, export, mapping and pending reference is gone.
         let (lease, pages) = unsafe { self.client.blob(blob, bytes, flags) }.map_err(|e| {
             nanami_runtime::println!("[alter.gpu] blob bytes={} flags={} error={}", bytes, flags, e);
+            EIO
+        })?;
+        Ok((Box::new(lease), pages))
+    }
+
+    fn queue_blob(&self, blob: u64, bytes: Word, flags: u32) -> Result<Option<Word>, i32> {
+        self.client.queue_blob(blob, bytes, flags).map_err(|_| EIO)
+    }
+
+    fn take_blob(&self) -> Result<BlobGrant, i32> {
+        // SAFETY: same ownership and page lifetime as synchronous blob().
+        let (lease, pages) = unsafe { self.client.take_blob() }.map_err(|error| {
+            nanami_runtime::println!("[alter.gpu] queued blob error={}", error);
             EIO
         })?;
         Ok((Box::new(lease), pages))
@@ -266,11 +278,19 @@ pub(super) fn control(r: &mut Runtime, broker: &Rc<Broker>, mut header: Header, 
     if !matches!(header.op, BLOB | LINEAR) { return Err(EINVAL); }
     let bytes = header.bytes as Word;
     let driver = renderer(r, header, broker)?;
-    let (lease, pages) = if header.op == LINEAR {
+    let grant = if header.op == LINEAR {
         linear::allocate(r, &*driver, bytes)?
     } else {
         driver.blob(header.blob, bytes, header.flags)?
     };
+    install_blob(r, broker, header, pending, grant)
+}
+
+fn install_blob(
+    r: &mut Runtime, broker: &Rc<Broker>, mut header: Header, pending: &Pending,
+    (lease, pages): BlobGrant,
+) -> Result<(), i32> {
+    let bytes = header.bytes as Word;
     let expected = if header.op == LINEAR {
         bytes / LINUX_PAGE_SIZE
     } else {
@@ -322,7 +342,7 @@ fn release_badge(r: &Runtime) -> Option<&Rc<Cell<Word>>> {
 }
 
 pub(super) fn releasing(r: &Runtime) -> bool {
-    release_badge(r).is_some_and(|b| b.get() != 0)
+    r.poll_objects.render_blob.is_some() || release_badge(r).is_some_and(|b| b.get() != 0)
 }
 
 // Arm the fallback only if a job would otherwise block this supervisor
@@ -351,9 +371,78 @@ fn wait_for_release(r: &mut Runtime) -> bool {
 
 fn resume_after_release(r: &mut Runtime) {
     if let Some(badge) = release_badge(r) { badge.set(0); }
-    if r.poll_objects.render_release_deadline.take().is_some() {
+    if r.poll_objects.render_blob.is_none() && r.poll_objects.render_release_deadline.take().is_some() {
         r.readiness_changes |= READY_DRM_SYNC;
     }
+}
+
+// Short control requests avoid the park/wake pair. A large mappable
+// allocation can spend several frame intervals lending pages.
+pub(super) fn queue_allocation(broker: &Broker, h: Header) -> bool {
+    use nanami_uapi::gpu::venus::render::{BLOB_EVENTS, MAPPABLE, RING_NOTIFICATIONS};
+    let required = BLOB_EVENTS | RING_NOTIFICATIONS;
+    h.op == BLOB && h.bytes >= 256 * 1024 && h.flags as Word & MAPPABLE != 0
+        && broker.features & required == required
+}
+
+fn finish_control(r: &mut Runtime, h: Header, completion: Completion, result: Result<(), i32>) {
+    // An allocation limit or bad output address belongs to this caller.
+    // Preserve the same errors on both immediate and queued controls.
+    if let Err(errno @ (EACCES | EFAULT | EINVAL | ENOMEM | ENOSPC)) = result {
+        if matches!(h.op, IMPORT | BLOB | LINEAR) {
+            if let Some(pending) = completion.pending.as_ref().and_then(|w| w.upgrade()) {
+                pending.status.set(Some(errno));
+                r.readiness_changes |= READY_DRM_SYNC;
+            }
+            return;
+        }
+    }
+    finish_job(r, completion, result.err().unwrap_or(0));
+}
+
+fn start_blob(
+    r: &mut Runtime, broker: &Rc<Broker>, h: Header, completion: Completion,
+    renderer: Rc<dyn Renderer>, notification: Word,
+) {
+    use nanami_runtime::ipc;
+    // A single serial provider serves all sessions. Keep the job charged
+    // against queue capacity and reserve its directory until TAKE_BLOB.
+    broker.queue.borrow_mut().active.insert(h.token, (h, completion));
+    r.poll_objects.render_blob = Some(BlobFlight {
+        renderer, broker: broker.clone(), token: h.token, notification,
+    });
+    if !wait_for_release(r)
+        || ipc::notification_notify(ipc::process_slot_descriptor(SLOT_GPU_RING_WAKE)).is_err()
+    {
+        // The provider may already have started the loan. Synchronize
+        // instead of resubmitting, even if the watchdog could not arm.
+        finish_blob(r);
+    }
+}
+
+fn finish_blob(r: &mut Runtime) {
+    let Some(job) = r.poll_objects.render_blob.take() else { return; };
+    resume_after_release(r);
+    let result = job.renderer.take_blob();
+    let Some((h, completion)) = job.broker.queue.borrow_mut().active.remove(&job.token) else {
+        return;
+    };
+    // Expiry and cancellation retire the guest waiter independently of
+    // TAKE_BLOB. Never publish a late grant to a reused task or file.
+    let pending = completion.pending.as_ref().and_then(|w| w.upgrade()).filter(|p| {
+        p.status.get().is_none() && r.managed_slot(p.pid)
+            .and_then(|slot| r.readiness_waiters.gpu.get(&slot))
+            .is_some_and(|active| Rc::ptr_eq(active, p))
+    });
+    let Some(pending) = pending else {
+        if result.is_err() { completion.lost.set(true); }
+        return;
+    };
+    let result = result.and_then(|grant| {
+        if !Rc::ptr_eq(&renderer(r, h, &job.broker)?, &job.renderer) { return Err(ENODEV); }
+        install_blob(r, &job.broker, h, &pending, grant)
+    });
+    finish_control(r, h, completion, result);
 }
 
 pub(super) fn progress(r: &mut Runtime, broker: &Rc<Broker>) {
@@ -397,20 +486,25 @@ pub(super) fn progress(r: &mut Runtime, broker: &Rc<Broker>) {
                 _ => Err(EIO),
             }
         } else if let Some(pending) = completion.pending.as_ref().and_then(|p| p.upgrade()) {
-            // The synchronous path reports bad ranges, allocation limits and
-            // copyout faults to this ioctl alone. Waiting for an earlier
-            // unmap must not turn the same rejection into device loss.
-            // A control request has no GPU work or completion fence.
-            match control(r, broker, h, &pending) {
-                Err(errno @ (EACCES | EFAULT | EINVAL | ENOMEM | ENOSPC))
-                    if matches!(h.op, IMPORT | BLOB | LINEAR) =>
-                {
-                    pending.status.set(Some(errno));
-                    r.readiness_changes |= READY_DRM_SYNC;
-                    continue;
+            if queue_allocation(broker, h) {
+                match renderer(r, h, broker).and_then(|driver| {
+                    let badge = driver.queue_blob(h.blob, h.bytes as Word, h.flags)?;
+                    Ok(badge.map(|notification| (driver, notification)))
+                }) {
+                    Ok(Some((driver, badge))) => {
+                        start_blob(r, broker, h, completion, driver, badge);
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        finish_job(r, completion, error);
+                        continue;
+                    }
                 }
-                result => result,
             }
+            let result = control(r, broker, h, &pending);
+            finish_control(r, h, completion, result);
+            continue;
         } else {
             Err(ESRCH)
         };
@@ -512,6 +606,9 @@ pub(in super::super) fn notify_timelines(r: &mut Runtime, badges: Word) {
     if release_badge(r).is_some_and(|b| b.get() & badges != 0) {
         resume_after_release(r);
     }
+    if r.poll_objects.render_blob.as_ref().is_some_and(|job| job.notification & badges != 0) {
+        finish_blob(r);
+    }
     if !r.poll_objects.render_timelines.iter().any(|t| badges & t.notification != 0) {
         return;
     }
@@ -525,6 +622,7 @@ pub(in super::super) fn notify_timelines(r: &mut Runtime, badges: Word) {
 pub(in super::super) fn poll_timelines(r: &mut Runtime) {
     if r.poll_objects.render_release_deadline.is_some_and(|d| d <= r.monotonic_ticks) {
         resume_after_release(r);
+        finish_blob(r);
     }
     reap_timelines(r, 0)
 }

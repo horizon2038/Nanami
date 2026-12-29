@@ -26,6 +26,9 @@ pub struct Trace {
     pub timelines: bool,
     pub notice: Option<Word>,
     pub release: Option<Word>,
+    pub blob_notice: Option<Word>,
+    pub blob_error: Option<RequestError>,
+    queued_blob: Option<(Word, Word)>,
     pub deferred: Word,
     pub retired: (Word, Word),
     pub usage: Option<(Word, Word)>,
@@ -60,6 +63,7 @@ fn request(port: Word, code: Word, args: [Word;4], words: u8) -> Result<(Word,Wo
             assert_eq!([id, value, len], [0; 3]);
             let mut flags = Word::from(state.shared_blobs);
             if state.rings { flags |= api::RING_NOTIFICATIONS; }
+            if state.blob_notice.is_some() { flags |= api::BLOB_EVENTS; }
             if state.timelines { flags |= api::CONTEXT_FENCES; }
             if state.notice.is_some() { flags |= api::FENCE_EVENTS; }
             if state.release.is_some() { flags |= api::UNREF_EVENTS; }
@@ -89,7 +93,25 @@ fn request(port: Word, code: Word, args: [Word;4], words: u8) -> Result<(Word,Wo
                 assert_eq!((value, len), (0, 0));
                 Ok(state.usage.unwrap())
             }
-            api::BLOB => {
+            api::QUEUE_BLOB => {
+                assert!(state.rings && !state.deny_rings);
+                let badge = state.blob_notice.unwrap();
+                if badge != 0 {
+                    assert!(state.queued_blob.replace((id, len)).is_none());
+                }
+                Ok((badge, 0))
+            }
+            api::TAKE_BLOB | api::BLOB => {
+                let len = if op == api::TAKE_BLOB {
+                    assert_eq!([value, len], [0, 0]);
+                    let (owner, bytes) = state.queued_blob.take().unwrap();
+                    assert_eq!(id, owner);
+                    if let Some(error) = state.blob_error { return Err(error); }
+                    bytes
+                } else {
+                    assert!(state.queued_blob.is_none());
+                    len
+                };
                 let n = if len & api::MAPPABLE == 0 { 0 } else { len / api::PAGE };
                 assert!(n <= 512);
                 for i in 0..n {

@@ -44,10 +44,13 @@ pub trait Lease {
     fn transfer(&self, _header: Header) -> Result<(), i32> { Err(EIO) }
 }
 
+pub type BlobGrant = (alloc::boxed::Box<dyn Lease>, Vec<Word>);
+
 pub trait Renderer {
     fn usage(&self) -> Result<nanami_uapi::gpu::renderer::ClientUsage, i32>;
-    fn blob(&self, blob: u64, bytes: Word, flags: u32)
-        -> Result<(alloc::boxed::Box<dyn Lease>, Vec<Word>), i32>;
+    fn blob(&self, blob: u64, bytes: Word, flags: u32) -> Result<BlobGrant, i32>;
+    fn queue_blob(&self, blob: u64, bytes: Word, flags: u32) -> Result<Option<Word>, i32>;
+    fn take_blob(&self) -> Result<BlobGrant, i32>;
     fn submit(&self, control: &[u8], ring: Option<u32>) -> Result<(), i32>;
     fn submit_unfenced(&self, control: &[u8]) -> Result<(), i32> {
         self.submit(control, None)
@@ -68,6 +71,14 @@ pub struct Timeline {
     pub deadline: Word,
     pub delay_ms: u8,
     pub flights: Vec<Flight>,
+}
+
+// Retain the actual producer independently of guest descriptor reuse.
+pub struct BlobFlight {
+    pub renderer: Rc<dyn Renderer>,
+    pub broker: Rc<Broker>,
+    pub token: u64,
+    pub notification: Word,
 }
 
 pub struct Flight {

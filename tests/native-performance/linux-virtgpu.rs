@@ -2228,3 +2228,222 @@ fn posted_ring_kicks_fall_back_on_saturation_and_never_replay_after_a_wake_error
         });
     }
 }
+
+fn queued_blob_context(badge: Word, deny: bool) -> (Runtime, Word) {
+    gpu::TRACE.with_borrow_mut(|t| {
+        *t = Default::default();
+        t.blob_notice = Some(badge);
+        t.rings = true;
+        t.deny_rings = deny;
+    });
+    let mut r = runtime();
+    r.monotonic_tick_hz = 1000;
+    let fd = virtgpu::open(&mut r, 1, 0).unwrap();
+    let params = [1u64, 4];
+    assert_eq!(call(&mut r, fd, CONTEXT, &mut [1, params.as_ptr() as u64]), Ok(Some(0)));
+    (r, fd)
+}
+
+#[test]
+fn queued_blob_requires_the_reply_before_notifying_the_guest() {
+    use nanami_uapi::gpu::venus::render as api;
+    let badge = api::FIRST_EVENT;
+    for (timeout, fail_wake) in [(false, false), (true, false), (false, true)] {
+        let (mut r, fd) = queued_blob_context(badge, false);
+        gpu::TRACE.with_borrow_mut(|t| t.fail_wake = fail_wake);
+        let mut create = [2 | (1 << 32), 0, 1024 * 1024, 0, 0, 3];
+        assert_eq!(call(&mut r, fd, BLOB, &mut create), Ok(None));
+        if !fail_wake {
+            let deadline = r.poll_objects.render_release_deadline.unwrap();
+            assert_eq!(r.clock_deadline, Some(deadline));
+            handle_readiness_notification(&mut r, badge << 1);
+            r.monotonic_ticks = deadline - 1;
+            virtgpu::driver::poll_timelines(&mut r);
+            handle_readiness_changes(&mut r);
+            assert_eq!(create[1], 0);
+            assert!(r.poll_objects.render_leases.is_empty());
+            gpu::TRACE.with_borrow(|t| assert_eq!(t.calls.last().unwrap()[0], api::QUEUE_BLOB));
+            if timeout {
+                r.monotonic_ticks = deadline;
+                virtgpu::driver::poll_timelines(&mut r);
+            } else {
+                handle_readiness_notification(&mut r, badge);
+            }
+        }
+        handle_readiness_notification(&mut r, badge);
+        handle_readiness_changes(&mut r);
+        assert_eq!(r.poll_objects.render_release_deadline, None);
+        assert_eq!(create[1] >> 32, 78);
+        RETURNS.with_borrow(|ret| assert_eq!(ret.as_slice(), [(101, 0)]));
+        assert_eq!(r.poll_objects.render_leases.len(), 1);
+        close_mapped_blob(&mut r, fd, create[1] as u32);
+        gpu::TRACE.with_borrow(|t| {
+            assert_eq!(t.wakes, 1);
+            let ops: Vec<_> = t.calls.iter().map(|c| c[0]).collect();
+            assert!(ops.ends_with(&[api::QUEUE_BLOB, api::TAKE_BLOB, api::UNREF]));
+        });
+    }
+}
+
+#[test]
+fn queued_blob_fallback_is_only_before_submission() {
+    use nanami_uapi::gpu::venus::render as api;
+    for deny in [false, true] {
+        let (mut r, fd) = queued_blob_context(0, deny);
+        let mut create = [2 | (1 << 32), 0, 1024 * 1024, 0, 0, 0];
+        let result = call(&mut r, fd, BLOB, &mut create).unwrap();
+        if result.is_none() {
+            handle_readiness_changes(&mut r);
+            RETURNS.with_borrow(|ret| assert_eq!(ret.as_slice(), [(101, 0)]));
+        }
+        assert_eq!(create[1] >> 32, 78);
+        gpu::TRACE.with_borrow(|t| {
+            assert_eq!(t.wakes, 0);
+            let count = |op| t.calls.iter().filter(|c| c[0] == op).count();
+            assert_eq!((count(api::QUEUE_BLOB), count(api::BLOB)), (usize::from(!deny), 1));
+        });
+    }
+}
+
+#[test]
+fn queued_blob_drops_a_late_lease_and_does_not_copy_into_a_cancelled_request() {
+    use nanami_uapi::gpu::venus::render as api;
+    for cancelled in [true, false] {
+        let (mut r, fd) = queued_blob_context(api::FIRST_EVENT, false);
+        let mut create = [2 | (1 << 32), 0, 1024 * 1024, 0, 0, 0];
+        assert_eq!(call(&mut r, fd, BLOB, &mut create), Ok(None));
+        if cancelled {
+            r.clear_readiness_wait(1);
+        } else {
+            COPYOUT_ATTEMPTS.with(|n| n.set(0));
+            COPYOUT_FAIL_AT.with(|at| at.set(Some(0)));
+        }
+        handle_readiness_notification(&mut r, api::FIRST_EVENT);
+        handle_readiness_changes(&mut r);
+        COPYOUT_FAIL_AT.with(|at| at.set(None));
+        assert_eq!(create[1], 0);
+        assert!(r.poll_objects.render_leases.is_empty());
+        RETURNS.with_borrow(|ret| {
+            if cancelled { assert!(ret.is_empty()); }
+            else { assert_eq!(ret.as_slice(), [(101, -(EFAULT as isize))]); }
+        });
+        gpu::TRACE.with_borrow(|t| {
+            assert_eq!(t.calls.iter().filter(|c| c[0] == api::TAKE_BLOB).count(), 1);
+            assert_eq!(t.calls.iter().filter(|c| c[0] == api::UNREF).count(), 1);
+        });
+    }
+}
+
+#[test]
+fn queued_blob_transport_failure_is_not_replayed() {
+    use nanami_uapi::gpu::venus::render as api;
+    let (mut r, fd) = queued_blob_context(api::FIRST_EVENT, false);
+    gpu::TRACE.with_borrow_mut(|t| t.blob_error = Some(RequestError::Transport));
+    let mut create = [2 | (1 << 32), 0, 1024 * 1024, 0, 0, 0];
+    assert_eq!(call(&mut r, fd, BLOB, &mut create), Ok(None));
+    for _ in 0..2 {
+        handle_readiness_notification(&mut r, api::FIRST_EVENT);
+        handle_readiness_changes(&mut r);
+    }
+    RETURNS.with_borrow(|ret| assert_eq!(ret.as_slice(), [(101, -(EIO as isize))]));
+    assert_eq!(create[1], 0);
+    assert!(r.poll_objects.render_leases.is_empty());
+    assert!(r.poll_objects.render_blob.is_none());
+    assert!(r.poll_objects.render_release_deadline.is_none());
+    assert_eq!(call(&mut r, fd, BLOB, &mut create), Err(EIO));
+    gpu::TRACE.with_borrow(|t| {
+        let ops: Vec<_> = t.calls.iter().map(|c| c[0])
+            .filter(|&op| matches!(op, api::QUEUE_BLOB | api::TAKE_BLOB | api::BLOB | api::UNREF))
+            .collect();
+        assert_eq!(ops, [api::QUEUE_BLOB, api::TAKE_BLOB]);
+    });
+}
+
+#[test]
+fn queued_blob_reserves_capacity_and_orders_following_submissions() {
+    use nanami_uapi::gpu::venus::render as api;
+    use poll_objects::virtgpu::MAX_JOBS;
+    let (mut r, fd) = queued_blob_context(api::FIRST_EVENT, false);
+    let mut create = [2 | (1 << 32), 0, 1024 * 1024, 0, 0, 0];
+    assert_eq!(call(&mut r, fd, BLOB, &mut create), Ok(None));
+    r.files[fd].flags |= LINUX_O_NONBLOCK;
+    let command = [0x1234u32];
+    let mut args = [4u64 << 32, command.as_ptr() as u64, 0, 0, 0, 0, 0, 0];
+    for _ in 1..MAX_JOBS {
+        assert_eq!(call(&mut r, fd, EXEC, &mut args), Ok(Some(0)));
+    }
+    assert_eq!(call(&mut r, fd, EXEC, &mut args), Err(EAGAIN));
+    let count = |op| gpu::TRACE.with_borrow(|t| t.calls.iter().filter(|c| c[0] == op).count());
+    assert_eq!(count(api::SUBMIT), 0);
+    handle_readiness_notification(&mut r, api::FIRST_EVENT);
+    handle_readiness_changes(&mut r);
+    assert_eq!(count(api::TAKE_BLOB), 1);
+    assert_eq!(count(api::SUBMIT), MAX_JOBS - 1);
+    assert!(r.poll_objects.render_waiters.is_empty());
+    assert_eq!(create[1] >> 32, 78);
+}
+
+#[test]
+fn queued_blob_abandoned_waiter_has_no_right_to_copyout() {
+    use nanami_uapi::gpu::venus::render as api;
+    let (mut r, fd) = queued_blob_context(api::FIRST_EVENT, false);
+    let mut create = [2 | (1 << 32), 0, 1024 * 1024, 0, 0, 0];
+    assert_eq!(call(&mut r, fd, BLOB, &mut create), Ok(None));
+    // Cancellation owns a final reference while removing the task's wait.
+    let old = r.readiness_waiters.gpu.values().next().unwrap().clone();
+    r.clear_readiness_wait(1);
+    handle_readiness_notification(&mut r, api::FIRST_EVENT);
+    handle_readiness_changes(&mut r);
+    assert_eq!(create[1], 0);
+    assert_eq!(old.status.get(), None);
+    RETURNS.with_borrow(|ret| assert!(ret.is_empty()));
+    assert!(r.poll_objects.render_leases.is_empty());
+    gpu::TRACE.with_borrow(|t| {
+        assert_eq!(t.calls.iter().filter(|c| c[0] == api::TAKE_BLOB).count(), 1);
+        assert_eq!(t.calls.iter().filter(|c| c[0] == api::UNREF).count(), 1);
+    });
+}
+
+#[test]
+fn queued_blob_closing_the_context_cannot_redirect_a_late_grant() {
+    use nanami_uapi::gpu::venus::render as api;
+    let (mut r, fd) = queued_blob_context(api::FIRST_EVENT, false);
+    let mut create = [2 | (1 << 32), 0, 1024 * 1024, 0, 0, 0];
+    assert_eq!(call(&mut r, fd, BLOB, &mut create), Ok(None));
+    close_linux_fd(&mut r, 1, fd).unwrap();
+    let next = virtgpu::open(&mut r, 1, 0).unwrap();
+    assert_eq!(next, fd);
+    handle_readiness_notification(&mut r, api::FIRST_EVENT);
+    handle_readiness_changes(&mut r);
+    assert_eq!(create[1], 0);
+    assert!(r.poll_objects.render_leases.is_empty());
+    RETURNS.with_borrow(|ret| assert!(matches!(ret.as_slice(), [(101, v)] if *v < 0)));
+    gpu::TRACE.with_borrow(|t| {
+        let ops: Vec<_> = t.calls.iter().map(|c| c[0]).collect();
+        assert!(ops.ends_with(&[api::TAKE_BLOB, api::UNREF, api::CLOSE]));
+    });
+}
+
+#[test]
+fn queued_blob_cannot_outlive_a_failed_watchdog() {
+    use nanami_uapi::gpu::venus::render as api;
+    let (mut r, fd) = queued_blob_context(api::FIRST_EVENT, false);
+    // Queue behind a previous release, then fail the watchdog re-arm.
+    let block = api::FIRST_EVENT << 1;
+    let release = std::rc::Rc::new(std::cell::Cell::new(block));
+    r.poll_objects.render_adapter.get_mut().unwrap().release_badge = Some(release);
+    let mut create = [2 | (1 << 32), 0, 1024 * 1024, 0, 0, 0];
+    assert_eq!(call(&mut r, fd, BLOB, &mut create), Ok(None));
+    assert!(r.poll_objects.render_blob.is_none());
+    r.alarm_error = true;
+    handle_readiness_notification(&mut r, block);
+    handle_readiness_changes(&mut r);
+    assert!(r.poll_objects.render_blob.is_none());
+    assert!(r.poll_objects.render_release_deadline.is_none());
+    assert_eq!(create[1] >> 32, 78);
+    gpu::TRACE.with_borrow(|t| {
+        assert_eq!(t.wakes, 0);
+        let ops: Vec<_> = t.calls.iter().map(|c| c[0]).collect();
+        assert!(ops.ends_with(&[api::QUEUE_BLOB, api::TAKE_BLOB]));
+    });
+}

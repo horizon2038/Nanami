@@ -49,7 +49,9 @@ fn remember_run(runtime: &Runtime, group: Word, base: Word, page: Word, last: Wo
 /// A neighboring miss predicts a direction, never permission or backing.
 /// Restrict speculation to one ordinary RW VMA in the invalidated cluster.
 /// Alpha checks the complete interval again for existing ownership.
-fn anonymous_run_tip(runtime: &Runtime, pid: Word, page: Word, base: Word, bytes: Word) -> Option<Word> {
+fn anonymous_run_tip(
+    runtime: &Runtime, pid: Word, page: Word, base: Word, checked: bool,
+) -> Option<Word> {
     const PAGE: Word = 4096;
     let group = runtime.vm_group(pid);
     let tip = runtime.anonymous_writes.get(pid, group)?;
@@ -70,7 +72,7 @@ fn anonymous_run_tip(runtime: &Runtime, pid: Word, page: Word, base: Word, bytes
     // can use the rest of this cluster. Count only consecutive pages behind
     // the fault and stop before any repaired page in front of it.
     const SHORT_RUN: u32 = 8;
-    let pages = if mapping.size >= 1 << 20 {
+    let pages = if !checked || mapping.size >= 1 << 20 {
         let bits = recent_writes(runtime, group, base, page);
         let index = (page - base) / PAGE;
         let upper = bits >> index;
@@ -80,11 +82,18 @@ fn anonymous_run_tip(runtime: &Runtime, pid: Word, page: Word, base: Word, bytes
         } else {
             (lower.leading_zeros(), (upper >> 1).trailing_ones())
         };
-        if mapping.size >= 1 << 21 || behind >= SHORT_RUN { gap } else { gap.min(SHORT_RUN) }
+        // Newly enabled subranges often touch just the first two pages.
+        // Wait for a third consecutive miss before speculating on unshared RAM.
+        if !checked && behind < 2 { return None; }
+        if mapping.size >= 1 << 21 || (mapping.size >= 1 << 20 && behind >= SHORT_RUN) {
+            gap
+        } else {
+            gap.min(SHORT_RUN)
+        }
     } else { SHORT_RUN };
     let ahead = pages.saturating_sub(1) as Word * PAGE;
     let last = if previous < page {
-        page.saturating_add(ahead).min(base.checked_add(bytes)?.min(limit).checked_sub(PAGE)?)
+        page.saturating_add(ahead).min(base.checked_add(CLUSTER)?.min(limit).checked_sub(PAGE)?)
     } else {
         page.saturating_sub(ahead).max(base).max(mapping.base)
     };
@@ -222,32 +231,32 @@ pub(crate) fn materialize_private_write_fault(
     runtime: &Runtime, pid: Word, address: Word, architecture_code: Word,
 ) -> Option<bool> {
     const PAGE: Word = 4096;
-    if !cfg!(target_arch = "x86_64") || architecture_code & !7 != 0
-        || architecture_code & 2 == 0
-        // Readonly image/file aliases cannot cover a logically writable VMA.
-        // As with permission-checked copyout, only a fork or writable zero-COW
-        // construction can require detachment here. Those paths mark all VM
-        // peers; a WRITE upgrade of readonly backing already detaches it.
-        || !needs_checked_write_preparation(runtime, pid)
-    { return None; }
+    if !cfg!(target_arch = "x86_64") || architecture_code & !7 != 0 || architecture_code & 2 == 0 {
+        return None;
+    }
     let page = address & !(PAGE - 1);
     if page.checked_add(PAGE).is_none() { return None; }
+    let checked = needs_checked_write_preparation(runtime, pid);
+    let anonymous = option_env!("NANAMI_COMBINED_ANONYMOUS_FAULT") != Some("0")
+        && architecture_code & 1 == 0
+        && runtime.mapping_at(pid, page).is_some_and(|m| m.anonymous
+            && (checked || (m.prot == 3 && m.size > PAGE && !m.data_exempt)));
+    // A fork or writable zero alias may require detachment. Without either
+    // we can still batch missing writes in an ordinary RW reservation.
+    // Keep present faults, initial stacks and single-page sampling on their
+    // original paths. Never use DETACH alone to allocate an unshared page.
+    if !checked && !anonymous { return None; }
     let Some(permissions) = runtime.mapping_prot(pid, page, PAGE) else { return None; };
     if permissions & !7 != 0 || permissions & 2 == 0
         || !runtime.memory_access_allowed(pid, page, PAGE, 2)
     { return None; }
-    runtime.readonly_mapping.set(runtime.vm_group(pid), crate::state::ReadonlyMapping::EMPTY);
-    // A missing anonymous write often has no shared backing to detach.
-    // Try fresh backing before stopping other VM users. If Alpha
-    // declines, keep one barrier across DETACH and population.
-    let anonymous = option_env!("NANAMI_COMBINED_ANONYMOUS_FAULT") != Some("0")
-        && architecture_code & 1 == 0
-        && runtime.mapping_at(pid, page).is_some_and(|mapping| mapping.anonymous);
     let fused = anonymous && permissions == 3 && page != 0 && fused_anonymous_fault_supported(runtime);
+    if !checked && !fused { return None; }
+    runtime.readonly_mapping.set(runtime.vm_group(pid), crate::state::ReadonlyMapping::EMPTY);
     // DETACH_POPULATE can repair adjacent aliases of the same zero frame.
     // Invalidate the entire possible cluster, even for a one-byte write.
     let base = page & !(CLUSTER - 1);
-    let tip = if fused { anonymous_run_tip(runtime, pid, page, base, CLUSTER) } else { None };
+    let tip = if fused { anonymous_run_tip(runtime, pid, page, base, checked) } else { None };
     let mut repaired = page;
     let views = super::guest_views::BeforeMmap::capture(runtime, pid);
     let live = match tip {

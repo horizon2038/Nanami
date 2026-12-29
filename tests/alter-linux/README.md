@@ -3311,8 +3311,13 @@ its 2 MiB interval. The resident count includes shared aliases with deferred
 PTEs on Alter and does not measure the number of distinct physical frames.
 
 Build `anonymous-first-access.c` with the same flags and run it after the
-timed tests. Require `FIRST-ACCESS-PASS`. It fills a page through a pipe
-read before the first pair of adjacent loads, then checks data after another
+timed tests. Require `FIRST-ACCESS-PASS`. Before forking or reserving 2 MiB,
+the probe makes twelve pages writable between two guards and writes in
+both directions. A byte read from a pipe and the surrounding zeros must
+survive disabling and restoring access.
+
+For the larger mappings, the probe fills a page through a pipe read
+before the first pair of adjacent loads, then checks data after another
 pipe read and a child's private writes. The starting offsets include a pair
 that crosses a 64-page window and the last two pages of the mapping.
 Run all offsets in each of three modes. The first maps 2 MiB read/write

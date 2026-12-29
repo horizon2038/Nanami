@@ -98,7 +98,10 @@ struct Process {
     rootfs: Rootfs,
     signals: Signals,
 }
-struct Mapping { base: Word, size: Word, prot: Word, anonymous: bool }
+struct Mapping { base: Word, size: Word, prot: Word, anonymous: bool, data_exempt: bool }
+fn file_mapping(base: Word, size: Word, prot: Word) -> Mapping {
+    Mapping { base, size, prot, anonymous: false, data_exempt: false }
+}
 struct Mappings(Word, Vec<Mapping>);
 impl Mappings {
     fn record_anonymous_write(&self, _: Word) {}
@@ -964,7 +967,7 @@ fn fork_barrier_quiesces_running_peers_even_without_shared_markers() {
 fn large_mapping_mutations_stop_peers_before_the_rpc_and_resume_after_failure() {
     for fail in [false, true] {
         let mut r=setup(); r.managed.truncate(2);
-        r.managed[0].mappings.1.push(Mapping {base:0x400000,size:1<<21,prot:3,anonymous:false});
+        r.managed[0].mappings.1.push(file_mapping(0x400000, 1 << 21, 3));
         let result=production::with_mapping_mutation(&r,1,0x401000,4096,false,|| {
             write()?; if fail {Err(EIO)} else {Ok(91)}
         });
@@ -983,7 +986,7 @@ fn large_constructors_stop_peers_before_vma_publication_but_small_fresh_chunks_d
         (0x5ff000,4096,false,true),
     ] {
         let mut r=setup(); r.managed.truncate(2);
-        r.managed[0].mappings.1.push(Mapping {base:0x400000,size:1<<21,prot:3,anonymous:false});
+        r.managed[0].mappings.1.push(file_mapping(0x400000, 1 << 21, 3));
         production::with_mapping_mutation(&r,1,base,bytes,creating,write).unwrap();
         if barrier { calls(&[Call::Suspend(102),Call::Write,Call::Resume(102)]); }
         else {calls(&[Call::Write]);}
@@ -995,7 +998,7 @@ fn huge_protect_combines_shape_and_cow_barriers_without_nested_resume() {
     for marker in [false,true] {
         let mut r=setup(); r.managed.truncate(2);
         r.managed[0].vm_private_shared=marker;
-        r.managed[0].mappings.1.push(Mapping {base:0x400000,size:1<<21,prot:3,anonymous:false});
+        r.managed[0].mappings.1.push(file_mapping(0x400000, 1 << 21, 3));
         BACKEND.with_borrow_mut(|b|b.shared=false);
         production::with_private_protect(&r,1,0x401000,4096,write).unwrap();
         if marker {calls(&[Call::Query,Call::Suspend(102),Call::Write,Call::Resume(102)]);}
@@ -1003,7 +1006,7 @@ fn huge_protect_combines_shape_and_cow_barriers_without_nested_resume() {
     }
     let mut r=setup();r.managed.truncate(2);
     r.managed[0].vm_writable_private_shared=false;
-    r.managed[0].mappings.1.push(Mapping {base:0x400000,size:1<<21,prot:3,anonymous:false});
+    r.managed[0].mappings.1.push(file_mapping(0x400000, 1 << 21, 3));
     production::with_checked_private_write(&r,1,0x401000,4,write).unwrap();
     calls(&[Call::Write]);
 }
@@ -1220,7 +1223,7 @@ fn unmarked_readonly_and_none_backing_still_detach_before_privileged_write_or_up
             let mut r = setup(); r.managed.truncate(1);
             r.managed[0].vm_private_shared = false;
             r.managed[0].vm_writable_private_shared = false;
-            r.managed[0].mappings.1.push(Mapping { base: 0x400000, size: 4096, prot: rights, anonymous: false });
+            r.managed[0].mappings.1.push(file_mapping(0x400000, 4096, rights));
             let result = if protect {
                 production::with_private_protect(&r, 1, 0x400000, 4096, || write())
             } else {
@@ -1239,7 +1242,7 @@ fn unmarked_readonly_backing_retains_query_stop_ack_and_failed_stop_policy() {
     for fail in [false, true] {
         let mut r = setup();
         for p in &mut r.managed { p.vm_private_shared = false; p.vm_writable_private_shared = false; }
-        r.managed[0].mappings.1.push(Mapping { base: 0x400000, size: 4096, prot: 1, anonymous: false });
+        r.managed[0].mappings.1.push(file_mapping(0x400000, 4096, 1));
         if fail { BACKEND.with_borrow_mut(|b| b.fail_stop = 104); }
         assert_eq!(production::with_private_protect(&r, 1, 0x400000, 4096, || write()),
             if fail { Err(EIO) } else { Ok(91) });
@@ -1260,7 +1263,7 @@ fn anonymous_fault_fixture() -> Runtime {
     let mut runtime = setup();
     runtime.managed.truncate(3);
     runtime.managed[0].mappings.1.push(Mapping {
-        base: 0x12000, size: 4096, prot: 3, anonymous: true,
+        base: 0x12000, size: 4096, prot: 3, data_exempt: false, anonymous: true,
     });
     BACKEND.with_borrow_mut(|backend| backend.shared = false);
     runtime
@@ -1298,9 +1301,7 @@ fn a_file_replacing_the_initial_stack_keeps_the_file_fault_fallback() {
     }
     let mut runtime = anonymous_fault_fixture();
     let address = LINUX_STACK_TOP - 4096;
-    runtime.managed[0].mappings.1[0] = Mapping {
-        base: address, size: 4096, prot: 3, anonymous: false,
-    };
+    runtime.managed[0].mappings.1[0] = file_mapping(address, 4096, 3);
     assert!(!private_repaired(&runtime, 1, address, 6));
     calls(&[Call::Suspend(102), Call::Suspend(103), Call::Detach,
         Call::Resume(103), Call::Resume(102)]);
@@ -1527,7 +1528,7 @@ fn interleaved_writers_keep_independent_directions_and_declines() {
     let mut runtime = anonymous_fault_fixture();
     runtime.managed[0].mappings.1[0].size = 0x40000;
     runtime.managed[1].mappings.1.push(Mapping {
-        base: 0x12000, size: 0x40000, prot: 3, anonymous: true,
+        base: 0x12000, size: 0x40000, prot: 3, data_exempt: false, anonymous: true,
     });
     BACKEND.with_borrow_mut(|b| b.fused_supported = true);
     for (pid, page, decline, operation) in [
@@ -1574,7 +1575,8 @@ fn run_hints_never_override_mapping_identity_or_replay_a_failed_operation() {
             0 => runtime.anonymous_run_support.set(Some(false)),
             1 => runtime.anonymous_writes.record(1, 2, 0x12000, false),
             2 | 3 => runtime.managed[0].mappings.1.push(Mapping {
-                base: 0x16000, size: 4096, anonymous: kind == 2, prot: if kind == 2 { 1 } else { 3 },
+                base: 0x16000, size: 4096, data_exempt: false,
+                anonymous: kind == 2, prot: if kind == 2 { 1 } else { 3 },
             }),
             _ => BACKEND.with_borrow_mut(|b| b.fail_fused = true),
         }
@@ -1846,5 +1848,108 @@ fn fresh_point_never_replaces_an_existing_cow_or_interrupts_a_predicted_run() {
             _ => calls(&[Call::Suspend(102), Call::Suspend(103), Call::Detach,
                 Call::Invalidate, Call::Protect, Call::Resume(103), Call::Resume(102)]),
         }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn unshared_fault_fixture() -> Runtime {
+    let mut r = anonymous_fault_fixture();
+    for task in &mut r.managed { task.vm_writable_private_shared = false; }
+    r.managed[0].mappings.1[0].size = 12 * 4096;
+    r
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn unshared_anonymous_misses_use_live_runs_without_changing_copyout_policy() {
+    if option_env!("NANAMI_FUSED_ANONYMOUS_FAULT") == Some("0")
+        || option_env!("NANAMI_COMBINED_ANONYMOUS_FAULT") == Some("0")
+    { return; }
+    for (first, second, third, last) in [
+        (0x12000, 0x13000, 0x14000, 0x1b000),
+        (0x1d000, 0x1c000, 0x1b000, 0x14000),
+    ] {
+        let mut r = unshared_fault_fixture();
+        r.fresh_page_support = true;
+        r.fresh_run_support.set(Some(true));
+        BACKEND.with_borrow_mut(|b| b.fused_supported = true);
+        for addr in [first, second, third] {
+            assert_eq!(production::materialize_private_write_fault(&r, 1, addr + 1, 6), Some(true));
+        }
+        calls(&[Call::Invalidate, Call::Point(first), Call::Invalidate, Call::Point(second),
+            Call::Invalidate, Call::FreshRun(third, last)]);
+        assert_eq!(r.anonymous_writes.get(1, 1).unwrap().page, last);
+        assert!(!production::needs_checked_write_preparation(&r, 1));
+        assert_eq!(production::materialize_private_write_fault(&r, 1, first, 7), None);
+    }
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn an_older_store_across_a_gap_does_not_extend_an_unshared_pair() {
+    if option_env!("NANAMI_FUSED_ANONYMOUS_FAULT") == Some("0")
+        || option_env!("NANAMI_COMBINED_ANONYMOUS_FAULT") == Some("0")
+    { return; }
+    for pages in [[0x12000, 0x14000, 0x15000], [0x1d000, 0x1b000, 0x1a000]] {
+        let mut r = unshared_fault_fixture();
+        r.fresh_page_support = true;
+        r.fresh_run_support.set(Some(true));
+        BACKEND.with_borrow_mut(|b| b.fused_supported = true);
+        for page in pages {
+            assert_eq!(production::materialize_private_write_fault(&r, 1, page, 6), Some(true));
+        }
+        calls(&[Call::Invalidate, Call::Point(pages[0]), Call::Invalidate, Call::Point(pages[1]),
+            Call::Invalidate, Call::Point(pages[2])]);
+    }
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn unshared_faults_require_ordinary_multi_page_rw_and_a_supported_constructor() {
+    for case in 0..11 {
+        let mut r = unshared_fault_fixture();
+        let vma = &mut r.managed[0].mappings.1[0];
+        let mut code = 6;
+        match case {
+            0 => code = 7,
+            1 => code = 4,
+            2 => code = 22,
+            3 => vma.anonymous = false,
+            4 => vma.size = 4096,
+            5 => vma.data_exempt = true,
+            6 => r.fault_permissions = Some(7),
+            7 => r.fault_permissions = Some(2),
+            8 => r.fault_access = false,
+            9 => vma.prot = 1,
+            _ => (),
+        }
+        BACKEND.with_borrow_mut(|b| b.fused_supported = case != 10);
+        assert_eq!(production::materialize_private_write_fault(&r, 1, 0x12345, code), None, "case {case}");
+        calls(&[]);
+        assert!(r.anonymous_writes.get(1, 1).is_none());
+    }
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn unshared_miss_stops_peers_only_on_decline_and_never_retries_a_lost_result() {
+    if option_env!("NANAMI_FUSED_ANONYMOUS_FAULT") == Some("0")
+        || option_env!("NANAMI_COMBINED_ANONYMOUS_FAULT") == Some("0")
+    { return; }
+    for lost in [true, false] {
+        let mut r = unshared_fault_fixture();
+        r.fresh_page_support = true;
+        BACKEND.with_borrow_mut(|b| {
+            b.fused_supported = true;
+            b.fail_fused = lost;
+            b.decline_run = !lost;
+        });
+        assert_eq!(production::materialize_private_write_fault(&r, 1, 0x12345, 6), Some(!lost));
+        let mut expected = vec![Call::Invalidate, Call::Point(0x12000)];
+        if !lost {
+            expected.extend([Call::Suspend(102), Call::Suspend(103), Call::Invalidate,
+                Call::Fused, Call::Resume(103), Call::Resume(102)]);
+        }
+        calls(&expected);
     }
 }

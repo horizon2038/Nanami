@@ -43,10 +43,41 @@ static int check(int *fd, int idx, enum mode mode) {
     }
     return munmap((void *)m, SIZE) == 0 ? 0 : 9;
 }
+/* Run before fork and the first large request. Write into the middle
+ * of a reservation in either direction. A predicted run can meet an
+ * existing page initialized by read(), or the end of the writable VMA. */
+static int small_reservation(int *fd, int backwards, int preload) {
+    enum { N = 12, SPAN = N * PAGE, BYTES = SPAN + 2 * PAGE };
+    int rw = PROT_READ | PROT_WRITE;
+    unsigned char *base = mmap(NULL, BYTES, PROT_NONE,
+                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (base == MAP_FAILED || mprotect(base + PAGE, SPAN, rw)) return 14;
+    volatile unsigned char *m = base + PAGE;
+    if (preload && !copyout(m + 6 * PAGE + 7, fd, 42)) return 15;
+    for (int i = 0; i < N; ++i) {
+        int page = backwards ? N - i - 1 : i;
+        m[page * PAGE + 3] = (unsigned char)(page + 1);
+    }
+    if (mprotect(base + PAGE, SPAN, PROT_NONE) || mprotect(base, BYTES, rw)) return 16;
+    for (int i = 0; i < BYTES; ++i) {
+        int page = i / PAGE, offset = i % PAGE;
+        int expected = offset == 3 && page >= 1 && page <= N ? page : 0;
+        if (preload && page == 7 && offset == 7) expected = 42;
+        if (base[i] != expected) return 17;
+    }
+    return munmap(base, BYTES) == 0 ? 0 : 18;
+}
 int main(void) {
     const int offsets[] = {0, 63, 510};
     int fd[2];
     if (pipe(fd)) return 11;
+    for (int i = 0; i < 4; ++i) {
+        int rc = small_reservation(fd, i & 1, i >> 1);
+        if (rc) {
+            fprintf(stderr, "small-reservation case=%d rc=%d\n", i, rc);
+            return rc;
+        }
+    }
     for (unsigned i = 0; i < sizeof(offsets)/sizeof(*offsets); ++i) {
         for (int mode = DIRECT; mode <= REACTIVATED; ++mode) {
             int rc = check(fd, offsets[i], mode);

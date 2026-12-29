@@ -101,6 +101,9 @@ struct Model {
     pci_command: u32,
     msix: bool,
     acks: usize,
+    interrupt_badges: std::collections::VecDeque<Word>,
+    deferred_badges: Word,
+    ack_failure: bool,
     watches: Vec<(Word, Word, Word)>,
     notices: Vec<Word>,
     alarm: usize,
@@ -152,6 +155,9 @@ impl Default for Model {
             pci_command: 0,
             msix: false,
             acks: 0,
+            interrupt_badges: Default::default(),
+            deferred_badges: 0,
+            ack_failure: false,
             watches: Vec::new(),
             notices: Vec::new(),
             alarm: 0,
@@ -1089,7 +1095,7 @@ pub use irq::{device, ipc, request_irq_receiver, request_notification_port_creat
 #[path = "../../nanami/servers/libs/nanami-client/src/device/message.rs"]
 mod message;
 mod interrupt {
-    pub type Receiver = super::message::Receiver<26, 27>;
+    pub type Receiver = super::message::Receiver<{ super::PROCESS_SLOT_NOTIFICATION }, 27>;
 }
 
 #[test]
@@ -1126,6 +1132,58 @@ fn msix_uses_pci_table_and_masks_unused_entries() {
         model(|m| wire::put32(&mut m.cfg, 0x78, bad));
         assert!(transport_pci::Pci::new(1, device).is_err());
     }
+}
+
+#[test]
+fn shared_irq_preserves_ring_wakes_across_display_waits_and_timeouts() {
+    use nanami_uapi::{gpu::venus::render::RING_EVENT, timer::TIMER_NOTIFICATION_IDENTIFIER_BIT};
+    for timeout in [false, true] {
+        reset();
+        let mut q = queue();
+        let mut irq = interrupt::Receiver::new().unwrap();
+        model(|m| {
+            let available = m.local(m.address(40), 32);
+            unsafe { store16(available, 0) };
+            // The first badge must not be mistaken for an MSI. Never replay
+            // it inside this wait, including when the device gets stuck.
+            m.interrupt_badges.push_back(RING_EVENT | TIMER_NOTIFICATION_IDENTIFIER_BIT);
+            m.interrupt_badges.push_back(RING_EVENT);
+            if timeout {
+                m.fault = Fault::Stuck;
+            } else {
+                m.interrupt_badges.push_back(RING_EVENT | (1 << 32));
+            }
+        });
+        let result = irq.wait_message(24);
+        assert_eq!(result, if timeout { Err(RequestError::Transport) } else { Ok(()) });
+        model(|m| {
+            assert!(m.interrupt_badges.is_empty());
+            assert_eq!(m.deferred_badges, RING_EVENT);
+            assert_eq!(m.acks, if timeout { 1 } else { 2 });
+        });
+        q.reset().unwrap();
+    }
+}
+
+#[test]
+fn shared_irq_acknowledges_stale_delivery_without_a_context_timeline() {
+    use nanami_uapi::gpu::venus::render::RING_EVENT;
+    reset();
+    model(|m| m.msix = true);
+    let mut q = queue();
+    assert!(!q.fence_events());
+    assert!(q.receive_notification(RING_EVENT).unwrap());
+    assert_eq!(model(|m| m.acks), 1);
+    assert!(q.receive_notification(RING_EVENT | (1 << 32)).unwrap());
+    assert_eq!(model(|m| m.acks), 2);
+    model(|m| m.ack_failure = true);
+    assert!(q.receive_notification(RING_EVENT).unwrap());
+    assert!(q.ensure_healthy().is_ok());
+    assert_eq!(q.receive_notification(RING_EVENT | (1 << 32)), Err(RequestError::Transport));
+    assert!(q.ensure_healthy().is_err());
+    model(|m| m.ack_failure = false);
+    assert!(model(|m| m.notices.is_empty()));
+    q.reset().unwrap();
 }
 
 #[test]
@@ -1183,7 +1241,7 @@ fn interrupt_timeout_pins_backing_until_acknowledged_reset() {
 fn message_receiver_requires_the_granted_badge_and_bounds_a_missing_message() {
     reset();
     let mut queue = queue();
-    let mut receiver = interrupt::Receiver::new().unwrap();
+    let mut receiver = message::Receiver::<26, 27>::new().unwrap();
     model(|m| {
         let available = m.local(m.address(40), 32);
         unsafe { store16(available, 0) };
@@ -1352,10 +1410,10 @@ fn fence_events_cover_inline_interrupt_and_display_races_without_false_retiremen
     reset();
     model(|m| { m.aperture = true; m.low_features = !0; m.msix = true; });
     let mut q = queue();
-    q.context_fences = true;
-    assert_eq!(q.bind_fence_events(|_| Err(RequestError::Protocol)), Err(RequestError::Protocol));
+    assert_eq!(q.enable_fence_events(), Err(RequestError::Unsupported));
     assert!(!q.fence_events());
-    q.bind_fence_events(|port| { assert_eq!(port, 26); Ok(()) }).unwrap();
+    q.context_fences = true;
+    q.enable_fence_events().unwrap();
     assert_eq!(q.watch(7, 101), Ok(FIRST_EVENT));
     assert_eq!(q.watch(7, 101), Ok(FIRST_EVENT));
     assert_eq!(q.watch(8, 102), Ok(FIRST_EVENT << 1));
@@ -1367,8 +1425,9 @@ fn fence_events_cover_inline_interrupt_and_display_races_without_false_retiremen
     // Already retired before the interrupt arm. A pair of completions
     // in one context should cause only one wake.
     let mask = q.defer(&cmd, 1).unwrap() | q.defer(&cmd, 2).unwrap();
-    q.service_events(0).unwrap();
-    q.service_events(1).unwrap(); // stale alarm
+    q.service_events().unwrap();
+    assert!(!q.receive_notification(1).unwrap()); // stale alarm
+    q.service_events().unwrap();
     assert_eq!(model(|m| m.notices.clone()), [80]);
     assert_eq!(flags(), 1);
     assert_eq!(q.poll(7), Ok((mask, 0)));
@@ -1379,25 +1438,55 @@ fn fence_events_cover_inline_interrupt_and_display_races_without_false_retiremen
     });
     let a = q.defer(&cmd, 3).unwrap();
     let b = q.defer(&cmd, 4).unwrap();
-    q.service_events(0).unwrap();
+    q.service_events().unwrap();
     assert_eq!(flags(), 0);
     let before = model(|m| m.acks);
-    q.service_events(1 << 32).unwrap();
+    assert!(!q.receive_notification(1 << 32).unwrap());
+    q.service_events().unwrap();
     assert_eq!(model(|m| m.acks), before + 1);
     assert_eq!(q.poll(7), Ok((0, 0)));
     finish();
     q.execute(&wire::Command::display_info(), wire::OK_DISPLAY_INFO, wire::DISPLAY_INFO_BYTES).unwrap();
-    q.service_events(0).unwrap();
+    q.service_events().unwrap();
     assert_eq!(flags(), 0);
     assert_eq!(q.poll(7), Ok((b, 0)));
     finish();
-    q.service_events(1 << 32).unwrap();
+    assert!(!q.receive_notification(1 << 32).unwrap());
+    q.service_events().unwrap();
     assert_eq!(q.poll(7), Ok((a, 0)));
     assert_eq!(flags(), 1);
     assert_eq!(model(|m| m.notices.clone()), [80, 80, 80]);
     q.unwatch(7);
     assert_eq!(q.watch(9, 103), Ok(FIRST_EVENT));
     assert_eq!(model(|m| *m.watches.last().unwrap()), (103, 80, FIRST_EVENT));
+    q.reset().unwrap();
+}
+
+#[test]
+fn failed_shared_irq_prompts_one_poll_without_retiring_dma() {
+    use nanami_uapi::gpu::venus::render::RING_EVENT;
+    reset();
+    model(|m| { m.aperture = true; m.low_features = !0; m.msix = true; m.hold = true; });
+    let mut q = queue();
+    q.context_fences = true;
+    q.enable_fence_events().unwrap();
+    q.watch(7, 101).unwrap();
+    q.watch(8, 102).unwrap();
+    let mut cmd = [0; 32];
+    wire::put32(&mut cmd, 0, 0x207);
+    wire::put32(&mut cmd, 16, 7);
+    for ring in [1, 2] {
+        q.defer(&cmd, ring).unwrap();
+    }
+    q.service_events().unwrap();
+    model(|m| m.ack_failure = true);
+    assert_eq!(q.receive_notification(RING_EVENT | (1 << 32)), Err(RequestError::Transport));
+    q.service_events().unwrap();
+    q.service_events().unwrap();
+    assert_eq!(model(|m| m.notices.clone()), [80]);
+    assert!(q.poll(7).is_err());
+    assert_eq!(model(|m| m.held.len()), 2);
+    model(|m| m.ack_failure = false);
     q.reset().unwrap();
 }
 

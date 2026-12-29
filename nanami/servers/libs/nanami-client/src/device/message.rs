@@ -1,5 +1,6 @@
-//! Dedicated pc99 message interrupt receiver. Allocate a private notification
-//! slot per device queue. A badge indicates delivery only. Each driver
+//! pc99 message interrupt receiver. Use a private notification per queue
+//! or share the service loop's process notification for a single queue.
+//! A badge indicates delivery only. Each driver
 //! must validate completion using its own device state.
 use crate::{
     device::{IrqRoute, PC99_DEVICE_VECTOR_END, PC99_DEVICE_VECTOR_FIRST},
@@ -17,7 +18,9 @@ pub struct Receiver<const NOTIFICATION: Word, const INTERRUPT: Word> {
 
 impl<const NOTIFICATION: Word, const INTERRUPT: Word> Receiver<NOTIFICATION, INTERRUPT> {
     pub fn new() -> Result<Self, RequestError> {
-        nanami_runtime::request_notification_port_create(NOTIFICATION, 0)?;
+        if NOTIFICATION != nanami_runtime::PROCESS_SLOT_NOTIFICATION {
+            nanami_runtime::request_notification_port_create(NOTIFICATION, 0)?;
+        }
         let route = IrqRoute {
             number: nanami_runtime::IRQ_MESSAGE,
             level: false,
@@ -69,6 +72,22 @@ impl<const NOTIFICATION: Word, const INTERRUPT: Word> Receiver<NOTIFICATION, INT
         timer: Word,
         ready: impl Fn(bool) -> bool,
     ) -> Result<bool, RequestError> {
+        let mut deferred = 0;
+        let result = self.wait_for_delivery(timer, ready, &mut deferred);
+        // The next service receive will see any coalesced work. Restoring
+        // it inside the loop would feed it straight back into our own wait.
+        if NOTIFICATION == nanami_runtime::PROCESS_SLOT_NOTIFICATION {
+            ipc::preserve_interrupted_notification(deferred);
+        }
+        result
+    }
+
+    fn wait_for_delivery(
+        &mut self,
+        timer: Word,
+        ready: impl Fn(bool) -> bool,
+        deferred: &mut Word,
+    ) -> Result<bool, RequestError> {
         let (start, hz) = self.clock.sample(timer)?;
         if hz == 0 {
             return Err(RequestError::Protocol);
@@ -78,8 +97,8 @@ impl<const NOTIFICATION: Word, const INTERRUPT: Word> Receiver<NOTIFICATION, INT
             .ok_or(RequestError::Protocol)?;
         let mut now = start;
         let mut interrupted = false;
-        // Reuse one earlier watchdog alarm across requests. The private port
-        // latches it even if the service is idle. Only rearm on expiration.
+        // Reuse an earlier alarm until its deadline passes. The service
+        // loop may consume that alarm while the queue is idle.
         while !ready(interrupted) {
             if now >= end {
                 return Err(RequestError::Transport);
@@ -92,6 +111,7 @@ impl<const NOTIFICATION: Word, const INTERRUPT: Word> Receiver<NOTIFICATION, INT
                 }
             }
             let badges = ipc::notification_wait(self.notification())?;
+            *deferred |= badges & !(self.badge | nanami_uapi::timer::TIMER_NOTIFICATION_IDENTIFIER_BIT);
             if self.acknowledge(badges)? {
                 interrupted = true;
             }

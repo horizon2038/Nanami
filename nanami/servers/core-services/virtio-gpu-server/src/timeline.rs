@@ -99,14 +99,15 @@ impl Timelines {
 }
 
 impl<T: Transport> Queue<T> {
-    pub fn bind_fence_events(
-        &mut self, bind: impl FnOnce(Word) -> Result<(), RequestError>,
-    ) -> Result<(), RequestError> {
+    pub fn enable_fence_events(&mut self) -> Result<(), RequestError> {
         if !self.context_fences || !self.interrupt_enabled {
             return Err(RequestError::Unsupported);
         }
         let irq = self.irq.as_ref().ok_or(RequestError::Protocol)?;
-        bind(irq.notification())?;
+        // Keep the process port bound. Supervisors send ring work to that
+        // same port and an MSI alone can never stand in for a ring wake.
+        let port = nanami_runtime::ipc::process_slot_descriptor(nanami_runtime::PROCESS_SLOT_NOTIFICATION);
+        if irq.notification() != port { return Err(RequestError::Unsupported); }
         self.timelines.events = true;
         Ok(())
     }
@@ -163,16 +164,50 @@ impl<T: Transport> Queue<T> {
         }
     }
 
+    /// A ring kick can itself issue a synchronous command. Acknowledge
+    /// any coalesced MSI before dispatching it so the next interrupt can
+    /// arrive during that wait, even without a context timeline.
+    pub fn receive_notification(&mut self, badges: Word) -> Result<bool, RequestError> {
+        if self.interrupt_enabled && !self.failed {
+            self.irq.as_ref().ok_or(RequestError::Protocol)
+                .and_then(|irq| irq.acknowledge(badges))
+                .inspect_err(|_| self.failed = true)?;
+        }
+        Ok(badges & api::RING_EVENT != 0)
+    }
+
     /// Run between requests, never while pair zero is in flight. The
     /// used index recheck covers completions racing the interrupt arm,
     /// and those already consumed alongside a display response.
-    pub fn service_events(&mut self, badges: Word) -> Result<(), RequestError> {
-        if !self.timelines.events || self.failed {
+    pub fn service_events(&mut self) -> Result<(), RequestError> {
+        if !self.timelines.events {
             return Ok(());
         }
-        if badges != 0 {
-            self.irq.as_ref().ok_or(RequestError::Protocol)?.acknowledge(badges)?;
+        let result = if self.failed { Ok(()) } else { self.collect_events() };
+        if self.failed {
+            // A transport error can prevent every subsequent interrupt.
+            // Wake each affected listener once to observe the error via
+            // POLL. Only an acknowledged device reset releases the DMA.
+            self.timelines.events = false;
+            for flight in &self.timelines.flights {
+                if flight.context != 0 {
+                    if let Some(index) = self.timelines.listener(flight.context) {
+                        self.timelines.ready |= 1 << index;
+                    }
+                }
+            }
         }
+        while self.timelines.ready != 0 {
+            let index = self.timelines.ready.trailing_zeros() as Word;
+            self.timelines.ready &= self.timelines.ready - 1;
+            // A dead peer cannot affect queue health. Live peers also
+            // have a watchdog and must validate completion using POLL.
+            Self::notify_listener(index);
+        }
+        result
+    }
+
+    fn collect_events(&mut self) -> Result<(), RequestError> {
         if self.timelines.waiting != 0 {
             if !self.timelines.armed {
                 unsafe { store16(self.local + AVAIL, 0) };
@@ -192,13 +227,6 @@ impl<T: Transport> Queue<T> {
         if self.timelines.waiting == 0 && self.timelines.armed {
             unsafe { store16(self.local + AVAIL, AVAILABLE_NO_INTERRUPT) };
             self.timelines.armed = false;
-        }
-        while self.timelines.ready != 0 {
-            let index = self.timelines.ready.trailing_zeros() as Word;
-            self.timelines.ready &= self.timelines.ready - 1;
-            // A dead peer cannot affect queue health. Live peers also
-            // have a watchdog and must validate completion using POLL.
-            Self::notify_listener(index);
         }
         Ok(())
     }

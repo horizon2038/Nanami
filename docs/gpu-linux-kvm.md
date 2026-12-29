@@ -4839,6 +4839,32 @@ On the ordinary Debian disk and QEMU 10.0.13 the host context
 timeline feature is disabled. Vulkan timeline semaphores and
 exporting pending sync files are separate operations.
 
+#### Ring notifications and context completion
+
+The opt-in transport uses the process notification port for the
+control queue's MSI-X vector. The supervisor can wake the same loop
+for an unfenced Venus ring update without a synchronous service call.
+A control command waiting for a used descriptor can consume both badges.
+It acknowledges the interrupt, checks the used index and defers other
+work until the wait returns, including on a timeout. The service loop
+acknowledges a combined interrupt before running ring work that may
+itself need the next interrupt. A timer or ring wake by itself never
+retires a fence. On a transport failure, listeners with outstanding
+requests get one prompt to poll for the error. DMA ownership lasts
+until an acknowledged reset. The default transport retains its
+private IRQ port.
+
+A local check on the N150 used four KVM vCPUs, 4 GiB of RAM, QEMU
+11.1.4, virglrenderer 1.3.0, the queued X11 CPU blit and Chromium
+156 with ANGLE and Vulkan. Both boots advertised `timelines=true`.
+For a 30 s full-screen YouTube replay at 1920 × 1080 and normal
+speed (video `OLxY0HDakRk`), Chromium reported 517 dropped frames
+out of 1800 with synchronous ring updates and 167 out of 1800 with
+notifications. In the last 15 s, reading the changing frame numbers
+from the host scanout yielded 42.7 and 55.0 distinct frames/s.
+These are individual runs, with CPU AV1 decoding, below 60 frames/s.
+They do not measure the physical Coffee Lake display path.
+
 ### Performance on the release fixtures
 
 Use the mixed disk with the Wayland probe and the default context

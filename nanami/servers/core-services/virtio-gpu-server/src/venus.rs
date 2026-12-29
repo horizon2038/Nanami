@@ -120,7 +120,7 @@ impl Renderer {
         // alone, even on hosts lacking context-aware fence dispatch.
         const MULTIPLE_TIMELINES: usize = 24 + codec::EXTENSION_BYTES;
         queue.context_fences = server.count() != 0
-            && option_env!("NANAMI_VIRTIO_CONTEXT_FENCES") == Some("1")
+            && crate::interrupt::CONTEXT_FENCES
             && caps.len() >= MULTIPLE_TIMELINES + 4
             && read32(caps, MULTIPLE_TIMELINES) == 1
             && queue.supports_timelines();

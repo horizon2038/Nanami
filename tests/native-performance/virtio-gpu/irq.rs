@@ -19,7 +19,8 @@ pub fn request_irq_receiver(
     slot: Word,
     irq: Word,
 ) -> Result<Grant, RequestError> {
-    assert_eq!((route.number, cpu, slot, irq), (IRQ_MESSAGE, None, 26, 27));
+    assert_eq!((route.number, cpu, irq), (IRQ_MESSAGE, None, 27));
+    assert!(matches!(slot, 26 | PROCESS_SLOT_NOTIFICATION));
     Ok(Grant {
         badge: BADGE,
         receiver: device::IrqReceiver {
@@ -38,18 +39,27 @@ pub mod ipc {
     }
     pub fn interrupt_ack(irq: Word) -> Result<(), RequestError> {
         assert_eq!(irq, 27);
+        if model(|m| m.ack_failure) { return Err(RequestError::Transport); }
         model(|m| m.acks += 1);
         Ok(())
     }
 
+    pub fn preserve_interrupted_notification(badges: Word) {
+        model(|m| m.deferred_badges |= badges);
+    }
+
     pub fn notification_wait(port: Word) -> Result<Word, RequestError> {
-        assert_eq!(port, 26);
+        assert!(matches!(port, 26 | PROCESS_SLOT_NOTIFICATION));
         model(|m| {
             let available = m.local(m.address(40), 32);
             assert_eq!(unsafe { load16(available) }, 0);
+            if let Some(badges) = m.interrupt_badges.pop_front() {
+                assert_eq!(m.deferred_badges, 0);
+                return Ok(badges);
+            }
             if m.fault == Fault::Stuck {
                 m.clock = m.alarm;
-                return Ok(1);
+                return Ok(nanami_uapi::timer::TIMER_NOTIFICATION_IDENTIFIER_BIT);
             }
             if m.delay > 1 {
                 m.delay -= 1;
@@ -76,7 +86,7 @@ pub fn timer_service_set_alarm_ticks(
     slot: Word,
     deadline: Option<Word>,
 ) -> Result<(), RequestError> {
-    assert_eq!(slot, 26);
+    assert!(matches!(slot, 26 | PROCESS_SLOT_NOTIFICATION));
     model(|m| {
         m.alarm = deadline.unwrap();
         if m.complete_on_alarm {

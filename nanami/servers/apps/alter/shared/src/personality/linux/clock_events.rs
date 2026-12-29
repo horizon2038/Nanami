@@ -18,10 +18,12 @@ fn task_deadline(runtime: &mut Runtime) -> Option<Word> {
             include(task.sleep_deadline);
         }
     }
-    // Walk all parked descriptors, including indefinite waits. A PTY can
-    // acquire an inter-byte deadline after the original park.
+    // A PTY retry can add or clear an inter-byte deadline after parking.
+    // The timer index follows those changes as well as explicit timeouts.
     cursor = 0;
-    while let Some(index) = runtime.readiness_waiters.next(cursor, runtime.managed.len()) {
+    while let Some(index) = runtime.readiness_waiters.next_for(
+        cursor, runtime.managed.len(), crate::state::readiness::READY_TIMER,
+    ) {
         cursor = index + 1;
         let task = &runtime.managed[index];
         if task.pid == 0 || task.exited { continue; }

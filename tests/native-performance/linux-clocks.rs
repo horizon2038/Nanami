@@ -147,6 +147,15 @@ struct Graphics {
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/wait_slots.rs"]
 mod wait_slots;
 
+// Scan all parked slots to exercise deadline selection independently
+// of the source filter covered by linux-readiness.
+impl wait_slots::WaitSlots {
+    fn next_for(&self, from: usize, limit: usize, source: Word) -> Option<usize> {
+        assert_eq!(source, state::readiness::READY_TIMER);
+        self.next(from, limit)
+    }
+}
+
 #[derive(Default)]
 struct Runtime {
     sleepers: wait_slots::WaitSlots,

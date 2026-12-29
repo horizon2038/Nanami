@@ -2532,13 +2532,65 @@ fn readiness_walk_completes_waiters_in_root_directory_and_unindexed_slots() {
 }
 
 #[test]
+fn readiness_visits_only_matching_pipe_unix_and_timer_slots() {
+    let mut r = runtime();
+    let mut fds = [fd(4, LINUX_POLLIN)];
+    assert_eq!(poll(&mut r, &mut fds, -1), EmulationAction::Park);
+    let seed = r.managed[0].readiness_wait.unwrap();
+    let prefix = WaiterSlots::PREFIX;
+    r.managed.resize_with(prefix + 2, Process::default);
+    let sources = [READY_INPUT, READY_UNIX_READ, READY_TIMER, READY_PIPE_READ,
+        READY_PIPE_WRITE, READY_OBJECT, READY_UNIX_READ | READY_TIMER];
+    for slot in 0..prefix + 2 {
+        let pid = slot + 10;
+        r.managed[slot].pid = pid;
+        assert!(r.park_readiness_wait(pid, ReadinessWait {
+            sources: sources[slot % sources.len()],
+            deadline: (slot % 13 == 5).then_some(350),
+            ..seed
+        }));
+    }
+    let check = |r: &Runtime| {
+        for source in [READY_PIPE_READ, READY_PIPE_WRITE, READY_UNIX_READ, READY_TIMER,
+            READY_PIPE_READ | READY_TIMER, READY_PIPE, READY_OBJECT, counter_readable(12)]
+        {
+            let limit = r.managed.len();
+            let indexed = matches!(source, READY_PIPE_READ | READY_PIPE_WRITE | READY_UNIX_READ | READY_TIMER);
+            let mut cursor = 0;
+            loop {
+                let expected = (cursor..limit).find(|&slot| {
+                    option_env!("NANAMI_SPARSE_READINESS") == Some("0")
+                        || slot >= prefix || r.managed[slot].readiness_wait.as_ref().is_some_and(|w| {
+                            !indexed || w.sources & source != 0 || source == READY_TIMER && w.deadline.is_some()
+                        })
+                });
+                let next = r.readiness_waiters.next_for(cursor, limit, source);
+                assert_eq!(next, expected, "source={source:#x} cursor={cursor}");
+                let Some(slot) = next else { break; };
+                cursor = slot + 1;
+            }
+        }
+    };
+    check(&r);
+    for slot in (0..prefix).step_by(3) {
+        r.clear_readiness_wait_at(slot);
+    }
+    for slot in (0..prefix).step_by(5) {
+        assert!(r.park_readiness_wait(slot + 10, ReadinessWait {
+            sources: READY_PIPE_WRITE | READY_UNIX_READ, deadline: Some(72), ..seed
+        }));
+    }
+    check(&r);
+}
+
+#[test]
 fn readiness_sparse_slots_match_prefix_bits_and_keep_the_unindexed_tail() {
     let mut slots = WaiterSlots::new();
     let word = Word::BITS as usize;
     let prefix = WaiterSlots::PREFIX;
     let indices = [0, word - 1, word, 2 * word - 1, 2 * word, 3 * word, 4 * word, 6 * word,
         prefix - 1, prefix, prefix + 17];
-    for index in indices { slots.insert(index); }
+    for index in indices { slots.insert(index, Word::MAX); }
     for limit in [0, 1, word, word + 1, 2 * word, 256, 257, 385, prefix - 1, prefix, prefix + 20] {
         for from in 0..=limit + 1 {
             let expected = (from..limit).find(|index| {
@@ -2739,6 +2791,14 @@ fn pty_deadline_is_published_before_scan_and_preserves_the_interest_snapshot() {
         (1, READY_PTY, false)
     );
     assert_eq!(r.arms.last(), Some(&Some(180)));
+    for deadline in [None, Some(170)] {
+        r.pty_deadline_override = Some(deadline);
+        wake_readiness_waiters(&mut r, READY_PTY);
+        assert_eq!(r.pty_observed_deadline.get(), deadline);
+        if option_env!("NANAMI_SPARSE_READINESS") != Some("0") {
+            assert_eq!(r.readiness_waiters.next_for(0, 1, READY_TIMER), deadline.map(|_| 0));
+        }
+    }
 }
 
 #[test]
@@ -3861,6 +3921,29 @@ fn epoll_interest_cache_tracks_shared_mod_del_and_oneshot_without_fd_epoch_chang
     watch(&mut r, ep, socket, 2, 0, 0).unwrap();
     assert!(!epoll::unix_targets_match(&r, id, READY_UNIX_READ, read));
     assert!(epoll::unix_targets_match(&r, Word::MAX, READY_UNIX_READ, read));
+}
+
+#[test]
+fn parked_epoll_tracks_pipe_notifications_across_registration_changes() {
+    let mut r = runtime();
+    let ep = epoll::create(&mut r, 1, 0).unwrap();
+    let mut output = [0u8; TEST_EVENT_BYTES];
+    assert_eq!(sys_poll_action(&mut r, 1, epoll_context(ep, &mut output, -1)),
+        EmulationAction::Park);
+    let dense = option_env!("NANAMI_SPARSE_READINESS") == Some("0");
+    for operation in [1, 2, 1] {
+        watch(&mut r, ep, 4, operation, LINUX_POLLIN as u32, 79).unwrap();
+        handle_readiness_changes(&mut r);
+        let wait = r.managed[0].readiness_wait.as_ref().unwrap();
+        assert_eq!(wait.sources & READY_PIPE_READ != 0, operation == 1);
+        assert_eq!(r.readiness_waiters.next_for(0, 1, READY_PIPE_READ),
+            (dense || operation == 1).then_some(0));
+    }
+    r.pipe.len = 1;
+    wake_readiness_waiters(&mut r, READY_PIPE_READ);
+    assert!(r.managed[0].readiness_wait.is_none());
+    assert_eq!(&output[TEST_EVENT_BYTES - 8..], &79u64.to_le_bytes());
+    RETURNS.with(|values| assert_eq!(&*values.borrow(), &[(101, 1)]));
 }
 
 #[test]
@@ -5046,7 +5129,9 @@ fn parked_unix_io_filters_and_retries_its_held_description_not_a_reused_fd() {
         RETURNS.with(|values| assert_eq!(&*values.borrow(), &[(101, 1)]));
         assert_eq!(r.unix_collections, 1);
         assert_eq!(r.readiness_changes, 0);
-        assert!(r.readiness_waiters.next(0, 1).is_none());
+        let dense = option_env!("NANAMI_SPARSE_READINESS") == Some("0");
+        assert_eq!(r.readiness_waiters.next(0, 1), dense.then_some(0));
+        assert_eq!(r.readiness_waiters.next_for(0, 1, READY_UNIX_READ), dense.then_some(0));
     }
 }
 

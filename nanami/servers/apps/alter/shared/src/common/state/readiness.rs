@@ -60,6 +60,10 @@ pub fn counter_writable(id: Word) -> Word {
 mod wait_slots;
 pub(crate) use wait_slots::WaitSlots;
 
+// Frequent single-source notifications can skip unrelated task records.
+// A mixed notification may need file generation checks or a broad rescan.
+const INDEXED_SOURCES: [Word; 4] = [READY_TIMER, READY_UNIX_READ, READY_PIPE_READ, READY_PIPE_WRITE];
+
 /// Sparse hints for the common task-slot prefix. The unindexed tail is always
 /// scanned, so this is neither a task limit nor an allocation requirement.
 /// Cancellation may leave a bit set; the wake walker prunes stale records.
@@ -69,6 +73,7 @@ pub struct WaiterSlots {
     pub gpu: alloc::collections::BTreeMap<usize, alloc::rc::Rc<super::poll_objects::virtgpu::Pending>>,
     pub drm_sync: alloc::collections::BTreeMap<usize, super::poll_objects::drm::SyncWait>,
     slots: WaitSlots,
+    interested: [WaitSlots; INDEXED_SOURCES.len()],
     // Large poll snapshots live only for the duration of a parked wait.
     // ManagedProcess copies never own or retain pointers to these buffers.
     wide: Vec<Vec<PollFd>>,
@@ -77,7 +82,16 @@ pub struct WaiterSlots {
 impl WaiterSlots {
     pub const PREFIX: usize = WaitSlots::PREFIX;
 
-    pub const fn new() -> Self { Self { retired_imports: Vec::new(), slots: WaitSlots::new(), wide: Vec::new(), drm_sync: alloc::collections::BTreeMap::new(), gpu: alloc::collections::BTreeMap::new() } }
+    pub const fn new() -> Self {
+        Self {
+            retired_imports: Vec::new(),
+            slots: WaitSlots::new(),
+            interested: [const { WaitSlots::new() }; INDEXED_SOURCES.len()],
+            wide: Vec::new(),
+            drm_sync: alloc::collections::BTreeMap::new(),
+            gpu: alloc::collections::BTreeMap::new(),
+        }
+    }
 
     pub fn store_entries(&mut self, slot: usize, entries: Vec<PollFd>) -> bool {
         if entries.is_empty() { return true; }
@@ -93,8 +107,15 @@ impl WaiterSlots {
         self.wide.get_mut(slot).map(core::mem::take).unwrap_or_default()
     }
 
-    pub fn insert(&mut self, slot: usize) {
+    pub fn insert(&mut self, slot: usize, sources: Word) {
         self.slots.insert(slot);
+        for (slots, source) in self.interested.iter_mut().zip(INDEXED_SOURCES) {
+            if sources & source != 0 {
+                slots.insert(slot);
+            } else {
+                slots.remove(slot);
+            }
+        }
     }
 
     pub fn remove(&mut self, slot: usize) {
@@ -104,6 +125,18 @@ impl WaiterSlots {
             self.retired_imports.push(view.memory);
         }
         self.slots.remove(slot);
+        for slots in &mut self.interested {
+            slots.remove(slot);
+        }
+    }
+
+    pub fn next_for(&self, from: usize, limit: usize, sources: Word) -> Option<usize> {
+        if option_env!("NANAMI_SPARSE_READINESS") != Some("0") {
+            if let Some(index) = INDEXED_SOURCES.iter().position(|&source| source == sources) {
+                return self.interested[index].next(from, limit);
+            }
+        }
+        self.next(from, limit)
     }
 
     /// Read live bits rather than snapshotting them: a provider may install a
@@ -129,7 +162,7 @@ impl Runtime {
         self.clear_readiness_wait_at(slot);
         if !self.readiness_waiters.store_entries(slot, wide) { return false; }
         self.managed[slot].readiness_wait = Some(wait);
-        self.readiness_waiters.insert(slot);
+        self.readiness_waiters.insert(slot, wait.wake_sources());
         true
     }
 
@@ -245,4 +278,11 @@ pub struct ReadinessWait {
     pub unix_interests: UnixWakeTargets,
     pub deadline: Option<Word>,
     pub select: bool,
+}
+
+impl ReadinessWait {
+    // Timeouts also wake waits with no timer-backed descriptor.
+    pub fn wake_sources(&self) -> Word {
+        if self.deadline.is_some() { self.sources | READY_TIMER } else { self.sources }
+    }
 }

@@ -130,6 +130,7 @@ impl Task {
 
 pub struct Tasks {
     entries: Vec<Task>,
+    index: super::process_index::ProcessIndex,
     masks: Vec<WaitMasks>,
     #[cfg(test)]
     pid_checks: core::cell::Cell<usize>,
@@ -139,22 +140,30 @@ impl Tasks {
     pub const fn new() -> Self {
         Self {
             entries: Vec::new(),
+            index: super::process_index::ProcessIndex::new(),
             masks: Vec::new(),
             #[cfg(test)]
             pid_checks: core::cell::Cell::new(0),
         }
     }
 
+    // A wait can be registered many times between task table edits.
+    // ProcessIndex validates the PID on every hit, including after
+    // swap_remove moves the last row or a PID gets recycled.
+    fn find(&self, pid: Word) -> Option<usize> {
+        self.index.find(&self.entries, pid, |task| {
+            #[cfg(test)]
+            self.pid_checks.set(self.pid_checks.get() + 1);
+            Some(task.pid)
+        })
+    }
+
     pub fn get(&self, pid: Word) -> Option<&Task> {
-        self.entries.iter().find(|task| task.pid == pid)
+        self.entries.get(self.find(pid)?)
     }
 
     fn slot(&mut self, pid: Word) -> Option<usize> {
-        if let Some(index) = self.entries.iter().position(|task| {
-            #[cfg(test)]
-            self.pid_checks.set(self.pid_checks.get() + 1);
-            task.pid == pid
-        }) {
+        if let Some(index) = self.find(pid) {
             return Some(index);
         }
         self.entries.try_reserve(1).ok()?;
@@ -294,6 +303,35 @@ mod tests {
         assert!(tasks.set_wait_at(1, Word::MAX, None));
         assert!(tasks.get(99).unwrap().wait.is_some());
         assert!(tasks.get(Word::MAX).unwrap().wait.is_none());
+    }
+
+    #[test]
+    fn repeated_task_registration_checks_only_the_validated_slot() {
+        let mut tasks = Tasks::new();
+        for pid in 1..=256 {
+            tasks.ensure(pid).unwrap().clear_tid = pid * 16;
+        }
+        // Learn the current locations after growth.
+        for pid in 1..=256 {
+            assert_eq!(tasks.ensure(pid).unwrap().clear_tid, pid * 16);
+        }
+        tasks.take_pid_checks();
+        for pid in (1..=256).rev() {
+            assert_eq!(tasks.ensure(pid).unwrap().clear_tid, pid * 16);
+        }
+        assert_eq!(tasks.take_pid_checks(), 256);
+
+        tasks.remove(17); // moves 256 into 17's former slot
+        assert!(tasks.get(17).is_none());
+        assert_eq!(tasks.ensure(256).unwrap().clear_tid, 4096);
+        let collision = 256 + (1 << 16);
+        tasks.ensure(collision).unwrap().clear_tid = 8;
+        for _ in 0..3 {
+            assert_eq!(tasks.get(collision).unwrap().clear_tid, 8);
+            assert_eq!(tasks.get(256).unwrap().clear_tid, 4096);
+        }
+        assert_eq!(tasks.ensure(17).unwrap().clear_tid, 0);
+        assert_eq!(tasks.entries.len(), 257);
     }
 
     #[test]

@@ -402,6 +402,8 @@ pub mod state {
 mod tcp_receive;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/poll_objects.rs"]
 pub mod poll_objects;
+#[path = "../../nanami/servers/apps/alter/shared/src/common/state/process_index.rs"]
+mod process_index;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/task_sync.rs"]
 pub mod task_sync;
 use readiness_state::*;
@@ -7179,6 +7181,36 @@ fn futex_wake_miss_benchmark() {
         println!("futex wake miss tasks={n} timed={timed} ns={}", start.elapsed().as_nanos() / TRIALS);
         assert_eq!(r.tasks.waiters().count(), n - 1);
         assert!(r.arms.is_empty());
+    }
+}
+
+#[test]
+#[ignore = "host timing for repeated waits by existing tasks"]
+fn futex_registration_benchmark() {
+    use std::{hint::black_box, time::Instant};
+    for count in [4, 64, 256, 1024] {
+        let mut tasks = task_sync::Tasks::new();
+        let wait = task_sync::FutexWait {
+            key: task_sync::FutexKey {
+                queue: task_sync::WaitQueue::Address, scope: 1, address: 4096, domain: task_sync::FutexDomain::Private,
+            },
+            bitset: 1, timeout_errno: ETIMEDOUT, deadline: None, result: None,
+        };
+        for pid in 1..=count {
+            tasks.ensure(pid).unwrap().robust_list = pid;
+        }
+        for _ in 0..2 {
+            for pid in 1..=count {
+                tasks.replace_wait(pid, Some(wait)).unwrap();
+            }
+        }
+        let samples = 131072;
+        let start = Instant::now();
+        for i in 0..samples {
+            let pid = black_box((i * 107) % count + 1);
+            black_box(tasks.replace_wait(pid, Some(wait)).unwrap());
+        }
+        println!("futex registrations tasks={count} ns={:.2}", start.elapsed().as_nanos() as f64 / samples as f64);
     }
 }
 

@@ -286,6 +286,15 @@ disabled when unsupported. The headless platform selects software images
 for software WSI. This build targets Linux x86-64 and is not a native
 Nanami Vulkan library. It is separate from the renderer ICD.
 
+With supervised blobs, the Linux ICD yields once when waiting for the
+Venus ring to consume commands. It does the same for fence and semaphore
+waits with an infinite timeout. If the condition still holds, it sleeps
+for 800 µs between the next 30 checks. This gives the renderer time to
+run and reduces the number of `sched_yield` calls through Alter. Longer
+waits resume Mesa's normal backoff and watchdog. The ICD still checks
+the ring sequence or Vulkan result before returning success. Finite
+fence and semaphore waits keep their original timeout checks.
+
 The signal-only submit and its dependent work use the same ordered
 Venus ring. Check successful ring publication before sending the wait.
 `VN_PERF=no_async_queue_submit` retains the synchronous submission path

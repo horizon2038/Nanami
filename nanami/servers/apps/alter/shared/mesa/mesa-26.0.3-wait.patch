@@ -1,0 +1,63 @@
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
+@@ -427,6 +427,9 @@
+ vn_relax(struct vn_relax_state *state);
+
+ void
++vn_relax_unbounded(struct vn_relax_state *state);
++
++void
+ vn_relax_fini(struct vn_relax_state *state);
+
+ static_assert(sizeof(vn_object_id) >= sizeof(uintptr_t), "");
+--- a/src/virtio/vulkan/vn_common.c
++++ b/src/virtio/vulkan/vn_common.c
+@@ -149,6 +149,23 @@
+
+    watchdog->alive = alive;
+    return true;
++}
++
++/* Each yield traps into Alter and competes with the renderer and the
++ * thread consuming its replies. Try one yield, then let those threads
++ * run between checks. Resume the usual backoff well before the first
++ * watchdog sample. Finite waits keep the normal polling interval.
++ */
++void
++vn_relax_unbounded(struct vn_relax_state *state)
++{
++   if (state->iter && state->iter < 31 &&
++       state->instance->renderer->info.has_supervised_blobs) {
++      state->iter++;
++      os_time_sleep(800);
++   } else {
++      vn_relax(state);
++   }
+ }
+
+ void
+--- a/src/virtio/vulkan/vn_ring.c
++++ b/src/virtio/vulkan/vn_ring.c
+@@ -200,7 +200,7 @@
+          vn_relax_fini(&relax_state);
+          return;
+       }
+-      vn_relax(&relax_state);
++      vn_relax_unbounded(&relax_state);
+    } while (true);
+ }
+
+--- a/src/virtio/vulkan/vn_queue.c
++++ b/src/virtio/vulkan/vn_queue.c
+@@ -1847,8 +1847,9 @@
+ {
+    switch (result) {
+    case VK_NOT_READY:
+-      if (abs_timeout != OS_TIMEOUT_INFINITE &&
+-          os_time_get_nano() >= abs_timeout)
++      if (abs_timeout == OS_TIMEOUT_INFINITE)
++         vn_relax_unbounded(relax_state);
++      else if (os_time_get_nano() >= abs_timeout)
+          result = VK_TIMEOUT;
+       else
+          vn_relax(relax_state);

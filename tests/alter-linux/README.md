@@ -837,6 +837,22 @@ Debian image and physical USB were not modified during these checks.
 `signals-x86_64.S`. It checks repeated one-shot postponements, no early
 readiness, earlier replacement, cancellation and stale notifications.
 
+`timer-load.c` checks short waits while eight other threads repeatedly
+call `getpid` through the syscall ABI. It alternates 100 sleeps and 100
+one-shot timerfd polls at 800 µs. Each wait must reach its monotonic
+deadline, each timerfd read must return one expiration, and both paths
+must make progress while all eight workers are active. Workers stop
+after 1.5 s even if a wakeup is delayed. Compare the reported excess
+time in microseconds and the number of loaded samples across runs.
+The percentiles include dispatch and scheduling time.
+
+Build on Linux and run the binary inside the guest on one and four vCPUs.
+
+```sh
+cc -O2 -Wall -Wextra -Werror -std=gnu11 -pthread -static -fno-pie \
+  tests/alter-linux/timer-load.c -o out/timer-load
+```
+
 `posix-timers.c` links against the guest's unmodified glibc. It repeatedly
 arms/disarms a `SIGEV_THREAD` timer and checks real callback threads, then
 checks `SIGEV_SIGNAL`, full-width `sigval`, `SI_TIMER`, periodic overruns,

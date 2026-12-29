@@ -1,21 +1,30 @@
 # Bounded requests for independent shared RAM pages
 
-Fresh multi-page anonymous/memfd/System V mappings now send at most 17 source
-addresses in each `OS_REQUEST_MAPPING_SHARE_PAGES` request. This is a Nanami
-userland Alpha service and SDK change, not a Kernel or Kernel ABI change.
-The client reuses one stack array. Only addresses are copied; guest payload is
-never serialized or copied by this path. Ordinary per-page source creation,
-mapping operations, reference accounting and exact reservation sizes remain.
+Alter sends up to 17 source addresses at a time when it maps multiple
+pages of anonymous, memfd or System V shared RAM. Alpha keeps a separate
+owner for each page. These Nanami service requests use the existing A9N
+kernel ABI. The client sends addresses from a fixed stack array.
 
-For N pages, SHARE IPC round trips fall from N to ceil(N/17), plus one read-only
-support query per Alter lifetime. The existing final range protection remains
-one transaction. One-page mappings keep their original scalar path without a
-query or additional peer barrier. Empty/EOF-only ranges still do no work.
+For N pages, each batched path needs ceil(N/17) SHARE requests. Alter
+checks support once per request type. Single pages keep their scalar
+path. Empty ranges and ranges entirely beyond EOF need no SHARE.
+
+| Mapping | Request | Publication |
+| --- | --- | --- |
+| Fresh read/write RAM with negotiated support | `OS_REQUEST_MAPPING_SHARE_RW_PAGES` | Alpha installs read/write permissions on each page. |
+| Other rights, inherited aliases or older Alpha with batch support | `OS_REQUEST_MAPPING_SHARE_PAGES` | Alter sets final permissions after mapping. |
+| No batch support | Scalar SHARE | Alter sets final permissions after mapping. |
+
+Both batch requests have the same limits and reply format. Each returns
+its own magic value on a read-only query. Only an explicit unsupported
+response permits fallback. A failed or ambiguous mapping request always
+enters rollback. The read/write request rejects device pages and leaves
+the original source permissions and DMA ownership checks in place.
 
 ## Authority, publication and failure
 
 - Alpha copies the complete bounded descriptor before effects and validates all
-  address shapes. It then invokes the existing scalar SHARE implementation in
+  address shapes. It then runs the common RAM mapping checks in
   order, preserving source ownership, exact source extent, supervision and
   immutable-source restrictions. A subrange of a larger source allocation is
   still rejected. Repeated sources are valid independent aliases, not owners
@@ -35,11 +44,29 @@ query or additional peer barrier. Empty/EOF-only ranges still do no work.
   live VM peers using the existing constructor failure policy. A source
   prefetch failure retires previous target batches, retaining already-created
   source owners for the memory object. Prefetch advances at most 17 pages.
-- Only the all-zero feature query may choose the old service's scalar fallback.
-  A failed SHARE is never treated as negotiation. The cached availability bit
-  describes a service fixed for the native server lifetime; it is not authority
-  to map memory. Malformed, transport and permission errors from the query fail
+- Each all-zero feature query caches support for the service lifetime.
+  Malformed, transport and permission errors from the query fail
   the constructor before alias installation.
+
+## Fresh read/write mappings in Chromium
+
+A four-vCPU KVM guest with 4 GiB of RAM played the same local 1920 × 1080
+VP9 clip twice per boot. The table covers shared, read/write `mmap` calls
+on 3,040 KiB memfds during startup and playback. Each row groups calls
+by the amount of resident backing at entry. Times are median elapsed
+milliseconds in Alter, including any preemption.
+
+| Resident at entry | Separate protection, 20 calls | Final rights at install, 19 calls |
+| --- | ---: | ---: |
+| Empty | 5.821 | 5.617 |
+| All 760 pages | 2.942 | 2.711 |
+
+Both paths used 45 batches for 760 pages. The negotiated path saved one
+range protection request and a second pass over the mappings. These are
+small samples from separate boots with different Alpha builds. The host
+observed 55.3 and 54.0 distinct frames per second respectively, so this
+comparison establishes no playback speedup. A new client on an older
+Alpha also completed both clips using the original batch request.
 
 ## Checks and measurement setup
 

@@ -219,6 +219,7 @@ mod memfd {
             offset: 0,
             prot,
             shared: true,
+            on_demand: false,
             attachment: Some(base),
             readonly_attachment: file.flags == 0,
         });
@@ -244,7 +245,7 @@ mod sysv_shm;
 
 fn detach_mapping(pid: Word, base: Word, attachment: Option<Word>) -> MemoryMapping {
     MemoryMapping { pid, base, bytes: 4096, offset: base % 8192, prot: 1,
-        shared: true, attachment, readonly_attachment: false }
+        shared: true, on_demand: false, attachment, readonly_attachment: false }
 }
 
 #[test]

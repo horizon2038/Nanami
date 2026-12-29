@@ -385,7 +385,7 @@ fn alias_page(
     let source = page(runtime, id, index)?;
     let target = mapping.base + page_offset;
     let memory = object(runtime, id)?;
-    let key = memory.backing.map(|_| (runtime.vm_group(mapping.pid), target));
+    let key = mapping.on_demand.then(|| (runtime.vm_group(mapping.pid), target));
     if let Some(key) = key { memory.resident.borrow_mut().insert(key, FilePageState::Pending); }
     if let Err(error) = nanami_runtime::request_mapping_share_at(mapping.pid, source, LINUX_PAGE_SIZE, target) {
         if option_env!("NANAMI_RENDER_DIAG") == Some("1") && runtime.poll_objects.render_leases.contains_key(&id) {
@@ -412,7 +412,7 @@ fn alias_page(
     Ok(())
 }
 
-/// Fresh anonymous shared mappings have uniform rights. Install their aliases
+/// Fresh shared RAM ranges have uniform rights. Install their aliases
 /// while VM peers are stopped, then publish those rights in one transaction.
 /// Keep the one-page owners: partial unmap/truncate still retire exact objects.
 fn alias_anonymous_range(
@@ -426,6 +426,9 @@ fn alias_anonymous_range(
         // protection/cleanup path without an additional peer barrier.
         return shared_stage!(runtime, SinglePage, alias_page(runtime, id, mapping, 0));
     }
+    let tracked = if mapping.on_demand {
+        Some((object(runtime, id)?, runtime.vm_group(mapping.pid)))
+    } else { None };
     let batch = share_pages_supported(runtime)?;
     super::private_memory::with_vm_quiescence(runtime, mapping.pid, || {
         super::guest_views::invalidate_range(runtime, mapping.pid, mapping.base, bytes);
@@ -449,14 +452,26 @@ fn alias_anonymous_range(
             shared_stage!(runtime, PublishRights, nanami_runtime::request_process_mapping_protect(
                 mapping.pid, mapping.base, bytes, mapping.prot,
             ).map_err(map_request_error))?;
+            if let Some((memory, group)) = tracked {
+                let mut aliases = memory.resident.borrow_mut();
+                for address in (mapping.base..mapping.base + bytes).step_by(LINUX_PAGE_SIZE) {
+                    aliases.insert((group, address), FilePageState::Resident);
+                }
+            }
             Ok(())
         })();
         if result.is_err() {
             let mut uncertain = false;
             for offset in (0..attempted).step_by(LINUX_PAGE_SIZE) {
-                uncertain |= nanami_runtime::request_process_mapping_release_sparse(
-                    mapping.pid, mapping.base + offset, LINUX_PAGE_SIZE,
-                ).is_err();
+                let target = mapping.base + offset;
+                if nanami_runtime::request_process_mapping_release_sparse(
+                    mapping.pid, target, LINUX_PAGE_SIZE,
+                ).is_err() {
+                    uncertain = true;
+                    if let Some((memory, group)) = tracked {
+                        memory.resident.borrow_mut().insert((group, target), FilePageState::Pending);
+                    }
+                }
             }
             if uncertain {
                 // Never resume a VM that might retain SHARE's temporary RWX
@@ -639,6 +654,19 @@ pub(super) fn map(
         let _ = sys_munmap(runtime, pid, base, bytes);
         return Err(ENOMEM);
     }
+    let memory = object(runtime, file.resource)?;
+    let file_backed = memory.backing.is_some();
+    // Large fixed-size IPC buffers can be mapped in several processes but
+    // only used at one end, or only for a short prefix. Never infer residency
+    // from the current seals: they may have changed since an earlier mmap.
+    let lazy_ram = cfg!(target_arch = "x86_64")
+        && flags == 1 && prot == (LINUX_PROT_READ | LINUX_PROT_WRITE)
+        && bytes >= 512 * 1024 && file.kind == LinuxFileKind::MemoryFile
+        && !file_backed && memory.sysv.is_none() && !memory.anonymous
+        && memory.seals == (SEAL_SEAL | SEAL_SHRINK | SEAL_GROW)
+        && offset.checked_add(bytes).is_some_and(|end| end <= memory.size)
+        && !runtime.poll_objects.render_leases.contains_key(&file.resource)
+        && !exported(runtime, file.resource);
     let mapping = MemoryMapping {
         pid,
         base,
@@ -646,16 +674,15 @@ pub(super) fn map(
         offset,
         prot,
         shared,
-        attachment: object(runtime, file.resource)?.sysv.as_ref().map(|_| base),
-        readonly_attachment: (file.kind == LinuxFileKind::DmaBuf
-            || object(runtime, file.resource)?.sysv.is_some())
+        on_demand: shared && (file_backed || lazy_ram),
+        attachment: memory.sysv.as_ref().map(|_| base),
+        readonly_attachment: (file.kind == LinuxFileKind::DmaBuf || memory.sysv.is_some())
             && file.flags & LINUX_O_ACCMODE == LINUX_O_RDONLY,
     };
     object_mut(runtime, file.resource)?.maps.push(mapping);
-    if shared && object(runtime, file.resource)?.backing.is_some() {
-        // Small writable ranges retain their eager aliases. Larger
-        // ranges populate through CPU faults or checked user copies.
-        if prot & LINUX_PROT_WRITE != 0 && eager_file_pages(bytes) {
+    if mapping.on_demand {
+        // Keep the existing eager policy for small writable VFS ranges.
+        if file_backed && prot & LINUX_PROT_WRITE != 0 && eager_file_pages(bytes) {
             for delta in (0..bytes).step_by(LINUX_PAGE_SIZE) {
                 if let Err(error) = file_pages::materialize(
                     runtime, file.resource, mapping, base + delta, LINUX_PROT_WRITE,
@@ -981,9 +1008,14 @@ pub(super) fn inherit(runtime: &mut Runtime, parent: Word, child: Word) -> Resul
             object(runtime, id)?.size.saturating_sub(mapping.offset),
             LINUX_PAGE_SIZE,
         ));
-        if mapping.shared && object(runtime, id)?.backing.is_some() {
+        if mapping.on_demand {
             let pages = file_aliases(runtime, id, parent, mapping.base, mapping.base + valid)?;
+            let group = runtime.vm_group(parent);
+            let memory = object(runtime, id)?;
             for &target in pages.iter() {
+                if memory.resident.borrow().get(&(group, target)) != Some(&FilePageState::Resident) {
+                    return Err(EIO);
+                }
                 nanami_runtime::request_process_mapping_release_sparse(child, target, LINUX_PAGE_SIZE)
                     .map_err(map_request_error)?;
                 alias_page(runtime, id, child_mapping, target - mapping.base)?;
@@ -1111,7 +1143,7 @@ pub(super) fn protect(
             ));
             if cursor < file_end {
                 let stop = next.min(file_end);
-                if mapping.shared && object(runtime, *id)?.backing.is_some() {
+                if mapping.on_demand {
                     let first_update = updates.len();
                     let memory = object(runtime, *id)?;
                     let group = runtime.vm_group(pid);
@@ -1174,17 +1206,30 @@ pub(super) fn unmap(runtime: &mut Runtime, pid: Word, base: Word, bytes: Word) -
             .maps
             .try_reserve(1)
             .map_err(|_| ENOMEM)?;
-        if mapping.shared && object(runtime, id)?.backing.is_some() {
-            let pages = file_aliases(runtime, id, pid, start, stop)?;
+        if mapping.on_demand {
+            let aliases = file_aliases(runtime, id, pid, start, stop)?;
             let group = runtime.vm_group(pid);
-            for &va in pages.iter() {
-                let memory = object(runtime, id)?;
-                // Each VFS alias is a separate native shared object. Release
-                // exactly that object, retaining uncertainty until its ACK.
-                memory.resident.borrow_mut().insert((group, va), FilePageState::Pending);
-                nanami_runtime::request_process_mapping_release_sparse(pid, va, LINUX_PAGE_SIZE)
-                    .map_err(map_request_error)?;
-                memory.resident.borrow_mut().remove(&(group, va));
+            let memory = object(runtime, id)?;
+            let mut pages = &aliases[..];
+            while let Some(&first) = pages.first() {
+                // Keep VFS leases separate. Batch adjacent RAM aliases only.
+                // A lost reply leaves the whole attempted run unavailable
+                // until a subsequent sparse release is acknowledged.
+                let mut count = 1;
+                if memory.backing.is_none() {
+                    while count < pages.len() && pages[count] == pages[count - 1] + LINUX_PAGE_SIZE {
+                        count += 1;
+                    }
+                }
+                let (run, rest) = pages.split_at(count);
+                for &va in run {
+                    memory.resident.borrow_mut().insert((group, va), FilePageState::Pending);
+                }
+                release_anonymous_range(runtime, pid, first, first + count * LINUX_PAGE_SIZE)?;
+                for &va in run {
+                    memory.resident.borrow_mut().remove(&(group, va));
+                }
+                pages = rest;
             }
         } else if mapping.shared {
             release_anonymous_range(runtime, pid, start, stop)?;

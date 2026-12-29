@@ -5198,6 +5198,168 @@ fn final_memfd_constructor_preserves_sparse_data_permissions_and_private_isolati
     assert_eq!(results.len(), 72);
 }
 
+#[cfg(target_arch = "x86_64")]
+mod sealed_ram_tests {
+    use super::*;
+    const PAGE: Word = LINUX_PAGE_SIZE;
+    const SIZE: Word = 2 * 1024 * 1024;
+
+    fn fixture() -> (Runtime, LinuxFile, Word) {
+        let mut r = runtime();
+        let fd = memfd::create(&mut r, 1, c"shared".as_ptr() as Word, 2).unwrap();
+        let file = r.linux_file(1, fd).unwrap();
+        memfd::truncate(&mut r, file, SIZE + PAGE).unwrap();
+        memfd::seals(&mut r, file, Some(7)).unwrap();
+        let base = memfd::map(&mut r, 1, 0, SIZE, 3, 1, file, PAGE).unwrap();
+        (r, file, base)
+    }
+
+    #[test]
+    fn untouched_ranges_never_need_an_alias_or_an_owned_page() {
+        let (mut r, file, base) = fixture();
+        assert!(r.poll_objects.memory_mut(file.resource).unwrap().pages.get_mut().is_empty());
+        assert!(alias_pointer(1, base, 1).is_none());
+        assert_eq!(SHARED_CONSTRUCTOR.with(|calls| calls.get().0), 0);
+        SPARSE_RELEASE_TRACE.with_borrow_mut(|trace| *trace = Some((Vec::new(), None)));
+        memfd::unmap(&mut r, 1, base, SIZE).unwrap();
+        SPARSE_RELEASE_TRACE.with_borrow_mut(|trace| assert!(trace.take().unwrap().0.is_empty()));
+        assert!(r.poll_objects.memory_mut(file.resource).unwrap().maps.is_empty());
+    }
+
+    #[test]
+    fn cpu_fault_and_checked_copies_observe_the_same_offset_after_a_split() {
+        let (mut r, file, base) = fixture();
+        let next = base + SIZE / 2;
+        let right = next + PAGE;
+        let offset = right - base + PAGE;
+        let second = memfd::map(&mut r, 1, 0, SIZE, 3, 1, file, 0).unwrap();
+        memfd::unmap(&mut r, 1, next, PAGE).unwrap();
+        assert_eq!(memfd::try_materialize_file_fault(&r, 1, next, 6), None);
+        assert!(memfd::materialize_file_fault(&r, 1, right, 6));
+        let addr = alias_pointer(1, right, 1).unwrap();
+        assert_eq!(addr, memfd::page(&r, file.resource, offset / PAGE).unwrap());
+        unsafe { (addr as *mut u8).write(0xd2); }
+        // A second thread can already have queued a missing-page fault.
+        assert!(memfd::materialize_file_fault(&r, 1, right, 4));
+        assert!(!memfd::materialize_file_fault(&r, 1, right, 7));
+        assert_eq!(memfd::prepare_read(&r, 1, second + offset, 1), Ok(true));
+        assert_eq!(memfd::prepare_read(&r, 1, second + offset, 1), Ok(false));
+        assert_eq!(alias_pointer(1, second + offset, 1), Some(addr));
+        assert_eq!(unsafe { (addr as *const u8).read() }, 0xd2);
+        assert_eq!(memfd::prepare_write(&r, 1, base + 13, 4), Ok(true));
+        assert!(alias_pointer(1, next, 1).is_none());
+        assert!(alias_pointer(1, base + SIZE - PAGE, 1).is_none());
+        assert!(r.poll_objects.memory_mut(file.resource).unwrap().pages.get_mut().len() < SIZE / PAGE);
+        assert_eq!(memfd::truncate(&mut r, file, SIZE), Err(EPERM));
+        assert_eq!(memfd::truncate(&mut r, file, SIZE + 2 * PAGE), Err(EPERM));
+        memfd::unmap(&mut r, 1, base, SIZE).unwrap();
+        assert_eq!(alias_pointer(1, second + offset, 1), Some(addr));
+        memfd::unmap(&mut r, 1, second, SIZE).unwrap();
+        assert!(r.poll_objects.memory_mut(file.resource).unwrap().resident.get_mut().is_empty());
+    }
+
+    #[test]
+    fn protect_and_fork_apply_to_resident_pages_and_keep_holes_unmapped() {
+        let (mut r, file, base) = fixture();
+        let next = base + PAGE;
+        memfd::protect(&r, 1, next, PAGE, 1).unwrap();
+        assert!(r.protect_mapping(1, next, PAGE, 1));
+        assert!(memfd::materialize_file_fault(&r, 1, base, 6));
+        assert!(alias_pointer(1, next, 1).is_none());
+        assert_eq!(memfd::prepare_write(&r, 1, next, 1), Err(EFAULT));
+        assert!(!memfd::materialize_file_fault(&r, 1, next, 6));
+        assert!(!memfd::materialize_file_fault(&r, 1, next, 20));
+        assert!(memfd::materialize_file_fault(&r, 1, next, 4));
+        assert!(alias_pointer(1, next + PAGE, 1).is_none());
+        ALIASES.with_borrow(|m| assert_eq!(m[&(1, next)].1, 1));
+        r.managed[1].pid = 2;
+        assert!(r.add_mapping(2, base, SIZE, 3));
+        assert!(r.protect_mapping(2, next, PAGE, 1));
+        request_process_map_anonymous_at(2, base, 2 * PAGE).unwrap();
+        memfd::inherit(&mut r, 1, 2).unwrap();
+        assert_eq!(alias_pointer(1, base, 1), alias_pointer(2, base, 1));
+        ALIASES.with_borrow(|m| assert_eq!(m[&(2, next)].1, 1));
+        assert!(alias_pointer(2, next + PAGE, 1).is_none());
+        assert_eq!(memfd::prepare_write(&r, 2, next + PAGE, 1), Ok(true));
+        assert!(alias_pointer(1, next + PAGE, 1).is_none());
+        assert_eq!(memfd::protect(&r, 1, base, SIZE, 1), Ok(()));
+        memfd::unmap(&mut r, 1, base, SIZE).unwrap();
+        memfd::unmap(&mut r, 2, base, SIZE).unwrap();
+        assert!(r.poll_objects.memory_mut(file.resource).unwrap().resident.get_mut().is_empty());
+    }
+
+    #[test]
+    fn sealing_does_not_change_an_existing_mapping_or_include_dma_views() {
+        let mut r = runtime();
+        let fd = memfd::create(&mut r, 1, c"mixed".as_ptr() as Word, 2).unwrap();
+        let file = r.linux_file(1, fd).unwrap();
+        let size = 512 * 1024;
+        memfd::truncate(&mut r, file, size).unwrap();
+        let old = memfd::map(&mut r, 1, 0, size, 3, 1, file, 0).unwrap();
+        let first = alias_pointer(1, old, 1).unwrap();
+        memfd::seals(&mut r, file, Some(7)).unwrap();
+        assert_eq!(memfd::try_materialize_file_fault(&r, 1, old, 4), None);
+        let fresh = memfd::map(&mut r, 1, 0, size, 3, 1, file, 0).unwrap();
+        assert!(alias_pointer(1, fresh, 1).is_none());
+        assert_eq!(memfd::prepare_read(&r, 1, fresh, 1), Ok(true));
+        assert_eq!(alias_pointer(1, fresh, 1), Some(first));
+        for (kind, len, flags, prot) in [
+            (LinuxFileKind::DmaBuf, size, 1, 3),
+            (LinuxFileKind::MemoryFile, size, 1 | 0x8000, 3), // MAP_POPULATE
+            (LinuxFileKind::MemoryFile, size, 1, 1),
+            (LinuxFileKind::MemoryFile, size - PAGE, 1, 3),
+            (LinuxFileKind::MemoryFile, size + PAGE, 1, 3),
+        ] {
+            let addr = memfd::map(&mut r, 1, 0, len, prot, flags, LinuxFile { kind, ..file }, 0).unwrap();
+            assert_eq!(alias_pointer(1, addr, 1), Some(first));
+            assert_eq!(memfd::try_materialize_file_fault(&r, 1, addr, 4), None);
+            memfd::unmap(&mut r, 1, addr, len).unwrap();
+        }
+        memfd::unmap(&mut r, 1, old, size).unwrap();
+        assert!(alias_pointer(1, old, 1).is_none());
+        assert_eq!(alias_pointer(1, fresh, 1), Some(first));
+        memfd::unmap(&mut r, 1, fresh, size).unwrap();
+    }
+
+    #[test]
+    fn populate_stops_at_existing_aliases_and_uncertain_pages_block_fork() {
+        let (mut r, file, base) = fixture();
+        r.memfd_batch.borrow_mut().0 = Ok(true);
+        let middle = base + PAGE * 10;
+        assert!(memfd::materialize_file_fault(&r, 1, middle, 6));
+        let prior = alias_pointer(1, middle, 1).unwrap();
+        assert_eq!(memfd::prepare_read(&r, 1, base, PAGE * 12), Ok(true));
+        assert_eq!(alias_pointer(1, middle, 1), Some(prior));
+        assert_eq!(r.poll_objects.memory_mut(file.resource).unwrap().resident.get_mut().len(), 138);
+        SPARSE_RELEASE_TRACE.with_borrow_mut(|trace| *trace = Some((Vec::new(), Some(2))));
+        assert_eq!(memfd::unmap(&mut r, 1, base, SIZE), Err(EIO));
+        SPARSE_RELEASE_TRACE.with_borrow_mut(|trace| *trace = None);
+        r.managed[1].pid = 2;
+        assert!(r.add_mapping(2, base, SIZE, 3));
+        assert_eq!(memfd::inherit(&mut r, 1, 2), Err(EIO));
+        assert!(alias_pointer(2, base, 1).is_none());
+        memfd::unmap(&mut r, 1, base, SIZE).unwrap();
+    }
+
+    #[test]
+    fn a_failed_batch_rolls_back_before_retry_and_an_uncertain_release_stays_pending() {
+        let (mut r, file, base) = fixture();
+        PROTECT_TRACE.with_borrow_mut(|trace| trace.1 = true);
+        assert_eq!(memfd::prepare_write(&r, 1, base, 1), Err(EIO));
+        assert!(alias_pointer(1, base, 1).is_none());
+        assert!(r.poll_objects.memory_mut(file.resource).unwrap().resident.get_mut().is_empty());
+        PROTECT_TRACE.with_borrow_mut(|trace| trace.1 = false);
+        assert_eq!(memfd::prepare_read(&r, 1, base, 1), Ok(true));
+        SPARSE_RELEASE_TRACE.with_borrow_mut(|trace| *trace = Some((Vec::new(), Some(1))));
+        assert_eq!(memfd::unmap(&mut r, 1, base, SIZE), Err(EIO));
+        assert_eq!(memfd::prepare_read(&r, 1, base, 1), Err(EIO));
+        assert_eq!(memfd::protect(&r, 1, base, SIZE, 1), Err(EIO));
+        SPARSE_RELEASE_TRACE.with_borrow_mut(|trace| *trace = None);
+        memfd::unmap(&mut r, 1, base, SIZE).unwrap();
+        assert!(r.poll_objects.memory_mut(file.resource).unwrap().resident.get_mut().is_empty());
+    }
+}
+
 #[cfg(feature = "syscall-scope")]
 #[test]
 fn shared_memfd_profile_keeps_batched_work_separate_from_the_outer_map() {
@@ -5883,7 +6045,7 @@ fn memfd_sync_keeps_reference_order_boundaries_and_first_failure() {
 
 fn lookup_mapping(pid: Word, base: Word) -> poll_objects::MemoryMapping {
     poll_objects::MemoryMapping {
-        pid, base, bytes: LINUX_PAGE_SIZE, offset: base / 2, prot: 3, shared: true,
+        pid, base, bytes: LINUX_PAGE_SIZE, offset: base / 2, prot: 3, shared: true, on_demand: false,
         attachment: Some(base), readonly_attachment: false,
     }
 }

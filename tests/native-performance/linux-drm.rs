@@ -295,6 +295,7 @@ mod memfd {
                 offset,
                 prot,
                 shared: true,
+                on_demand: false,
                 attachment: None,
                 readonly_attachment: false,
             });

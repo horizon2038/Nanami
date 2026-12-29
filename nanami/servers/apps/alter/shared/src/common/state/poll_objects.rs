@@ -92,6 +92,8 @@ pub struct MemoryMapping {
     pub offset: Word,
     pub prot: Word,
     pub shared: bool,
+    /// This mapping tracks shared aliases individually as they become resident.
+    pub on_demand: bool,
     /// Original shmat base; preserved when munmap splits an attachment.
     pub attachment: Option<Word>,
     pub readonly_attachment: bool,
@@ -126,7 +128,7 @@ pub struct MemoryFile {
     pub backing: Option<Word>,
     /// Page index -> owned server mapping. Aliases reference the same RAM.
     pub pages: RefCell<BTreeMap<Word, Word>>,
-    /// File-backed resident aliases, keyed by VM group and guest page address.
+    /// On-demand aliases, keyed by VM group and guest page address.
     pub resident: RefCell<BTreeMap<(Word, Word), FilePageState>>,
     pub size: Word,
     pub offset: Word,

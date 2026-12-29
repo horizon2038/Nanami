@@ -442,6 +442,14 @@ claims the hint before reading the ring, so a racing producer must
 publish another hint if that claim succeeds first. The renderer still
 reads and validates the actual command stream.
 
+The Intel renderer also accepts commands appended during a dispatch.
+It clears the ring's `IDLE` bit while executing the first batch, sets
+it again, then samples the tail once more. A producer that observed
+the cleared bit has already published its commands. Those arriving
+after the last sample see `IDLE` and issue another notification. Both
+batches use the private cursor and are individually bounded by the
+ring capacity. See the [producer race test](../tests/graphics/venus-ring.c).
+
 A coalesced badge prompts a bounded scan. Each authenticated control
 request for that context also drains its earlier hints, including on
 close. A full queue uses the synchronous path. If a wake fails after

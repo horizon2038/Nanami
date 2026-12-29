@@ -16,6 +16,7 @@ mod constants {
 thread_local! {
     static FAIL_ARM: Cell<bool> = const { Cell::new(false) };
     static TICKS: Cell<Word> = const { Cell::new(0) };
+    static HZ: Cell<Word> = const { Cell::new(1000) };
     static ALARMS: RefCell<Vec<Option<Word>>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -23,7 +24,7 @@ mod timer {
     use super::*;
 
     pub(super) fn timer_service_monotonic_ticks(_: Word) -> Result<(Word, Word), RequestError> {
-        Ok((TICKS.get(), 1000))
+        Ok((TICKS.get(), HZ.get()))
     }
 
     pub(super) fn timer_service_set_alarm_ticks(
@@ -75,21 +76,38 @@ fn missed_frames_are_coalesced_and_panel_deadline_is_preserved() {
 }
 
 #[test]
+fn queued_flip_rounds_up_only_to_the_next_timer_tick() {
+    TICKS.set(100);
+    HZ.set(14_318_180);
+    ALARMS.with_borrow_mut(Vec::clear);
+    let mut clock = fbdev_clock::Clock::start(1).unwrap();
+    clock.update(false, Some(667)).unwrap();
+    let due = 100 + (667usize * HZ.get()).div_ceil(1_000_000);
+    ALARMS.with_borrow(|alarms| assert_eq!(alarms.last(), Some(&Some(due))));
+    TICKS.set(due - 1);
+    assert_eq!(clock.timer_event(false).unwrap(), (false, false, false));
+    clock.update(false, Some(667)).unwrap();
+    TICKS.set(due);
+    assert_eq!(clock.timer_event(false).unwrap(), (false, false, true));
+    HZ.set(1000);
+}
+
+#[test]
 fn queued_flip_shares_the_alarm_without_sliding_or_eating_a_panel_or_legacy_tick() {
     TICKS.set(980);
     ALARMS.with_borrow_mut(Vec::clear);
     let mut clock = fbdev_clock::Clock::start(1).unwrap();
-    clock.update(true, Some(9)).unwrap();
+    clock.update(true, Some(9_000)).unwrap();
     TICKS.set(984);
     assert_eq!(clock.timer_event(true).unwrap(), (false, true, false));
     TICKS.set(988);
-    clock.update(false, Some(9)).unwrap();
+    clock.update(false, Some(9_000)).unwrap();
     assert_eq!(clock.timer_event(false).unwrap(), (false, false, false));
     TICKS.set(989);
     assert_eq!(clock.timer_event(false).unwrap(), (false, false, true));
     assert_eq!(clock.timer_event(false).unwrap(), (false, false, false));
     TICKS.set(1971);
-    clock.update(true, Some(9)).unwrap();
+    clock.update(true, Some(9_000)).unwrap();
     TICKS.set(1984);
     assert_eq!(clock.timer_event(true).unwrap(), (true, true, true));
     assert_eq!(clock.timer_event(true).unwrap(), (false, false, false));
@@ -104,9 +122,9 @@ fn failed_scanout_alarm_can_be_retired_synchronously_without_reusing_a_stale_dea
     ALARMS.with_borrow_mut(Vec::clear);
     let mut clock = fbdev_clock::Clock::start(1).unwrap();
     FAIL_ARM.set(true);
-    assert!(clock.update(false, Some(7)).is_err());
+    assert!(clock.update(false, Some(7_000)).is_err());
     TICKS.set(5);
-    clock.update(false, Some(8)).unwrap();
+    clock.update(false, Some(8_000)).unwrap();
     TICKS.set(7);
     assert_eq!(clock.timer_event(false).unwrap(), (false, false, false));
     TICKS.set(13);

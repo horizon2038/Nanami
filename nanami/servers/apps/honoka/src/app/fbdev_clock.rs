@@ -47,13 +47,13 @@ impl Clock {
     }
 
     pub fn update(
-        &mut self, visible: bool, scanout_ms: Option<Word>,
+        &mut self, visible: bool, scanout_us: Option<Word>,
     ) -> Result<(), RequestError> {
         if !visible {
             self.frame_due = None;
         }
         let start_poll = visible && self.frame_due.is_none();
-        let delay = scanout_ms.filter(|_| self.scanout_due.is_none());
+        let delay = scanout_us.filter(|_| self.scanout_due.is_none());
         if start_poll || delay.is_some() {
             let now = self.now()?;
             if start_poll {
@@ -61,8 +61,8 @@ impl Clock {
             }
             // Input and IPC can run many times per flip. Never move an
             // existing deadline forward when the loop observes it again.
-            if let Some(ms) = delay {
-                let ticks = (ms as u128 * self.hz as u128).div_ceil(1000);
+            if let Some(us) = delay {
+                let ticks = (us as u128 * self.hz as u128).div_ceil(1_000_000);
                 self.scanout_due = Some(now.saturating_add(ticks.min(Word::MAX as u128) as Word));
             }
         }

@@ -190,12 +190,16 @@ pub struct QueuedScanout {
     port: Word,
     image: Word,
     point: Word,
-    delay: Word,
+    delay_us: Word,
 }
 
 impl QueuedScanout {
+    pub fn delay_us(&self) -> Word {
+        self.delay_us
+    }
+
     pub fn delay_ms(&self) -> Word {
-        self.delay
+        self.delay_us.div_ceil(1000)
     }
 
     pub fn wait(self) -> Result<PresentResult, RequestError> {
@@ -321,11 +325,15 @@ impl Image {
         if self.features & QUEUED_SCANOUT == 0 {
             return Err(RequestError::Unsupported);
         }
-        let (point, delay) = self.submit_scanout(QUEUE_SCANOUT, writes)?;
-        if point == 0 || delay > MAX_SCANOUT_WAIT_MS {
+        // Select once. Never retry a possibly posted flip using the old opcode.
+        let precise = self.features & QUEUED_SCANOUT_US != 0;
+        let code = if precise { QUEUE_SCANOUT_US } else { QUEUE_SCANOUT };
+        let (point, delay) = self.submit_scanout(code, writes)?;
+        let delay_us = if precise { delay } else { delay.saturating_mul(1000) };
+        if point == 0 || delay_us > MAX_SCANOUT_WAIT_US {
             return Err(RequestError::Protocol);
         }
-        Ok(QueuedScanout { port: self.port, image: self.id, point, delay })
+        Ok(QueuedScanout { port: self.port, image: self.id, point, delay_us })
     }
 
     /// Synchronous convenience for clients that park outside the provider.

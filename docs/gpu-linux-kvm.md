@@ -3293,6 +3293,22 @@ of the model clock and zero private driver sleeps. These results
 exclude IPC, MMIO and timer dispatch overhead. The queued path adds
 one client RPC per flip. Physical latency still needs measurement.
 
+When both ends support `QUEUED_SCANOUT_US`, Honoka selects
+`QUEUE_SCANOUT_US` before posting the update and rounds the microsecond
+hint up once to the next timer tick. The original operation still
+returns whole milliseconds rounded up. The driver charges both variants
+the same timeout budget. A zero hint, a stale alarm or an early timer
+wakeup cannot release either buffer. Honoka waits for the exact latch
+reply and never resubmits the update to switch protocols.
+
+The same register test now starts requests at 240 phases distributed
+across each display period. With a 16,667 µs period the legacy hints
+totaled 2,131,000 µs and the precise hints totaled 2,008,493 µs.
+The difference averages 510 µs per flip of rounding after the expected
+edge. Both queued cases served the independent request without sleeping.
+This test advances a simulated clock and reports scheduling delays.
+It does not measure physical display throughput.
+
 ### Offscreen RPC harness
 
 The first SMP 4 VirtIO 2D pilot printed two `display.bench` records and

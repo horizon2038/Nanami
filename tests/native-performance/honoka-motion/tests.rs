@@ -730,7 +730,7 @@ fn queued_primary_keeps_both_planes_immutable_until_the_acknowledgement() {
         fb.prepare_scanout(&rect);
         fb.fill_rect(1, 2, 6, 5, 1234);
         fb.present_composited(&rect).unwrap();
-        assert_eq!(fb.scanout_delay(), delay.filter(|&ms| ms > 0));
+        assert_eq!(fb.scanout_delay_us(), delay.filter(|&ms| ms > 0).map(|ms| ms * 1000));
         if delay == Some(9) {
             assert_eq!(fb.vaddr(), back);
             let front = gpu_mock::FAKE.with_borrow(|f| {
@@ -750,7 +750,7 @@ fn queued_primary_keeps_both_planes_immutable_until_the_acknowledgement() {
             fb.retire_scanout().unwrap();
         }
         fb.retire_scanout().unwrap();
-        assert!(fb.scanout_delay().is_none());
+        assert!(fb.scanout_delay_us().is_none());
         assert_ne!(fb.vaddr(), back);
         gpu_mock::FAKE.with_borrow(|f| {
             let calls: Vec<_> = f.calls.iter().map(|x| x.0).collect();
@@ -776,15 +776,15 @@ fn input_during_a_queued_flip_is_composited_on_the_next_released_plane() {
         while cpu.render_if_needed() {}
         compositor.process_input(event);
         assert!(!compositor.render_if_needed());
-        assert_eq!(compositor.scanout_delay(), Some(9));
+        assert_eq!(compositor.scanout_delay_us(), Some(9_000));
         if i != 0 {
             assert!(compositor.has_pending_render());
         }
     }
     compositor.retire_scanout();
-    assert!(compositor.scanout_delay().is_none());
+    assert!(compositor.scanout_delay_us().is_none());
     assert!(!compositor.render_if_needed());
-    assert_eq!(compositor.scanout_delay(), Some(9));
+    assert_eq!(compositor.scanout_delay_us(), Some(9_000));
     compositor.retire_scanout();
     assert!(!compositor.has_pending_render());
     gpu_mock::FAKE.with_borrow(|f| {

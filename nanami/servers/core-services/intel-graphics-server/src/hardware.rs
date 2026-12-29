@@ -88,7 +88,7 @@ impl FirmwareArena {
 
 struct QueuedFlip {
     before: Option<Word>,
-    delay: Word,
+    delay_ms: Word,
 }
 
 /// DMA remains owned for the lifetime of scanout, even on a flip timeout.
@@ -850,7 +850,7 @@ impl Scanout {
         Ok(())
     }
 
-    pub fn queue_scanout(
+    pub fn queue_scanout_us(
         &mut self, buffer: nanami_gpu::Buffer, writes: &[DamageRect],
     ) -> Result<Word, RequestError> {
         if !self.queued_available() {
@@ -859,12 +859,12 @@ impl Scanout {
         self.prepare_direct(buffer, writes)?;
         let before = self.profile.now(self.timer);
         let surface = buffer.allocation.gpu;
-        // Round up once when parking the client. The renderer stays
-        // available during the fractional millisecond as well.
-        let estimate = self.arm_flip(surface)?.div_ceil(1000);
-        let delay = if gen9::latched(&self.hardware, self.mode, surface) { 0 } else { estimate };
-        self.queued_flip = Some(QueuedFlip { before, delay });
-        Ok(delay)
+        let estimate = self.arm_flip(surface)?;
+        let delay_us = if gen9::latched(&self.hardware, self.mode, surface) { 0 } else { estimate };
+        // Charge a partial millisecond in full against the bounded retry
+        // budget, including when a legacy caller rounds the delay up.
+        self.queued_flip = Some(QueuedFlip { before, delay_ms: delay_us.div_ceil(1000) });
+        Ok(delay_us)
     }
 
     pub fn wait_scanout(&mut self, buffer: nanami_gpu::Buffer) -> Result<(), RequestError> {
@@ -874,7 +874,7 @@ impl Scanout {
             return Err(RequestError::InvalidArgument);
         }
         let queued = self.queued_flip.take().ok_or(RequestError::InvalidArgument)?;
-        self.wait_latch(surface, 1, MAX_SCANOUT_WAIT_MS - queued.delay)?;
+        self.wait_latch(surface, 1, MAX_SCANOUT_WAIT_MS - queued.delay_ms)?;
         self.record_direct(buffer, queued.before);
         Ok(())
     }

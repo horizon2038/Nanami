@@ -94,8 +94,8 @@ impl Framebuffer {
         }
     }
 
-    pub(crate) fn scanout_delay(&self) -> Option<Word> {
-        Some(self.direct.as_ref()?.pending.as_ref()?.delay_ms())
+    pub(crate) fn scanout_delay_us(&self) -> Option<Word> {
+        Some(self.direct.as_ref()?.pending.as_ref()?.delay_us())
     }
 
     pub(crate) fn retire_scanout(&mut self) -> Result<(), RequestError> {
@@ -212,7 +212,7 @@ impl Framebuffer {
         front.count = count;
         let submitted = if front.queued && front.point != 0 {
             match image.queue_scanout(writes) {
-                Ok(flip) if flip.delay_ms() != 0 => {
+                Ok(flip) if flip.delay_us() != 0 => {
                     front.pending = Some(flip);
                     return Ok(());
                 }

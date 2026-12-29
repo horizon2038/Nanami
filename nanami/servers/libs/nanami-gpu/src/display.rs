@@ -214,16 +214,20 @@ impl Service {
                 display.check(owner, self.buffers[index].unwrap().buffer)?;
                 self.finish_scanout(backend)
             }
-            TEST_SCANOUT | SCANOUT | QUEUE_SCANOUT | TEST_COMMIT | COMMIT
+            TEST_SCANOUT | SCANOUT | QUEUE_SCANOUT | QUEUE_SCANOUT_US | TEST_COMMIT | COMMIT
             | TEST_MODESET | MODESET_SCANOUT => {
                 if self.queued.is_some() {
                     return Err(RequestError::InvalidArgument);
                 }
-                if code == QUEUE_SCANOUT && display.info.features & QUEUED_SCANOUT == 0 {
+                let queued = matches!(code, QUEUE_SCANOUT | QUEUE_SCANOUT_US);
+                let features = display.info.features;
+                if (queued && features & QUEUED_SCANOUT == 0)
+                    || (code == QUEUE_SCANOUT_US && features & QUEUED_SCANOUT_US == 0)
+                {
                     return Err(RequestError::Unsupported);
                 }
                 let modeset = matches!(code, TEST_MODESET | MODESET_SCANOUT);
-                let direct = modeset || matches!(code, TEST_SCANOUT | SCANOUT | QUEUE_SCANOUT);
+                let direct = queued || modeset || matches!(code, TEST_SCANOUT | SCANOUT);
                 if direct && display.info.features & DIRECT_SCANOUT == 0 {
                     return Err(RequestError::Unsupported);
                 }
@@ -277,10 +281,14 @@ impl Service {
                     return Ok((0, 0));
                 }
                 if direct {
-                    if code == QUEUE_SCANOUT {
-                        let delay = backend.queue_scanout(buffer, &damage[..count])?;
+                    if queued {
+                        let delay = if code == QUEUE_SCANOUT_US {
+                            backend.queue_scanout_us(buffer, &damage[..count])?.min(MAX_SCANOUT_WAIT_US)
+                        } else {
+                            backend.queue_scanout(buffer, &damage[..count])?.min(MAX_SCANOUT_WAIT_MS)
+                        };
                         self.queued = Some((index, next));
-                        return Ok((next, delay.min(MAX_SCANOUT_WAIT_MS)));
+                        return Ok((next, delay));
                     }
                     if let Some(target) = target {
                         backend.modeset_scanout(buffer, target)?;

@@ -239,21 +239,26 @@ fn plane(display: &mut hardware::Scanout, id: Word, color: u8) -> Buffer {
 fn direct_scanout_service_time_before_an_independent_request() {
     const FLIPS: usize = 240;
     let periods = [20_000u32, 16_667, 8_333, 6_944];
-    for (period, queued) in periods.into_iter().flat_map(|p| [(p, false), (p, true)]) {
+    let operations = [SCANOUT, QUEUE_SCANOUT, QUEUE_SCANOUT_US];
+    for (period, code) in periods.into_iter().flat_map(|p| operations.map(|code| (p, code))) {
+        let queued = code != SCANOUT;
+        let precise = code == QUEUE_SCANOUT_US;
         reset();
         MODEL.with_borrow_mut(|m| m.period_us = Some(period));
         let mut display = scanout();
         display.render_service = true;
         let mut shared = Shared { owner: 0 };
         let mut gpu = adapter::Adapter { display: &mut display, shared: &mut shared };
-        assert_ne!(gpu.display().unwrap().info.features & QUEUED_SCANOUT, 0);
+        let features = gpu.display().unwrap().info.features;
+        assert_ne!(features & QUEUED_SCANOUT, 0);
+        assert_ne!(features & QUEUED_SCANOUT_US, 0);
         let mut service = gpu_provider::Service::default();
         let create = [WIDTH | HEIGHT << 32, STRIDE, nanami_uapi::gpu::FORMAT_XRGB8888, 0];
         let images = [(); 2].map(|_| {
             let id = service.request(42, CREATE_SCANOUT, create, &mut gpu).unwrap().0;
             service.request(42, IMPORT_IMAGE, [id, XRGB8888 as Word, 0, 0], &mut gpu).unwrap().0
         });
-        let time = || MODEL.with_borrow(|m| m.clock_ns / 1_000_000);
+        let time = || MODEL.with_borrow(|m| m.clock_ns / 1000);
         let mut blocked = 0;
         let mut total = 0;
         for i in 0..FLIPS {
@@ -261,7 +266,6 @@ fn direct_scanout_service_time_before_an_independent_request() {
             MODEL.with_borrow_mut(|m| m.mmio[0x44070 / 4] = m.mmio[0x70048 / 4] + age);
             let start = time();
             let image = images[i % 2];
-            let code = if queued { QUEUE_SCANOUT } else { SCANOUT };
             let reply = service.request(42, code, [image, 0, 0, 0], &mut gpu).unwrap();
             service.request(73, nanami_uapi::gpu::GET_INFO, [0; 4], &mut gpu).unwrap();
             blocked += time() - start;
@@ -270,20 +274,26 @@ fn direct_scanout_service_time_before_an_independent_request() {
                 // There must be no private sleep in either service request.
                 assert_eq!(reply.0, i + 1);
                 assert!(reply.1 > 0);
-                timer::timer_service_sleep_milliseconds(0, reply.1).unwrap();
+                if precise {
+                    assert_eq!(reply.1, (period - age) as usize);
+                    timer::advance_us(reply.1).unwrap();
+                } else {
+                    timer::timer_service_sleep_milliseconds(0, reply.1).unwrap();
+                }
                 service.request(42, WAIT_SCANOUT, [image, reply.0, 0, 0], &mut gpu).unwrap()
             } else {
                 reply
             };
             assert_eq!(result, (i + 1, i));
-            assert_eq!(time() - start, (period - age).div_ceil(1000) as usize);
+            let left = (period - age) as usize;
+            assert_eq!(time() - start, if precise { left } else { left.div_ceil(1000) * 1000 });
             total += time() - start;
         }
         let waits = MODEL.with_borrow(|m| m.private_sleeps.len());
         assert_eq!(blocked, if queued { 0 } else { total });
         assert_eq!(waits == 0, queued);
         std::println!(
-            "period-us={period} queued={queued} service-ms={blocked} total-ms={total} driver-waits={waits}"
+            "period-us={period} queued={queued} precise={precise} service-us={blocked} total-us={total} driver-waits={waits}"
         );
     }
 }

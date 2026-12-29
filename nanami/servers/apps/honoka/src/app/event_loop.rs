@@ -29,7 +29,7 @@ pub fn run(
             }
         }
         if let Some(clock) = clock.as_mut() {
-            let delay = compositor.scanout_delay();
+            let delay = compositor.scanout_delay_us();
             if clock.update(compositor.has_visible_polled_fbdev(), delay).is_err()
                 && delay.is_some()
             {
@@ -59,7 +59,7 @@ pub fn run(
                     compositor.note_request();
                 }
                 pending_reply = Some(reply);
-                let waiting = compositor.scanout_delay().is_some();
+                let waiting = compositor.scanout_delay_us().is_some();
                 if compositor.has_pending_render() || waiting {
                     requests += 1;
                     if requests == MAX_REQUESTS_PER_RENDER {

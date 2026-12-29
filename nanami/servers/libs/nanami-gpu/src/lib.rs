@@ -117,7 +117,11 @@ pub trait Backend {
     fn scanout(&mut self, _source: Buffer, _writes: &[Rect]) -> Result<(), RequestError> {
         Err(RequestError::Unsupported)
     }
-    fn queue_scanout(&mut self, _source: Buffer, _writes: &[Rect]) -> Result<Word, RequestError> {
+    /// Legacy clients consume whole milliseconds and must not wake early.
+    fn queue_scanout(&mut self, source: Buffer, writes: &[Rect]) -> Result<Word, RequestError> {
+        self.queue_scanout_us(source, writes).map(|us| us.div_ceil(1000))
+    }
+    fn queue_scanout_us(&mut self, _source: Buffer, _writes: &[Rect]) -> Result<Word, RequestError> {
         Err(RequestError::Unsupported)
     }
     fn wait_scanout(&mut self, _source: Buffer) -> Result<(), RequestError> {
@@ -242,7 +246,7 @@ impl Service {
         (GET_INFO..=PRESENT_BATCH).contains(&code)
             || code == venus::REQUEST
             || (resource::GET_PROTOCOL_INFO..=resource::CREATE_MAPPED_IMAGE).contains(&code)
-            || (transaction::GET_DISPLAY_INFO..=transaction::PREPARE_CURSOR_UPDATE).contains(&code)
+            || (transaction::GET_DISPLAY_INFO..=transaction::QUEUE_SCANOUT_US).contains(&code)
     }
     pub fn request(
         &mut self,
@@ -273,7 +277,7 @@ impl Service {
                 self.resources.request(owner, code, args, backend)
             }
             transaction::GET_DISPLAY_INFO..=transaction::SCANOUT
-            | transaction::TEST_CURSOR..=transaction::PREPARE_CURSOR_UPDATE => {
+            | transaction::TEST_CURSOR..=transaction::QUEUE_SCANOUT_US => {
                 self.display_request(owner, code, args, backend)
             }
             GET_INFO => {

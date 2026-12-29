@@ -286,7 +286,7 @@ impl Framebuffer {
     }
 
     fn writable(&self) -> bool {
-        self.healthy() && self.scanout_delay().is_none()
+        self.healthy() && self.scanout_delay_us().is_none()
     }
 
     pub fn copy_rect_from(&self, source: &Self, rect: Rect) {

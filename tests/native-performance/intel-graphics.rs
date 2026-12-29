@@ -353,10 +353,16 @@ pub mod timer {
         _: usize,
         milliseconds: usize,
     ) -> Result<(), crate::RequestError> {
+        super::MODEL.with_borrow_mut(|model| model.sleeps.push(milliseconds));
+        advance_us(milliseconds * 1000)
+    }
+
+    // The compositor can now wake on a fractional millisecond. Model the
+    // same timestamp counter and plane latch for both timer interfaces.
+    pub(super) fn advance_us(micros: usize) -> Result<(), crate::RequestError> {
         super::MODEL.with(|model| {
             let mut model = model.borrow_mut();
-            model.clock_ns += milliseconds * 1_000_000;
-            model.sleeps.push(milliseconds);
+            model.clock_ns += micros * 1000;
             if model.timer_error {
                 return Err(crate::RequestError::Transport);
             }
@@ -384,11 +390,11 @@ pub mod timer {
             }
             if model.period_us.is_some() {
                 model.mmio[0x44070 / 4] =
-                    model.mmio[0x44070 / 4].wrapping_add(milliseconds as u32 * 1000);
+                    model.mmio[0x44070 / 4].wrapping_add(micros as u32);
             }
             for pipe in 0..3 {
                 let step = pipe * 0x1000;
-                let mut latch = milliseconds == 1 && model.period_us.is_none();
+                let mut latch = micros == 1000 && model.period_us.is_none();
                 if model.running && model.frozen_pipes & (1 << pipe) == 0
                     && model.mmio[(super::CONTROL + step) / 4] & (1 << 31) != 0 {
                     let frames = if let Some(period) = model.period_us {

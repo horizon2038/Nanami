@@ -331,8 +331,8 @@ impl Compositor {
         self.framebuffer.enable_queued_scanout();
     }
 
-    pub fn scanout_delay(&self) -> Option<Word> {
-        self.framebuffer.scanout_delay()
+    pub fn scanout_delay_us(&self) -> Option<Word> {
+        self.framebuffer.scanout_delay_us()
     }
 
     pub fn retire_scanout(&mut self) {
@@ -348,7 +348,7 @@ impl Compositor {
         }
         // A queued primary owns both buffers. Keep accumulating live damage
         // while servicing input, window RPCs and the independent cursor.
-        if self.scanout_delay().is_some() {
+        if self.scanout_delay_us().is_some() {
             return false;
         }
         #[cfg(honoka_vulkan)]

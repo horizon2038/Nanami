@@ -661,6 +661,38 @@ fn modeset_revalidates_the_owner_image_and_timing_before_atomic_scanout() {
 }
 
 #[test]
+fn queued_scanout_negotiates_the_delay_unit_before_posting() {
+    use display::{QUEUE_SCANOUT, QUEUE_SCANOUT_US, WAIT_SCANOUT};
+    assert!(mock::provider::Service::handles(QUEUE_SCANOUT_US));
+    for us in [None, Some(0), Some(1), Some(1000), Some(8_667), Some(Word::MAX)] {
+        mock::reset();
+        mock::FAKE.with_borrow_mut(|f| {
+            f.direct = true;
+            f.queue_delay = Some(9);
+            f.queue_delay_us = us;
+        });
+        let a = surface();
+        let image = display::Image::import(&a).unwrap();
+        if us.is_none() {
+            assert_eq!(mock::call(QUEUE_SCANOUT_US, [0; 4], 2).unwrap().0, 4);
+        }
+        mock::FAKE.with_borrow_mut(|f| f.calls.clear());
+        let pending = image.queue_scanout(&[rect(1, 2, 8, 9)]).unwrap();
+        let expected = us.unwrap_or(9_000).min(display::MAX_SCANOUT_WAIT_US);
+        assert_eq!(pending.delay_us(), expected);
+        assert_eq!(pending.delay_ms(), expected.div_ceil(1000));
+        assert_eq!(pending.wait().unwrap().presented, 1);
+        mock::FAKE.with_borrow(|f| {
+            let calls: Vec<_> = f.calls.iter().map(|c| c.0).collect();
+            let op = if us.is_some() { QUEUE_SCANOUT_US } else { QUEUE_SCANOUT };
+            assert_eq!(calls, [op, WAIT_SCANOUT]);
+        });
+        image.release().unwrap();
+        destroy(&a).unwrap();
+    }
+}
+
+#[test]
 fn blocking_scanout_client_waits_for_a_latch_with_or_without_an_alarm() {
     for delay in [None, Some(0), Some(9)] {
         mock::reset();

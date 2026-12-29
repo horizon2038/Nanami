@@ -110,9 +110,11 @@ for the register and verb formats.
 
 The driver owns a pinned circular list of 16 DMA buffers. At most
 8,192 frames are queued. A silent second half separates the writer from
-the next hardware wrap. While playing, the driver samples the DMA link
-position and controller clock every 4 ms and on requests. Underruns
-become `XRUN`. QEMU's [codec FIFO](https://github.com/qemu/qemu/blob/master/hw/audio/hda-codec.c)
+the next hardware wrap. During playback, the driver samples the DMA
+link position and controller clock on every request. It also schedules
+a timer based on the remaining audio and any drain silence, with a
+minimum delay of 4 ms and a maximum of 32 ms. Underruns become
+`XRUN`. QEMU's [codec FIFO](https://github.com/qemu/qemu/blob/master/hw/audio/hda-codec.c)
 can still contain samples after the DMA pointer reaches the end. For
 that codec, the driver sends a FIFO's worth of silence before stopping.
 The reported position counts client frames only.

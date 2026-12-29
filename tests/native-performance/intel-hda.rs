@@ -209,6 +209,42 @@ fn device(bank: &Bank, dma: &mut Dma) -> stream::Stream<Bank> {
 }
 
 #[test]
+fn poll_timer_follows_remaining_audio_and_still_checks_every_request() {
+    let mut bank = Bank::card();
+    let mut dma = Dma([0; stream::DMA_BYTES / 4]);
+    let mut playback = device(&bank, &mut dma);
+    let samples = [7u32; stream::CAPACITY];
+    let data = samples.as_ptr() as usize;
+    assert_eq!(playback.poll_interval_ms(), None);
+    assert_eq!(
+        unsafe { playback.write(data, samples.len()) },
+        Ok(samples.len())
+    );
+    assert_eq!(playback.poll_interval_ms(), None);
+    playback.start().unwrap();
+    assert_eq!(playback.poll_interval_ms(), Some(32));
+    // A position request can arrive before the original timer fires.
+    bank.tick(480);
+    playback.advance(0).unwrap();
+    assert_eq!(playback.status(), (480, audio::PLAYING));
+    assert_eq!(playback.poll_interval_ms(), Some(32));
+
+    bank.tick(samples.len() - 501);
+    playback.advance(0).unwrap();
+    assert_eq!(playback.poll_interval_ms(), Some(10));
+    bank.tick(samples.len() - 48);
+    playback.advance(0).unwrap();
+    assert_eq!(playback.poll_interval_ms(), Some(4));
+    assert_eq!(unsafe { playback.write(data, 1440) }, Ok(1440));
+    assert_eq!(playback.poll_interval_ms(), Some(31));
+    playback.drain().unwrap();
+    bank.tick(samples.len() + 1440);
+    playback.advance(0).unwrap();
+    assert_eq!(playback.status(), (samples.len() + 1440, audio::STOPPED));
+    assert_eq!(playback.poll_interval_ms(), None);
+}
+
+#[test]
 fn descriptors_stay_outside_the_data_ring_and_silence_follows_the_drain() {
     let mut bank = Bank::card();
     let mut dma = Dma([u32::MAX; stream::DMA_BYTES / 4]);
@@ -290,6 +326,8 @@ fn emulated_codec_drains_its_fifo_without_reporting_silence_as_played() {
             continue;
         }
         playback.drain().unwrap();
+        // Include FIFO drain silence in the timer budget only.
+        assert_eq!(playback.poll_interval_ms(), Some(32));
         for pos in [122, 132, 257, 129 + 2047] {
             bank.tick(pos);
             playback.advance(0).unwrap();
@@ -297,6 +335,7 @@ fn emulated_codec_drains_its_fifo_without_reporting_silence_as_played() {
             assert_ne!(bank.read32(OUTPUT) & 2, 0);
             playback.drain().unwrap();
         }
+        assert_eq!(playback.poll_interval_ms(), Some(4));
         assert!(dma.0[1024..].iter().all(|&x| x == 0));
         bank.tick(129 + 2048);
         playback.advance(0).unwrap();

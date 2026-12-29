@@ -87,7 +87,15 @@ impl<R: Registers> PlaybackDevice for Stream<R> {
         }]
     }
     fn poll_interval_ms(&self) -> Option<usize> {
-        matches!(self.state, audio::PLAYING | audio::DRAINING).then_some(4)
+        if !matches!(self.state, audio::PLAYING | audio::DRAINING) {
+            return None;
+        }
+        // Every request samples LPIB before dispatch. The timer only needs
+        // to retire consumed slots while the client is quiet and catch the
+        // end of playback. Even a full queue leaves another 170 ms silent
+        // before DMA can revisit the first sample.
+        let pending = self.written - self.played + self.drain_silence;
+        Some((pending * 1000 / PCM.rate as usize).clamp(4, 32))
     }
     fn status(&self) -> (usize, usize) {
         (self.played, self.state)

@@ -589,6 +589,60 @@ fn large_scanout_preserves_pitch_bounds_and_recovers_after_a_missing_page() {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn packed_scanout_preserves_scattered_pages_and_retries_only_missing_backing() {
+    const PAGES: usize = 275;
+    let mut r = runtime();
+    r.graphics[0].width = LINUX_PAGE_SIZE / 4;
+    r.graphics[0].height = PAGES;
+    let size = PAGES * LINUX_PAGE_SIZE;
+    r.graphics[0].framebuffer_bytes = size;
+    r.framebuffer = vec![0xa5; size + 192].into_boxed_slice();
+    let start = 64 + r.framebuffer.as_ptr().align_offset(64);
+    r.display_offset = start;
+    let file = open(&mut r);
+    let (handle, pitch, bytes) = buffer(&mut r, file);
+    assert_eq!(bytes, size);
+    let id = fb(&mut r, file, handle, pitch);
+    let memory = r.poll_objects.drm_mut(file.resource).unwrap().buffers[&handle].view.memory;
+    let source = drm::map(&mut r, 1, 0, bytes, 3, 1, file, handle as usize * LINUX_PAGE_SIZE).unwrap();
+    let pixels = unsafe { std::slice::from_raw_parts_mut(source as *mut u8, bytes) };
+    for (i, pixel) in pixels.iter_mut().enumerate() {
+        *pixel = (i ^ (i >> 9) ^ (i >> 18)) as u8;
+    }
+
+    let mut expected = Vec::with_capacity(size);
+    let holes = [0, 15, 16, 88, 257, 274];
+    let pages = r.poll_objects.memory_mut(memory).unwrap().pages.get_mut();
+    for i in 0..PAGES {
+        // Missing entries use the fixture's ordinary identity mapping.
+        // Resident pages include reversed runs and a repeated source.
+        let physical = if holes.contains(&i) {
+            i
+        } else {
+            let index = if i == 167 { 3 } else { PAGES - 1 - i };
+            pages.insert(i, source + index * LINUX_PAGE_SIZE);
+            index
+        };
+        let offset = physical * LINUX_PAGE_SIZE;
+        expected.extend_from_slice(&pixels[offset..offset + LINUX_PAGE_SIZE]);
+    }
+    modeset(&mut r, file, id);
+    assert_eq!(r.page_calls, holes.len());
+    assert!(r.framebuffer[start..start + size] == expected);
+    assert!(r.framebuffer[..start].iter().chain(&r.framebuffer[start + size..]).all(|&v| v == 0xa5));
+
+    r.damage.borrow_mut().clear();
+    r.page_calls = 0;
+    r.page_fail_at = Some(holes.len());
+    let mut dirty = [0; 24];
+    put(&mut dirty, 0, id);
+    assert_eq!(ioctl(&mut r, file, 0xb1, &mut dirty), Err(EIO));
+    assert_eq!(r.page_calls, holes.len());
+    assert!(r.damage.borrow().is_empty());
+}
+
 #[test]
 fn separated_dirty_rectangles_do_not_copy_the_unchanged_space_between_them() {
     let mut runtime = runtime();

@@ -622,6 +622,34 @@ fn present(runtime: &mut Runtime, id: Word, framebuffer: u32) -> Result<(), i32>
     Ok(())
 }
 
+// Resolve a group of resident GEM pages with one tree walk. Look up
+// holes individually, outside the RefCell borrow, since the ordinary
+// pager can allocate a page or reject an unmapped render lease.
+fn scanout_pages(
+    runtime: &mut Runtime, memory: Word, first: Word, pages: &mut [Word],
+) -> Result<(), i32> {
+    debug_assert!(!pages.is_empty() && pages.len() < Word::BITS as usize);
+    if let [address] = pages {
+        *address = super::memfd::page(runtime, memory, first)?;
+        return Ok(());
+    }
+    let mut missing = (1usize << pages.len()) - 1;
+    if let Some(Object::Memory(file)) = runtime.poll_objects.get(memory) {
+        for (&index, &address) in file.pages.borrow().range(first..) {
+            let i = index - first;
+            if i >= pages.len() { break; }
+            pages[i] = address;
+            missing &= !(1 << i);
+        }
+    }
+    while missing != 0 {
+        let i = missing.trailing_zeros() as usize;
+        pages[i] = super::memfd::page(runtime, memory, first + i)?;
+        missing &= missing - 1;
+    }
+    Ok(())
+}
+
 // The iterator is over an immutable, fully validated snapshot. Publish
 // only after all source pages have been copied successfully.
 fn present_regions(
@@ -661,20 +689,19 @@ fn present_regions(
                     fb.pitch as Word,
                     destination,
                     stride,
-                    |index, _bytes| {
-                        let address = match cached_page {
-                            Some((previous, address)) if previous == index => address,
-                            _ => {
+                    |first, _bytes, pages| {
+                        match (pages.len(), cached_page) {
+                            (1, Some((index, address))) if first == index => pages[0] = address,
+                            (n, _) => {
                                 #[cfg(feature = "syscall-scope")]
-                                { page_queries += 1; }
-                                let address = super::memfd::page(runtime, view.memory, index)?;
-                                cached_page = Some((index, address));
-                                address
+                                { page_queries += n as u64; }
+                                scanout_pages(runtime, view.memory, first, pages)?;
+                                cached_page = Some((first + n - 1, pages[n - 1]));
                             }
-                        };
+                        }
                         #[cfg(feature = "syscall-scope")]
                         { copied_bytes += _bytes as u64; }
-                        Ok(address)
+                        Ok(())
                     },
                 )?;
             }

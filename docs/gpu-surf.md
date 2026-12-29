@@ -497,7 +497,11 @@ scanline boundaries in a single page walk. For spans of at least
 1 MiB that start and end on source page boundaries and have a
 64-byte aligned destination, the x86-64 supervisor uses integer
 [MOVNTI stores](https://intel.github.io/SDM/instruction/MOVNTI.html).
-It fences the writes before composing a cursor, publishing the buffer
+It looks up groups of up to 16 resident pages in one walk of the GEM
+page map. Holes go through the ordinary pager and retain its access
+checks. The copy prefetches the first four cache lines of each page
+and streams 128 bytes at a time from each page in turn. It fences
+the writes before composing a cursor, publishing the buffer
 or returning a page lookup failure. The [DRM tests](../tests/native-performance/linux-drm.rs)
 cover a missing page midway through a copy, a retry, partial updates,
 padded pitch and a misaligned destination.
@@ -506,8 +510,16 @@ In one four-vCPU Intel N150 KVM run with a QEMU 11.1.4 D-Bus display,
 rotating the copy method across successive updates during Chromium
 video playback gave means of 1.85 ms for the previous loop, 1.83 ms
 with a different page lookup alone and 1.36 ms with streaming stores
-(327–329 samples per method). The shipping code keeps the existing GEM
-page lookup. With EGL headless capture it spent 1.54 and 1.49 ms per
-update on two 1080p clips. This times the copy inside Alter. It excludes
+(327–329 samples per method). These runs used a separate lookup for
+every page. With EGL headless capture this took 1.54 and 1.49 ms per
+update on two 1080p clips.
+
+In a later four-vCPU run on the same host, a diagnostic build rotated
+eight variants during three full-screen VP9 playbacks. Across the
+three runs the median for the page-at-a-time streaming loop was
+1.43–1.54 ms. Grouping reads from 16 pages with a range lookup
+reduced it to 1.27–1.37 ms. The 95th percentile went from
+2.29–2.82 ms to 1.73–2.27 ms (56–58 updates per variant per run).
+These measurements cover the copy inside Alter. They exclude
 decode, texture upload, the X server, Honoka composition and the time to
 scan out the result.

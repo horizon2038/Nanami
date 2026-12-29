@@ -495,6 +495,15 @@ pub const OS_PRIVATE_WRITE_ZERO_TAIL_MAGIC: Word = 0x5a54_0001;
 pub const OS_PRIVATE_WRITE_ZERO_PREFIX: Word = 9;
 pub const OS_PRIVATE_WRITE_ZERO_PREFIX_MAGIC: Word = 0x5a50_0001;
 
+/// Fresh anonymous RW cluster with potentially running VM peers. arg1 is
+/// the aligned base, arg2 is OS_PRIVATE_WRITE_POPULATE_WINDOW. The supervisor
+/// checks and invalidates the whole interval. Alpha never detaches existing
+/// backing here or reclaims a possibly published leaf. A valid zero reply
+/// declines without publication, one confirms the whole cluster. All-zero
+/// arguments probe support. Never replay a failed or malformed reply.
+pub const OS_PRIVATE_WRITE_FRESH_CLUSTER: Word = 10;
+pub const OS_PRIVATE_WRITE_FRESH_CLUSTER_MAGIC: Word = 0x4643_0001;
+
 pub fn anonymous_fault_run(page: Word, last: Word) -> Option<(Word, Word)> {
     let base = page.min(last);
     let high = page.max(last);

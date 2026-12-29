@@ -6338,3 +6338,147 @@ fn zero_tail_keeps_the_prefix_and_defers_later_pte_windows() {
     assert!(vm.find_frame(0x600000).is_none());
     assert_eq!(transfer_bytes(&a, 2, base, PAGE_SIZE), vec![0x4d; PAGE_SIZE]);
 }
+
+fn live_cluster(base: usize) -> OsRequestEvent {
+    OsRequestEvent {
+        arg2: 64 * PAGE_SIZE, arg3: nanami_uapi::os::OS_PRIVATE_WRITE_FRESH_CLUSTER,
+        ..fused_fault(2, base)
+    }
+}
+
+#[test]
+fn fresh_cluster_checks_the_entire_range_and_version_before_allocation() {
+    let mut a = fresh_range_fixture();
+    let request = live_cluster(0x400000);
+    let probe = OsRequestEvent { arg0: 0, arg1: 0, arg2: 0, ..request };
+    assert_eq!(a.handle_process_private_write(probe),
+        Ok(nanami_uapi::os::OS_PRIVATE_WRITE_FRESH_CLUSTER_MAGIC));
+    for invalid in [
+        OsRequestEvent { identifier: 2, ..probe },
+        OsRequestEvent { identifier: 2, ..request },
+        OsRequestEvent { arg0: 0, ..request },
+        OsRequestEvent { arg1: 0, ..request },
+        OsRequestEvent { arg1: 0x401000, ..request },
+        OsRequestEvent { arg1: Word::MAX - 0x3ffff, ..request },
+        OsRequestEvent { arg2: PAGE_SIZE, ..request },
+    ] {
+        assert!(a.handle_process_private_write(invalid).is_err());
+    }
+    assert!(a.memory.allocation_requests.is_empty());
+    // Retain the last page, including its original contents.
+    a.map_process_initialized_pages_protected(2, Some(0x43f000), 1, None, 3).unwrap();
+    let p = a.processes.find_active_physical_allocation_reference(2, 0x43f000, 1).unwrap();
+    a.memory.pages.get_mut(&p.base_page).unwrap()[0] = 0x96;
+    let count = a.memory.allocation_requests.len();
+    assert_eq!(a.handle_process_private_write(request), Ok(0));
+    assert_eq!(a.memory.allocation_requests.len(), count);
+    assert_eq!(transfer_bytes(&a, 2, 0x43f000, 1), [0x96]);
+}
+
+#[test]
+fn fresh_cluster_uses_one_map_with_only_initialized_rw_and_reclaims_acknowledged_unmaps() {
+    let mut a = fresh_range_fixture();
+    let base = 0x400000;
+    for _ in 0..3 {
+        a.memory.audit_initialization_maps = true;
+        a.memory.attempted_publications.clear();
+        snapshot_range::CALLS.with(|n| n.set(0));
+        assert_eq!(a.handle_process_private_write(live_cluster(base)), Ok(1));
+        assert_eq!(snapshot_range::CALLS.with(|n| n.get()), 1);
+        assert_eq!(a.memory.attempted_publications.len(), 64);
+        for (i, (va, _, rights, data)) in a.memory.attempted_publications.iter().enumerate() {
+            assert_eq!((*va, *rights), (base + i * PAGE_SIZE, 3));
+            assert!(data.iter().all(|&b| b == 0));
+        }
+        let vm = a.processes.vm_space(2).unwrap();
+        assert!(!vm.frame_may_be_present(base - PAGE_SIZE));
+        assert!(!vm.frame_may_be_present(base + 64 * PAGE_SIZE));
+        assert!(vm.user_range_allowed(base, base + 64 * PAGE_SIZE, 1));
+        assert!(vm.user_range_allowed(base, base + 64 * PAGE_SIZE, 2));
+        assert_eq!(a.handle_process_private_write(live_cluster(base)), Ok(0));
+        release_range(&mut a, base, 64 * PAGE_SIZE).unwrap();
+    }
+    retire_deferred_pool_pages(&mut a, 2).unwrap();
+    assert!(a.memory.pages.is_empty());
+}
+
+#[test]
+fn fresh_cluster_keeps_peer_stores_across_partial_and_ambiguous_publication() {
+    let base = 0x400000;
+    for failure in [0, 1, 32, 63, 64] {
+        let mut a = fresh_range_fixture();
+        a.memory.peer_write_after_map = Some((base, 0xa7));
+        if failure < 64 {
+            a.memory.fail_map = Some(failure);
+            a.memory.fail_after_map = true;
+        } else {
+            // A short success after all PTEs were installed is ambiguous.
+            snapshot_range::RESULT.with(|r| r.set(Some((8, true))));
+        }
+        assert!(a.handle_process_private_write(live_cluster(base)).is_err());
+        let owned = a.processes.find_active_physical_allocation_reference(2, base, 1).unwrap();
+        assert_eq!(a.memory.pages[&owned.base_page][0], 0xa7);
+        assert_eq!(a.memory.freed_pages, 0);
+        let vm = a.processes.vm_space(2).unwrap();
+        assert!(vm.mapping_is_uncertain(base));
+        assert_eq!(vm.permissions(base), 0);
+        KERNEL.with_borrow(|k| {
+            assert_eq!(k.unmaps, 0);
+            assert_eq!(k.ptes.len(), (failure + 1).min(64));
+            assert!(k.ptes.values().all(|(_, rights)| *rights == 3));
+        });
+        assert_eq!(a.handle_process_private_write(live_cluster(base)), Ok(0));
+        assert_eq!(a.memory.pages[&owned.base_page][0], 0xa7);
+        a.memory.fail_map = None;
+        a.memory.peer_write_after_map = None;
+        assert_eq!(a.handle_process_private_write(fused_fault(2, base)), Ok(1));
+        assert_eq!(transfer_bytes(&a, 2, base, 1), [0xa7]);
+    }
+}
+
+#[test]
+fn fresh_cluster_declines_fragmentation_and_owns_every_prepublication_failure() {
+    for failure in 0..4 {
+        let mut a = fresh_range_fixture();
+        match failure {
+            0 => a.memory.fragmented = true,
+            1 => a.memory.fail_allocate = Some(0),
+            2 | 3 => a.memory.fail_ensure = Some(32),
+            _ => unreachable!(),
+        }
+        a.memory.fail_free = failure == 3;
+        let result = a.handle_process_private_write(live_cluster(0x400000));
+        if failure == 0 { assert_eq!(result, Ok(0)); } else { assert!(result.is_err()); }
+        assert!(a.memory.published.is_empty());
+        assert_eq!(a.memory.pages.is_empty(), failure != 3);
+        assert_eq!(a.processes.physical_ownership_overlaps(2, 0x400000, 0x440000), failure == 3);
+        KERNEL.with_borrow(|k| assert!(k.ptes.is_empty()));
+    }
+}
+
+#[test]
+fn fresh_cluster_before_map_failure_keeps_no_visible_bytes_and_can_retry() {
+    let base = 0x400000;
+    for offset in [0, 1, 32, 63, 64] {
+        let mut a = fresh_range_fixture();
+        a.memory.audit_initialization_maps = true;
+        if offset < 64 {
+            a.fail_initialization_map = Some(a.memory.next + 1 + offset);
+        } else {
+            a.memory.fail_table_va = Some(base);
+        }
+        assert_eq!(a.handle_process_private_write(live_cluster(base)), Err(CapabilityError::Fatal));
+        assert!(a.memory.attempted_publications.is_empty());
+        KERNEL.with_borrow(|k| assert!(k.ptes.is_empty()));
+        assert!(!a.processes.vm_space(2).unwrap().frame_may_be_present(base));
+        a.fail_initialization_map = None;
+        a.memory.fail_table_va = None;
+        assert_eq!(a.handle_process_private_write(live_cluster(base)), Ok(1));
+        for i in 0..64 {
+            assert_eq!(transfer_bytes(&a, 2, base + i * PAGE_SIZE, 1), [0]);
+        }
+        release_range(&mut a, base, 64 * PAGE_SIZE).unwrap();
+        retire_deferred_pool_pages(&mut a, 2).unwrap();
+        assert!(a.memory.pages.is_empty());
+    }
+}

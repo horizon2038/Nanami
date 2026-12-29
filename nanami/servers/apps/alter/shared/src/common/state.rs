@@ -689,6 +689,7 @@ pub struct Runtime {
     pub fresh_page_support: core::cell::Cell<Option<bool>>,
     pub large_fault_support: core::cell::Cell<Option<bool>>,
     pub anonymous_run_support: core::cell::Cell<Option<bool>>,
+    pub fresh_cluster_support: core::cell::Cell<Option<bool>>,
     pub anonymous_writes: write_streams::WriteStreams,
     // Advisory only. Each entry names a VM group, cluster and recent writes.
     pub anonymous_write_history: [core::cell::Cell<(Word, Word, u64)>; 64],
@@ -826,6 +827,7 @@ impl Runtime {
             fresh_page_support: core::cell::Cell::new(None),
             large_fault_support: core::cell::Cell::new(None),
             anonymous_run_support: core::cell::Cell::new(None),
+            fresh_cluster_support: core::cell::Cell::new(None),
             anonymous_writes: write_streams::WriteStreams::new(),
             anonymous_write_history: [const { core::cell::Cell::new((0, 0, 0)) }; 64],
             trapped_faults: 0,

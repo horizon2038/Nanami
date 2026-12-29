@@ -143,12 +143,22 @@ TIDs with the same memory owner conflict.
    badge, active grant, CPU, sole VM user, original frame and writable CoW
    state. Only a confirmed writable PTE permits continuation. Outside this
    interval the receiver hands the fault back to Alter. Shared-VM threads
-   keep their scalar receivers and the ordinary supervisor barrier.
+   keep their scalar receivers. Alter stops VM peers before detaching
+   existing backing.
 5. Before fork, alias creation, bulk memory access, exit or other operations
    that depend on the mapping ledger, the handling Alpha drains grants, removes
    initialization aliases and records retained frames. An uncertain
    operation prevents reuse. An incomplete ownership handoff disables the
    worker and quarantines the affected VM group.
+
+For sequential anonymous writes, Alter can also request one aligned
+256 KiB cluster while peers run. The entire interval must be inside a
+private RW mapping. Alter invalidates its views and Alpha checks for
+sealed users, unmapped pages and absent backing. It initializes all
+64 pages before one range map. A decline permits the ordinary stopped
+path. After any attempted map, Alpha retains every page, including
+possible writes by peers. Alter never retries an ambiguous reply.
+Older services without this operation keep the stopped path.
 
 The local Alpha accepts fork, thread creation, placement, process queries,
 kill, reap, private snapshots and CoW through the identified Alter endpoint.

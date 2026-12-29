@@ -31,6 +31,7 @@ pub use anonymous_fault::{request_process_zero_tail, request_process_zero_tail_s
 pub use anonymous_fault::{request_process_large_fault, request_process_large_fault_supported};
 pub use anonymous_fault::{request_process_anonymous_fault, request_process_anonymous_fault_supported};
 pub use anonymous_fault::{request_process_anonymous_run, request_process_anonymous_run_supported};
+pub use anonymous_fault::{request_process_try_fresh_cluster, request_process_fresh_cluster_supported};
 pub use anonymous_fault::{request_process_try_fresh_anonymous_fault,
     request_process_fresh_anonymous_fault_supported};
 pub use memory_fresh::{request_process_memory_fresh_range, request_process_memory_fresh_supported};

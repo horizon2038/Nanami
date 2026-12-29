@@ -88,10 +88,10 @@ pub(crate) fn try_large_fault(
         };
         reply.map(|accepted| accepted.then_some(true)).map_err(|_| EFAULT)
     };
-    // Only FRESH_ANONYMOUS can run with live VM peers. It verifies that
-    // all users are sealed and the page is absent, then retains every
+    // Only the single-page path here admits live VM peers. Alpha checks
+    // that all users are sealed and the page is absent. It retains every
     // possible publication, including a peer's store after a map error.
-    // Every range constructor still runs inside the VM barrier.
+    // Large first touches, zero prefixes and tails require the VM barrier.
     let result = if single {
         publish()
     } else {

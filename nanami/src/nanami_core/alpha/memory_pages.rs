@@ -591,10 +591,18 @@ impl Alpha {
         self.populate_process_small_pages_inner(range, source, source_pages, preallocated, preregistered, reuse, false, false)
     }
 
-    /// Called only under the supervisor's VM barrier. Prove absence in
-    /// this event, including ownership retained after incomplete cleanup.
-    /// Under pressure, leave the speculative neighbors to demand faults.
+    /// Only the stopped-VM constructor can fall back to scalar publication.
     pub(super) fn try_anonymous_run(
+        &mut self, caller: Word, pid: Word, base: Word, pages: Word,
+    ) -> Result<bool, CapabilityError> {
+        if !self.prepare_anonymous_run(caller, pid, base, pages)? { return Ok(false); }
+        self.map_process_initialized_pages_with_stack_slot(pid, Some(base), pages, None, 3, None)?;
+        Ok(true)
+    }
+
+    /// Prove absence in this event, including ownership retained after
+    /// incomplete cleanup. Only acknowledged unmaps may be reclaimed.
+    fn prepare_anonymous_run(
         &mut self, caller: Word, pid: Word, base: Word, pages: Word,
     ) -> Result<bool, CapabilityError> {
         self.processes.authorize_memory_inspection(caller, pid, true)?;
@@ -605,8 +613,8 @@ impl Alpha {
         {
             return Ok(false);
         }
-        // anonymous_fault_run checked both ends and bounded the run to one
-        // cluster. A repeated mmap at the same VA can still have pool pages
+        // Both operations bound the request to one checked cluster.
+        // A repeated mmap at the same VA can still have pool pages
         // retained for reuse after a successful munmap. A scalar fault can
         // consume one such record, but a multi-page allocation cannot.
         let end = base + pages * PAGE_SIZE;
@@ -622,8 +630,59 @@ impl Alpha {
             if !retired || !self.fresh_memory_range(pid, base, end)? { return Ok(false); }
         }
         self.invalidate_process_copy_mappings(pid)?;
-        self.map_process_initialized_pages_with_stack_slot(pid, Some(base), pages, None, 3, None)?;
         Ok(true)
+    }
+
+    /// Construct exactly one new aligned RW word while other VM users
+    /// may run. No scalar publication or backing replacement is permitted.
+    pub(super) fn try_fresh_cluster(
+        &mut self, caller: Word, pid: Word, base: Word,
+    ) -> Result<bool, CapabilityError> {
+        const _: () = assert!(FRAME_WORD_BYTES == nanami_uapi::os::OS_PRIVATE_WRITE_POPULATE_WINDOW);
+        let pages = FRAME_WORD_PAGES;
+        if !self.prepare_anonymous_run(caller, pid, base, pages)? { return Ok(false); }
+        let attributes = nun::capability_call::address_space::Attribute::from_bits(3)
+            .ok_or(CapabilityError::InvalidArgument)?;
+        let (root, space, slot) = self.reserve_private_range(pid, base, pages, PROCESS_FRAME_TOTAL_PAGES)?;
+        let range = ProcessPageRange { pid, root, space, base, slot, pages, permissions: 3,
+            pool: true, deferred_from: None };
+        let mut allocation = None;
+        let mut registered = false;
+        let mut attempted = false;
+        let result = (|| {
+            self.process_root_slot(root)?;
+            let first = match self.memory.allocate_physical_any(FRAME_WORD_BYTES) {
+                Ok(first) => first,
+                Err(CapabilityError::InvalidArgument) => return Ok(false),
+                Err(error) => return Err(error),
+            };
+            allocation = Some(first);
+            self.memory.ensure_alpha_frames_for_allocation(first, pages)?;
+            if self.memory.ready_ram_slots(first, pages).is_none() { return Ok(false); }
+            self.processes.register_pool_page_run(pid, base, slot, first, pages)?;
+            registered = true;
+            self.try_fresh_zero_word(range, first, attributes, Some(&mut attempted))
+        })();
+        if !registered {
+            if let Some(first) = allocation {
+                if let Err(error) = self.memory.free_physical(first * PAGE_SIZE, FRAME_WORD_BYTES) {
+                    // Failed frees retain RAM. Keep ownership for teardown.
+                    self.processes.register_pool_page_run(pid, base, slot, first, pages)?;
+                    return Err(error);
+                }
+            }
+            self.processes.recycle_private_frame_slots(pid, slot, pages);
+        } else if !attempted {
+            // Ownership may precede zeroing, page tables and VM metadata.
+            self.handle_mapping_release_request(OsRequestEvent {
+                identifier: pid, code: nanami_uapi::os::OS_REQUEST_MAPPING_RELEASE,
+                arg0: base, arg1: FRAME_WORD_BYTES, arg2: pid,
+                arg3: nanami_uapi::os::OS_MAPPING_RELEASE_ALLOW_HOLES,
+            })?;
+        }
+        // Even an unsuccessful MAP may have allowed peer stores. Retain
+        // the entire initialized allocation until an acknowledged unmap.
+        result
     }
 
     /// Point-only fresh construction while other VM users may run. Alpha's
@@ -655,6 +714,7 @@ impl Alpha {
     fn try_fresh_zero_word(
         &mut self, range: ProcessPageRange, first: usize,
         attributes: nun::capability_call::address_space::Attribute,
+        live: Option<&mut bool>,
     ) -> Result<bool, CapabilityError> {
         let Some((node, slot)) = self.memory.ready_ram_slots(first, FRAME_WORD_PAGES) else {
             return Ok(false);
@@ -671,12 +731,15 @@ impl Alpha {
         // entire word starts with absent PTEs and zero recorded rights.
         vm.record_pending_small_frame_word(base, &frames).map_err(|_| CapabilityError::Fatal)?;
         vm.record_frame(base, frames[0]).map_err(|_| CapabilityError::Fatal)?;
+        let retain = live.is_some();
+        if let Some(attempted) = live { *attempted = true; }
         let mapped = self.memory.map_initialized_frames(range.space, base, attributes, node, slot, FRAME_WORD_PAGES);
         if let Err(failure) = super::range_status::RangeFailure::check(mapped) {
             for index in 0..failure.confirmed {
                 vm.set_permissions(base + index * PAGE_SIZE, range.permissions);
             }
             for index in failure.confirmed..failure.attempted {
+                if retain { vm.set_permissions(base + index * PAGE_SIZE, range.permissions); }
                 vm.mark_mapping_uncertain(base + index * PAGE_SIZE);
             }
             return Err(failure.error);
@@ -818,7 +881,7 @@ impl Alpha {
                 if let Some(first) = zero_run {
                     if (base_va + i * PAGE_SIZE) % FRAME_WORD_BYTES == 0
                         && page_count - i >= FRAME_WORD_PAGES
-                        && self.try_fresh_zero_word(range.part(i, FRAME_WORD_PAGES), first + i, attributes)?
+                        && self.try_fresh_zero_word(range.part(i, FRAME_WORD_PAGES), first + i, attributes, None)?
                     {
                         pages.start += FRAME_WORD_PAGES - 1;
                         continue;

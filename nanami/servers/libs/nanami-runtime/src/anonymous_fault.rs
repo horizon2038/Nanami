@@ -151,3 +151,22 @@ pub fn request_process_try_fresh_anonymous_fault(pid: Word, page: Word) -> Resul
     }
     Ok(completed == 1)
 }
+
+pub fn request_process_fresh_cluster_supported() -> Result<bool, RequestError> {
+    use nanami_uapi::os::{OS_PRIVATE_WRITE_FRESH_CLUSTER, OS_PRIVATE_WRITE_FRESH_CLUSTER_MAGIC};
+    fault_supported(OS_PRIVATE_WRITE_FRESH_CLUSTER, OS_PRIVATE_WRITE_FRESH_CLUSTER_MAGIC)
+}
+
+/// Requires one checked, invalidated anonymous RW cluster. Peers can be
+/// running. Only a successful decline permits the stopped-VM constructor.
+pub fn request_process_try_fresh_cluster(pid: Word, base: Word) -> Result<bool, RequestError> {
+    use nanami_uapi::os::{OS_PRIVATE_WRITE_FRESH_CLUSTER, OS_PRIVATE_WRITE_POPULATE_WINDOW as SIZE};
+    if pid == 0 || base == 0 || base % SIZE != 0 || base.checked_add(SIZE).is_none() {
+        return Err(RequestError::InvalidArgument);
+    }
+    let (status, completed, reserved) = call_os_port(OS_REQUEST_PROCESS_PRIVATE_WRITE,
+        pid, base, SIZE, OS_PRIVATE_WRITE_FRESH_CLUSTER, 5)?;
+    if status != OS_RESPONSE_OK { return Err(RequestError::Status(status)); }
+    if completed > 1 || reserved != 0 { return Err(RequestError::Protocol); }
+    Ok(completed == 1)
+}

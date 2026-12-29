@@ -178,10 +178,33 @@ pub(super) fn mark_readonly_shared(runtime: &mut Runtime, pid: Word) {
     }
 }
 
+// Only a full aligned cluster of missing RW data pages is eligible. A
+// shorter hint, a stale VMA or a decline still needs the stopped-VM path.
+// Invalidate local leases before requesting publication, just as for an
+// isolated fresh page. A peer can already be writing after an IPC error.
+fn try_fresh_cluster(
+    runtime: &Runtime, pid: Word, page: Word, base: Word, last: Word,
+) -> Result<bool, i32> {
+    if page.abs_diff(last) != CLUSTER - 4096
+        || !has_active_peer(runtime, pid, runtime.vm_group(pid))
+        || !runtime.memory_access_allowed(pid, base, CLUSTER, 3)
+        || !runtime.fresh_cluster_support.get().unwrap_or_else(|| {
+            let supported = nanami_runtime::request_process_fresh_cluster_supported() == Ok(true);
+            runtime.fresh_cluster_support.set(Some(supported));
+            supported
+        })
+    {
+        return Ok(false);
+    }
+    super::guest_views::invalidate_range(runtime, pid, base, CLUSTER);
+    runtime.managed_process(pid).ok_or(super::EFAULT)?.mappings.invalidate_views();
+    nanami_runtime::request_process_try_fresh_cluster(pid, base).map_err(map_request_error)
+}
+
 /// Repair an ordinary present or missing write fault on logically writable
 /// private memory. Alpha is authoritative about sharing; unrelated faults must
 /// keep their signal behavior. DETACH restores Alpha's tracked logical rights
-/// before clearing COW. All VM peers remain stopped and views invalidated.
+/// before clearing COW. Changes to existing backing require stopped peers.
 pub(crate) fn materialize_private_write_fault(
     runtime: &Runtime, pid: Word, address: Word, architecture_code: Word,
 ) -> Option<bool> {
@@ -201,10 +224,9 @@ pub(crate) fn materialize_private_write_fault(
         || !runtime.memory_access_allowed(pid, page, PAGE, 2)
     { return None; }
     runtime.readonly_mapping.set(runtime.vm_group(pid), crate::state::ReadonlyMapping::EMPTY);
-    // A missing anonymous write often has no shared backing to detach. Keep
-    // the same acknowledged barrier across the empty DETACH and initialized
-    // population instead of resuming peers only to stop them again. File and
-    // protection faults retain their existing ordered fallback paths.
+    // A missing anonymous write often has no shared backing to detach.
+    // Try a fresh cluster if the VMA and consecutive faults allow it.
+    // Otherwise keep one barrier across DETACH and population.
     let anonymous = option_env!("NANAMI_COMBINED_ANONYMOUS_FAULT") != Some("0")
         && architecture_code & 1 == 0
         && runtime.mapping_at(pid, page).is_some_and(|mapping| mapping.anonymous);
@@ -215,7 +237,8 @@ pub(crate) fn materialize_private_write_fault(
     let tip = if fused { anonymous_run_tip(runtime, pid, page, base, CLUSTER) } else { None };
     let mut repaired = page;
     let views = super::guest_views::BeforeMmap::capture(runtime, pid);
-    let result = with_vm_quiescence(runtime, pid, || {
+    let live = tip.map(|last| try_fresh_cluster(runtime, pid, page, base, last).map(|ok| (last, ok)));
+    let mut stopped = || with_vm_quiescence(runtime, pid, || {
         super::guest_views::invalidate_range(runtime, pid, base, CLUSTER);
         if fused {
             runtime.managed_process(pid).ok_or(super::EFAULT)?.mappings.invalidate_views();
@@ -242,6 +265,14 @@ pub(crate) fn materialize_private_write_fault(
         }
         Ok(false)
     });
+    let result = match live {
+        Some(Ok((last, true))) => {
+            repaired = last;
+            Ok(true)
+        }
+        Some(Err(error)) => Err(error),
+        _ => stopped(),
+    };
     match result {
         Ok(true) => {
             if anonymous && permissions == 3 {

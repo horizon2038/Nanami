@@ -259,6 +259,9 @@ impl Alpha {
     fn try_large_anonymous_fault(&mut self, _: OsRequestEvent) -> Result<bool, CapabilityError> {
         unreachable!("large faults require the anonymous-memory fixture")
     }
+    fn try_fresh_cluster(&mut self, _: usize, _: usize, _: usize) -> Result<bool, CapabilityError> {
+        unreachable!("fresh clusters require the anonymous-memory fixture")
+    }
     fn try_anonymous_run(&mut self, _: usize, _: usize, _: usize, _: usize)
         -> Result<bool, CapabilityError>
     {

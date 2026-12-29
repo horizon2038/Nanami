@@ -470,6 +470,20 @@ impl Alpha {
             }
             return self.try_large_anonymous_fault(request).map(usize::from);
         }
+        if request.arg3 == os::OS_PRIVATE_WRITE_FRESH_CLUSTER {
+            const SIZE: usize = os::OS_PRIVATE_WRITE_POPULATE_WINDOW;
+            if request.arg0 == 0 && request.arg1 == 0 && request.arg2 == 0 {
+                self.authorize_private_fault_support_query(request.identifier)?;
+                return Ok(os::OS_PRIVATE_WRITE_FRESH_CLUSTER_MAGIC);
+            }
+            if request.arg0 == 0 || request.arg1 == 0 || request.arg1 % SIZE != 0
+                || request.arg2 != SIZE || request.arg1.checked_add(SIZE).is_none()
+            {
+                return Err(CapabilityError::InvalidArgument);
+            }
+            return self.try_fresh_cluster(request.identifier, request.arg0, request.arg1)
+                .map(usize::from);
+        }
         if request.arg3 == nanami_uapi::os::OS_PRIVATE_WRITE_ANONYMOUS_RUN {
             if request.arg0 == 0 && request.arg1 == 0 && request.arg2 == 0 {
                 self.authorize_private_fault_support_query(request.identifier)?;

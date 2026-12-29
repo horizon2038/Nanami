@@ -83,7 +83,7 @@ mod ipc {
 }
 mod posix {
     use super::*;
-    pub use nanami_uapi::posix::*;
+    include!("../../nanami/servers/libs/nanami-client/src/posix/constants.rs");
     pub fn posix_attach_file_sync(_: Word, _: Word) -> Result<Word, RequestError> {
         unreachable!()
     }
@@ -430,6 +430,17 @@ fn setup() -> (Runtime, Rc<Provider>) {
 }
 
 #[test]
+fn sync_only_is_the_x86_default_and_transfers_remain_explicit() {
+    use posix::FileIoQueue::{self, Disabled, Sync, Transfers};
+    assert_eq!(FileIoQueue::from_setting(None), if cfg!(target_arch = "x86_64") { Sync } else { Disabled });
+    assert_eq!(FileIoQueue::from_setting(Some("sync")), Sync);
+    assert_eq!(FileIoQueue::from_setting(Some("1")), Transfers);
+    for setting in ["", "0", "unknown"] {
+        assert_eq!(FileIoQueue::from_setting(Some(setting)), Disabled);
+    }
+}
+
+#[test]
 fn idle_transfer_queue_keeps_the_existing_synchronous_route() {
     let (mut r, _p) = setup();
     for number in [SYS_FSYNC, SYS_FDATASYNC] {
@@ -449,7 +460,9 @@ fn idle_sync_parks_just_the_caller_and_retains_the_original_fd_until_completion(
             number, args: [FD, ADDRESS, 8, 0, 0, 0],
         }).is_none());
     }
+    assert!(!r.queued_file_io.has_work());
     r.park(1, SYS_FDATASYNC, usize::MAX);
+    assert!(r.queued_file_io.has_work());
     assert!(r.tasks[0].file_io_waiting && !r.tasks[1].file_io_waiting);
     let m = &p.mailbox;
     assert_eq!(m.ticket.load(Acquire), 1);
@@ -464,6 +477,7 @@ fn idle_sync_parks_just_the_caller_and_retains_the_original_fd_until_completion(
     queued_io::drive(&mut r);
     assert_eq!(r.closed, [BACKEND]);
     assert_eq!(r.results, [(1, 0)]);
+    assert!(r.queued_file_io.has_work());
     assert_eq!((m.ticket.load(Acquire), m.fd.load(Relaxed)), (2, BACKEND + 1));
     queued_io::drive(&mut r);
     assert_eq!(r.results, [(1, 0)]);
@@ -471,6 +485,7 @@ fn idle_sync_parks_just_the_caller_and_retains_the_original_fd_until_completion(
     queued_io::drive(&mut r);
     queued_io::drive(&mut r);
     assert_eq!(r.results, [(1, 0), (2, -(EIO as isize))]);
+    assert!(!r.queued_file_io.has_work());
     assert_eq!(m.ticket.load(Acquire), 2);
 }
 

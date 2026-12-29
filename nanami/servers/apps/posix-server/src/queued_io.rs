@@ -6,7 +6,7 @@ use nanami_client::vfs;
 const COMPLETION_SLOT: Word = 24;
 
 pub(super) fn enabled() -> bool {
-    cfg!(test) || matches!(option_env!("NANAMI_POSIX_QUEUED_IO"), Some("1" | "sync"))
+    cfg!(test) || FileIoQueue::configured() != FileIoQueue::Disabled
 }
 
 pub(super) struct Endpoint {
@@ -61,8 +61,8 @@ impl Endpoint {
 
     pub(super) fn attach(&mut self, runtime: &mut Runtime, request: ServiceRequest) -> ReplyAction {
         let sync_only = request.arg2 == POSIX_FILE_SYNC_PROTOCOL;
-        let mode = if sync_only { "sync" } else { "1" };
-        if !cfg!(test) && option_env!("NANAMI_POSIX_QUEUED_IO") != Some(mode) {
+        let mode = if sync_only { FileIoQueue::Sync } else { FileIoQueue::Transfers };
+        if !cfg!(test) && FileIoQueue::configured() != mode {
             return ReplyAction::error(nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION);
         }
         let Some(session) = find_session(runtime, request.identifier) else {

@@ -68,7 +68,7 @@ impl Runtime {
     // overlapping edit, exec, reset or incomplete edit breaks that chain,
     // even if an identical VMA is subsequently recreated at the same VA.
     pub(crate) fn file_io_mapping_changed(&mut self, old: Word, new: Word, base: Word, end: Word) {
-        if (!cfg!(test) && option_env!("NANAMI_POSIX_QUEUED_IO") != Some("1"))
+        if (!cfg!(test) && posix::FileIoQueue::configured() != posix::FileIoQueue::Transfers)
             || old == 0 || new == 0 || base >= end
         {
             return;
@@ -103,6 +103,10 @@ impl Controller {
         }
     }
 
+    pub fn has_work(&self) -> bool {
+        !self.jobs.is_empty()
+    }
+
     pub(super) fn delay_close(&mut self, fd: Word) -> bool {
         let Some(job) = self
             .jobs
@@ -118,14 +122,14 @@ impl Controller {
 }
 
 pub fn enabled() -> bool {
-    matches!(option_env!("NANAMI_POSIX_QUEUED_IO"), Some("1" | "sync"))
+    posix::FileIoQueue::configured() != posix::FileIoQueue::Disabled
 }
 
 pub fn connect(runtime: &mut Runtime, provider: Word) {
     if !enabled() || provider == 0 || runtime.posix_direct_shm == 0 {
         return;
     }
-    let transfers = option_env!("NANAMI_POSIX_QUEUED_IO") == Some("1");
+    let transfers = posix::FileIoQueue::configured() == posix::FileIoQueue::Transfers;
     let reserved = if transfers { POSIX_FILE_IO_CAPACITY } else { 0 };
     let Some(suffix) = runtime.posix_direct_shm_size.checked_sub(reserved) else {
         return;
@@ -347,7 +351,7 @@ fn import_iovecs(
 
 pub fn drive(runtime: &mut Runtime) {
     let mailbox = runtime.queued_file_io.mailbox;
-    if mailbox == 0 || runtime.queued_file_io.jobs.is_empty() {
+    if mailbox == 0 || !runtime.queued_file_io.has_work() {
         return;
     }
     let header = unsafe { &*(mailbox as *const FileIoMailbox) };

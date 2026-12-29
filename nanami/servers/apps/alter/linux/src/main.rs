@@ -73,7 +73,8 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
     let (posix_shm, posix_shm_size) =
         nanami_client::posix::posix_attach_shared_memory(posix_port, ALTER_DEFAULT_SHM_BYTES)
             .map_err(|e| log_error("[alter] posix shm attach failed: ", e))?;
-    let queued_io_bytes = usize::from(option_env!("NANAMI_POSIX_QUEUED_IO") == Some("1"))
+    use nanami_client::posix::FileIoQueue;
+    let queued_io_bytes = usize::from(FileIoQueue::configured() == FileIoQueue::Transfers)
         * nanami_client::posix::POSIX_FILE_IO_CAPACITY;
     let (posix_direct_shm, posix_direct_shm_size) =
         nanami_client::posix::posix_attach_direct_io(posix_port, ALTER_LINUX_FILE_IO_BYTES + queued_io_bytes)
@@ -281,7 +282,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         // memory after dispatch, without a separate page-fault event.
         #[cfg(target_arch = "x86_64")]
         if runtime.reservation.cheap() && (runtime.readiness_changes != 0
-            || runtime.signals_pending || linux::queued_io::enabled()
+            || runtime.signals_pending || runtime.queued_file_io.has_work()
             || runtime.deferred_mmap.has_work())
         {
             runtime.reservation.interrupt();

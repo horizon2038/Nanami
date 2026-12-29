@@ -45,13 +45,13 @@ Run again with `--statx` to measure a warmed descriptor on a different file
 on the same mount. This checks inode, type and size on every call and exposes
 any remaining waits at the filesystem even when the controller can make progress.
 
-Build both Alter/Linux and POSIX with `NANAMI_POSIX_QUEUED_IO=sync` to
-park only fsync and fdatasync callers. This experimental mode shares one
-control page and leaves reads and writes on their existing paths. It can
-increase sync latency under load, so compare both duration and gap against
-an unset variable. If ext2 cannot register asynchronous completions, POSIX
-performs the sync synchronously. The separate `=1` transfer mode retains
-its usual queue ordering.
+Build both Alter/Linux and POSIX with `NANAMI_POSIX_QUEUED_IO=sync`
+(the default on x86_64) to park only fsync and fdatasync callers. This
+mode shares one control page and leaves reads and writes on their existing
+paths. Compare duration and gap against `NANAMI_POSIX_QUEUED_IO=0`.
+The sync caller can wait longer under load. If ext2 cannot register
+asynchronous completions, POSIX performs the sync directly. The separate
+`=1` transfer mode retains its usual queue ordering.
 
 `ext2-bulk-read.c` checks cached data across large reads and a partial
 overwrite spanning two 4 KiB blocks. Build it with

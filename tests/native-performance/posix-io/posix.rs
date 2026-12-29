@@ -1,4 +1,4 @@
-#[path = "../../../nanami/servers/uapi/src/posix.rs"]
+#[path = "../../../nanami/servers/libs/nanami-client/src/posix/constants.rs"]
 pub mod constants;
 #[path = "../../../nanami/servers/libs/nanami-client/src/posix/io.rs"]
 mod io;

@@ -384,14 +384,18 @@ These are compile-time options. Set them in the build shell before running
 the image recipe below. Rebuild the participating services together. Use a
 fresh output directory for experiments and keep the original disk intact.
 
-To experiment with concurrent file synchronization on x86_64, build both
-Alter and POSIX with `NANAMI_POSIX_QUEUED_IO=sync`. A single control page
-lets Alter park fsync and fdatasync callers without reserving a transfer
-window. POSIX can serve other requests while ext2 completes device barriers.
-If ext2 declines completion registration, POSIX handles the sync directly.
-This mode can increase the caller's wait under load. Leave the variable
-unset for the default synchronous path. See the
-[file sync progress test](../../tests/alter-linux/README.md) for a comparison.
+On x86_64 the default build parks the calling thread during regular file
+`fsync` and `fdatasync`. Alter can process input and graphics requests
+while POSIX waits for storage. A single control page carries the completion
+status. Reads and writes keep their existing paths. If ext2 declines
+completion registration, POSIX performs the sync directly. If the control
+queue cannot attach, Alter uses the synchronous call.
+
+Both services read `NANAMI_POSIX_QUEUED_IO` at build time. Set `sync` to
+select the control queue explicitly or `0` to disable it. Other architectures
+keep the synchronous default. The calling thread can wait longer under
+load. The [file sync progress test](../../tests/alter-linux/README.md)
+measures both its wait and the progress of other threads.
 
 On x86_64 with `--storage ahci`, optionally build the AHCI server with
 `NANAMI_AHCI_ASYNC_IRQ=1` to wake it when a device flush completes. This

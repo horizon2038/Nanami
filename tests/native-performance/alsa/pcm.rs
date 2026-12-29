@@ -84,8 +84,10 @@ struct Runtime {
     data: [u8; params::BYTES],
     monotonic_ticks: Word,
     monotonic_tick_hz: Word,
+    clock_reads: usize,
 }
 fn refresh_clock(r: &mut Runtime) -> Result<(), i32> {
+    r.clock_reads += 1;
     if r.monotonic_tick_hz == 0 {
         Err(EIO)
     } else {
@@ -160,6 +162,7 @@ fn setup(period: u32) -> (Runtime, pcm::Pcm) {
         data: any(),
         monotonic_ticks: 10_000,
         monotonic_tick_hz: 1_000_000,
+        clock_reads: 0,
         readiness_changes: 0,
     };
     let mut p = pcm::Pcm::new(1, 0);
@@ -196,6 +199,40 @@ fn repeated_read_only_syncs_reuse_hardware_progress_without_extrapolation() {
 }
 
 #[test]
+fn delay_and_explicit_sync_query_the_device_and_supply_fresh_read_only_samples() {
+    let (mut r, mut p) = setup(1024);
+    for (op, head) in [(0x8008_4121, 128), (0x4122, 224)] {
+        let before = audio::QUERIES.get();
+        audio::HEAD.set((head, audio::PLAYING));
+        let reads = r.clock_reads;
+        ioctl(&mut r, &mut p, op);
+        assert_eq!(r.clock_reads, reads);
+        assert_eq!(audio::QUERIES.get(), before + 1);
+        if op == 0x8008_4121 {
+            assert_eq!(word(&r, 0), 2048 - head);
+        }
+        audio::HEAD.set((head + 48, audio::PLAYING));
+        r.monotonic_ticks += 1_000;
+        assert_eq!(sync(&mut r, &mut p, 6), head);
+        assert_eq!(audio::QUERIES.get(), before + 1);
+        r.monotonic_ticks += 1_000;
+        assert_eq!(sync(&mut r, &mut p, 6), head + 48);
+        assert_eq!(audio::QUERIES.get(), before + 2);
+    }
+}
+
+#[test]
+fn an_old_clock_bound_makes_the_next_read_query_hardware() {
+    let (mut r, mut p) = setup(1024);
+    audio::HEAD.set((320, audio::PLAYING));
+    assert_eq!(p.write_bytes(&mut r, 1, 1, 4096), Ok(4096));
+    r.monotonic_ticks += 2_001;
+    audio::HEAD.set((416, audio::PLAYING));
+    assert_eq!(sync(&mut r, &mut p, 6), 416);
+    assert_eq!(audio::QUERIES.get(), 1);
+}
+
+#[test]
 fn short_periods_discontinuities_and_low_water_force_new_samples() {
     let (mut r, mut p) = setup(48);
     assert_eq!(sync(&mut r, &mut p, 6), 0);
@@ -221,12 +258,17 @@ fn short_periods_discontinuities_and_low_water_force_new_samples() {
 fn write_reply_reports_real_progress_and_underruns_without_a_redundant_position_call() {
     let (mut r, mut p) = setup(1024);
     audio::HEAD.set((512, audio::PLAYING));
+    let reads = r.clock_reads;
     assert_eq!(p.write_bytes(&mut r, 1, 1, 4096), Ok(4096));
+    assert_eq!(r.clock_reads, reads);
     assert_eq!(audio::QUERIES.get(), 0);
+    audio::HEAD.set((560, audio::PLAYING));
     assert_eq!(sync(&mut r, &mut p, 6), 512);
+    assert_eq!(audio::QUERIES.get(), 0);
     ioctl(&mut r, &mut p, 0x8098_4120);
-    assert_eq!(word(&r, 64), 1536);
-    assert_eq!(word(&r, 72), 2560);
+    assert_eq!(word(&r, 56), 2512);
+    assert_eq!(word(&r, 64), 1584);
+    assert_eq!(word(&r, 72), 2560); // Highest free space, before the second write.
     audio::HEAD.set((3072, audio::XRUN));
     assert_eq!(p.write_bytes(&mut r, 1, 1, 4), Err(EPIPE));
     ioctl(&mut r, &mut p, 0x8098_4120);

@@ -146,8 +146,11 @@ can use the last observed hardware position for less than one period,
 capped at 2 ms. The adapter never extrapolates progress from elapsed time.
 Explicit syncs, delay queries, status, polls and mapped commits still
 query the provider during playback. A write that already fits gets the
-new position in the write reply. An early stop threshold requires a
-position check before the write.
+new position in the write reply. Read-only pointer queries can reuse
+that observation or one from a delay query or explicit sync. Age runs
+from the last clock reading before the service call to a fresh reading
+at the pointer query. An old bound shortens the reuse interval. An
+early stop threshold requires a position check before the write.
 
 ## Verify a disk
 

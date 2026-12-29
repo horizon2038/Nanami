@@ -119,10 +119,18 @@ impl Stream {
         Ok(())
     }
 
+    // WRITE and explicit POSITION return an observed playback head.
+    // The last monotonic reading bounds the observation from below,
+    // so an old reading can only shorten reuse. Avoid another HPET read
+    // here. SYNC_PTR always checks against a fresh clock sample.
+    fn sample_time(&self, r: &Runtime) -> Option<(Word, Word)> {
+        (self.state == RUNNING && r.monotonic_tick_hz != 0)
+            .then_some((r.monotonic_ticks, r.monotonic_tick_hz))
+    }
+
     // APPL | AVAIL_MIN without HWSYNC asks for both pointers without a
     // hardware sync. libasound issues several such reads per write. Return
     // only observed progress, for less than a period and at most 2 ms.
-    // Sample before the RPC so time blocked in the driver counts as age.
     fn sync_position(&mut self, r: &mut Runtime, flags: u32, timestamps: bool) -> Result<(), i32> {
         let cacheable = flags == (2 | 4)
             && !timestamps
@@ -270,7 +278,10 @@ impl Stream {
         // Copy only the submitted bytes. No guest pointer or reference into
         // guest memory is retained while the caller is parked.
         read_guest_slice(r, pid, buffer, &mut self.samples[..bytes])?;
-        self.submit(frames)
+        let sample = self.sample_time(r);
+        let written = self.submit(frames)?;
+        self.sync_sample = sample;
+        Ok(written)
     }
 
     fn submit(&mut self, frames: Word) -> Result<Word, i32> {
@@ -545,7 +556,9 @@ impl Pcm {
             0x8098_4120 | 0xc098_4124 => self.status(r, pid, arg)?,
             0x8008_4121 | 0x4122 => {
                 let s = self.stream()?;
+                let sample = s.sample_time(r);
                 s.refresh()?;
+                s.sync_sample = sample;
                 s.check()?;
                 if request != 0x4122 {
                     write_guest_words(r, pid, arg, [s.delay()])?;

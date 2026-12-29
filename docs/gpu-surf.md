@@ -295,6 +295,26 @@ A failed readback stops further submissions. The model tests inject
 the timeout, check both MSI and polling, and exercise refusal paths.
 Actual reset behavior still needs validation on the affected GPU.
 
+### Retirement after a render interrupt
+
+An RCS batch can issue `MI_USER_INTERRUPT` before the hardware publishes
+its context save. Nanami counts time waiting for the MSI in the reported
+batch latency. It starts the short retirement poll on the first
+incomplete check after successful delivery. The limit is 100 µs or 512
+iterations with a local clock, and 32 iterations without one. A late
+save still uses the existing one-millisecond sleeps and timeout. Polled
+submissions and failed interrupt waits keep their original deadline.
+Retirement still requires the matching context save, breadcrumb and idle
+engine.
+
+The [RCS model](../tests/native-performance/gpu/rcs.rs) advances the
+local clock by 350 µs in the interrupt handler. With a further 12 polls
+before the save appears, the first job previously entered the sleep
+path. All seven retire without sleeping after the change. Delaying
+the first save by 160 polls still triggers the sleep path. On hardware
+compare the delayed count against the total over the same workload.
+The model does not predict how often this happens on a UHD 630.
+
 ### Device loss during presentation
 
 The [Venus presentation patch](../nanami/servers/apps/alter/shared/mesa/mesa-26.0.3-x11-shm.patch)

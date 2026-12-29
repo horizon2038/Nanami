@@ -7,7 +7,7 @@ use recovery::Recovery;
 use crate::{
     blt,
     exec::{self, Binding, Completion, ExecBuffer, Outcome, Point, Retirement},
-    execlist::{Queue, Streamer},
+    execlist::{PollStart, Queue, Streamer},
     gen9::{Registers, PAGE_BYTES},
     mesa::Resident,
     softpin::{ADDRESS_48, PINNED, WRITE},
@@ -250,7 +250,10 @@ impl<R: Registers> exec::Engine for RenderEngine<'_, '_, R> {
         // Driver-local telemetry. Count only after the final ELSP write,
         // and separately after CSB save, fence and idle all agree.
         let mut stats = self.counters.activity.get();
-        let mut posted = || stats.submitted = stats.submitted.saturating_add(1);
+        let mut posted = || {
+            stats.submitted = stats.submitted.saturating_add(1);
+            PollStart::Submission
+        };
         let watch = self.counters.watch(regs);
         let (retirement, delivery, restored) = match self.message.as_deref_mut() {
             None => (queue.submit(regs, commands.words(false), posted), Ok(()), true),
@@ -267,6 +270,7 @@ impl<R: Registers> exec::Engine for RenderEngine<'_, '_, R> {
                 let retired = queue.submit(regs, commands.words(true), || {
                     posted();
                     delivery = message.wait(timer);
+                    if delivery.is_ok() { PollStart::Interrupt } else { PollStart::Submission }
                 });
                 let source = sources.disarm(regs, retired.is_ok());
                 // A batch that never reached MI_USER_INTERRUPT also

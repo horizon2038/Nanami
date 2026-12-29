@@ -18,6 +18,12 @@ const COMPLETION_CLOCK_POLLS: usize = 512;
 const COMPLETION_SPIN_NS: Word = 100_000;
 const COMPLETION_SLEEP_POLLS: usize = 200;
 
+/// Event from which to budget the short retirement poll.
+pub enum PollStart {
+    Submission,
+    Interrupt,
+}
+
 const IDLE: u32 = 1 << 9;
 const STOP_RING: u32 = 1 << 8;
 const RUN_LIST: u32 = 1 << 15;
@@ -449,7 +455,7 @@ impl Queue {
         &mut self,
         regs: &mut impl Registers,
         words: &[u32],
-        after_post: impl FnOnce(),
+        after_post: impl FnOnce() -> PollStart,
     ) -> Result<Option<RetirementTime>, RequestError> {
         let count = words.len();
         if count == 0 || count % 2 != 0 || count >= PAGE / 4 {
@@ -476,7 +482,7 @@ impl Queue {
         let descriptor = context as u64 | 1 | restore | coherent | (3 << 3) | (1 << 8)
             | ((self.context_id as u64) << 32);
         let start = self.completion_time();
-        let deadline = start.map(|now| now.saturating_add(COMPLETION_SPIN_NS));
+        let mut deadline = start.map(|now| now.saturating_add(COMPLETION_SPIN_NS));
         let mut spins = if deadline.is_some() {
             COMPLETION_CLOCK_POLLS
         } else {
@@ -489,7 +495,10 @@ impl Queue {
         }
         // Delivery may race ELSP. Wait only on a dedicated, already
         // armed receiver. Always verify retirement even after an IRQ error.
-        after_post();
+        // The interrupt can precede the CSB save. Time blocked on MSI
+        // counts toward latency, but uses none of the MMIO poll budget.
+        // Only sample again if the first retirement check actually misses.
+        let mut after_interrupt = matches!(after_post(), PollStart::Interrupt);
         let mut completed = false;
         let (reason, pointer) = loop {
             let pointer = regs.read(base + 0x3a0);
@@ -532,8 +541,14 @@ impl Queue {
                 }
             }
             if spins != 0
-                && deadline
-                    .is_none_or(|deadline| self.completion_time().is_some_and(|now| now < deadline))
+                && deadline.as_mut().is_none_or(|end| {
+                    let Some(now) = self.completion_time() else { return false };
+                    if after_interrupt {
+                        *end = now.saturating_add(COMPLETION_SPIN_NS);
+                        after_interrupt = false;
+                    }
+                    now < *end
+                })
             {
                 spins -= 1;
                 core::hint::spin_loop();

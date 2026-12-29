@@ -926,6 +926,39 @@ fn rcs_local_retirement_clock_excludes_unmeasured_jobs_and_counts_late_context_s
 }
 
 #[test]
+fn msi_wait_time_counts_as_latency_but_does_not_consume_the_context_save_poll_budget() {
+    struct Interrupt;
+    impl rcs::Message for Interrupt {
+        fn enable(&mut self) -> Result<bool, RequestError> { Ok(true) }
+        fn wait(&mut self, _: Word) -> Result<(), RequestError> {
+            MODEL.with(|model| model.borrow_mut().clock_ns += 350_000);
+            Ok(())
+        }
+        fn disable(&mut self) -> Result<(), RequestError> { Ok(()) }
+    }
+
+    // MI_USER_INTERRUPT can arrive before the context save reaches the CSB.
+    // Model a batch longer than the poll budget, followed by either a short
+    // or a long save. Only the first of the seven jobs delays its CSB entry.
+    for (polls, delayed) in [(0, 0), (12, 0), (160, 1)] {
+        let (mut hw, owner, topology) = Render::setup(Fault::None);
+        hw.hardware.0.borrow_mut().local_clock = true;
+        let queue = rcs::prepare(&mut hw, 8192, 0, &topology, &owner).unwrap();
+        let before = hw.hardware.0.borrow().sleeps;
+        hw.hardware.0.borrow_mut().poll_delay = polls;
+        let counters = rcs::Counters::default();
+        let mut irq = Interrupt;
+        let mode = rcs::Probe::Interrupt(&mut irq);
+        rcs::with_device(&mut hw, queue, 0, mode, 2 * PAGE, &counters, |_| Ok(())).unwrap();
+        let timing = counters.timing.get();
+        assert_eq!(counters.activity.get().interrupts, 7);
+        assert_eq!((timing.samples, timing.delayed), (7, delayed), "polls={polls}");
+        assert!(timing.total_ns >= 7 * 350_000);
+        assert_eq!(hw.hardware.0.borrow().sleeps > before, delayed != 0);
+    }
+}
+
+#[test]
 fn rcs_msi_needs_delivery_and_source_and_retirement() {
     for (fault, expected) in [
         (Fault::None, Ok(())),

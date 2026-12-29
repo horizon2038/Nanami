@@ -193,7 +193,10 @@ impl Engine {
         words[end..end + 4].copy_from_slice(&commands::flush(fence, self.queue.next_id(), false));
         let count = (end + 4 + 1) & !1;
         let mut posted = false;
-        let result = self.queue.submit(regs, &words[..count], || posted = true);
+        let result = self.queue.submit(regs, &words[..count], || {
+            posted = true;
+            crate::execlist::PollStart::Submission
+        });
         if result.is_err() && posted {
             // A late write must not reach a scanout or client after
             // the timeout. Never retry this operation or reuse its DMA,

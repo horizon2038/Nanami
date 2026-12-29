@@ -382,7 +382,7 @@ def install_zink(entries, root, binaries, profile_paths):
     vendor = (HERE / "browser-zink").read_bytes()
     hook = root / "etc/chromium.d/nanami-zink"
     hook.parent.mkdir(parents=True, exist_ok=True)
-    hook.write_bytes(vendor)
+    hook.write_bytes(vendor + (HERE / "chromium-vulkan").read_bytes())
     hook.chmod(0o644)
     profile_paths.add(hook.relative_to(root).as_posix())
     launcher = root / SURF_DIR / "bin/surf"

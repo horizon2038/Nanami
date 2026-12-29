@@ -1,0 +1,13 @@
+# Debian sources this file before parsing the command line. Let ANGLE and
+# Chromium share the Venus Vulkan backend on the GPU desktop. Keep explicit
+# settings intact, including feature lists (only the last list would win).
+if [ "${GALLIUM_DRIVER:-}" = zink ] &&
+   [ "${__GLX_VENDOR_LIBRARY_NAME:-}" = nanami ] &&
+   [ "${__EGL_VENDOR_LIBRARY_FILENAMES:-}" = /usr/lib/nanami/venus/zink.json ] &&
+   [ "${NANAMI_CHROMIUM_VULKAN:-1}" = 1 ]; then
+    case " ${CHROMIUM_FLAGS:-} $* " in
+        *" --use-angle="*|*" --use-gl="*|*" --use-vulkan="*|*" --disable-vulkan "*|\
+        *" --disable-gpu "*|*" --disable-gpu-compositing "*|*" --enable-features="*|*" --disable-features="*) ;;
+        *) CHROMIUM_FLAGS="${CHROMIUM_FLAGS:+$CHROMIUM_FLAGS }--use-vulkan=native --use-angle=vulkan --enable-features=SyncPointGraphValidation,Vulkan" ;;
+    esac
+fi

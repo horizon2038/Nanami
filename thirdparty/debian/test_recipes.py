@@ -275,6 +275,32 @@ class RecipeTest(unittest.TestCase):
             output = subprocess.check_output(["/bin/sh", "-eu", "-c", probe, "browser", *args], env=env, text=True)
             self.assertEqual(output.splitlines(), expected + args)
 
+    def test_chromium_gpu_defaults_preserve_overrides_and_browser_arguments(self):
+        script = "".join((build.HERE / name).read_text() for name in ("browser-zink", "chromium-vulkan"))
+        probe = script + """\nprintf '%s\\n' "${CHROMIUM_FLAGS:-}" "$@" """
+        flags = "--enable-gpu-rasterization"
+        defaults = flags + " --use-vulkan=native --use-angle=vulkan --enable-features=SyncPointGraphValidation,Vulkan"
+        gpu = {"GALLIUM_DRIVER": "zink"}
+        for env, explicit, expected in (
+                ({}, [], flags), ({"GALLIUM_DRIVER": "llvmpipe"}, [], flags),
+                (gpu, [], defaults),
+                (dict(gpu, NANAMI_CHROMIUM_VULKAN="0"), [], flags),
+                (dict(gpu, __GLX_VENDOR_LIBRARY_NAME="mesa"), [], flags),
+                (dict(gpu, __EGL_VENDOR_LIBRARY_FILENAMES="/override"), [], flags),
+                (dict(gpu, CHROMIUM_FLAGS="--use-angle=gl"), [], "--use-angle=gl"),
+                (dict(gpu, CHROMIUM_FLAGS=defaults), [], defaults),
+                (gpu, ["--disable-gpu"], flags),
+                (gpu, ["--disable-features=Vulkan"], flags),
+                (gpu, ["--enable-features=Foo"], flags),
+                (gpu, ["--use-angle=gl"], flags),
+                (gpu, ["--use-gl=desktop"], flags),
+                (gpu, ["--use-vulkan=swiftshader"], flags)):
+            args = ["--user-data-dir=/tmp/two words", *explicit, "file:///a b?x=--use-gl=gl"]
+            with self.subTest(env=env, explicit=explicit):
+                output = subprocess.check_output(["/bin/sh", "-eu", "-c", probe, "chromium", *args],
+                                                 env={"CHROMIUM_FLAGS": flags, **env}, text=True)
+                self.assertEqual(output.splitlines(), [expected, *args])
+
     def test_private_zink_refuses_replacements(self):
         vendor = self.cache / "zink"
         vendor.mkdir(parents=True)
@@ -339,8 +365,8 @@ class RecipeTest(unittest.TestCase):
                 launcher = overlay.extractfile(private + "bin/surf").read()
                 hook = overlay.getmember(base + "etc/chromium.d/nanami-zink")
                 self.assertEqual(hook.mode & 0o777, 0o644)
-                vendor = overlay.extractfile(hook).read()
-                self.assertEqual(vendor, (build.HERE / "browser-zink").read_bytes())
+                vendor = (build.HERE / "browser-zink").read_bytes()
+                self.assertEqual(overlay.extractfile(hook).read(), vendor + (build.HERE / "chromium-vulkan").read_bytes())
                 self.assertEqual(launcher, b'#!/bin/sh\n' + vendor + b'exec /usr/lib/nanami/surf/libexec/surf "$@"\n')
                 for lib in build.ZINK_LIBRARIES:
                     member = overlay.getmember(base + "usr/lib/x86_64-linux-gnu/" + lib)

@@ -226,6 +226,21 @@ Debian's Chromium launcher sources `/etc/chromium.d/nanami-zink`. Surf's
 launcher sets the same variables. Both respect existing GLVND overrides,
 and other desktop clients retain Debian's GL vendor.
 
+On this GPU profile [Chromium](chromium-vulkan) requests Vulkan directly
+for ANGLE and the compositor. It enables sync point graph validation so
+Chromium can verify cross-channel dependencies without synchronously
+flushing the GPU channel for each video submission. No video decoder is
+forced. See the [browser check](../../tests/alter-linux/README.md#browser-gpu-rendering)
+to inspect the selected renderer and measure displayed frames.
+
+Quit Chromium completely and run `NANAMI_CHROMIUM_VULKAN=0 chromium` to
+compare the same private drivers with Debian's normal browser flags.
+The launcher also skips these options for an explicit GLVND override,
+a choice of GL, ANGLE or Vulkan backend, a GPU or compositing disable
+switch, or an existing feature list. This keeps feature lists intact.
+The display-only desktop and sessions without a render node retain
+Debian's defaults.
+
 To compare with the distro driver on the same GPU, quit the browser
 completely and run `/usr/lib/nanami/surf/libexec/surf` or
 `__GLX_VENDOR_LIBRARY_NAME=mesa __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json chromium`
@@ -278,7 +293,7 @@ chromium https://example.com
 surf https://example.com
 ```
 
-These profiles keep Chromium's normal launch flags. Alter implements a
+The launchers retain Chromium's sandbox settings. Alter implements a
 [subset of Linux namespaces and filters](../../nanami/servers/apps/alter/linux/linux-supported-syscalls.md#task-identity-and-control).
 It lacks network and mount namespaces. Treat this as experimental browser
 support and use trusted content. See the [local navigation check](../../tests/alter-linux/README.md#chromium-window-and-navigation).

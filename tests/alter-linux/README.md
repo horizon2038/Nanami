@@ -2020,8 +2020,11 @@ background and triangle pixels at the two ends of each motion. It reports
 the renderer if exposed. Expect the title `Nanami-WebGL-Passed`.
 The callback counts include scheduling delays and do not measure scanout.
 In Chromium check `chrome://gpu` for compositing, rasterization and WebGL.
-A Zink renderer uses Vulkan below OpenGL even when Chromium's own Vulkan
-backend is off.
+For the GPU image check the GL implementation and ANGLE renderer for
+Vulkan and the Venus device. Record the Vulkan feature status separately.
+After quitting Chromium, repeat with `NANAMI_CHROMIUM_VULKAN=0 chromium`
+to check the normal Chromium defaults. A Zink renderer uses Vulkan
+below OpenGL even when Chromium's own Vulkan backend is off.
 
 For proof of execution, compare the browser's render engine counters
 before and during this test. With VirtIO Venus, sample the new renderer

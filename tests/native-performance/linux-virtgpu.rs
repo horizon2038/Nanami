@@ -1768,6 +1768,73 @@ fn a_full_service_queue_waits_for_the_current_unmap_before_returning_eagain() {
 }
 
 #[test]
+fn a_rejected_prime_range_does_not_lose_the_renderer_while_an_unmap_is_pending() {
+    use nanami_uapi::gpu::venus::render as api;
+    for queued in [false, true] {
+        gpu::TRACE.with_borrow_mut(|trace| {
+            *trace = Default::default();
+            trace.shared_blobs = true;
+            trace.release = Some(api::FIRST_EVENT);
+        });
+        let mut r = runtime();
+        r.monotonic_tick_hz = 1000;
+        let client = virtgpu::open(&mut r, 1, 0).unwrap();
+        let params = [1u64, 4];
+        assert_eq!(call(&mut r, client, CONTEXT, &mut [1, params.as_ptr() as u64]), Ok(Some(0)));
+        // A memfd window is not a complete, shareable service allocation.
+        let (fd, _) = import_window(&mut r);
+        let mut args = [0, fd as u64];
+        if queued {
+            r.poll_objects.render_adapter.get().unwrap().release_badge.as_ref().unwrap().set(api::FIRST_EVENT);
+            assert_eq!(call(&mut r, client, PRIME_IMPORT, &mut args), Ok(None));
+            handle_readiness_notification(&mut r, api::FIRST_EVENT);
+            handle_readiness_changes(&mut r);
+            RETURNS.with_borrow(|ret| assert_eq!(ret.last().unwrap().1, -(EACCES as isize)));
+            assert!(r.readiness_waiters.gpu.is_empty());
+        } else {
+            assert_eq!(call(&mut r, client, PRIME_IMPORT, &mut args), Err(EACCES));
+        }
+        release_window(&mut r, fd);
+        assert_eq!(args[0], 0);
+        gpu::TRACE.with_borrow(|t| assert!(!t.calls.iter().any(|c| c[0] == api::ATTACH)));
+        let mut create = [2 | (1 << 32), 0, 8192, 0, 0, 0];
+        assert_eq!(call(&mut r, client, BLOB, &mut create), Ok(Some(0)));
+        assert_eq!(create[1] >> 32, 78);
+    }
+}
+
+#[test]
+fn rejected_queued_blob_copyout_releases_only_the_new_buffer() {
+    use nanami_uapi::gpu::venus::render as api;
+    gpu::TRACE.with_borrow_mut(|trace| {
+        *trace = Default::default();
+        trace.release = Some(api::FIRST_EVENT);
+    });
+    let mut r = runtime();
+    r.monotonic_tick_hz = 1000;
+    let client = virtgpu::open(&mut r, 1, 0).unwrap();
+    let params = [1u64, 4];
+    assert_eq!(call(&mut r, client, CONTEXT, &mut [1, params.as_ptr() as u64]), Ok(Some(0)));
+    r.poll_objects.render_adapter.get().unwrap().release_badge.as_ref().unwrap().set(api::FIRST_EVENT);
+    let mut create = [2 | (1 << 32), 0, 8192, 0, 0, 0];
+    assert_eq!(call(&mut r, client, BLOB, &mut create), Ok(None));
+    // The ioctl argument became inaccessible while waiting for the service.
+    COPYOUT_ATTEMPTS.with(|n| n.set(0));
+    COPYOUT_FAIL_AT.with(|at| at.set(Some(0)));
+    handle_readiness_notification(&mut r, api::FIRST_EVENT);
+    handle_readiness_changes(&mut r);
+    COPYOUT_FAIL_AT.with(|at| at.set(None));
+    RETURNS.with_borrow(|ret| assert_eq!(ret.last().unwrap().1, -(EFAULT as isize)));
+    assert_eq!(create[1], 0);
+    assert!(r.poll_objects.render_leases.is_empty());
+    gpu::TRACE.with_borrow(|t| assert_eq!(t.calls.iter().filter(|c| c[0] == api::UNREF).count(), 1));
+    // Unmapping the rejected buffer may itself have left a release pending.
+    handle_readiness_notification(&mut r, api::FIRST_EVENT);
+    assert_eq!(call(&mut r, client, BLOB, &mut create), Ok(Some(0)));
+    assert_eq!(create[1] >> 32, 78);
+}
+
+#[test]
 fn one_release_gates_memory_requests_and_fence_polls_on_the_same_port() {
     use nanami_uapi::gpu::venus::render as api;
     gpu::TRACE.with_borrow_mut(|t| {

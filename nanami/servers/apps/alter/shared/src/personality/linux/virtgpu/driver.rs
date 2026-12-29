@@ -360,7 +360,20 @@ pub(super) fn progress(r: &mut Runtime, broker: &Rc<Broker>) {
                 _ => Err(EIO),
             }
         } else if let Some(pending) = completion.pending.as_ref().and_then(|p| p.upgrade()) {
-            control(r, broker, h, &pending)
+            // The synchronous path reports bad ranges, allocation limits and
+            // copyout faults to this ioctl alone. Waiting for an earlier
+            // unmap must not turn the same rejection into device loss.
+            // A control request has no GPU work or completion fence.
+            match control(r, broker, h, &pending) {
+                Err(errno @ (EACCES | EFAULT | EINVAL | ENOMEM | ENOSPC))
+                    if matches!(h.op, IMPORT | BLOB | LINEAR) =>
+                {
+                    pending.status.set(Some(errno));
+                    r.readiness_changes |= READY_DRM_SYNC;
+                    continue;
+                }
+                result => result,
+            }
         } else {
             Err(ESRCH)
         };

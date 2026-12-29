@@ -184,7 +184,24 @@ if (!full()) {
     return 'waiting for fullscreen ' + layout();
 }
 window.nanamiSmallSince = null;
-if (window.nanamiWarmup) return v.ended ? 'ready' : 'warmup';
+if (window.nanamiWarmup) {
+    if (v.ended) return 'ready';
+    // The last few pictures can stop advancing without an ended event.
+    // Retry only setup, once. Require a real end before any timed replay.
+    const now = performance.now();
+    if (window.nanamiPosition !== v.currentTime) {
+        window.nanamiPosition = v.currentTime;
+        window.nanamiProgress = now;
+    } else if (!window.nanamiRestarted && !v.seeking && !v.error &&
+               v.duration > 0 && v.currentTime >= v.duration - 0.5 &&
+               now - window.nanamiProgress >= 8000) {
+        window.nanamiRestarted = true;
+        v.currentTime = 0;
+        p.playVideo();
+        return 'restarting stalled warmup';
+    }
+    return 'warmup';
+}
 if (p.querySelector('.ytp-autonav-toggle-button')?.getAttribute('aria-checked') === 'true')
     p.querySelector('.ytp-autonav-toggle-button').click();
 window.nanamiWarmup = true;

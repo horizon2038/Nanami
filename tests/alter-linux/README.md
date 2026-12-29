@@ -2174,8 +2174,10 @@ in Chromium with a temporary profile. It controls this instance through
 inherited pipes. It uses the desktop's normal graphics configuration
 and opens no debugging port. Handle any consent screen yourself.
 The player controls must be in English or Japanese and include the
-ordinary 1080p option. Let the clip play once, then keep the window
-visible and untouched for both replays. Use `--replays 1` for one replay.
+ordinary 1080p option. Keep the window visible and untouched through
+warmup and both replays. Use `--replays 1` for one replay. If the video
+clock stops for eight seconds in the final half second of warmup,
+the check announces a single restart. Timed replays never retry.
 
 * Check `renderer`, `compositor` and `vulkan` before and after playback.
   In `players`, look for `kResolution` of `1920x1080` and the decoder name.

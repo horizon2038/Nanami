@@ -19,6 +19,8 @@ mod display;
 pub(super) use display::{is_display_request, resume_display, submit_display};
 #[path = "drm/prime.rs"]
 mod prime;
+#[path = "drm/scanout.rs"]
+mod scanout;
 #[path = "drm/sequence.rs"]
 mod sequence;
 pub(super) use sequence::wait_vblank;
@@ -650,34 +652,31 @@ fn present_regions(
             #[cfg(feature = "syscall-scope")]
             runtime.syscall_scope.graphics_region(right - left, bottom - top,
                 [left, top, right, bottom] == [0, 0, session.width, session.height]);
-            for row in top..bottom {
-                let mut copied = left * 4;
-                while copied < right * 4 {
-                    let offset = view.offset + fb.offset + row * fb.pitch as Word + copied;
-                    let index = offset / LINUX_PAGE_SIZE;
-                    let page = match cached_page {
-                        Some((previous, address)) if previous == index => address,
-                        _ => {
-                            #[cfg(feature = "syscall-scope")]
-                            { page_queries += 1; }
-                            let address = super::memfd::page(runtime, view.memory, index)?;
-                            cached_page = Some((index, address));
-                            address
-                        }
-                    };
-                    let within = offset % LINUX_PAGE_SIZE;
-                    let bytes = (right * 4 - copied).min(LINUX_PAGE_SIZE - within);
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            (page + within) as *const u8,
-                            (destination + row * stride + copied) as *mut u8,
-                            bytes,
-                        );
-                    }
-                    #[cfg(feature = "syscall-scope")]
-                    { copied_bytes += bytes as u64; }
-                    copied += bytes;
-                }
+            // Only the copy routine touches GEM pages. Keep the last
+            // translation across adjacent rows and damage rectangles.
+            unsafe {
+                scanout::copy(
+                    [left, top, right, bottom],
+                    view.offset + fb.offset,
+                    fb.pitch as Word,
+                    destination,
+                    stride,
+                    |index, _bytes| {
+                        let address = match cached_page {
+                            Some((previous, address)) if previous == index => address,
+                            _ => {
+                                #[cfg(feature = "syscall-scope")]
+                                { page_queries += 1; }
+                                let address = super::memfd::page(runtime, view.memory, index)?;
+                                cached_page = Some((index, address));
+                                address
+                            }
+                        };
+                        #[cfg(feature = "syscall-scope")]
+                        { copied_bytes += _bytes as u64; }
+                        Ok(address)
+                    },
+                )?;
             }
             // Refresh just the new primary pixels, including overlapping
             // damage. The cursor never reads an uncommitted GEM region.

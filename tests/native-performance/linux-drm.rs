@@ -92,6 +92,7 @@ struct Runtime {
     files: Vec<LinuxFile>,
     backing: std::collections::BTreeMap<Word, Box<[u8]>>,
     framebuffer: Box<[u8]>,
+    display_offset: usize,
     monotonic_ticks: Word,
     monotonic_tick_hz: Word,
     readiness_changes: Word,
@@ -116,6 +117,7 @@ fn runtime() -> Runtime {
         files: Vec::new(),
         backing: Default::default(),
         framebuffer: vec![0; 64 * 48 * 4].into_boxed_slice(),
+        display_offset: 0,
         monotonic_ticks: 123_456_789,
         monotonic_tick_hz: 1_000_000,
         readiness_changes: 0,
@@ -128,12 +130,13 @@ fn graphics_session(runtime: &Runtime, id: Word) -> Result<Session, i32> {
     if id != 1 {
         return Err(ENODEV);
     }
-    Ok(Session {
-        width: if runtime.framebuffer.is_empty() { 0 } else { 64 },
-        height: if runtime.framebuffer.is_empty() { 0 } else { 48 },
-        framebuffer_bytes: runtime.framebuffer.len(),
-        ..runtime.graphics[0]
-    })
+    let mut session = runtime.graphics[0];
+    if runtime.framebuffer.is_empty() {
+        session.width = 0;
+        session.height = 0;
+        session.framebuffer_bytes = 0;
+    }
+    Ok(session)
 }
 fn ensure_framebuffer_mapping(
     runtime: &mut Runtime,
@@ -141,7 +144,7 @@ fn ensure_framebuffer_mapping(
     _: Word,
     _: Word,
 ) -> Result<Word, i32> {
-    Ok(runtime.framebuffer.as_mut_ptr() as Word)
+    Ok(runtime.framebuffer.as_mut_ptr() as Word + runtime.display_offset)
 }
 fn notify_graphics_session(_: Session) -> Result<(), i32> {
     Ok(())
@@ -427,8 +430,8 @@ fn gem_close_removes_the_handle_before_releasing_the_backing() {
 }
 fn buffer(runtime: &mut Runtime, file: LinuxFile) -> (u32, u32, usize) {
     let mut data = [0; 32];
-    put(&mut data, 0, 48);
-    put(&mut data, 4, 64);
+    put(&mut data, 0, runtime.graphics[0].height as u32);
+    put(&mut data, 4, runtime.graphics[0].width as u32);
     put(&mut data, 8, 32);
     assert_eq!(ioctl(runtime, file, 0xb2, &mut data), Ok(0));
     (
@@ -440,8 +443,8 @@ fn buffer(runtime: &mut Runtime, file: LinuxFile) -> (u32, u32, usize) {
 fn fb(runtime: &mut Runtime, file: LinuxFile, handle: u32, pitch: u32) -> u32 {
     let mut data = [0; 28];
     for (offset, value) in [
-        (4, 64),
-        (8, 48),
+        (4, runtime.graphics[0].width as u32),
+        (8, runtime.graphics[0].height as u32),
         (12, pitch),
         (16, 32),
         (20, 24),
@@ -527,6 +530,62 @@ fn dirtyfb_copies_only_validated_damage_from_shared_pages_without_alpha_copy_rpc
     clips[0] = [2, 3, 2, 5];
     assert_eq!(ioctl(&mut runtime, file, 0xb1, &mut dirty), Ok(0));
     assert!(runtime.damage.borrow().is_empty());
+}
+
+#[test]
+fn large_scanout_preserves_pitch_bounds_and_recovers_after_a_missing_page() {
+    for (width, misalignment) in [(1920usize, 0), (1920, 4), (1919, 0)] {
+        let height = 1080;
+        let stride = width * 4;
+        let size = height * stride;
+        let mut r = runtime();
+        r.graphics[0].width = width;
+        r.graphics[0].height = height;
+        r.graphics[0].framebuffer_bytes = size;
+        r.framebuffer = vec![0xa5; size + 192].into_boxed_slice();
+        let start = 64 + r.framebuffer.as_ptr().align_offset(64) + misalignment;
+        r.display_offset = start;
+        let file = open(&mut r);
+        let (handle, pitch, bytes) = buffer(&mut r, file);
+        assert_eq!(pitch, 7680);
+        let id = fb(&mut r, file, handle, pitch);
+        let source = drm::map(&mut r, 1, 0, bytes, 3, 1, file, handle as usize * LINUX_PAGE_SIZE).unwrap();
+        let pixels = unsafe { std::slice::from_raw_parts_mut(source as *mut u8, bytes) };
+        for (i, byte) in pixels.iter_mut().enumerate() {
+            *byte = (i ^ (i >> 8) ^ (i >> 16)) as u8;
+        }
+        let expected: Vec<u8> = pixels.chunks_exact(pitch as usize)
+            .flat_map(|row| row[..stride].iter().copied()).collect();
+        modeset(&mut r, file, id);
+        assert_eq!(r.page_calls, bytes / LINUX_PAGE_SIZE);
+        assert!(r.framebuffer[start..start + size] == expected);
+
+        r.damage.borrow_mut().clear();
+        r.framebuffer.fill(0xa5);
+        r.page_calls = 0;
+        let mut clips = [[0u16, 16, width as u16, 1040]];
+        let mut dirty = [0; 24];
+        put(&mut dirty, 0, id);
+        put(&mut dirty, 12, 1);
+        put64(&mut dirty, 16, clips.as_mut_ptr() as usize);
+        assert_eq!(ioctl(&mut r, file, 0xb1, &mut dirty), Ok(0));
+        let span = 16 * stride..1040 * stride;
+        assert!(r.framebuffer[start + span.start..start + span.end] == expected[span.clone()]);
+        assert!(r.framebuffer[..start + span.start].iter().all(|&v| v == 0xa5));
+        assert!(r.framebuffer[start + span.end..].iter().all(|&v| v == 0xa5));
+
+        r.damage.borrow_mut().clear();
+        r.page_calls = 0;
+        r.page_fail_at = Some(513);
+        put(&mut dirty, 12, 0);
+        assert_eq!(ioctl(&mut r, file, 0xb1, &mut dirty), Err(EIO));
+        assert_eq!(r.page_calls, 513);
+        assert!(r.damage.borrow().is_empty());
+        r.page_fail_at = None;
+        assert_eq!(ioctl(&mut r, file, 0xb1, &mut dirty), Ok(0));
+        assert!(r.framebuffer[start..start + size] == expected);
+        assert!(r.framebuffer[..start].iter().chain(&r.framebuffer[start + size..]).all(|&v| v == 0xa5));
+    }
 }
 
 #[test]

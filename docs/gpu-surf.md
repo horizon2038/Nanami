@@ -466,3 +466,26 @@ the hardware service. Check for nonzero `queued contexts` and `wakes`
 alongside the existing fence, pixel rejection and teardown checks.
 A single wake can cover several submissions. Its count does not prove
 that a batch executed or a frame reached the display.
+
+## Measuring copies at the KMS boundary
+
+A packed 1920×1080 32-bit primary plane contains 2,025 pages of
+4 KiB. Full-width damage with matching pitch and stride can cross
+scanline boundaries in a single page walk. For spans of at least
+1 MiB that start and end on source page boundaries and have a
+64-byte aligned destination, the x86-64 supervisor uses integer
+[MOVNTI stores](https://intel.github.io/SDM/instruction/MOVNTI.html).
+It fences the writes before composing a cursor, publishing the buffer
+or returning a page lookup failure. The [DRM tests](../tests/native-performance/linux-drm.rs)
+cover a missing page midway through a copy, a retry, partial updates,
+padded pitch and a misaligned destination.
+
+In one four-vCPU Intel N150 KVM run with a QEMU 11.1.4 D-Bus display,
+rotating the copy method across successive updates during Chromium
+video playback gave means of 1.85 ms for the previous loop, 1.83 ms
+with a different page lookup alone and 1.36 ms with streaming stores
+(327–329 samples per method). The shipping code keeps the existing GEM
+page lookup. With EGL headless capture it spent 1.54 and 1.49 ms per
+update on two 1080p clips. This times the copy inside Alter. It excludes
+decode, texture upload, the X server, Honoka composition and the time to
+scan out the result.

@@ -213,7 +213,14 @@ the buffers of every completed batch. This check does not wait for the
 newest batch. The normal Vulkan heap threshold still controls when Zink
 waits for completion. The 128 MiB shared resource limit per context
 is unchanged.
-See the [video upload check](../../tests/alter-linux/README.md#isolating-the-opengl-video-upload).
+
+For Venus uploads of at least 128 KiB per slice, Zink uses the normal
+staging path. It estimates bytes from the source row pitch and the number
+of rows of format blocks. Serializing a large video plane into a Vulkan
+host image copy command would allocate a temporary command buffer and
+copy the pixels again into shared storage. Smaller uploads remain eligible
+for host image copies. See the [WebGL texture test](../../tests/alter-linux/README.md#browser-gpu-rendering)
+and the [video upload check](../../tests/alter-linux/README.md#isolating-the-opengl-video-upload).
 
 Debian's Chromium launcher sources `/etc/chromium.d/nanami-zink`. Surf's
 launcher sets the same variables. Both respect existing GLVND overrides,

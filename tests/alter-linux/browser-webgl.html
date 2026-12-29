@@ -42,6 +42,52 @@ function shader(gl, type, source) {
     return object;
 }
 
+// 256 RGBA texels per row makes 128 rows exactly 128 KiB. Check the
+// transition in both directions, with nonzero offsets and unchanged edges.
+function checkUploads(gl) {
+    const tex = gl.createTexture();
+    const fb = gl.createFramebuffer();
+    if (!tex || !fb) throw new Error("Cannot allocate texture test");
+    const pixel = new Uint8Array(4);
+    function check(x, y, value) {
+        gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+        if (!pixel.every(c => c === value) || gl.getError() !== gl.NO_ERROR)
+            throw new Error(`Texture mismatch at (${x}, ${y})`);
+    }
+    try {
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        const data = new Uint8Array(1920 * 1080 * 4).fill(17);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1920, 1080, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+        if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE)
+            throw new Error("Texture framebuffer incomplete");
+        check(1919, 1079, 17);
+        let previous = 17, lastHeight = 0;
+        for (const height of [127, 128, 129, 127]) {
+            const value = previous + 37;
+            const rows = data.subarray(0, height * 256 * 4);
+            rows.fill(value);
+            gl.texSubImage2D(gl.TEXTURE_2D, 0, 31, 19, 256, height, gl.RGBA, gl.UNSIGNED_BYTE, rows);
+            rows.fill(0);
+            check(31, 19, value);
+            check(286, 18 + height, value);
+            check(287, 19, 17);
+            check(31, 19 + height, height < lastHeight ? previous : 17);
+            previous = value;
+            lastHeight = height;
+        }
+    } finally {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+        gl.deleteFramebuffer(fb);
+        gl.deleteTexture(tex);
+    }
+}
+
 function trial(version) {
     const panel = document.createElement("section");
     const header = document.createElement("h2");
@@ -71,6 +117,7 @@ function trial(version) {
 
     let program, offset;
     try {
+        checkUploads(gl);
         program = gl.createProgram();
         gl.attachShader(program, shader(gl, gl.VERTEX_SHADER,
             "attribute vec2 pos; uniform float dx; void main() { gl_Position = vec4(pos.x + dx, pos.y, 0., 1.); }"));

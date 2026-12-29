@@ -1996,7 +1996,10 @@ chromium http://10.0.2.2:18086/webgl
 ```
 
 Keep the window visible. Both canvases must show a moving green triangle
-on blue, finishing on the right. The page links shaders and checks both
+on blue, finishing on the right. Each WebGL version first uploads a
+1920×1080 RGBA texture, overwrites a subrectangle with 127, 128, 129 and
+127 KiB payloads, and checks updated pixels and preserved edges by readback.
+The page then links shaders and checks both
 background and triangle pixels at the two ends of each motion. It reports
 the renderer if exposed. Expect the title `Nanami-WebGL-Passed`.
 The callback counts include scheduling delays and do not measure scanout.

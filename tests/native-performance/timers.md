@@ -14,10 +14,15 @@ hardware resolution; actual resolution is the HPET capability's period.
   selects edge mode, so it does not write the HPET interrupt-status register on
   each IRQ. Level-mode status acknowledgement is not applicable here (see
   [HPET specification, sections 2.3.6 and 2.4.6](https://www.intel.com/content/dam/www/public/us/en/documents/technical-specifications/software-developers-hpet-spec-1-0a.pdf)).
-- Comparator programming rounds up to hardware cycles, includes a 10 us guard,
-  and checks the counter after writing. A missed equality comparison is retried
-  with more lead time rather than waiting for a counter wrap. Persistent failure
-  is reported explicitly.
+- A running one-shot accepts a new comparator value without toggling its
+  interrupt enable bit. See [HPET specification §2.4.3.1](https://www.intel.com/content/dam/www/public/us/en/documents/technical-specifications/software-developers-hpet-spec-1-0a.pdf#page=24).
+  The server checks the actual time before firing any client timer, even
+  if an interrupt from the old comparator was already in flight.
+- Comparator programming rounds up to hardware cycles and starts with a
+  10 µs guard. A wide timer uses the event sample for the first estimate.
+  Every write is checked against a fresh counter sample. A missed equality
+  comparison triggers a retry with more lead time. Persistent failure
+  disables the comparator interrupt and returns an error.
 - Split 64-bit counter reads use high/low/high validation. A 32-bit counter is
   software-extended and needs maintenance interrupts at most 2^30 cycles apart;
   servicing it must not be delayed by a full wrap. A 32-bit comparator uses

@@ -215,6 +215,62 @@ fn unchanged_alarm_uses_event_sample_and_fired_alarm_can_be_rearmed() {
 }
 
 #[test]
+fn replacing_an_enabled_one_shot_writes_only_the_comparator() {
+    let mut mmio = device(true);
+    let mut timer = hpet::prepare(16).unwrap();
+    timer.start().unwrap();
+    mmio[0xf0 / 8] = 50_000;
+    timer.now();
+    timer.arm(Some(2_000_000)).unwrap();
+    let config = mmio[0x100 / 8];
+    assert_ne!(config & (1 << 2), 0);
+    // Mark a read-only capabilities bit in the mock. A configuration
+    // rewrite from the cached value would erase this marker.
+    let marker = 1 << 63;
+    mmio[0x100 / 8] = config ^ marker;
+    timer.arm(Some(1_000_000)).unwrap();
+    assert_eq!(mmio[0x108 / 8], 100_000);
+    assert_eq!(mmio[0x100 / 8], config ^ marker);
+
+    // The next request has been preempted past its deadline. The
+    // post-write counter must catch this and retry with more lead.
+    mmio[0xf0 / 8] = 350_000;
+    timer.arm(Some(3_000_000)).unwrap();
+    assert!(mmio[0x108 / 8] >= 351_000);
+    assert_eq!(mmio[0x100 / 8], config ^ marker);
+    timer.arm(None).unwrap();
+    assert_eq!(mmio[0x100 / 8], config & !(1 << 2));
+    timer.arm(Some(5_000_000)).unwrap();
+    assert_eq!(mmio[0x100 / 8], config);
+    assert_eq!(mmio[0x108 / 8], 500_000);
+}
+
+#[test]
+fn failed_rearm_disables_the_comparator_interrupt() {
+    let mut mmio = device(true);
+    let mut timer = hpet::prepare(16).unwrap();
+    timer.start().unwrap();
+    timer.arm(Some(1_000_000)).unwrap();
+    // No greater comparator is representable. Retry must be bounded
+    // and a failed write must not leave an interrupt enabled.
+    mmio[0xf0 / 8] = u64::MAX;
+    assert!(matches!(timer.arm(Some(2_000_000)), Err(RequestError::Transport)));
+    assert_eq!(mmio[0x100 / 8] & (1 << 2), 0);
+}
+
+#[test]
+fn restarting_an_armed_timer_disables_the_old_one_shot() {
+    let mmio = device(true);
+    let mut timer = hpet::prepare(16).unwrap();
+    timer.start().unwrap();
+    timer.arm(Some(1_000_000)).unwrap();
+    timer.start().unwrap();
+    assert_eq!(mmio[0x100 / 8] & (1 << 2), 0);
+    timer.arm(Some(1_000_000)).unwrap();
+    assert_ne!(mmio[0x100 / 8] & (1 << 2), 0);
+}
+
+#[test]
 fn physical_24mhz_period_arms_ten_milliseconds_without_resetting_the_epoch() {
     let mut mmio = device(true);
     mmio[0] = (41_666_667u64 << 32) | (1 << 15) | (1 << 13);

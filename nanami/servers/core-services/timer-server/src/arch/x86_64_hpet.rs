@@ -195,6 +195,7 @@ impl PreparedTimer {
                 self.configuration |= (self.irq_number as u64) << TIMER_ROUTE_SHIFT;
             }
             write64(base, REG_TIMER0_CONFIGURATION, self.configuration);
+            self.armed = false;
             write64(
                 base,
                 REG_CONFIGURATION,
@@ -241,16 +242,23 @@ impl PreparedTimer {
         }
         // The service samples now() for every event before arming. Reuse that
         // observation when the existing comparator is still in the future.
-        // Actual comparator programming below always obtains fresh samples.
+        // New comparator values are always checked against a fresh sample.
         if self.armed && self.deadline == deadline && self.clock.last_cycles() < self.comparator {
             return Ok(());
         }
         // A 32-bit counter needs wrap maintenance even when clients are idle;
         // a 32-bit comparator also needs bounded steps for distant deadlines.
+        // Start with the event sample for wide timers. Narrow timers
+        // take a fresh sample before computing their wrap bound.
+        let mut now = if self.clock.wide && self.comparator_wide {
+            self.clock.last_cycles()
+        } else {
+            self.counter()
+        };
         let limit = if self.comparator_wide {
             u64::MAX
         } else {
-            self.counter().saturating_add(1 << 30)
+            now.saturating_add(1 << 30)
         };
         let target = deadline.map_or(limit, |ns| self.clock.cycles_ceil(ns).min(limit));
         let mut lead = self.clock.cycles_ceil(10_000).max(2); // 10 us programming guard
@@ -261,11 +269,11 @@ impl PreparedTimer {
         };
         lead = lead.min(max_lead);
         for _ in 0..16 {
-            let now = self.counter();
             let comparator = target.max(now.saturating_add(lead));
             unsafe {
-                write64(self.resource, REG_TIMER0_CONFIGURATION, self.configuration);
-                // HPET compares for equality, so check for a missed write below.
+                // In non-periodic mode the comparator is writable while
+                // enabled (HPET 1.0a §2.4.3.1). A stale edge can only trigger
+                // a fresh clock check, never an early client notification.
                 write64(
                     self.resource,
                     REG_TIMER0_COMPARATOR,
@@ -275,15 +283,19 @@ impl PreparedTimer {
                         comparator as u32 as u64
                     },
                 );
-                write64(
-                    self.resource,
-                    REG_TIMER0_CONFIGURATION,
-                    self.configuration | TIMER_INTERRUPT_ENABLE,
-                );
+                if !self.armed {
+                    write64(
+                        self.resource,
+                        REG_TIMER0_CONFIGURATION,
+                        self.configuration | TIMER_INTERRUPT_ENABLE,
+                    );
+                    self.armed = true;
+                }
             }
-            let after = self.counter();
-            if comparator.saturating_sub(after) >= lead / 2 {
-                self.armed = true;
+            // HPET compares for equality. Check for a missed write even
+            // when the requested deadline was far ahead at event entry.
+            now = self.counter();
+            if comparator.saturating_sub(now) >= lead / 2 {
                 self.deadline = deadline;
                 self.comparator = comparator;
                 return Ok(());
@@ -291,6 +303,8 @@ impl PreparedTimer {
             // Account for preemption/SMI between reading and programming HPET.
             lead = lead.saturating_mul(2).min(max_lead);
         }
+        unsafe { write64(self.resource, REG_TIMER0_CONFIGURATION, self.configuration) };
+        self.armed = false;
         Err(RequestError::Transport)
     }
 }

@@ -202,6 +202,7 @@ pub struct Run {
     pub smp: u16,
     #[arg(long, default_value = "auto")]
     pub accel: String,
+    /// Override QEMU CPU model (includes +invtsc on supported Intel KVM hosts).
     #[arg(long)]
     pub cpu: Option<String>,
     #[arg(long)]

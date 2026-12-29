@@ -169,6 +169,40 @@ fn boot_image(root: &Path, args: &Run) -> Result<PathBuf> {
         .unwrap_or(out_dir(root, args)?.join("spencer.img")))
 }
 
+// The local KVM launcher doesn't migrate VMs. Request an invariant
+// guest clock only when the running host uses TSC for timekeeping and
+// exposes the corresponding flags. The guest independently checks the
+// virtual frequency, cross-core ordering and the HPET reference.
+fn kvm_invariant_tsc(clocksource: &str, cpuinfo: &str) -> bool {
+    if clocksource.trim() != "tsc" || cpuinfo.trim().is_empty() {
+        return false;
+    }
+    cpuinfo.trim().split("\n\n").all(|cpu| {
+        let field = |name: &str| {
+            cpu.lines().find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                (key.trim() == name).then(|| value.trim())
+            })
+        };
+        field("vendor_id") == Some("GenuineIntel")
+            && field("flags").is_some_and(|flags| {
+                ["tsc", "constant_tsc", "nonstop_tsc"]
+                    .iter()
+                    .all(|required| flags.split_whitespace().any(|f| f == *required))
+            })
+    })
+}
+
+fn kvm_cpu() -> &'static str {
+    let source = "/sys/devices/system/clocksource/clocksource0/current_clocksource";
+    if let (Ok(clock), Ok(cpu)) = (fs::read_to_string(source), fs::read_to_string("/proc/cpuinfo")) {
+        if kvm_invariant_tsc(&clock, &cpu) {
+            return "host,+invtsc";
+        }
+    }
+    "host"
+}
+
 fn arguments(root: &Path, args: &Run, host: Host) -> Result<Vec<String>> {
     validate(args)?;
     let out = out_dir(root, args)?;
@@ -176,7 +210,9 @@ fn arguments(root: &Path, args: &Run, host: Host) -> Result<Vec<String>> {
     let image = value(&image_path)?;
     let accel = accelerator(args, host);
     let cpu = args.cpu.clone().unwrap_or_else(|| {
-        if matches!(accel.as_str(), "kvm" | "hvf") {
+        if accel == "kvm" && host == Host::Linux && args.common.arch == Arch::X86_64 {
+            kvm_cpu().into()
+        } else if matches!(accel.as_str(), "kvm" | "hvf") {
             "host".into()
         } else if args.common.arch == Arch::X86_64 {
             "max".into()
@@ -467,6 +503,28 @@ mod tests {
     fn commas_in_image_paths_are_escaped_for_qemu() {
         assert_eq!(value(Path::new("/a,b/c.img")).unwrap(), "/a,,b/c.img");
     }
+
+    #[test]
+    fn invariant_clock_needs_active_tsc_and_complete_host_flags() {
+        let good = "vendor_id\t: GenuineIntel\nflags\t: fpu tsc constant_tsc nonstop_tsc sse4_2\n";
+        assert!(kvm_invariant_tsc("tsc\n", good));
+        assert!(!kvm_invariant_tsc("hpet\n", good));
+        assert!(!kvm_invariant_tsc("tsc", ""));
+        assert!(kvm_invariant_tsc("tsc", &format!("{good}\n{good}\n")));
+        let partial = format!("{good}\n{}", good.replace("nonstop_tsc", ""));
+        assert!(!kvm_invariant_tsc("tsc", &partial));
+        for flag in ["GenuineIntel", "constant_tsc", "nonstop_tsc", " tsc "] {
+            assert!(!kvm_invariant_tsc("tsc", &good.replace(flag, " unknown ")));
+        }
+        let args = arguments(
+            Path::new("."),
+            &parse(&["--accel", "kvm", "--cpu", "host", "--net", "none"]),
+            Host::Linux,
+        )
+        .unwrap();
+        assert!(args.windows(2).any(|v| v == ["-cpu", "host"]));
+    }
+
     #[test]
     fn validates_supported_accelerators() {
         for accelerator in ["auto", "none", "tcg", "kvm", "hvf"] {

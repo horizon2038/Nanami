@@ -68,10 +68,14 @@ reject the operation use a freshly sampled HPET deadline. Alter checks
 guest time again on every notification and rearms any unexpired deadline.
 An early or stale wake cannot complete a sleep early.
 
-For a local, non-migrating KVM run use `--cpu host,+invtsc` on a host with
-a stable invariant counter. An explicit `--cpu host` can hide the invariant
-bit and clock rate. Rebuild with `NANAMI_GUEST_TSC=0` for an HPET-only
-comparison, leaving vDSO support enabled.
+On Linux x86-64, `cargo xtask run` requests `host,+invtsc` for a local KVM
+boot when Linux uses the TSC clocksource and every reported Intel processor
+has `tsc`, `constant_tsc` and `nonstop_tsc`. This assumes no VM migration.
+Missing or incomplete host information keeps the normal `host` CPU. An
+explicit `--cpu` always wins. For the smoke runner, pass `--cpu host,+invtsc`
+explicitly on a stable host. Use `--cpu host` for QEMU's usual feature mask,
+or rebuild with `NANAMI_GUEST_TSC=0` for an HPET-only comparison with
+vDSO support enabled.
 
 ## Guest image and lifetime
 

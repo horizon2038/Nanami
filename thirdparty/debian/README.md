@@ -157,6 +157,13 @@ With both options, include the GStreamer plugin `libgstalsa.so` as well.
 cargo xtask run --image out/debian-audio/nanami-debian.img --audio
 ```
 
+On Linux x86-64, `cargo xtask run` uses `-cpu host,+invtsc` for local KVM
+guests when the host uses TSC for timekeeping and all reported Intel
+processors support a constant, nonstop TSC. This assumes the VM stays on
+the same host. Use `--cpu host` to keep QEMU's default CPU feature mask
+or pass a specific model with `--cpu`. Alter checks the guest counter
+against HPET before using it for [Linux time reads](../../tests/native-performance/guest-vdso.md).
+
 Start `negoto run -b /alter/linux/debian-user d` in Nanami, then run
 `aplay -l` in Debian. The Intel HDA provider currently offers one
 48 kHz S16_LE stereo playback stream. See [PCM playback](../../docs/audio.md)

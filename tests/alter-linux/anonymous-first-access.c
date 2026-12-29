@@ -9,18 +9,26 @@ enum { PAGE = 4096, COUNT = 512, SIZE = COUNT * PAGE };
 static int copyout(volatile unsigned char *p, int *fd, unsigned char c) {
     return write(fd[1], &c, 1) == 1 && read(fd[0], (void *)p, 1) == 1 && *p == c;
 }
-static int check(int *fd, int idx) {
-    volatile unsigned char *m = mmap(NULL, SIZE, PROT_READ | PROT_WRITE,
+enum mode { DIRECT, RESERVED, REACTIVATED };
+static int check(int *fd, int idx, enum mode mode) {
+    int rw = PROT_READ | PROT_WRITE;
+    volatile unsigned char *m = mmap(NULL, SIZE, mode == RESERVED ? PROT_NONE : rw,
                                     MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
     if (m == MAP_FAILED) return 1;
+    if (mode == RESERVED && mprotect((void *)m, SIZE, rw)) return 12;
     unsigned a = idx * PAGE + 5, b = a + PAGE, c = (a + PAGE * 7) % SIZE;
     if (!copyout(m+c, fd, 55)) return 2;
+    if (mode == REACTIVATED) {
+        if (mprotect((void *)m, SIZE, PROT_NONE) || mprotect((void *)m, SIZE, rw)) return 13;
+    }
     if (m[a] || m[b] || m[c] != 55) return 3;
     m[a] = 11;
     if (!copyout(m+b, fd, 22)) return 4;
     pid_t child = fork();
     if (child < 0) return 5;
     if (!child) {
+        if (mode == REACTIVATED &&
+            (mprotect((void *)m, SIZE, PROT_NONE) || mprotect((void *)m, SIZE, rw))) _exit(2);
         if (m[a] != 11 || m[b] != 22 || m[c] != 55) _exit(1);
         m[b] = 17;
         m[c] = 18;
@@ -40,10 +48,12 @@ int main(void) {
     int fd[2];
     if (pipe(fd)) return 11;
     for (unsigned i = 0; i < sizeof(offsets)/sizeof(*offsets); ++i) {
-        int rc = check(fd, offsets[i]);
-        if (rc) {
-            fprintf(stderr, "first-access offset=%d rc=%d\n", offsets[i], rc);
-            return rc;
+        for (int mode = DIRECT; mode <= REACTIVATED; ++mode) {
+            int rc = check(fd, offsets[i], mode);
+            if (rc) {
+                fprintf(stderr, "first-access offset=%d mode=%d rc=%d\n", offsets[i], mode, rc);
+                return rc;
+            }
         }
     }
     close(fd[0]);

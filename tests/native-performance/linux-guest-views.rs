@@ -54,8 +54,13 @@ pub mod page_window;
 mod state {
     pub use super::{page_window, OsPersonality};
 }
-struct Mappings { generation: Cell<Word> }
+#[derive(Clone, Copy)]
+struct Mapping { anonymous: bool, data_exempt: bool, prot: Word }
+struct Mappings { generation: Cell<Word>, regions: Vec<Mapping> }
 impl Mappings {
+    fn any_checked_overlap(&self, _: Word, _: Word, test: impl FnMut(Mapping) -> bool) -> bool {
+        self.regions.iter().copied().any(test)
+    }
     fn generation(&self) -> Word {
         self.generation.get()
     }
@@ -68,7 +73,10 @@ struct Process {
     mappings: Mappings,
 }
 struct Runtime {
+    large_support: bool,
+    first_touch: Option<(Word, Word)>,
     fail_metadata: bool,
+    committed: bool,
     posix_shm: Word,
     posix_shm_size: Word,
     posix_direct_shm: Word,
@@ -90,6 +98,7 @@ impl Runtime {
     }
     fn protect_mapping(&mut self, _: Word, _: Word, _: Word, _: Word) -> bool {
         if self.fail_metadata { return false; }
+        self.committed = true;
         self.process.mappings.invalidate_views();
         true
     }
@@ -97,6 +106,20 @@ impl Runtime {
 const LINUX_PAGE_SIZE: Word = 4096;
 const LINUX_PROT_ALL: Word = 7;
 const LINUX_PROT_WRITE: Word = 2;
+const LINUX_PROT_READ: Word = 1;
+const LINUX_PROT_NONE: Word = 0;
+mod large_fault {
+    use super::*;
+    pub(super) const LARGE_PAGE: Word = 2 << 20;
+    pub(super) fn supported(r: &Runtime) -> bool { r.large_support }
+    pub(super) fn remember(r: &mut Runtime, pid: Word, base: Word, end: Word) -> Result<(), i32> {
+        assert_eq!(pid, 7);
+        assert_eq!(PROTECT_CALLS.get(), 1);
+        assert!(r.committed);
+        assert!(r.first_touch.replace((base, end)).is_none());
+        Ok(())
+    }
+}
 const EINVAL: i32 = 22;
 const ENOMEM: i32 = 12;
 mod guest_views {
@@ -502,7 +525,10 @@ fn runtime(scratch: &[u8], personality: OsPersonality) -> Runtime {
     PROTECT_FAIL.with(|fail| fail.set(false));
     PROTECT_CALLS.with(|n| n.set(0));
     Runtime {
+        large_support: true,
+        first_touch: None,
         fail_metadata: false,
+        committed: false,
         posix_shm: scratch.as_ptr() as Word,
         posix_shm_size: scratch.len(),
         posix_direct_shm: 0,
@@ -517,7 +543,7 @@ fn runtime(scratch: &[u8], personality: OsPersonality) -> Runtime {
             personality,
             exited: false,
             vm_group: 7,
-            mappings: Mappings { generation: Cell::new(1) },
+            mappings: Mappings { generation: Cell::new(1), regions: Vec::new() },
         },
     }
 }
@@ -672,6 +698,43 @@ fn failed_protection_and_write_upgrades_never_reactivate_retained_aliases() {
         production::invalidate(&r, 7);
         VIEWS.with(|v| assert!(v.borrow().is_empty()));
         INSTALL_VIEWS.with(|n| n.set(false));
+    }
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+fn large_first_touch_only_after_a_committed_private_reservation_upgrade() {
+    let base = 0x401000;
+    let large = large_fault::LARGE_PAGE;
+    let reserved = Mapping { anonymous: true, data_exempt: false, prot: 0 };
+    for i in 0..12 {
+        let mut r = runtime(&[0u8; 32], OsPersonality::Linux);
+        let mut last = reserved;
+        let mut len = large;
+        let mut prot = 3;
+        match i {
+            0 => len = large + 1,
+            1 => len -= 1,
+            2 => len -= 4096,
+            3 => prot = 1,
+            4 => prot = 7,
+            5 => last.anonymous = false,
+            6 => last.prot = 1,
+            7 => last.data_exempt = true,
+            8 => r.large_support = false,
+            9 => PROTECT_FAIL.set(true),
+            10 => r.fail_metadata = true,
+            _ => (),
+        }
+        r.process.mappings.regions.extend([reserved, last]);
+        let result = protection::protect(&mut r, 7, base, len, prot);
+        assert_eq!(result, match i { 9 => Err(5), 10 => Err(ENOMEM), _ => Ok(0) });
+        let expected = match i {
+            0 => Some((base, base + large + 4096)),
+            1 | 11 => Some((base, base + large)),
+            _ => None,
+        };
+        assert_eq!(r.first_touch, expected, "case {i}");
     }
 }
 

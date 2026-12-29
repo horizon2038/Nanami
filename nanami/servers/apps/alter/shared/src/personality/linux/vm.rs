@@ -212,11 +212,7 @@ fn mmap_inner(
         && if len <= LINUX_PAGE_SIZE {
             !runtime.managed_process(pid).ok_or(ESRCH)?.mappings.take_single_page_prefault()
         } else {
-            runtime.large_fault_support.get().unwrap_or_else(|| {
-                let supported = nanami_runtime::request_process_large_fault_supported() == Ok(true);
-                runtime.large_fault_support.set(Some(supported));
-                supported
-            })
+            super::large_fault::supported(runtime)
         };
     if _prot == LINUX_PROT_NONE || demand || deferred {
         #[cfg(target_arch = "x86_64")]
@@ -225,10 +221,7 @@ fn mmap_inner(
         if deferred && mapped == LINUX_PAGE_SIZE {
             runtime.managed_process(pid).ok_or(ESRCH)?.mappings.remember_single_page(base);
         } else if deferred {
-            // A read-first fault may acquire shared zero aliases. Make
-            // checked write preparation conservative for every VM peer.
-            super::private_memory::mark_shared(runtime, pid);
-            runtime.managed_process(pid).ok_or(ESRCH)?.mappings.remember_first_touch(base, base + mapped);
+            super::large_fault::remember(runtime, pid, base, base + mapped)?;
         }
         #[cfg(target_arch = "x86_64")]
         if deferred {

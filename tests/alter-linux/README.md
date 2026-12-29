@@ -3284,6 +3284,11 @@ timed tests. Require `FIRST-ACCESS-PASS`. It fills a page through a pipe
 read before the first pair of adjacent loads, then checks data after another
 pipe read and a child's private writes. The starting offsets include a pair
 that crosses a 64-page window and the last two pages of the mapping.
+Run all offsets in each of three modes. The first maps 2 MiB read/write
+directly. The second reserves it with `PROT_NONE` and enables it with
+`mprotect`. The third revokes and restores access after a pipe read
+and again in the forked child. The pipe byte must survive each change,
+and the parent must retain its private bytes.
 
 Build `anonymous-parallel.c` with
 `cc -O2 -Wall -Wextra -Werror -pthread -static -no-pie anonymous-parallel.c -o anonymous-parallel`.

@@ -23,6 +23,15 @@ pub(super) fn protect(
         Some(true) => {},
         None => return Err(ENOMEM),
     }
+    // The preflight proved coverage. An allocator may reserve PROT_NONE
+    // first, then enable a large private RW span. Retained pages can still
+    // exist, so keep the full protection transaction and let Alpha check
+    // actual backing at fault time. Never arm the fresh mmap copyout path.
+    let first_touch = cfg!(target_arch = "x86_64") && mapped >= super::large_fault::LARGE_PAGE
+        && prot == (LINUX_PROT_READ | LINUX_PROT_WRITE)
+        && runtime.managed_process(pid).is_some_and(|process|
+            !process.mappings.any_checked_overlap(addr, addr + mapped, |m|
+                !m.anonymous || m.data_exempt || m.prot != LINUX_PROT_NONE));
     let snapshot_write = super::file_remap::snapshot_write(runtime, pid, addr, mapped, prot);
     // Only these two paths confine both backing and permission changes to
     // this interval. Generic writable upgrades keep full COW invalidation.
@@ -53,6 +62,9 @@ pub(super) fn protect(
         return Err(ENOMEM);
     }
     super::file_remap::after_protect(runtime, pid, origin);
+    if first_touch && super::large_fault::supported(runtime) {
+        super::large_fault::remember(runtime, pid, addr, addr + mapped)?;
+    }
     if let Some(before) = before {
         before.completed_protection(runtime, pid, addr, mapped);
     }

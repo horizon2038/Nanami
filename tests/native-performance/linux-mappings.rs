@@ -544,6 +544,8 @@ struct Runtime {
     read_window: read_window::ReadWindow,
     zero_tail_support: Cell<Option<bool>>,
     zero_prefix_support: Cell<Option<bool>>,
+    large_fault_support: Cell<Option<bool>>,
+    shared: bool,
     fresh_page_support: Cell<Option<bool>>,
     anonymous_writes: write_streams::WriteStreams,
 }
@@ -563,6 +565,8 @@ impl Runtime {
             read_window: read_window::ReadWindow::new(),
             zero_tail_support: Cell::new(None),
             zero_prefix_support: Cell::new(None),
+            large_fault_support: Cell::new(None),
+            shared: false,
             fresh_page_support: Cell::new(None),
             anonymous_writes: write_streams::WriteStreams::new(),
         }
@@ -608,6 +612,7 @@ thread_local! {
 }
 const EIO: i32 = 5;
 const EFAULT: i32 = 14;
+const ESRCH: i32 = 3;
 pub const OS_MEMORY_RESIDENCY_PAGES: usize = Word::BITS as usize;
 thread_local! { static DEMAND_RESIDENCY: Cell<Word> = const { Cell::new(0) }; }
 pub fn request_process_memory_residency(_: Word, _: Word, _: usize) -> Result<Word, ()> {
@@ -632,6 +637,10 @@ mod guest_views {
 }
 mod private_memory {
     use super::*;
+    pub fn mark_shared(r: &mut Runtime, pid: Word) {
+        assert_eq!(pid, 1);
+        r.shared = true;
+    }
     pub fn has_active_peer(runtime: &Runtime, pid: Word, group: Word) -> bool {
         assert_eq!(runtime.vm_group(pid), group);
         pid == 1 && group == runtime.child.vm_group
@@ -2006,8 +2015,14 @@ fn dense_anonymous_write_history_is_shared_bounded_and_reset_on_layout_change() 
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/large_fault.rs"]
 mod large_fault;
 thread_local! {
+    static LARGE_SUPPORT: Cell<Result<bool, ()>> = const { Cell::new(Ok(true)) };
+    static LARGE_SUPPORT_CALLS: Cell<usize> = const { Cell::new(0) };
     static LARGE_REPLY: Cell<Result<bool, ()>> = const { Cell::new(Ok(true)) };
     static LARGE_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+pub fn request_process_large_fault_supported() -> Result<bool, ()> {
+    LARGE_SUPPORT_CALLS.set(LARGE_SUPPORT_CALLS.get() + 1);
+    LARGE_SUPPORT.get()
 }
 pub fn request_process_large_fault(pid: Word, page: Word, write: bool) -> Result<bool, ()> {
     assert!(STACK_QUIESCED.get());
@@ -2015,6 +2030,35 @@ pub fn request_process_large_fault(pid: Word, page: Word, write: bool) -> Result
     assert_eq!(write, EXPECT_WRITE.get());
     LARGE_CALLS.set(LARGE_CALLS.get() + 1);
     LARGE_REPLY.get()
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn activation_probes_once_and_commits_a_bounded_hint_in_the_new_layout() {
+    use large_fault::LARGE_PAGE as N;
+    for reply in [Err(()), Ok(false), Ok(true)] {
+        LARGE_SUPPORT.set(reply);
+        LARGE_SUPPORT_CALLS.set(0);
+        let mut r = Runtime::new();
+        assert!(r.add_anonymous_mapping(1, N, 4 * N, 0));
+        assert!(r.protect_mapping(1, 2 * N, 2 * N, 3));
+        let table = r.process.mappings;
+        for _ in 0..2 { assert_eq!(large_fault::supported(&r), reply == Ok(true)); }
+        assert_eq!(LARGE_SUPPORT_CALLS.get(), 1);
+        assert!(!r.shared);
+        assert!(!table.take_first_touch(2 * N, N));
+        if reply == Ok(true) {
+            large_fault::remember(&mut r, 1, 2 * N, 4 * N).unwrap();
+            assert!(r.shared);
+            assert!(!table.take_first_touch(N, N));
+            assert!(!table.take_first_touch(4 * N, N));
+            assert!(table.take_first_touch(2 * N, N));
+            assert!(!table.take_first_touch(2 * N, N));
+            assert!(r.protect_mapping(1, 3 * N, N, 0));
+            assert!(!table.take_first_touch(3 * N, N));
+        }
+    }
+    LARGE_SUPPORT.set(Ok(true));
 }
 
 #[test]

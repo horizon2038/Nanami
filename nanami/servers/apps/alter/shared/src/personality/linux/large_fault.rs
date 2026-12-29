@@ -4,6 +4,22 @@ use super::{guest_views, private_memory, Runtime, Word, EFAULT};
 
 pub(super) const LARGE_PAGE: Word = 2 << 20;
 
+pub(super) fn supported(runtime: &Runtime) -> bool {
+    runtime.large_fault_support.get().unwrap_or_else(|| {
+        let supported = nanami_runtime::request_process_large_fault_supported() == Ok(true);
+        runtime.large_fault_support.set(Some(supported));
+        supported
+    })
+}
+
+// A read-first fault may acquire shared zero aliases. Enable checked
+// write preparation for all VM peers before publishing the hint.
+pub(super) fn remember(runtime: &mut Runtime, pid: Word, base: Word, end: Word) -> Result<(), i32> {
+    private_memory::mark_shared(runtime, pid);
+    runtime.managed_process(pid).ok_or(super::ESRCH)?.mappings.remember_first_touch(base, end);
+    Ok(())
+}
+
 pub(super) fn fresh_page_supported(runtime: &Runtime) -> bool {
     runtime.fresh_page_support.get().unwrap_or_else(|| {
         let supported = nanami_runtime::request_process_fresh_anonymous_fault_supported() == Ok(true);

@@ -74,7 +74,7 @@ struct NetRuntime {
     tcp_index: TcpIndex,
     tcp_ack: tcp_ack::Pending,
     tcp_rx: TcpRxQueue,
-    udp_rx: UdpRxQueue,
+    udp_rx: udp_rx::Queue<'static>,
     icmp_rx: IcmpRxQueue,
     session: Session,
     tx: std::cell::UnsafeCell<[u8; 2048]>,
@@ -86,12 +86,14 @@ struct NetRuntime {
 struct BufferStorage(
     *mut [TcpRxBuffer; TCP_MAX_CONNECTIONS],
     *mut [tcp_tx::Segment; tcp_tx::CAPACITY],
+    *mut [udp_rx::Datagram; udp_rx::CAPACITY],
 );
 impl Drop for BufferStorage {
     fn drop(&mut self) {
         unsafe {
             drop(Box::from_raw(self.0));
             drop(Box::from_raw(self.1));
+            drop(Box::from_raw(self.2));
         }
     }
 }
@@ -99,15 +101,6 @@ impl Drop for BufferStorage {
 struct NetStats {
     tcp_rx: Word,
     tcp_tx: Word,
-}
-#[derive(Default)]
-struct UdpRxQueue {
-    entries: Vec<UdpRxEntry>,
-}
-struct UdpRxEntry {
-    used: bool,
-    pid: Word,
-    dst_port: u16,
 }
 #[derive(Default)]
 struct IcmpRxQueue {
@@ -205,16 +198,10 @@ fn readiness_is_owner_scoped_and_does_not_consume_tcp_data_or_accept() {
 #[test]
 fn readiness_filters_datagram_queues_by_owner_and_port_without_dequeuing() {
     let (_shm, mut runtime, _) = setup();
-    runtime.udp_rx.entries.push(UdpRxEntry {
-        used: true,
-        pid: 2,
-        dst_port: 53,
-    });
-    runtime.udp_rx.entries.push(UdpRxEntry {
-        used: true,
-        pid: 1,
-        dst_port: 54,
-    });
+    for (owner, port) in [(2, 53), (1, 54)] {
+        assert!(runtime.udp_rx.bind(owner, port));
+        assert!(runtime.udp_rx.push([1; 4], runtime.ip, 53, port, b"reply"));
+    }
     runtime.icmp_rx.entries.push(IcmpRxEntry {
         used: true,
         owner_id: 1,
@@ -233,6 +220,10 @@ fn readiness_filters_datagram_queues_by_owner_and_port_without_dequeuing() {
         .1
     };
     assert_eq!(
+        query(&runtime, net::NET_READINESS_UDP, 0),
+        net::NET_READY_WRITE
+    );
+    assert_eq!(
         query(&runtime, net::NET_READINESS_UDP, 53),
         net::NET_READY_WRITE
     );
@@ -248,7 +239,7 @@ fn readiness_filters_datagram_queues_by_owner_and_port_without_dequeuing() {
         query(&runtime, net::NET_READINESS_ICMP, 100),
         net::NET_READY_READ | net::NET_READY_WRITE
     );
-    assert_eq!(runtime.udp_rx.entries.len(), 2);
+    assert_eq!(runtime.udp_rx.count, 2);
     assert_eq!(runtime.icmp_rx.entries.len(), 1);
 }
 
@@ -263,6 +254,7 @@ fn setup() -> (Vec<u8>, NetRuntime, NetStats) {
         .collect();
     let buffers = Box::into_raw(buffers.try_into().ok().unwrap());
     let tx = Box::into_raw(tx.try_into().ok().unwrap());
+    let udp = Box::into_raw(udp::buffers());
     let runtime = NetRuntime {
         backend_tx: NoTx,
         backend_async: None,
@@ -274,7 +266,7 @@ fn setup() -> (Vec<u8>, NetRuntime, NetStats) {
         tcp_tx: RefCell::new(tcp_tx::Queue::new(unsafe { &mut *tx })),
         tcp_index: TcpIndex::EMPTY,
         tcp_ack: tcp_ack::Pending::new(false),
-        udp_rx: UdpRxQueue::default(),
+        udp_rx: udp_rx::Queue::new(unsafe { &mut *udp }),
         icmp_rx: IcmpRxQueue::default(),
         tcp_rx: TcpRxQueue::new(unsafe { &mut *buffers }),
         session: Session {
@@ -285,7 +277,7 @@ fn setup() -> (Vec<u8>, NetRuntime, NetStats) {
         tx: std::cell::UnsafeCell::new([0; 2048]),
         emitted: RefCell::default(),
         notifications: std::cell::Cell::new(0),
-        _storage: BufferStorage(buffers, tx),
+        _storage: BufferStorage(buffers, tx, udp),
     };
     (shm, runtime, NetStats::default())
 }

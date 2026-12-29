@@ -18,7 +18,10 @@ pub(crate) fn emit_udp_from_session(
     if payload_len == 0 {
         return Err(RequestError::InvalidArgument);
     }
-    if payload_offset + payload_len as Word > session.shm_size {
+    if payload_offset
+        .checked_add(payload_len as Word)
+        .is_none_or(|end| end > session.shm_size)
+    {
         return Err(RequestError::InvalidArgument);
     }
 
@@ -93,23 +96,9 @@ pub(crate) fn try_queue_udp(
     dst_port: u16,
     payload: &[u8],
 ) {
-    let Some(session) = session_for_udp_port(runtime, dst_port) else {
-        return;
-    };
-
-    let mut entry = UdpRxEntry::EMPTY;
-    entry.pid = session.caller_id;
-    entry.src_ip = src_ip;
-    entry.dst_ip = dst_ip;
-    entry.src_port = src_port;
-    entry.dst_port = dst_port;
-    entry.len = min(payload.len(), UDP_PAYLOAD_MAX);
-    let mut i = 0usize;
-    while i < entry.len {
-        entry.payload[i] = payload[i];
-        i += 1;
-    }
-    runtime.udp_rx.push(entry);
+    runtime
+        .udp_rx
+        .push(src_ip, dst_ip, src_port, dst_port, payload);
 }
 
 pub(crate) fn handle_udp_recv_request(
@@ -124,24 +113,20 @@ pub(crate) fn handle_udp_recv_request(
     let payload_offset = request.arg1;
     let max_len = request.arg2 as usize;
 
-    let requested_port = request.arg3 as u16;
-    let local_port = if requested_port == 0 {
-        session
-            .udp_ports
-            .iter()
-            .copied()
-            .find(|port| *port != 0)
-            .unwrap_or(0)
-    } else {
-        requested_port
+    let Ok(requested_port) = u16::try_from(request.arg3) else {
+        return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
     };
-    let Some(entry) = runtime.udp_rx.pop_for(session.caller_id, local_port) else {
+    let Some(entry) = runtime.udp_rx.pop_for(session.caller_id, requested_port) else {
         return (nanami_runtime::OS_RESPONSE_OK, 0, 0);
     };
 
-    let copy_len = min(entry.len, max_len);
-    if meta_offset + UDP_RX_META_LEN as Word > session.shm_size
-        || payload_offset + copy_len as Word > session.shm_size
+    let copy_len = min(entry.bytes().len(), max_len);
+    if meta_offset
+        .checked_add(UDP_RX_META_LEN as Word)
+        .is_none_or(|end| end > session.shm_size)
+        || payload_offset
+            .checked_add(copy_len as Word)
+            .is_none_or(|end| end > session.shm_size)
     {
         return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
     }
@@ -178,7 +163,7 @@ pub(crate) fn handle_udp_recv_request(
         );
         write_u16_be(core::slice::from_raw_parts_mut(meta.add(14), 2), 0);
 
-        ptr::copy_nonoverlapping(entry.payload.as_ptr(), payload, copy_len);
+        ptr::copy_nonoverlapping(entry.bytes().as_ptr(), payload, copy_len);
     }
 
     (nanami_runtime::OS_RESPONSE_OK, copy_len as Word, 0)

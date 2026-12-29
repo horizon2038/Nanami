@@ -15,6 +15,13 @@ IPv4 `sendmsg`/`recvmsg` use the ordinary socket transport with scatter/gather;
 `MSG_DONTWAIT` is respected by receive waits. Unsupported ancillary transmit
 messages and message flags fail explicitly.
 
+Each network client can bind up to 64 UDP ports. The service queues packets
+in arrival order per port. It reserves one packet per binding and shares
+another 128 slots for bursts. When those slots fill, a new datagram for
+a nonempty queue is dropped. Other ports can still receive their first
+reply. Unbinding discards unread packets, including on client exit.
+Reloading the IPv4 configuration drops queued data but keeps the bindings.
+
 Successful UDP and TCP port binds are silent by default. Build the network
 server with `NANAMI_NET_BIND_TRACE=1` to record them on the debug console.
 

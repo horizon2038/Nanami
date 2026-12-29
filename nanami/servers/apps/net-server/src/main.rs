@@ -66,6 +66,8 @@ mod tcp_wire;
 mod tcp_tx;
 #[path = "app/udp.rs"]
 mod udp;
+#[path = "app/udp_rx.rs"]
+mod udp_rx;
 #[path = "app/util.rs"]
 mod util;
 
@@ -116,7 +118,8 @@ static mut TCP_RX_BUFFERS: [TcpRxBuffer; TCP_MAX_CONNECTIONS] =
     [const { TcpRxBuffer::EMPTY }; TCP_MAX_CONNECTIONS];
 static mut TCP_TX_BUFFERS: [tcp_tx::Segment; tcp_tx::CAPACITY] =
     [const { tcp_tx::Segment::EMPTY }; tcp_tx::CAPACITY];
-const UDP_RX_QUEUE_CAP: usize = 8;
+static mut UDP_RX_BUFFERS: [udp_rx::Datagram; udp_rx::CAPACITY] =
+    [const { udp_rx::Datagram::EMPTY }; udp_rx::CAPACITY];
 const ICMP_PAYLOAD_MAX: usize = 1480;
 const ICMP_RX_META_LEN: usize = 8;
 const ICMP_RX_QUEUE_CAP: usize = 8;
@@ -162,7 +165,6 @@ struct ClientSession {
     caller_id: Word,
     shm_local: Word,
     shm_size: Word,
-    udp_ports: [u16; CLIENT_BIND_MAX],
     tcp_ports: [u16; CLIENT_BIND_MAX],
     icmp_identifiers: [u16; CLIENT_BIND_MAX],
     raw_rx_enabled: bool,
@@ -175,7 +177,6 @@ impl ClientSession {
         caller_id: 0,
         shm_local: 0,
         shm_size: 0,
-        udp_ports: [0; CLIENT_BIND_MAX],
         tcp_ports: [0; CLIENT_BIND_MAX],
         icmp_identifiers: [0; CLIENT_BIND_MAX],
         raw_rx_enabled: false,
@@ -267,96 +268,6 @@ impl IcmpRxQueue {
             self.head = (self.head + 1) % self.entries.len();
             self.count -= 1;
             if entry.used && entry.owner_id != owner_id {
-                self.push(entry);
-            }
-            checked += 1;
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct UdpRxEntry {
-    used: bool,
-    pid: Word,
-    src_ip: [u8; 4],
-    dst_ip: [u8; 4],
-    src_port: u16,
-    dst_port: u16,
-    len: usize,
-    payload: [u8; UDP_PAYLOAD_MAX],
-}
-
-impl UdpRxEntry {
-    const EMPTY: Self = Self {
-        used: false,
-        pid: 0,
-        src_ip: [0; 4],
-        dst_ip: [0; 4],
-        src_port: 0,
-        dst_port: 0,
-        len: 0,
-        payload: [0; UDP_PAYLOAD_MAX],
-    };
-}
-
-#[derive(Clone, Copy)]
-struct UdpRxQueue {
-    entries: [UdpRxEntry; UDP_RX_QUEUE_CAP],
-    head: usize,
-    tail: usize,
-    count: usize,
-}
-
-impl UdpRxQueue {
-    const fn new() -> Self {
-        Self {
-            entries: [UdpRxEntry::EMPTY; UDP_RX_QUEUE_CAP],
-            head: 0,
-            tail: 0,
-            count: 0,
-        }
-    }
-
-    fn push(&mut self, mut entry: UdpRxEntry) {
-        if self.count == self.entries.len() {
-            self.entries[self.head] = UdpRxEntry::EMPTY;
-            self.head = (self.head + 1) % self.entries.len();
-            self.count -= 1;
-        }
-        entry.used = true;
-        self.entries[self.tail] = entry;
-        self.tail = (self.tail + 1) % self.entries.len();
-        self.count += 1;
-    }
-
-    fn pop_for(&mut self, pid: Word, port: u16) -> Option<UdpRxEntry> {
-        let pending = self.count;
-        let mut checked = 0usize;
-        while checked < pending {
-            let entry = self.entries[self.head];
-            self.entries[self.head] = UdpRxEntry::EMPTY;
-            self.head = (self.head + 1) % self.entries.len();
-            self.count -= 1;
-            if entry.used && entry.pid == pid && entry.dst_port == port {
-                return Some(entry);
-            }
-            if entry.used {
-                self.push(entry);
-            }
-            checked += 1;
-        }
-        None
-    }
-
-    fn remove_owner(&mut self, pid: Word) {
-        let pending = self.count;
-        let mut checked = 0usize;
-        while checked < pending {
-            let entry = self.entries[self.head];
-            self.entries[self.head] = UdpRxEntry::EMPTY;
-            self.head = (self.head + 1) % self.entries.len();
-            self.count -= 1;
-            if entry.used && entry.pid != pid {
                 self.push(entry);
             }
             checked += 1;
@@ -477,7 +388,7 @@ struct NetRuntime {
     tcp_ack: tcp_ack::Pending,
     sessions: [ClientSession; CLIENT_SESSION_MAX],
     channels: [tcp_channel::State; CLIENT_SESSION_MAX],
-    udp_rx: UdpRxQueue,
+    udp_rx: udp_rx::Queue<'static>,
     icmp_rx: IcmpRxQueue,
     tcp_rx: TcpRxQueue,
     raw_rx: RawRxQueue,
@@ -506,14 +417,6 @@ fn session_index(runtime: &NetRuntime, caller_id: Word) -> Option<usize> {
 
 fn session_for(runtime: &NetRuntime, caller_id: Word) -> Option<ClientSession> {
     session_index(runtime, caller_id).map(|index| runtime.sessions[index])
-}
-
-fn session_for_udp_port(runtime: &NetRuntime, port: u16) -> Option<ClientSession> {
-    runtime
-        .sessions
-        .iter()
-        .copied()
-        .find(|session| session.active && session.udp_ports.contains(&port))
 }
 
 fn session_for_tcp_port(runtime: &NetRuntime, port: u16) -> Option<ClientSession> {
@@ -1049,12 +952,16 @@ fn handle_network_request(
                         let Some(index) = index else {
                             return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
                         };
+                        // Reattaching resets the session's bindings as well as
+                        // its transfer window. Never inherit queued datagrams.
+                        if runtime.sessions[index].active {
+                            runtime.udp_rx.remove_owner(request.identifier);
+                        }
                         runtime.sessions[index] = ClientSession {
                             active: true,
                             caller_id: request.identifier,
                             shm_local: local,
                             shm_size: size,
-                            udp_ports: [0; CLIENT_BIND_MAX],
                             tcp_ports: [0; CLIENT_BIND_MAX],
                             icmp_identifiers: [0; CLIENT_BIND_MAX],
                             raw_rx_enabled: false,
@@ -1097,19 +1004,14 @@ fn handle_network_request(
                 }
             }
             nanami_client::net::NET_SERVICE_CONTROL_UDP_BIND => {
-                let Some(index) = session_index(runtime, request.identifier) else {
+                if session_index(runtime, request.identifier).is_none() {
                     return (nanami_runtime::OS_RESPONSE_PERMISSION_DENIED, 0, 0);
-                };
+                }
                 let port = request.arg1 as u16;
                 if port == 0 {
                     return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
                 }
-                if runtime.sessions.iter().enumerate().any(|(other, session)| {
-                    other != index && session.active && session.udp_ports.contains(&port)
-                }) {
-                    return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
-                }
-                if !bind_port(&mut runtime.sessions[index].udp_ports, port) {
+                if !runtime.udp_rx.bind(request.identifier, port) {
                     return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
                 }
                 if option_env!("NANAMI_NET_BIND_TRACE") == Some("1") {
@@ -1139,11 +1041,10 @@ fn handle_network_request(
                 (nanami_runtime::OS_RESPONSE_OK, port as Word, 0)
             }
             nanami_client::net::NET_SERVICE_CONTROL_UDP_UNBIND => {
-                let Some(index) = session_index(runtime, request.identifier) else {
+                if session_index(runtime, request.identifier).is_none() {
                     return (nanami_runtime::OS_RESPONSE_PERMISSION_DENIED, 0, 0);
-                };
-                let removed =
-                    unbind_port(&mut runtime.sessions[index].udp_ports, request.arg1 as u16);
+                }
+                let removed = runtime.udp_rx.unbind(request.identifier, request.arg1 as u16);
                 (nanami_runtime::OS_RESPONSE_OK, removed as Word, 0)
             }
             nanami_client::net::NET_SERVICE_CONTROL_TCP_UNBIND => {
@@ -1183,7 +1084,7 @@ fn handle_network_request(
             }
         }
         nanami_client::net::NET_SERVICE_REQUEST_UDP_RECV => {
-            if runtime.udp_rx.count == 0 {
+            if !runtime.udp_rx.readable(request.identifier, request.arg3) {
                 let _ = pump_backend(runtime, stats);
             }
             let rsp = handle_udp_recv_request(runtime, request);
@@ -1442,7 +1343,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         tcp_ack: tcp_ack::Pending::new(timer_port.is_some()),
         sessions: [ClientSession::EMPTY; CLIENT_SESSION_MAX],
         channels: [const { tcp_channel::State::EMPTY }; CLIENT_SESSION_MAX],
-        udp_rx: UdpRxQueue::new(),
+        udp_rx: udp_rx::Queue::new(unsafe { &mut *core::ptr::addr_of_mut!(UDP_RX_BUFFERS) }),
         icmp_rx: IcmpRxQueue::new(),
         tcp_rx: TcpRxQueue::new(unsafe { &mut *core::ptr::addr_of_mut!(TCP_RX_BUFFERS) }),
         raw_rx: RawRxQueue::new(),

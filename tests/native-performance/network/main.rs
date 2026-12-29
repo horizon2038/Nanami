@@ -339,5 +339,10 @@ mod backend_connect;
 mod http;
 mod neighbors;
 mod tcp;
+const CLIENT_SESSION_MAX: usize = 4;
+const UDP_PAYLOAD_MAX: usize = 1472;
+#[path = "../../../nanami/servers/apps/net-server/src/app/udp_rx.rs"]
+mod udp_rx;
+mod udp;
 mod virtio;
 mod virtio_tx;

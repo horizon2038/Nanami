@@ -118,7 +118,14 @@ macro_rules! queue {
         }
     };
 }
-queue!(UdpRxQueue);
+struct UdpRxQueue {
+    pending: bool,
+}
+impl UdpRxQueue {
+    fn clear_pending(&mut self) {
+        self.pending = false;
+    }
+}
 queue!(IcmpRxQueue);
 queue!(RawRxQueue);
 const TCP_MAX_CONNECTIONS: usize = 4;
@@ -190,7 +197,7 @@ fn setup() -> NetRuntime {
         gateway_ip: [10, 1, 0, 1],
         dns_ip: [10, 1, 0, 1],
         arp: ArpCache(true),
-        udp_rx: UdpRxQueue,
+        udp_rx: UdpRxQueue { pending: true },
         icmp_rx: IcmpRxQueue,
         raw_rx: RawRxQueue,
         dns_waiting: true,
@@ -260,12 +267,14 @@ fn invalid_reload_preserves_active_state_and_valid_reload_resets_flows() {
     );
     assert_eq!(r.ip, active);
     assert_eq!(r.arp, ArpCache(true));
+    assert!(r.udp_rx.pending);
     IO.with(|io| assert_eq!(io.borrow().resets, 0));
     assert_eq!(save(&mut r, settings(), 1).0, 0);
     configuration::reload(&mut r).unwrap();
     assert_eq!(r.ip, settings().address);
     assert_eq!(r.configuration.state, IPV4_STATE_READY);
     assert_eq!(r.arp, ArpCache::EMPTY);
+    assert!(!r.udp_rx.pending);
     assert!(!r.dns_waiting && !r.dns_answer_valid);
     IO.with(|io| assert_eq!(io.borrow().resets, TCP_MAX_CONNECTIONS));
     // Saving an incomplete draft must not leak it into late-carrier recovery.

@@ -103,7 +103,7 @@ pub fn apply(runtime: &mut NetRuntime, settings: Ipv4Settings) {
     }
     super::tcp_channel::configuration_changed(runtime);
     runtime.arp = ArpCache::EMPTY;
-    runtime.udp_rx = UdpRxQueue::new();
+    runtime.udp_rx.clear_pending();
     runtime.icmp_rx = IcmpRxQueue::new();
     runtime.raw_rx = RawRxQueue::new();
     runtime.dns_waiting = false;

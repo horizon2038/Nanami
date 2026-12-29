@@ -12,11 +12,8 @@ pub(super) fn handle_readiness_request(
     let id = request.arg1;
     let ready = match request.arg0 {
         NET_READINESS_UDP => {
-            let readable = runtime
-                .udp_rx
-                .entries
-                .iter()
-                .any(|entry| entry.used && entry.pid == owner && entry.dst_port as Word == id);
+            // Polling an unbound socket must not select a different socket.
+            let readable = id != 0 && runtime.udp_rx.readable(owner, id);
             NET_READY_WRITE | if readable { NET_READY_READ } else { 0 }
         }
         NET_READINESS_ICMP => {

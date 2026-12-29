@@ -9,6 +9,7 @@ const UTD_IMAGE: &[u8] = include_bytes!(env!("NANAMI_UTD_IMAGE"));
 #[cfg(all(target_arch = "x86_64", not(feature = "embedded-receiver")))]
 const UTD_IMAGE: &[u8] = &[];
 mod context_api;
+mod notifications;
 
 use nanami_runtime::ipc::{ServiceEvent, ServiceRequest};
 use nanami_runtime::{RequestError, Word};
@@ -110,12 +111,14 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
     runtime.internal_shm_size = scratch_bytes;
     runtime.client_shm = scratch;
     runtime.client_shm_size = scratch_bytes;
+    let mut notifications = notifications::Notifications::default();
     let mut pending = ReplyAction::DropReply;
     #[cfg(feature = "syscall-scope")]
     let mut previous_event = common::scope_events::Endpoint::EMPTY;
 
     loop {
         runtime.finish_task_changes();
+        notifications.before_receive(notification);
         #[cfg(feature = "syscall-scope")]
         let receive_scope = common::scope_events::sample(&mut runtime);
         #[cfg(feature = "syscall-scope")]
@@ -188,6 +191,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
                 reply
             }
             ServiceEvent::Notification { identifier, .. } => {
+                notifications.delivered();
                 if identifier & nanami_client::timer::TIMER_NOTIFICATION_IDENTIFIER_BIT != 0 {
                     linux::handle_timer_notification(&mut runtime, identifier);
                 }

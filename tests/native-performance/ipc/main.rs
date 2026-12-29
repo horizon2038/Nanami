@@ -46,6 +46,7 @@ mod service;
 mod types;
 
 pub mod ipc {
+    pub use crate::ports::{notification_poll, preserve_interrupted_notification};
     pub use crate::service::{service_receive_event, service_reply, service_reply_receive_event};
     pub use crate::types::ServiceEvent;
 }
@@ -53,6 +54,9 @@ pub mod ipc {
 mod init_trace;
 #[path = "../../../nanami/servers/core-services/timer-server/src/reply.rs"]
 mod timer_reply;
+
+#[path = "../../../nanami/servers/apps/alter/linux/src/notifications.rs"]
+mod notifications;
 
 mod tests;
 mod timer_reply_tests;

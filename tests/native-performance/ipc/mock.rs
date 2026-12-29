@@ -18,6 +18,8 @@ pub struct Fake {
     pub reply_error: Option<CapabilityError>,
     pub receive_error: Option<CapabilityError>,
     pub notification: Word,
+    pub polls: Vec<Word>,
+    pub poll_error: Option<CapabilityError>,
     pub logs: Vec<String>,
 }
 thread_local! { pub static FAKE: RefCell<Fake> = RefCell::new(Fake::default()); }
@@ -161,8 +163,15 @@ pub mod arch {
         pub fn notify(_: Word) -> Result<(), CapabilityError> {
             Ok(())
         }
-        pub fn poll(_: Word) -> Result<Word, CapabilityError> {
-            Ok(FAKE.with(|fake| std::mem::take(&mut fake.borrow_mut().notification)))
+        pub fn poll(desc: Word) -> Result<Word, CapabilityError> {
+            FAKE.with(|fake| {
+                let mut fake = fake.borrow_mut();
+                fake.polls.push(desc);
+                if let Some(error) = fake.poll_error.take() {
+                    return Err(error);
+                }
+                Ok(std::mem::take(&mut fake.notification))
+            })
         }
         pub fn wait(desc: Word) -> Result<Word, CapabilityError> {
             poll(desc)

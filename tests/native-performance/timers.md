@@ -68,6 +68,14 @@ rearms the remaining waits. An earlier deadline still replaces the
 alarm immediately, and removing the last deadline cancels it. This
 also applies when another thread interrupts a timed poll.
 
+A sender already waiting for Alter/Linux takes precedence over a bound
+timer notification in A9N's receive path. After 32 consecutive faults or
+requests, Alter/Linux checks the notification port once before receiving
+again. A saved badge follows the normal event path after the outstanding
+reply. An ordinary notification starts a fresh batch. This bounds the
+number of dispatches between checks during a syscall burst. A single
+slow dispatch can still delay delivery.
+
 Alter/Linux samples the clock for `clock_gettime` and uses absolute deadlines for
 `nanosleep`. Reading the clock alone no longer starts a permanent 10 ms interval.
 Framebuffer presentation retains its 60 Hz phase, independent of clock queries.
@@ -84,7 +92,7 @@ USB maintenance) and the kernel's own scheduling timer still exist.
 
 ```sh
 cargo test --manifest-path tests/native-performance/Cargo.toml \
-  --test timers --test hpet --test linux-clocks -- --test-threads=1
+  --test timers --test hpet --test linux-clocks --test ipc-notifications -- --test-threads=1
 ```
 
 The tests include the production heap, timer dispatch, HPET backend with mock

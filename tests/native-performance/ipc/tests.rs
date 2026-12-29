@@ -260,3 +260,68 @@ fn receive_error_after_standalone_reply_does_not_replay_the_reply() {
         assert_eq!(fake.replies, [vec![0, 42, 99]]);
     });
 }
+
+#[test]
+fn linux_busy_fault_stream_delivers_the_badge_before_the_next_sender() {
+    let _guard = setup();
+    let mut budget = notifications::Notifications::default();
+    let regs = [19; HARDWARE_CONTEXT_WORDS];
+    let batch = notifications::BATCH as Word;
+    FAKE.with(|fake| fake.borrow_mut().notification = 5);
+    for pid in 1..=batch + 1 {
+        incoming(MessageInfo::new(false, 8, 0, a9n_types::MessageSource::Fault), pid);
+    }
+    for pid in 1..=batch {
+        budget.before_receive(BOUND);
+        let event = if pid == 1 {
+            service_receive_event(SERVICE)
+        } else {
+            service_fault_continue_receive_event(SERVICE, &regs)
+        };
+        assert!(matches!(event.unwrap(), ServiceEvent::Fault { identifier, .. } if identifier == pid));
+    }
+    budget.before_receive(BOUND);
+    assert_notification(service_fault_continue_receive_event(SERVICE, &regs).unwrap(), 5);
+    budget.delivered();
+    FAKE.with(|fake| {
+        let fake = fake.borrow();
+        assert_eq!(fake.polls, [BOUND]);
+        assert_eq!(fake.replies.len(), batch);
+        assert!(fake.replies.iter().all(|reply| reply == &regs));
+        assert_eq!(fake.operations.last(), Some(&"reply"));
+    });
+    budget.before_receive(BOUND);
+    assert!(matches!(service_receive_event(SERVICE).unwrap(),
+        ServiceEvent::Fault { identifier, .. } if identifier == batch + 1));
+}
+
+#[test]
+fn linux_ordinary_badges_restart_the_budget_and_empty_polls_keep_reply_receive() {
+    let _guard = setup();
+    let mut budget = notifications::Notifications::default();
+    for _ in 0..3 {
+        for _ in 0..notifications::BATCH {
+            budget.before_receive(BOUND);
+        }
+        budget.delivered();
+    }
+    FAKE.with(|fake| assert!(fake.borrow().polls.is_empty()));
+    for _ in 0..notifications::BATCH {
+        budget.before_receive(BOUND);
+    }
+    for error in [Some(CapabilityError::Other), None] {
+        FAKE.with(|fake| fake.borrow_mut().poll_error = error);
+        budget.before_receive(BOUND);
+        incoming(MessageInfo::normal(true, 0, 0), 17);
+        assert!(matches!(service_reply_receive_event(SERVICE, 0, 1, 2).unwrap(),
+            ServiceEvent::Request(ServiceRequest { identifier: 17, .. })));
+        for _ in 1..notifications::BATCH {
+            budget.before_receive(BOUND);
+        }
+    }
+    FAKE.with(|fake| {
+        let fake = fake.borrow();
+        assert_eq!(fake.polls, [BOUND; 2]);
+        assert_eq!(fake.operations, ["reply_receive", "receive part"].repeat(2));
+    });
+}

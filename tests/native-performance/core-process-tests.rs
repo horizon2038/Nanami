@@ -497,6 +497,7 @@ fn fork_snapshot_keeps_exact_sparse_keys_and_the_newest_owner_after_hint_failure
     let end = base + 0x5000;
     let expected = m.private_page_references(1, base, end);
     let bytes = size_of::<ForkOwner>();
+    assert_eq!(bytes, 3 * size_of::<usize>());
     assert!(bytes < size_of::<ProcessPhysicalAllocation>());
     let mut candidates = vec![(base, 5), (base + 1, 1)];
     candidates.extend((1..=40).filter(|&i| i != 5).map(|i| (base + i * 4096, 5)));
@@ -505,7 +506,7 @@ fn fork_snapshot_keeps_exact_sparse_keys_and_the_newest_owner_after_hint_failure
     assert_eq!(COUNT_LAYOUT.with(|count| count.take()), Some((41 * bytes, 1)));
     assert_eq!(compact.len(), candidates.len());
     assert!(compact.iter().enumerate().all(|(i, slot)| {
-        slot.allocation(&candidates).is_none_or(|_| slot.index == i)
+        slot.allocation(&candidates).is_none_or(|_| slot.index() == i)
     }));
     assert!(compact.iter().filter_map(|slot| slot.allocation(&candidates))
         .eq(expected.iter().map(|row| row.allocation)));
@@ -524,6 +525,29 @@ fn fork_snapshot_keeps_exact_sparse_keys_and_the_newest_owner_after_hint_failure
     assert!(subset.iter().filter_map(|slot| slot.allocation(&keys))
         .eq([expected[0].allocation, expected[3].allocation]));
     assert!(m.fork_owners(1, &[]).is_empty());
+}
+
+#[test]
+fn fork_snapshot_preserves_frame_cap_ownership_and_full_slot_numbers_across_holes() {
+    use nanami_core::process::ForkOwner;
+    let mut m = manager();
+    install(&mut m, 1, 200);
+    let keys = [(4096, 5), (8192, 3), (12288, 1), (16384, 3)];
+    m.register_pool_alias(1, 4096, 0, 300).unwrap();
+    m.register_physical_allocation(1, 4096, usize::MAX - 1, 80001, 1).unwrap();
+    m.register_physical_allocation(1, 12288, 5, 80002, 1).unwrap();
+    m.register_pool_alias(1, 12288, usize::MAX - 2, 301).unwrap();
+    m.register_physical_allocation(1, 16384, 0, 80003, 1).unwrap();
+    for sparse in [false, true] {
+        if sparse { FAIL_LOOKUP_BYTES.with(|f| f.set(keys.len() * size_of::<ForkOwner>())); }
+        let owners = m.fork_owners(1, &keys);
+        assert_eq!(FAIL_LOOKUP_BYTES.with(|f| f.replace(0)), 0);
+        assert_eq!(owners.len(), if sparse { 3 } else { 4 });
+        let rows = owners.iter().filter_map(|owner| owner.allocation(&keys))
+            .map(|a| (a.base_va, a.start_slot, a.base_page, a.owns_frame_cap));
+        assert!(rows.eq([(4096, usize::MAX - 1, 80001, true),
+            (12288, usize::MAX - 2, 301, false), (16384, 0, 80003, true)]));
+    }
 }
 
 #[test]

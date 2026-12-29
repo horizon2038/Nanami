@@ -138,7 +138,7 @@ impl Alpha {
         let reserved = self.processes.single_page_reservations(source);
         references.retain(|owner| {
             let Some(allocation) = owner.allocation(candidates) else { return false; };
-            let (va, permissions) = candidates[owner.index];
+            let (va, permissions) = candidates[owner.index()];
             if !can_share(va, permissions) { return false; }
             let expected = if allocation.owns_frame_cap {
                 Some(process_frame_descriptor(source_memory.root_node, allocation.start_slot))
@@ -167,13 +167,13 @@ impl Alpha {
                 continue;
             }
             let share = references.get(shared_cursor)
-                .is_some_and(|reference| share_start + reference.index == begin);
+                .is_some_and(|reference| share_start + reference.index() == begin);
             let mut end = begin + 1;
             while end < pages.len()
                 && devices.get(device_cursor).is_none_or(|(va, _)| *va != pages[end].0)
                 && pages[end - 1].0.checked_add(PAGE_SIZE) == Some(pages[end].0)
                 && references.get(shared_cursor + if share { end - begin } else { 0 })
-                    .is_some_and(|reference| share_start + reference.index == end) == share
+                    .is_some_and(|reference| share_start + reference.index() == end) == share
                 && (share || pages[end].1 == pages[begin].1)
             {
                 end += 1;
@@ -303,14 +303,14 @@ impl Alpha {
         let vm = self.processes.vm_space(pid).ok_or(CapabilityError::Fatal)?;
         let limit = (FRAME_WORD_BYTES - base % FRAME_WORD_BYTES) / PAGE_SIZE;
         let len = pages.iter().zip(aliases).take(limit).enumerate().take_while(|&(i, (&(va, p), a))| {
-            p == rights && a.owns_frame_cap == first.owns_frame_cap
-                && (if a.owns_frame_cap { a.start_slot == first.start_slot + i }
+            p == rights && a.owns_frame_cap() == first.owns_frame_cap()
+                && (if a.owns_frame_cap() { a.start_slot == first.start_slot + i }
                     else { a.base_page == first.base_page + i })
                 && !vm.mapping_deferred(va) && !vm.private_page_cow_write(va)
                 && !vm.mapping_is_uncertain(va)
         }).count();
         let Some((node, slot, count)) = map_prefix(base, len, |n| {
-            if first.owns_frame_cap {
+            if first.owns_frame_cap() {
                 let slot = first.start_slot % PROCESS_FRAME_CHUNK_PAGES;
                 (slot + n <= PROCESS_FRAME_CHUNK_PAGES).then(|| (process_frame_chunk_descriptor(
                     context.root_node, first.start_slot / PROCESS_FRAME_CHUNK_PAGES), slot))

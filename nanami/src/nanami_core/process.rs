@@ -244,28 +244,36 @@ pub struct ProcessPhysicalAllocation {
 /// to fall back to collecting a sparse list. No page count or VA copy.
 #[derive(Clone, Copy)]
 pub(crate) struct ForkOwner {
-    pub index: usize,
+    // Index in a slice of word pairs. Even the largest valid slice leaves
+    // room for the capability flag here. Keep both slot and PFN full width.
+    index_and_cap: usize,
     pub start_slot: usize,
     pub base_page: usize,
-    pub owns_frame_cap: bool,
 }
 
 impl ForkOwner {
-    // No slice can have an element at this index. Leave unmatched slots
-    // in place until the caller filters them along with ineligible pages.
-    const EMPTY: Self = Self {
-        index: usize::MAX, start_slot: 0, base_page: 0, owns_frame_cap: false,
-    };
+    // The decoded index cannot occur in the candidate slice.
+    const EMPTY: Self = Self { index_and_cap: usize::MAX, start_slot: 0, base_page: 0 };
 
     fn new(index: usize, row: ProcessPhysicalAllocation) -> Self {
-        Self { index, start_slot: row.start_slot, base_page: row.base_page,
-            owns_frame_cap: row.owns_frame_cap }
+        debug_assert!(index < isize::MAX as usize);
+        Self {
+            index_and_cap: (index << 1) | usize::from(row.owns_frame_cap),
+            start_slot: row.start_slot,
+            base_page: row.base_page,
+        }
     }
+
+    fn is_empty(&self) -> bool { self.index_and_cap == Self::EMPTY.index_and_cap }
+
+    pub fn index(&self) -> usize { self.index_and_cap >> 1 }
+
+    pub fn owns_frame_cap(&self) -> bool { self.index_and_cap & 1 != 0 }
 
     pub fn allocation(&self, candidates: &[(usize, usize)]) -> Option<ProcessPhysicalAllocation> {
         Some(ProcessPhysicalAllocation {
-            base_va: candidates.get(self.index)?.0, page_count: 1, base_page: self.base_page,
-            start_slot: self.start_slot, owns_frame_cap: self.owns_frame_cap,
+            base_va: candidates.get(self.index())?.0, page_count: 1, base_page: self.base_page,
+            start_slot: self.start_slot, owns_frame_cap: self.owns_frame_cap(),
         })
     }
 }
@@ -1282,7 +1290,7 @@ impl ProcessManager {
                 let i = candidates.binary_search_by_key(&row.base_va, |page| page.0).ok()?;
                 Some(ForkOwner::new(i, row))
             });
-            return physical_allocations::page_snapshot(matches, 0, |owner| owner.index);
+            return physical_allocations::page_snapshot(matches, 0, ForkOwner::index);
         }
         slots.resize(candidates.len(), ForkOwner::EMPTY);
         let mut next = candidates.len();
@@ -1298,7 +1306,7 @@ impl ProcessManager {
             };
             next = index;
             // Never let an older record supersede the first exact match.
-            if slots[index].index == usize::MAX {
+            if slots[index].is_empty() {
                 slots[index] = ForkOwner::new(index, row);
             }
         }

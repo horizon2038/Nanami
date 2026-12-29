@@ -1276,11 +1276,13 @@ The x86_64 Linux fork path additionally opts into private-page sharing.
 Alpha aliases only tracked, owned backing; eligible writable runs use COW,
 while the stack, hot allocator prefix and PROT_NONE pages retain eager copies.
 Alpha keeps the backed addresses and their permissions in order. On x86_64
-each owner slot in the candidate span uses 32 bytes. It identifies one
-page by its index in this fork's snapshot. Alpha keeps the newest exact
-match and removes holes and ineligible owners in one pass, checking the
-Frame, reference count and reservations against the source VM. A failed
-capacity hint falls back to a sparse list with the same selection rules.
+each owner slot in the candidate span uses 24 bytes. It packs the frame
+capability ownership flag with the index into the snapshot of address
+and permission pairs. Both the slot and physical page number keep their
+full width. Alpha keeps the newest exact match and removes holes and
+ineligible owners in one pass, checking each Frame, reference count
+and reservation against the source VM. A failed capacity hint falls
+back to a sparse list with the same selection rules.
 Detaching a page still uses a 56-byte reference with the owner and slot
 index.
 

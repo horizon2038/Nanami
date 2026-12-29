@@ -6883,8 +6883,7 @@ fn untimed_futex_registration_and_noop_or_untimed_wake_preserve_other_deadlines(
     assert_eq!(r.clock_deadline, Some(250));
 }
 
-#[test]
-fn unrelated_untimed_futex_wakes_skip_task_lookups_but_drain_stopped_results() {
+fn futex_waiters_for_wake(deadline: impl Fn(Word) -> Option<Word>) -> Runtime {
     let mut r = runtime();
     let wait = LinuxSyscallContext { number: SYS_FUTEX, args: [0; 6] };
     r.managed = (1..=65).map(|pid| Process {
@@ -6896,9 +6895,15 @@ fn unrelated_untimed_futex_wakes_skip_task_lookups_but_drain_stopped_results() {
             key: task_sync::FutexKey {
                 queue: task_sync::WaitQueue::Address, scope: 1, address: pid * 4096, domain: task_sync::FutexDomain::Private,
             },
-            bitset: 1, timeout_errno: ETIMEDOUT, deadline: None, result: None,
+            bitset: 1, timeout_errno: ETIMEDOUT, deadline: deadline(pid), result: None,
         });
     }
+    r
+}
+
+#[test]
+fn unrelated_untimed_futex_wakes_skip_task_lookups_but_drain_stopped_results() {
+    let mut r = futex_waiters_for_wake(|_| None);
     let wake = LinuxSyscallContext { number: SYS_FUTEX, args: [4096, 10 | 128, 1, 0, 0, 2] };
     FUTEX_DEADLINE_PROCESS_LOOKUPS.with(|count| count.set(0));
     assert_eq!(futex::dispatch(&mut r, 65, wake), EmulationAction::Return(0));
@@ -6935,6 +6940,28 @@ fn unrelated_untimed_futex_wakes_skip_task_lookups_but_drain_stopped_results() {
     assert_eq!(r.tasks.waiters().count(), 59);
     RETURNS.with(|returns| assert_eq!(&returns.borrow()[3..], &[(103, -(ETIMEDOUT as isize)), (163, 0)]));
     assert_eq!(r.arms, [None]);
+}
+
+#[test]
+fn unrelated_futex_wakes_skip_waiters_covered_by_an_earlier_alarm() {
+    let mut r = futex_waiters_for_wake(|pid| Some(200 + pid));
+    r.clock_deadline = Some(101);
+    // The intervening alarm covers both earlier and later queue slots.
+    for (address, result) in [(0, 0), (4096, 1), (64 * 4096, 1)] {
+        let wake = LinuxSyscallContext { number: SYS_FUTEX, args: [address, 129, 1, 0, 0, 0] };
+        FUTEX_DEADLINE_PROCESS_LOOKUPS.with(|count| count.set(0));
+        assert_eq!(futex::dispatch(&mut r, 65, wake), EmulationAction::Return(result));
+        let lookups = FUTEX_DEADLINE_PROCESS_LOOKUPS.with(|count| count.get());
+        assert!(lookups <= 5, "{lookups} lookups for a targeted wake");
+    }
+    assert!(r.arms.is_empty());
+    // A full pass must still clean up stale waiters and deliver timeouts.
+    r.managed[1].signal_waiting = false;
+    r.monotonic_ticks = 203;
+    futex::pump(&mut r);
+    assert!(r.tasks.get(2).unwrap().wait.is_none());
+    assert_eq!(futex::next_deadline(&r), Some(204));
+    RETURNS.with(|returns| assert_eq!(*returns.borrow(), [(101, 0), (164, 0), (103, -(ETIMEDOUT as isize))]));
 }
 
 #[test]

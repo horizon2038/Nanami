@@ -172,6 +172,13 @@ pub(super) fn pump(runtime: &mut Runtime) {
     pump_from(runtime, 0, None, true);
 }
 
+// A targeted wake only needs pending completions and waits which
+// could be due or change the active alarm. Leave covered stale rows
+// for the next full sweep, replacement at park, or task removal.
+fn needs_completion_check(runtime: &Runtime, wait: &FutexWait) -> bool {
+    wait.result.is_some() || poll_wait::can_change_alarm(runtime, wait.deadline)
+}
+
 /// Report when removing a wait could change the active alarm, including
 /// a timeout unrelated to the address that triggered this pass.
 fn pump_from(
@@ -182,10 +189,8 @@ fn pump_from(
     // This walk only updates existing Task.wait fields. No helper inserts or
     // removes task rows, so slot order stays stable without a snapshot Vec.
     while let Some((pid, wait)) = runtime.tasks.next_waiter(&mut cursor) {
-        // A targeted wake has marked every selected row. Unmarked
-        // untimed waits cannot complete here. Leave stale ones for the
-        // regular sweep, replacement at park, or task removal.
-        if !sweep && wait.result.is_none() && wait.deadline.is_none() {
+        // A targeted wake has marked every selected row.
+        if !sweep && !needs_completion_check(runtime, &wait) {
             continue;
         }
         if !waiting(runtime, pid) {
@@ -249,10 +254,8 @@ fn wake_matching(
     while woken < count {
         let Some((pid, wait)) = runtime.tasks.next_waiter(&mut cursor) else { break; };
         let matched = wait.result.is_none() && matches(&wait);
-        // Skip a prefix of unrelated untimed sleepers in the completion
-        // pass. An interrupted wait fails waiting() and is replaced when
-        // the task parks again, or cleared on task removal.
-        if !matched && wait.result.is_none() && wait.deadline.is_none() { continue; }
+        // Skip the same unrelated prefix in the completion pass.
+        if !matched && !needs_completion_check(runtime, &wait) { continue; }
         first.get_or_insert(cursor - 1);
         if !matched || !waiting(runtime, pid) { continue; }
         // Mark every selected result before pumping completions, as before.

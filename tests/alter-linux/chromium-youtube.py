@@ -155,13 +155,27 @@ if (!hd()) {
 // or return to the normal layout during warmup. Space out button presses.
 if (!full()) {
     const now = performance.now();
-    if (!document.hidden && !document.fullscreenElement &&
-            now >= (window.nanamiNextFullscreen ?? 0)) {
-        window.nanamiNextFullscreen = now + 5000;
-        p.querySelector('.ytp-fullscreen-button')?.click();
+    if (!document.hidden && document.fullscreenElement && window.nanamiNextFullscreen) {
+        // The player can stay at its old size after the browser has
+        // entered fullscreen. Retry at most twice, only during setup.
+        window.nanamiSmallSince ??= now;
+        if (now - window.nanamiSmallSince >= 8000 && (window.nanamiRetries ?? 0) < 2) {
+            window.nanamiRetries = (window.nanamiRetries ?? 0) + 1;
+            window.nanamiSmallSince = null;
+            window.nanamiNextFullscreen = now + 1000;
+            document.exitFullscreen().catch(() => {});
+        }
+    } else {
+        window.nanamiSmallSince = null;
+        if (!document.hidden && !document.fullscreenElement &&
+                now >= (window.nanamiNextFullscreen ?? 0)) {
+            window.nanamiNextFullscreen = now + 5000;
+            p.querySelector('.ytp-fullscreen-button')?.click();
+        }
     }
     return 'waiting for fullscreen ' + layout();
 }
+window.nanamiSmallSince = null;
 if (window.nanamiWarmup) return v.ended ? 'ready' : 'warmup';
 if (p.querySelector('.ytp-autonav-toggle-button')?.getAttribute('aria-checked') === 'true')
     p.querySelector('.ytp-autonav-toggle-button').click();

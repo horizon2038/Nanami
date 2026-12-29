@@ -18,9 +18,9 @@ mod event_loop;
 mod fbdev_clock {
     pub struct Clock;
     impl Clock {
-        pub fn update(&mut self, _: bool, delay: Option<usize>) -> Result<(), ()> {
+        pub fn update(&mut self, _: bool, delay_us: Option<usize>) -> Result<(), ()> {
             super::STATE.with_borrow_mut(|s| {
-                if delay.is_some() {
+                if delay_us.is_some() {
                     if s.fail_alarm_after == Some(s.handled.len()) {
                         return Err(());
                     }
@@ -69,8 +69,8 @@ pub mod compositor {
         pub waiting: bool,
     }
     impl Compositor {
-        pub fn scanout_delay(&self) -> Option<usize> {
-            self.waiting.then_some(8)
+        pub fn scanout_delay_us(&self) -> Option<usize> {
+            self.waiting.then_some(8_000)
         }
         pub fn retire_scanout(&mut self) {
             super::STATE.with_borrow_mut(|s| {

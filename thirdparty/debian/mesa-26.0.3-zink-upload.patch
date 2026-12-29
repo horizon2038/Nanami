@@ -45,7 +45,28 @@
  /* this adds a ref (batch tracking) */
 --- a/src/gallium/drivers/zink/zink_resource.c
 +++ b/src/gallium/drivers/zink/zink_resource.c
-@@ -2688,6 +2688,13 @@
+@@ -1442,6 +1442,20 @@
+    alloc_info->need_dedicated = get_image_memory_requirement(screen, obj, num_planes, &reqs);
+    if (templ->usage == PIPE_USAGE_STAGING && ici.tiling == VK_IMAGE_TILING_LINEAR)
+       alloc_info->flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
++   /* Nanami KMS reads the scanout through a PRIME mapping. Request
++    * coherent backing only for newly allocated linear display images.
++    * Imports retain the memory type of the external allocation.
++    */
++   else if (zink_driver_is_venus(screen) && !alloc_info->whandle &&
++            (templ->bind & PIPE_BIND_SCANOUT) && (templ->bind & PIPE_BIND_SHARED) &&
++            (alloc_info->export_types & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) &&
++            ici.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
++            obj->modifier == DRM_FORMAT_MOD_LINEAR &&
++            (zink_mem_type_idx_from_types(screen, ZINK_HEAP_HOST_VISIBLE_COHERENT_CACHED,
++                                          reqs.memoryTypeBits) != UINT32_MAX ||
++             zink_mem_type_idx_from_types(screen, ZINK_HEAP_HOST_VISIBLE_COHERENT,
++                                          reqs.memoryTypeBits) != UINT32_MAX))
++      alloc_info->flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_STAGING_RAM;
+    else
+       alloc_info->flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+
+@@ -2688,6 +2702,13 @@
        zink_fb_clears_apply_or_discard(ctx, pres, zink_rect_from_box(box), box->z, box->depth, false);
 +   /* Venus serializes host image copies into the command stream.
 +    * Use the regular staging path for large uploads so video planes

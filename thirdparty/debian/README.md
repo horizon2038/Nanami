@@ -234,7 +234,13 @@ be mapped by the CPU. Zink needs external semaphore file descriptors
 to synchronize access across clients. It skips DMA-BUF sharing if
 Vulkan lacks this feature, keeping ordinary GPU rendering available.
 
-On this GPU profile [Chromium](chromium-vulkan) requests Vulkan directly
+The Nanami KMS server needs a CPU mapping of a shared display buffer.
+For new, shared, linear DMA-BUF scanout images on Venus, private Zink
+selects coherent host-visible memory when the image supports it. Other
+render targets and imported allocations keep the normal memory policy.
+See the [GBM import check](../../tests/alter-linux/README.md#gbm-scanout-import).
+
+On X11 this GPU profile makes [Chromium](chromium-vulkan) request Vulkan directly
 for ANGLE and the compositor. It enables sync point graph validation so
 Chromium can verify cross-channel dependencies without synchronously
 flushing the GPU channel for each video submission. No video decoder is
@@ -246,6 +252,10 @@ compare the same private drivers with Debian's normal browser flags.
 The launcher also skips these options for an explicit GLVND override,
 a choice of GL, ANGLE or Vulkan backend, a GPU or compositing disable
 switch, or an existing feature list. This keeps feature lists intact.
+For a Wayland session or an explicit `--ozone-platform=wayland`, the
+launcher leaves Chromium's rendering flags alone. Chromium 156's Wayland
+surface factory reports native Vulkan as incompatible. The private EGL
+and GBM libraries are still available for accelerated compositing.
 The display-only desktop and sessions without a render node retain
 Debian's defaults.
 

@@ -301,6 +301,12 @@ class RecipeTest(unittest.TestCase):
         for env, explicit, expected in (
                 ({}, [], flags), ({"GALLIUM_DRIVER": "llvmpipe"}, [], flags),
                 (gpu, [], defaults),
+                (dict(gpu, DISPLAY=":0", XDG_SESSION_TYPE="x11"), [], defaults),
+                (dict(gpu, WAYLAND_DISPLAY="wayland-1"), [], flags),
+                (dict(gpu, DISPLAY=":0", XDG_SESSION_TYPE="wayland"), [], flags),
+                (dict(gpu, CHROMIUM_FLAGS="--ozone-platform=wayland"), [], "--ozone-platform=wayland"),
+                (gpu, ["--ozone-platform=wayland"], flags),
+                (gpu, ["--ozone-platform=x11"], defaults),
                 (dict(gpu, NANAMI_CHROMIUM_VULKAN="0"), [], flags),
                 (dict(gpu, __GLX_VENDOR_LIBRARY_NAME="mesa"), [], flags),
                 (dict(gpu, __EGL_VENDOR_LIBRARY_FILENAMES="/override"), [], flags),

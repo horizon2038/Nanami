@@ -1,11 +1,15 @@
 # Debian sources this file before parsing the command line. Let ANGLE and
-# Chromium share the Venus Vulkan backend on the GPU desktop. Keep explicit
-# settings intact, including feature lists (only the last list would win).
+# Chromium share Venus on X11. Ozone Wayland cannot present with Chromium's
+# native Vulkan compositor. Leave the private EGL/GBM backend in place there.
+# Preserve explicit settings, including feature lists (only the last wins).
 if [ "${GALLIUM_DRIVER:-}" = zink ] &&
    [ "${__GLX_VENDOR_LIBRARY_NAME:-}" = nanami ] &&
    [ "${__EGL_VENDOR_LIBRARY_FILENAMES:-}" = /usr/lib/nanami/venus/zink.json ] &&
-   [ "${NANAMI_CHROMIUM_VULKAN:-1}" = 1 ]; then
+   [ "${NANAMI_CHROMIUM_VULKAN:-1}" = 1 ] &&
+   [ "${XDG_SESSION_TYPE:-}" != wayland ] &&
+   { [ -z "${WAYLAND_DISPLAY:-}" ] || [ -n "${DISPLAY:-}" ]; }; then
     case " ${CHROMIUM_FLAGS:-} $* " in
+        *" --ozone-platform=wayland "*|\
         *" --use-angle="*|*" --use-gl="*|*" --use-vulkan="*|*" --disable-vulkan "*|\
         *" --disable-gpu "*|*" --disable-gpu-compositing "*|*" --enable-features="*|*" --disable-features="*) ;;
         *) CHROMIUM_FLAGS="${CHROMIUM_FLAGS:+$CHROMIUM_FLAGS }--use-vulkan=native --use-angle=vulkan --enable-features=SyncPointGraphValidation,Vulkan" ;;

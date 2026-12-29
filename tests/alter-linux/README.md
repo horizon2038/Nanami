@@ -2041,6 +2041,27 @@ desktop and Honoka clients. For direct Intel see the
 [hardware guide](../../docs/gpu-bare-metal.md). Rendering the triangles
 does not establish hardware video decoding.
 
+## GBM scanout import
+
+Run this optional check on the GPU browser image with Venus, linear DRM
+format modifiers and external semaphore file descriptors. See the
+[context fence requirements](../../docs/gpu-linux-kvm.md#optional-context-fences)
+before enabling timeline dispatch. Build on Debian trixie amd64 with
+`libgbm-dev`, `libdrm-dev` and `pkg-config`. Run the resulting binary as
+the desktop user inside Alter/Linux.
+
+```sh
+cc -std=c11 -Wall -Wextra -O2 tests/alter-linux/gbm-scanout.c \
+  -o gbm-scanout $(pkg-config --cflags --libs libdrm gbm)
+( . /etc/chromium.d/nanami-zink && ./gbm-scanout )
+```
+
+Expect `GBM-SCANOUT-PASS`. The test exports 1920×1080 ARGB and XRGB
+buffers from the render node, imports their DMA-BUFs on the Nanami
+display node and repeatedly creates and removes opaque framebuffers.
+It leaves the active mode and framebuffer untouched. Check actual
+presentation independently with the browser tests.
+
 ## Browser video and input
 
 Use the same desktop with audio enabled. On the test host install FFmpeg

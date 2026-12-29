@@ -38,7 +38,12 @@ registrations and the headless session summary it first checks for a
 complete line. If another writer interrupted a line, it checks all bytes
 of the tagged message in order within the mixed output, stopping at the
 next line starting with a tag. This avoids inferring a registration from
-separate launch and service messages. Run the log parser tests with
+separate launch and service messages. On AArch64 a new system-manager
+tag can start while Alter is still printing its buffer sizes. The test
+also accepts an exact interleaving of the two complete streams from
+session-list loading and Alter registration through both final newlines.
+Every byte must belong to one of those messages in the original order.
+Run the log parser tests with
 `python3 -B -m unittest discover -s tests/alter-linux -p 'test_serial_records.py'`.
 
 The x86_64 launcher and the Debian smoke test use the default interrupt

@@ -43,7 +43,7 @@ if args.u_boot is not None and (args.arch != "aarch64" or not args.u_boot.is_fil
     parser.error("--u-boot requires an AArch64 firmware file")
 repo = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(repo / "tests/alter-linux"))
-from serial_records import boot_record
+from serial_records import boot_record, headless_session_ready
 
 output = pathlib.Path(tempfile.mkdtemp(prefix="nanami-alpha-boot-"))
 serial = output / "serial.log"
@@ -98,7 +98,7 @@ with (output / "qemu.log").open("w") as errors, (output / "monitor.log").open("w
                 raise RuntimeError("Guest boot failed; see serial.log")
             markers = ["[boot] Alpha Booter preparing independent Alpha", "[boot] handoff ready", "[boot] launcher suspended; Alpha owns independent address space"]
             positions = [text.find(marker) for marker in markers]
-            ready = (boot_record(text, "[system-manager] session summary ok=0 failed=0")
+            ready = (headless_session_ready(text)
                      if args.arch == "aarch64" else "[              honoka] online" in text)
             if all(position >= 0 for position in positions) and ready:
                 assert positions == sorted(positions), "Invalid handoff order"

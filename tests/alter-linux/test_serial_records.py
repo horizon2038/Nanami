@@ -1,7 +1,8 @@
 import unittest
 from itertools import zip_longest
 
-from serial_records import DISPLAY_BENCH, boot_record, display_ready, honoka_ready, serial_record, shell_ready
+from serial_records import (DISPLAY_BENCH, boot_record, display_ready, headless_session_ready,
+                            honoka_ready, serial_record, shell_ready)
 
 
 class BootRecords(unittest.TestCase):
@@ -124,6 +125,23 @@ class BootRecords(unittest.TestCase):
                  "inux\n")
         self.assertTrue(boot_record(burst, record))
         self.assertFalse(boot_record(burst[:-5], record))
+
+    def test_aarch64_summary_with_alter_output_and_no_second_tag(self):
+        # Four vCPUs. The second system-manager tag starts in column
+        # zero while Alter is still printing its file window.
+        text = ("[               alter] service registered:[  a l te r- l systienmu-xm\n"
+                "anager[]          l oa d e  d a l/tenra] nfailmei-/sewsinsdowi-onb-ytleis=st\n"
+                "[      system-ma4na1g94e30r4] session s umimoar-y qouk=an0tum =fai6le5d=5360\n\n")
+        prefix = "[              negoto] online\n"
+        self.assertTrue(headless_session_ready(prefix + text + "[other] ready\n"))
+        for end in range(len(text)):
+            self.assertFalse(headless_session_ready(prefix + text[:end]))
+        for original, changed in [("5360", "5361"), ("=fai", "=fia"),
+                                  ("94e3", "94x3"), ("=st", "=ts")]:
+            self.assertFalse(headless_session_ready(prefix + text.replace(original, changed)))
+        self.assertFalse(headless_session_ready(text.replace("service registered:", "service rejected:")))
+        self.assertTrue(headless_session_ready("[system-manager] session summary ok=0 failed=0\n"))
+        self.assertFalse(headless_session_ready("[system-manager] session summary ok=0 failed=1\n"))
 
     def test_incomplete_and_unrelated_records(self):
         self.assertTrue(boot_record(self.registration, self.terminal))

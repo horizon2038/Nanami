@@ -60,6 +60,44 @@ def boot_record(text, record, *, intact_tail=None):
     return False
 
 
+def headless_session_ready(text):
+    if boot_record(text, "[system-manager] session summary ok=0 failed=0"):
+        return True
+
+    # On AArch64 the summary can start in column zero halfway through
+    # Alter's file-window line. A plain subsequence match across tags
+    # could take a zero from another message. Accept only an exact merge
+    # of both complete streams, with no missing or unaccounted bytes.
+    manager = ("[      system-manager] loaded /nanami/session-list\n"
+               "[      system-manager] session summary ok=0 failed=0\n")
+    alter = ("[               alter] service registered: alter-linux\n"
+             "[               alter] file-window-bytes=4194304 io-quantum=65536\n")
+    size = len(manager) + len(alter)
+    for match in re.finditer(r"^\[", text, re.M):
+        start = match.start()
+        if start + size > len(text):
+            break
+        if text[start + size - 1] != "\n":
+            continue
+        # After i bytes, each possible prefix length j for the manager
+        # implies exactly i - j bytes from Alter. Preserve both choices
+        # when the next characters coincide.
+        lengths = {0}
+        for i, char in enumerate(text[start:start + size]):
+            following = set()
+            for j in lengths:
+                if j < len(manager) and manager[j] == char:
+                    following.add(j + 1)
+                if i - j < len(alter) and alter[i - j] == char:
+                    following.add(j)
+            lengths = following
+            if not lengths:
+                break
+        if lengths:
+            return True
+    return False
+
+
 def display_ready(text, kind):
     """Recognize Honoka's selected backend during concurrent service startup."""
     tags = (("honoka", "ready"), ("honoka.perf", "presented"))

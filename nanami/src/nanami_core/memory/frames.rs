@@ -121,12 +121,17 @@ impl MemoryManager {
         Ok(Some(pool))
     }
 
+    #[cfg(test)]
     pub(crate) fn reclaim_frame_pool_for_metadata(&mut self) -> Result<(), CapabilityError> {
+        self.node_pool = self.take_reclaimed_metadata_pool()?;
+        Ok(())
+    }
+
+    pub(super) fn take_reclaimed_metadata_pool(&mut self) -> Result<NodePool, CapabilityError> {
         let pool = self.take_free_frame_pool(None)?.ok_or(CapabilityError::InvalidArgument)?;
-        self.node_pool = NodePool::from_range(pool.owner.descriptor(), pool.bytes);
         crate::info!("memory: free Frame pool retyped for metadata paddr={:#x} bytes={}",
             pool.first * PAGE_SIZE, pool.bytes);
-        Ok(())
+        Ok(NodePool::from_range(pool.owner.descriptor(), pool.bytes))
     }
 
     pub(super) fn record_private_large_range(&mut self, first: usize,

@@ -2018,6 +2018,54 @@ fn process_arenas_grow_past_bootstrap_pool_and_reuse_root_slots() {
     assert_eq!(memory.physical_memory_info().unwrap().free_pages, after);
 }
 
+// Reproduce pressure with free untyped RAM in every other buddy block.
+// No cached Frame pool is available for revocation.
+fn fragmented_untyped_ram(bits: usize) -> MemoryManager {
+    let (mut memory, _) = boot(30, true);
+    let bytes = 1usize << bits;
+    let mut blocks = Vec::new();
+    while let Ok(page) = memory.allocate_physical_any(bytes) {
+        let address = page * 4096;
+        if address & (2 * bytes - 1) == bytes {
+            blocks.push(address);
+        }
+    }
+    assert!(blocks.len() > 128);
+    for base in blocks {
+        memory.free_physical(base, bytes).unwrap();
+    }
+    assert!(memory.allocate_physical_any(bytes * 2).is_err());
+    memory
+}
+
+#[test]
+fn device_mapping_can_refill_metadata_from_fragmented_untyped_ram() {
+    for bits in [21, 22] {
+        let mut memory = fragmented_untyped_ram(bits);
+        let before = memory.physical_memory_info().unwrap().free_pages;
+        for i in 0..64 {
+            let address = 0xc0000000 + (i << 23);
+            let frame = map(&mut memory, address, true);
+            assert_eq!(memory.physical_frame_descriptor_from_index(address >> 12), Some(frame));
+        }
+        assert!(memory.physical_memory_info().unwrap().free_pages < before);
+        assert!(memory.allocate_physical_any(1 << bits).is_ok());
+    }
+}
+
+#[test]
+fn exact_size_process_arenas_leave_room_for_directory_growth() {
+    let mut memory = fragmented_untyped_ram(21);
+    for slot in 0..300 {
+        let arena = memory.ensure_process_arena(slot).unwrap();
+        assert_eq!(memory.ensure_process_arena(slot).unwrap(), arena);
+        if slot % 5 == 0 {
+            memory.ensure_thread_arena(1024 + slot).unwrap();
+        }
+    }
+    map(&mut memory, 0xc4800000, true);
+}
+
 #[test]
 fn process_metadata_can_reuse_free_ram_after_frame_pool_pressure() {
     for bits in [21, 22, 23] {

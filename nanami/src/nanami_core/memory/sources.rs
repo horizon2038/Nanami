@@ -124,58 +124,66 @@ impl MemoryManager {
         if self.node_pool.remaining() >= directory::REFILL_RESERVE_BYTES {
             return Ok(());
         }
-        self.refill_metadata_pool()
+        self.node_pool = self.next_metadata_pool()?;
+        Ok(())
     }
 
-    pub(super) fn refill_metadata_pool(&mut self) -> Result<(), CapabilityError> {
-        // Use only still-untyped RAM, never a materialized frame or device
-        // range. Reserve with the buddy allocator before converting it.
-        let mut selected = None;
-        'ranges: for (&(index, start), source) in self.physical_sources.iter().rev() {
+    pub(super) fn next_metadata_pool(&mut self) -> Result<NodePool, CapabilityError> {
+        // Prefer 8 MiB to amortize directory work. Under fragmentation even
+        // one process-sized extent can back the metadata for many MMIO maps.
+        // Reserve whole, untyped RAM before converting it. Only after all
+        // sizes fail do we consider revoking a completely idle Frame pool.
+        for radix in (PROCESS_ARENA_RADIX..=FRAME_LEAF_POOL_RADIX).rev() {
+            let bytes = 1usize << radix;
+            let Some((index, base)) = self.reserve_metadata_extent(bytes)? else {
+                continue;
+            };
+            let descriptor = match self.take_physical_source(index, base, radix) {
+                Ok(descriptor) => descriptor,
+                Err(error) => {
+                    self.free_physical(base, bytes)?;
+                    return Err(error);
+                }
+            };
+            crate::info!(
+                "memory: capability metadata pool expanded paddr={:#x} bytes={}",
+                base, bytes
+            );
+            return Ok(NodePool::from_range(descriptor, bytes));
+        }
+        self.take_reclaimed_metadata_pool()
+    }
+
+    fn reserve_metadata_extent(
+        &mut self,
+        bytes: usize,
+    ) -> Result<Option<(usize, usize)>, CapabilityError> {
+        let allocator = self.physical_allocator.as_mut().ok_or(CapabilityError::InvalidArgument)?;
+        for (&(index, start), source) in self.physical_sources.iter().rev() {
             if self.initial_generics[index].is_device() {
                 continue;
             }
-            let Some(mut base) = source
-                .end
-                .checked_sub(PHYSICAL_CHUNK_SIZE)
-                .map(|value| value & !(PHYSICAL_CHUNK_SIZE - 1))
-            else {
+            let Some(last) = source.end.checked_sub(bytes).map(|base| base & !(bytes - 1)) else {
                 continue;
             };
-            while base >= start {
-                if self
-                    .physical_allocator
-                    .as_mut()
-                    .ok_or(CapabilityError::InvalidArgument)?
-                    .allocate_at(base, PHYSICAL_CHUNK_SIZE, false)
-                    .is_ok()
-                {
-                    selected = Some((index, base));
-                    break 'ranges;
-                }
-                let Some(previous) = base.checked_sub(PHYSICAL_CHUNK_SIZE) else {
-                    break;
-                };
-                base = previous;
+            if last < start {
+                continue;
+            }
+            // Keep the low addresses available for ordinary allocations.
+            if allocator.allocate_at(last, bytes, false).is_ok() {
+                return Ok(Some((index, last)));
+            }
+            if start == last {
+                continue;
+            }
+            // Search free buddy blocks instead of probing each busy address.
+            match allocator.allocate_aligned_in_range(start, last, bytes) {
+                Ok(block) => return Ok(Some((index, block.base_page * PAGE_SIZE))),
+                Err(PhysicalAllocError::OutOfMemory) => {}
+                Err(error) => return Err(map_physical_alloc_error(error)),
             }
         }
-        let Some((index, base)) = selected else {
-            return self.reclaim_frame_pool_for_metadata();
-        };
-        match self.take_physical_source(index, base, FRAME_LEAF_POOL_RADIX) {
-            Ok(descriptor) => {
-                self.node_pool = NodePool::new(descriptor);
-                crate::info!(
-                    "memory: capability metadata pool expanded paddr={:#x}",
-                    base
-                );
-                Ok(())
-            }
-            Err(error) => {
-                self.free_physical(base, PHYSICAL_CHUNK_SIZE)?;
-                Err(error)
-            }
-        }
+        Ok(None)
     }
 }
 

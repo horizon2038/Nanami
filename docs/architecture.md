@@ -215,11 +215,16 @@ Sub-page final conversions reserve their entire partially occupied page in
 both the page allocator and the untyped frame-source index; exact byte
 watermarks are not treated as page-aligned free ranges.
 
-Per-process capability arenas use the refillable capability-metadata pool,
-not the fixed bootstrap kernel-object pool. Alpha reserves still-untyped RAM
-with its buddy allocator before converting a new pool; device, delegated and
-materialized-frame ranges remain excluded. Large arena alignment leaves enough
-metadata capacity to create the next pool's capability-directory spine.
+Alpha supplies process arenas and Frame nodes from a refillable metadata
+pool. It reserves aligned, untyped RAM through the buddy allocator before
+conversion. It looks for 8 MiB first, then 4 MiB and 2 MiB as RAM becomes
+fragmented. This permits new device mappings even when the largest free
+RAM block is smaller than the device range. If no such block remains,
+Alpha can revoke and retype a completely idle Frame pool. Both paths
+exclude device and delegated memory. A process arena can consume an
+entire 2 MiB block. In that case Alpha keeps the previous pool's reserve
+available to grow the capability directory during the next refill.
+
 Each root slot retains its original arena, 2 MiB for a process or 256 KiB
 for a shared thread. When a shared child acquires a private VM on exec,
 its live root and PCB stay in the small arena. Alpha borrows a 2 MiB arena

@@ -446,23 +446,27 @@ impl MemoryManager {
             .is_ok_and(|index| self.temporary_pool_aliases[index].1 != 0)
     }
 
-    fn ensure_arena_capacity(&mut self, radix: usize) -> Result<(), CapabilityError> {
-        if !self.node_pool.can_allocate(1 << radix, directory::REFILL_RESERVE_BYTES) {
-            self.refill_metadata_pool()?;
+    fn create_arena(&mut self, radix: usize, slot: directory::Slot) -> Result<(), CapabilityError> {
+        let bytes = 1usize << radix;
+        self.ensure_metadata_capacity()?;
+        if !self.node_pool.can_allocate(bytes, directory::REFILL_RESERVE_BYTES) {
+            let mut next = self.next_metadata_pool()?;
+            if next.remaining() == bytes {
+                // A dedicated 2 MiB arena would empty the new pool. Keep
+                // the current directory reserve for the next refill.
+                return next.create_generic(radix, slot);
+            }
+            self.node_pool = next;
         }
-        Ok(())
+        self.node_pool.create_generic(radix, slot)
     }
 
     fn allocate_directory_arena(&mut self, radix: usize) -> Result<directory::Slot, CapabilityError> {
-        self.ensure_arena_capacity(radix)?;
-        let before = self.node_pool.remaining();
-        let slot = self.capability_directory.allocate(&mut self.node_pool)?;
         // Growing a directory branch can move the aligned arena start by
-        // an entire arena. Keep the published slot across any refill.
-        if self.node_pool.remaining() != before {
-            self.ensure_arena_capacity(radix)?;
-        }
-        self.node_pool.create_generic(radix, slot)?;
+        // an entire arena. Check the fit after reserving the slot.
+        self.ensure_metadata_capacity()?;
+        let slot = self.capability_directory.allocate(&mut self.node_pool)?;
+        self.create_arena(radix, slot)?;
         Ok(slot)
     }
 
@@ -510,8 +514,7 @@ impl MemoryManager {
             // Arenas are long-lived but reusable by root slot. Do not consume
             // the fixed bootstrap pool for every concurrent process: refill
             // from buddy-reserved, still-untyped RAM using the existing pool.
-            self.ensure_arena_capacity(PROCESS_ARENA_RADIX)?;
-            self.node_pool.create_generic(
+            self.create_arena(
                 PROCESS_ARENA_RADIX,
                 directory::Slot {
                     node: self.process_arena_directory,

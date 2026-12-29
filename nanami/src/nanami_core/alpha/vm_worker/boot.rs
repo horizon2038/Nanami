@@ -147,7 +147,10 @@ impl Alpha {
             unsafe {
                 ptr::write_bytes(va as *mut u8, 0, PAGE_SIZE);
                 if slot == CONTROL {
-                    (va as *mut Shared).write(Shared::for_cpu(cpu));
+                    (va as *mut ControlPage).write(ControlPage {
+                        shared: Shared::for_cpu(cpu),
+                        clock: tsc::Probe::default(),
+                    });
                 }
                 if slot == IPC {
                     let offset = nun::TLS_BASE_OFFSET as usize * nun::BYTE_BITS;
@@ -185,11 +188,13 @@ impl Alpha {
             true,
         )?;
         arch::process_control_block::resume(pcb)?;
+        let controls = unsafe { &*(shared_va as *const ControlPage) };
         Ok(Worker {
+            tsc_hz: controls.clock.primary(),
             cpu,
             root,
             space,
-            shared: unsafe { &*(shared_va as *const Shared) },
+            shared: &controls.shared,
             frames: [None; PAGES],
             active: None,
             disabled: false,

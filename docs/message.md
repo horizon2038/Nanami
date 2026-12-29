@@ -442,6 +442,8 @@ VFSのdelegated I/Oでは、file handleのownerとbufferのpeerを分離する�
 
 timer-serverはclientの指定Notificationのaliasを保持し、Timer badgeで満了を通知する。slot=0は共通slot 21を選ぶ。clockの単位はqueryしたtick_hzで決まり、TSCそのものやmillisecondsと固定してはいけない。
 
+x86_64のAlphaでは`OS_REQUEST_NANAMI_INFO, NANAMI_INFO_TSC_HZ`（`0x1023, 9`）に`OK, hz, 0`を返す。Hzは起動時に検査したinvariant TSCの周波数候補で、利用できない場合は0。各コアで同じ周波数を取得し、起動直後のVM workerとAlphaが共有する制御ページを通じて、別コアのカウンター値が読み取りの前後に収まることを128回検査する。2µs以内の往復が32回未満の場合、応答の欠落、時刻の逆行、周波数の不一致がある場合は使わない。検査の待ち時間は有限で、失敗時もworkerは起動する。未対応のAlphaからのエラーも利用不可として扱う。起点やタイマーの権限は返さない。利用側で連続したタイマーと照合してから使う。
+
 同じNotificationには複数のsleep / interval / alarmが同居し得る。badgeだけではどの予約が完了したか分からない。共有bound Notificationを使うsleep helperはclockとdeadlineを再確認し、無関係なbadgeを後でevent loopへ戻す。
 
 専用delay用Notificationでは、その用途以外のinterval / IRQ等を混ぜないという追加前提がある。alarmの取消後でも既に配送済みbadgeは取り消せず、intervalの取りこぼし回数もNotificationからは得られない。

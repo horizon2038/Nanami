@@ -76,6 +76,10 @@ impl Alpha {
                 let info = self.processes.statistics();
                 Ok((info.running, info.exited))
             }
+            #[cfg(all(target_arch = "x86_64", feature = "alpha-entry"))]
+            nanami_uapi::os::NANAMI_INFO_TSC_HZ => {
+                Ok((self.tsc_hz().unwrap_or(0) as Word, 0))
+            }
             NANAMI_INFO_SMP => {
                 let online_cores = self.processes.online_core_count();
                 Ok((online_cores, self.processes.active_core_mask()))

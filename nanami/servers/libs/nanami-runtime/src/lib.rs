@@ -1633,6 +1633,21 @@ pub fn request_nanami_info_process() -> Result<NanamiProcessInfo, RequestError> 
     Ok(NanamiProcessInfo { running, exited })
 }
 
+/// An invariant rate with no observed cross-core reversal at startup.
+/// Consumers still need to validate it against their timer and establish
+/// an epoch. Unavailable on older Alpha versions or unsupported CPUs.
+pub fn request_nanami_info_tsc_hz() -> Result<Option<u64>, RequestError> {
+    let (status, hz, reserved) =
+        call_os_port(OS_REQUEST_NANAMI_INFO, NANAMI_INFO_TSC_HZ, 0, 0, 0, 2)?;
+    if status != OS_RESPONSE_OK {
+        return Err(RequestError::Status(status));
+    }
+    if reserved != 0 || (hz != 0 && !(100_000_000u64..=10_000_000_000).contains(&(hz as u64))) {
+        return Err(RequestError::Protocol);
+    }
+    Ok((hz != 0).then_some(hz as u64))
+}
+
 pub fn request_nanami_info_smp() -> Result<NanamiSmpInfo, RequestError> {
     let (status, online_cores, active_core_mask) =
         call_os_port(OS_REQUEST_NANAMI_INFO, NANAMI_INFO_SMP, 0, 0, 0, 2)?;

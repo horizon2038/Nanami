@@ -30,7 +30,9 @@ impl window::Leaves for Local {
 }
 
 pub(super) extern "C" fn entry() -> ! {
-    let shared = unsafe { &*(STATE as *const Shared) };
+    let controls = unsafe { &*(STATE as *const ControlPage) };
+    controls.clock.secondary();
+    let shared = &controls.shared;
     let apic = if option_env!("NANAMI_VM_WORKER_TRACE") == Some("1") {
         core::arch::x86_64::__cpuid(1).ebx as usize >> 24
     } else {

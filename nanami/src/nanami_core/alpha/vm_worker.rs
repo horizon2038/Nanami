@@ -9,6 +9,7 @@ use window::{Scope, Shared, Window, PAGES};
 mod boot;
 mod local;
 mod supervisor;
+mod tsc;
 pub(super) use supervisor::MANAGER;
 pub(super) const PROCESSES: usize = 70;
 const ROOT_BITS: usize = 12;
@@ -35,7 +36,17 @@ const STACK_TOP: usize = BUFFER + (1 + STACK_PAGES) * PAGE_SIZE;
 const SCRATCH: usize = STACK_TOP + PAGE_SIZE;
 const SHARED_BASE: usize = 0x6c00_0000;
 
+// Keep the existing grant at the start of the control page. The
+// rendezvous is private to the two Alpha contexts at worker startup.
+#[repr(C)]
+struct ControlPage {
+    shared: Shared,
+    clock: tsc::Probe,
+}
+const _: () = assert!(core::mem::size_of::<ControlPage>() <= PAGE_SIZE);
+
 pub(super) struct Worker {
+    tsc_hz: Option<u64>,
     cpu: Word,
     root: Word,
     space: Word,
@@ -58,6 +69,11 @@ fn child(node: Word, index: Word) -> Word {
 }
 
 impl Alpha {
+    pub(super) fn tsc_hz(&self) -> Option<u64> {
+        tsc::common_rate(self.processes.online_core_count(), tsc::local_hz(),
+            self.workers.iter().map(|w| w.tsc_hz))
+    }
+
     pub(super) fn bind_vm_worker(
         &mut self,
         req: OsRequestEvent,

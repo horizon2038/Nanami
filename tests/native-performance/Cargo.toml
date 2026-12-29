@@ -792,6 +792,10 @@ name = "linux-syscall-filters"
 path = "linux-syscall-filters.rs"
 
 [[test]]
+name = "alpha-tsc"
+path = "alpha-tsc.rs"
+
+[[test]]
 name = "alpha-vm-worker"
 path = "alpha-vm-worker.rs"
 

@@ -651,6 +651,9 @@ pub const NANAMI_INFO_OS_VERSION: Word = 7;
 /// Remaining heap backed by unused frame slots for the caller, and free
 /// physical memory, in bytes. Neither value reserves a contiguous run.
 pub const NANAMI_INFO_DMA_CAPACITY: Word = 8;
+/// Candidate invariant TSC frequency after a cross-core startup check.
+/// Zero if unavailable. No epoch or timer rights, second word reserved.
+pub const NANAMI_INFO_TSC_HZ: Word = 9;
 
 #[cfg(test)]
 #[test]

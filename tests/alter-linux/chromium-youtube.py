@@ -51,6 +51,14 @@ def chromium():
                 time.sleep(0.1)
 
 
+def clocksource():
+    try:
+        with open("/sys/devices/system/clocksource/clocksource0/current_clocksource", "rb") as f:
+            return f.read(64).strip().decode("ascii", errors="replace") or None
+    except OSError:
+        return None
+
+
 class Browser:
     def __init__(self, tx, rx):
         self.tx, self.rx = tx, rx
@@ -109,7 +117,7 @@ class Browser:
         print(json.dumps(dict(renderer=gpu["auxAttributes"].get("glRenderer"),
                               compositor=flags.get("gpu_compositing"),
                               rasterization=flags.get("rasterization"),
-                              vulkan=flags.get("vulkan"))), flush=True)
+                              vulkan=flags.get("vulkan"), clocksource=clocksource())), flush=True)
 
 
 PLAYER = """
@@ -193,7 +201,7 @@ return new Promise(resolve => {
     const before = v.getVideoPlaybackQuality();
     const start = performance.now();
     let frames = 0, previous = start, waits = 0;
-    let first = 0, between = 0;
+    let first = 0, between = 0, gapsOver50 = 0;
     function finish(error) {
         listeners.abort();
         const after = v.getVideoPlaybackQuality();
@@ -201,13 +209,18 @@ return new Promise(resolve => {
             total:after.totalVideoFrames-before.totalVideoFrames,
             dropped:after.droppedVideoFrames-before.droppedVideoFrames,
             callbacks:frames, maxCallbackGapMs:Math.round(Math.max(first, between)), waits,
-            firstCallbackMs:Math.round(first), maxBetweenCallbacksMs:Math.round(between)});
+            firstCallbackMs:Math.round(first), maxBetweenCallbacksMs:Math.round(between),
+            callbackGapsOver50Ms:gapsOver50});
     }
     function frame(now) {
         if (listeners.signal.aborted) return;
         if (!valid()) return finish('playback conditions changed, ' + layout());
         if (frames === 0) first = Math.max(0, now - start);
-        else between = Math.max(between, now - previous);
+        else {
+            const gap = now - previous;
+            between = Math.max(between, gap);
+            if (gap > 50) gapsOver50++;
+        }
         previous = now;
         frames++;
         v.requestVideoFrameCallback(frame);

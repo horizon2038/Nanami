@@ -104,18 +104,28 @@ assert.equal(prepare(), 'ready');
 const result = replay();
 frame(clock + 105);
 frame(clock + 122);
+frame(clock + 172);
+frame(clock + 223);
 video.clientWidth = 1919;
-frame(clock + 139);
+frame(clock + 350);
 result.then(report => {
     assert.match(report.error, /box=1919x1080/);
     assert.equal(report.firstCallbackMs, 105);
-    assert.equal(report.maxBetweenCallbacksMs, 17);
+    assert.equal(report.maxBetweenCallbacksMs, 51);
+    assert.equal(report.callbackGapsOver50Ms, 1);
     assert.equal(report.maxCallbackGapMs, 105);
 });
 """
         subprocess.run(["node", "--unhandled-rejections=strict", "-e",
                         "const VIDEO = " + json.dumps(youtube.VIDEO) + ";\n" + scripts + scenario],
                        check=True, timeout=10)
+
+    def test_clocksource_is_optional_on_older_images(self):
+        with mock.patch("builtins.open", mock.mock_open(read_data=b"hpet\n")):
+            self.assertEqual(youtube.clocksource(), "hpet")
+        for error in (FileNotFoundError(), PermissionError()):
+            with mock.patch("builtins.open", side_effect=error):
+                self.assertIsNone(youtube.clocksource())
 
     def test_only_expected_session_media_properties_appear(self):
         browser = youtube.Browser(12, 13)

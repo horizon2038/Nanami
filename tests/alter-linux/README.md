@@ -2180,6 +2180,10 @@ visible and untouched for both replays. Use `--replays 1` for one replay.
 * Check `renderer`, `compositor` and `vulkan` before and after playback.
   In `players`, look for `kResolution` of `1920x1080` and the decoder name.
   A Vulkan renderer can still use a CPU decoder such as Dav1dVideoDecoder.
+* Compare `clocksource` between boots. A change from `tsc` to `hpet`
+  can make frequent timer queries more expensive. `timer-server`
+  indicates IPC reads. Older images without this sysfs file report
+  `null` and still run the playback check.
 * Each row needs a fresh increment of 1800 frames at normal speed.
   `nonDroppedFps` divides the increment minus Chromium's dropped frames
   by elapsed wall time from the replay request to the end event.
@@ -2188,7 +2192,8 @@ visible and untouched for both replays. Use `--replays 1` for one replay.
   behind playback. `firstCallbackMs` measures the gap from the replay
   request to the first callback timestamp. `maxBetweenCallbacksMs` is
   the longest gap between subsequent timestamps. `maxCallbackGapMs`
-  includes the initial gap as well.
+  includes the initial gap as well. `callbackGapsOver50Ms` counts
+  intervals over 50 ms between successive callbacks, excluding startup.
 * The warmup waits for a visible 1920×1080 video box and can re-enter
   fullscreen if the player exits it. A layout change during a measured
   replay fails that run. Compare the video dimensions and the displayed

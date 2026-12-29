@@ -18,6 +18,10 @@ struct Device {
     fail_submit: bool,
     fail_unref: bool,
     unref_events: bool,
+    blob_events: bool,
+    no_listener: bool,
+    blobs: usize,
+    blob_wakes: usize,
     notified: Vec<(Word, u32)>,
     fail_close: bool,
     fail_attachment: Option<bool>,
@@ -78,6 +82,7 @@ impl Driver for Device {
         _: Word,
         flags: Word,
     ) -> Result<(u32, Pages<'a>), RequestError> {
+        self.blobs += 1;
         if !self.duplicate {
             c.sequence += 1;
         }
@@ -108,6 +113,12 @@ impl Driver for Device {
         }
     }
     fn unref_events(&self) -> bool { self.unref_events }
+    fn blob_events(&self) -> bool { self.blob_events }
+    fn watch_blob(&mut self, _: &mut Context, peer: Word) -> Option<Word> {
+        assert_eq!(peer, 11);
+        (!self.no_listener).then_some(FIRST_EVENT)
+    }
+    fn notify_blob(&mut self, _: &mut Context) { self.blob_wakes += 1; }
     fn unref_notify(&mut self, c: &mut Context, id: u32, owner: Word) -> Result<(), RequestError> {
         self.notified.push((owner, id));
         self.unref(c, id)
@@ -803,4 +814,88 @@ fn racing_ring_publications_cover_every_tail_before_switching_rings() {
     for _ in 0..2 {
         assert!(mock::release_if_owned(va, rings::BYTES));
     }
+}
+
+// QUEUE_BLOB acknowledges acceptance. Only TAKE_BLOB publishes an ID.
+#[test]
+fn queued_blob_orders_prior_kicks_and_keeps_the_directory_until_taken() {
+    let (mut s, mut d, old, _) = setup();
+    d.blob_events = true;
+    assert_eq!(s.request(&mut d, 11, [FEATURES, 0, 0, 0]).unwrap().0 & BLOB_EVENTS, 0);
+    s.enable_ring_notifications();
+    assert_ne!(s.request(&mut d, 11, [FEATURES, 0, 0, 0]).unwrap().0 & BLOB_EVENTS, 0);
+    let (id, va) = s.request(&mut d, 11, [OPEN_QUEUED, 0, 0, 0]).unwrap();
+    let start = [QUEUE_BLOB, id, 8, PAGE * 2 | MAPPABLE | SHAREABLE];
+    let take = [TAKE_BLOB, id, 0, 0];
+    let q = unsafe { rings::Queue::at(va) };
+    assert_eq!(q.post(&mut 0, &kick(1)), Ok(Post::Wake));
+    assert!(s.request(&mut d, 12, start).is_err());
+    assert!(d.submissions.is_empty());
+    assert_eq!(s.request(&mut d, 11, start), Ok((FIRST_EVENT, 0)));
+    assert_eq!(d.submissions.len(), 1);
+    assert_eq!(d.blobs, 0);
+    assert!(s.request(&mut d, 12, take).is_err());
+    assert_eq!(d.blobs, 0);
+    s.dispatch_notifications(&mut d);
+    s.dispatch_notifications(&mut d);
+    assert_eq!((d.blobs, d.blob_wakes), (1, 1));
+    for other in [start, [BLOB, id, 0, PAGE | MAPPABLE], [SUBMIT, id, 0, 4],
+                  [ATTACH, old, id, 1], [UNREF, id, 1, 0], [TAKE_BLOB, id, 0, 1]] {
+        assert!(s.request(&mut d, 11, other).is_err());
+    }
+    assert_eq!(s.request(&mut d, 11, take), Ok((1, 2)));
+    assert!(s.request(&mut d, 11, take).is_err());
+    let page = unsafe { &*(va as *const core::sync::atomic::AtomicU64).add(1) };
+    assert_eq!(page.load(core::sync::atomic::Ordering::Acquire), 17 * PAGE as u64);
+    s.request(&mut d, 11, [ATTACH, old, id, 1]).unwrap();
+    assert!(s.request(&mut d, 11, [UNREF, id, 1, 0]).is_err());
+    s.request(&mut d, 11, [CLOSE, old, 0, 0]).unwrap();
+    s.request(&mut d, 11, [UNREF, id, 1, 0]).unwrap();
+    s.request(&mut d, 11, [CLOSE, id, 0, 0]).unwrap();
+    assert!(s.idle());
+}
+
+#[test]
+fn queued_blob_recovers_missed_kicks_and_refuses_unnegotiated_calls() {
+    let (mut s, mut d, old, _) = setup();
+    s.enable_ring_notifications();
+    let (id, _) = s.request(&mut d, 11, [OPEN_QUEUED, 0, 0, 0]).unwrap();
+    let start = [QUEUE_BLOB, id, 0, PAGE | MAPPABLE];
+    let take = [TAKE_BLOB, id, 0, 0];
+    assert!(s.request(&mut d, 11, start).is_err());
+    d.blob_events = true;
+    assert!(s.request(&mut d, 11, [QUEUE_BLOB, old, 0, PAGE | MAPPABLE]).is_err());
+    assert!(s.request(&mut d, 11, [QUEUE_BLOB, id, 1, PAGE | SHAREABLE]).is_err());
+    assert!(s.request(&mut d, 11, [QUEUE_BLOB, id, 1, 123]).is_err());
+    d.no_listener = true;
+    assert_eq!(s.request(&mut d, 11, start), Ok((0, 0)));
+    assert!(s.request(&mut d, 11, take).is_err());
+    d.no_listener = false;
+    assert_eq!(s.request(&mut d, 11, start), Ok((FIRST_EVENT, 0)));
+    assert_eq!(s.request(&mut d, 11, take), Ok((1, 1)));
+    s.dispatch_notifications(&mut d);
+    assert_eq!((d.blobs, d.blob_wakes), (1, 1));
+    // A late notification can race a later request or a disappearing owner.
+    assert_eq!(s.request(&mut d, 11, start), Ok((FIRST_EVENT, 0)));
+    s.request(&mut d, 11, [CLOSE, id, 0, 0]).unwrap();
+    assert_eq!(d.closed, [id as u32]);
+}
+
+#[test]
+fn queued_blob_reports_bad_loans_once_and_preserves_teardown() {
+    let (mut s, mut d, _, _) = setup();
+    s.enable_ring_notifications();
+    d.blob_events = true;
+    d.malformed = true;
+    let (id, _) = s.request(&mut d, 11, [OPEN_QUEUED, 0, 0, 0]).unwrap();
+    let start = [QUEUE_BLOB, id, 0, PAGE | MAPPABLE];
+    assert_eq!(s.request(&mut d, 11, start), Ok((FIRST_EVENT, 0)));
+    s.dispatch_notifications(&mut d);
+    assert_eq!(d.blob_wakes, 1);
+    assert!(s.request(&mut d, 11, [TAKE_BLOB, id, 0, 0]).is_err());
+    assert!(s.request(&mut d, 11, start).is_err());
+    assert!(s.request(&mut d, 11, [UNREF, id, 1, 0]).is_err());
+    assert_eq!(d.blobs, 1);
+    s.request(&mut d, 11, [CLOSE, id, 0, 0]).unwrap();
+    assert_eq!(d.closed, [id as u32]);
 }

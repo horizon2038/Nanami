@@ -187,6 +187,7 @@ fn observe_linux(
         _ => (1, false),
     };
     let mut foreground = alloc::collections::BTreeSet::new();
+    let mut pending_memory = alloc::collections::BTreeSet::new();
     let mut drained = 0;
     let mut previous = batches.get();
     let mut attached = false;
@@ -235,11 +236,18 @@ fn observe_linux(
                 if desktop && attached && matches!(m.arg0, api::OPEN | api::OPEN_QUEUED) {
                     foreground.insert(a);
                 }
+                // A queue acknowledgement is not a grant. Count only
+                // a successful collection for the original context.
+                if m.arg0 == api::QUEUE_BLOB && a != 0 && m.arg2 != 0 {
+                    pending_memory.insert(m.arg1);
+                }
+                let collected = m.arg0 == api::TAKE_BLOB && pending_memory.remove(&m.arg1);
                 if !desktop || !attached || foreground.contains(&m.arg1) {
-                    memory |= m.arg0 == api::BLOB && m.arg2 != 0;
+                    memory |= (m.arg0 == api::BLOB && m.arg2 != 0) || collected;
                     submitted |= m.arg0 == api::SUBMIT && m.arg3 != 0;
                 }
                 if m.arg0 != api::CLOSE { continue; }
+                pending_memory.remove(&m.arg1);
                 let idle = server.idle();
                 if idle && !device.vm.drained() {
                     return Err(RequestError::Protocol);

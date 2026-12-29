@@ -147,6 +147,21 @@ impl<E: Engine> nanami_gpu::render::Driver for Device<'_, E> {
         c.producer.usage(self.vm)
     }
 
+    fn blob_events(&self) -> bool { true }
+
+    fn watch_blob(&mut self, c: &mut Context, owner: Word) -> Option<Word> {
+        self.watch(c, owner).ok()
+    }
+
+    fn notify_blob(&mut self, c: &mut Context) {
+        // A previous fence hint may already be consumed. The blob needs
+        // its own wakeup and must not suppress a later fence notification.
+        if let Some(index) = c.listener {
+            let port = rt::ipc::process_slot_descriptor(EVENT_SLOTS + index);
+            let _ = rt::ipc::notification_notify(port);
+        }
+    }
+
     fn context_fences(&self) -> bool { true }
     fn fence_events(&self) -> bool { true }
 
@@ -217,6 +232,9 @@ impl<E: Engine> nanami_gpu::render::Driver for Device<'_, E> {
         flags: Word,
     ) -> Result<(u32, Pages<'a>), RequestError> {
         use nanami_gpu::venus::render::{MAPPABLE, SHAREABLE};
+        if self.vm.lost() || c.producer.aborted() {
+            return Err(RequestError::Transport);
+        }
         let share = flags & SHAREABLE != 0;
         if api::blob_pages(blob, bytes, flags).is_none() || (share && blob == 0) {
             return Err(RequestError::Unsupported);

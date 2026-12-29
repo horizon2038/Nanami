@@ -8,7 +8,7 @@ use super::{
     RequestError, Word,
 };
 use alloc::{rc::Rc, vec::Vec};
-use core::{cell::Cell, sync::atomic::{AtomicU32, AtomicU64, Ordering}};
+use core::{cell::{Cell, RefCell}, sync::atomic::{AtomicU32, AtomicU64, Ordering}};
 
 fn valid(address: Word, bytes: Word) -> bool {
     address != 0 && address % api::PAGE == 0 && address.checked_add(bytes).is_some()
@@ -22,7 +22,8 @@ fn call(port: Word, args: [Word; 4]) -> Result<(Word, Word), RequestError> {
 pub fn features(port: Word) -> Word {
     match call(port, [api::FEATURES, 0, 0, 0]) {
         Ok((bits, 0)) => bits & (api::SHARED_BLOBS | api::CONTEXT_FENCES | api::FENCE_EVENTS
-            | api::DRAIN_UNPOSTED | api::CLIENT_USAGE | api::UNREF_EVENTS | api::RING_NOTIFICATIONS),
+            | api::DRAIN_UNPOSTED | api::CLIENT_USAGE | api::UNREF_EVENTS
+            | api::RING_NOTIFICATIONS | api::BLOB_EVENTS),
         _ => 0,
     }
 }
@@ -56,6 +57,13 @@ pub struct Context {
     control: Word,
     release: Option<Rc<Cell<Word>>>,
     ring_tail: Option<Cell<u32>>,
+    pending: RefCell<Option<PendingBlob>>,
+}
+
+struct PendingBlob {
+    expected: Word,
+    pages: Vec<Word>,
+    shareable: bool,
 }
 
 pub struct Blob {
@@ -126,7 +134,10 @@ impl Context {
             }
             return Err(RequestError::Protocol);
         }
-        Ok(Rc::new(Self { port, id, control, release, ring_tail: queued.then(Cell::default) }))
+        Ok(Rc::new(Self {
+            port, id, control, release, ring_tail: queued.then(Cell::default),
+            pending: RefCell::new(None),
+        }))
     }
 
     fn control_bytes(&self) -> usize {
@@ -138,6 +149,9 @@ impl Context {
     pub fn submit_unfenced(
         &self, command: &[u8], wake: impl FnOnce() -> Result<(), RequestError>,
     ) -> Result<(), RequestError> {
+        if self.pending.borrow().is_some() {
+            return Err(RequestError::InvalidArgument);
+        }
         if let Some(cursor) = self.ring_tail.as_ref() {
             let mut tail = cursor.get();
             // SAFETY: OPEN_QUEUED returned a checked, dedicated mapping
@@ -206,7 +220,8 @@ impl Context {
     }
 
     fn send(&self, op: Word, command: &[u8], ring: Option<u32>) -> Result<(Word, Word), RequestError> {
-        if command.len() > api::MAX_COMMAND
+        if self.pending.borrow().is_some()
+            || command.len() > api::MAX_COMMAND
             || command.len() % 4 != 0
             || (command.is_empty() && ring.is_none())
             || ring.is_some_and(|i| i as Word >= api::MAX_RINGS)
@@ -240,16 +255,61 @@ impl Context {
         bytes: Word,
         flags: u32,
     ) -> Result<(Blob, Vec<Word>), RequestError> {
+        let request = self.reserve_blob(blob, bytes, flags)?;
+        let reply = call(self.port, [api::BLOB, self.id, blob as Word, bytes | flags as Word])?;
+        self.read_blob(request, reply)
+    }
+
+    fn reserve_blob(&self, blob: u64, bytes: Word, flags: u32) -> Result<PendingBlob, RequestError> {
+        if self.pending.borrow().is_some() {
+            return Err(RequestError::InvalidArgument);
+        }
         let expected = api::blob_pages(blob, bytes, flags as Word)
             .ok_or(RequestError::InvalidArgument)?;
         let mut pages = Vec::new();
-        pages
-            .try_reserve_exact(expected)
-            .map_err(|_| RequestError::Unsupported)?;
-        let (resource, count) = call(
-            self.port,
-            [api::BLOB, self.id, blob as Word, bytes | flags as Word],
-        )?;
+        pages.try_reserve_exact(expected).map_err(|_| RequestError::Unsupported)?;
+        let shareable = blob != 0 && flags as Word & api::SHAREABLE != 0;
+        Ok(PendingBlob { expected, pages, shareable })
+    }
+
+    /// Reserve the directory until take_blob. Only None permits synchronous
+    /// fallback. On Some, kick RING_EVENT and take the reply even if the kick
+    /// fails. Never resubmit after an ambiguous transport failure.
+    pub fn queue_blob(
+        &self, blob: u64, bytes: Word, flags: u32,
+    ) -> Result<Option<Word>, RequestError> {
+        let request = self.reserve_blob(blob, bytes, flags)?;
+        if self.ring_tail.is_none() || request.expected == 0 {
+            return Ok(None);
+        }
+        *self.pending.borrow_mut() = Some(request);
+        let reply = call(self.port, [api::QUEUE_BLOB, self.id, blob as Word, bytes | flags as Word])?;
+        match reply {
+            (0, 0) => {
+                self.pending.borrow_mut().take();
+                Ok(None)
+            }
+            (badge, 0) if badge.is_power_of_two() && badge & api::EVENT_MASK != 0 => Ok(Some(badge)),
+            _ => Err(RequestError::Protocol),
+        }
+    }
+
+    /// Collect the allocation, waiting at the provider if necessary. A
+    /// notification alone never authorizes a read of the control directory.
+    ///
+    /// # Safety
+    /// The returned grant has the same lifetime requirements as `blob`.
+    pub unsafe fn take_blob(self: &Rc<Self>) -> Result<(Blob, Vec<Word>), RequestError> {
+        let mut pending = self.pending.borrow_mut();
+        if pending.is_none() { return Err(RequestError::InvalidArgument); }
+        let reply = call(self.port, [api::TAKE_BLOB, self.id, 0, 0])?;
+        self.read_blob(pending.take().unwrap(), reply)
+    }
+
+    fn read_blob(
+        self: &Rc<Self>, request: PendingBlob, (resource, count): (Word, Word),
+    ) -> Result<(Blob, Vec<Word>), RequestError> {
+        let PendingBlob { expected, mut pages, shareable } = request;
         let id = u32::try_from(resource).map_err(|_| RequestError::Protocol)?;
         if id == 0 {
             return Err(RequestError::Protocol);
@@ -257,7 +317,7 @@ impl Context {
         let lease = Blob {
             context: self.clone(),
             id,
-            shareable: blob != 0 && flags as Word & api::SHAREABLE != 0,
+            shareable,
             mappable: expected != 0,
         };
         if count != expected {

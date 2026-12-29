@@ -24,6 +24,11 @@ pub trait Driver {
     const DRAIN_UNPOSTED: bool = false;
     const CLIENT_USAGE: bool = false;
     fn unref_events(&self) -> bool { false }
+    fn blob_events(&self) -> bool { false }
+    /// A control completion can share the context's fence event bit.
+    /// It does not require a device timeline or consume any fence.
+    fn watch_blob(&mut self, _: &mut Self::Context, _: Word) -> Option<Word> { None }
+    fn notify_blob(&mut self, _: &mut Self::Context) {}
     fn usage(&self, _: &Self::Context) -> Option<nanami_uapi::gpu::renderer::ClientUsage> {
         None
     }
@@ -74,12 +79,26 @@ struct Resource {
     imports: usize,
 }
 
+#[derive(Clone, Copy)]
+struct BlobRequest {
+    id: u64,
+    bytes: Word,
+    flags: Word,
+    pages: Word,
+}
+
+struct QueuedBlob {
+    request: BlobRequest,
+    result: Option<Result<u32, RequestError>>,
+}
+
 #[derive(Default)]
 struct Slot<C> {
     driver: C,
     owner: Word,
     control: Word,
     ring_head: Option<u32>,
+    blob: Option<QueuedBlob>,
     resident: Word,
     resources: BTreeMap<u32, Resource>,
     // Each attachment pins an original resource. No imports of imports.
@@ -97,11 +116,56 @@ impl<C> Slot<C> {
         if self.ring_head.is_some() { rings::BYTES } else { CONTROL_BYTES }
     }
 
+    fn create_blob(
+        &mut self, driver: &mut impl Driver<Context = C>, request: BlobRequest,
+    ) -> Result<u32, RequestError> {
+        self.failed = true;
+        let BlobRequest { id, bytes, flags, pages: count } = request;
+        let (resource, pages) = driver.blob(&mut self.driver, self.owner, id, bytes, flags)?;
+        if resource == 0
+            || self.resources.contains_key(&resource)
+            || self.attachments.contains_key(&resource)
+        {
+            return Err(RequestError::Protocol);
+        }
+        if count == 0 {
+            if !matches!(pages, Pages::DeviceOnly) {
+                return Err(RequestError::Protocol);
+            }
+        } else {
+            super::endpoint::publish(self.control, CONTROL_BYTES, bytes, pages)?;
+        }
+        self.failed = false;
+        Ok(resource)
+    }
+
+    // Only publish an ID when the owner takes the reply. Until then the
+    // driver alone owns the loan, even on a bad directory or client exit.
+    fn publish_blob(&mut self, request: BlobRequest, resource: u32) -> (Word, Word) {
+        self.resources.insert(resource, Resource {
+            bytes: request.bytes,
+            shareable: request.id != 0 && request.flags & api::SHAREABLE != 0,
+            imports: 0,
+        });
+        self.resident += request.bytes;
+        (resource as Word, request.pages)
+    }
+
     fn dispatch_notifications(&mut self, driver: &mut impl Driver<Context = C>) {
-        let Some(head) = self.ring_head.as_mut() else { return; };
         if self.control == 0 || self.closing {
             return;
         }
+        // QUEUE_BLOB drained earlier ring kicks before accepting the
+        // request. Service it once, before any later kick on this slot.
+        if let Some(job) = &self.blob {
+            if job.result.is_none() {
+                let request = job.request;
+                let result = self.create_blob(driver, request);
+                self.blob = Some(QueuedBlob { request, result: Some(result) });
+                driver.notify_blob(&mut self.driver);
+            }
+        }
+        let Some(head) = self.ring_head.as_mut() else { return; };
         // SAFETY: only OPEN_QUEUED creates a cursor. The provider retains
         // the entire allocation until close has finished using the device.
         let queue = unsafe { rings::Queue::at(self.control) };
@@ -345,7 +409,10 @@ impl<C: Default> Server<C> {
                 let mut bits = if D::SHARED_BLOBS { api::SHARED_BLOBS } else { 0 };
                 if D::CLIENT_USAGE { bits |= api::CLIENT_USAGE; }
                 if driver.unref_events() { bits |= api::UNREF_EVENTS; }
-                if self.ring_notifications { bits |= api::RING_NOTIFICATIONS; }
+                if self.ring_notifications {
+                    bits |= api::RING_NOTIFICATIONS;
+                    if driver.blob_events() { bits |= api::BLOB_EVENTS; }
+                }
                 if driver.context_fences() {
                     bits |= api::CONTEXT_FENCES;
                     if driver.fence_events() { bits |= api::FENCE_EVENTS; }
@@ -387,6 +454,17 @@ impl<C: Default> Server<C> {
             slot.draining = true;
             return slot.poll(driver);
         }
+        if op == api::TAKE_BLOB && value == 0 && size == 0 && !slot.closing {
+            let job = slot.blob.take().ok_or(RequestError::InvalidArgument)?;
+            let resource = job.result.ok_or(RequestError::Protocol)??;
+            if slot.failed || slot.draining { return Err(RequestError::Transport); }
+            return Ok(slot.publish_blob(job.request, resource));
+        }
+        // Reserve the control directory and capacity until the owner
+        // collects the result. Older grants can still be released.
+        if slot.blob.is_some() && op != api::UNREF {
+            return Err(RequestError::InvalidArgument);
+        }
         if slot.closing || ((slot.failed || slot.draining) && op != api::UNREF) {
             return Err(RequestError::Transport);
         }
@@ -401,40 +479,30 @@ impl<C: Default> Server<C> {
                 return driver.watch(&mut slot.driver, peer).map(|badge| (badge, 0));
             }
             api::ATTACH => self.attach(driver, peer, id, value, size)?,
-            api::BLOB => {
+            api::BLOB | api::QUEUE_BLOB => {
                 let flags = size & (PAGE - 1);
                 let bytes = size - flags;
-                let count = api::blob_pages(value as u64, bytes, flags)
+                let pages = api::blob_pages(value as u64, bytes, flags)
                     .ok_or(RequestError::InvalidArgument)?;
                 if !slot.can_add(bytes) {
                     return Err(RequestError::InvalidArgument);
                 }
-                slot.failed = true;
-                let (resource, pages) =
-                    driver.blob(&mut slot.driver, peer, value as u64, bytes, flags)?;
-                if resource == 0 || slot.resources.contains_key(&resource)
-                    || slot.attachments.contains_key(&resource)
-                {
-                    return Err(RequestError::Protocol);
-                }
-                if count == 0 {
-                    if !matches!(pages, Pages::DeviceOnly) {
+                let request = BlobRequest { id: value as u64, bytes, flags, pages };
+                if op == api::QUEUE_BLOB {
+                    if pages == 0 || slot.ring_head.is_none() || !driver.blob_events() {
+                        return Err(RequestError::InvalidArgument);
+                    }
+                    let Some(badge) = driver.watch_blob(&mut slot.driver, peer) else {
+                        return Ok((0, 0));
+                    };
+                    if !badge.is_power_of_two() || badge & api::EVENT_MASK == 0 {
                         return Err(RequestError::Protocol);
                     }
-                } else {
-                    super::endpoint::publish(slot.control, CONTROL_BYTES, bytes, pages)?;
+                    slot.blob = Some(QueuedBlob { request, result: None });
+                    return Ok((badge, 0));
                 }
-                // Only a published resource can be named by UNREF. The
-                // driver's private ledger owns any partially lent blob
-                // until CLOSE, even after a malformed directory.
-                slot.resources.insert(resource, Resource {
-                    bytes,
-                    shareable: value != 0 && flags & api::SHAREABLE != 0,
-                    imports: 0,
-                });
-                slot.resident += bytes;
-                slot.failed = false;
-                return Ok((resource as Word, count));
+                let resource = slot.create_blob(driver, request)?;
+                return Ok(slot.publish_blob(request, resource));
             }
             api::SUBMIT | api::DEFER
                 if value <= api::MAX_RINGS

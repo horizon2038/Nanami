@@ -227,6 +227,14 @@ pub mod venus {
         pub const OPEN_QUEUED: Word = BASE | 13;
         /// Consume published notifications after a failed wake. Never resend.
         pub const FLUSH_QUEUED: Word = BASE | 14;
+        /// Reserve one mappable BLOB on an OPEN_QUEUED context. A nonzero
+        /// reply is a notification bit. Kick RING_EVENT, then use TAKE_BLOB
+        /// to synchronize, including after a lost or coalesced wakeup.
+        /// Zero means no request was queued and BLOB remains available.
+        pub const QUEUE_BLOB: Word = BASE | 15;
+        /// [TAKE_BLOB, context, 0, 0] consumes the result once. The reply
+        /// has the same resource and control directory format as BLOB.
+        pub const TAKE_BLOB: Word = BASE | 16;
         pub const SHARED_BLOBS: Word = 1;
         pub const CONTEXT_FENCES: Word = 2;
         pub const FENCE_EVENTS: Word = 4;
@@ -239,6 +247,7 @@ pub mod venus {
         /// The signal is a scheduling hint, never proof of DMA completion.
         pub const UNREF_EVENTS: Word = 32;
         pub const RING_NOTIFICATIONS: Word = 64;
+        pub const BLOB_EVENTS: Word = 128;
         /// Hint on the GPU provider's bound notification port.
         pub const RING_EVENT: Word = 1 << 15;
         pub const NOTIFY_UNREF: Word = 1;
@@ -275,7 +284,8 @@ pub mod venus {
         pub const MAX_RINGS: Word = 64;
         pub fn accepts(op: Word) -> bool {
             matches!(op, CAPS | OPEN | BLOB | SUBMIT | UNREF | CLOSE | FEATURES | ATTACH |
-                DEFER | POLL | WATCH | DRAIN | USAGE | OPEN_QUEUED | FLUSH_QUEUED)
+                DEFER | POLL | WATCH | DRAIN | USAGE | OPEN_QUEUED | FLUSH_QUEUED |
+                QUEUE_BLOB | TAKE_BLOB)
         }
     }
 }

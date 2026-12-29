@@ -128,6 +128,16 @@ impl nanami_gpu::render::Driver for Device<'_> {
 
     fn unref_events(&self) -> bool { true }
 
+    fn blob_events(&self) -> bool { true }
+
+    fn watch_blob(&mut self, c: &mut Context, owner: Word) -> Option<Word> {
+        self.display.queue.listen(c.id, owner).ok()
+    }
+
+    fn notify_blob(&mut self, c: &mut Context) {
+        self.display.queue.notify_release(c.id);
+    }
+
     fn unref_notify(&mut self, c: &mut Context, id: u32, peer: Word) -> Result<(), RequestError> {
         self.release(c, id, Some(peer))
     }

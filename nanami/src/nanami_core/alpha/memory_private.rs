@@ -68,7 +68,8 @@ impl Alpha {
         if self
             .processes
             .vm_space(target)
-            .is_none_or(|vm| vm.has_backed_pages(0, usize::MAX) || vm.has_device_pages(0, usize::MAX))
+            .is_none_or(|vm| vm.has_backed_pages(0, usize::MAX) || vm.has_device_pages(0, usize::MAX)
+                || vm.has_uncertain_mappings(0, usize::MAX))
         {
             return Err(CapabilityError::IllegalOperation);
         }
@@ -251,15 +252,15 @@ impl Alpha {
                     for (part, deferred) in [(head, false), (tail, true)] {
                         for block in part.chunk_by(|a, b| a.1 == b.1 && a.0 / FRAME_WORD_BYTES == b.0 / FRAME_WORD_BYTES) {
                             let first = shared_cursor + offset;
-                            self.publish_fork_aliases(target, space, block[0].0, block[0].1,
-                                &references[first..first + block.len()], deferred)?;
+                            let _deferred_count = self.publish_fork_aliases(target, space,
+                                block[0].0, block[0].1, &references[first..first + block.len()], deferred)?;
+                            #[cfg(not(test))]
+                            {
+                                deferred_pages += _deferred_count;
+                                if block[0].1 & 2 != 0 { deferred_writable_pages += _deferred_count; }
+                            }
                             offset += block.len();
                         }
-                    }
-                    #[cfg(not(test))]
-                    {
-                        deferred_pages += tail.len();
-                        if group[0].1 & 2 != 0 { deferred_writable_pages += tail.len(); }
                     }
                 }
             } else {
@@ -345,10 +346,11 @@ impl Alpha {
     /// The child is still suspended. The caller has downgraded the source
     /// and retained this entire VA-contiguous block of RAM aliases. A block
     /// has one set of logical rights and fits in a single leaf table.
+    /// Return the number of pages left for demand publication.
     fn publish_fork_aliases(
         &mut self, target: usize, space: CapabilityDescriptor, base: usize, permissions: usize,
         aliases: &[ForkOwner], deferred: bool,
-    ) -> Result<(), CapabilityError> {
+    ) -> Result<usize, CapabilityError> {
         let mut storage = [0; FRAME_WORD_PAGES];
         let frames = &mut storage[..aliases.len()];
         let first = aliases[0].base_page;
@@ -362,7 +364,13 @@ impl Alpha {
         }
         let vm = self.processes.vm_space_mut(target).ok_or(CapabilityError::Fatal)?;
         if deferred {
-            return vm.record_deferred_fork_run(base, frames, permissions).map_err(|_| CapabilityError::Fatal);
+            vm.record_deferred_fork_run(base, frames, permissions).map_err(|_| CapabilityError::Fatal)?;
+            if contiguous && frames.len() == FRAME_WORD_PAGES
+                && self.prefetch_fork_word(target, space, base, permissions, first)?
+            {
+                return Ok(0);
+            }
+            return Ok(frames.len());
         }
         if !vm.page_tables_ready(base) {
             self.memory.ensure_page_tables(space, base, vm)?;
@@ -411,7 +419,7 @@ impl Alpha {
                 offset += 1;
             }
         }
-        Ok(())
+        Ok(0)
     }
 
     pub(super) fn handle_process_private_write(

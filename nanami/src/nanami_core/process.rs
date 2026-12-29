@@ -1350,6 +1350,10 @@ impl ProcessManager {
         self.physical_allocations.snapshot_word_touched(first)
     }
 
+    pub(crate) fn snapshot_word_repeated(&self, first: usize) -> bool {
+        self.physical_allocations.snapshot_word_repeated(first)
+    }
+
     pub fn physical_reference_count(&self, allocation: ProcessPhysicalAllocation) -> usize {
         self.physical_allocations.count(allocation)
     }

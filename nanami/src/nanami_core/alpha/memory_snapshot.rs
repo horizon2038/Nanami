@@ -373,6 +373,25 @@ impl Alpha {
         Some((rights, node, slot))
     }
 
+    /// The fork path has retained every alias, verified that the PFNs
+    /// are consecutive, and recorded a full deferred word at this VA.
+    /// Require a repeated fault on the same live PFN to limit the work
+    /// charged to forks that won't read the parent's cold mappings.
+    pub(super) fn prefetch_fork_word(
+        &mut self, pid: usize, space: CapabilityDescriptor, base: usize, rights: Word, first: usize,
+    ) -> Result<bool, CapabilityError> {
+        if !EAGER_SNAPSHOT_WORDS || !matches!(rights, 1 | 5)
+            || !self.processes.snapshot_word_repeated(first)
+        {
+            return Ok(false);
+        }
+        let Some((node, slot)) = self.memory.ready_ram_slots(first, FRAME_WORD_PAGES) else {
+            return Ok(false);
+        };
+        self.populate_snapshot_word(pid, space, base, FRAME_WORD_PAGES, (rights, node, slot))?;
+        Ok(true)
+    }
+
     fn populate_snapshot_word(&mut self, pid: usize, space: CapabilityDescriptor,
         base: usize, count: usize, (rights, node, slot): (Word, CapabilityDescriptor, usize),
     ) -> Result<(), CapabilityError> {

@@ -815,6 +815,10 @@ impl PhysicalAllocations {
         PAGE_WORD_COUNTS && self.references.pages.touched_word(first)
     }
 
+    pub(super) fn snapshot_word_repeated(&self, first: usize) -> bool {
+        PAGE_WORD_COUNTS && self.references.pages.repeated_word(first)
+    }
+
     pub(super) fn count(&self, allocation: ProcessPhysicalAllocation) -> usize {
         self.references.get(Self::key(allocation)).unwrap_or(0)
     }

@@ -2009,6 +2009,179 @@ fn fork_alias_batches_split_at_rights_and_frame_words_before_deferring() {
     }
 }
 
+fn fork_prefetch_enabled() -> bool {
+    snapshots::EAGER_SNAPSHOT_WORDS && option_env!("NANAMI_PFN_WORD_COUNTS") != Some("0")
+}
+
+#[test]
+fn fork_prefetch_needs_repeated_faults_on_a_complete_readonly_word() {
+    let base = 0x1000000;
+    let hot = base + 70 * PAGE_SIZE;
+    for rights in [1, 4, 5, 3, 7] {
+        let deferred = if rights & 2 == 0 {
+            option_env!("NANAMI_DEFER_FORK_READONLY") != Some("0")
+        } else {
+            option_env!("NANAMI_DEFER_FORK_WRITABLE") != Some("0")
+        };
+        let mut a = Alpha::new();
+        for i in 0..192 {
+            a.page(1, base + i * PAGE_SIZE, i as u8, rights);
+        }
+        for pid in [2, 3] {
+            a.clone_process_vm_private_cow(1, pid).unwrap();
+            assert_eq!(a.processes.vm_space(pid).unwrap().mapping_deferred(hot), deferred);
+            if deferred {
+                assert_eq!(a.handle_populate_snapshot(OsRequestEvent {
+                    identifier: 4, code: 0, arg0: pid, arg1: hot, arg2: if rights == 4 { 4 } else { 1 }, arg3: 0,
+                }), Ok(1));
+            }
+            assert_eq!(a.byte(pid, hot), 70);
+        }
+        a.clone_process_vm_private_cow(1, 4).unwrap();
+        for i in 0..192 {
+            let vm = a.processes.vm_space(4).unwrap();
+            let va = base + i * PAGE_SIZE;
+            let present = !deferred || i < 16
+                || (fork_prefetch_enabled() && matches!(rights, 1 | 5) && (64..128).contains(&i));
+            assert_eq!(vm.mapping_deferred(va), !present, "rights={rights} page={i}");
+            assert_eq!(vm.permissions(va), rights);
+            assert_eq!(vm.private_page_cow_write(va), rights & 2 != 0);
+            let mapped = KERNEL.with_borrow(|k| k.ptes.get(&(504, va)).map(|e| e.1));
+            assert_eq!(mapped, present.then_some(rights & !2));
+            assert_eq!(a.byte(4, va), i as u8);
+        }
+    }
+}
+
+#[test]
+fn fork_prefetch_excludes_partial_words_and_permission_boundaries() {
+    let mut a = Alpha::new();
+    let base = 0x1000000;
+    for i in 0..168 {
+        let frame = a.page(1, base + i * PAGE_SIZE, i as u8, if i < 96 { 5 } else { 1 });
+        if matches!(i, 17 | 71 | 105 | 160) {
+            a.processes.note_snapshot_fault(frame);
+            a.processes.note_snapshot_fault(frame);
+        }
+    }
+    a.clone_process_vm_private_cow(1, 2).unwrap();
+    let vm = a.processes.vm_space(2).unwrap();
+    for i in 0..168 {
+        let va = base + i * PAGE_SIZE;
+        let deferred = i >= 16 && option_env!("NANAMI_DEFER_FORK_READONLY") != Some("0");
+        assert_eq!(vm.mapping_deferred(va), deferred);
+        assert_eq!(vm.permissions(va), if i < 96 { 5 } else { 1 });
+    }
+}
+
+#[test]
+fn fork_prefetch_skips_consecutive_frames_in_different_nodes() {
+    if option_env!("NANAMI_DEFER_FORK_READONLY") == Some("0") { return; }
+    let mut a = Alpha::new();
+    let base = 0x1000000;
+    // Put the synthetic pool's node boundary halfway through word two.
+    let first = 2048 - (1_000_000_000 % 2048) - 96;
+    KERNEL.with_borrow_mut(|k| {
+        k.physical.insert(first - 1, Box::new([0; PAGE_SIZE]));
+    });
+    for i in 0..192 {
+        let frame = a.page(1, base + i * PAGE_SIZE, i as u8, 5);
+        assert_eq!(frame, first + i);
+        if matches!(i, 71 | 136) {
+            a.processes.note_snapshot_fault(frame);
+            a.processes.note_snapshot_fault(frame);
+        }
+    }
+    a.clone_process_vm_private_cow(1, 2).unwrap();
+    let child = a.processes.vm_space(2).unwrap();
+    for i in 64..192 {
+        assert_eq!(child.mapping_deferred(base + i * PAGE_SIZE), i < 128 || !fork_prefetch_enabled());
+    }
+}
+
+#[test]
+fn fork_prefetch_leaves_permuted_frames_deferred_and_in_order() {
+    let mut a = Alpha::new();
+    let base = 0x1000000;
+    for order in 0..128 {
+        // Keep the whole word resident and in one node but swap two PFNs.
+        let i = match order { 84 => 85, 85 => 84, i => i };
+        let frame = a.page(1, base + i * PAGE_SIZE, i as u8, 5);
+        if i == 71 {
+            a.processes.note_snapshot_fault(frame);
+            a.processes.note_snapshot_fault(frame);
+        }
+    }
+    a.clone_process_vm_private_cow(1, 2).unwrap();
+    let child = a.processes.vm_space(2).unwrap();
+    let deferred = option_env!("NANAMI_DEFER_FORK_READONLY") != Some("0");
+    for i in 64..128 {
+        assert_eq!(child.mapping_deferred(base + i * PAGE_SIZE), deferred);
+    }
+    for i in [71, 84, 85] {
+        let va = base + i * PAGE_SIZE;
+        if deferred {
+            assert_eq!(a.handle_populate_snapshot(OsRequestEvent {
+                identifier: 4, code: 0, arg0: 2, arg1: va, arg2: 4, arg3: 0,
+            }), Ok(1));
+        }
+        assert_eq!(KERNEL.with_borrow(|k| k.ptes.get(&(502, va)).map(|pte| pte.1)), Some(5));
+        assert_eq!(a.byte(2, va), i as u8);
+    }
+}
+
+#[test]
+fn fork_prefetch_rejects_an_uncertain_destination_before_retaining_aliases() {
+    let mut a = Alpha::new();
+    let base = 0x1000000;
+    let hot = base + 71 * PAGE_SIZE;
+    for i in 0..128 {
+        let frame = a.page(1, base + i * PAGE_SIZE, i as u8, 5);
+        if i == 71 {
+            a.processes.note_snapshot_fault(frame);
+            a.processes.note_snapshot_fault(frame);
+        }
+    }
+    a.processes.vm_space_mut(2).unwrap().mark_mapping_uncertain(hot);
+    assert_eq!(a.clone_process_vm_private_cow(1, 2), Err(CapabilityError::IllegalOperation));
+    assert!(a.processes.vm_space(2).unwrap().mapping_is_uncertain(hot));
+    assert!(!a.processes.vm_space(2).unwrap().has_backed_pages(0, usize::MAX));
+    assert!(a.processes.find_active_physical_allocation_reference(2, hot, 1).is_none());
+    assert!(!a.processes.vm_space(1).unwrap().private_page_shared(hot));
+}
+
+#[test]
+fn fork_prefetch_failure_keeps_uncertain_leaf_pinned_for_rollback() {
+    if !fork_prefetch_enabled() || option_env!("NANAMI_DEFER_FORK_READONLY") == Some("0") { return; }
+    let base = 0x1000000;
+    for after in [false, true] {
+        let mut a = Alpha::new();
+        for i in 0..128 {
+            let frame = a.page(1, base + i * PAGE_SIZE, i as u8, 5);
+            if i == 71 {
+                a.processes.note_snapshot_fault(frame);
+                a.processes.note_snapshot_fault(frame);
+            }
+        }
+        KERNEL.with_borrow_mut(|k| {
+            k.fail_map = 1;
+            k.fail_map_at = Some(k.maps.len() + 16 + 7);
+            k.fail_map_after_install = after;
+        });
+        assert!(a.clone_process_vm_private_cow(1, 2).is_err());
+        for i in 64..128 {
+            let vm = a.processes.vm_space(2).unwrap();
+            let va = base + i * PAGE_SIZE;
+            // Fatal errors make even the reported prefix uncertain.
+            assert_eq!(vm.mapping_is_uncertain(va), i <= 71, "after={after} page={i}");
+            assert_eq!(vm.frame_may_be_present(va), i <= 71);
+            let owner = a.processes.find_active_physical_allocation_reference(2, va, 1).unwrap();
+            assert_eq!(a.processes.physical_reference_count(owner), 2);
+            assert_eq!(a.byte(1, va), i as u8);
+        }
+    }
+}
+
 #[test]
 fn fork_range_failure_keeps_the_attempted_prefix_and_all_aliases_for_rollback() {
     for (done, success, attempted, confirmed) in

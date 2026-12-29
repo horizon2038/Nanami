@@ -1264,6 +1264,18 @@ Frame, reference count and reservations against the source VM. A failed
 capacity hint falls back to a sparse list with the same selection rules.
 Detaching a page still uses a 56-byte reference with the owner and slot
 index.
+
+For runs eligible for deferred fork mappings, Alpha normally installs
+the first 16 pages of a run of at least 128 pages. After two snapshot
+faults on the same live physical page, it can also install a full aligned
+64-page group containing that page. Only uniform R or RX mappings backed by
+consecutive frames in one ready RAM node qualify. Alpha first retains every
+alias and records the child's permissions and deferred backing. It then uses
+the same range operation and partial-failure tracking as demand population.
+Fault history is only a hint. Removing the final reference clears that page's
+history, including when a count slot is recycled. Writable aliases still
+fault on first use beyond the prefix.
+
 A separate VM index records shared private backing without
 changing R/W/X bits or capability descriptors. Normal native and FreeBSD forks
 retain the zero-option eager protocol, as do production non-x86 backends.

@@ -1,6 +1,6 @@
 //! Exact per-PFN counts grouped by 64 adjacent pages. Never a sharing proof:
 //! callers still validate live ownership, Frames and VM permissions normally.
-use super::{Index, Key, Link, REFERENCE_PARTITION_BITS, REFERENCE_PARTITIONS};
+use super::{Index, Key, REFERENCE_PARTITION_BITS, REFERENCE_PARTITIONS};
 use alloc::vec::Vec;
 use core::cell::Cell;
 
@@ -8,13 +8,22 @@ const PAGES: usize = 64;
 const CHUNK_WORDS: usize = 32;
 
 struct Word {
-    key: usize,
+    // A live word has a PFN key. After removal from the index this slot
+    // stores the next free slot instead, with usize::MAX ending the list.
+    key_or_next: usize,
     present: u64,
     // Faulted pages of live snapshots. A hint for choosing when to install
     // already approved mappings, never an ownership or permissions check.
     touched: u64,
-    next_free: Link,
+    repeated: u64,
     counts: [usize; PAGES],
+}
+
+impl Word {
+    fn next_free(&self) -> Option<usize> {
+        debug_assert_eq!(self.present, 0);
+        (self.key_or_next != usize::MAX).then_some(self.key_or_next)
+    }
 }
 
 #[cfg(test)]
@@ -47,6 +56,39 @@ mod tests {
         assert!(!counts.touched_word(320));
     }
 
+    #[test]
+    fn repeated_faults_track_individual_pages_and_forget_recycled_words() {
+        let mut counts = PageCounts::default();
+        for page in 0..192 {
+            counts.increment(page);
+            counts.note_fault(page);
+        }
+        for page in [0, 63, 64, 65, 127, 191] {
+            counts.increment(page);
+            counts.note_fault(page);
+            let (slot, offset, n) = counts.entry(page);
+            counts.retire(slot, offset, n);
+            for start in 0..=128 {
+                assert_eq!(counts.repeated_word(start), (start..start + PAGES).contains(&page));
+            }
+            counts.remove(page);
+            counts.note_fault(page);
+            counts.increment(page);
+            counts.note_fault(page);
+            for start in 0..=128 { assert!(!counts.repeated_word(start)); }
+        }
+        for page in 0..192 { counts.remove(page); }
+        counts.note_fault(usize::MAX);
+        counts.increment(usize::MAX);
+        counts.note_fault(usize::MAX);
+        assert!(!counts.repeated_word(usize::MAX));
+        counts.note_fault(usize::MAX);
+        assert!(counts.repeated_word(usize::MAX));
+        counts.remove(usize::MAX);
+        counts.increment(64);
+        assert!(!counts.repeated_word(64));
+    }
+
     fn check(counts: &PageCounts, model: &BTreeMap<usize, usize>) {
         let actual: BTreeMap<_, _> = counts.entries().collect();
         assert_eq!(&actual, model);
@@ -58,12 +100,13 @@ mod tests {
             let word = counts.word(slot);
             assert_eq!(word.present, 0);
             assert!(word.counts.iter().all(|value| *value == 0));
-            free = word.next_free.get();
+            assert_eq!(word.touched | word.repeated, 0);
+            free = word.next_free();
         }
         assert_eq!(slots.len(), counts.free_len);
         for &(key, slot) in counts.indices.iter().flat_map(|index| index.slots.iter().flatten()) {
             let word = counts.word(slot);
-            assert_eq!(word.key, key);
+            assert_eq!(word.key_or_next, key);
             assert_ne!(word.present, 0);
             assert!(!slots.contains(&slot));
         }
@@ -240,7 +283,7 @@ impl PageCounts {
                 // A retired slot can be reused for another physical word.
                 // Compare its current complete key and live presence, not just
                 // a cached ordinal. Zero counts remain representable/present.
-                if word.key == key && word.present != 0 { return Some(slot); }
+                if word.present != 0 && word.key_or_next == key { return Some(slot); }
             }
         }
         let slot = self.indices[Self::partition(key)].get(key)?;
@@ -286,19 +329,19 @@ impl PageCounts {
         self.indices[partition].try_reserve(1).expect("physical page count index exhausted");
         self.reserve_storage(1).expect("physical page count metadata exhausted");
         let slot = if let Some(slot) = self.free {
-            let next = self.word(slot).next_free.get();
+            let next = self.word(slot).next_free();
             let word = self.word_mut(slot);
             debug_assert_eq!(word.present, 0);
             debug_assert!(word.counts.iter().all(|count| *count == 0));
-            word.key = key;
-            word.next_free = Link::new(None);
+            debug_assert_eq!(word.touched | word.repeated, 0);
+            word.key_or_next = key;
             self.free = next;
             self.free_len -= 1;
             slot
         } else {
             let slot = self.len;
             self.chunks[slot / CHUNK_WORDS].push(Word {
-                key, present: 0, touched: 0, next_free: Link::new(None), counts: [0; PAGES],
+                key_or_next: key, present: 0, touched: 0, repeated: 0, counts: [0; PAGES],
             });
             self.len += 1;
             slot
@@ -331,15 +374,25 @@ impl PageCounts {
     pub(super) fn note_fault(&mut self, page: usize) {
         if let Some(slot) = self.find(page / PAGES) {
             let word = self.word_mut(slot);
-            word.touched |= word.present & (1u64 << (page % PAGES));
+            let bit = word.present & (1u64 << (page % PAGES));
+            word.repeated |= word.touched & bit;
+            word.touched |= bit;
         }
     }
 
-    /// A virtual word need not start on a physical word boundary.
     pub(super) fn touched_word(&self, first: usize) -> bool {
+        self.hinted_word(first, |word| word.touched)
+    }
+
+    pub(super) fn repeated_word(&self, first: usize) -> bool {
+        self.hinted_word(first, |word| word.repeated)
+    }
+
+    /// A virtual word need not start on a physical word boundary.
+    fn hinted_word(&self, first: usize, mask: impl Fn(&Word) -> u64) -> bool {
         let key = first / PAGES;
         let shift = first % PAGES;
-        let bits = |key| self.find(key).map_or(0, |slot| self.word(slot).touched);
+        let bits = |key| self.find(key).map_or(0, |slot| mask(self.word(slot)));
         bits(key) >> shift != 0 || (shift != 0 && bits(key + 1) << (PAGES - shift) != 0)
     }
 
@@ -375,11 +428,12 @@ impl PageCounts {
         word.counts[offset] = 0;
         word.present &= !(1u64 << offset);
         word.touched &= !(1u64 << offset);
+        word.repeated &= !(1u64 << offset);
         if word.present == 0 {
-            let key = word.key;
+            let key = word.key_or_next;
             assert_eq!(self.indices[Self::partition(key)].remove(key), Some(slot));
             let free = self.free;
-            self.word_mut(slot).next_free = Link::new(free);
+            self.word_mut(slot).key_or_next = free.unwrap_or(usize::MAX);
             self.free = Some(slot);
             self.free_len += 1;
         }
@@ -403,7 +457,7 @@ impl PageCounts {
         self.chunks.iter().flat_map(|chunk| chunk.iter()).flat_map(|word| {
             (0..PAGES).filter_map(move |offset| {
                 (word.present & (1u64 << offset) != 0)
-                    .then_some((word.key * PAGES + offset, word.counts[offset]))
+                    .then(|| (word.key_or_next * PAGES + offset, word.counts[offset]))
             })
         })
     }

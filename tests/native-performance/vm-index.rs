@@ -958,6 +958,36 @@ fn packed_frame_snapshot_reserves_once_without_changing_collected_metadata() {
 }
 
 #[test]
+fn fork_snapshot_uses_backed_permission_words_and_current_exceptions() {
+    let mut vm = VmSpace::new();
+    let high = usize::MAX & !(64 * 4096 - 1);
+    let mut expected = Vec::new();
+    for base in [0, 4 << 20, high] {
+        vm.prepare_frame_word(base, 64);
+        for i in 0..64 {
+            let va = base + i * 4096;
+            vm.record_frame(va, i + 1).unwrap();
+            vm.set_permissions(va, i % 8);
+        }
+        vm.mark_mapping_uncertain(base + 4096);
+        vm.set_permissions(base + 4 * 4096, usize::MAX);
+        vm.set_permissions(base + 5 * 4096, 0);
+        vm.record_frame(base + 11, 73).unwrap();
+        vm.set_permissions(base + 11, 3);
+        vm.set_permissions(base + 12 * 4096, 1);
+        for i in 0..64 {
+            let va = base + i * 4096;
+            expected.push((va, vm.permissions(va)));
+            if i == 0 { expected.push((base + 11, 3)); }
+        }
+    }
+    VmSpace::take_immutable_permission_counts();
+    let actual = vm.fork_backed_pages();
+    assert_eq!(actual, expected);
+    assert_eq!(VmSpace::take_immutable_permission_counts().0, 3);
+}
+
+#[test]
 fn fork_snapshot_skips_reservations_and_preserves_backed_rights() {
     let mut vm = VmSpace::new();
     vm.set_permission_words(0, 4096 * 4096, 3);

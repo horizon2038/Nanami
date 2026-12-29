@@ -122,8 +122,12 @@ impl PagePermissions {
     }
 
     fn get(&self, va: usize) -> Option<usize> {
+        self.get_with(va, |word| self.packed_word(word))
+    }
+
+    fn get_with<'a>(&'a self, va: usize, lookup: impl FnOnce(usize) -> Option<&'a [u64; 3]>) -> Option<usize> {
         if va & 4095 == 0 {
-            if let Some(planes) = self.packed_word(va >> 18) {
+            if let Some(planes) = lookup(va >> 18) {
                 let bit = (va >> 12) & 63;
                 let revoked = ((planes[0] >> bit) & 1)
                     | (((planes[1] >> bit) & 1) << 1) | (((planes[2] >> bit) & 1) << 2);
@@ -1338,8 +1342,25 @@ impl VmSpace {
     pub(crate) fn fork_backed_pages(&self) -> alloc::vec::Vec<(usize, usize)> {
         let mut pages = alloc::vec::Vec::new();
         let _ = pages.try_reserve_exact(self.count_backed_aligned_pages(0, usize::MAX));
+        // Look up one set of permission planes per occupied word. An
+        // intervening exceptional key never changes the cached planes.
+        let mut word = NO_PERMISSION_WORD;
+        let mut planes = None;
         self.frame_by_va.visit_range(0, usize::MAX, |va, _| {
-            pages.push((va, self.permissions(va)));
+            let rights = if self.mapping_is_uncertain(va) {
+                0
+            } else {
+                self.permissions.get_with(va, |key| {
+                    if key != word {
+                        #[cfg(test)]
+                        PERMISSION_POINT_QUERIES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                        planes = self.permissions.packed_word(key);
+                        word = key;
+                    }
+                    planes
+                }).unwrap_or(7)
+            };
+            pages.push((va, rights));
         });
         pages
     }

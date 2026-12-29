@@ -114,7 +114,7 @@ fn release_wakes_once_and_close_or_signal_cannot_retarget_a_waiter() {
                     args: [4, 7, usize::MAX, 0, 0, 0]
                 },
                 unix_io_resource: 0,
-                entries: [PollFd::EMPTY; LINUX_FD_MAX],
+                entries: [PollFd::EMPTY; PollFd::INLINE],
                 count: 0,
                 sources: READY_RECORD_LOCK,
                 files_generation: 0,

@@ -1388,7 +1388,7 @@ fn buffered_tcp_select_skips_native_queries_only_for_read_only_interest() {
     let mut wait = ReadinessWait {
         context: LinuxSyscallContext::default(),
         unix_io_resource: 0,
-        entries: [PollFd::EMPTY; LINUX_FD_MAX], count: 1,
+        entries: [PollFd::EMPTY; PollFd::INLINE], count: 1,
         sources: 0, files_generation: 0, unix_interests: Default::default(), deadline: None, select: true,
     };
     wait.entries[0] = PollFd { fd: 6, events: LINUX_POLLIN, revents: 0 };
@@ -1994,6 +1994,39 @@ fn pipe_hints_skip_unrelated_stable_descriptions_and_preserve_real_wakes() {
         assert!(r.managed[0].readiness_wait.is_none());
         assert_eq!(fds[2].revents, events);
         RETURNS.with(|values| assert_eq!(&*values.borrow(), &[(101, 1)]));
+    }
+}
+
+#[test]
+fn parked_pipe_filters_keep_the_last_interest_across_the_inline_boundary() {
+    for count in [PollFd::INLINE, PollFd::INLINE + 1, LINUX_FD_MAX] {
+        let mut r = runtime();
+        FILES_GENERATION.with(|epoch| epoch.set(9));
+        r.files[4].posix_fd = 17;
+        let mut fds = vec![fd(-1, 0); count];
+        fds[count - 1] = fd(4, LINUX_POLLIN);
+        assert_eq!(poll(&mut r, &mut fds, -1), EmulationAction::Park);
+        fds[count - 1] = fd(-1, 0);
+        if count > PollFd::INLINE {
+            let wait = r.managed[0].readiness_wait.as_ref().unwrap();
+            let wide = r.readiness_waiters.take_entries(0);
+            assert!(r.readiness_waiters.parked_entries(0, wait).is_none());
+            assert_eq!(wide.len(), count);
+            assert!(r.readiness_waiters.store_entries(0, wide));
+        }
+        r.pipe_queries.set(0);
+        r.readiness_changes = READY_PIPE_READ;
+        r.pipe_wake_targets = pipe_limits::pipe_target(7);
+        handle_readiness_changes(&mut r);
+        assert_eq!(r.pipe_queries.get(), usize::from(option_env!("NANAMI_STABLE_FD_WAKE_FILTER") == Some("0")));
+        assert!(r.managed[0].readiness_wait.is_some());
+        r.pipe.len = 1;
+        r.readiness_changes = READY_PIPE_READ;
+        r.pipe_wake_targets = pipe_limits::pipe_target(17);
+        handle_readiness_changes(&mut r);
+        assert_eq!(fds[count - 1].revents, LINUX_POLLIN);
+        assert!(r.managed[0].readiness_wait.is_none());
+        assert!(r.readiness_waiters.take_entries(0).is_empty());
     }
 }
 
@@ -2667,8 +2700,33 @@ fn stopped_readiness_waiter_only_wakes_after_continue() {
 }
 
 #[test]
+#[ignore = "host timings for poll snapshots"]
+fn poll_snapshot_benchmark() {
+    use std::{hint::black_box, time::Instant};
+    println!("SNAPSHOT bytes={}", std::mem::size_of::<ReadinessWait>());
+    for count in [1, 2, 8, 16, 32, 64, 65, 128, 256] {
+        let mut r = runtime();
+        let mut fds = vec![fd(-1, 0); count];
+        fds[count - 1] = fd(4, LINUX_POLLIN);
+        let n = 30_000;
+        let start = Instant::now();
+        for _ in 0..n {
+            assert_eq!(poll(black_box(&mut r), &mut fds, -1), EmulationAction::Park);
+            wake_readiness_waiters(black_box(&mut r), READY_PIPE);
+            r.pipe.len = 1;
+            wake_readiness_waiters(black_box(&mut r), READY_PIPE);
+            assert!(r.managed[0].readiness_wait.is_none());
+            assert_eq!(fds[count - 1].revents, LINUX_POLLIN);
+            r.pipe.len = 0;
+            RETURNS.with(|v| v.borrow_mut().clear());
+        }
+        println!("SNAPSHOT n={count} ns={}", start.elapsed().as_nanos() / n);
+    }
+}
+
+#[test]
 fn readiness_snapshot_boundaries_keep_parked_interests_and_completion_counts() {
-    for count in [0, 1, 8, 9, LINUX_FD_MAX] {
+    for count in [0, 1, 8, 9, 63, 64, 65, LINUX_FD_MAX] {
         let mut r = runtime();
         let mut output = vec![fd(4, LINUX_POLLIN); count];
         assert_eq!(poll(&mut r, &mut output, 25), EmulationAction::Park);
@@ -2679,7 +2737,9 @@ fn readiness_snapshot_boundaries_keep_parked_interests_and_completion_counts() {
             wake_readiness_waiters(&mut r, READY_PIPE);
             let wait = r.managed[0].readiness_wait.as_ref().unwrap();
             assert_eq!(wait.count, count);
-            for entry in &wait.entries[..count] {
+            let saved = r.readiness_waiters.parked_entries(0, wait).unwrap();
+            assert_eq!(saved.len(), count);
+            for entry in saved {
                 assert_eq!((entry.fd, entry.events, entry.revents), (4, LINUX_POLLIN, 0));
             }
         }
@@ -2702,14 +2762,14 @@ fn readiness_snapshot_boundaries_keep_parked_interests_and_completion_counts() {
 #[test]
 fn pending_poll_scans_preserve_interest_tail_and_nonzero_select_error_results() {
     for select in [false, true] {
-      for count in [1, 8, 9, LINUX_FD_MAX] {
+      for count in [1, 8, 9, PollFd::INLINE] {
         let mut r = runtime();
         let descriptor = if select { 5 } else { 4 };
         if select { r.pipe.readers = 0; }
-        let mut entries = [PollFd::EMPTY; LINUX_FD_MAX];
+        let mut entries = [PollFd::EMPTY; PollFd::INLINE];
         entries[0] = fd(descriptor, if select { LINUX_POLLPRI } else { LINUX_POLLIN });
-        if count < LINUX_FD_MAX {
-            entries[LINUX_FD_MAX - 1] = PollFd { fd: 47, events: 0x1234, revents: 0x5678 };
+        if count < PollFd::INLINE {
+            entries[PollFd::INLINE - 1] = PollFd { fd: 47, events: 0x1234, revents: 0x5678 };
         }
         let mut output = [PollFd::EMPTY; LINUX_FD_MAX];
         output[0] = fd(descriptor, LINUX_POLLIN);
@@ -2731,8 +2791,8 @@ fn pending_poll_scans_preserve_interest_tail_and_nonzero_select_error_results() 
                 (descriptor, if select { LINUX_POLLPRI } else { LINUX_POLLIN }));
             assert_eq!(wait.entries[0].revents, if select { LINUX_POLLERR } else { 0 });
             assert_eq!(wait.sources, if select { READY_PIPE } else { READY_PIPE | READY_PIPE_READ });
-            if count < LINUX_FD_MAX {
-                let tail = &wait.entries[LINUX_FD_MAX - 1];
+            if count < PollFd::INLINE {
+                let tail = &wait.entries[PollFd::INLINE - 1];
                 assert_eq!((tail.fd, tail.events, tail.revents), (47, 0x1234, 0x5678));
             }
         }
@@ -2762,7 +2822,7 @@ fn pty_deadline_is_published_before_scan_and_preserves_the_interest_snapshot() {
         kind: LinuxFileKind::PtySlave,
         ..LinuxFile::EMPTY
     });
-    let mut entries = [PollFd::EMPTY; LINUX_FD_MAX];
+    let mut entries = [PollFd::EMPTY; PollFd::INLINE];
     entries[0] = fd(descriptor, LINUX_POLLIN);
     let context = LinuxSyscallContext {
         number: SYS_READ,
@@ -3017,8 +3077,11 @@ fn sparse_select_entries_match_scalar_fd_scan_at_every_nfds_boundary() {
                         | (if sets[2][word] & bit != 0 { LINUX_POLLPRI } else { 0 });
                     (events != 0).then_some((fd as i32, events, 0i16))
                 }).collect();
-                let wait = read_poll_set(&mut r, 1, ctx, &mut Vec::new()).unwrap();
-                let actual: Vec<_> = wait.entries[..wait.count].iter()
+                let mut wide = Vec::new();
+                let wait = read_poll_set(&mut r, 1, ctx, &mut wide).unwrap();
+                let entries = if wide.is_empty() { &wait.entries[..wait.count] } else { &wide[..] };
+                assert_eq!(entries.len(), wait.count);
+                let actual: Vec<_> = entries.iter()
                     .map(|entry| (entry.fd, entry.events, entry.revents)).collect();
                 assert_eq!(actual, expected);
                 assert!(wait.select);
@@ -3066,13 +3129,16 @@ fn select_outputs_boundary_fds_without_touching_the_tail() {
             let context = LinuxSyscallContext { number,
                 args: [nfds, sets[0].as_mut_ptr() as Word, sets[1].as_mut_ptr() as Word,
                     sets[2].as_mut_ptr() as Word, 0, 0] };
-            let mut wait = read_poll_set(&mut r, 1, context, &mut Vec::new()).unwrap();
-            for entry in &mut wait.entries[..wait.count] {
+            let mut wide = Vec::new();
+            let mut wait = read_poll_set(&mut r, 1, context, &mut wide).unwrap();
+            let entries = if wide.is_empty() { &mut wait.entries[..wait.count] } else { &mut wide[..] };
+            assert_eq!(entries.len(), nfds);
+            for entry in entries {
                 if entry.fd as usize == nfds - 1 {
                     entry.revents = LINUX_POLLIN | LINUX_POLLOUT | LINUX_POLLPRI;
                 }
             }
-            assert_eq!(write_poll_set(&mut r, 1, &wait, &[]), Ok(3));
+            assert_eq!(write_poll_set(&mut r, 1, &wait, &wide), Ok(3));
             for set in sets {
                 let words = nfds.div_ceil(64);
                 for (index, value) in set.iter().copied().enumerate() {
@@ -4302,7 +4368,7 @@ fn epoll_input_pump_is_shared_by_watches_and_outer_poll_scan() {
     assert_eq!(epoll::complete(&mut r, 1, ctx), Ok(0));
     let complete_pumps = core::mem::take(&mut r.pumps);
     let mut wait = ReadinessWait {
-        context: ctx, unix_io_resource: 0, entries: [PollFd::EMPTY; LINUX_FD_MAX], count: 3,
+        context: ctx, unix_io_resource: 0, entries: [PollFd::EMPTY; PollFd::INLINE], count: 3,
         sources: 0, files_generation: 0, unix_interests: Default::default(), deadline: None, select: false,
     };
     for (entry, fd) in wait.entries.iter_mut().zip([ep, 0, 1]) {
@@ -4370,7 +4436,7 @@ fn epoll_input_pump_resets_between_batches_and_skips_disarmed_or_write_only() {
     r.key_ready = false;
     r.pumps = 0;
     let mut wait = ReadinessWait {
-        context: ctx, unix_io_resource: 0, entries: [PollFd::EMPTY; LINUX_FD_MAX], count: 4,
+        context: ctx, unix_io_resource: 0, entries: [PollFd::EMPTY; PollFd::INLINE], count: 4,
         sources: 0, files_generation: 0, unix_interests: Default::default(), deadline: None, select: false,
     };
     for (entry, fd) in wait.entries.iter_mut().zip([0, ep, second, 1]) {
@@ -5076,7 +5142,7 @@ fn final_close_removes_registration_and_ids_cannot_alias_recycled_fds() {
 }
 
 fn parked_unix_read(resource: Word, descriptor: Word) -> ReadinessWait {
-    let mut entries = [PollFd::EMPTY; LINUX_FD_MAX];
+    let mut entries = [PollFd::EMPTY; PollFd::INLINE];
     entries[0] = fd(descriptor as i32, LINUX_POLLIN);
     ReadinessWait {
         context: LinuxSyscallContext { number: SYS_READ, args: [descriptor, 0, 1, 0, 0, 0] },
@@ -5102,7 +5168,9 @@ fn parked_unix_io_filters_and_retries_its_held_description_not_a_reused_fd() {
         r.unix_wake_targets = targets;
         handle_readiness_changes(&mut r);
         assert!(r.managed[0].readiness_wait.is_some());
-        assert_eq!(r.unix_queries.get(), 0);
+        // Without endpoint filtering, scan only the held description.
+        let scans = usize::from(option_env!("NANAMI_UNIX_ENDPOINT_WAKE") == Some("0"));
+        assert_eq!(r.unix_queries.get(), scans);
         assert!(r.unix_retries.is_empty());
         // Even a matching spurious notification must not marshal guest I/O.
         let mut targets = UnixWakeTargets::EMPTY;

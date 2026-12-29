@@ -103,6 +103,16 @@ impl WaiterSlots {
         true
     }
 
+    /// Borrow a parked snapshot before the wake path takes its wide entries.
+    /// A missing or incomplete snapshot cannot certify a negative wake hint.
+    pub fn parked_entries<'a>(&'a self, slot: usize, wait: &'a ReadinessWait) -> Option<&'a [PollFd]> {
+        if wait.count <= PollFd::INLINE {
+            return Some(&wait.entries[..wait.count]);
+        }
+        let entries = self.wide.get(slot)?;
+        (entries.len() == wait.count).then_some(entries.as_slice())
+    }
+
     pub fn take_entries(&mut self, slot: usize) -> Vec<PollFd> {
         self.wide.get_mut(slot).map(core::mem::take).unwrap_or_default()
     }
@@ -251,7 +261,13 @@ pub struct PollFd {
 }
 
 impl PollFd {
-    pub const INLINE: usize = if LINUX_FD_MAX < 256 { LINUX_FD_MAX } else { 256 };
+    // Keep one mask's worth of entries beside each task. Larger snapshots
+    // use WaiterSlots storage only for calls that actually need it.
+    pub const INLINE: usize = if LINUX_FD_MAX < Word::BITS as usize {
+        LINUX_FD_MAX
+    } else {
+        Word::BITS as usize
+    };
     pub const EMPTY: Self = Self {
         fd: -1,
         events: 0,

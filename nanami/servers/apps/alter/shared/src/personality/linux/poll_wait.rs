@@ -293,7 +293,7 @@ fn unix_wait_selection(runtime: &Runtime, index: usize, wait: &ReadinessWait,
     let mut previously_empty = true;
     // Consult current descriptions rather than caching descriptor identities:
     // another task may replace an FD through CLONE_FILES while this one waits.
-    for (position, entry) in wait.entries[..wait.count].iter().enumerate() {
+    for (position, entry) in wait.entries.get(..wait.count)?.iter().enumerate() {
         previously_empty &= entry.revents == 0;
         if entry.fd < 0 { continue; }
         let Some(file) = files.get(entry.fd as usize)
@@ -332,18 +332,21 @@ fn unix_wait_selection(runtime: &Runtime, index: usize, wait: &ReadinessWait,
 
 // A pipe transition cannot change an unrelated waiter. Check current epoll
 // registrations even with a stable fd table. Keep mixed wakes, close, unknown
-// descriptions and wide polls on the ordinary scan path.
+// descriptions and very large polls on the ordinary scan path.
 fn unrelated_pipes(
     runtime: &Runtime, index: usize, wait: &ReadinessWait, targets: Word,
 ) -> bool {
-    if wait.files_generation == 0 || wait.count == 0 || wait.count > PollFd::INLINE
+    // Bound the extra walk on a matching wake independently of the inline capacity.
+    const FILTER_LIMIT: usize = 256;
+    if wait.files_generation == 0 || wait.count == 0 || wait.count > FILTER_LIMIT
         || option_env!("NANAMI_STABLE_FD_WAKE_FILTER") == Some("0")
     {
         return false;
     }
     let Some((files, generation)) = runtime.linux_files_at(index) else { return false };
     if generation != wait.files_generation { return false; }
-    for entry in &wait.entries[..wait.count] {
+    let Some(entries) = runtime.readiness_waiters.parked_entries(index, wait) else { return false };
+    for entry in entries {
         if entry.revents != 0 { return false; }
         if entry.fd < 0 { continue; }
         let Some(file) = files.get(entry.fd as usize) else { return false };

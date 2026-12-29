@@ -2,7 +2,7 @@
 //! Memfd aliases use backing identity plus byte offset. Anonymous waits
 //! keep the private and unflagged queues distinct even at the same VA.
 use super::*;
-use crate::state::task_sync::{FutexDomain, FutexKey, FutexWait, WaitQueue};
+use crate::state::task_sync::{FutexDomain, FutexKey, FutexWait, WaitQueue, WaitSet};
 
 const PRIVATE: Word = 128;
 const CLOCK_REALTIME: Word = 256;
@@ -138,16 +138,8 @@ fn waiting(runtime: &Runtime, pid: Word) -> bool {
 pub(super) fn next_deadline(runtime: &Runtime) -> Option<Word> {
     runtime
         .tasks
-        .waiters()
-        .filter_map(|(pid, wait)| {
-            if wait.result.is_some() {
-                return None;
-            }
-            // An untimed wait cannot contribute to the alarm. Avoid the
-            // managed-process lookup until a deadline actually exists.
-            let deadline = wait.deadline?;
-            waiting(runtime, pid).then_some(deadline)
-        })
+        .candidates(WaitSet::Timed)
+        .filter_map(|(pid, wait)| waiting(runtime, pid).then_some(wait.deadline?))
         .min()
 }
 
@@ -159,9 +151,7 @@ fn complete(
     };
     let (pcb, context, personality) = (process.pcb, process.signal_context, process.personality);
     process.signal_waiting = false;
-    if let Some(task) = runtime.tasks.ensure_at(task_index, pid) {
-        task.wait = None;
-    }
+    runtime.tasks.set_wait_at(task_index, pid, None);
     record_syscall_result(runtime, pid, context.number, value);
     if crate::process::write_personality_syscall_return(pcb, context, value, personality).is_ok() {
         let _ = runtime.resume_guest_by(pid, pcb, waker);
@@ -169,7 +159,7 @@ fn complete(
 }
 
 pub(super) fn pump(runtime: &mut Runtime) {
-    pump_from(runtime, 0, None, true);
+    pump_waiters(runtime, None, WaitSet::All);
 }
 
 // A targeted wake only needs pending completions and waits which
@@ -181,23 +171,22 @@ fn needs_completion_check(runtime: &Runtime, wait: &FutexWait) -> bool {
 
 /// Report when removing a wait could change the active alarm, including
 /// a timeout unrelated to the address that triggered this pass.
-fn pump_from(
-    runtime: &mut Runtime, mut cursor: usize, handoff: Option<(Word, Word)>, sweep: bool,
+fn pump_waiters(
+    runtime: &mut Runtime, handoff: Option<(Word, Word)>, set: WaitSet,
 ) -> bool {
+    let mut cursor = 0;
     let now = runtime.monotonic_ticks;
     let mut rearm = false;
     // This walk only updates existing Task.wait fields. No helper inserts or
     // removes task rows, so slot order stays stable without a snapshot Vec.
-    while let Some((pid, wait)) = runtime.tasks.next_waiter(&mut cursor) {
+    while let Some((pid, wait)) = runtime.tasks.next_waiter(&mut cursor, set) {
         // A targeted wake has marked every selected row.
-        if !sweep && !needs_completion_check(runtime, &wait) {
+        if matches!(set, WaitSet::Completions { .. }) && !needs_completion_check(runtime, &wait) {
             continue;
         }
         if !waiting(runtime, pid) {
             rearm |= poll_wait::can_change_alarm(runtime, wait.deadline);
-            if let Some(task) = runtime.tasks.ensure_at(cursor - 1, pid) {
-                task.wait = None;
-            }
+            runtime.tasks.set_wait_at(cursor - 1, pid, None);
             continue;
         }
         let value = wait.result.or_else(|| {
@@ -219,12 +208,9 @@ fn pump_from(
                 }
             }
             if runtime.is_signal_stopped(pid) {
-                if let Some(wait) = runtime
-                    .tasks
-                    .ensure_at(cursor - 1, pid)
-                    .and_then(|task| task.wait.as_mut())
-                {
-                    wait.result = Some(value);
+                if wait.result.is_none() {
+                    let result = Some(FutexWait { result: Some(value), ..wait });
+                    runtime.tasks.set_wait_at(cursor - 1, pid, result);
                 }
             } else {
                 // This pass also drains unrelated timeouts and previously
@@ -241,38 +227,32 @@ fn wake(
     runtime: &mut Runtime, key: FutexKey, count: Word, bitset: u32, caller: Option<Word>,
 ) -> Result<Word, i32> {
     let waker = caller.filter(|_| count == 1 && key.domain == FutexDomain::Private);
-    wake_matching(runtime, count, waker, |wait| wait.key == key && wait.bitset & bitset != 0)
+    wake_matching(runtime, count, waker, WaitSet::Key(key), |wait| {
+        wait.key == key && wait.bitset & bitset != 0
+    })
 }
 
 fn wake_matching(
-    runtime: &mut Runtime, count: Word, waker: Option<Word>, matches: impl Fn(&FutexWait) -> bool,
+    runtime: &mut Runtime, count: Word, waker: Option<Word>,
+    candidates: WaitSet, matches: impl Fn(&FutexWait) -> bool,
 ) -> Result<Word, i32> {
     let mut handoff = None;
     let mut cursor = 0;
     let mut woken = 0;
-    let mut first = None;
     while woken < count {
-        let Some((pid, wait)) = runtime.tasks.next_waiter(&mut cursor) else { break; };
-        let matched = wait.result.is_none() && matches(&wait);
-        // Skip the same unrelated prefix in the completion pass.
-        if !matched && !needs_completion_check(runtime, &wait) { continue; }
-        first.get_or_insert(cursor - 1);
-        if !matched || !waiting(runtime, pid) { continue; }
-        // Mark every selected result before pumping completions, as before.
-        // Updating this row does not change another row's eligibility/order.
-        if let Some(wait) = runtime
-            .tasks
-            .ensure_at(cursor - 1, pid)
-            .and_then(|task| task.wait.as_mut())
-        {
-            wait.result = Some(0);
-            handoff = waker.map(|by| (by, pid));
+        let Some((pid, wait)) = runtime.tasks.next_waiter(&mut cursor, candidates) else { break; };
+        if wait.result.is_some() || !matches(&wait) || !waiting(runtime, pid) {
+            continue;
         }
+        // Select before delivery. The completion walk merges these results
+        // with pending stopped tasks and unrelated timeouts in slot order.
+        let result = Some(FutexWait { result: Some(0), ..wait });
+        runtime.tasks.set_wait_at(cursor - 1, pid, result);
+        handoff = waker.map(|by| (by, pid));
         woken += 1;
     }
-    // On a complete miss the cursor is at the end. For a zero-count wake
-    // it stays at zero so timeouts and pending results still get delivered.
-    if pump_from(runtime, first.unwrap_or(cursor), handoff, false) {
+    let through = runtime.clock_deadline.filter(|&end| runtime.monotonic_ticks < end).unwrap_or(Word::MAX);
+    if pump_waiters(runtime, handoff, WaitSet::Completions { through }) {
         arm_clock_timer(runtime)?;
     }
     Ok(woken)
@@ -284,9 +264,9 @@ pub(crate) fn park(
     runtime: &mut Runtime, pid: Word, mut context: LinuxSyscallContext, wait: FutexWait,
 ) -> Result<(), i32> {
     context.number = SYS_FUTEX;
-    let previous = runtime.tasks.ensure(pid).ok_or(ENOMEM)?.wait.replace(wait);
+    let previous = runtime.tasks.replace_wait(pid, Some(wait)).map_err(|_| ENOMEM)?;
     if !runtime.park_signal_waiter(pid, Word::MAX, context) {
-        runtime.tasks.ensure(pid).unwrap().wait = None;
+        let _ = runtime.tasks.replace_wait(pid, None);
         return Err(ESRCH);
     }
     // An interrupted timed wait can leave a stale entry until the next pump.
@@ -298,7 +278,7 @@ pub(crate) fn park(
         return Ok(());
     }
     if let Err(errno) = arm_clock_timer(runtime) {
-        runtime.tasks.ensure(pid).unwrap().wait = None;
+        let _ = runtime.tasks.replace_wait(pid, None);
         runtime.managed_process_mut(pid).unwrap().signal_waiting = false;
         return Err(errno);
     }
@@ -314,7 +294,7 @@ pub(crate) fn wake_private_batch(
     runtime: &mut Runtime, pid: Word, addresses: &[u8],
 ) -> Result<(), i32> {
     let scope = runtime.vm_group(pid);
-    wake_matching(runtime, Word::MAX, None, |wait| {
+    wake_matching(runtime, Word::MAX, None, WaitSet::All, |wait| {
         wait.key.queue == WaitQueue::Address && wait.key.domain == FutexDomain::Private
             && wait.key.scope == scope
             && addresses.chunks_exact(size_of::<Word>())
@@ -323,7 +303,7 @@ pub(crate) fn wake_private_batch(
 }
 
 pub(crate) fn waiter_count(runtime: &Runtime, key: FutexKey) -> usize {
-    runtime.tasks.waiters()
+    runtime.tasks.candidates(WaitSet::Key(key))
         .filter(|(pid, wait)| wait.key == key && wait.result.is_none() && waiting(runtime, *pid))
         .count()
 }

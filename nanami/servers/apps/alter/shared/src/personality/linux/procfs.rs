@@ -479,7 +479,7 @@ fn state(runtime: &Runtime, process: &ManagedProcess) -> &'static str {
         || runtime
             .tasks
             .get(process.pid)
-            .is_some_and(|task| task.wait.is_some())
+            .is_some_and(|task| task.wait().is_some())
     {
         "S (sleeping)"
     } else {

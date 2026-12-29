@@ -2,9 +2,6 @@
 use super::Word;
 use alloc::vec::Vec;
 
-#[cfg(test)]
-static PID_CHECKS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaitQueue {
     Address,
@@ -41,72 +38,220 @@ pub struct Task {
     pub pid: Word,
     pub clear_tid: Word,
     pub robust_list: Word,
-    pub wait: Option<FutexWait>,
+    wait: Option<FutexWait>,
+}
+
+// Each mask covers one consecutive group of slots, in the same order as
+// the task table. Key collisions only select extra rows for the full key
+// and bitset check. Timeouts and completions have independent masks so
+// that a wake on one address can still deliver unrelated results.
+#[derive(Default)]
+struct WaitMasks {
+    by_key: [u64; 32],
+    waiting: u64,
+    timed: u64,
+    // Meaningful while timed != 0. An earlier active alarm can cover the
+    // entire group without pulling each waiting task into cache.
+    earliest: Word,
+    ready: u64,
+}
+
+impl FutexKey {
+    fn bucket(self) -> usize {
+        // Include page number and word offset. A common layout puts one
+        // lock at the same offset on each page.
+        let word = self.address >> 2;
+        (self.scope ^ word ^ (word >> 5) ^ (word >> 10) ^ (word >> 15)) & 31
+    }
+}
+
+const SLOTS: usize = u64::BITS as usize;
+
+#[derive(Clone, Copy)]
+pub enum WaitSet {
+    All,
+    Timed,
+    Completions { through: Word },
+    Key(FutexKey),
+}
+
+impl WaitMasks {
+    fn replace(
+        &mut self, entries: &[Task], slot: usize, old: Option<FutexWait>, new: Option<FutexWait>,
+    ) {
+        let bit = 1u64 << (slot % SLOTS);
+        if let Some(wait) = old {
+            self.by_key[wait.key.bucket()] &= !bit;
+            self.waiting &= !bit;
+            self.ready &= !bit;
+            if self.timed & bit != 0 {
+                self.timed &= !bit;
+                if wait.deadline == Some(self.earliest) {
+                    self.earliest = Word::MAX;
+                    let base = slot - slot % SLOTS;
+                    let mut rows = self.timed;
+                    while rows != 0 {
+                        let index = base + rows.trailing_zeros() as usize;
+                        let end = entries[index].wait.unwrap().deadline.unwrap();
+                        self.earliest = self.earliest.min(end);
+                        rows &= rows - 1;
+                    }
+                }
+            }
+        }
+        if let Some(wait) = new {
+            self.by_key[wait.key.bucket()] |= bit;
+            self.waiting |= bit;
+            if wait.result.is_some() {
+                self.ready |= bit;
+            } else if let Some(end) = wait.deadline {
+                self.earliest = if self.timed == 0 { end } else { self.earliest.min(end) };
+                self.timed |= bit;
+            }
+        }
+    }
+
+    fn candidates(&self, set: WaitSet) -> u64 {
+        match set {
+            WaitSet::All => self.waiting,
+            WaitSet::Timed => self.timed,
+            WaitSet::Completions { through } if self.earliest > through => self.ready,
+            WaitSet::Completions { .. } => self.timed | self.ready,
+            WaitSet::Key(key) => self.by_key[key.bucket()],
+        }
+    }
+}
+
+impl Task {
+    pub fn wait(&self) -> Option<FutexWait> {
+        self.wait
+    }
 }
 
 pub struct Tasks {
     entries: Vec<Task>,
+    masks: Vec<WaitMasks>,
+    #[cfg(test)]
+    pid_checks: core::cell::Cell<usize>,
 }
 
 impl Tasks {
     pub const fn new() -> Self {
         Self {
             entries: Vec::new(),
+            masks: Vec::new(),
+            #[cfg(test)]
+            pid_checks: core::cell::Cell::new(0),
         }
     }
+
     pub fn get(&self, pid: Word) -> Option<&Task> {
         self.entries.iter().find(|task| task.pid == pid)
     }
-    pub fn ensure(&mut self, pid: Word) -> Option<&mut Task> {
-        let index = if let Some(index) = self.entries.iter().position(|task| {
+
+    fn slot(&mut self, pid: Word) -> Option<usize> {
+        if let Some(index) = self.entries.iter().position(|task| {
             #[cfg(test)]
-            PID_CHECKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            self.pid_checks.set(self.pid_checks.get() + 1);
             task.pid == pid
         }) {
-            index
-        } else {
-            self.entries.try_reserve(1).ok()?;
-            self.entries.push(Task {
-                pid,
-                ..Task::default()
-            });
-            self.entries.len() - 1
-        };
-        self.entries.get_mut(index)
-    }
-    #[cfg(test)]
-    pub fn take_pid_checks(&self) -> usize {
-        PID_CHECKS.swap(0, core::sync::atomic::Ordering::Relaxed)
-    }
-    /// Reuse a request-local slot only when its current PID still matches.
-    /// Stale/out-of-range hints retain the normal lookup/creation semantics.
-    pub fn ensure_at(&mut self, index: usize, pid: Word) -> Option<&mut Task> {
-        if self.entries.get(index).is_some_and(|task| {
-            #[cfg(test)]
-            PID_CHECKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            task.pid == pid
-        }) {
-            return self.entries.get_mut(index);
+            return Some(index);
         }
-        self.ensure(pid)
-    }
-    pub fn remove(&mut self, pid: Word) {
-        if let Some(index) = self.entries.iter().position(|task| task.pid == pid) {
-            self.entries.swap_remove(index);
+        self.entries.try_reserve(1).ok()?;
+        let index = self.entries.len();
+        if index % SLOTS == 0 {
+            self.masks.try_reserve(1).ok()?;
+            self.masks.push(WaitMasks::default());
         }
-    }
-    pub fn waiters(&self) -> impl Iterator<Item = (Word, FutexWait)> + '_ {
-        self.entries
-            .iter()
-            .filter_map(|task| task.wait.map(|wait| (task.pid, wait)))
+        self.entries.push(Task { pid, ..Task::default() });
+        Some(index)
     }
 
-    /// Request-local walk in the same slot order as waiters(). The caller may
-    /// update existing waits between items, but must not insert/remove tasks.
-    pub fn next_waiter(&self, cursor: &mut usize) -> Option<(Word, FutexWait)> {
-        while let Some(task) = self.entries.get(*cursor) {
+    pub fn ensure(&mut self, pid: Word) -> Option<&mut Task> {
+        let index = self.slot(pid)?;
+        self.entries.get_mut(index)
+    }
+
+    #[cfg(test)]
+    pub fn take_pid_checks(&self) -> usize {
+        self.pid_checks.replace(0)
+    }
+
+    fn check_slot(&self, index: usize, pid: Word) -> bool {
+        self.entries.get(index).is_some_and(|task| {
+            #[cfg(test)]
+            self.pid_checks.set(self.pid_checks.get() + 1);
+            task.pid == pid
+        })
+    }
+
+    fn replace(&mut self, index: usize, wait: Option<FutexWait>) -> Option<FutexWait> {
+        let old = core::mem::replace(&mut self.entries[index].wait, wait);
+        self.masks[index / SLOTS].replace(&self.entries, index, old, wait);
+        old
+    }
+
+    pub fn replace_wait(
+        &mut self, pid: Word, wait: Option<FutexWait>,
+    ) -> Result<Option<FutexWait>, ()> {
+        let index = self.slot(pid).ok_or(())?;
+        Ok(self.replace(index, wait))
+    }
+
+    /// Reuse a slot only if its PID still matches. A stale hint falls
+    /// back to the normal lookup, including after a swap removal.
+    pub fn set_wait_at(&mut self, index: usize, pid: Word, wait: Option<FutexWait>) -> bool {
+        if !self.check_slot(index, pid) {
+            return self.replace_wait(pid, wait).is_ok();
+        }
+        self.replace(index, wait);
+        true
+    }
+
+    pub fn remove(&mut self, pid: Word) {
+        if let Some(index) = self.entries.iter().position(|task| task.pid == pid) {
+            let last = self.entries.len() - 1;
+            self.replace(index, None);
+            if index != last {
+                let moved = self.replace(last, None);
+                self.entries.swap_remove(index);
+                self.replace(index, moved);
+            } else {
+                self.entries.pop();
+            }
+            if last % SLOTS == 0 {
+                self.masks.pop();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn waiters(&self) -> impl Iterator<Item = (Word, FutexWait)> + '_ {
+        self.candidates(WaitSet::All)
+    }
+
+    /// A key bucket is a filter. Always compare the complete futex key
+    /// and, where applicable, the bitset before taking action.
+    pub fn candidates(&self, set: WaitSet) -> impl Iterator<Item = (Word, FutexWait)> + '_ {
+        let mut cursor = 0;
+        core::iter::from_fn(move || self.next_waiter(&mut cursor, set))
+    }
+
+    /// Return candidates in slot order. The caller may replace waits
+    /// between items, but must not insert or remove task rows.
+    pub fn next_waiter(&self, cursor: &mut usize, set: WaitSet) -> Option<(Word, FutexWait)> {
+        while let Some(group) = self.masks.get(*cursor / SLOTS) {
+            let mask = group.candidates(set) >> (*cursor % SLOTS);
+            if mask == 0 {
+                *cursor += SLOTS - (*cursor % SLOTS);
+                continue;
+            }
+            *cursor += mask.trailing_zeros() as usize;
+            let task = &self.entries[*cursor];
             *cursor += 1;
-            if let Some(wait) = task.wait { return Some((task.pid, wait)); }
+            if let Some(wait) = task.wait {
+                return Some((task.pid, wait));
+            }
         }
         None
     }
@@ -122,19 +267,89 @@ mod tests {
         for (pid, value) in [(0, 1), (7, 2), (Word::MAX, 3)] {
             tasks.ensure(pid).unwrap().clear_tid = value;
         }
-        tasks.ensure_at(1, 7).unwrap().robust_list = 70;
+        tasks.ensure(7).unwrap().robust_list = 70;
         tasks.remove(0);
-        tasks.ensure_at(0, 7).unwrap().clear_tid = 72;
+        let wait = FutexWait {
+            key: FutexKey { queue: WaitQueue::Address, scope: 1, address: 4, domain: FutexDomain::Private },
+            bitset: 1, timeout_errno: 110, deadline: None, result: None,
+        };
+        assert!(tasks.set_wait_at(0, 7, Some(wait)));
+        assert!(tasks.get(Word::MAX).unwrap().wait.is_none());
+        assert_eq!(tasks.get(7).unwrap().wait.unwrap().key, wait.key);
         assert_eq!(tasks.get(Word::MAX).unwrap().clear_tid, 3);
-        assert_eq!((tasks.get(7).unwrap().clear_tid, tasks.get(7).unwrap().robust_list), (72, 70));
-        tasks.ensure_at(usize::MAX, Word::MAX).unwrap().robust_list = 33;
-        tasks.ensure_at(0, 99).unwrap().clear_tid = 99;
+        assert_eq!((tasks.get(7).unwrap().clear_tid, tasks.get(7).unwrap().robust_list), (2, 70));
+        assert!(tasks.set_wait_at(usize::MAX, Word::MAX, Some(wait)));
+        assert!(tasks.set_wait_at(0, 99, Some(wait)));
         assert_eq!(tasks.entries.len(), 3);
         tasks.remove(7);
-        tasks.ensure_at(1, Word::MAX).unwrap().robust_list = 35;
-        assert_eq!(tasks.get(99).unwrap().clear_tid, 99);
-        let task = tasks.ensure_at(0, Word::MAX).unwrap();
-        assert_eq!((task.clear_tid, task.robust_list), (3, 35));
+        assert!(tasks.set_wait_at(1, Word::MAX, None));
+        assert!(tasks.get(99).unwrap().wait.is_some());
+        assert!(tasks.get(Word::MAX).unwrap().wait.is_none());
+    }
+
+    #[test]
+    fn candidates_follow_wait_changes_and_cross_word_slot_moves() {
+        let mut tasks = Tasks::new();
+        let key = FutexKey {
+            queue: WaitQueue::Address,
+            scope: 1,
+            address: 4096,
+            domain: FutexDomain::Private,
+        };
+        let collision = FutexKey { address: key.address + (1 << 24), ..key };
+        assert_eq!(collision.bucket(), key.bucket());
+        let wait = FutexWait {
+            key, bitset: 1, deadline: None, result: None, timeout_errno: 110,
+        };
+        let check = |tasks: &Tasks| {
+            for (rows, masks) in tasks.entries.chunks(SLOTS).zip(&tasks.masks) {
+                let earliest = rows.iter().filter_map(|task| {
+                    let wait = task.wait?;
+                    wait.result.is_none().then_some(wait.deadline?)
+                }).min();
+                assert_eq!(earliest, (masks.timed != 0).then_some(masks.earliest));
+                if let Some(end) = earliest {
+                    assert_eq!(masks.candidates(WaitSet::Completions { through: end - 1 }), masks.ready);
+                    assert_eq!(masks.candidates(WaitSet::Completions { through: end }), masks.ready | masks.timed);
+                }
+            }
+            for set in [WaitSet::All, WaitSet::Key(key), WaitSet::Timed, WaitSet::Completions { through: Word::MAX }] {
+                let expected: Vec<_> = tasks.entries.iter().filter_map(|task| {
+                    let row = task.wait?;
+                    let present = match set {
+                        WaitSet::All => true,
+                        WaitSet::Key(k) => row.key.bucket() == k.bucket(),
+                        WaitSet::Timed => row.deadline.is_some() && row.result.is_none(),
+                        WaitSet::Completions { .. } => row.result.is_some() || row.deadline.is_some(),
+                    };
+                    present.then_some(task.pid)
+                }).collect();
+                let actual: Vec<_> = tasks.candidates(set).map(|(pid, _)| pid).collect();
+                assert_eq!(actual, expected);
+            }
+        };
+        for pid in 0..=192 {
+            let row = match pid % 5 {
+                0 => None,
+                1 => Some(wait),
+                2 => Some(FutexWait { key: collision, deadline: Some(50 + pid % 13), ..wait }),
+                3 => Some(FutexWait { result: Some(0), ..wait }),
+                _ => Some(FutexWait { key: FutexKey { address: 0, ..key }, ..wait }),
+            };
+            tasks.replace_wait(pid, row).unwrap();
+        }
+        check(&tasks);
+        for pid in [63, 64, 1, 128, 192, 0, 127] {
+            tasks.remove(pid);
+            check(&tasks);
+        }
+        for pid in (0..=192).rev() {
+            tasks.remove(pid);
+            check(&tasks);
+        }
+        assert!(tasks.masks.is_empty());
+        tasks.replace_wait(17, Some(wait)).unwrap();
+        check(&tasks);
     }
 
     #[test]
@@ -145,7 +360,7 @@ mod tests {
             task.clear_tid = pid * 8;
             task.robust_list = pid * 16;
             if pid % 3 != 0 {
-                task.wait = Some(FutexWait {
+                tasks.replace_wait(pid, Some(FutexWait {
                     timeout_errno: 110,
                     key: FutexKey {
                         queue: WaitQueue::Address, scope: pid % 4, address: pid * 4096,
@@ -153,20 +368,20 @@ mod tests {
                     },
                     bitset: 1u32 << (pid % 32), deadline: (pid % 2 == 0).then_some(pid * 100),
                     result: (pid % 5 == 0).then_some(0),
-                });
+                })).unwrap();
             }
         }
         for pid in [1, 13, 40] { tasks.remove(pid); }
         let expected: Vec<_> = tasks.waiters().collect();
         let mut cursor = 0;
         let mut visited = 0;
-        while let Some((pid, wait)) = tasks.next_waiter(&mut cursor) {
+        while let Some((pid, wait)) = tasks.next_waiter(&mut cursor, WaitSet::All) {
             let (old_pid, old_wait) = expected[visited];
             assert_eq!((pid, wait.key, wait.bitset, wait.deadline, wait.result),
                 (old_pid, old_wait.key, old_wait.bitset, old_wait.deadline, old_wait.result));
             let task = tasks.ensure(pid).unwrap();
             assert_eq!((task.clear_tid, task.robust_list), (pid * 8, pid * 16));
-            task.wait = None;
+            tasks.set_wait_at(cursor - 1, pid, None);
             visited += 1;
         }
         assert_eq!(visited, expected.len());

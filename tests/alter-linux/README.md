@@ -1840,6 +1840,22 @@ Each case runs two warmups and prints seven timed trials including the
 two barriers. Divide `ns` by the printed `calls` or `pairs` and compare
 per-boot medians. Thread creation and join run outside those intervals.
 
+To measure just the supervisor lookup, run the release host benchmark
+from the repository root.
+
+```sh
+cargo test --locked --release --manifest-path tests/native-performance/Cargo.toml \
+    --test linux-readiness futex_wake_miss_benchmark -- --ignored --nocapture
+```
+
+This times 20,000 unrelated private wakes with 8, 64, 256 or 1,024 tasks.
+Each sleeper waits on a different word. The two cases use no deadlines
+or a timeout on every fourth task covered by an earlier alarm. Candidate
+masks cover 64 task slots at a time. A key hash only selects candidates
+for a full key and bitset comparison. The completion pass also checks
+pending results and timed waits in slot order. These timings exclude
+guest IPC, scheduling and the cost of resuming a waiter.
+
 For a separate diagnostic run on four CPUs, add `-DCHECK_PLACEMENT`.
 Each handoff thread records its starting and ending CPU, successful
 waits (`blocked`) and waits that saw an already changed word (`raced`).

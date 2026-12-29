@@ -370,6 +370,11 @@ impl Process {
 struct Task {
     wait: Option<()>,
 }
+impl Task {
+    fn wait(&self) -> Option<()> {
+        self.wait
+    }
+}
 struct Tasks;
 impl Tasks {
     fn get(&self, _: usize) -> Option<&Task> {

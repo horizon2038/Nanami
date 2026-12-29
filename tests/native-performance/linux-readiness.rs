@@ -6713,34 +6713,38 @@ fn futex_deadline_ignores_untimed_completed_stale_and_nonfutex_waits() {
         ..Process::default()
     }).collect();
     for pid in 1..=64 {
-        r.tasks.ensure(pid).unwrap().wait = Some(task_sync::FutexWait {
+        r.tasks.replace_wait(pid, Some(task_sync::FutexWait {
             timeout_errno: ETIMEDOUT,
             key: task_sync::FutexKey { queue: task_sync::WaitQueue::Address, scope: 1, address: pid * 4096, domain: task_sync::FutexDomain::Private },
             bitset: u32::MAX, deadline: None, result: None,
-        });
+        })).unwrap();
     }
     FUTEX_DEADLINE_PROCESS_LOOKUPS.with(|count| count.set(0));
     assert_eq!(futex::next_deadline(&r), None);
     let untimed = FUTEX_DEADLINE_PROCESS_LOOKUPS.with(|count| count.replace(0));
     for (pid, deadline) in [(2, 110), (3, 90), (4, 80), (5, 70), (6, 60)] {
-        r.tasks.ensure(pid).unwrap().wait.as_mut().unwrap().deadline = Some(deadline);
+        let wait = r.tasks.get(pid).unwrap().wait().unwrap();
+        r.tasks.replace_wait(pid, Some(task_sync::FutexWait { deadline: Some(deadline), ..wait })).unwrap();
     }
     r.managed[2].exited = true;
     r.managed[3].signal_context.number = SYS_READ;
     r.managed[4].signal_waiting = false;
-    r.tasks.ensure(6).unwrap().wait.as_mut().unwrap().result = Some(0);
-    r.tasks.ensure(99).unwrap().wait = Some(task_sync::FutexWait {
+    let wait = r.tasks.get(6).unwrap().wait().unwrap();
+    r.tasks.replace_wait(6, Some(task_sync::FutexWait { result: Some(0), ..wait })).unwrap();
+    r.tasks.replace_wait(99, Some(task_sync::FutexWait {
         timeout_errno: ETIMEDOUT,
         key: task_sync::FutexKey { queue: task_sync::WaitQueue::Address, scope: 1, address: 0, domain: task_sync::FutexDomain::Private },
         bitset: 1, deadline: Some(50), result: None,
-    });
+    })).unwrap();
     // Only pid 2 is both timed and currently blocked in this syscall.
     assert_eq!(futex::next_deadline(&r), Some(110));
     let mixed = FUTEX_DEADLINE_PROCESS_LOOKUPS.with(|count| count.replace(0));
     println!("FUTEX-DEADLINE-GATE process-lookups untimed={untimed} mixed={mixed}");
-    r.tasks.ensure(2).unwrap().wait.as_mut().unwrap().deadline = Some(Word::MAX);
+    let wait = r.tasks.get(2).unwrap().wait().unwrap();
+    r.tasks.replace_wait(2, Some(task_sync::FutexWait { deadline: Some(Word::MAX), ..wait })).unwrap();
     assert_eq!(futex::next_deadline(&r), Some(Word::MAX));
-    r.tasks.ensure(2).unwrap().wait.as_mut().unwrap().result = Some(-(ETIMEDOUT as isize));
+    let wait = r.tasks.get(2).unwrap().wait().unwrap();
+    r.tasks.replace_wait(2, Some(task_sync::FutexWait { result: Some(-(ETIMEDOUT as isize)), ..wait })).unwrap();
     assert_eq!(futex::next_deadline(&r), None);
 }
 
@@ -6753,11 +6757,11 @@ fn futex_pump_reuses_walk_slots_when_clearing_stale_waiters() {
             let task = r.tasks.ensure(pid).unwrap();
             task.clear_tid = pid * 8;
             task.robust_list = pid * 16;
-            task.wait = Some(task_sync::FutexWait {
+            r.tasks.replace_wait(pid, Some(task_sync::FutexWait {
                 timeout_errno: ETIMEDOUT,
                 key: task_sync::FutexKey { queue: task_sync::WaitQueue::Address, scope: pid, address: pid * 4096, domain: task_sync::FutexDomain::Private },
                 bitset: u32::MAX, deadline: None, result: None,
-            });
+            })).unwrap();
         }
         r.tasks.take_pid_checks();
         futex::pump(&mut r);
@@ -6765,7 +6769,7 @@ fn futex_pump_reuses_walk_slots_when_clearing_stale_waiters() {
         for index in 0..rows {
             let pid = index + 100;
             let task = r.tasks.get(pid).unwrap();
-            assert!(task.wait.is_none());
+            assert!(task.wait().is_none());
             assert_eq!((task.clear_tid, task.robust_list), (pid * 8, pid * 16));
         }
         RETURNS.with(|values| assert!(values.borrow().is_empty()));
@@ -6793,14 +6797,14 @@ fn futex_pump_and_wake_keep_wait_state_without_temporary_allocations() {
         args: [&value as *const _ as Word, 128, 42, 0, 0, 0] };
     let stale = r.tasks.ensure(99).unwrap();
     stale.clear_tid = 1234;
-    stale.wait = Some(task_sync::FutexWait {
+    r.tasks.replace_wait(99, Some(task_sync::FutexWait {
         timeout_errno: ETIMEDOUT,
         key: task_sync::FutexKey { queue: task_sync::WaitQueue::Address, scope: 1, address: &value as *const _ as Word, domain: task_sync::FutexDomain::Private },
         bitset: u32::MAX, deadline: None, result: None,
-    });
+    })).unwrap();
     assert_eq!(futex::dispatch(&mut r, 1, context), EmulationAction::Park);
     let (_, pump) = allocations(|| futex::pump(&mut r));
-    assert!(r.tasks.get(99).unwrap().wait.is_none());
+    assert!(r.tasks.get(99).unwrap().wait().is_none());
     assert_eq!(r.tasks.get(99).unwrap().clear_tid, 1234);
     assert!(r.managed[0].signal_waiting);
     let wake = LinuxSyscallContext { number: SYS_FUTEX,
@@ -6812,19 +6816,19 @@ fn futex_pump_and_wake_keep_wait_state_without_temporary_allocations() {
     let (result, woken) = allocations(|| futex::dispatch(&mut r, 2, wake));
     assert_eq!(result, EmulationAction::Return(1));
     assert!(!r.managed[0].signal_waiting);
-    assert!(r.tasks.get(1).unwrap().wait.is_none());
+    assert!(r.tasks.get(1).unwrap().wait().is_none());
     RETURNS.with(|values| assert_eq!(*values.borrow(), [(101, 0)]));
     assert_eq!(futex::dispatch(&mut r, 1, context), EmulationAction::Park);
     r.managed[0].signals_mut().stopped = true;
     let (result, stopped) = allocations(|| futex::dispatch(&mut r, 2, wake));
     assert_eq!(result, EmulationAction::Return(1));
-    assert_eq!(r.tasks.get(1).unwrap().wait.unwrap().result, Some(0));
+    assert_eq!(r.tasks.get(1).unwrap().wait().unwrap().result, Some(0));
     assert!(r.managed[0].signal_waiting);
     RETURNS.with(|values| assert_eq!(values.borrow().len(), 1));
     r.managed[0].signals_mut().stopped = false;
     let (_, continued) = allocations(|| futex::pump(&mut r));
     assert!(!r.managed[0].signal_waiting);
-    assert!(r.tasks.get(1).unwrap().wait.is_none());
+    assert!(r.tasks.get(1).unwrap().wait().is_none());
     RETURNS.with(|values| assert_eq!(*values.borrow(), [(101, 0), (101, 0)]));
     println!("FUTEX-WAITER-CURSOR pump={pump} wake-zero={zero} wake={woken} stopped-wake={stopped} continue={continued}");
     assert_eq!([pump, zero, woken, stopped, continued], [0; 5]);
@@ -6891,14 +6895,93 @@ fn futex_waiters_for_wake(deadline: impl Fn(Word) -> Option<Word>) -> Runtime {
         signal_context: wait, ..Process::default()
     }).collect();
     for pid in 1..=64 {
-        r.tasks.ensure(pid).unwrap().wait = Some(task_sync::FutexWait {
+        r.tasks.replace_wait(pid, Some(task_sync::FutexWait {
             key: task_sync::FutexKey {
                 queue: task_sync::WaitQueue::Address, scope: 1, address: pid * 4096, domain: task_sync::FutexDomain::Private,
             },
             bitset: 1, timeout_errno: ETIMEDOUT, deadline: deadline(pid), result: None,
-        });
+        })).unwrap();
     }
     r
+}
+
+#[test]
+fn wake_filters_hash_collisions_without_reordering_other_groups() {
+    let mut r = futex_waiters_for_wake(|_| None);
+    let first = r.tasks.get(1).unwrap().wait().unwrap();
+    // A non-matching word in the same bucket must not consume the limit.
+    let alias = task_sync::FutexKey { address: 4096 + (1 << 24), ..first.key };
+    r.tasks.replace_wait(1, Some(task_sync::FutexWait { key: alias, ..first })).unwrap();
+    r.tasks.replace_wait(2, Some(task_sync::FutexWait { bitset: 2, ..first })).unwrap();
+    r.tasks.replace_wait(3, Some(first)).unwrap();
+    r.tasks.replace_wait(64, Some(first)).unwrap();
+    let wake = LinuxSyscallContext { number: SYS_FUTEX, args: [4096, 10 | 128, 1, 0, 0, 1] };
+    assert_eq!(futex::dispatch(&mut r, 65, wake), EmulationAction::Return(1));
+    RETURNS.with(|returns| assert_eq!(*returns.borrow(), [(103, 0)]));
+    assert_eq!(futex::dispatch(&mut r, 65, wake), EmulationAction::Return(1));
+    RETURNS.with(|returns| assert_eq!(*returns.borrow(), [(103, 0), (164, 0)]));
+    assert_eq!(futex::dispatch(&mut r, 65, wake), EmulationAction::Return(0));
+    assert!(r.tasks.get(1).unwrap().wait().is_some());
+    assert!(r.tasks.get(2).unwrap().wait().is_some());
+    assert!(r.arms.is_empty());
+}
+
+#[test]
+fn an_earlier_alarm_covers_each_group_only_until_its_first_deadline() {
+    let mut r = futex_waiters_for_wake(|pid| Some(400 + pid));
+    let rows = |r: &Runtime, through| r.tasks
+        .candidates(task_sync::WaitSet::Completions { through })
+        .map(|(pid, _)| pid).collect::<Vec<_>>();
+    let first = r.tasks.get(1).unwrap().wait().unwrap();
+    let second = r.tasks.get(2).unwrap().wait().unwrap();
+    assert!(rows(&r, 400).is_empty());
+    assert_eq!(rows(&r, 401).len(), 64);
+    let equal = task_sync::FutexWait { deadline: first.deadline, ..second };
+    r.tasks.replace_wait(2, Some(equal)).unwrap();
+    r.tasks.replace_wait(1, None).unwrap();
+    assert_eq!(rows(&r, 401).len(), 63);
+    r.tasks.replace_wait(2, Some(task_sync::FutexWait { result: Some(0), ..equal })).unwrap();
+    assert_eq!(rows(&r, 402), [2]);
+    assert_eq!(rows(&r, 403).len(), 63);
+    r.tasks.replace_wait(1, Some(task_sync::FutexWait { deadline: Some(0), ..first })).unwrap();
+    assert_eq!(rows(&r, 0).len(), 64);
+    r.tasks.remove(1);
+    assert_eq!(rows(&r, 402), [2]);
+}
+
+#[test]
+#[ignore = "measure futex wake misses with parked threads"]
+fn futex_wake_miss_benchmark() {
+    for (n, timed) in [8, 64, 256, 1024].into_iter().flat_map(|n| [(n, false), (n, true)]) {
+        let mut r = runtime();
+        r.clock_deadline = timed.then_some(101);
+        let wait = LinuxSyscallContext { number: SYS_FUTEX, args: [0; 6] };
+        r.managed = (1..=n).map(|pid| Process {
+            pid, pcb: pid + 100, vm_group: 1, signal_waiting: pid != 1,
+            signal_context: wait, ..Process::default()
+        }).collect();
+        for pid in 2..=n {
+            r.tasks.replace_wait(pid, Some(task_sync::FutexWait {
+                key: task_sync::FutexKey {
+                    queue: task_sync::WaitQueue::Address, scope: 1, address: pid * 4096,
+                    domain: task_sync::FutexDomain::Private,
+                },
+                bitset: u32::MAX, timeout_errno: ETIMEDOUT,
+                deadline: (timed && pid % 4 == 0).then_some(200 + pid), result: None,
+            })).unwrap();
+        }
+        const TRIALS: u128 = 20_000;
+        let start = std::time::Instant::now();
+        for i in 0..TRIALS as Word {
+            let address = (i + n + 1) * 4096;
+            let wake = LinuxSyscallContext { args: [address, 1 | 128, 1, 0, 0, 0], ..wait };
+            let result = futex::dispatch(std::hint::black_box(&mut r), 1, wake);
+            assert_eq!(result, EmulationAction::Return(0));
+        }
+        println!("futex wake miss tasks={n} timed={timed} ns={}", start.elapsed().as_nanos() / TRIALS);
+        assert_eq!(r.tasks.waiters().count(), n - 1);
+        assert!(r.arms.is_empty());
+    }
 }
 
 #[test]
@@ -6913,7 +6996,8 @@ fn unrelated_untimed_futex_wakes_skip_task_lookups_but_drain_stopped_results() {
     assert_eq!(r.tasks.waiters().count(), 64);
 
     // A wake on another key must still deliver pending results on resume.
-    r.tasks.ensure(57).unwrap().wait.as_mut().unwrap().result = Some(0);
+    let wait = r.tasks.get(57).unwrap().wait().unwrap();
+    r.tasks.replace_wait(57, Some(task_sync::FutexWait { result: Some(0), ..wait })).unwrap();
     assert_eq!(futex::dispatch(&mut r, 65, wake), EmulationAction::Return(0));
     assert_eq!(r.tasks.waiters().count(), 63);
     RETURNS.with(|returns| assert_eq!(*returns.borrow(), [(157, 0)]));
@@ -6934,7 +7018,8 @@ fn unrelated_untimed_futex_wakes_skip_task_lookups_but_drain_stopped_results() {
     assert!(r.arms.is_empty());
 
     // A deadline before the matching row must still be delivered in slot order.
-    r.tasks.ensure(3).unwrap().wait.as_mut().unwrap().deadline = Some(r.monotonic_ticks);
+    let wait = r.tasks.get(3).unwrap().wait().unwrap();
+    r.tasks.replace_wait(3, Some(task_sync::FutexWait { deadline: Some(r.monotonic_ticks), ..wait })).unwrap();
     let later = LinuxSyscallContext { args: [63 * 4096, 10 | 128, 1, 0, 0, 1], ..wake };
     assert_eq!(futex::dispatch(&mut r, 65, later), EmulationAction::Return(1));
     assert_eq!(r.tasks.waiters().count(), 59);
@@ -6959,7 +7044,7 @@ fn unrelated_futex_wakes_skip_waiters_covered_by_an_earlier_alarm() {
     r.managed[1].signal_waiting = false;
     r.monotonic_ticks = 203;
     futex::pump(&mut r);
-    assert!(r.tasks.get(2).unwrap().wait.is_none());
+    assert!(r.tasks.get(2).unwrap().wait().is_none());
     assert_eq!(futex::next_deadline(&r), Some(204));
     RETURNS.with(|returns| assert_eq!(*returns.borrow(), [(101, 0), (164, 0), (103, -(ETIMEDOUT as isize))]));
 }
@@ -7008,7 +7093,7 @@ fn futex_rechecks_the_alarm_when_discarding_a_stale_timed_wait() {
         } else {
             let other = LinuxSyscallContext { args: [wait.args[0] + 4, 129, 1, 0, 0, 0], ..wait };
             assert_eq!(futex::dispatch(&mut r, 2, other), EmulationAction::Return(0));
-            assert!(r.tasks.get(1).unwrap().wait.is_none());
+            assert!(r.tasks.get(1).unwrap().wait().is_none());
         }
         assert_eq!(r.arms, [Some(101), None]);
         assert_eq!(r.clock_deadline, None);
@@ -7043,7 +7128,7 @@ fn timed_futex_wake_cancels_deadlines_including_stopped_and_expired_other_keys()
         assert_eq!(futex::next_deadline(&r), None);
         if mode == 1 {
             assert!(r.managed[0].signal_waiting);
-            assert_eq!(r.tasks.get(1).unwrap().wait.unwrap().result, Some(0));
+            assert_eq!(r.tasks.get(1).unwrap().wait().unwrap().result, Some(0));
             r.managed[0].signals_mut().stopped = false;
             futex::pump(&mut r);
         }
@@ -7061,7 +7146,7 @@ fn timed_futex_alarm_failure_rolls_back_the_new_waiter() {
     let wait = LinuxSyscallContext { number: SYS_FUTEX,
         args: [&word as *const _ as Word, 128, 42, timeout.as_ptr() as Word, 0, 0] };
     assert_eq!(futex::dispatch(&mut r, 1, wait), EmulationAction::Return(-(EIO as isize)));
-    assert!(r.tasks.get(1).unwrap().wait.is_none());
+    assert!(r.tasks.get(1).unwrap().wait().is_none());
     assert!(!r.managed[0].signal_waiting);
 }
 

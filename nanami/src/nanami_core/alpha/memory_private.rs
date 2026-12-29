@@ -3,7 +3,7 @@
 use super::*;
 use super::range_status::{map_prefix, RangeFailure};
 use crate::nanami_core::vm_space::{FRAME_WORD_BYTES, FRAME_WORD_PAGES};
-use crate::nanami_core::process::{PhysicalPageReference, ProcessMemoryContext, ProcessPhysicalAllocation};
+use crate::nanami_core::process::{ForkOwner, PhysicalPageReference, ProcessMemoryContext, ProcessPhysicalAllocation};
 
 const DEFER_FORK_READONLY: bool = match option_env!("NANAMI_DEFER_FORK_READONLY") {
     Some(value) => value.len() == 1 && value.as_bytes()[0] == b'1',
@@ -67,7 +67,7 @@ impl Alpha {
         }
         if self
             .processes
-            .vm_space_mut(target)
+            .vm_space(target)
             .is_none_or(|vm| vm.has_backed_pages(0, usize::MAX) || vm.has_device_pages(0, usize::MAX))
         {
             return Err(CapabilityError::IllegalOperation);
@@ -82,7 +82,7 @@ impl Alpha {
         self.split_private_large_mappings_for_fork(source, writable_cow)?;
         let vm = self
             .processes
-            .vm_space_mut(source)
+            .vm_space(source)
             .ok_or(CapabilityError::InvalidArgument)?;
         if vm.has_uncertain_mappings(0, usize::MAX) {
             return Err(CapabilityError::Fatal);
@@ -121,65 +121,32 @@ impl Alpha {
                 .is_some_and(|&(start, _)| start <= va);
         let share_start = pages.iter().position(|&(va, permissions)| can_share(va, permissions))
             .unwrap_or(pages.len());
-        let share_end = if share_start < pages.len() {
-            pages.iter().rposition(|&(va, permissions)| can_share(va, permissions)).unwrap() + 1
-        } else { share_start };
-        let candidates = &pages[share_start..share_end];
-        let has_candidates = !candidates.is_empty();
+        let tail = &pages[share_start..];
+        let length = tail.iter().rposition(|&(va, permissions)| can_share(va, permissions))
+            .map_or(0, |i| i + 1);
+        let candidates = &tail[..length];
         #[cfg(not(test))]
         profile.planned();
-        let mut references = if has_candidates {
-            // Only exact ownership records at candidate VAs can be shared.
-            // Keep the original stable/newest selection inside this span,
-            // without collecting writable heap/stack tails outside it.
-            self.processes.fork_page_allocations(source, candidates)
-        } else { Vec::new() };
+        let mut references = self.processes.fork_owners(source, candidates);
         #[cfg(not(test))]
         profile.collected();
-        // Eligibility only reads metadata. Keep the current owner VM borrowed
-        // for this pass; publication below still obtains mutable VMs per use.
-        let mut source_pages = if has_candidates {
-            self.processes.vm_space(source).map(|vm| vm.snapshot_page_cursor())
-        } else { None };
+        // Compact the owner slots only once. Validate the selected owner
+        // before touching any source PTE. An older alias never substitutes
+        // for an ineligible newest match at the same address.
+        let mut cursor = vm.snapshot_page_cursor();
         let reserved = self.processes.single_page_reservations(source);
-        let mut reference_index = 0;
-        let mut shared_count = 0;
-        for &(va, permissions) in candidates {
-            if !can_share(va, permissions) {
-                continue;
-            }
-            // Both snapshots are in ascending VA order. Consume ownership
-            // gaps once rather than restarting a search at every backed page.
-            while reference_index < references.len()
-                && references[reference_index].base_va < va
-            {
-                reference_index += 1;
-            }
-            let candidate = references.get(reference_index)
-                .filter(|r| r.base_va == va).map(|_| reference_index);
-            let eligible = if let Some(index) = candidate {
-                let allocation = references[index];
-                let count = self.processes.physical_reference_count(allocation);
-                let cursor = source_pages.as_mut().ok_or(CapabilityError::InvalidArgument)?;
-                let expected = if allocation.owns_frame_cap {
-                    Some(process_frame_descriptor(source_memory.root_node, allocation.start_slot))
-                } else { self.memory.physical_frame_descriptor_from_index(allocation.base_page) };
-                // Fork accepts only the descriptor selected by ownership,
-                // even if there is also a pool alias for the same page.
-                expected.is_some_and(|frame| cursor.page_matches(va, frame, frame, count))
-                    && !reserved(va)
-            } else {
-                false
-            };
-            if eligible {
-                // Only overwrite an already-consumed prefix: shared_count is
-                // never greater than reference_index. Keep exact allocations
-                // in VA order without a second per-page allocation.
-                references[shared_count] = references[candidate.unwrap()];
-                shared_count += 1;
-            }
-        }
-        references.truncate(shared_count);
+        references.retain(|owner| {
+            let Some(allocation) = owner.allocation(candidates) else { return false; };
+            let (va, permissions) = candidates[owner.index];
+            if !can_share(va, permissions) { return false; }
+            let expected = if allocation.owns_frame_cap {
+                Some(process_frame_descriptor(source_memory.root_node, allocation.start_slot))
+            } else { self.memory.physical_frame_descriptor_from_index(allocation.base_page) };
+            let count = self.processes.physical_reference_count(allocation);
+            expected.is_some_and(|frame| cursor.page_matches(va, frame, frame, count)) && !reserved(va)
+        });
+        #[cfg(not(test))]
+        let shared_count = references.len();
         #[cfg(not(test))]
         profile.checked();
         // Both lists are VA ordered. The cursor stays on the next unconsumed
@@ -199,13 +166,13 @@ impl Alpha {
                 continue;
             }
             let share = references.get(shared_cursor)
-                .is_some_and(|reference| reference.base_va == pages[begin].0);
+                .is_some_and(|reference| share_start + reference.index == begin);
             let mut end = begin + 1;
             while end < pages.len()
                 && devices.get(device_cursor).is_none_or(|(va, _)| *va != pages[end].0)
                 && pages[end - 1].0.checked_add(PAGE_SIZE) == Some(pages[end].0)
                 && references.get(shared_cursor + if share { end - begin } else { 0 })
-                    .is_some_and(|reference| reference.base_va == pages[end].0) == share
+                    .is_some_and(|reference| share_start + reference.index == end) == share
                 && (share || pages[end].1 == pages[begin].1)
             {
                 end += 1;
@@ -328,7 +295,7 @@ impl Alpha {
     /// child references. Keep process cap nodes distinct from pool nodes.
     fn downgrade_fork_prefix(
         &mut self, pid: usize, context: &ProcessMemoryContext, pages: &[(usize, usize)],
-        aliases: &[ProcessPhysicalAllocation],
+        aliases: &[ForkOwner],
     ) -> Result<usize, CapabilityError> {
         let (base, rights) = pages[0];
         let first = aliases[0];
@@ -380,7 +347,7 @@ impl Alpha {
     /// has one set of logical rights and fits in a single leaf table.
     fn publish_fork_aliases(
         &mut self, target: usize, space: CapabilityDescriptor, base: usize, permissions: usize,
-        aliases: &[ProcessPhysicalAllocation], deferred: bool,
+        aliases: &[ForkOwner], deferred: bool,
     ) -> Result<(), CapabilityError> {
         let mut storage = [0; FRAME_WORD_PAGES];
         let frames = &mut storage[..aliases.len()];

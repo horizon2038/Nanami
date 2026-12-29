@@ -239,6 +239,37 @@ pub struct ProcessPhysicalAllocation {
     pub owns_frame_cap: bool,
 }
 
+/// Request-local owner of an exact, single-page fork candidate. The index
+/// refers to the caller's immutable VA/permission slice, even if we have
+/// to fall back to collecting a sparse list. No page count or VA copy.
+#[derive(Clone, Copy)]
+pub(crate) struct ForkOwner {
+    pub index: usize,
+    pub start_slot: usize,
+    pub base_page: usize,
+    pub owns_frame_cap: bool,
+}
+
+impl ForkOwner {
+    // No slice can have an element at this index. Leave unmatched slots
+    // in place until the caller filters them along with ineligible pages.
+    const EMPTY: Self = Self {
+        index: usize::MAX, start_slot: 0, base_page: 0, owns_frame_cap: false,
+    };
+
+    fn new(index: usize, row: ProcessPhysicalAllocation) -> Self {
+        Self { index, start_slot: row.start_slot, base_page: row.base_page,
+            owns_frame_cap: row.owns_frame_cap }
+    }
+
+    pub fn allocation(&self, candidates: &[(usize, usize)]) -> Option<ProcessPhysicalAllocation> {
+        Some(ProcessPhysicalAllocation {
+            base_va: candidates.get(self.index)?.0, page_count: 1, base_page: self.base_page,
+            start_slot: self.start_slot, owns_frame_cap: self.owns_frame_cap,
+        })
+    }
+}
+
 /// Request-local ownership handle. Never retain across event-loop iterations.
 #[derive(Clone, Copy)]
 pub struct PhysicalPageReference {
@@ -1235,10 +1266,11 @@ impl ProcessManager {
 
     /// Match newest-first ownership to the VM's sorted, unique backed pages.
     /// Only exact addresses qualify. The buffer size follows the number of
-    /// candidates even when consecutive entries are many GiB apart.
-    pub(crate) fn fork_page_allocations(
+    /// candidates even when consecutive entries are many GiB apart. The
+    /// caller must filter unmatched slots before using any frame fields.
+    pub(crate) fn fork_owners(
         &self, pid: usize, candidates: &[(usize, usize)],
-    ) -> Vec<ProcessPhysicalAllocation> {
+    ) -> Vec<ForkOwner> {
         let Some(&(start, _)) = candidates.first() else { return Vec::new(); };
         let end = candidates[candidates.len() - 1].0.saturating_add(1);
         let rows = self.private_page_reference_walk(pid, start, end)
@@ -1246,11 +1278,13 @@ impl ProcessManager {
         let mut slots = Vec::new();
         if slots.try_reserve_exact(candidates.len()).is_err() {
             // A failed hint must not lose owners. Keep the incremental path.
-            let matches = rows.filter(|owner|
-                candidates.binary_search_by_key(&owner.base_va, |page| page.0).is_ok());
-            return physical_allocations::page_snapshot(matches, 0, |owner| owner.base_va);
+            let matches = rows.filter_map(|row| {
+                let i = candidates.binary_search_by_key(&row.base_va, |page| page.0).ok()?;
+                Some(ForkOwner::new(i, row))
+            });
+            return physical_allocations::page_snapshot(matches, 0, |owner| owner.index);
         }
-        slots.resize(candidates.len(), None);
+        slots.resize(candidates.len(), ForkOwner::EMPTY);
         let mut next = candidates.len();
         for row in rows {
             // Mappings normally arrive in descending VA order. Check that
@@ -1264,11 +1298,11 @@ impl ProcessManager {
             };
             next = index;
             // Never let an older record supersede the first exact match.
-            slots[index].get_or_insert(row);
+            if slots[index].index == usize::MAX {
+                slots[index] = ForkOwner::new(index, row);
+            }
         }
-        // filter_map lets alloc reuse the slot storage when it packs the
-        // matches. Flatten would grow another vector of ownership records.
-        slots.into_iter().filter_map(core::convert::identity).collect()
+        slots
     }
 
     pub fn private_page_references(

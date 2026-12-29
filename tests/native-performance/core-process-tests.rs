@@ -484,7 +484,7 @@ fn optional_owner_lookup_allocation_failure_keeps_the_original_complete_walk() {
 
 #[test]
 fn fork_snapshot_keeps_exact_sparse_keys_and_the_newest_owner_after_hint_failure() {
-    use nanami_core::process::ProcessPhysicalAllocation;
+    use nanami_core::process::{ForkOwner, ProcessPhysicalAllocation};
     let mut m = manager();
     for pid in 1..=3 { install(&mut m, pid, 200 + pid); }
     m.share_address_space(2, 1).unwrap();
@@ -496,25 +496,34 @@ fn fork_snapshot_keeps_exact_sparse_keys_and_the_newest_owner_after_hint_failure
     m.register_pool_allocation(1, base + 0x1000, 12, 500000, 2).unwrap();
     let end = base + 0x5000;
     let expected = m.private_page_references(1, base, end);
-    let bytes = size_of::<ProcessPhysicalAllocation>();
-    assert!(bytes < size_of::<nanami_core::process::PhysicalPageReference>());
+    let bytes = size_of::<ForkOwner>();
+    assert!(bytes < size_of::<ProcessPhysicalAllocation>());
     let mut candidates = vec![(base, 5), (base + 1, 1)];
     candidates.extend((1..=40).filter(|&i| i != 5).map(|i| (base + i * 4096, 5)));
     COUNT_LAYOUT.with(|count| count.set(Some((41 * bytes, 0))));
-    let compact = m.fork_page_allocations(2, &candidates);
+    let compact = m.fork_owners(2, &candidates);
     assert_eq!(COUNT_LAYOUT.with(|count| count.take()), Some((41 * bytes, 1)));
-    assert!(compact.iter().copied().eq(expected.iter().map(|row| row.allocation)));
+    assert_eq!(compact.len(), candidates.len());
+    assert!(compact.iter().enumerate().all(|(i, slot)| {
+        slot.allocation(&candidates).is_none_or(|_| slot.index == i)
+    }));
+    assert!(compact.iter().filter_map(|slot| slot.allocation(&candidates))
+        .eq(expected.iter().map(|row| row.allocation)));
     assert_eq!(expected.len(), 4);
     assert_eq!(expected[1].allocation.base_va, base + 1);
     assert_eq!(expected[3].allocation.base_page, 80004);
     FAIL_LOOKUP_BYTES.with(|fail| fail.set(41 * bytes));
-    let pages = m.fork_page_allocations(2, &candidates);
+    let pages = m.fork_owners(2, &candidates);
     assert_eq!(FAIL_LOOKUP_BYTES.with(|fail| fail.replace(0)), 0);
-    assert!(pages.iter().copied().eq(expected.iter().map(|row| row.allocation)));
+    assert_eq!(pages.len(), expected.len());
+    assert!(pages.iter().filter_map(|slot| slot.allocation(&candidates))
+        .eq(expected.iter().map(|row| row.allocation)));
     let keys = [(base, 1), (base + 0x1000, 5), (base + 0x3000, 7)];
-    let subset = m.fork_page_allocations(2, &keys);
-    assert!(subset.iter().copied().eq([expected[0].allocation, expected[3].allocation]));
-    assert!(m.fork_page_allocations(1, &[]).is_empty());
+    let subset = m.fork_owners(2, &keys);
+    assert!(subset[1].allocation(&keys).is_none());
+    assert!(subset.iter().filter_map(|slot| slot.allocation(&keys))
+        .eq([expected[0].allocation, expected[3].allocation]));
+    assert!(m.fork_owners(1, &[]).is_empty());
 }
 
 #[test]
@@ -532,9 +541,9 @@ fn fork_snapshot_matches_stable_selection_for_reordered_owners_and_sparse_candid
         let expected = latest.iter().map(|r| r.allocation).filter(|a|
             candidates.binary_search_by_key(&a.base_va, |row| row.0).is_ok());
         PROTECT_ALLOCATIONS.with(|c| c.set(Some(0)));
-        let snapshot = m.fork_page_allocations(1, &candidates);
+        let snapshot = m.fork_owners(1, &candidates);
         assert_eq!(PROTECT_ALLOCATIONS.with(|c| c.take()), Some(1));
-        assert!(snapshot.into_iter().eq(expected));
+        assert!(snapshot.iter().filter_map(|slot| slot.allocation(&candidates)).eq(expected));
     }
 }
 

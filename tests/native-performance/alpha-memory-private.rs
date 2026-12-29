@@ -1689,9 +1689,9 @@ fn readonly_fork_pool_aliases_skip_caps_and_nodes_and_detach_without_old_cap_rem
     a.clone_process_vm_shared_readonly(1, 2).unwrap();
     let mutable_vm=a.processes.take_mutable_vm_lookups();
     let immutable_vm=a.processes.take_immutable_vm_lookups();
-    // Two initial checks, one parent marker update for the entire run,
-    // then one child publication per alternating R/RX block.
-    assert_eq!((mutable_vm, immutable_vm), (2 + 1 + 513, 1));
+    // Read each VM once. The source borrow also validates every owner.
+    // Only the parent marker update and child R/RX blocks need mutation.
+    assert_eq!((mutable_vm, immutable_vm), (1 + 513, 2));
     println!("FORK-VM-BORROW pages=513 mutable-vm-lookups={mutable_vm} immutable-vm-lookups={immutable_vm}");
     assert!(a.frame_chunk_requests.is_empty());
     assert_eq!(KERNEL.with(|kernel| (kernel.borrow().allocations, kernel.borrow().copies)), before);

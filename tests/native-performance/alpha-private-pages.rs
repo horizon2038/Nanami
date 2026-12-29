@@ -2823,6 +2823,42 @@ fn fresh_point_wire_error_does_not_rollback_a_possibly_published_peer_store() {
 }
 
 #[test]
+fn fork_candidates_after_an_eager_prefix_keep_their_positions_across_holes() {
+    let mut a = huge_alpha();
+    a.memory.large_enabled = false;
+    a.processes.seal_capabilities(1).unwrap();
+    let base = 0x800000;
+    // The first two and the last pages are outside the candidate slice.
+    // Short writable spans inside it still require independent copies.
+    let rights = [3, 3, 1, 5, 3, 1, 3, 5, 5, 3];
+    let hole = 8;
+    for (index, &permissions) in rights.iter().enumerate() {
+        let va = base + (index + usize::from(index >= hole)) * PAGE_SIZE;
+        a.map_process_initialized_pages_protected(2, Some(va), 1, None, 3).unwrap();
+        let owner = a.processes.find_active_physical_allocation_reference(2, va, 1).unwrap();
+        a.memory.pages.get_mut(&owner.base_page).unwrap().fill((index + 1) as u8);
+        if permissions != 3 {
+            a.handle_mapping_protect_request(OsRequestEvent { identifier: 3, code: 0,
+                arg0: 2, arg1: va, arg2: PAGE_SIZE, arg3: permissions }).unwrap();
+        }
+    }
+    a.processes.pool_alias_batches = 0;
+    a.clone_process_vm_private_cow(2, 1).unwrap();
+    assert_eq!(a.processes.pool_alias_batches, 4);
+    assert_eq!(a.processes.vm_space(1).unwrap().find_frame(base + hole * PAGE_SIZE), None);
+    for (index, &permissions) in rights.iter().enumerate() {
+        let va = base + (index + usize::from(index >= hole)) * PAGE_SIZE;
+        let parent = a.processes.find_active_physical_allocation_reference(2, va, 1).unwrap();
+        let child = a.processes.find_active_physical_allocation_reference(1, va, 1).unwrap();
+        let share = permissions & 2 == 0;
+        assert_eq!(parent.base_page == child.base_page, share);
+        assert_eq!(a.processes.physical_reference_count(parent), 1 + usize::from(share));
+        assert_eq!(a.processes.vm_space(1).unwrap().permissions(va), permissions);
+        assert!(a.memory.pages[&child.base_page].iter().all(|&b| b == (index + 1) as u8));
+    }
+}
+
+#[test]
 fn private_fork_registers_one_alias_batch_with_independently_releasable_pages() {
     for pages in [1, 31, 32, 129, 512] {
         for permissions in [1, 3, 5, 7] {

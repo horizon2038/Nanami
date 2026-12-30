@@ -1,4 +1,5 @@
 //! Open-file-description state shared by dup and fork, allocated only on use.
+use super::id_slots::{Entry, IdSlots};
 use super::{LinuxFile, Word};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
@@ -12,6 +13,17 @@ pub mod drm;
 pub mod syncobj;
 #[path = "virtgpu.rs"]
 pub mod virtgpu;
+
+struct ObjectId {
+    id: Word,
+    next: u16,
+}
+
+impl Entry for (ObjectId, Object) {
+    fn id(&self) -> usize { self.0.id }
+    fn next(&self) -> u16 { self.0.next }
+    fn set_next(&mut self, link: u16) { self.0.next = link; }
+}
 
 pub const OBJECT_LIMIT: usize = 2048;
 pub const WATCH_LIMIT: usize = super::LINUX_FD_MAX;
@@ -243,7 +255,7 @@ pub struct TimerEvents {
 }
 
 pub struct Objects {
-    entries: Vec<(Word, Object)>,
+    entries: Vec<(ObjectId, Object)>,
     next_id: Word,
     pub sync_events: Vec<syncobj::Event>,
     pub drm_commits: VecDeque<Word>,
@@ -258,9 +270,7 @@ pub struct Objects {
     pub render_waiters: Vec<alloc::rc::Weak<virtgpu::Broker>>,
     pub render_timelines: Vec<virtgpu::Timeline>,
     pub fence_profile: virtgpu::FenceProfile,
-    // Slot hints never establish identity. IDs are monotonic and collisions
-    // fall back to the authoritative entries without changing their order.
-    slots: [u16; OBJECT_LIMIT],
+    slots: IdSlots<OBJECT_LIMIT>,
     // Derived membership only. Generic mutable access may replace any variant,
     // so invalidate before handing out &mut Object; rebuild on the next query.
     timer_slots: core::cell::Cell<Option<[u64; TIMER_WORDS]>>,
@@ -290,7 +300,7 @@ impl Objects {
             render_waiters: Vec::new(),
             render_timelines: Vec::new(),
             fence_profile: virtgpu::FenceProfile { queries: 0, wakes: 0, ns: Vec::new() },
-            slots: [u16::MAX; OBJECT_LIMIT],
+            slots: IdSlots::new(),
             timer_slots: core::cell::Cell::new(Some([0; TIMER_WORDS])),
             epoll_slots: core::cell::Cell::new(Some([0; TIMER_WORDS])),
             #[cfg(test)]
@@ -489,9 +499,9 @@ impl Objects {
         self.entries.try_reserve(1).ok()?;
         let id = self.next_id;
         self.next_id += 1;
-        self.entries.push((id, object));
+        self.entries.push((ObjectId { id, next: u16::MAX }, object));
+        self.slots.register_last(&mut self.entries);
         let index = self.entries.len() - 1;
-        self.slots[id % OBJECT_LIMIT] = index as u16;
         #[cfg(test)]
         TIMER_INSPECTIONS.set(TIMER_INSPECTIONS.get() + 1);
         let is_timer = self.entries[index].1.timed();
@@ -522,23 +532,19 @@ impl Objects {
     }
 
     fn index(&self, id: Word) -> Option<usize> {
-        let slot = self.slots[id % OBJECT_LIMIT] as usize;
-        if self.entries.get(slot).is_some_and(|(key, _)| *key == id) {
-            return Some(slot);
-        }
-        self.entries.iter().position(|(key, _)| *key == id)
+        self.slots.find(&self.entries, id)
     }
 
     pub fn get(&self, id: Word) -> Option<&Object> {
-        self.index(id).map(|slot| &self.entries[slot].1)
+        self.slots.find_entry(&self.entries, id).map(|(_, entry)| &entry.1)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (Word, &Object)> {
-        self.entries.iter().map(|(id, object)| (*id, object))
+        self.entries.iter().map(|(key, object)| (key.id, object))
     }
     pub fn inotify_mut(&mut self) -> impl Iterator<Item = (Word, &mut Inotify)> {
-        self.entries.iter_mut().filter_map(|(id, object)| match object {
-            Object::Inotify(inotify) => Some((*id, inotify)),
+        self.entries.iter_mut().filter_map(|(key, object)| match object {
+            Object::Inotify(inotify) => Some((key.id, inotify)),
             _ => None,
         })
     }
@@ -579,7 +585,7 @@ impl Objects {
             if let Some(deadline) = self.entries[index].1.deadline() {
                 self.forget_deadline(deadline);
             }
-            self.entries.swap_remove(index);
+            self.slots.swap_remove(&mut self.entries, index);
             if let Some(mut slots) = self.ring_slots.get() {
                 slots[index / 64] &= !(1u64 << (index % 64));
                 slots[last / 64] &= !(1u64 << (last % 64));
@@ -607,9 +613,6 @@ impl Objects {
                     }
                 }
                 self.timer_slots.set(Some(slots));
-            }
-            if let Some((moved, _)) = self.entries.get(index) {
-                self.slots[*moved % OBJECT_LIMIT] = index as u16;
             }
         }
     }

@@ -150,6 +150,8 @@ impl LinuxFile {
         self.kind == LinuxFileKind::Posix
     }
 }
+#[path = "../../nanami/servers/apps/alter/shared/src/common/state/id_slots.rs"]
+mod id_slots;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/poll_objects.rs"]
 pub mod poll_objects;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/readiness.rs"]
@@ -598,6 +600,33 @@ fn receive(r: &mut Runtime, fd: i32, bytes: &mut [u8]) -> EmulationAction {
 }
 
 #[test]
+fn socket_lookup_relinks_the_tail_within_one_bucket() {
+    use unix_sockets::{Credentials, Kind, Sockets, SOCKET_LIMIT};
+    let mut sockets = Sockets::new();
+    let create = |s: &mut Sockets| s.create(Kind::Stream, Credentials::default(), false).unwrap();
+    let mut ids = Vec::new();
+    for i in 0..=3 * SOCKET_LIMIT {
+        let id = create(&mut sockets);
+        if i % SOCKET_LIMIT == 0 {
+            ids.push(id);
+        } else {
+            sockets.remove(id).unwrap();
+        }
+    }
+    // Moving the newest socket over the second oldest changes their
+    // relative slot order. Then move its successor over the head.
+    for position in [1, 3, 0, 2] {
+        let id = core::mem::take(&mut ids[position]);
+        assert_eq!(sockets.remove(id).unwrap().id(), id);
+        assert!(sockets.get(id).is_none());
+        for &other in ids.iter().filter(|&&id| id != 0) {
+            assert_eq!(sockets.get_mut(other).unwrap().id(), other);
+        }
+    }
+    assert!(sockets.is_empty());
+}
+
+#[test]
 fn socket_lookup_survives_capacity_collisions_swap_removal_and_id_churn() {
     use unix_sockets::{Credentials, Kind, Sockets, SOCKET_LIMIT};
     let mut sockets = Sockets::new();
@@ -613,11 +642,11 @@ fn socket_lookup_survives_capacity_collisions_swap_removal_and_id_churn() {
             live.push(id);
         }
         assert!(sockets.create(Kind::Stream, Credentials::default(), false).is_none());
-        // Sparse IDs collide modulo the bounded hint table. Unrelated live
-        // endpoints must remain reachable even when their hint is overwritten.
+        // Keep older sockets in every colliding bucket through repeated
+        // tail moves. A retired ID must never alias a replacement.
         for id in &live {
             assert_eq!(sockets.get(*id).unwrap().queued_bytes, *id);
-            assert_eq!(sockets.get_mut(*id).unwrap().id, *id);
+            assert_eq!(sockets.get_mut(*id).unwrap().id(), *id);
         }
         for id in &retired {
             assert!(sockets.get(*id).is_none());
@@ -629,7 +658,7 @@ fn socket_lookup_survives_capacity_collisions_swap_removal_and_id_churn() {
         let mut survivors = Vec::new();
         for (index, id) in live.drain(..).enumerate() {
             if index % 2 == round % 2 {
-                assert_eq!(sockets.remove(id).unwrap().id, id);
+                assert_eq!(sockets.remove(id).unwrap().id(), id);
                 retired.push(id);
             } else {
                 survivors.push(id);
@@ -661,15 +690,15 @@ fn socket_lookup_keeps_mark_sweep_and_accept_rights_roots_consistent() {
     let roots = [ids[0], ids[127], ids[125]];
     let mut removed = Vec::new();
     while let Some(socket) = sockets.take_unmarked() {
-        assert!(!roots.contains(&socket.id));
-        removed.push(socket.id);
-        assert!(sockets.get(socket.id).is_none());
-        for id in roots { assert_eq!(sockets.get(id).unwrap().id, id); }
+        assert!(!roots.contains(&socket.id()));
+        removed.push(socket.id());
+        assert!(sockets.get(socket.id()).is_none());
+        for id in roots { assert_eq!(sockets.get(id).unwrap().id(), id); }
     }
     assert_eq!(removed.len(), 125);
     for _ in 0..125 { sockets.create(Kind::Stream, Credentials::default(), false).unwrap(); }
     for id in removed { assert!(sockets.get(id).is_none()); }
-    for id in roots { assert_eq!(sockets.get(id).unwrap().id, id); }
+    for id in roots { assert_eq!(sockets.get(id).unwrap().id(), id); }
     sockets.reset_marks();
     for _ in 0..128 { assert!(sockets.take_unmarked().is_some()); }
     assert!(sockets.is_empty());
@@ -795,7 +824,7 @@ fn mark_worklist_matches_independent_reachability_after_slot_and_id_churn() {
         sockets.trace_marks();
         for (i,id) in ids.iter().enumerate() { assert_eq!(sockets.get(*id).unwrap().marked, reachable[i]); }
         while let Some(socket) = sockets.take_unmarked() {
-            let i = ids.iter().position(|id| *id == socket.id).unwrap();
+            let i = ids.iter().position(|id| *id == socket.id()).unwrap();
             assert!(!reachable[i]);
         }
         sockets.trace_marks(); // Repeated tracing must still cover current roots.
@@ -835,7 +864,7 @@ fn sweep_cursor_keeps_scalar_removal_order_and_live_lookup_after_every_swap() {
         let mut cursor=0;
         loop {
             let expected = model.iter().position(|(_,marked)|!*marked).map(|i|model.swap_remove(i).0);
-            assert_eq!(sockets.take_unmarked_from(&mut cursor).map(|s|s.id),expected);
+            assert_eq!(sockets.take_unmarked_from(&mut cursor).map(|s|s.id()),expected);
             for (id,marked) in &model { assert_eq!(sockets.get(*id).unwrap().marked,*marked); }
             if expected.is_none() { break; }
         }

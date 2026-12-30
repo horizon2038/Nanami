@@ -48,6 +48,8 @@ pub use mapping_table::MappingTable;
 #[path = "state/readonly_mapping.rs"]
 mod readonly_mapping;
 pub use readonly_mapping::{ReadonlyMapping, ReadonlyOrigins};
+#[path = "state/id_slots.rs"]
+mod id_slots;
 #[path = "state/poll_objects.rs"]
 pub mod poll_objects;
 pub use poll_objects::drm::CursorMode;

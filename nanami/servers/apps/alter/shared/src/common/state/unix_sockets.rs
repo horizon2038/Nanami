@@ -1,15 +1,15 @@
 //! Local socket state. Peers and names are weak references; queued SCM_RIGHTS
 //! own file descriptions until delivery, truncation, or socket collection.
+use super::id_slots::{Entry, IdSlots};
 use super::{LinuxFile, Word};
 use alloc::{collections::VecDeque, vec::Vec};
 
 pub const SOCKET_LIMIT: usize = 2048;
-// Lookup stores slot + 1; mark traversal stores the slot itself.
+// Neither the lookup nor mark traversal uses slot u16::MAX.
 const _: () = assert!(SOCKET_LIMIT <= u16::MAX as usize);
 #[cfg(test)]
 static RIGHTS_PACKET_VISITS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-// A hint, never an identity or capacity limit. Collisions retain the original
-// exact-ID search. Explicit optout builds keep no additional runtime storage.
+// The opt-out build keeps the linear exact-ID search.
 const LOOKUP_SLOTS: usize = match option_env!("NANAMI_UNIX_SOCKET_LOOKUP") {
     Some(value) if value.len() == 1 && value.as_bytes()[0] == b'1' => SOCKET_LIMIT,
     None => SOCKET_LIMIT,
@@ -71,7 +71,8 @@ pub struct Packet {
 }
 
 pub struct Socket {
-    pub id: Word,
+    id: Word,
+    next_in_bucket: u16,
     pub kind: Kind,
     pub address: Address,
     pub name: Option<Name>,
@@ -100,10 +101,20 @@ pub struct Socket {
     pub marked: bool,
 }
 
+impl Entry for Socket {
+    fn id(&self) -> usize { self.id }
+    fn next(&self) -> u16 { self.next_in_bucket }
+    fn set_next(&mut self, link: u16) { self.next_in_bucket = link; }
+}
+
 impl Socket {
+    // The table uses the ID to maintain its bucket links across swaps.
+    pub fn id(&self) -> Word { self.id }
+
     fn new(id: Word, kind: Kind, credentials: Credentials, nonblocking: bool) -> Self {
         Self {
             id,
+            next_in_bucket: u16::MAX,
             kind,
             address: Address::UNNAMED,
             name: None,
@@ -150,7 +161,7 @@ impl Socket {
 
 pub struct Sockets {
     entries: Vec<Socket>,
-    lookup: [u16; LOOKUP_SLOTS],
+    lookup: IdSlots<LOOKUP_SLOTS>,
     next_id: Word,
     sweeping: bool,
 }
@@ -159,7 +170,7 @@ impl Sockets {
     pub const fn new() -> Self {
         Self {
             entries: Vec::new(),
-            lookup: [0; LOOKUP_SLOTS],
+            lookup: IdSlots::new(),
             next_id: 1,
             sweeping: false,
         }
@@ -181,14 +192,14 @@ impl Sockets {
         self.entries.try_reserve(1).ok()?;
         let id = self.next_id;
         self.next_id += 1;
-        self.entries
-            .push(Socket::new(id, kind, credentials, nonblocking));
-        self.remember(self.entries.len() - 1);
+        let socket = Socket::new(id, kind, credentials, nonblocking);
+        self.entries.push(socket);
+        self.lookup.register_last(&mut self.entries);
         Some(id)
     }
 
     pub fn get(&self, id: Word) -> Option<&Socket> {
-        self.index(id).map(|index| &self.entries[index])
+        self.lookup.find_entry(&self.entries, id).map(|(_, entry)| entry)
     }
 
     pub fn get_mut(&mut self, id: Word) -> Option<&mut Socket> {
@@ -197,35 +208,11 @@ impl Sockets {
     }
 
     fn index(&self, id: Word) -> Option<usize> {
-        if LOOKUP_SLOTS != 0 {
-            if let Some(index) = self.lookup[id % SOCKET_LIMIT].checked_sub(1) {
-                let index = usize::from(index);
-                if self.entries.get(index).is_some_and(|socket| socket.id == id) {
-                    return Some(index);
-                }
-            }
-        }
-        self.entries.iter().position(|socket| socket.id == id)
-    }
-
-    fn remember(&mut self, index: usize) {
-        if LOOKUP_SLOTS != 0 {
-            self.lookup[self.entries[index].id % SOCKET_LIMIT] = (index + 1) as u16;
-        }
+        self.lookup.find(&self.entries, id)
     }
 
     fn remove_index(&mut self, index: usize) -> Socket {
-        if LOOKUP_SLOTS != 0 {
-            let slot = self.entries[index].id % SOCKET_LIMIT;
-            if usize::from(self.lookup[slot]) == index + 1 {
-                self.lookup[slot] = 0;
-            }
-        }
-        let removed = self.entries.swap_remove(index);
-        if index < self.entries.len() {
-            self.remember(index);
-        }
-        removed
+        self.lookup.swap_remove(&mut self.entries, index)
     }
 
     pub fn find_name(&self, name: &Name) -> Option<Word> {

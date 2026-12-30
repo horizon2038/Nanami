@@ -20,7 +20,7 @@ pub(super) fn note(
         runtime.linux_file(pid, fd as Word)
             .filter(|file| file.kind == LinuxFileKind::SocketUnix)
             .and_then(|file| runtime.unix_sockets.get(file.resource))
-            .map_or((0, 0), |socket| (socket.id, socket.peer.unwrap_or(0)))
+            .map_or((0, 0), |socket| (socket.id(), socket.peer.unwrap_or(0)))
     } else { (0, 0) };
     let sample_row = runtime.wait_shape.rows.len();
     runtime.wait_shape.record(Row {

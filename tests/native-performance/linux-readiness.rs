@@ -404,6 +404,8 @@ pub mod state {
 }
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/tcp_receive.rs"]
 mod tcp_receive;
+#[path = "../../nanami/servers/apps/alter/shared/src/common/state/id_slots.rs"]
+mod id_slots;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/poll_objects.rs"]
 pub mod poll_objects;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/process_index.rs"]
@@ -5261,7 +5263,39 @@ fn poll_timer_index_matches_linear_state_after_kind_changes_and_swap_removal() {
 }
 
 #[test]
-fn poll_object_slot_hints_preserve_identity_and_order_through_collisions() {
+fn id_lookup_visits_only_the_matching_bucket_after_swap_removal() {
+    struct Sample(usize, u16, std::cell::Cell<usize>);
+    impl id_slots::Entry for Sample {
+        fn id(&self) -> usize {
+            self.2.set(self.2.get() + 1);
+            self.0
+        }
+        fn next(&self) -> u16 { self.1 }
+        fn set_next(&mut self, link: u16) { self.1 = link; }
+    }
+
+    let mut index = id_slots::IdSlots::<4>::new();
+    let mut entries = Vec::new();
+    for id in [1, 2, 5, 9] {
+        entries.push(Sample(id, 0, std::cell::Cell::new(0)));
+        index.register_last(&mut entries);
+    }
+    assert_eq!(index.swap_remove(&mut entries, 2).0, 5);
+    for (id, result, visits) in [
+        (1, Some(0), [1, 0, 1]),
+        (2, Some(1), [0, 1, 0]),
+        (9, Some(2), [0, 0, 1]),
+        (5, None, [1, 0, 1]),
+        (3, None, [0, 0, 0]),
+    ] {
+        for entry in &entries { entry.2.set(0); }
+        assert_eq!(index.find(&entries, id), result);
+        assert_eq!(entries.iter().map(|e| e.2.get()).collect::<Vec<_>>(), visits);
+    }
+}
+
+#[test]
+fn poll_object_slots_preserve_identity_and_order_through_collisions() {
     use poll_objects::{EventCounter, Object, Objects, OBJECT_LIMIT};
     fn counter(value: u64) -> Object {
         Object::Counter(EventCounter { value, semaphore: false, edge_registered: false, nonblocking: false })
@@ -5269,7 +5303,7 @@ fn poll_object_slot_hints_preserve_identity_and_order_through_collisions() {
     let mut objects = Objects::new();
     let mut oracle = Vec::new();
     // Retain old IDs while creating colliding new generations and repeatedly
-    // moving the last entry into a removed slot. The oracle has no hints.
+    // moving the last entry into a removed slot. The oracle is a plain vector.
     for step in 0..6000usize {
         if oracle.len() == OBJECT_LIMIT || (step % 3 == 0 && !oracle.is_empty()) {
             let slot = (step * 17) % oracle.len();

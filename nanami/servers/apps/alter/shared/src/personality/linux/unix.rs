@@ -872,7 +872,7 @@ pub(super) fn collect(runtime: &mut Runtime) {
             }
             notify_edge(runtime, peer, LINUX_POLLIN | LINUX_POLLOUT | LINUX_POLLHUP | LINUX_POLLERR);
         }
-        super::epoll::forget_closed(runtime, 0, file(socket.id, 0));
+        super::epoll::forget_closed(runtime, 0, file(socket.id(), 0));
         if let Some(pin) = socket.inode_pin {
             let _ = posix::posix_close(runtime.posix_port, pin);
         }

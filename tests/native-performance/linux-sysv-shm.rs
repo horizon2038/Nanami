@@ -67,6 +67,8 @@ impl LinuxFile {
         flags: 0,
     };
 }
+#[path = "../../nanami/servers/apps/alter/shared/src/common/state/id_slots.rs"]
+mod id_slots;
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/poll_objects.rs"]
 mod poll_objects;
 mod state {

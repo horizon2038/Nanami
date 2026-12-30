@@ -2470,7 +2470,10 @@ In the large readonly cache, ordinary file snapshots share a 512 MiB
 budget. They include completed asynchronous reads. Synchronous mmap
 admission remains limited to 64 MiB. For small fills the cache favors
 keeping the last large main ELF and the largest streamed library that
-can coexist with it.
+can coexist with it. When there is no large main ELF, a cache hit on
+a streamed library over 64 MiB favors retaining it even after a burst
+of small mappings. Only the most recently reused library gets this
+preference. It still counts against the ordinary budget.
 
 On an exec miss, one versioned main ELF over 64 MiB and up to 512 MiB
 can use a separate allowance in the existing owner table. The sum of
@@ -2537,6 +2540,14 @@ exits and 15 successful loader checks. Each browser launch still had
 to fill the library on a cache miss. Check the player separately.
 All 24 clips started, but the first MP4 reached 8.033 s without the
 page seeing the end event before its timeout.
+
+With preference for a reused library in the absence of a large
+executable, the diagnostic recorded one initial fill of the WebKit
+segment and 50 hits across the 12 launches, their helper processes
+and the 15 loader checks. All exited successfully. All 24 clips
+started and accepted 18 keystrokes each. Two MP4 runs reached
+8.033 s and timed out waiting for the end event. This is a loader
+and cache regression check. It does not measure frame rate.
 
 ### Two browsers on one desktop
 

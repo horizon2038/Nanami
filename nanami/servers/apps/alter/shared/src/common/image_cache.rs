@@ -587,16 +587,18 @@ mod index_tests {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LargeOwner { Executable, Library }
+
 pub struct ImageCache {
     // Identity of this Alter process, never a guest or a cached permission.
     // Cache entries may be evicted independently; the owning process stays
     // the same for this cache's lifetime. None also preserves query retries.
     pub(super) owner_pid: Option<Word>,
     entries: [Option<CachedImage>; ENTRIES],
-    // A new copy of a large executable needs contiguous RAM even if its
-    // previous owners still have readonly aliases. Prefer other victims
-    // for smaller fills, within the same byte and slot limits.
-    large_executable: Option<usize>,
+    // Share one preference between an oversized executable and, when
+    // the executable is small, a library reused by its helpers.
+    preferred_large: Option<(usize, LargeOwner)>,
     // Unlike the LRU hint, this is an allocation, including a failed
     // constructor or retirement. Only release or replacement clears it.
     separate_main: Option<usize>,
@@ -620,7 +622,7 @@ impl ImageCache {
         Self {
             owner_pid: None,
             entries: [None; ENTRIES],
-            large_executable: None,
+            preferred_large: None,
             separate_main: None,
             clock: 0,
             retained_capacity: 0,
@@ -659,7 +661,7 @@ impl ImageCache {
     }
 
     fn detach_indexes(&mut self, index: usize) {
-        if self.large_executable == Some(index) { self.large_executable = None; }
+        if self.preferred_large.is_some_and(|(slot, _)| slot == index) { self.preferred_large = None; }
         if let Some(image) = self.entries[index].as_ref() {
             if image.identity >> 32 != 0 {
                 let bucket = Self::key_bucket(image.identity, image.size);
@@ -696,6 +698,9 @@ impl ImageCache {
         let used = self.tick();
         let entry = self.entries[index].as_mut()?;
         entry.used = used;
+        if size > MAX_MAPPING_BYTES && entry.source_only && self.large_executable().is_none() {
+            self.preferred_large = Some((index, LargeOwner::Library));
+        }
         Some(index)
     }
 
@@ -861,18 +866,30 @@ impl ImageCache {
         if size <= MAX_MAPPING_BYTES || !IMMUTABLE_STORAGE { return; }
         if let Some(index) = self.find_index(identity, size) {
             if self.entries[index].is_some_and(|image| image.address == address) {
-                self.large_executable = Some(index);
+                self.preferred_large = Some((index, LargeOwner::Executable));
             }
         }
     }
 
-    // A streamed library needs one contiguous allocation even when it is
-    // populated in pieces. For small fills prefer to retain the largest
-    // such source that fits alongside the current main ELF. Never reserve
-    // space for it or carry a slot hint across replacement.
+    fn large_executable(&self) -> Option<usize> {
+        match self.preferred_large {
+            Some((index, LargeOwner::Executable)) => Some(index),
+            _ => None,
+        }
+    }
+
+    // For small fills prefer the largest streamed library that fits
+    // alongside an oversized main ELF. Without one, only give this
+    // preference to the most recently reused library. Both paths share
+    // the ordinary byte and slot limits.
     fn large_library(&self, main: Option<usize>, capacity: Word, identity: Word) -> Option<usize> {
         if capacity > MAX_MAPPING_BYTES { return None; }
-        let main = main?;
+        let Some(main) = main else {
+            let (index, LargeOwner::Library) = self.preferred_large? else { return None; };
+            let image = self.entries[index].as_ref()?;
+            return (image.source_only && image.capacity <= MAX_RETAINED_BYTES - capacity
+                && !image.retiring() && !image.superseded_by(identity)).then_some(index);
+        };
         let executable = self.entries[main].as_ref()?;
         if executable.retiring() || executable.superseded_by(identity) { return None; }
         let room = (MAX_RETAINED_BYTES - capacity).checked_sub(self.charge(main, executable.capacity))?;
@@ -894,7 +911,7 @@ impl ImageCache {
         if retained > MAX_RETAINED_BYTES { return None; }
         let superseded = |image: &CachedImage| image.superseded_by(identity);
         let generation = self.entries.iter().flatten().any(superseded);
-        let preferred = self.large_executable.filter(|&index| {
+        let preferred = self.large_executable().filter(|&index| {
             self.entries[index].as_ref().is_some_and(|image| size < image.size
                 && !superseded(image) && self.charge(index, image.capacity) <= MAX_RETAINED_BYTES - capacity)
         });
@@ -933,7 +950,8 @@ impl ImageCache {
         }
         let retained = self.ordinary_bytes();
         let superseded = |image: &CachedImage| image.superseded_by(identity);
-        let library = self.large_library(self.large_executable, size.next_multiple_of(PAGE_BYTES), identity);
+        let main = self.large_executable();
+        let library = self.large_library(main, size.next_multiple_of(PAGE_BYTES), identity);
         let mut oldest: Option<(u64, usize)> = None;
         let mut generation: Option<(u64, usize)> = None;
         let mut failed: Option<(u64, usize)> = None;
@@ -943,7 +961,7 @@ impl ImageCache {
             // A small exec with no other single victim can use its ordinary
             // reusable buffer. An obsolete generation has no preference.
             if library == Some(index)
-                || (self.large_executable == Some(index) && image.is_some_and(|image| !superseded(image)))
+                || (main == Some(index) && image.is_some_and(|image| !superseded(image)))
             {
                 continue;
             }
@@ -984,6 +1002,9 @@ impl ImageCache {
         let image = self.entries[index].as_mut().unwrap();
         if image.address != address { return; }
         image.source_only = false;
+        if self.preferred_large == Some((index, LargeOwner::Library)) {
+            self.preferred_large = None;
+        }
     }
 
     pub fn begin_retirement(&mut self, index: usize) -> bool {

@@ -1362,6 +1362,88 @@ fn a_completed_large_library_can_coexist_with_a_larger_main_elf() {
 }
 
 #[test]
+fn only_the_last_reused_library_is_preferred_and_a_large_exec_takes_priority() {
+    use image_cache::{ImageCache, IMMUTABLE_STORAGE, MAX_MAPPING_BYTES, MAX_RETAINED_BYTES};
+    let unit = MAX_MAPPING_BYTES;
+    if !IMMUTABLE_STORAGE || MAX_RETAINED_BYTES < 6 * unit { return; }
+    let key = (1 << 32) | 11;
+    let size = 2 * unit;
+    let base = 0x1000000;
+    let mut cache = ImageCache::new();
+    for i in 0..2 {
+        cache.insert(i, key + i, base + i * size, size, size, None);
+        cache.mark_source_only(i);
+    }
+    let n = (MAX_RETAINED_BYTES - 2 * size) / unit;
+    for i in 0..n {
+        cache.insert(i + 2, key + i + 2, base + 2 * size + i * unit, unit, unit, None);
+    }
+    let next = key + 2 + n;
+    let victim = |cache: &ImageCache| cache.replacement(4096, None, next);
+    let touch_small = |cache: &mut ImageCache| {
+        for i in 0..n { assert!(cache.get(key + 2 + i, unit).is_some()); }
+    };
+    assert!(cache.get(key + 1, size).is_some());
+    assert!(cache.get(key, size).is_some());
+    touch_small(&mut cache);
+    assert_eq!(victim(&cache), Some(1));
+    assert!(cache.get(key + 1, size).is_some());
+    touch_small(&mut cache);
+    assert_eq!(victim(&cache), Some(0));
+
+    cache.mark_source_mapped(key, size, base);
+    cache.note_executable(key, size, base);
+    assert!(cache.get(key + 1, size).is_some());
+    touch_small(&mut cache);
+    assert_eq!(victim(&cache), Some(2));
+    assert_eq!(cache.retained_bytes(), MAX_RETAINED_BYTES);
+}
+
+#[test]
+fn a_small_program_can_reuse_a_streamed_library_across_cold_mapping_churn() {
+    use image_cache::{ImageCache, IMMUTABLE_STORAGE, MAX_MAPPING_BYTES, MAX_RETAINED_BYTES};
+    let unit = MAX_MAPPING_BYTES;
+    if !IMMUTABLE_STORAGE || MAX_RETAINED_BYTES < 6 * unit { return; }
+    let key = (1 << 32) | 74;
+    let size = 2 * unit;
+    let base = 0x1000000;
+    let mut cache = ImageCache::new();
+    cache.insert(0, key, base, size, size, None);
+    cache.mark_source_only(0);
+    let n = (MAX_RETAINED_BYTES - size) / unit;
+    for i in 1..=n {
+        cache.insert(i, key + i, base + size + (i - 1) * unit, unit, unit, None);
+    }
+    let touch_others = |cache: &mut ImageCache| {
+        for i in 1..=n { assert!(cache.get(key + i, unit).is_some()); }
+    };
+    let victims = |cache: &ImageCache, bytes, id| {
+        cache.completed_mapping_replacement(bytes, id).unwrap().victims.indices().collect::<Vec<_>>()
+    };
+
+    // A residency check or a stale generation is not evidence of reuse.
+    assert!(cache.contains(key, size));
+    assert!(cache.get(key + (1 << 32), size).is_none());
+    let new = key + n + 1;
+    assert_eq!(victims(&cache, unit, new), [0]);
+    assert!(cache.get(key, size).is_some());
+    touch_others(&mut cache);
+    assert_eq!(victims(&cache, unit, new), [1]);
+    assert_eq!(cache.replacement(4096, None, new), Some(1));
+    assert_eq!(victims(&cache, unit + 1, new), [0]);
+    assert_eq!(victims(&cache, unit, key + (1 << 32)), [0]);
+    assert_eq!(cache.retained_bytes(), MAX_RETAINED_BYTES);
+
+    // Replacing the same slot at the same address must not transfer a hit.
+    assert!(cache.begin_retirement(0));
+    cache.remove(0);
+    cache.insert(0, new, base, size, size, None);
+    cache.mark_source_only(0);
+    touch_others(&mut cache);
+    assert_eq!(victims(&cache, unit, new + 1), [0]);
+}
+
+#[test]
 fn small_fills_preserve_one_streamed_library_only_while_it_fits_next_to_the_main_elf() {
     use image_cache::{ImageCache, IMMUTABLE_STORAGE, MAX_MAPPING_BYTES, MAX_RETAINED_BYTES};
     let unit = MAX_MAPPING_BYTES;

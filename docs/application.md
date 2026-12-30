@@ -466,8 +466,9 @@ and process-group state. `TIOCSCTTY` and `TIOCNOTTY` manage controlling-terminal
 association; another session's terminal cannot be stolen. Fork inherits the
 session/group and exec preserves them. Unknown ioctls still return `ENOTTY`.
 Alter/Linux implements signal actions, masks, pending signals, `rt_sigreturn`,
-`sigaltstack`, `rt_sigsuspend`, `rt_sigtimedwait`, `kill`/`tkill`/`tgkill`, and
-`rt_sigqueueinfo`. Standard signals coalesce; realtime signals retain ordered
+`sigaltstack`, `rt_sigsuspend`, `rt_sigtimedwait`, `kill`/`tkill`/`tgkill`,
+`rt_sigqueueinfo`, and `rt_tgsigqueueinfo`. Standard signals coalesce.
+Realtime signals retain ordered
 siginfo records in a bounded queue (`EAGAIN` on overflow). Signal state is
 allocated lazily, inherited appropriately by fork, and reset for exec while
 preserving ignored dispositions, pending signals, masks and real timers.

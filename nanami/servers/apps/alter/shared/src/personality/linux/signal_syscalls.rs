@@ -252,7 +252,10 @@ pub(super) fn sys_tgkill(
     tgid: Word,
     tid: Word,
     signal: Word,
+    queued: Option<Word>,
 ) -> Result<Word, i32> {
+    // rt_tgsigqueueinfo reads siginfo even for a signal-zero probe.
+    let info = queued.map(|ptr| queued_info(runtime, caller, tid, signal, ptr)).transpose()?;
     if (tgid as isize) <= 0 || (tid as isize) <= 0 || signal > 64 {
         return Err(EINVAL);
     }
@@ -261,10 +264,31 @@ pub(super) fn sys_tgkill(
     }
     sys_kill(runtime, caller, tid, 0)?;
     if signal != 0 && pid_namespace::accepts(runtime, caller, tid, signal) {
-        let sender = pid_namespace::visible(runtime, tid, runtime.thread_group(caller));
-        signals_runtime::queue(runtime, tid, Info::new(signal, -6, sender))?;
+        let info = info.unwrap_or_else(|| {
+            let sender = pid_namespace::visible(runtime, tid, runtime.thread_group(caller));
+            Info::new(signal, -6, sender)
+        });
+        signals_runtime::queue(runtime, tid, info)?;
     }
     Ok(0)
+}
+
+fn queued_info(
+    runtime: &mut Runtime,
+    caller: Word,
+    target: Word,
+    signal: Word,
+    address: Word,
+) -> Result<Info, i32> {
+    let mut info = Info { bytes: read_guest_bytes(runtime, caller, address)? };
+    let code = i32::from_le_bytes(info.bytes[8..12].try_into().unwrap());
+    // A handler can re-raise its original fault on the calling thread.
+    // Compare translated task IDs, even for two threads in the same group.
+    if caller != target && (code >= 0 || code == -6 /* SI_TKILL */) {
+        return Err(EPERM);
+    }
+    info.bytes[..4].copy_from_slice(&(signal as u32).to_le_bytes());
+    Ok(info)
 }
 
 pub(super) fn sys_sigqueue(
@@ -278,13 +302,7 @@ pub(super) fn sys_sigqueue(
         return Err(EINVAL);
     }
     sys_kill(runtime, caller, target, 0)?;
-    let mut info = Info { bytes: read_guest_bytes(runtime, caller, info)? };
-    let code = i32::from_le_bytes(info.bytes[8..12].try_into().unwrap());
-    // Do not allow forging kernel-generated siginfo or SI_TKILL for another task.
-    if code >= 0 || (code == -6 && caller != target) {
-        return Err(EPERM);
-    }
-    info.bytes[..4].copy_from_slice(&(signal as u32).to_le_bytes());
+    let info = queued_info(runtime, caller, target, signal, info)?;
     if pid_namespace::accepts(runtime, caller, target, signal) {
         signals_runtime::queue_group(runtime, target, info)?;
     }

@@ -981,13 +981,15 @@ pub fn dispatch_syscall(
             runtime.thread_group(context.args[0]),
             context.args[0],
             context.args[1],
+            None,
         ),
-        SYS_TGKILL => sys_tgkill(
+        SYS_TGKILL | SYS_RT_TGSIGQUEUEINFO => sys_tgkill(
             runtime,
             native_pid,
             context.args[0],
             context.args[1],
             context.args[2],
+            (context.number == SYS_RT_TGSIGQUEUEINFO).then_some(context.args[3]),
         ),
         SYS_RT_SIGQUEUEINFO => sys_sigqueue(
             runtime,

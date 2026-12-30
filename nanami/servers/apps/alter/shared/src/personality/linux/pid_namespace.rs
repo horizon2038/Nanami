@@ -54,10 +54,10 @@ pub(super) fn translate(
                 target as isize as Word
             };
         }
-        SYS_TKILL | SYS_TGKILL | SYS_RT_SIGQUEUEINFO => {
+        SYS_TKILL | SYS_TGKILL | SYS_RT_SIGQUEUEINFO | SYS_RT_TGSIGQUEUEINFO => {
             if args[0] as i32 <= 0 { return Err(EINVAL); }
             args[0] = resolve(args[0] as u32 as Word)?;
-            if context.number == SYS_TGKILL {
+            if matches!(context.number, SYS_TGKILL | SYS_RT_TGSIGQUEUEINFO) {
                 if args[1] as i32 <= 0 { return Err(EINVAL); }
                 args[1] = resolve(args[1] as u32 as Word)?;
             }

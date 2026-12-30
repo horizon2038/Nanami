@@ -112,6 +112,7 @@ pub const SYS_PAUSE: Word = 0xffff_fffd;
 pub const SYS_RT_SIGQUEUEINFO: Word = 138;
 pub const SYS_TKILL: Word = 130;
 pub const SYS_TGKILL: Word = 131;
+pub const SYS_RT_TGSIGQUEUEINFO: Word = 240;
 pub const SYS_SIGALTSTACK: Word = 132;
 pub const SYS_SETPGID: Word = 154;
 pub const SYS_GETPGID: Word = 155;

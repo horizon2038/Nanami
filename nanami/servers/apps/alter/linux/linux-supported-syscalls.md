@@ -919,8 +919,14 @@ PI and requeue operations remain unsupported. Relative timed waits interrupted
 by a signal return `EINTR` without a `restart_syscall` restart block.
 
 Thread groups share process-directed pending signals and interval timers.
-`tgkill` targets an individual task; signalfd can consume eligible thread-local
-and group-pending records. On x86_64 a normal handler return restores x87,
+`tgkill` and `rt_tgsigqueueinfo` target a single thread. Both the group
+and thread IDs must resolve in the sender's PID namespace. The latter call
+preserves the caller's siginfo payload and takes the signal number from
+the syscall. A thread can re-deliver its own original signal. Requests
+with a nonnegative signal code or `SI_TKILL` for a different task fail
+with `EPERM`, including within a thread group. See the
+[Linux signal dispatch rules](https://github.com/torvalds/linux/blob/v6.12/kernel/signal.c#L3858-L3880).
+A signalfd can consume eligible thread-local and group-pending records. On x86_64 a normal handler return restores x87,
 SSE and AVX via the guest trampoline, even with `SA_RESTORER`. Direct
 `rt_sigreturn` bypassing that trampoline does not import a replacement
 `fpregs` pointer. AArch64 FPSIMD records, full Linux credentials and full

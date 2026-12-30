@@ -35,6 +35,20 @@ static int worker(void) {
 }
 static int signal_worker(void) {
     while (ready == 0) { call(202, (word)&ready, 128, 0, 0); }
+    /* Only this thread can dequeue the two SI_QUEUE records. */
+    word queued = 1ul << 33, zero[2] = { 0, 0 };
+    unsigned int info[32];
+    for (unsigned int value = 41; value <= 42; value++) {
+        if (call(128, (word)&queued, (word)info, (word)zero, 8) != 34 ||
+            info[0] != 34 || (int)info[2] != -1 || info[6] != value) {
+            done = 54; return 54;
+        }
+    }
+    /* A thread can re-deliver its own signal with the original code. */
+    info[2] = (unsigned int)-6;
+    if (call(297, tgid, tid, 34, (word)info) != 0 ||
+        call(128, (word)&queued, (word)info, (word)zero, 8) != 34 ||
+        (int)info[2] != -6) { done = 55; return 55; }
     unsigned int records[64];
     long bytes = call(0, signal_fd, (word)records, sizeof(records), 0);
     if (bytes != 256 || records[0] != 10 || records[32] != 12) { done = 31; return 31; }
@@ -118,13 +132,29 @@ int test_main(void) {
     if (call(61, child, (word)&status, 1, 0) != -10) { return 28; }
     if (call(11, allocation, 4096, 0, 0) != 0 || call(11, stack, 65536, 0, 0) != 0) { return 29; }
 
-    word mask = (1ul << 9) | (1ul << 11);
+    word queued = 1ul << 33;
+    word mask = (1ul << 9) | (1ul << 11) | queued;
     call(14, 0, (word)&mask, 0, 8);
     signal_fd = call(289, (word)-1, (word)&mask, 8, 0x800);
     stack = linux_call(9, 0, 65536, 3, 0x22, (word)-1, 0);
     ready = 0; done = 0;
     child = thread_start(0x13d0f00, stack + 65536, (word)&tid, (word)&tid, (word)tls, signal_worker);
     if (child < 0 || signal_fd < 0 || call(62, tgid, 10, 0, 0) != 0 || call(234, tgid, child, 12, 0) != 0) { return 30; }
+    unsigned int info[32] = { 35, 0, (unsigned int)-1 };
+    if (call(297, tgid, child, 0, (word)info) != 0 ||
+        call(297, child, child, 34, (word)info) != -3 ||
+        call(297, tgid, child, 65, (word)info) != -22 ||
+        call(297, tgid, child, 34, 0) != -14) { return 56; }
+    info[2] = 0;
+    if (call(297, tgid, child, 34, (word)info) != -1) { return 57; }
+    info[2] = (unsigned int)-6;
+    if (call(297, tgid, child, 34, (word)info) != -1) { return 58; }
+    info[2] = (unsigned int)-1;
+    for (info[6] = 41; info[6] <= 42; info[6]++) {
+        if (call(297, tgid, child, 34, (word)info) != 0) { return 59; }
+    }
+    word zero[2] = { 0, 0 };
+    if (call(128, (word)&queued, 0, (word)zero, 8) != -11) { return 60; }
     ready = 1;
     call(202, (word)&ready, 129, 1, 0);
     while (tid != 0) {

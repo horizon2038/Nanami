@@ -249,6 +249,8 @@ fn set(runtime: &mut Runtime, id: i32, flags: Word, spec: &[u64; 4]) -> Result<W
 
 #[test]
 fn syscall_numbers_and_creation_have_the_linux_wire_widths() {
+    assert_eq!(x86::SYS_RT_TGSIGQUEUEINFO, 297);
+    assert_eq!(arm::SYS_RT_TGSIGQUEUEINFO, 240);
     assert_eq!(
         [
             x86::SYS_TIMER_CREATE,
@@ -705,6 +707,16 @@ fn timer_target_and_signal_ids_resolve_in_the_callers_pid_namespace() {
     let mut syscall = LinuxSyscallContext { number: SYS_TGKILL, args: [1, 11, 0, 0, 0, 0] };
     pid_namespace::translate(&rt, 11, &mut syscall).unwrap();
     assert_eq!(syscall.args[..2], [10, 11]);
+
+    // Resolve both IDs. The signal number and siginfo pointer are not PIDs.
+    let mut queued = LinuxSyscallContext { number: SYS_RT_TGSIGQUEUEINFO, args: [1, 1, 34, 0x1234, 0, 0] };
+    pid_namespace::translate(&rt, 11, &mut queued).unwrap();
+    assert_eq!(queued.args, [10, 10, 34, 0x1234, 0, 0]);
+    for (group, tid, error) in [(1, 0, EINVAL), (1, Word::MAX, EINVAL), (0, 11, EINVAL),
+                                (1, 20, ESRCH), (20, 11, ESRCH)] {
+        queued.args = [group, tid, 34, 0x1234, 0, 0];
+        assert_eq!(pid_namespace::translate(&rt, 11, &mut queued), Err(error));
+    }
     assert!(!pid_namespace::accepts(&rt, 11, 10, signals::SIGKILL));
     assert!(pid_namespace::accepts(&rt, 20, 10, signals::SIGKILL));
 }

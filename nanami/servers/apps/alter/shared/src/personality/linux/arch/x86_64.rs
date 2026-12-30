@@ -47,6 +47,7 @@ pub const SYS_PAUSE: Word = 34;
 pub const SYS_RT_SIGQUEUEINFO: Word = 129;
 pub const SYS_TKILL: Word = 200;
 pub const SYS_TGKILL: Word = 234;
+pub const SYS_RT_TGSIGQUEUEINFO: Word = 297;
 pub const SYS_IOCTL: Word = 16;
 pub const SYS_PREAD64: Word = 17;
 pub const SYS_PWRITE64: Word = 18;

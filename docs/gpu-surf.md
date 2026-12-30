@@ -117,8 +117,14 @@ them into one grant.
 
 For a render BO, the private PPGTT can also map physically separate
 grants at consecutive GPU addresses. Each grant keeps its own Alpha
-authorization. The driver verifies each piece before clearing the
-buffer. Venus sends the borrower a list of page addresses in buffer
+authorization. Even adjacent physical pages can have a gap in Alpha's
+frame slots. If Alpha reports `IllegalOperation` for the combined
+range, the driver asks Alpha to revalidate every piece. The same
+response can indicate a live alias. A failed recheck quarantines the
+range before any bytes are cleared. A lost reply to the combined
+request also quarantines the range without a retry.
+
+Venus sends the borrower a list of page addresses in buffer
 order. The driver tracks each loan until it receives a revoke reply
 or confirms exclusive ownership. A lost DMA allocation reply never
 triggers this fallback. Command streams still require a single grant.

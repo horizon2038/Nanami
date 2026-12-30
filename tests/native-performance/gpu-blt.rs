@@ -54,6 +54,8 @@ struct Model {
     refuse_partition: bool,
     reject_partition_at: Option<Word>,
     refuse_join: bool,
+    frame_slot_gap: Option<Word>,
+    reject_recheck: Option<(Word, RequestError)>,
     reject_dma: Vec<(Word, RequestError)>,
     next_physical: Word,
     regs: BTreeMap<Word, u32>,
@@ -92,6 +94,8 @@ impl Default for Model {
             refuse_partition: false,
             reject_partition_at: None,
             refuse_join: false,
+            frame_slot_gap: None,
+            reject_recheck: None,
             reject_dma: Vec::new(),
             next_physical: 0x1000000,
             regs: [
@@ -396,7 +400,12 @@ pub fn prepare_render_dma_pages(local: Word, bytes: Word) -> Result<(), RequestE
         let mut model = model.borrow_mut();
         let grant = model.memory.iter().any(|m| m.local == local && m.bytes == bytes);
         if grant {
-            assert!(!model.partitions.contains(&(local, bytes)));
+            if model.partitions.contains(&(local, bytes)) {
+                assert!(model.frame_slot_gap.is_some());
+                if let Some((at, error)) = model.reject_recheck {
+                    if local == at { return Err(error); }
+                }
+            }
         } else {
             // A union may begin or end inside a previously split grant.
             let mut first = None;
@@ -412,6 +421,9 @@ pub fn prepare_render_dma_pages(local: Word, bytes: Word) -> Result<(), RequestE
             if model.refuse_join {
                 return Err(RequestError::Transport);
             }
+        }
+        if model.frame_slot_gap.is_some_and(|gap| local < gap && gap < local + bytes) {
+            return Err(RequestError::Status(nanami_uapi::os::OS_RESPONSE_ILLEGAL_OPERATION));
         }
         model.partitions.push((local, bytes));
         if model.refuse_partition || model.reject_partition_at == Some(local) {

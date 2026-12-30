@@ -3209,13 +3209,23 @@ fn render_dma_join_checks_slots_physical_pages_and_live_aliases_across_grants() 
         for run in [first, second] {
             assert_eq!(a.handle_render_lease(prepare(run)), Ok((0, run.arg2)));
         }
+        let busy = Err(CapabilityError::IllegalOperation);
         if gap != 0 {
-            assert!(a.handle_render_lease(prepare(joined)).is_err());
+            assert_eq!(a.handle_render_lease(prepare(joined)), busy);
             assert!(a.handle_render_lease(joined).is_err());
+            for run in [first, second] {
+                assert_eq!(a.handle_render_lease(prepare(run)), Ok((0, run.arg2)));
+                let (remote, bytes) = a.handle_render_lease(run).unwrap();
+                assert_eq!(bytes, run.arg2);
+                a.handle_render_lease(OsRequestEvent { arg3: remote, ..run }).unwrap();
+            }
             continue;
         }
         let (remote, _) = a.handle_render_lease(second).unwrap();
-        assert!(a.handle_render_lease(prepare(joined)).is_err());
+        // The same join status requires rechecking both grants before reuse.
+        assert_eq!(a.handle_render_lease(prepare(joined)), busy);
+        assert_eq!(a.handle_render_lease(prepare(first)), Ok((0, first.arg2)));
+        assert_eq!(a.handle_render_lease(prepare(second)), busy);
         a.handle_render_lease(OsRequestEvent { arg3: remote, ..second }).unwrap();
         assert_eq!(a.handle_render_lease(prepare(joined)), Ok((0, joined.arg2)));
         let (remote, bytes) = a.handle_render_lease(joined).unwrap();

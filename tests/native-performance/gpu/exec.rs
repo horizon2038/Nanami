@@ -849,6 +849,47 @@ fn adjacent_grants_can_start_with_a_split_tail_and_end_with_single_pages() {
 }
 
 #[test]
+fn separate_frame_slots_keep_adjacent_render_grants_independent() {
+    // The same status can indicate a live alias when checking one grant.
+    let busy = RequestError::Status(nanami_uapi::os::OS_RESPONSE_ILLEGAL_OPERATION);
+    for failure in [None, Some(RequestError::Transport), Some(busy)] {
+        let hw = reset();
+        let mut storage = vec![0; 10 * PAGE];
+        let mut ctx = limited(7, 9 * PAGE, |_, _| unreachable!());
+        let base = adjacent_grants(&hw, &mut ctx, &mut storage, &[4, 5], 0, 0);
+        for (handle, n) in [(1, 4), (2, 5)] {
+            let view = ctx.map(handle).unwrap();
+            ctx.write(&view, 0, n * PAGE, |p| p.fill(0x91)).unwrap();
+            ctx.close(handle).unwrap();
+        }
+        let second = base + 4 * PAGE;
+        hw.0.borrow_mut().frame_slot_gap = Some(second);
+        hw.0.borrow_mut().reject_recheck = failure.map(|error| (second, error));
+        let result = ctx.allocate(7, 8 * PAGE);
+        let offset = base - storage.as_ptr() as Word;
+        if let Some(error) = failure {
+            assert_eq!(result, Err(error));
+            assert_eq!(ctx.idle_pages(), (0, 0));
+            assert!(storage[offset..offset + 9 * PAGE].iter().all(|&v| v == 0x91));
+            continue;
+        }
+        result.unwrap();
+        assert_eq!(hw.0.borrow().partitions, [
+            (base, 4 * PAGE), (second, 5 * PAGE), (base, 4 * PAGE), (second, 5 * PAGE),
+        ]);
+        let image = ctx.map(7).unwrap();
+        assert_eq!(image.dma_ranges(base, 8 * PAGE).unwrap().collect::<Vec<_>>(),
+            [(base, 4 * PAGE), (second, 4 * PAGE)]);
+        assert!(ctx.read(&image, 0, 8 * PAGE, |p| p.iter().all(|&v| v == 0)).unwrap());
+        assert!(storage[offset + 8 * PAGE..offset + 9 * PAGE].iter().all(|&v| v == 0x91));
+        assert_eq!(ctx.idle_pages(), (1, 1));
+        ctx.close(7).unwrap();
+        drop(image);
+        assert_eq!(ctx.idle_pages(), (9, 5));
+    }
+}
+
+#[test]
 fn adjacent_grants_require_final_confirmation_before_scrubbing() {
     let hw = reset();
     let mut storage = vec![0; 10 * PAGE];

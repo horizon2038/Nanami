@@ -159,6 +159,27 @@ fn packed_render_chains_reconnect_the_long_run_in_each_shared_leaf() {
 }
 
 #[test]
+fn separate_frame_slots_cannot_back_a_single_stream_loan() {
+    let hw = reset();
+    let mut storage = vec![0; 7 * PAGE];
+    let start = (storage.as_mut_ptr() as Word).next_multiple_of(PAGE);
+    let pool = crate::softpin::BufferPool::new(6 * PAGE);
+    let mut grants = Vec::new();
+    for local in [start, start + 3 * PAGE] {
+        hw.0.borrow_mut().next_grant = Some(Memory {
+            local, physical: 0, bytes: 3 * PAGE, release: |_, _| {},
+        });
+        grants.push(pool.allocate(3 * PAGE).unwrap());
+    }
+    drop(grants);
+    hw.0.borrow_mut().frame_slot_gap = Some(start + 3 * PAGE);
+    assert!(matches!(pool.allocate(6 * PAGE),
+        Err(RequestError::Status(nanami_uapi::os::OS_RESPONSE_ILLEGAL_OPERATION))));
+    assert_eq!(hw.0.borrow().partitions.len(), 2);
+    assert_eq!(pool.idle_pages(), (0, 0));
+}
+
+#[test]
 fn scatter_binding_rolls_back_whole_objects_and_the_current_prefix_on_a_late_conflict() {
     use nanami_uapi::intel_graphics::{Generation, Platform};
     let hardware = reset();

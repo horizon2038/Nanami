@@ -209,7 +209,27 @@ impl BufferPool {
         Ok(run)
     }
 
-    fn join_idle(&self, bytes: Word) -> Result<Option<Extent>, RequestError> {
+    // Physically adjacent grants can have nonconsecutive frame slots.
+    // Alpha also returns IllegalOperation for a live alias. Only positive
+    // replies for *every* individual grant allow the scatter path to run.
+    fn confirm_join(&self, span: Extent, allow_scatter: bool) -> Result<bool, RequestError> {
+        match nanami_runtime::prepare_render_dma_pages(span.local, span.bytes) {
+            Ok(()) => Ok(true),
+            Err(RequestError::Status(nanami_uapi::os::OS_RESPONSE_ILLEGAL_OPERATION))
+                if allow_scatter => {
+                let mut at = span.local;
+                while at < span.local + span.bytes {
+                    let part = self.idle.borrow().runs[&at];
+                    nanami_runtime::prepare_render_dma_pages(part.local, part.bytes)?;
+                    at += part.bytes;
+                }
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn join_idle(&self, bytes: Word, allow_scatter: bool) -> Result<Option<Extent>, RequestError> {
         let Some(span) = self.idle.borrow().adjacent(bytes) else { return Ok(None) };
         let end = span.local + span.bytes;
         // Convert whole grants first. If one fails, only that grant leaves
@@ -227,6 +247,10 @@ impl BufferPool {
         // Address adjacency alone does not imply consecutive frame slots
         // or an unchanged physical ledger. Have Alpha check the complete
         // range before scrubbing or exposing a single byte of it.
+        let confirmed = self.confirm_join(span, allow_scatter);
+        if matches!(confirmed, Ok(false)) {
+            return Ok(None);
+        }
         {
             let mut idle = self.idle.borrow_mut();
             at = span.local;
@@ -234,7 +258,8 @@ impl BufferPool {
                 at += idle.remove(at).bytes;
             }
         }
-        self.partition(span).map(Some)
+        confirmed.inspect_err(|_| self.quarantined.set(self.quarantined.get() + span.bytes))?;
+        Ok(Some(Extent { partition: Some(span.local), ..span }))
     }
 
     fn prefix(&self, mut run: Extent, bytes: Word) -> Extent {
@@ -309,7 +334,7 @@ impl BufferPool {
         if self.idle_pages().0 < bytes / PAGE {
             return Err(exhausted);
         }
-        if let Some(run) = self.join_idle(bytes)? {
+        if let Some(run) = self.join_idle(bytes, allow_scatter)? {
             return Ok((Backing::Linear(run), true));
         }
         if allow_scatter {

@@ -1163,6 +1163,22 @@ fixture pass. Installed Debian Surf displays a local HTML page and executes
 its JavaScript on four-CPU QEMU without the diagnostic preload; the former
 WebKit abort and subsequent Surf SIGSEGV no longer occur in this check.
 
+To compare the cost of generating maps, keep the browser open after
+the YouTube replay. Read the same browser PID's `/proc/PID/maps` through
+EOF in unbuffered 4096-byte reads. Include the EOF read. Compare the
+bytes in each pair before interpreting timing differences. A new mapping
+or a disappearing thread can change the output between reads.
+
+On 2026-12-30 an instrumented four-vCPU x86_64 KVM run alternated the
+original scan and the ordered walk from `36cf8039` for six pairs, reversing
+the order each time. All pairs matched at 1,153 rows, 64,568 bytes and
+17 reads. Median time inside Alter's `maps` calls for a complete listing
+fell from 74.32 to 2.19 ms. The slowest individual call took 8.63 and
+0.27 ms respectively. These are elapsed counter samples at 806.4 MHz,
+including descheduling. Median wall time from open through close fell
+from 78.61 to 4.78 ms. During the three preceding
+replays, the same counter logged 0, 29 and 0 maps reads respectively.
+
 ## Read-only private fork sharing
 
 `mapping-growth.c` exercises DSO-style mapping pressure with 180 independent
@@ -1200,6 +1216,25 @@ Repeat with `--smp 1`. Require a successful initial-process exit, not just child
 creation. Host `core-process` tests include production sharing/detach with real
 ownership indices and aliased backing. `linux-private-memory` tests production
 quiescence, acknowledged-stop cleanup and preservation of handled waits.
+
+To time the sharing pass, build Alpha with `NANAMI_EXEC_PROFILE=1` and
+collect `[fork.profile]` rows. The `check` field covers validation of
+owners, frame descriptors, references and reservations. Add `plan`,
+`collect`, `check`, `share`, `copy` and `rest` **per row** before computing
+the median for the whole pass. These local counter ticks include time
+while Alpha was descheduled. Guest syscall entry and return are outside
+the measured interval.
+
+On 2026-12-30 three four-vCPU KVM boots used the same Debian disk and
+Chromium workload, changing only Alpha. Filtering to
+`93000 <= pages < 96800` yielded 42 rows per boot, spanning 94,202 to
+96,788 pages. Medians in millions of counter ticks were as follows.
+
+| Alpha build | Owner checks | Whole sharing pass |
+| --- | ---: | ---: |
+| Baseline | 2.665 | 15.361 |
+| Reuse normal frame nodes only (intermediate build) | 2.107 | 15.291 |
+| Reuse normal and large frame nodes (`861d9c0d`) | 2.072 | 14.854 |
 
 ## Native capability isolation
 

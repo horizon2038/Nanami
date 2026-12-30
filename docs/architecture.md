@@ -1346,6 +1346,14 @@ change. Extent splitting prepares the affected tables before removing
 the original reference. Changing copy-on-write backing alone needs no
 key allocation.
 
+For short aligned ownership queries, Alpha checks the exact page index
+and the multi-page allocations retained by that owner. A shared list
+holds up to 256 extent indices. Alpha compares the number seen with the
+owner's total across active and deferred records before declaring a hole.
+If the list is incomplete, a one-page record is unaligned or the optional
+index is missing, the ownership chains remain authoritative. Removing a
+record also removes its extent index before the slot can be reused.
+
 Alpha keeps one physical-reference count across active mappings and deferred
 private allocations. Releasing a private mapping moves its existing ownership
 record to the deferred list; it does not release the underlying RAM reference.

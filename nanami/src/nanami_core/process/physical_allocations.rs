@@ -121,6 +121,7 @@ const LOOKUP_SCAN_THRESHOLD: usize = 1024;
 const PAGE_PROBE_WORK_THRESHOLD: usize = 4 * LOOKUP_SCAN_THRESHOLD;
 // Bound request-local probe work, not ownership, mapping or result counts.
 const SMALL_INDEXED_RANGE_PAGES: usize = 64;
+const EXTENT_HINTS: usize = 256;
 
 /// Intrusive exact-key buckets are separate from the ownership chains. Looking
 /// up each page of a large image must not repeatedly scan all its other pages.
@@ -133,9 +134,12 @@ struct AllocationLookup {
     // Include deferred records conservatively. A page-grid query must not
     // silently omit an unaligned record accepted by the original range walk.
     unaligned: Index<usize>,
-    // Exact one-page probes prove absence only when this owner has no extents.
-    // Count both states; deferral must not make retained ownership disappear.
+    // Count both states. A partial list of extents cannot prove absence.
     extents: Index<usize>,
+    // Multi-page records are rare in a renderer with hundreds of thousands
+    // of individual pages. Bound optional storage and removal work even
+    // when a workload consists entirely of extents.
+    extent_nodes: Vec<usize>,
     partitions: [LookupPartition; REFERENCE_PARTITIONS],
     #[cfg(test)]
     fail_growth: bool,
@@ -208,10 +212,33 @@ impl AllocationLookup {
         nodes[index].lookup_next.set(table.buckets[bucket]);
         table.buckets[bucket] = Link::new(Some(index));
         table.len += 1;
+        if node.allocation.page_count != 1 && self.extent_nodes.len() < EXTENT_HINTS
+            && self.extent_nodes.try_reserve(1).is_ok()
+        {
+            self.extent_nodes.push(index);
+        }
         Ok(())
     }
 
+    // Every listed slot belongs to an indexed active or deferred node.
+    // Index removal unlinks it before reuse. A failed reservation or a
+    // full list makes absence inconclusive until all extents are covered.
+    fn extents_overlap(&self, nodes: &Nodes, pid: usize, start: usize, end: usize) -> Option<bool> {
+        let Some(count) = self.extents.get(pid) else { return Some(false); };
+        if count > self.extent_nodes.len() { return None; }
+        let mut seen = 0;
+        for &index in &self.extent_nodes {
+            let node = nodes.read(index);
+            if node.owner != pid { continue; }
+            let Some(stop) = allocation_end(node.allocation) else { return Some(true); };
+            if start < stop && node.allocation.base_va < end { return Some(true); }
+            seen += 1;
+        }
+        (seen == count).then_some(false)
+    }
+
     fn drop_owner(&mut self, nodes: &Nodes, pid: usize) {
+        self.extent_nodes.retain(|&index| nodes.read(index).owner != pid);
         for table in &mut self.partitions {
             for bucket in 0..table.buckets.len() {
                 let mut next = table.buckets[bucket].get();
@@ -287,6 +314,11 @@ impl AllocationLookup {
                 }
                 nodes[index].lookup_next.set(Link::new(None));
                 table.len -= 1;
+                if node.allocation.page_count != 1 {
+                    if let Some(i) = self.extent_nodes.iter().position(|&slot| slot == index) {
+                        self.extent_nodes.swap_remove(i);
+                    }
+                }
                 return;
             }
             previous = Some(found);
@@ -315,6 +347,11 @@ impl AllocationLookup {
         if count == 1 { self.owners.remove(node.owner); }
         else { self.owners.insert(node.owner, count - 1); }
     }
+}
+
+fn allocation_end(row: ProcessPhysicalAllocation) -> Option<usize> {
+    row.page_count.checked_mul(super::USER_PAGE_SIZE)
+        .and_then(|bytes| row.base_va.checked_add(bytes))
 }
 
 fn node_is_unaligned(node: &Node) -> bool {
@@ -740,7 +777,7 @@ impl PhysicalAllocations {
 
     /// Complete ownership, not just page-table records. Small page-grid queries
     /// reuse the optional exact-key index without allocating a copied snapshot.
-    /// Extents and unaligned records require a full walk. Remember the
+    /// Unaligned pages and incomplete extent lists require a full walk. Remember the
     /// surrounding gap only after both lists have been checked to the end.
     /// This lets consecutive device-page grants share one RAM absence check.
     pub(super) fn ownership_overlaps(&self, pid: usize, start: usize, end: usize) -> bool {
@@ -758,9 +795,7 @@ impl PhysicalAllocations {
             for allocation in self.for_pid(state, pid) {
                 #[cfg(test)]
                 self.range_visits.set(self.range_visits.get() + 1);
-                let Some(stop) = allocation.page_count.checked_mul(super::USER_PAGE_SIZE)
-                    .and_then(|bytes| allocation.base_va.checked_add(bytes))
-                else { return true; };
+                let Some(stop) = allocation_end(allocation) else { return true; };
                 if stop <= start {
                     gap.start = gap.start.max(stop);
                 } else if allocation.base_va >= end {
@@ -799,9 +834,8 @@ impl PhysicalAllocations {
         let lookup = self.lookup.borrow();
         let rows = lookup.owners.get(pid)?;
         if count > SMALL_INDEXED_RANGE_PAGES && count > rows / 2 { return None; }
-        if lookup.unaligned.get(pid).is_some() || lookup.extents.get(pid).is_some() {
-            return None;
-        }
+        if lookup.unaligned.get(pid).is_some() { return None; }
+        if lookup.extents_overlap(&self.nodes, pid, start, end)? { return Some(true); }
         for offset in 0..count {
             let va = start + offset * super::USER_PAGE_SIZE;
             for state in [AllocationState::Active, AllocationState::Deferred] {
@@ -923,7 +957,8 @@ impl PhysicalAllocations {
         for (partition, additional) in additional.into_iter().enumerate() {
             if lookup.try_reserve(&self.nodes, partition, additional).is_err() { return false; }
         }
-        // Preflight all optional storage before publishing any lookup links.
+        // Storage needed for exact keys is reserved before publishing links.
+        // Extent hints are best effort and can be discarded independently.
         // Both ownership states stay indexed across deferral/backing changes.
         for state in [AllocationState::Active, AllocationState::Deferred] {
             let mut next = self.heads(state).get(pid);
@@ -2477,6 +2512,13 @@ mod tests {
             }
             assert_eq!(count, table.len);
         }
+        let mut extents = lookup.extent_nodes.clone();
+        assert!(extents.len() <= EXTENT_HINTS);
+        extents.sort_unstable();
+        for (i, &index) in extents.iter().enumerate() {
+            assert!(indexed[index] && a.nodes.read(index).allocation.page_count != 1);
+            assert!(i == 0 || extents[i - 1] != index);
+        }
         let mut live = alloc::vec![false; a.nodes.len()];
         for (position, &pid) in pids.iter().enumerate() {
             assert_eq!(lookup.owners.get(pid).unwrap_or(0), counts[position]);
@@ -2857,7 +2899,8 @@ mod tests {
             let slots = lookup.owners.slots.capacity() + lookup.unaligned.slots.capacity()
                 + lookup.extents.slots.capacity();
             let bytes = buckets * core::mem::size_of::<Link>()
-                + slots * core::mem::size_of::<Option<(usize, usize)>>();
+                + slots * core::mem::size_of::<Option<(usize, usize)>>()
+                + lookup.extent_nodes.capacity() * core::mem::size_of::<usize>();
             println!("PAGE-MISSES rows=512 queries=256 visits={visits} index-capacity-bytes={bytes}");
         }
         let page = sample(missing, 8888, 1);
@@ -3563,6 +3606,86 @@ mod tests {
     }
 
     #[test]
+    fn indexed_pages_beside_extents_preserve_active_deferred_and_reused_slots() {
+        use AllocationState::Deferred;
+        const P: usize = super::super::USER_PAGE_SIZE;
+        let mut a = PhysicalAllocations::default();
+        a.insert_many(Active, 1, (0..8192).map(|i| sample(i * P, i + 1, 1)));
+        let base = 32768 * P;
+        let left = base - 512 * P;
+        let right = base + 512 * P;
+        a.insert(Active, 1, sample(left, 10000, 512));
+        a.insert(Deferred, 1, sample(right, 20000, 512));
+        a.insert(Deferred, 2, sample(base, 30000, 512));
+        assert!(a.index_owner(1) && a.index_owner(2));
+        a.take_range_visits();
+        for i in 0..128 {
+            let va = base + i * P;
+            assert!(!a.ownership_overlaps(1, va, va + P));
+            a.insert(Active, 1, sample(va, 40000 + i, 1));
+            assert!(a.ownership_overlaps(1, va, va + P));
+        }
+        assert!(a.ownership_overlaps(1, base - P, base));
+        assert!(a.ownership_overlaps(1, right, right + P));
+        assert!(a.ownership_overlaps(2, base, base + P));
+        assert_eq!(a.take_range_visits(), 0);
+        assert!(a.defer(1, left, 512).is_some());
+        assert!(a.ownership_overlaps(1, left + P, left + 2 * P));
+        assert!(a.take(Deferred, 1, left, 512).is_some());
+        a.insert(Active, 2, sample(left, 50000, 2));
+        assert!(!a.ownership_overlaps(1, left, left + P));
+        assert!(a.ownership_overlaps(2, left, left + P));
+        assert_lookup_integrity(&a, &[1, 2]);
+    }
+
+    #[test]
+    fn incomplete_extent_index_cannot_prove_an_address_is_unused() {
+        use AllocationState::Deferred;
+        const P: usize = super::super::USER_PAGE_SIZE;
+        let mut a = PhysicalAllocations::default();
+        let gap = 0x4000_0000;
+        a.insert_many(Active, 1, (0..EXTENT_HINTS).map(|i| sample(i * 2 * P, 1 + i * 2, 2)));
+        assert!(a.index_owner(1));
+        a.insert(Deferred, 2, sample(gap + 1, 30000, 2));
+        a.insert_many(Active, 2, (0..4096).map(|i| sample(i * P, 50000 + i, 1)));
+        assert!(a.index_owner(2));
+        assert!(a.ownership_overlaps(2, gap + 2 * P, gap + 3 * P));
+        assert!(a.take_range_visits() >= 4096);
+        a.remove_pid(Active, 1, |_, _| {});
+        a.insert(Active, 2, sample(gap + 10 * P, 70000, 2));
+        assert!(a.ownership_overlaps(2, gap + 2 * P, gap + 3 * P));
+        assert!(a.take(Deferred, 2, gap + 1, 2).is_some());
+        assert!(!a.ownership_overlaps(2, gap, gap + 3 * P));
+        a.insert(Deferred, 2, sample(usize::MAX - P, 80000, 2));
+        assert!(a.ownership_overlaps(2, gap, gap + P));
+        assert_lookup_integrity(&a, &[1, 2]);
+    }
+
+    #[test]
+    fn extent_index_tracks_partial_release_and_owner_eviction() {
+        const P: usize = super::super::USER_PAGE_SIZE;
+        let mut a = PhysicalAllocations::default();
+        for pid in [1, 2] {
+            a.insert(Active, pid, sample(P, 100 * pid, 2));
+            a.insert(Active, pid, sample(4 * P, 100 * pid + 10, 2));
+            assert!(a.index_owner(pid));
+        }
+        assert!(a.try_remove_pid(Active, 1, |row, _| {
+            if row.base_va == P { Err(()) } else { Ok(()) }
+        }).is_err());
+        assert_lookup_integrity(&a, &[1, 2]);
+        assert_eq!(a.indexed_ownership_overlap(1, 4 * P, 5 * P), Some(false));
+        assert_eq!(a.indexed_ownership_overlap(1, 2 * P, 3 * P), Some(true));
+        a.lookup.get_mut().drop_owner(&a.nodes, 1);
+        assert_lookup_integrity(&a, &[1, 2]);
+        assert!(a.indexed_ownership_overlap(1, P, 2 * P).is_none());
+        assert!(a.ownership_overlaps(1, P, 2 * P));
+        assert_eq!(a.indexed_ownership_overlap(2, 4 * P, 5 * P), Some(true));
+        assert!(a.index_owner(1));
+        assert_lookup_integrity(&a, &[1, 2]);
+    }
+
+    #[test]
     fn indexed_absence_includes_deferred_owners_and_never_copies_the_whole_chain() {
         let mut allocations = PhysicalAllocations::default();
         for page in 0..8192 {
@@ -3599,8 +3722,10 @@ mod tests {
             sample((i + 1) * PAGE, 10000 + i, 1)));
         a.insert(Active, 1, sample(start - 3 * PAGE, 20000, 3));
         a.insert(Deferred, 1, sample(end + 1, 30000, 2));
+        // Keep the fallback coverage with an unaligned one-page record.
+        a.insert(Active, 1, sample(PAGE + 1, 31000, 1));
         assert!(!a.ownership_overlaps(1, start, start + PAGE));
-        assert_eq!(a.take_range_visits(), LOOKUP_SCAN_THRESHOLD + 2);
+        assert_eq!(a.take_range_visits(), LOOKUP_SCAN_THRESHOLD + 3);
         for va in (start..end).step_by(PAGE) {
             assert!(!a.ownership_overlaps(1, va, va + PAGE));
         }
@@ -3637,7 +3762,8 @@ mod tests {
         for i in (0..64).rev() {
             a.defer(1, old + i * 4096, 1).unwrap();
         }
-        assert!(!a.ownership_overlaps(1, base, base + 4096));
+        // A range wider than the exact probes still caches a vacant interval.
+        assert!(!a.ownership_overlaps(1, base, base + 513 * 4096));
         assert!(a.vacant.get().is_some());
         assert!(a.rebind_unmapped_pool_run(1, 64, base, 2048, Some).is_some());
         assert!(a.ownership_overlaps(1, base, base + 4096));
@@ -3645,7 +3771,7 @@ mod tests {
     }
 
     #[test]
-    fn ownership_absence_declines_exact_probes_for_extents_unaligned_and_malformed_rows() {
+    fn ownership_probes_keep_extents_unaligned_pages_and_malformed_ranges_occupied() {
         let base = 0x8000000;
         for row in [sample(base - 4096, 90000, 3), sample(base - 1, 90000, 1),
             sample(usize::MAX & !4095, 90000, 4)]
@@ -3653,7 +3779,8 @@ mod tests {
             let mut allocations = PhysicalAllocations::default();
             allocations.insert(Active, 1, row);
             assert!(allocations.index_owner(1));
-            assert!(allocations.indexed_ownership_overlap(1, base, base + 4096).is_none());
+            let expected = if row.page_count == 1 { None } else { Some(true) };
+            assert_eq!(allocations.indexed_ownership_overlap(1, base, base + 4096), expected);
             assert!(allocations.ownership_overlaps(1, base, base + 4096));
             allocations.defer(1, row.base_va, row.page_count).unwrap();
             assert!(allocations.ownership_overlaps(1, base, base + 4096));

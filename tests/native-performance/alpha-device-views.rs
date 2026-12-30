@@ -432,7 +432,9 @@ fn consecutive_grants_reuse_only_confirmed_ram_holes_and_stop_at_new_backing() {
     alpha.processes.register_physical_allocation(peer, 0xd00000, 4096, 16384, 2).unwrap();
     alpha.processes.take_physical_page_range_visits();
     assert_eq!(alpha.handle_device_page_leases(grant), Ok((first, count, Ok(()))));
-    assert_eq!(alpha.processes.take_physical_page_range_visits(), 1025);
+    // The first probe activates the index after 1,024 rows. The two-page
+    // extent and every further grant are covered without a list walk.
+    assert_eq!(alpha.processes.take_physical_page_range_visits(), 1024);
     let revoke = OsRequestEvent { arg2: first, ..grant };
     assert_eq!(alpha.handle_device_page_leases(revoke), Ok((first, count, Ok(()))));
 
@@ -447,6 +449,7 @@ fn consecutive_grants_reuse_only_confirmed_ram_holes_and_stop_at_new_backing() {
     assert!(vm.device_page(occupied - PAGE_SIZE).is_some());
     assert!(vm.device_page(occupied).is_none());
     assert!(alpha.processes.physical_ownership_overlaps(peer, occupied, occupied + PAGE_SIZE));
+    assert_eq!(alpha.processes.take_physical_page_range_visits(), 0);
     assert_eq!(alpha.handle_device_page_leases(OsRequestEvent {
         arg3: OS_DEVICE_PAGE_LEASES_SUPERVISED | prefix, ..revoke
     }), Ok((first, prefix, Ok(()))));

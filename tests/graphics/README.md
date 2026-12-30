@@ -552,6 +552,38 @@ the module staged, test the stock Mesa Venus XCB swapchain using
 `--venus-drm --vulkan-x11`. The launcher selects the DRI3 module for
 stock Venus X11, vkcube, Zink X11 and Xfce sessions.
 
+### Full-screen browser playback on a KVM desktop
+
+On the same 1920×1080 desktop, run the flip check above, then compare
+the [numbered YouTube replay](../alter-linux/README.md#youtube-replay-on-a-full-hd-desktop)
+in separate browser processes.
+
+```sh
+nanami-youtube-check --launches 2 --replays 3
+NANAMI_X11_DRI3=false nanami-youtube-check --replays 2
+```
+
+A run on `0f3fda9e` used an Intel N150, QEMU 11.1.4 with KVM, four
+vCPUs, 4 GiB RAM, Xfce, Intel HDA and the Debian browser disk. The flip
+check passed all 34 cycles. Chromium 156.0.8078.159 used ANGLE, Vulkan
+and Venus on the host Intel GPU in both tests. Dav1d decoded AV1 on
+the CPU. Each launch played the clip once before measurement. Chromium
+reported the same GPU PID before and after the replays in each launch.
+
+| X11 transfer | Replays | Browser drops / source frames | Renderer-backed / all KMS commits | Distinct frames on host | Host fps |
+|---|---:|---:|---:|---:|---:|
+| DRI3 | 6 | 507 / 10,800 | 10,278 / 10,278 | 10,269 | 56.31 |
+| Shared upload | 2 | 322 / 3,600 | 0 / 3,260 | 3,253 | 53.54 |
+
+The host observer sampled the numbered region of each QEMU DMA-BUF
+update. It counted a number once until it changed and checked the 30
+cycles of 60 numbers per replay. Host fps divides the count by total
+replay time including startup (182.370 s and 60.763 s). The longest
+gap between distinct frames with DRI3 was 182 ms. The tests ran in
+the order shown, with different sample counts. They confirm the KMS
+source switch. Playback still fell short of 60 fps. The physical
+UHD 630 display needs [separate latch measurements](../../docs/gpu-bare-metal.md).
+
 ## Atomic virtual KMS
 
 Install libdrm development headers and pkg-config before building vk-check.

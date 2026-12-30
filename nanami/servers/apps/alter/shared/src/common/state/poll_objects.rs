@@ -3,7 +3,7 @@ use super::id_slots::{Entry, IdSlots};
 use super::{LinuxFile, Word};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 
 #[path = "dma_resv.rs"]
 pub mod dma_resv;
@@ -30,7 +30,78 @@ pub const WATCH_LIMIT: usize = super::LINUX_FD_MAX;
 pub const EPOLL_EDGE: u32 = 1 << 31;
 const EPOLL_ERROR: u32 = 8;
 const EPOLL_HANGUP: u32 = 16;
-const TIMER_WORDS: usize = OBJECT_LIMIT.div_ceil(64);
+// Membership for one class of poll objects. Keep a bit for each
+// nonempty word so even a high-numbered watch needs just that word.
+// A general &mut Object invalidates this index until its next query.
+struct Members {
+    nonempty: Cell<Option<u32>>,
+    words: [Cell<u64>; OBJECT_LIMIT.div_ceil(64)],
+}
+
+impl Members {
+    const fn new() -> Self {
+        const { assert!(OBJECT_LIMIT <= 64 * u32::BITS as usize) };
+        Self {
+            nonempty: Cell::new(Some(0)),
+            words: [const { Cell::new(0) }; OBJECT_LIMIT.div_ceil(64)],
+        }
+    }
+
+    fn invalidate(&self) {
+        self.nonempty.set(None);
+    }
+
+    fn set(&self, index: usize, present: bool) {
+        let Some(words) = self.nonempty.get() else { return };
+        let group = index / 64;
+        let word = &self.words[group];
+        let bit = 1u64 << (index % 64);
+        let old = word.get();
+        let next = if present { old | bit } else { old & !bit };
+        word.set(next);
+        if next == 0 {
+            self.nonempty.set(Some(words & !(1 << group)));
+        } else if old == 0 {
+            self.nonempty.set(Some(words | (1 << group)));
+        }
+    }
+
+    fn swap_remove(&self, index: usize, last: usize) {
+        let Some(words) = self.nonempty.get() else { return };
+        if words == 0 { return; }
+        let moved = self.words[last / 64].get() & (1 << (last % 64)) != 0;
+        if moved { self.set(last, false); }
+        if index != last { self.set(index, moved); }
+    }
+
+    fn prepare(&self, entries: &[(ObjectId, Object)], includes: impl Fn(&Object) -> bool) {
+        if self.nonempty.get().is_some() { return; }
+        for word in &self.words { word.set(0); }
+        self.nonempty.set(Some(0));
+        for (index, (_, object)) in entries.iter().enumerate() {
+            if includes(object) { self.set(index, true); }
+        }
+    }
+
+    // Ascending order, including if the caller clears the current member.
+    fn indices(&self) -> impl Iterator<Item = usize> + '_ {
+        let mut groups = self.nonempty.get().unwrap();
+        let mut base = 0;
+        let mut bits = 0u64;
+        core::iter::from_fn(move || {
+            while bits == 0 {
+                if groups == 0 { return None; }
+                let group = groups.trailing_zeros() as usize;
+                groups &= groups - 1;
+                base = group * 64;
+                bits = self.words[group].get();
+            }
+            let index = base + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            Some(index)
+        })
+    }
+}
 
 #[cfg(test)]
 std::thread_local! {
@@ -273,11 +344,11 @@ pub struct Objects {
     slots: IdSlots<OBJECT_LIMIT>,
     // Derived membership only. Generic mutable access may replace any variant,
     // so invalidate before handing out &mut Object; rebuild on the next query.
-    timer_slots: core::cell::Cell<Option<[u64; TIMER_WORDS]>>,
-    epoll_slots: core::cell::Cell<Option<[u64; TIMER_WORDS]>>,
+    timer_slots: Members,
+    epoll_slots: Members,
     #[cfg(test)]
     pub edge_watch_visits: usize,
-    ring_slots: core::cell::Cell<Option<[u64; TIMER_WORDS]>>,
+    ring_slots: Members,
     // Share the exact minimum between timer expiry and alarm rearming.
     // The outer None requires a scan. Some(None) means no armed deadlines.
     next_expiry: core::cell::Cell<Option<Option<Word>>>,
@@ -301,11 +372,11 @@ impl Objects {
             render_timelines: Vec::new(),
             fence_profile: virtgpu::FenceProfile { queries: 0, wakes: 0, ns: Vec::new() },
             slots: IdSlots::new(),
-            timer_slots: core::cell::Cell::new(Some([0; TIMER_WORDS])),
-            epoll_slots: core::cell::Cell::new(Some([0; TIMER_WORDS])),
+            timer_slots: Members::new(),
+            epoll_slots: Members::new(),
             #[cfg(test)]
             edge_watch_visits: 0,
-            ring_slots: core::cell::Cell::new(Some([0; TIMER_WORDS])),
+            ring_slots: Members::new(),
             next_expiry: core::cell::Cell::new(Some(None)),
         }
     }
@@ -314,48 +385,29 @@ impl Objects {
         self.entries.is_empty()
     }
 
-    fn timer_slots(&self) -> [u64; TIMER_WORDS] {
-        if let Some(slots) = self.timer_slots.get() {
-            return slots;
-        }
-        let mut slots = [0; TIMER_WORDS];
-        for (index, (_, object)) in self.entries.iter().enumerate() {
+    fn prepare_timers(&self) {
+        self.timer_slots.prepare(&self.entries, |object| {
             #[cfg(test)]
             TIMER_INSPECTIONS.set(TIMER_INSPECTIONS.get() + 1);
-            if object.timed() {
-                slots[index / 64] |= 1u64 << (index % 64);
-            }
-        }
-        self.timer_slots.set(Some(slots));
-        slots
+            object.timed()
+        });
     }
 
-    fn epoll_slots(&self) -> [u64; TIMER_WORDS] {
-        if let Some(slots) = self.epoll_slots.get() { return slots; }
-        let mut slots = [0u64; TIMER_WORDS];
-        for (index, (_, object)) in self.entries.iter().enumerate() {
+    fn prepare_epolls(&self) {
+        self.epoll_slots.prepare(&self.entries, |object| {
             #[cfg(test)]
             EPOLL_INSPECTIONS.set(EPOLL_INSPECTIONS.get() + 1);
-            if matches!(object, Object::Epoll(_)) { slots[index / 64] |= 1u64 << (index % 64); }
-        }
-        self.epoll_slots.set(Some(slots));
-        slots
-    }
-
-    fn ring_slots(&self) -> [u64; TIMER_WORDS] {
-        if let Some(slots) = self.ring_slots.get() { return slots; }
-        let mut slots = [0u64; TIMER_WORDS];
-        for (index, (_, object)) in self.entries.iter().enumerate() {
-            #[cfg(test)]
-            RING_INSPECTIONS.set(RING_INSPECTIONS.get() + 1);
-            if matches!(object, Object::Ring(_)) { slots[index / 64] |= 1u64 << (index % 64); }
-        }
-        self.ring_slots.set(Some(slots));
-        slots
+            matches!(object, Object::Epoll(_))
+        });
     }
 
     pub fn ring_references_memory(&self, id: Word) -> bool {
-        Self::slot_indices(self.ring_slots()).any(|index| {
+        self.ring_slots.prepare(&self.entries, |object| {
+            #[cfg(test)]
+            RING_INSPECTIONS.set(RING_INSPECTIONS.get() + 1);
+            matches!(object, Object::Ring(_))
+        });
+        self.ring_slots.indices().any(|index| {
             #[cfg(test)]
             RING_INSPECTIONS.set(RING_INSPECTIONS.get() + 1);
             matches!(self.entries.get(index), Some((_, Object::Ring(ring)))
@@ -363,41 +415,17 @@ impl Objects {
         })
     }
 
-    fn slot_indices(slots: [u64; TIMER_WORDS]) -> impl Iterator<Item = usize> {
-        slots.into_iter().enumerate().flat_map(|(word, mut bits)| {
-            core::iter::from_fn(move || {
-                if bits == 0 {
-                    return None;
-                }
-                let index = word * 64 + bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                Some(index)
-            })
-        })
-    }
-
-    fn timer_indices(slots: [u64; TIMER_WORDS]) -> impl Iterator<Item = usize> {
-        Self::slot_indices(slots).map(|index| {
-            #[cfg(test)]
-            TIMER_INSPECTIONS.set(TIMER_INSPECTIONS.get() + 1);
-            index
-        })
-    }
-
-    fn epoll_indices(&self) -> impl Iterator<Item = usize> {
-        Self::slot_indices(self.epoll_slots()).map(|index| {
-            #[cfg(test)]
-            EPOLL_INSPECTIONS.set(EPOLL_INSPECTIONS.get() + 1);
-            index
-        })
-    }
-
     pub fn timer_deadline(&self) -> Option<Word> {
         if let Some(deadline) = self.next_expiry.get() {
             return deadline;
         }
-        let next = Self::timer_indices(self.timer_slots())
-            .filter_map(|index| self.entries[index].1.deadline())
+        self.prepare_timers();
+        let next = self.timer_slots.indices()
+            .filter_map(|index| {
+                #[cfg(test)]
+                TIMER_INSPECTIONS.set(TIMER_INSPECTIONS.get() + 1);
+                self.entries[index].1.deadline()
+            })
             .min();
         self.next_expiry.set(Some(next));
         next
@@ -425,8 +453,10 @@ impl Objects {
             return fired;
         }
         let mut next: Option<Word> = None;
-        let mut slots = self.timer_slots();
-        for index in Self::timer_indices(slots) {
+        self.prepare_timers();
+        for index in self.timer_slots.indices() {
+            #[cfg(test)]
+            TIMER_INSPECTIONS.set(TIMER_INSPECTIONS.get() + 1);
             let deadline = match &mut self.entries[index].1 {
                 Object::Timer(timer) => {
                     let unread = timer.expirations != 0;
@@ -438,7 +468,7 @@ impl Objects {
                     fired.drm |= device.expire(now);
                     let deadline = device.deadline();
                     if deadline.is_none() {
-                        slots[index / 64] &= !(1u64 << (index % 64));
+                        self.timer_slots.set(index, false);
                     }
                     deadline
                 }
@@ -448,23 +478,8 @@ impl Objects {
                 next = Some(next.map_or(deadline, |previous| previous.min(deadline)));
             }
         }
-        if fired.drm {
-            self.timer_slots.set(Some(slots));
-        }
         self.next_expiry.set(Some(next));
         fired
-    }
-
-    fn set_drm_timer(&mut self, index: usize, armed: bool) {
-        if let Some(mut slots) = self.timer_slots.get() {
-            let bit = 1u64 << (index % 64);
-            if armed {
-                slots[index / 64] |= bit;
-            } else {
-                slots[index / 64] &= !bit;
-            }
-            self.timer_slots.set(Some(slots));
-        }
     }
 
     // Equal deadlines retire in submission order. The caller reserves
@@ -477,7 +492,7 @@ impl Objects {
         device.pending.try_reserve(1).ok()?;
         let pos = device.pending.partition_point(|&(tick, _)| tick > deadline);
         device.pending.insert(pos, (deadline, event));
-        self.set_drm_timer(index, true);
+        self.timer_slots.set(index, true);
         self.include_deadline(deadline);
         Some(pos)
     }
@@ -488,7 +503,7 @@ impl Objects {
         let Object::Drm(device) = &mut self.entries[index].1 else { return };
         let (deadline, _) = device.pending.remove(pos);
         let armed = !device.pending.is_empty();
-        self.set_drm_timer(index, armed);
+        self.timer_slots.set(index, armed);
         self.forget_deadline(deadline);
     }
 
@@ -504,29 +519,17 @@ impl Objects {
         let index = self.entries.len() - 1;
         #[cfg(test)]
         TIMER_INSPECTIONS.set(TIMER_INSPECTIONS.get() + 1);
-        let is_timer = self.entries[index].1.timed();
-        if let Some(mut slots) = self.ring_slots.get() {
-            let bit = 1u64 << (index % 64);
-            slots[index / 64] &= !bit;
-            if matches!(&self.entries[index].1, Object::Ring(_)) { slots[index / 64] |= bit; }
-            self.ring_slots.set(Some(slots));
-        }
-        if let Some(mut slots) = self.epoll_slots.get() {
-            let bit = 1u64 << (index % 64);
-            slots[index / 64] &= !bit;
-            if matches!(&self.entries[index].1, Object::Epoll(_)) { slots[index / 64] |= bit; }
-            self.epoll_slots.set(Some(slots));
-        }
-        if let Some(deadline) = self.entries[index].1.deadline() {
+        let object = &self.entries[index].1;
+        if let Some(deadline) = object.deadline() {
             self.include_deadline(deadline);
         }
-        if let Some(mut slots) = self.timer_slots.get() {
-            let bit = 1u64 << (index % 64);
-            slots[index / 64] &= !bit;
-            if is_timer {
-                slots[index / 64] |= bit;
-            }
-            self.timer_slots.set(Some(slots));
+        // The former tail was cleared on removal, so an append only
+        // needs to set the matching membership bit.
+        match object {
+            Object::Ring(_) => self.ring_slots.set(index, true),
+            Object::Epoll(_) => self.epoll_slots.set(index, true),
+            _ if object.timed() => self.timer_slots.set(index, true),
+            _ => {}
         }
         Some(id)
     }
@@ -562,9 +565,9 @@ impl Objects {
         if let Object::Epoll(epoll) = &self.entries[slot].1 {
             epoll.source_mask.set(None);
         }
-        self.timer_slots.set(None);
-        self.epoll_slots.set(None);
-        self.ring_slots.set(None);
+        self.timer_slots.invalidate();
+        self.epoll_slots.invalidate();
+        self.ring_slots.invalidate();
         self.next_expiry.set(None);
         Some(&mut self.entries[slot].1)
     }
@@ -586,34 +589,9 @@ impl Objects {
                 self.forget_deadline(deadline);
             }
             self.slots.swap_remove(&mut self.entries, index);
-            if let Some(mut slots) = self.ring_slots.get() {
-                slots[index / 64] &= !(1u64 << (index % 64));
-                slots[last / 64] &= !(1u64 << (last % 64));
-                if self.entries.get(index).is_some_and(|(_, object)| matches!(object, Object::Ring(_))) {
-                    slots[index / 64] |= 1u64 << (index % 64);
-                }
-                self.ring_slots.set(Some(slots));
-            }
-            if let Some(mut slots) = self.epoll_slots.get() {
-                slots[index / 64] &= !(1u64 << (index % 64));
-                slots[last / 64] &= !(1u64 << (last % 64));
-                if self.entries.get(index).is_some_and(|(_, object)| matches!(object, Object::Epoll(_))) {
-                    slots[index / 64] |= 1u64 << (index % 64);
-                }
-                self.epoll_slots.set(Some(slots));
-            }
-            if let Some(mut slots) = self.timer_slots.get() {
-                slots[index / 64] &= !(1u64 << (index % 64));
-                slots[last / 64] &= !(1u64 << (last % 64));
-                if let Some((_, object)) = self.entries.get(index) {
-                    #[cfg(test)]
-                    TIMER_INSPECTIONS.set(TIMER_INSPECTIONS.get() + 1);
-                    if object.timed() {
-                        slots[index / 64] |= 1u64 << (index % 64);
-                    }
-                }
-                self.timer_slots.set(Some(slots));
-            }
+            self.ring_slots.swap_remove(index, last);
+            self.epoll_slots.swap_remove(index, last);
+            self.timer_slots.swap_remove(index, last);
         }
     }
 
@@ -680,7 +658,10 @@ impl Objects {
     }
 
     pub fn has_file_watch(&self, file: LinuxFile, terminal: Word) -> bool {
-        self.epoll_indices().any(|index| {
+        self.prepare_epolls();
+        self.epoll_slots.indices().any(|index| {
+            #[cfg(test)]
+            EPOLL_INSPECTIONS.set(EPOLL_INSPECTIONS.get() + 1);
             matches!(self.entries.get(index), Some((_, Object::Epoll(epoll)))
                 if epoll.watches.iter().any(|watch| watch_matches_file(watch, file, terminal)))
         })
@@ -701,8 +682,8 @@ impl Objects {
         interested: impl Fn(EpollSources) -> bool,
     ) -> bool {
         let mut notified = false;
-        let slots = self.epoll_slots();
-        for index in Self::slot_indices(slots) {
+        self.prepare_epolls();
+        for index in self.epoll_slots.indices() {
             let Some((_, Object::Epoll(epoll))) = self.entries.get_mut(index) else {
                 continue;
             };
@@ -726,8 +707,8 @@ impl Objects {
     }
 
     pub fn forget_file(&mut self, file: LinuxFile, terminal: Word) {
-        let slots = self.epoll_slots();
-        for index in Self::slot_indices(slots) {
+        self.prepare_epolls();
+        for index in self.epoll_slots.indices() {
             #[cfg(test)]
             EPOLL_INSPECTIONS.set(EPOLL_INSPECTIONS.get() + 1);
             let Some((_, object)) = self.entries.get_mut(index) else { continue; };

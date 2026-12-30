@@ -5003,8 +5003,62 @@ fn poll_timer_membership_tracks_creation_and_swap_churn_without_rebuilds() {
         counts.push(poll_objects::take_timer_inspections());
     }
     println!("poll timer inspections creation/churn-no-timer/churn-one-timer: {counts:?}");
-    // Include the new insertion/moved-slot kind checks, not just query work.
-    assert_eq!(counts, [OBJECT_LIMIT, 16, 16]);
+    // An insertion examines the new variant. Moving the former tail
+    // transfers its existing bit without inspecting that variant again.
+    assert_eq!(counts, [OBJECT_LIMIT, 8, 8]);
+}
+
+#[test]
+fn poll_membership_crosses_word_boundaries_and_rebuilds_after_type_changes() {
+    use poll_objects::{Epoll, EventCounter, IoUring, Object, Objects, Timer, Watch, OBJECT_LIMIT};
+    let mut objects = Objects::new();
+    let none = || Object::Counter(EventCounter {
+        value: 0, semaphore: false, edge_registered: false, nonblocking: false,
+    });
+    let file = LinuxFile { kind: LinuxFileKind::SocketUnix, resource: 77, ..LinuxFile::EMPTY };
+    let watch = || Object::Epoll(Epoll {
+        watches: vec![Watch {
+            fd: 4, file, terminal: 0, events: 1, data: 3, armed: true, pending: 0,
+        }],
+        cursor: 0, source_mask: Default::default(),
+    });
+    let timer = |end| Object::Timer(Timer {
+        clock: 1, deadline: Some(end), interval: 0, expirations: 0, nonblocking: false,
+    });
+    let ring = || Object::Ring(IoUring {
+        memory: 81, sqes: 82, entries: 1, cq_entries: 1, cq_offset: 0,
+        ring_bytes: 4096, sqe_bytes: 4096, array: false, head: 0, tail: 0,
+        cancel_next: false, overflow: Default::default(),
+    });
+    let ids: Vec<_> = (0..OBJECT_LIMIT).map(|i| {
+        let object = match i {
+            63 => timer(8),
+            64 => watch(),
+            127 => ring(),
+            _ if i == OBJECT_LIMIT - 1 => timer(10),
+            _ => none(),
+        };
+        objects.insert(object).unwrap()
+    }).collect();
+    let probe = |objects: &Objects, end, epoll, pinned| {
+        assert_eq!(objects.timer_deadline(), end);
+        assert_eq!(objects.has_file_watch(file, 0), epoll);
+        assert_eq!(objects.ring_references_memory(82), pinned);
+    };
+    probe(&objects, Some(8), true, true);
+    objects.remove(ids[63]); // move a timer into the last bit of the first word
+    objects.remove(ids[64]); // move a counter into the first bit of the next
+    probe(&objects, Some(10), false, true);
+    // Move a replacement watch while all three sets are invalid.
+    *objects.get_mut(ids[OBJECT_LIMIT - 3]).unwrap() = watch();
+    objects.remove(ids[127]);
+    probe(&objects, Some(10), true, false);
+    // None of the three cleared tail bits may survive a new allocation.
+    for _ in 0..3 { objects.insert(none()).unwrap(); }
+    for &id in &[ids[OBJECT_LIMIT - 3], ids[OBJECT_LIMIT - 1]] {
+        objects.remove(id);
+    }
+    probe(&objects, None, false, false);
 }
 
 #[test]

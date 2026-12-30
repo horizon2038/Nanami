@@ -3,6 +3,7 @@
 import argparse
 import array
 import contextlib
+import errno
 import fcntl
 import json
 import os
@@ -337,22 +338,32 @@ def display_card():
 def display_sample(card):
     if card is None:
         return None
-    data = array.array("Q", [0] * 3)
-    try:
-        fcntl.ioctl(card, 0x80186460, data)  # DRM_IOCTL_NANAMI_PRESENT_COUNTERS
-    except OSError:
-        return None
-    return (time.monotonic_ns(), *data)
+    # DRM_IOCTL_NANAMI_PRESENT_COUNTERS. Older Alter builds support only
+    # the first three counters. Never retry a failed device read.
+    for request, words in ((0x80206460, 4), (0x80186460, 3)):
+        data = array.array("Q", [0] * words)
+        try:
+            fcntl.ioctl(card, request, data)
+        except OSError as error:
+            if error.errno == errno.ENOTTY:
+                continue
+            return None
+        return (time.monotonic_ns(), *data)
+    return None
 
 
 def display_counts(start, end):
     if not start or not end:
         return None
-    t0, kms0, pipe0, flips0 = start
-    t1, kms1, pipe1, flips1 = end
+    t0, kms0, pipe0, flips0, *render0 = start
+    t1, kms1, pipe1, flips1, *render1 = end
     if t1 <= t0 or kms1 < kms0:
         return None
     result = dict(windowMs=round((t1 - t0) / 1e6, 1), kmsCommits=kms1 - kms0)
+    if render0 and render1:
+        delta = render1[0] - render0[0]
+        if 0 <= delta <= result["kmsCommits"]:
+            result["renderBufferCommits"] = delta
     # Counters cover the whole physical display while the native profile
     # is active. A restart or modeset invalidates only the pipe sample.
     if pipe0 >> 32 and pipe0 >> 32 == pipe1 >> 32:

@@ -23,6 +23,7 @@ struct Surface {
     missed_wake: bool,
     wakes: Word,
     repairs: Word,
+    render_commits: Word,
 }
 
 impl Surfaces {
@@ -62,14 +63,14 @@ impl Surfaces {
 /// Read this session's successful KMS publications without acquiring
 /// a writable image. The optional pipe sample covers the whole display
 /// and requires an active profile started outside the guest.
-pub(super) fn counters(runtime: &Runtime, id: Word) -> Result<[Word; 3], i32> {
+pub(super) fn counters(runtime: &Runtime, id: Word) -> Result<[Word; 4], i32> {
     let images = &runtime.drm_images;
     let surface = images.windows.get(&id).ok_or(ENODEV)?;
     let port = images.display.filter(|&port| port != 0).ok_or(ENODEV)?;
     use nanami_client::gfx::{display_service_profile, DISPLAY_PROFILE_FLIP_SAMPLE};
     let (frame, latches) = display_service_profile(port, DISPLAY_PROFILE_FLIP_SAMPLE)
         .unwrap_or_default();
-    Ok([surface.stream.commits(), frame, latches])
+    Ok([surface.stream.commits(), frame, latches, surface.render_commits])
 }
 
 pub(super) fn ensure(
@@ -103,6 +104,7 @@ pub(super) fn ensure(
                 missed_wake: false,
                 wakes: 0,
                 repairs: 0,
+                render_commits: 0,
             })
         }
     };
@@ -126,6 +128,7 @@ pub(super) fn damage(
     runtime: &mut Runtime,
     id: Word,
     areas: impl Iterator<Item = [Word; 4]> + Clone,
+    render_buffer: bool,
 ) -> Result<(), i32> {
     let Some(surface) = runtime.drm_images.windows.get_mut(&id) else {
         return queue::damage(runtime, id, areas);
@@ -151,6 +154,11 @@ pub(super) fn damage(
         }
     });
     let wake = surface.stream.publish(deltas).map_err(map_request_error)?;
+    // Publication already advanced the mailbox even if its wake needs
+    // a retry. Count only commits sourced from a renderer-backed primary.
+    if render_buffer {
+        surface.render_commits = surface.render_commits.saturating_add(1);
+    }
     if wake || surface.missed_wake {
         surface.missed_wake = true;
         notify_graphics_session(runtime.graphics[id - 1])?;

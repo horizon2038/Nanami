@@ -148,7 +148,10 @@ fn layout(request: Word) -> Result<(Word, Word, Word), i32> {
         0x1e | 0x1f => (0, 0),
         0x2d | 0x2e => (12, 3),
         0x3b | 0x3c => (24, 3),
-        0x60 => (24, 2), // DRM_IOCTL_NANAMI_PRESENT_COUNTERS
+        // DRM_IOCTL_NANAMI_PRESENT_COUNTERS. The 32-byte layout appends
+        // the number of commits sourced from renderer page grants.
+        0x60 if request == 0x8020_6460 => (32, 2),
+        0x60 => (24, 2),
         0xa0 => (64, 3),
         0xa1 | 0xa2 => (104, 3),
         0xa3 => (28, 3),
@@ -298,7 +301,7 @@ pub(super) fn ioctl(
         0x60 => {
             let session = device(runtime, id)?.session;
             let counters = drm_surface::counters(runtime, session)?;
-            for (index, counter) in counters.into_iter().enumerate() {
+            for (index, counter) in counters.into_iter().take(bytes / 8).enumerate() {
                 put64(&mut data, index * 8, counter);
             }
         }
@@ -733,8 +736,10 @@ fn present_regions(
     #[cfg(feature = "syscall-scope")]
     runtime.syscall_scope.graphics_copy(copied_bytes, page_queries);
     copied?;
+    let render_buffer = matches!(runtime.poll_objects.get(view.memory),
+        Some(Object::Memory(file)) if file.granted.is_some());
     let published = io_stage!(runtime, DrmPublish,
-        super::drm_surface::damage(runtime, session_id, areas));
+        super::drm_surface::damage(runtime, session_id, areas, render_buffer));
     #[cfg(feature = "syscall-scope")]
     runtime.syscall_scope.graphics_publish(published.is_ok());
     published?;

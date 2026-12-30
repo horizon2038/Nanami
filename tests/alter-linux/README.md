@@ -2266,7 +2266,14 @@ series. The profile is removed when the command finishes.
   Honoka window. The mailbox can replace a publication before Honoka
   consumes it. `display.windowMs` brackets the DevTools replay command,
   including its two pipe transfers. It can exceed the player duration.
-  Older systems and sessions without an image stream omit `display`.
+  `display.renderBufferCommits` counts the subset whose primary buffer
+  came from a render lease. Full-screen DRI3 flips can use this path.
+  Present copies, cursor-only updates and switches back to Xorg's
+  ordinary front buffer do not increment it. This counter measures
+  the KMS source, independently of video decoding and physical scanout.
+  Compare with `NANAMI_X11_DRI3=false nanami-youtube-check` on an
+  otherwise idle desktop. Older counter layouts omit the subset.
+  Sessions without an image stream omit `display`.
 * Start `nanami-info display --profile start` before launching Debian on
   Intel to include physical display counters in each replay. `pipeRefreshes`
   counts refreshes even when the same front stays visible. `latched`

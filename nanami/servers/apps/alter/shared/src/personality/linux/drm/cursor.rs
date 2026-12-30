@@ -162,7 +162,7 @@ pub(super) fn erase(r: &mut Runtime, session: Word, c: &Cursor) -> Result<(), i3
     let clip = [0, 0, surface.width, surface.height];
     let base = super::super::drm_surface::ensure(r, session, core::iter::empty())?;
     if let Some(rect) = restore(c, base, surface.width, clip) {
-        super::super::drm_surface::damage(r, session, core::iter::once(rect))?;
+        super::super::drm_surface::damage(r, session, core::iter::once(rect), false)?;
     }
     Ok(())
 }
@@ -294,7 +294,7 @@ pub(super) fn update(r: &mut Runtime, id: Word, packet: &[u8]) -> Result<(), i32
         let new = paint(c, base, surface.width, clip);
         if old.is_some() || new.is_some() {
             let areas = damage(old, new).into_iter().flatten();
-            if let Err(error) = super::super::drm_surface::damage(r, session, areas) {
+            if let Err(error) = super::super::drm_surface::damage(r, session, areas, false) {
                 device_mut(r, id)?.full_update = true;
                 return Err(error);
             }

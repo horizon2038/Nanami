@@ -336,6 +336,15 @@ nanami-youtube-check --replays 3
 通信できる環境で、同意画面が出たら操作する。Chromium が番号付きの動画を
 一度再生してから、全画面・等速で 3 回測定する。測定中はウィンドウを覆わない。
 
+Xorg の DRI3 経路を比較する場合は、同じ端末で次の 2 コマンドも実行する。
+最初の検査は全画面の切り替えと通常描画への復帰を繰り返す。次の検査は
+Chromium で Xorg への画像転送方式だけを変更する。どちらも Vulkan を使う。
+
+```sh
+vk-check venus-intel dri3-flip
+NANAMI_X11_DRI3=false nanami-youtube-check --replays 3
+```
+
 起動を繰り返すと失敗する場合は、次のコマンドで一時プロファイルを共有して
 Chromium を 3 回起動する。毎回ウォームアップ後に 1 回再生し、終了を確認してから
 次を起動する。失敗した回で止まる。
@@ -359,6 +368,11 @@ nanami-youtube-check --launches 3 --replays 1
   途中の要求数。`gapsOver50Ms` は連続した要求を両方観測できた場合に限り、
   50 ms を超えた間隔を数える。実際に画面に出た枚数は別途確認する。
 - `display.kmsCommits` は Xorg などが Honoka に渡した画像の数。
+  そのうちレンダラーが提供したバッファを KMS の表示元として使った回数が
+  `display.renderBufferCommits`。全画面でこの値が増えれば、Xorg の画面
+  バッファへのコピーを省けている。ウィンドウが重なったときや転送方式を
+  切り替えたときは、Vulkan 描画中でも 0 になり得る。デコード方式と
+  物理画面への表示回数は別途確認する。
   `display.windowMs` は再生コマンドの送受信を含む計測時間。
   対応する Intel ドライバーでプロファイルが有効なら、同じ区間の画面更新回数
   `pipeRefreshes`、表示面の切り替えを確認した回数 `latched`、そのうち

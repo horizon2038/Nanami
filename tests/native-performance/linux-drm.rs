@@ -87,6 +87,7 @@ struct Runtime {
     scope_tick: std::cell::Cell<u64>,
     page_fail_at: Option<usize>,
     damage_error: bool,
+    render_commits: Word,
     clock_after_damage: Option<Result<Word, i32>>,
     alarm_error: bool,
     reject_output: bool,
@@ -113,6 +114,7 @@ fn runtime() -> Runtime {
         scope_tick: std::cell::Cell::new(0),
         page_fail_at: None,
         damage_error: false,
+        render_commits: 0,
         clock_after_damage: None,
         alarm_error: false,
         reject_output: false,
@@ -156,14 +158,17 @@ fn notify_graphics_session(_: Session) -> Result<(), i32> {
 }
 mod drm_surface {
     use super::*;
-    pub(super) fn counters(_: &Runtime, id: Word) -> Result<[Word; 3], i32> {
+    pub(super) fn counters(r: &Runtime, id: Word) -> Result<[Word; 4], i32> {
         assert_eq!(id, 1);
-        Ok([987, 3 << 32 | 1000, 800 << 32 | 822])
+        Ok([987, 3 << 32 | 1000, 800 << 32 | 822, r.render_commits])
     }
     pub(super) fn ensure(runtime: &mut Runtime, id: Word, _: impl Iterator<Item=[Word; 4]>) -> Result<Word, i32> {
         ensure_framebuffer_mapping(runtime, 1, id, 3)
     }
-    pub(super) fn damage(runtime: &Runtime, _: Word, areas: impl Iterator<Item = [Word; 4]>) -> Result<(), i32> {
+    pub(super) fn damage(
+        runtime: &mut Runtime, _: Word, areas: impl Iterator<Item = [Word; 4]>, render_buffer: bool,
+    ) -> Result<(), i32> {
+        if render_buffer && !runtime.damage_error { runtime.render_commits += 1; }
         runtime.damage.borrow_mut().extend(areas.map(|[x, y, r, b]| [x, y, r - x, b - y]));
         if runtime.damage_error { Err(EIO) } else { Ok(()) }
     }
@@ -408,6 +413,13 @@ fn presentation_sample_is_read_only_and_does_not_take_master() {
     assert_eq!(get(&data, 0), 987);
     assert_eq!((get(&data, 8), get(&data, 12)), (1000, 3));
     assert_eq!((get(&data, 16), get(&data, 20)), (822, 800));
+    let mut extended = [0xff; 32];
+    assert_eq!(ioctl(&mut r, client, 0x60, &mut extended), Ok(0));
+    assert_eq!(extended[..24], data);
+    assert_eq!(get(&extended, 24), 0);
+    assert_eq!(get(&extended, 28), 0);
+    assert_eq!(ioctl(&mut r, client, 0x60, &mut extended[..28]), Err(ENOTTY));
+    assert_eq!(drm::ioctl(&mut r, 1, client, 0xc020_6460, 0, 0), Err(ENOTTY));
     assert_eq!(ioctl(&mut r, client, 0x60, &mut data[..16]), Err(ENOTTY));
     assert_eq!(drm::ioctl(&mut r, 1, client, 0xc018_6460, 0, 0), Err(ENOTTY));
     assert_eq!(drm::ioctl(&mut r, 1, client, 0x8018_6460, 0, 0), Err(EFAULT));
@@ -442,6 +454,7 @@ fn headless_render_discovery_does_not_grant_display_access() {
     assert_eq!(&name, b"virtio_gpu");
     assert_eq!(ioctl(&mut r, card, 0x60, &mut [0; 24]), Err(ENODEV));
     assert_eq!(ioctl(&mut r, render, 0x60, &mut [0; 24]), Err(EACCES));
+    assert_eq!(ioctl(&mut r, render, 0x60, &mut [0; 32]), Err(EACCES));
     assert_eq!(ioctl(&mut r, render, 0xa0, &mut [0; 64]), Err(EACCES));
     assert_eq!(ioctl(&mut r, render, 0xa2, &mut [0; 104]), Err(EACCES));
 }
@@ -640,10 +653,18 @@ fn packed_scanout_uses_the_render_directory_and_rejects_a_short_grant() {
     let id = fb(&mut r, file, handle, pitch);
     let memory = r.poll_objects.drm_mut(file.resource).unwrap().buffers[&handle].view.memory;
     let pixels: Vec<u8> = (0..bytes).map(|i| (i / PAGE) as u8).collect();
+    let mut counters = [0; 32];
+    let observer = open(&mut r);
+    modeset(&mut r, file, id);
+    assert_eq!(ioctl(&mut r, observer, 0x60, &mut counters), Ok(0));
+    assert_eq!(get(&counters, 24), 0);
+    r.page_calls = 0;
     let sources = (0..COUNT).map(|i| pixels.as_ptr() as Word + (i * 13 % COUNT) * PAGE);
     r.poll_objects.memory_mut(memory).unwrap().granted = Some(sources.collect());
     modeset(&mut r, file, id);
     assert_eq!(r.page_calls, 0);
+    assert_eq!(ioctl(&mut r, observer, 0x60, &mut counters), Ok(0));
+    assert_eq!(get(&counters, 24), 1);
     for (i, page) in r.framebuffer[start..start + bytes].chunks_exact(PAGE).enumerate() {
         assert!(page.iter().all(|&v| v == (i * 13 % COUNT) as u8));
     }
@@ -654,6 +675,8 @@ fn packed_scanout_uses_the_render_directory_and_rejects_a_short_grant() {
     assert_eq!(ioctl(&mut r, file, 0xb1, &mut dirty), Err(EFAULT));
     assert_eq!(r.page_calls, 0);
     assert!(r.damage.borrow().is_empty());
+    assert_eq!(ioctl(&mut r, observer, 0x60, &mut counters), Ok(0));
+    assert_eq!(get(&counters, 24), 1);
 }
 
 #[cfg(target_arch = "x86_64")]

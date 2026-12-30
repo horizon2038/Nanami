@@ -1,4 +1,5 @@
 """Counter validation and DevTools pipe framing, without a browser or network."""
+import errno
 import importlib.util
 import json
 import os
@@ -27,15 +28,15 @@ class YouTube(unittest.TestCase):
                 ctypes.memmove(data[3], driver, len(driver))
                 data[2] = len(driver)
             else:
-                self.assertEqual(request, 0x80186460)
-                self.assertEqual(len(data), 3)
-                data[0] = 305
+                self.assertEqual(request, 0x80206460)
+                self.assertEqual(len(data), 4)
+                data[0], data[3] = 305, 191
 
         with mock.patch("builtins.open") as device, \
                 mock.patch.object(youtube.fcntl, "ioctl", side_effect=ioctl) as query:
             device.return_value.__enter__.return_value = device.return_value
             with youtube.display_card() as card:
-                self.assertEqual(youtube.display_sample(card)[1:], (305, 0, 0))
+                self.assertEqual(youtube.display_sample(card)[1:], (305, 0, 0, 191))
             driver = b"nanami-other"
             with youtube.display_card() as card:
                 self.assertIsNone(youtube.display_sample(card))
@@ -45,6 +46,32 @@ class YouTube(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "player"), youtube.display_card() as card:
                 self.assertIsNone(card)
                 raise OSError("player")
+
+    def test_display_sampling_retries_only_an_unknown_counter_layout(self):
+        def old(card, request, data):
+            if request == 0x80206460:
+                raise OSError(errno.ENOTTY, "unsupported size")
+            self.assertEqual((request, len(data)), (0x80186460, 3))
+            data[0] = 15
+
+        with mock.patch.object(youtube.fcntl, "ioctl", side_effect=old) as query:
+            self.assertEqual(youtube.display_sample(object())[1:], (15, 0, 0))
+            self.assertEqual(query.call_count, 2)
+            query.reset_mock()
+            query.side_effect = OSError(errno.EIO, "device lost")
+            self.assertIsNone(youtube.display_sample(object()))
+            query.assert_called_once()
+
+    def test_renderer_backed_commits_require_a_consistent_pair_of_samples(self):
+        start = (100, 10, 0, 0, 8)
+        end = (100000100, 17, 0, 0)
+        local = dict(windowMs=100, kmsCommits=7)
+        for delta in (0, 5, 7):
+            self.assertEqual(youtube.display_counts(start, (*end, 8 + delta)),
+                             dict(local, renderBufferCommits=delta))
+        for sample in (end, (*end, 7), (*end, 16)):
+            self.assertEqual(youtube.display_counts(start, sample), local)
+        self.assertEqual(youtube.display_counts(start[:4], (*end, 14)), local)
 
     def test_display_deltas_require_one_profile_and_forward_counters(self):
         sample = youtube.display_counts

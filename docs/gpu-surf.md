@@ -129,9 +129,15 @@ a 42,840,132-byte request after their release uses 10,460 pages and
 leaves 1,690 idle without growing the pool. A live buffer or a gap in
 the service address range can still prevent reuse. The
 [loan tests](../tests/native-performance/gpu/dma-loan.rs) cover lost
-replies and partial revocation. These checks exercise the allocator
-underneath Mesa. The cause of the Coffee Lake heap rejection above
-still needs hardware confirmation.
+replies and partial revocation.
+
+The [resident ICD check](../tests/native-performance/gpu/resident-icd.rs)
+also runs ANV and HasVK after filling a 128 MiB pool with 512 separate
+256 KiB grants and closing their handles. The fake engine inspects
+the mapped batches and reports retirement without writing any pixels.
+The draw check must reject the untouched image and release all live
+BOs. These tests cannot identify the cause of the Coffee Lake heap
+rejection without another hardware trace.
 
 ### Cost of clearing a reused buffer
 

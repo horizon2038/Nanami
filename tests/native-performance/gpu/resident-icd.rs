@@ -82,13 +82,17 @@ unsafe extern "C" fn consume(arg: *mut c_void) -> i32 {
 fn child(icd: &Path, fixture: &Path) {
     let hw = reset();
     let check = env::var("NANAMI_RESIDENT_CHECK").unwrap();
-    let no_gpu = check == "no-writes";
+    let split = check == "fragmented";
+    let no_gpu = check == "no-writes" || split;
     let seen = std::cell::Cell::new(0);
     let pci = u16::from_str_radix(&env::var("NANAMI_TEST_PCI").unwrap(), 16).unwrap();
     let (platform, video) = nanami_uapi::intel_graphics::inventory(pci).unwrap();
+    // Keep the backing alive through both adapter shutdowns.
+    const BUDGET: usize = 128 << 20;
+    let mut storage = Vec::new();
     let mut vm = Resident::new(
         1,
-        128 << 20,
+        BUDGET,
         Inspector {
             tables: ppgtt::PageTables::for_render(8, platform).unwrap(),
             inspect: |root, batch| {
@@ -118,6 +122,27 @@ fn child(icd: &Path, fixture: &Path) {
             },
         },
     );
+    if split {
+        // Fill the pool with independent grants, then close every handle.
+        // A larger BO must cross a gap in the physical address space.
+        const SIZE: usize = 256 << 10;
+        storage.resize(BUDGET + PAGE, 0u8);
+        let start = (storage.as_mut_ptr() as Word).next_multiple_of(PAGE);
+        let mut handles = Vec::new();
+        for local in (start..start + BUDGET).step_by(SIZE) {
+            hw.0.borrow_mut().next_physical += PAGE;
+            hw.0.borrow_mut().next_grant = Some(Memory {
+                local, bytes: SIZE, physical: 0, release: |_, _| {},
+            });
+            let (handle, bytes) = vm.create(SIZE).unwrap();
+            assert_eq!(bytes, SIZE);
+            handles.push(handle);
+        }
+        for handle in handles { vm.close(handle).unwrap(); }
+        assert!(vm.drained() && hw.0.borrow().partitions.is_empty());
+        let pool = vm.buffer_memory().unwrap();
+        assert_eq!((pool.live, pool.reserved), (0, pool.budget));
+    }
     let identity = crate::topology::Identity::read(0x8086, pci, 0x030000, |offset| {
         Ok(if offset == 0 {
             (pci as u32) << 16 | 0x8086
@@ -182,6 +207,11 @@ fn child(icd: &Path, fixture: &Path) {
                 assert_eq!(result, 30, "Venus must reject the missing fill");
                 assert!(seen.get() >= before + 2 && vm.drained());
             }
+            if split {
+                let pool = vm.buffer_memory().unwrap();
+                assert_eq!((pool.live, pool.reserved), (0, pool.budget));
+                assert!(hw.0.borrow().partitions.len() > 1);
+            }
             return;
         }
         let main = load(fixture, c"nanami_vk_check");
@@ -217,9 +247,12 @@ fn mesa_resident_device() {
         assert!(icd.is_file() && manifest.is_file());
         let native = env::var_os("NANAMI_TEST_NATIVE_ICD").is_some();
         for check in [
-            "compile", "submit", "no-writes", "future", "timestamp", "record", "timeline", "transfer",
+            "compile", "submit", "no-writes", "fragmented", "future", "timestamp", "record", "timeline", "transfer",
         ] {
             let compile = check == "compile";
+            if check == "fragmented" && !(native && matches!(id, 0x3e91 | 0x1616)) {
+                continue;
+            }
             if check == "no-writes" && !native {
                 continue;
             }
@@ -281,7 +314,7 @@ fn mesa_resident_device() {
                 assert!(!out.contains("PASS"), "{out}");
                 continue;
             }
-            if check == "no-writes" {
+            if check == "no-writes" || check == "fragmented" {
                 assert!(run.status.success(), "{out}\n{trace}");
                 assert!(trace.contains("NNM no GPU writes"), "{trace}");
                 assert!(!trace.contains("native unsupported"), "{trace}");

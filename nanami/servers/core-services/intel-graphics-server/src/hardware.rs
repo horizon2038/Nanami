@@ -512,17 +512,24 @@ impl Scanout {
         self.wait_latch(surface, delay.max(1), MAX_SCANOUT_WAIT_MS)
     }
 
+    fn latched_frame(&mut self, surface: Word) -> Option<Word> {
+        if !gen9::latched(&self.hardware, self.mode, surface) {
+            return None;
+        }
+        fence(Ordering::Release);
+        let frame = gen9::frame(&self.hardware, self.mode);
+        self.profile.observe_latch(frame);
+        Some(frame as Word)
+    }
+
     fn wait_latch(
         &mut self, surface: Word, mut delay: Word, mut remaining: Word,
     ) -> Result<Word, RequestError> {
         // If we miss the predicted edge, stick to short waits within
         // the same budget. Only a matching live plane releases the front.
         loop {
-            if gen9::latched(&self.hardware, self.mode, surface) {
-                fence(Ordering::Release);
-                let frame = gen9::frame(&self.hardware, self.mode);
-                self.profile.observe_latch(frame);
-                return Ok(frame as Word);
+            if let Some(frame) = self.latched_frame(surface) {
+                return Ok(frame);
             }
             if remaining == 0 {
                 break;
@@ -547,11 +554,15 @@ impl Scanout {
             remaining -= delay;
             delay = 1;
         }
+        Err(self.latch_timeout())
+    }
+
+    fn latch_timeout(&mut self) -> RequestError {
         self.failed = true;
         nanami_runtime::println!(
             "[intel-graphics] flip timeout; retaining scanout DMA and GGTT mappings"
         );
-        Err(RequestError::Transport)
+        RequestError::Transport
     }
 
     pub fn initialize_acceleration(
@@ -869,14 +880,35 @@ impl Scanout {
         Ok(delay_us)
     }
 
-    pub fn wait_scanout(&mut self, buffer: nanami_gpu::Buffer) -> Result<(), RequestError> {
+    fn take_queued(&mut self, buffer: nanami_gpu::Buffer) -> Result<QueuedFlip, RequestError> {
         self.ensure_healthy()?;
-        let surface = buffer.allocation.gpu;
-        if self.pending_direct != Some(surface) {
+        if self.pending_direct != Some(buffer.allocation.gpu) {
             return Err(RequestError::InvalidArgument);
         }
-        let queued = self.queued_flip.take().ok_or(RequestError::InvalidArgument)?;
-        self.wait_latch(surface, 1, MAX_SCANOUT_WAIT_MS - queued.delay_ms)?;
+        self.queued_flip.take().ok_or(RequestError::InvalidArgument)
+    }
+
+    pub fn poll_scanout(&mut self, buffer: nanami_gpu::Buffer) -> Result<Option<Word>, RequestError> {
+        let mut queued = self.take_queued(buffer)?;
+        if self.latched_frame(buffer.allocation.gpu).is_some() {
+            self.record_direct(buffer, queued.before);
+            return Ok(None);
+        }
+        // The render and display endpoints share this loop. Let the
+        // compositor park between checks so Venus can service the next
+        // submission. Charge the same budget even if the client polls
+        // immediately, switches to WAIT_SCANOUT or tears down the image.
+        if queued.delay_ms >= MAX_SCANOUT_WAIT_MS {
+            return Err(self.latch_timeout());
+        }
+        queued.delay_ms += 1;
+        self.queued_flip = Some(queued);
+        Ok(Some(1000))
+    }
+
+    pub fn wait_scanout(&mut self, buffer: nanami_gpu::Buffer) -> Result<(), RequestError> {
+        let queued = self.take_queued(buffer)?;
+        self.wait_latch(buffer.allocation.gpu, 1, MAX_SCANOUT_WAIT_MS - queued.delay_ms)?;
         self.record_direct(buffer, queued.before);
         Ok(())
     }

@@ -25,7 +25,7 @@ impl Backend for Adapter<'_> {
                     | if self.display.cursor_available() {
                         HARDWARE_CURSOR | CURSOR_HOTSPOT | CURSOR_REUSE
                     } else { 0 }
-                    | if self.display.queued_available() { QUEUED_SCANOUT | QUEUED_SCANOUT_US } else { 0 }
+                    | if self.display.queued_available() { QUEUED_SCANOUT | QUEUED_SCANOUT_US | POLLABLE_SCANOUT } else { 0 }
                     | if self.display.direct_available() {
                         DIRECT_SCANOUT
                     } else {
@@ -121,6 +121,12 @@ impl Backend for Adapter<'_> {
         let delay = self.display.queue_scanout_us(source, writes)?;
         self.shared.owner = source.owner;
         Ok(delay)
+    }
+    fn poll_scanout(&mut self, source: Buffer) -> Result<Option<Word>, RequestError> {
+        if self.shared.owner != source.owner || self.shared.owner == 0 {
+            return Err(RequestError::Status(nanami_runtime::OS_RESPONSE_PERMISSION_DENIED));
+        }
+        self.display.poll_scanout(source)
     }
     fn wait_scanout(&mut self, source: Buffer) -> Result<(), RequestError> {
         if self.shared.owner != source.owner || self.shared.owner == 0 {

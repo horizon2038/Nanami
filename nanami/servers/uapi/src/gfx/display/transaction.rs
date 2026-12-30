@@ -45,6 +45,9 @@ pub const PREPARE_CURSOR_UPDATE: Word = 0x5023;
 /// Same ownership and arguments as QUEUE_SCANOUT. The second reply word
 /// is a delay in microseconds. Requires both queued scanout features.
 pub const QUEUE_SCANOUT_US: Word = 0x5024;
+/// Same request and completion as WAIT_SCANOUT. A pending flip returns
+/// [0, retry delay in microseconds] and keeps both planes pinned.
+pub const POLL_SCANOUT: Word = 0x5025;
 pub const MAX_SCANOUT_WAIT_MS: Word = 200;
 pub const MAX_SCANOUT_WAIT_US: Word = MAX_SCANOUT_WAIT_MS * 1000;
 
@@ -67,6 +70,8 @@ pub const CURSOR_HOTSPOT: u64 = 1 << 9;
 /// The display can retire cursor reads while retaining the same mapping.
 pub const CURSOR_REUSE: u64 = 1 << 10;
 pub const QUEUED_SCANOUT_US: u64 = 1 << 11;
+/// POLL_SCANOUT samples the queued flip without sleeping in the provider.
+pub const POLLABLE_SCANOUT: u64 = 1 << 12;
 pub const MAX_DAMAGE: usize = 3;
 
 pub const XRGB8888: u32 = u32::from_le_bytes(*b"XR24");

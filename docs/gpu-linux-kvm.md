@@ -3278,7 +3278,7 @@ advertise QUEUED_SCANOUT. QUEUE_SCANOUT returns a reservation and
 an optional delay, with both primary buffers still pinned. The original
 implementation parked Honoka on a dedicated notification. Honoka now
 serves input and window requests until its shared timer reaches the
-flip deadline. WAIT_SCANOUT rechecks the caller,
+flip deadline. WAIT_SCANOUT and POLL_SCANOUT recheck the caller,
 image and exact reservation. Only SURFLIVE can advance the presentation
 and release points. The ordinary synchronous path remains available.
 
@@ -3301,7 +3301,16 @@ the same timeout budget. A zero hint, a stale alarm or an early timer
 wakeup cannot release either buffer. Honoka waits for the exact latch
 reply and never resubmits the update to switch protocols.
 
-The same register test now starts requests at 240 phases distributed
+For a pollable display, a missed edge returns a 1 ms retry hint to
+Honoka. The Intel register test
+`polling_a_late_latch_leaves_the_display_service_available_and_both_images_pinned`
+withholds the live plane update at the predicted 16,667 µs edge. After
+each pending reply another client requests GPU information. The model
+requires zero sleeps in the provider and rejects writes to both images.
+It covers both a successful later latch and a timeout with no release.
+The timer and the register reads in this test are simulated.
+
+The service time test starts requests at 240 phases distributed
 across each display period. With a 16,667 µs period the legacy hints
 totaled 2,131,000 µs and the precise hints totaled 2,008,493 µs.
 The difference averages 510 µs per flip of rounding after the expected

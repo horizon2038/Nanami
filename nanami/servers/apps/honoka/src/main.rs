@@ -173,11 +173,16 @@ fn handle_notification(
     compositor: &mut Compositor,
     clock: Option<&mut fbdev_clock::Clock>,
 ) -> bool {
+    let mut alarm_failed = false;
     let (panel, frame, scanout) = if is_timer_notification(identifier) {
         match clock {
-            Some(clock) => clock
-                .timer_event(compositor.has_visible_polled_fbdev())
-                .unwrap_or((false, false, true)),
+            Some(clock) => match clock.timer_event(compositor.has_visible_polled_fbdev()) {
+                Ok(due) => due,
+                Err(_) => {
+                    alarm_failed = true;
+                    (false, false, false)
+                }
+            },
             None => (true, false, false),
         }
     } else {
@@ -199,8 +204,11 @@ fn handle_notification(
         }
     }
     pump_input(input_queue, compositor);
-    if scanout {
+    if alarm_failed {
+        // Process input before falling back to the blocking latch wait.
         compositor.retire_scanout();
+    } else if scanout {
+        compositor.poll_scanout();
     }
     panel
 }

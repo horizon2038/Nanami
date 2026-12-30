@@ -697,12 +697,19 @@ fn direct_screen_with_refresh(replace_first: bool, reject: bool, refresh: Option
 fn configured_screen(
     replace_first: bool, reject: bool, refresh: Option<u32>, delay: Option<Word>,
 ) -> framebuffer::Framebuffer {
+    queued_screen(replace_first, reject, refresh, delay, false)
+}
+
+fn queued_screen(
+    replace_first: bool, reject: bool, refresh: Option<u32>, delay: Option<Word>, pollable: bool,
+) -> framebuffer::Framebuffer {
     gpu_mock::reset();
     let screen = gpu_screen();
     gpu_mock::FAKE.with_borrow_mut(|fake| {
         fake.batch_supported = true;
         fake.direct = true;
         fake.queue_delay = delay;
+        fake.pollable = pollable;
         fake.direct_only = replace_first;
         fake.no_scanout_memory = reject;
         fake.display_layout = gpu::Layout::new(screen.width, screen.height, screen.stride_bytes);
@@ -767,8 +774,14 @@ fn queued_primary_keeps_both_planes_immutable_until_the_acknowledgement() {
 
 #[test]
 fn input_during_a_queued_flip_is_composited_on_the_next_released_plane() {
+    for pollable in [false, true] {
+        input_during_flip(pollable);
+    }
+}
+
+fn input_during_flip(pollable: bool) {
     let (mut cpu, expected) = setup_with_vblank(true);
-    let mut compositor = setup_framebuffer(configured_screen(true, false, None, Some(9)));
+    let mut compositor = setup_framebuffer(queued_screen(true, false, None, Some(9), pollable));
     compositor.enable_queued_scanout();
     for (i, event) in [move_by(-300, -210), button(true), move_by(42, 8),
                        move_by(32, -7), button(false)].into_iter().enumerate() {
@@ -776,12 +789,18 @@ fn input_during_a_queued_flip_is_composited_on_the_next_released_plane() {
         while cpu.render_if_needed() {}
         compositor.process_input(event);
         assert!(!compositor.render_if_needed());
-        assert_eq!(compositor.scanout_delay_us(), Some(9_000));
+        if pollable && i == 1 {
+            gpu_mock::FAKE.with_borrow_mut(|f| f.retry_us = Some(1000));
+            compositor.poll_scanout();
+            assert!(!compositor.render_if_needed());
+        }
+        let delay = if pollable && i >= 1 { 1000 } else { 9000 };
+        assert_eq!(compositor.scanout_delay_us(), Some(delay));
         if i != 0 {
             assert!(compositor.has_pending_render());
         }
     }
-    compositor.retire_scanout();
+    compositor.poll_scanout();
     assert!(compositor.scanout_delay_us().is_none());
     assert!(!compositor.render_if_needed());
     assert_eq!(compositor.scanout_delay_us(), Some(9_000));
@@ -1822,3 +1841,41 @@ fn damage_dedup_matches_original_queue_with_translucent_windows_and_scanout_mode
 
 #[path = "images.rs"]
 mod images;
+
+#[test]
+fn missed_flip_keeps_the_planes_immutable_until_the_compositor_rechecks_the_latch() {
+    use gpu::display::{POLL_SCANOUT, QUEUE_SCANOUT, WAIT_SCANOUT};
+    for (delay, blocking) in [(0, false), (8, false), (8, true)] {
+        let mut fb = queued_screen(true, false, None, Some(delay), true);
+        let rect = [framebuffer::Rect::new(2, 2, 8, 4)];
+        fb.present_composited(&rect).unwrap();
+        fb.enable_queued_scanout();
+        let back = fb.vaddr();
+        gpu_mock::FAKE.with_borrow_mut(|f| {
+            f.calls.clear();
+            f.retry_us = Some(1000);
+        });
+        fb.present_composited(&rect).unwrap();
+        if delay != 0 {
+            assert_eq!(fb.scanout_delay_us(), Some(8000));
+            fb.poll_scanout().unwrap();
+        }
+        assert_eq!(fb.scanout_delay_us(), Some(1000));
+        assert_eq!(fb.vaddr(), back);
+        assert!(fb.present_composited(&rect).is_err());
+        gpu::info(1).unwrap();
+        if blocking {
+            fb.retire_scanout().unwrap();
+        } else {
+            fb.poll_scanout().unwrap();
+        }
+        assert!(fb.scanout_delay_us().is_none());
+        assert_ne!(fb.vaddr(), back);
+        gpu_mock::FAKE.with_borrow(|f| {
+            let codes: Vec<_> = f.calls.iter().map(|x| x.0).collect();
+            assert_eq!(codes, [QUEUE_SCANOUT, POLL_SCANOUT, gpu::GET_INFO,
+                if blocking { WAIT_SCANOUT } else { POLL_SCANOUT }]);
+            assert_eq!(f.scanout_address, back);
+        });
+    }
+}

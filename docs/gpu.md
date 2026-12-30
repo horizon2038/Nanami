@@ -107,7 +107,9 @@ legacy copy presents are rejected while they conflict with scanout.
 When a verified local renderer shares the service and a measured period
 is available, Intel also offers QUEUED_SCANOUT (bit 8). QUEUE_SCANOUT
 (0x5021) accepts the same arguments as SCANOUT. It returns a reservation
-and an advisory delay in milliseconds. Keep both allocations immutable.
+and an advisory delay in milliseconds. With QUEUED_SCANOUT_US (bit 11),
+QUEUE_SCANOUT_US (0x5024) returns the delay in microseconds. Keep both
+allocations immutable.
 After establishing the first display lease Honoka can return to its
 event loop to process input, move the independent cursor, answer window
 requests and collect damage while other GPU clients submit work. Its
@@ -115,6 +117,16 @@ panel and optional fbdev alarm also track the pending flip. A timer
 failure makes Honoka finish the pending request synchronously.
 WAIT_SCANOUT (0x5022) takes the image ID and reservation.
 It returns the two regular SCANOUT points only after a confirmed latch.
+
+With POLLABLE_SCANOUT (bit 12), Honoka sends POLL_SCANOUT (0x5025) with
+the same image ID and reservation when the alarm fires or the initial
+delay is zero. A confirmed latch returns the same two points. A pending
+reply contains zero and a positive retry delay in microseconds. Honoka
+keeps the reservation and both images, defers painting, and continues
+servicing input. Intel charges each retry against the original 200 ms
+budget. An alarm failure switches to WAIT_SCANOUT on that reservation
+with the remaining budget. A lost reply leaves both buffers pinned.
+
 The service permits one outstanding primary flip. Closing an image that
 could be on screen first resolves the pending flip. A failed latch
 preserves both pins. The legacy path and providers without this feature

@@ -32,6 +32,8 @@ pub struct Fake {
     pub direct: bool,
     pub queue_delay: Option<Word>,
     pub queue_delay_us: Option<Word>,
+    pub pollable: bool,
+    pub retry_us: Option<Word>,
     pub pending_plane: Option<Word>,
     pub alternate: Option<provider::transaction::Mode>,
     pub refresh: u32,
@@ -128,6 +130,7 @@ impl Backend for Fake {
                     | if self.direct { DIRECT_SCANOUT } else { 0 }
                     | if self.queue_delay.is_some() { QUEUED_SCANOUT } else { 0 }
                     | if self.queue_delay_us.is_some() { QUEUED_SCANOUT_US } else { 0 }
+                    | if self.pollable { POLLABLE_SCANOUT } else { 0 }
                     | if self.alternate.is_some() { MODESET | ATOMIC_COMMIT } else { 0 }
                     | if self.pipe.is_some() { VBLANK } else { 0 },
             },
@@ -208,6 +211,15 @@ impl Backend for Fake {
         let us = self.queue_delay_us.unwrap();
         self.queue_scanout(source, writes)?;
         Ok(us)
+    }
+    fn poll_scanout(&mut self, source: Buffer) -> Result<Option<Word>, RequestError> {
+        assert!(self.pollable);
+        assert_eq!(self.pending_plane, Some(source.id));
+        if let Some(delay) = self.retry_us.take() {
+            return Ok(Some(delay));
+        }
+        self.wait_scanout(source)?;
+        Ok(None)
     }
     fn wait_scanout(&mut self, source: Buffer) -> Result<(), RequestError> {
         assert_eq!(self.pending_plane, Some(source.id));
@@ -307,7 +319,7 @@ pub fn call(code: Word, args: [Word; 4], words: u8) -> Result<(Word, Word, Word)
     let expected = match code {
         GET_DISPLAY_INFO | WAIT_VBLANK | ENUMERATE_MODES | GET_SUPPORTED_FORMATS | RELEASE_IMAGE | TEST_SCANOUT => 2,
         SCANOUT | QUEUE_SCANOUT | QUEUE_SCANOUT_US => if args[1..] == [0; 3] { 2 } else { 5 },
-        WAIT_SCANOUT => 3,
+        WAIT_SCANOUT | POLL_SCANOUT => 3,
         IMPORT_IMAGE | TEST_COMMIT | COMMIT | TEST_MODESET | MODESET_SCANOUT => 5,
         resource::GET_PROTOCOL_INFO | resource::OPEN_SESSION | resource::CLOSE_SESSION => 2,
         resource::QUERY_RESOURCE if args[2] == 0 => 3,

@@ -131,3 +131,23 @@ fn failed_scanout_alarm_can_be_retired_synchronously_without_reusing_a_stale_dea
     assert_eq!(clock.timer_event(false).unwrap(), (false, false, true));
     ALARMS.with_borrow(|alarms| assert_eq!(alarms, &[Some(1000), Some(13), Some(1000)]));
 }
+
+#[test]
+fn pending_latch_retries_keep_their_own_deadline_across_duplicate_input_and_timer_wakes() {
+    TICKS.set(0);
+    ALARMS.with_borrow_mut(Vec::clear);
+    let mut clock = fbdev_clock::Clock::start(1).unwrap();
+    clock.update(false, Some(12_000)).unwrap();
+    TICKS.set(12);
+    assert_eq!(clock.timer_event(false).unwrap(), (false, false, true));
+    for n in 12..16 {
+        clock.update(false, Some(1_000)).unwrap();
+        clock.update(false, Some(1_000)).unwrap();
+        assert_eq!(clock.timer_event(false).unwrap(), (false, false, false));
+        ALARMS.with_borrow(|a| assert_eq!(a.last(), Some(&Some(n + 1))));
+        TICKS.set(n + 1);
+        assert_eq!(clock.timer_event(false).unwrap(), (false, false, true));
+    }
+    clock.update(false, None).unwrap();
+    ALARMS.with_borrow(|a| assert_eq!(a.last(), Some(&Some(1000))));
+}

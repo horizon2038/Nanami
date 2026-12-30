@@ -335,6 +335,12 @@ impl Compositor {
         self.framebuffer.scanout_delay_us()
     }
 
+    pub fn poll_scanout(&mut self) {
+        if let Err(error) = self.framebuffer.poll_scanout() {
+            nanami_runtime::println!("[honoka] display latch failed: {}", error);
+        }
+    }
+
     pub fn retire_scanout(&mut self) {
         if let Err(error) = self.framebuffer.retire_scanout() {
             nanami_runtime::println!("[honoka] display latch failed: {}", error);

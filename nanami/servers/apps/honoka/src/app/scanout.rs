@@ -98,6 +98,25 @@ impl Framebuffer {
         Some(self.direct.as_ref()?.pending.as_ref()?.delay_us())
     }
 
+    pub(crate) fn poll_scanout(&mut self) -> Result<(), RequestError> {
+        let Some(flip) = self.direct.as_mut().and_then(|front| front.pending.take()) else {
+            return Ok(());
+        };
+        self.poll_flip(flip)
+    }
+
+    fn poll_flip(&mut self, flip: gpu::display::QueuedScanout) -> Result<(), RequestError> {
+        use gpu::display::ScanoutPoll;
+        match flip.poll() {
+            Ok(ScanoutPoll::Pending(next)) => {
+                self.direct.as_mut().ok_or(RequestError::Protocol)?.pending = Some(next);
+                Ok(())
+            }
+            Ok(ScanoutPoll::Presented(point)) => self.finish_scanout(Ok(point)),
+            Err(error) => self.finish_scanout(Err(error)),
+        }
+    }
+
     pub(crate) fn retire_scanout(&mut self) -> Result<(), RequestError> {
         let Some(flip) = self.direct.as_mut().and_then(|front| front.pending.take()) else {
             return Ok(());
@@ -216,7 +235,7 @@ impl Framebuffer {
                     front.pending = Some(flip);
                     return Ok(());
                 }
-                Ok(flip) => flip.wait(),
+                Ok(flip) => return self.poll_flip(flip),
                 Err(error) => Err(error),
             }
         } else {

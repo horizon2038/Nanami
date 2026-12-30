@@ -183,14 +183,21 @@ pub struct PresentResult {
     pub released: u64,
 }
 
-/// One queued flip. The delay is a scheduling hint. Only wait() proves
-/// the previous image can be written again.
+/// One queued flip. The delay is a scheduling hint. The previous image
+/// stays immutable until the provider confirms its release point.
 #[must_use = "wait for the latch before reusing either image"]
 pub struct QueuedScanout {
     port: Word,
     image: Word,
     point: Word,
     delay_us: Word,
+    poll_budget_us: Option<Word>,
+}
+
+#[must_use]
+pub enum ScanoutPoll {
+    Pending(QueuedScanout),
+    Presented(PresentResult),
 }
 
 impl QueuedScanout {
@@ -202,8 +209,30 @@ impl QueuedScanout {
         self.delay_us.div_ceil(1000)
     }
 
+    /// Sample once on a pollable display. Older providers complete the
+    /// blocking request as before. Never replay a lost acknowledgement.
+    pub fn poll(mut self) -> Result<ScanoutPoll, RequestError> {
+        let Some(budget) = self.poll_budget_us else {
+            return self.wait().map(ScanoutPoll::Presented);
+        };
+        let result = request(self.port, POLL_SCANOUT, [self.image, self.point, 0, 0], 3)?;
+        if result.0 == 0 {
+            if result.1 == 0 || result.1 > budget {
+                return Err(RequestError::Protocol);
+            }
+            self.delay_us = result.1;
+            self.poll_budget_us = Some(budget - result.1);
+            return Ok(ScanoutPoll::Pending(self));
+        }
+        self.confirm(result).map(ScanoutPoll::Presented)
+    }
+
     pub fn wait(self) -> Result<PresentResult, RequestError> {
         let result = request(self.port, WAIT_SCANOUT, [self.image, self.point, 0, 0], 3)?;
+        self.confirm(result)
+    }
+
+    fn confirm(self, result: (Word, Word)) -> Result<PresentResult, RequestError> {
         if result.0 != self.point {
             return Err(RequestError::Protocol);
         }
@@ -333,7 +362,9 @@ impl Image {
         if point == 0 || delay_us > MAX_SCANOUT_WAIT_US {
             return Err(RequestError::Protocol);
         }
-        Ok(QueuedScanout { port: self.port, image: self.id, point, delay_us })
+        let poll_budget_us = (self.features & POLLABLE_SCANOUT != 0)
+            .then_some(MAX_SCANOUT_WAIT_US - delay_us);
+        Ok(QueuedScanout { port: self.port, image: self.id, point, delay_us, poll_budget_us })
     }
 
     /// Synchronous convenience for clients that park outside the provider.

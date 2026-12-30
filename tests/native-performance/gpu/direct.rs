@@ -347,7 +347,10 @@ fn direct_scanout_service_time_before_an_independent_request() {
 #[test]
 fn queued_flip_holds_both_images_until_an_authenticated_latch_or_teardown() {
     use nanami_uapi::gpu::{FILL, PRESENT};
-    for (abort, fail) in [(false, false), (true, false), (false, true), (true, true)] {
+    for (abort, fail, polls) in [
+        (false, false, 0), (true, false, 0), (false, true, 0), (true, true, 0),
+        (false, true, 3), (true, true, 3),
+    ] {
         reset();
         MODEL.with_borrow_mut(|m| m.period_us = Some(20_000));
         let mut display = scanout();
@@ -394,6 +397,11 @@ fn queued_flip_holds_both_images_until_an_authenticated_latch_or_teardown() {
             assert_eq!(m.private_sleeps, [20]);
             m.latch = !fail;
         });
+        // Even a caller that ignores the delay cannot extend the
+        // blocking wait by polling first and then closing either image.
+        for _ in 0..polls {
+            assert_eq!(service.request(42, POLL_SCANOUT, wait, &mut gpu), Ok((0, 1000)));
+        }
         // No client sleep. The server still has to prove both ownership
         // transitions, even on a release instead of a normal wait.
         if fail {
@@ -405,7 +413,7 @@ fn queued_flip_holds_both_images_until_an_authenticated_latch_or_teardown() {
                 assert!(service.request(42, RELEASE_IMAGE, image(name), &mut gpu).is_err());
             }
             MODEL.with_borrow(|m| {
-                assert_eq!(m.clock_ns, 180_000_000);
+                assert_eq!(m.clock_ns, (180 - polls) * 1_000_000);
                 assert!(m.planes[0].is_some() && m.planes[1].is_some());
                 for reg in [LIVE, SURFACE] {
                     assert_ne!(m.table[m.mmio[reg / 4] as usize / FRAME_BYTES] & 1, 0);
@@ -598,4 +606,74 @@ fn physical_counter_does_not_require_a_flip_or_a_lease() {
         assert_eq!(m.sleeps, [40]);
         assert_eq!(m.mmio[SURFACE / 4], 0);
     });
+}
+
+#[test]
+fn polling_a_late_latch_leaves_the_display_service_available_and_both_images_pinned() {
+    for timeout in [false, true] {
+        reset();
+        MODEL.with_borrow_mut(|m| m.period_us = Some(16_667));
+        let mut display = scanout();
+        display.render_service = true;
+        let mut shared = Shared { owner: 0 };
+        let mut gpu = adapter::Adapter { display: &mut display, shared: &mut shared };
+        assert_ne!(gpu.display().unwrap().info.features & POLLABLE_SCANOUT, 0);
+        let mut service = gpu_provider::Service::default();
+        let create = [WIDTH | HEIGHT << 32, STRIDE, nanami_uapi::gpu::FORMAT_XRGB8888, 0];
+        let [(a, first), (b, second)] = [(); 2].map(|_| {
+            let id = service.request(42, CREATE_SCANOUT, create, &mut gpu).unwrap().0;
+            let name = service.request(42, IMPORT_IMAGE, [id, XRGB8888 as Word, 0, 0], &mut gpu).unwrap().0;
+            (id, name)
+        });
+        let image = |id| [id, 0, 0, 0];
+        assert_eq!(service.request(42, SCANOUT, image(first), &mut gpu), Ok((1, 0)));
+        let (point, delay) = service.request(42, QUEUE_SCANOUT_US, image(second), &mut gpu).unwrap();
+        assert_eq!(point, 2);
+        MODEL.with_borrow_mut(|m| {
+            m.private_sleeps.clear();
+            m.latch = false;
+        });
+        timer::advance_us(delay).unwrap();
+        let poll = [second, point, 0, 0];
+        for (owner, args) in [(73, poll), (42, [first, point, 0, 0]),
+            (42, [second, 1, 0, 0]), (42, [second, point, 1, 0])]
+        {
+            assert!(service.request(owner, POLL_SCANOUT, args, &mut gpu).is_err());
+        }
+        let mut remaining = MAX_SCANOUT_WAIT_MS - delay.div_ceil(1000);
+        loop {
+            let now = MODEL.with_borrow(|m| m.clock_ns);
+            let result = service.request(42, POLL_SCANOUT, poll, &mut gpu);
+            if timeout && remaining == 0 {
+                assert_eq!(result, Err(RequestError::Transport));
+                break;
+            }
+            assert_eq!(result, Ok((0, 1000)));
+            service.request(73, nanami_uapi::gpu::GET_INFO, [0; 4], &mut gpu).unwrap();
+            MODEL.with_borrow(|m| {
+                assert_eq!(m.clock_ns, now);
+                assert_ne!(m.mmio[LIVE / 4], m.mmio[SURFACE / 4]);
+            });
+            for id in [a, b] {
+                assert!(service.request(42, nanami_uapi::gpu::FILL,
+                    [id, 0, 1 | 1 << 32, 0], &mut gpu).is_err());
+            }
+            if !timeout {
+                MODEL.with_borrow_mut(|m| m.latch = true);
+                timer::advance_us(16_667).unwrap();
+                assert_eq!(service.request(42, POLL_SCANOUT, poll, &mut gpu), Ok((2, 1)));
+                break;
+            }
+            timer::advance_us(1000).unwrap();
+            remaining -= 1;
+        }
+        for op in [WAIT_SCANOUT, POLL_SCANOUT] {
+            assert!(service.request(42, op, poll, &mut gpu).is_err());
+        }
+        MODEL.with_borrow(|m| {
+            assert!(m.private_sleeps.is_empty());
+            assert_eq!(m.mmio[LIVE / 4] == m.mmio[SURFACE / 4], !timeout);
+            assert!(m.planes[0].is_some() && m.planes[1].is_some());
+        });
+    }
 }

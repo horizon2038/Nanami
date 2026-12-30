@@ -1213,3 +1213,77 @@ fn renderer_status_requires_actual_readback_and_distinguishes_forwarding() {
         assert_eq!(Status::decode(a, b | 1 << 32), None);
     }
 }
+
+#[test]
+fn scanout_poll_negotiates_before_sampling_and_consumes_the_same_reservation() {
+    use display::{ScanoutPoll, POLL_SCANOUT, QUEUE_SCANOUT_US, WAIT_SCANOUT};
+    assert!(mock::provider::Service::handles(POLL_SCANOUT));
+    for (pollable, block) in [(false, false), (true, true), (true, false)] {
+        mock::reset();
+        mock::FAKE.with_borrow_mut(|f| {
+            f.direct = true;
+            f.queue_delay = Some(6);
+            f.queue_delay_us = Some(5777);
+            f.pollable = pollable;
+            f.retry_us = Some(1000);
+        });
+        let a = surface();
+        let image = display::Image::import(&a).unwrap();
+        mock::FAKE.with_borrow_mut(|f| f.calls.clear());
+        let queued = image.queue_scanout(&[]).unwrap();
+        assert_eq!(queued.delay_us(), 5777);
+        let done = match queued.poll().unwrap() {
+            ScanoutPoll::Presented(res) => {
+                assert!(!pollable);
+                res
+            }
+            ScanoutPoll::Pending(next) => {
+                assert!(pollable);
+                assert_eq!(next.delay_us(), 1000);
+                mock::FAKE.with_borrow(|f| assert_eq!(f.pending_plane, Some(a.id)));
+                if block {
+                    next.wait().unwrap()
+                } else {
+                    let ScanoutPoll::Presented(res) = next.poll().unwrap() else { panic!() };
+                    res
+                }
+            }
+        };
+        assert_eq!((done.presented, done.released), (1, 0));
+        mock::FAKE.with_borrow(|f| {
+            let codes: Vec<_> = f.calls.iter().map(|x| x.0).collect();
+            if pollable {
+                assert_eq!(codes, [QUEUE_SCANOUT_US, POLL_SCANOUT, if block { WAIT_SCANOUT } else { POLL_SCANOUT }]);
+                assert_eq!(f.calls[1].1, f.calls[2].1);
+            } else {
+                assert_eq!(codes, [QUEUE_SCANOUT_US, WAIT_SCANOUT]);
+            }
+            assert!(f.pending_plane.is_none());
+        });
+        image.release().unwrap();
+        destroy(&a).unwrap();
+    }
+}
+
+#[test]
+fn invalid_retry_or_exhausted_poll_budget_never_releases_a_plane() {
+    for retry in [0, 1001, display::MAX_SCANOUT_WAIT_US + 1] {
+        mock::reset();
+        mock::FAKE.with_borrow_mut(|f| {
+            f.direct = true;
+            f.pollable = true;
+            f.queue_delay = Some(display::MAX_SCANOUT_WAIT_MS - 1);
+            f.retry_us = Some(retry);
+        });
+        let a = surface();
+        let image = display::Image::import(&a).unwrap();
+        let queued = image.queue_scanout(&[]).unwrap();
+        assert!(queued.poll().is_err());
+        mock::FAKE.with_borrow(|f| {
+            assert_eq!(f.pending_plane, Some(a.id));
+            assert!(f.scanout.is_none());
+        });
+        image.release().unwrap();
+        destroy(&a).unwrap();
+    }
+}

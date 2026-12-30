@@ -55,11 +55,22 @@ impl Service {
         Ok(())
     }
 
-    fn finish_scanout(&mut self, backend: &mut impl Backend) -> Result<(Word, Word), RequestError> {
+    fn finish_scanout(
+        &mut self, backend: &mut impl Backend, poll: bool,
+    ) -> Result<(Word, Word), RequestError> {
         let (index, point) = self.queued.ok_or(RequestError::InvalidArgument)?;
         let buffer = self.buffers[index].unwrap().buffer;
         // Keep both pins on any error, including a lost completion.
-        backend.wait_scanout(buffer)?;
+        if poll {
+            if let Some(delay) = backend.poll_scanout(buffer)? {
+                if !(1..=MAX_SCANOUT_WAIT_US).contains(&delay) {
+                    return Err(RequestError::Protocol);
+                }
+                return Ok((0, delay));
+            }
+        } else {
+            backend.wait_scanout(buffer)?;
+        }
         let previous = self.front.replace((buffer.id, point));
         self.presented = point;
         self.queued = None;
@@ -74,7 +85,7 @@ impl Service {
         let buffer = self.buffers[index].unwrap().buffer;
         if let Some((next, _)) = self.queued {
             if next == index || self.front.is_some_and(|(id, _)| id == buffer.id) {
-                self.finish_scanout(backend)?;
+                self.finish_scanout(backend, false)?;
             }
         }
         if self.front.is_some_and(|(id, _)| id == buffer.id) {
@@ -206,13 +217,17 @@ impl Service {
                 slot.image = Some(image);
                 Ok((image, 0))
             }
-            WAIT_SCANOUT => {
+            WAIT_SCANOUT | POLL_SCANOUT => {
                 let index = self.image_index(owner, args[0])?;
                 if args[2..] != [0; 2] || self.queued != Some((index, args[1])) {
                     return Err(RequestError::InvalidArgument);
                 }
                 display.check(owner, self.buffers[index].unwrap().buffer)?;
-                self.finish_scanout(backend)
+                let poll = code == POLL_SCANOUT;
+                if poll && display.info.features & POLLABLE_SCANOUT == 0 {
+                    return Err(RequestError::Unsupported);
+                }
+                self.finish_scanout(backend, poll)
             }
             TEST_SCANOUT | SCANOUT | QUEUE_SCANOUT | QUEUE_SCANOUT_US | TEST_COMMIT | COMMIT
             | TEST_MODESET | MODESET_SCANOUT => {

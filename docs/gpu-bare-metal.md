@@ -296,6 +296,59 @@ vkcube --c 100
 Xfwm と Nanami のデスクトップ全体の合成には CPU の処理が残る。
 同じ rootfs 上での実行を終えてから別のプロファイルに切り替える。
 
+## 実機で YouTube の 1080p60 再生を測る
+
+ブラウザー、音声と計測用スクリプトを含むディスクをビルドする。出力先は
+未使用のディレクトリを選ぶ。
+
+```sh
+./thirdparty/debian/build.py disk --builder docker --with-browsers --with-audio --output out/debian-video
+```
+
+`out/debian-video/nanami-debian.img` で起動し、Nanami のシェルで
+`nanami-info display --monitor` を実行する。1920×1080、60 Hz の画面を使い、
+`measured refresh` が表示されればその実測値も記録する。比較用に最初の
+`--gpu` の出力を残す。
+
+```text
+nanami-info display --gpu
+nanami-info display --profile start
+negoto run -b /alter/linux/debian-desktop-user --resolution 1920x1080 desktop
+```
+
+Xfce が起動したら F11 で全画面にする。表示倍率を 100% にして
+Ctrl+Alt+T で端末を開き、一般ユーザー（`id -u` が `1000`）で実行する。
+
+```sh
+nanami-youtube-check --replays 3
+```
+
+通信できる環境で、同意画面が出たら操作する。Chromium が番号付きの動画を
+一度再生してから、全画面・等速で 3 回測定する。測定中はウィンドウを覆わない。
+
+- `renderer`、`compositor`、`vulkan` を再生の前後で見比べる。
+  `players` の `kResolution` と `kVideoDecoderName` も記録する。
+  Vulkan で合成しながら CPU でデコードすることがある。
+- 各回の `total` は 1800。コマ落ちは `dropped`、再生待ちは `waits` で分かる。
+  `nonDroppedFps` は `total` から `dropped` を引き、再生要求から終了までの
+  秒数で割った値で、開始時の待ち時間も含む。`callbackGapsOver50Ms` は
+  連続する映像コールバックの間隔が 50 ms を超えた回数。
+- 起動ごとに結果が大きく変わる場合は `clocksource` も比較する。
+  `tsc`、`hpet`、`timer-server` で時刻の取得経路が変わる。
+
+終了後に Xfce からログアウトし、Nanami のシェルで計測を止める。
+
+```text
+nanami-info display --profile stop
+nanami-info display --gpu
+```
+
+Intel の `Latch intervals` は表示面の切り替えを確認した間隔を示す。
+`consecutive` は 1 更新で次の切り替えを確認できた回数、`longest` は
+最長間隔を画面の更新回数で表した値。起動やログアウト、静止中の時間も含み、
+同じ絵が続く場合もある。画面に届いた動画の枚数は、再生中の番号を
+[別途記録して照合する](../tests/alter-linux/README.md#youtube-replay-on-a-full-hd-desktop)。
+
 ## GPU を使えない場合も Debian を試す
 
 `/dev/dri/renderD128` がない環境でも、同じ起動コマンドを使える。

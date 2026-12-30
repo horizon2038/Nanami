@@ -129,15 +129,15 @@ fn abandon_robust_list(runtime: &mut Runtime, pid: Word, head: Word) {
     }
 }
 
-fn waiting(runtime: &Runtime, pid: Word) -> bool {
-    runtime.managed_process(pid).is_some_and(|process| {
+fn waiter(runtime: &Runtime, pid: Word) -> Option<&crate::state::ManagedProcess> {
+    runtime.managed_process(pid).filter(|process| {
         !process.exited && process.signal_waiting && process.signal_context.number == SYS_FUTEX
     })
 }
 
 pub(super) fn next_deadline(runtime: &Runtime) -> Option<Word> {
     let (end, pid) = runtime.tasks.first_timeout()?;
-    if waiting(runtime, pid) {
+    if waiter(runtime, pid).is_some() {
         return Some(end);
     }
     // Interruption can leave a stale entry until the next completion
@@ -145,7 +145,7 @@ pub(super) fn next_deadline(runtime: &Runtime) -> Option<Word> {
     runtime
         .tasks
         .candidates(WaitSet::Timed)
-        .filter_map(|(pid, wait)| waiting(runtime, pid).then_some(wait.deadline?))
+        .filter_map(|(pid, wait)| waiter(runtime, pid).and(wait.deadline))
         .min()
 }
 
@@ -194,11 +194,11 @@ fn pump_waiters(
                 continue;
             }
         }
-        if !waiting(runtime, pid) {
+        let Some(process) = waiter(runtime, pid) else {
             rearm |= poll_wait::can_change_alarm(runtime, wait.deadline);
             runtime.tasks.set_wait_at(cursor - 1, pid, None);
             continue;
-        }
+        };
         let value = wait.result.or_else(|| {
             wait.deadline
                 .filter(|deadline| *deadline <= now)
@@ -206,18 +206,17 @@ fn pump_waiters(
         });
         if let Some(value) = value {
             rearm |= poll_wait::can_change_alarm(runtime, wait.deadline);
+            let stopped = process.signal_stopped();
             // A condition variable exposes the presence of kernel waiters
             // in its first word. Signals clear it on wake. A timeout also
             // removes a waiter, even if its thread is currently stopped.
             if wait.key.queue == WaitQueue::Condition && wait.result.is_none()
                 && waiter_count(runtime, wait.key) == 1
             {
-                if let Some(process) = runtime.managed_process(pid) {
-                    let address = process.signal_context.args[0];
-                    let _ = write_guest_u32(runtime, pid, address, 0);
-                }
+                let address = process.signal_context.args[0];
+                let _ = write_guest_u32(runtime, pid, address, 0);
             }
-            if runtime.is_signal_stopped(pid) {
+            if stopped {
                 if wait.result.is_none() {
                     let result = Some(FutexWait { result: Some(value), ..wait });
                     runtime.tasks.set_wait_at(cursor - 1, pid, result);
@@ -246,13 +245,32 @@ fn wake_matching(
     runtime: &mut Runtime, count: Word, waker: Option<Word>,
     candidates: WaitSet, matches: impl Fn(&FutexWait) -> bool,
 ) -> Result<Word, i32> {
+    // Also check the wait holding a future alarm in case it was
+    // interrupted. For an elapsed alarm the current sample covers every
+    // due timeout. A wake with no alarm still cleans up stale waits.
+    let through = runtime.clock_deadline
+        .map_or(Word::MAX, |end| end.max(runtime.monotonic_ticks));
+    let completions = WaitSet::Completions { through };
     let mut handoff = None;
     let mut cursor = 0;
     let mut woken = 0;
     while woken < count {
         let Some((pid, wait)) = runtime.tasks.next_waiter(&mut cursor, candidates) else { break; };
-        if wait.result.is_some() || !matches(&wait) || !waiting(runtime, pid) {
+        if wait.result.is_some() || !matches(&wait) {
             continue;
+        }
+        let Some(process) = waiter(runtime, pid) else { continue; };
+        // A single runnable target can consume its result immediately
+        // when there's nothing else to deliver in slot order.
+        if count == 1 && !process.signal_stopped()
+            && !runtime.tasks.has_other_candidate(completions, cursor - 1)
+        {
+            let rearm = poll_wait::can_change_alarm(runtime, wait.deadline);
+            complete(runtime, pid, 0, cursor - 1, waker);
+            if rearm {
+                arm_clock_timer(runtime)?;
+            }
+            return Ok(1);
         }
         // Select before delivery. The completion walk merges these results
         // with pending stopped tasks and unrelated timeouts in slot order.
@@ -261,12 +279,7 @@ fn wake_matching(
         handoff = waker.map(|by| (by, pid));
         woken += 1;
     }
-    // Also check the wait holding a future alarm in case it was
-    // interrupted. For an elapsed alarm the current sample covers every
-    // due timeout. A wake with no alarm still cleans up stale waits.
-    let through = runtime.clock_deadline
-        .map_or(Word::MAX, |end| end.max(runtime.monotonic_ticks));
-    if pump_waiters(runtime, handoff, WaitSet::Completions { through }) {
+    if pump_waiters(runtime, handoff, completions) {
         arm_clock_timer(runtime)?;
     }
     Ok(woken)
@@ -318,7 +331,7 @@ pub(crate) fn wake_private_batch(
 
 pub(crate) fn waiter_count(runtime: &Runtime, key: FutexKey) -> usize {
     runtime.tasks.candidates(WaitSet::Key(key))
-        .filter(|(pid, wait)| wait.key == key && wait.result.is_none() && waiting(runtime, *pid))
+        .filter(|(pid, wait)| wait.key == key && wait.result.is_none() && waiter(runtime, *pid).is_some())
         .count()
 }
 

@@ -275,6 +275,17 @@ impl Tasks {
         self.masks.iter().filter(|m| m.timed != 0).map(|m| m.earliest).min()
     }
 
+    /// Check for any candidate outside the slot already selected by a wake.
+    pub fn has_other_candidate(&self, set: WaitSet, slot: usize) -> bool {
+        self.masks.iter().enumerate().any(|(group, masks)| {
+            let mut bits = masks.candidates(set);
+            if group == slot / SLOTS {
+                bits &= !(1 << (slot % SLOTS));
+            }
+            bits != 0
+        })
+    }
+
     /// A key bucket is a filter. Always compare the complete futex key
     /// and, where applicable, the bitset before taking action.
     pub fn candidates(&self, set: WaitSet) -> impl Iterator<Item = (Word, FutexWait)> + '_ {
@@ -432,6 +443,9 @@ mod tests {
                 }).collect();
                 let actual: Vec<_> = tasks.candidates(set).map(|(pid, _)| pid).collect();
                 assert_eq!(actual, expected);
+                for (slot, task) in tasks.entries.iter().enumerate() {
+                    assert_eq!(tasks.has_other_candidate(set, slot), expected.iter().any(|&pid| pid != task.pid));
+                }
             }
         };
         for pid in 0..=192 {

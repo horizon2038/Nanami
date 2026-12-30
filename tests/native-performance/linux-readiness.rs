@@ -396,6 +396,7 @@ enum EmulationAction {
 #[path = "../../nanami/servers/apps/alter/shared/src/common/state/readiness.rs"]
 pub mod readiness_state;
 pub mod state {
+    pub(crate) use crate::ManagedProcess;
     pub use crate::poll_objects;
     pub use crate::pipe_limits::pipe_target;
     pub use crate::readiness_state as readiness;
@@ -7688,6 +7689,79 @@ fn futex_waiters_for_wake(deadline: impl Fn(Word) -> Option<Word>) -> Runtime {
         })).unwrap();
     }
     r
+}
+
+#[test]
+fn single_futex_wake_removes_the_selected_wait_once() {
+    for pid in [1, 32, 64] {
+        for end in [None, Some(100), Some(125), Some(150)] {
+            let mut r = futex_waiters_for_wake(|row| if row == pid { end } else { None });
+            r.monotonic_ticks = 100;
+            r.clock_deadline = Some(125);
+            let wake = LinuxSyscallContext { number: SYS_FUTEX, args: [pid * 4096, 129, 1, 0, 0, 0] };
+            r.tasks.take_pid_checks();
+            assert_eq!(futex::dispatch(&mut r, 65, wake), EmulationAction::Return(1));
+            assert_eq!(r.tasks.take_pid_checks(), 1);
+            assert!(r.tasks.get(pid).unwrap().wait().is_none());
+            assert_eq!(r.tasks.waiters().count(), 63);
+            assert_eq!(r.futex_handoff, Some((65, pid)));
+            RETURNS.with(|values| assert_eq!(*values.borrow(), [(100 + pid, 0)]));
+            if end.is_some_and(|deadline| deadline <= 125) {
+                assert_eq!(r.arms, [None]);
+            } else {
+                assert!(r.arms.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn single_futex_wake_merges_other_groups_before_and_after_the_target() {
+    let mut r = futex_waiters_for_wake(|pid| (pid == 64).then_some(100));
+    r.clock_deadline = Some(100);
+    let first = r.tasks.get(1).unwrap().wait().unwrap();
+    for pid in 66..=130 {
+        r.managed.push(Process {
+            pid, pcb: 100 + pid, vm_group: 1, signal_waiting: true,
+            signal_context: LinuxSyscallContext { number: SYS_FUTEX, args: [0; 6] },
+            ..Process::default()
+        });
+        let wait = task_sync::FutexWait {
+            key: task_sync::FutexKey { address: pid * 4096, ..first.key },
+            deadline: (pid == 66).then_some(100), result: (pid == 130).then_some(7), ..first
+        };
+        r.tasks.replace_wait(pid, Some(wait)).unwrap();
+    }
+    let wake = LinuxSyscallContext { number: SYS_FUTEX, args: [66 * 4096, 129, 1, 0, 0, 0] };
+    assert_eq!(futex::dispatch(&mut r, 65, wake), EmulationAction::Return(1));
+    RETURNS.with(|values| assert_eq!(*values.borrow(), [
+        (164, -(ETIMEDOUT as isize)), (166, 0), (230, 7),
+    ]));
+    assert_eq!(r.tasks.waiters().count(), 126);
+    assert_eq!(r.arms, [None]);
+}
+
+#[test]
+fn single_condition_wake_leaves_the_remaining_waiter_flag_intact() {
+    let mut r = futex_waiters_for_wake(|_| None);
+    let mut flag = 1u32;
+    let address = &mut flag as *mut _ as Word;
+    let first = r.tasks.get(1).unwrap().wait().unwrap();
+    let key = task_sync::FutexKey { queue: task_sync::WaitQueue::Condition, address, ..first.key };
+    for pid in 1..=2 {
+        r.managed[pid - 1].signal_context.args[0] = address;
+        let wait = task_sync::FutexWait { key, deadline: Some(99 + pid), ..first };
+        r.tasks.replace_wait(pid, Some(wait)).unwrap();
+    }
+    r.clock_deadline = Some(100);
+    futex::wake_waiters(&mut r, key, 1).unwrap();
+    assert_eq!(flag, 1);
+    assert_eq!(r.futex_handoff, None);
+    assert_eq!(r.arms, [Some(101)]);
+    r.monotonic_ticks = 101;
+    futex::pump_deadlines(&mut r);
+    assert_eq!(flag, 0);
+    RETURNS.with(|values| assert_eq!(*values.borrow(), [(101, 0), (102, -(ETIMEDOUT as isize))]));
 }
 
 #[test]

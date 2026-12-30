@@ -582,6 +582,54 @@ fn missing_surflive_keeps_both_possible_scanout_readers_pinned() {
 }
 
 #[test]
+fn direct_flushes_disjoint_and_overlapping_writes_as_one_batch() {
+    reset();
+    let mut display = scanout();
+    let image = plane(&mut display, 1, 0x72);
+    let writes = [
+        Rect {
+            x: 2,
+            y: 1,
+            width: 4,
+            height: 2,
+        },
+        Rect {
+            x: 4,
+            y: 2,
+            width: 3,
+            height: 1,
+        },
+        Rect {
+            x: 20,
+            y: 14,
+            width: 4,
+            height: 1,
+        },
+    ];
+    MODEL.with_borrow_mut(|m| {
+        m.flushed.clear();
+        m.flush_batches.clear();
+    });
+    display.scanout(image, &writes).unwrap();
+    MODEL.with_borrow(|m| {
+        let base = image.allocation.local;
+        assert_eq!(
+            m.flushed,
+            [
+                (base + STRIDE + 8, 16),
+                (base + 2 * STRIDE + 8, 16),
+                (base + 2 * STRIDE + 16, 12),
+                (base + 14 * STRIDE + 80, 16),
+            ]
+        );
+        assert_eq!(m.flush_batches, [4]);
+        assert_eq!(m.mmio[LIVE / 4] as Word, image.allocation.gpu);
+    });
+    display.detach_scanout(image).unwrap();
+    display.release_surface(image).unwrap();
+}
+
+#[test]
 fn direct_requires_a_real_gpu_address_and_matching_layout() {
     reset();
     let mut display = scanout();

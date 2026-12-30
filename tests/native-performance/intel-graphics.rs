@@ -123,6 +123,7 @@ struct Model {
     sleeps: Vec<Word>,
     private_sleeps: Vec<Word>,
     flushed: Vec<(Word, Word)>,
+    flush_batches: Vec<usize>,
     running: bool,
     frozen_pipes: u8,
     period_us: Option<u32>,
@@ -162,6 +163,7 @@ impl Default for Model {
             sleeps: Vec::new(),
             private_sleeps: Vec::new(),
             flushed: Vec::new(),
+            flush_batches: Vec::new(),
             running: true,
             frozen_pipes: 0,
             period_us: None,
@@ -268,17 +270,24 @@ pub fn request_mapping_release(address: Word, bytes: Word) -> Result<(), Request
     Ok(())
 }
 pub mod cache {
-    pub fn finish_flush() {}
+    pub fn finish_flush() {
+        super::MODEL.with_borrow_mut(|m| m.flush_batches.push(m.flushed.len()));
+    }
     pub fn flush_lines(address: usize, bytes: usize) {
-        flush(address, bytes);
+        super::MODEL.with_borrow_mut(|m| m.flushed.push((address, bytes)));
     }
     pub fn flush_rect(address: usize, stride: usize, rect: nanami_uapi::gpu::Rect) {
+        flush_rect_lines(address, stride, rect);
+        finish_flush();
+    }
+    pub fn flush_rect_lines(address: usize, stride: usize, rect: nanami_uapi::gpu::Rect) {
         for row in rect.y..rect.y + rect.height {
-            flush(address + row * stride + rect.x * 4, rect.width * 4);
+            flush_lines(address + row * stride + rect.x * 4, rect.width * 4);
         }
     }
     pub fn flush(address: usize, bytes: usize) {
-        super::MODEL.with(|model| model.borrow_mut().flushed.push((address, bytes)));
+        flush_lines(address, bytes);
+        finish_flush();
     }
 }
 pub mod pci {

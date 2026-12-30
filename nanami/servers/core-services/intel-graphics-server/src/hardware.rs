@@ -843,9 +843,12 @@ impl Scanout {
         {
             crate::cache::flush(address, self.mode.bytes);
         } else {
+            // All writes into this mapping are complete. One barrier orders
+            // the whole batch before we hand the plane to the display.
             for rect in writes {
-                crate::cache::flush_rect(address, self.mode.stride, *rect);
+                crate::cache::flush_rect_lines(address, self.mode.stride, *rect);
             }
+            crate::cache::finish_flush();
         }
         self.profile.record(
             self.timer,

@@ -49,9 +49,15 @@ pub fn finish_flush() {
 }
 
 pub fn flush_rect(address: Word, stride: Word, rect: nanami_uapi::gpu::Rect) {
+    flush_rect_lines(address, stride, rect);
+    finish_flush();
+}
+
+/// Complete the batch with finish_flush() before accessing any of its
+/// lines again or making the buffer visible to a display engine.
+pub fn flush_rect_lines(address: Word, stride: Word, rect: nanami_uapi::gpu::Rect) {
     let width = rect.width * 4;
     for row in rect.y..rect.y + rect.height {
         flush_lines(address + row * stride + rect.x * 4, width);
     }
-    finish_flush();
 }

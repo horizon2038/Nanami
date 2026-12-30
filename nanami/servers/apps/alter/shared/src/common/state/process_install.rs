@@ -134,6 +134,8 @@ impl Runtime {
                     signal_waiting: false,
                     signal_wait_target: 0,
                     signal_context: LinuxSyscallContext::EMPTY,
+                    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+                    parked_reply: None,
                     last_syscall: Word::MAX,
                     last_syscall_return: 0,
                     personality: OsPersonality::Linux,

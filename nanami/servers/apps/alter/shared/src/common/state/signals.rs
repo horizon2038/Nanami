@@ -49,6 +49,8 @@ impl ManagedProcess {
     }
 
     fn cancel_signal_wait(&mut self) {
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        { self.parked_reply = None; }
         self.signal_waiting = false;
         self.terminal_read_waiting = false;
         self.network_waiting = false;

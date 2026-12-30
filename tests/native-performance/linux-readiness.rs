@@ -519,6 +519,9 @@ fn signalfd_encodes_posix_timer_id_overrun_and_full_width_sigval() {
     assert_eq!(&record[12..20], &[0; 8]);
 }
 impl Process {
+    fn write_wait_result(&mut self, context: LinuxSyscallContext, value: isize) -> Result<(), ()> {
+        process::write_personality_syscall_return(self.pcb, context, value, self.personality)
+    }
     fn signals(&self) -> Option<&signal_state::Signals> {
         self.signals.as_ref()
     }

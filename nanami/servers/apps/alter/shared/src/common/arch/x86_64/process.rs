@@ -6,6 +6,8 @@ use super::{HardwareContext, LinuxSyscallContext};
 use crate::state::OsPersonality;
 
 const REG_RAX: Word = 0;
+const REG_RBX: Word = 1;
+const REG_RCX: Word = 2;
 const REG_RDX: Word = 3;
 const REG_RDI: Word = 4;
 const REG_RSI: Word = 5;
@@ -107,6 +109,53 @@ pub fn read_syscall_context(
         ],
         program_counter,
     })
+}
+
+/// When Alter receives again without replying, A9N can overwrite MR0/MR1
+/// (RDI/RSI) in the parked thread. Restore both along with RAX. PCB writes
+/// start at RAX, so save RBX and RCX, the only intervening registers that
+/// aren't already in the wait's immutable syscall context.
+#[derive(Clone, Copy)]
+pub(crate) struct ParkedReply {
+    pc: core::num::NonZeroUsize,
+    rbx: Word,
+    rcx: Word,
+}
+
+impl ParkedReply {
+    pub(crate) fn capture(
+        registers: &HardwareContext, context: LinuxSyscallContext,
+    ) -> Option<Self> {
+        let pc = registers[REG_RIP as usize];
+        let original = syscall_context_from_hardware_context(registers, context.number, pc);
+        if pc != context.program_counter || original.args != context.args {
+            return None;
+        }
+        Some(Self {
+            pc: core::num::NonZeroUsize::new(pc)?,
+            rbx: registers[REG_RBX as usize],
+            rcx: registers[REG_RCX as usize],
+        })
+    }
+
+    pub(crate) fn prefix(
+        self, context: LinuxSyscallContext, value: isize, personality: OsPersonality,
+    ) -> Option<[Word; 6]> {
+        if personality != OsPersonality::Linux || context.program_counter != self.pc.get() {
+            return None;
+        }
+        let [rdi, rsi, rdx, ..] = context.args;
+        Some([value as Word, self.rbx, self.rcx, rdx, rdi, rsi])
+    }
+}
+
+pub(crate) fn write_parked_prefix(pcb: Word, words: [Word; 6]) -> Result<(), ()> {
+    let ipc = a9n_abi::arch::ipc_buffer::get_ipc_buffer();
+    for (index, value) in words.iter().enumerate() {
+        ipc.configure_message(REGISTER_MESSAGE_BASE as usize + index, *value);
+    }
+    a9n_abi::arch::process_control_block::write_register(pcb, words.len() as Word)
+        .map_err(|_| ())
 }
 
 pub fn write_syscall_return(

@@ -114,6 +114,8 @@ impl Runtime {
         process.signal_waiting = false;
         process.signal_wait_target = 0;
         process.signal_context = LinuxSyscallContext::EMPTY;
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        { process.parked_reply = None; }
         process.last_syscall = Word::MAX;
         process.last_syscall_return = 0;
         process.terminal_line_read = 0;

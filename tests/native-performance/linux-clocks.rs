@@ -76,6 +76,9 @@ struct Process {
     timer: Option<Word>,
 }
 impl Process {
+    fn write_wait_result(&mut self, context: LinuxSyscallContext, value: isize) -> Result<(), ()> {
+        process::write_personality_syscall_return(self.pcb, context, value, self.personality)
+    }
     fn signals(&self) -> Option<&Self> { self.timer.map(|_| self) }
     fn timer_status(&self) -> (Option<Word>, bool) { (self.timer, self.timer.is_some()) }
     fn signal_stopped(&self) -> bool {

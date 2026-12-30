@@ -111,3 +111,43 @@ fn freebsd_replies_still_include_carry_and_clear_it_on_success() {
         assert_eq!(actual[RFLAGS + 1..], original[RFLAGS + 1..]);
     }
 }
+
+#[test]
+fn parked_linux_reply_restores_inline_status_and_preserves_the_trapped_registers() {
+    let mut regs = original();
+    for (i, value) in [0, 1, -4, -110, isize::MIN, isize::MAX].into_iter().enumerate() {
+        regs[1] ^= 0xdead_beef * (i + 1);
+        regs[2] = regs[2].wrapping_mul(17);
+        let ctx = encoder::syscall_context_from_hardware_context(&regs, 202, regs[RIP]);
+        let saved = encoder::ParkedReply::capture(&regs, ctx).unwrap();
+        let words = saved.prefix(ctx, value, OsPersonality::Linux).unwrap();
+        assert_eq!(words.len(), 6);
+        let mut pcb = regs;
+        pcb[4] = 0; // MR0, RDI
+        pcb[5] = 5; // MR1, RSI
+        pcb[..words.len()].copy_from_slice(&words);
+        let mut expected = regs;
+        expected[RAX] = value as Word;
+        assert_eq!(pcb, expected);
+    }
+}
+
+#[test]
+fn parked_prefix_requires_the_original_arguments_and_linux_continuation() {
+    let regs = original();
+    let mut ctx = encoder::syscall_context_from_hardware_context(&regs, 7, regs[RIP]);
+    let saved = encoder::ParkedReply::capture(&regs, ctx).unwrap();
+    assert!(saved.prefix(ctx, 1, OsPersonality::FreeBsd).is_none());
+    for index in 0..6 {
+        let mut changed = ctx;
+        changed.args[index] ^= 0x200;
+        assert!(encoder::ParkedReply::capture(&regs, changed).is_none());
+    }
+    let mut missing = regs;
+    missing[RIP] = 0;
+    let no_pc = encoder::syscall_context_from_hardware_context(&missing, 7, 0);
+    assert!(encoder::ParkedReply::capture(&missing, no_pc).is_none());
+    ctx.program_counter += 4;
+    assert!(encoder::ParkedReply::capture(&regs, ctx).is_none());
+    assert!(saved.prefix(ctx, 1, OsPersonality::Linux).is_none());
+}

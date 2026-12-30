@@ -171,21 +171,14 @@ pub fn handle_timer_notification(runtime: &mut Runtime, identifier: Word) {
         {
             continue;
         }
-        let (pid, pcb, context, personality) = (
-            process.pid,
-            process.pcb,
-            process.sleep_context,
-            process.personality,
-        );
+        let (pid, pcb, context) = (process.pid, process.pcb, process.sleep_context);
         runtime.sleepers.remove(index);
         runtime.managed[index].sleep_waiting = false;
         runtime.managed[index].sleep_deadline = 0;
         runtime.managed[index].sleep_context = LinuxSyscallContext::EMPTY;
         let value = super::signals_runtime::timed_wait_expired(runtime, pid, context.number);
         record_syscall_result(runtime, pid, context.number, value);
-        if crate::process::write_personality_syscall_return(pcb, context, value, personality)
-            .is_ok()
-        {
+        if runtime.managed[index].write_wait_result(context, value).is_ok() {
             let _ = runtime.resume_guest(pid, pcb);
         }
     }

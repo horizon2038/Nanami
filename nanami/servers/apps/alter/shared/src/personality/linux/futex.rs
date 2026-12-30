@@ -155,11 +155,12 @@ fn complete(
     let Some(process) = runtime.managed_process_mut(pid) else {
         return;
     };
-    let (pcb, context, personality) = (process.pcb, process.signal_context, process.personality);
+    let (pcb, context) = (process.pcb, process.signal_context);
     process.signal_waiting = false;
+    let written = process.write_wait_result(context, value);
     runtime.tasks.set_wait_at(task_index, pid, None);
     record_syscall_result(runtime, pid, context.number, value);
-    if crate::process::write_personality_syscall_return(pcb, context, value, personality).is_ok() {
+    if written.is_ok() {
         let _ = runtime.resume_guest_by(pid, pcb, waker);
     }
 }

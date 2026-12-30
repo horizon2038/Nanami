@@ -277,6 +277,24 @@ pub fn handle_fault(runtime: &mut Runtime, fault: FaultEvent) -> FaultAction {
             deliver_reply(runtime, pid, &mut registers)
         }
         EmulationAction::Park => {
+            // Save only an unmodified Linux continuation. This is a new
+            // wait even when the thread re-enters at the same instruction.
+            #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+            {
+                let task = &mut runtime.managed[process.slot];
+                task.parked_reply = if fast_context && !runtime.signals_pending
+                    && process.personality == crate::state::OsPersonality::Linux
+                    && !task.file_io_waiting && task.pid == pid && task.pcb == pcb
+                {
+                    task.parked_context()
+                        .filter(|wait| wait.number == context.number)
+                        .and_then(|wait| {
+                            crate::process::ParkedReply::capture(&fault.hardware_context, wait)
+                        })
+                } else {
+                    None
+                };
+            }
             #[cfg(target_os = "none")]
             if runtime.managed_process(pid).is_some_and(|task| task.file_io_waiting) {
                 return FaultAction::Park;

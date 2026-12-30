@@ -387,6 +387,8 @@ pub struct ManagedProcess {
     pub signal_waiting: bool,
     pub signal_wait_target: Word,
     pub signal_context: LinuxSyscallContext,
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    pub(crate) parked_reply: Option<crate::process::ParkedReply>,
     pub last_syscall_return: isize,
     pub personality: OsPersonality,
     pub image_name: [u8; ALTER_IMAGE_NAME_MAX],
@@ -444,6 +446,20 @@ pub struct FaultProcess {
 }
 
 impl ManagedProcess {
+    // Consume at most once. Signals that cancel a wait discard its saved
+    // continuation. All other kinds of reply keep the existing PCB path.
+    pub(crate) fn write_wait_result(
+        &mut self, context: LinuxSyscallContext, value: isize,
+    ) -> Result<(), ()> {
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        if let Some(words) = self.parked_reply.take()
+            .and_then(|saved| saved.prefix(context, value, self.personality))
+        {
+            return crate::process::write_parked_prefix(self.pcb, words);
+        }
+        crate::process::write_personality_syscall_return(self.pcb, context, value, self.personality)
+    }
+
     pub const EMPTY: Self = Self {
         pid: 0,
         tgid: 0,
@@ -487,6 +503,8 @@ impl ManagedProcess {
         signal_waiting: false,
         signal_wait_target: 0,
         signal_context: LinuxSyscallContext::EMPTY,
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        parked_reply: None,
         last_syscall: Word::MAX,
         last_syscall_return: 0,
         personality: OsPersonality::Linux,

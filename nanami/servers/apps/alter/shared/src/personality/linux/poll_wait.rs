@@ -429,7 +429,7 @@ fn wake_readiness_targets(
         if process.signal_stopped() {
             continue;
         }
-        let (pid, pcb, personality) = (process.pid, process.pcb, process.personality);
+        let (pid, pcb) = (process.pid, process.pcb);
         let mut wait = *wait;
         let previous_deadline = wait.deadline;
         super::pty::update_deadline(runtime, pid, &mut wait);
@@ -537,9 +537,7 @@ fn wake_readiness_targets(
         deadline_changed |= !retain_alarm
             && (!ordinary_wait(wait.context) || can_change_alarm(runtime, wait.deadline));
         record_syscall_result(runtime, pid, wait.context.number, value);
-        if crate::process::write_personality_syscall_return(pcb, wait.context, value, personality)
-            .is_ok()
-        {
+        if runtime.managed[index].write_wait_result(wait.context, value).is_ok() {
             // Only move an already parked group leader. Alpha verifies the
             // original placement policy and excludes active local receivers.
             #[cfg(all(target_os = "none", target_arch = "x86_64"))]

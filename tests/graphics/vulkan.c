@@ -355,7 +355,8 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
     int future = pressure || (argc == 3 && !strcmp(argv[2], "future"));
     int imported = argc == 3 && !strcmp(argv[2], "dri3-vk");
     int stream = imported || (argc == 3 && !strcmp(argv[2], "dri3-cpu"));
-    int dri3 = stream || (argc == 3 && !strcmp(argv[2], "dri3"));
+    int flips = argc == 3 && !strcmp(argv[2], "dri3-flip");
+    int dri3 = stream || flips || (argc == 3 && !strcmp(argv[2], "dri3"));
     int xfce = argc == 3 && !strcmp(argv[2], "xfce");
     int x11 = xfce || (argc == 3 && !strcmp(argv[2], "x11"));
     enum wsi_platform platform = x11 ? XCB : HEADLESS;
@@ -367,7 +368,7 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
     int atomic = argc == 3 && !strcmp(argv[2], "atomic");
     int kms = argc == 3 && !strcmp(argv[2], "kms");
     if (argc != 2 && !swap && !kms && !gbm && !dri3 && !atomic && !timeline && !record && !timestamp && !future && !compile && !external) {
-        fprintf(stderr, "Usage: %s lvp|venus-lvp|intel|venus-intel [kms|gbm|swap|x11|wayland|dri3|dri3-cpu|dri3-vk|atomic|xfce|multi|recovery|timeline|transfer|record|timestamp|future [--pressure]|external|external-map|external-queue|external-abandon|external-sync|external-fence|compile]\n", argv[0]);
+        fprintf(stderr, "Usage: %s lvp|venus-lvp|intel|venus-intel [kms|gbm|swap|x11|wayland|dri3|dri3-cpu|dri3-vk|dri3-flip|atomic|xfce|multi|recovery|timeline|transfer|record|timestamp|future [--pressure]|external|external-map|external-queue|external-abandon|external-sync|external-fence|compile]\n", argv[0]);
         return 2;
     }
     uint64_t start = now_ns();
@@ -809,6 +810,8 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
         printf("DRI3 %s frames=%u cpu-copy-ns=%" PRIu64 " present-ns=%" PRIu64 "\n",
                imported ? "Vulkan" : "CPU", measured, copy_ns / measured, present_ns / measured);
         close_dri3(target);
+    } else if (flips) {
+        present_dri3_flips();
     } else if (dri3) {
         present_dri3(mapping, SIDE);
     }

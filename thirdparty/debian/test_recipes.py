@@ -324,6 +324,13 @@ class RecipeTest(unittest.TestCase):
                                                  env={"CHROMIUM_FLAGS": flags, **env}, text=True)
                 self.assertEqual(output.splitlines(), [expected, *args])
 
+    def test_private_xorg_driver_does_not_replace_packaged_files(self):
+        root = self.root / "dest"
+        for path in (build.DRI3_DRIVER, "etc/X11/xorg-nanami-dri3.conf", "usr/lib/nanami/dri3/COPYING"):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "private Xorg driver"):
+                build.install_xorg({path: object()}, root, self.cache, set())
+        self.assertFalse(root.exists())
+
     def test_private_zink_refuses_replacements(self):
         vendor = self.cache / "zink"
         vendor.mkdir(parents=True)
@@ -384,6 +391,16 @@ class RecipeTest(unittest.TestCase):
         checksums["zink.json"] = hashlib.sha256((zink / "zink.json").read_bytes()).hexdigest()
         (zink / "checksums.json").write_text(json.dumps(checksums))
         vendor = build.HERE / "zink.toml"
+        xorg = build.HERE / "xorg.toml"
+        display = self.cache / "display"
+        modules = {
+            build.DRI3_DRIVER: binary,
+            "etc/X11/xorg-nanami-dri3.conf": b"DRI3 config",
+            "usr/lib/nanami/dri3/COPYING": b"Xorg license",
+        }
+        for name, data in modules.items():
+            (display / name).parent.mkdir(parents=True, exist_ok=True)
+            (display / name).write_bytes(data)
         source = self.cache / "trixie-amd64-graphics-browsers-media.tar"
         programs = list(build.BROWSER_PROGRAMS) + [
             build.VENUS_ICD, "usr/lib/x86_64-linux-gnu/libvulkan_virtio.so",
@@ -398,12 +415,16 @@ class RecipeTest(unittest.TestCase):
             self.assertEqual(kwargs["env"]["NANAMI_BUILD_BACKEND"], "docker")
             self.assertEqual(kwargs["env"]["CARGO_NET_OFFLINE"], "true")
             calls.append(command[-1])
-            return str({GUEST: graphics, recipe: surf, vendor: zink}[command[-1]])
+            return str({GUEST: graphics, recipe: surf, vendor: zink, xorg: display}[command[-1]])
 
         def xtask(command, **kwargs):
             with tarfile.open(command[command.index("--linux-rootfs-tar") + 1]) as overlay:
                 base = "debian/rootfs/"
                 private = base + "usr/lib/nanami/surf/"
+                for name, data in modules.items():
+                    member = overlay.getmember(base + name)
+                    self.assertEqual(overlay.extractfile(member).read(), data)
+                    self.assertEqual((member.uid, member.gid, member.mode & 0o777), (0, 0, 0o644))
                 self.assertEqual(overlay.extractfile(base + "usr/bin/surf").read(), b"packaged")
                 system = base + build.GST_DIR + "/libgstopengl.so"
                 self.assertEqual(overlay.extractfile(system).read(), b"packaged")
@@ -443,10 +464,14 @@ class RecipeTest(unittest.TestCase):
         with mock.patch.object(build.subprocess, "check_output", side_effect=prepare), \
                 mock.patch.object(build.subprocess, "run", side_effect=xtask), mock.patch("sys.stdout", io.StringIO()):
             build.main(args)
-        self.assertEqual(calls, [GUEST, recipe, vendor])
+        self.assertEqual(calls, [GUEST, recipe, vendor, xorg])
+        module_recipe = foreign.tomllib.loads(xorg.read_text())
+        self.assertEqual(module_recipe["sources"], ["xorg_server"])
+        self.assertEqual(set(module_recipe["outputs"]), set(modules))
         self.assertEqual(set(foreign.tomllib.loads(vendor.read_text())["outputs"]), set(checksums))
         manifest = json.loads((self.output / "manifest.json").read_text())
         self.assertEqual(manifest["zink_sha256"], checksums)
+        self.assertEqual(manifest["dri3_driver_sha256"], hashlib.sha256(binary).hexdigest())
         self.assertEqual(manifest["surf_webgl_sha256"], hashlib.sha256(binary).hexdigest())
         self.assertEqual(manifest["surf_gst_sha256"], hashlib.sha256(binary).hexdigest())
         pins = foreign.tomllib.loads(foreign.REGISTRY.read_text())

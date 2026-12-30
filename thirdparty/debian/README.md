@@ -579,8 +579,9 @@ driver with software rendering and private evdev devices. It does
 not depend on PCI discovery, logind, udev, glamor or GPU render nodes.
 The complete disk loads GLX even on a display-only device. Without a
 render node, `/init` clears Venus, Zink and Kopper overrides and uses
-Debian's packaged modesetting driver. Only a session with a render node
-can select the optional DRI3 module. The basic image keeps GLX disabled.
+Debian's packaged modesetting driver. On a `--with-browsers` disk, a
+session with a render node uses the private DRI3 module. The basic
+image keeps GLX disabled.
 Both configurations disable Xfwm compositing. Honoka supplies absolute
 pointer positions in framebuffer pixels and handles acceleration.
 The desktop bundle sets `NANAMI_WINDOW_CURSOR=1` at launch. Alter sends
@@ -848,6 +849,17 @@ sides of the triangle diagonal. The GPU desktop sets
 for the shipped Xorg modesetting configuration without explicit modifiers.
 Both ordinary profiles and the GPU console keep their previous environment.
 
+The `--with-browsers` disk builds the private Xorg 21.1.16 modesetting
+driver using [xorg.toml](xorg.toml). The browser profile can present a
+coherent Venus transfer buffer to Xorg as a DRI3 pixmap. For an uncovered
+full-screen window on a single unrotated output, Present can switch
+the virtual KMS framebuffer directly to this pixmap. This saves the
+copy into Xorg's screen buffer. Alter still copies the committed pixels
+to Honoka. Smaller windows use Xorg's Present copy path.
+Use `NANAMI_X11_DRI3=false chromium` with a fresh process to compare
+the shared upload path. See [DRI3 and Present](../../tests/graphics/README.md#dri3-and-present)
+for the flip and cleanup check.
+
 On a local MIT-SHM 1.2 connection, the private Venus ICD can share the
 linear 32-bit transfer buffer for each swapchain image with Xorg. This
 requires a supervised renderer with exportable DMA-BUFs and cache-coherent
@@ -862,7 +874,7 @@ System V segment or send the image over the X socket. A rejected shared
 upload retries the current frame on the socket. Use `NANAMI_X11_DMA_BUF=0`
 to test staging and `MESA_VK_WSI_DEBUG=noshm` for the
 [socket control](../../tests/graphics/README.md#comparing-zink-window-systems).
-All three paths render with Vulkan. Video decoding is a separate operation.
+All these paths render with Vulkan. Video decoding is a separate operation.
 
 When the imported graphics archive contains Debian's `libgallium-25.0.7-*.so`,
 the builder installs `/usr/share/drirc.d/98-nanami-zink.conf`. Mesa 25.0.7

@@ -14,6 +14,7 @@
 #include <unistd.h>
 #include <drm_fourcc.h>
 #include <xf86drm.h>
+#include <xf86drmMode.h>
 #include "xf86.h"
 #include "dri3.h"
 #include "misyncshm.h"
@@ -28,6 +29,10 @@ struct mapping {
     int fd;
     void *pixels;
     size_t bytes;
+    CARD16 width, height;
+    int pitch;
+    int card;
+    uint32_t fb;
 };
 
 static DevPrivateKeyRec screen_key, pixmap_key;
@@ -49,6 +54,8 @@ static int open_node(ScreenPtr screen, RRProviderPtr provider, int *fd)
 static void release_mapping(struct mapping *map)
 {
     struct dma_buf_sync sync = {.flags = DMA_BUF_SYNC_RW | DMA_BUF_SYNC_END};
+    if (map->fb)
+        drmModeRmFB(map->card, map->fb);
     munmap(map->pixels, map->bytes);
     ioctl(map->fd, DMA_BUF_IOCTL_SYNC, &sync);
     close(map->fd);
@@ -114,8 +121,46 @@ static PixmapPtr import_pixmap(ScreenPtr screen, CARD8 count, const int *fds,
         return NULL;
     }
     struct mapping *backing = dixLookupPrivate(&pixmap->devPrivates, &pixmap_key);
+    map.width = width;
+    map.height = height;
+    map.pitch = strides[0];
     *backing = map;
     return pixmap;
+}
+
+/* KMS retains the buffer while the FB exists. Release each temporary GEM
+ * handle immediately and drop the FB with the last pixmap reference. */
+uint32_t nanami_dri3_framebuffer(PixmapPtr, int, uint32_t, uint32_t);
+
+uint32_t nanami_dri3_framebuffer(PixmapPtr pixmap, int card,
+                                 uint32_t front, uint32_t cursor)
+{
+    if (!dixPrivateKeyRegistered(&pixmap_key))
+        return 0;
+    struct mapping *map = dixLookupPrivate(&pixmap->devPrivates, &pixmap_key);
+    if (!map->pixels || map->pixels != pixmap->devPrivate.ptr ||
+        pixmap->drawable.width != map->width || pixmap->drawable.height != map->height ||
+        pixmap->devKind != map->pitch)
+        return 0;
+    if (map->fb)
+        return map->card == card ? map->fb : 0;
+
+    uint32_t handles[4] = {0}, pitches[4] = {map->pitch}, offsets[4] = {0};
+    if (drmPrimeFDToHandle(card, map->fd, &handles[0]) != 0)
+        return 0;
+    /* PRIME can return an existing handle. Never close a DDX-owned BO. */
+    if (handles[0] == front || handles[0] == cursor)
+        return 0;
+
+    uint32_t fb = 0;
+    int ret = drmModeAddFB2(card, map->width, map->height, DRM_FORMAT_XRGB8888,
+                            handles, pitches, offsets, &fb, 0);
+    drmCloseBufferHandle(card, handles[0]);
+    if (ret != 0)
+        return 0;
+    map->card = card;
+    map->fb = fb;
+    return fb;
 }
 
 static int export_pixmap(ScreenPtr screen, PixmapPtr pixmap, int *fds,

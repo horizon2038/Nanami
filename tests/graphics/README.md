@@ -500,15 +500,16 @@ does not exercise Weston's DRM backend or direct scanout.
 
 ## DRI3 and Present
 
-Build the optional Xorg modesetting driver from a matching 21.1.22
-source archive. The X server must export miSyncShmScreenInit.
+The Debian `--with-browsers` disk includes the Xorg modesetting
+driver. For a separate build, match the source to the installed Xorg
+server. The trixie image uses 21.1.16. The X server must export miSyncShmScreenInit.
 Use Meson, Ninja, patch and the X server build dependencies including
 xorgproto, libdrm, xtrans, pixman, libxkbfile, libxfont2, libpciaccess,
-libxshmfence and OpenSSL development files. For private build sysroots
+libxshmfence and Nettle development files. For private build sysroots
 install chrpath so staging can strip host paths from the DDX and Venus ICD.
 
 ```sh
-bash thirdparty/debian/xorg/build.sh xorg-server_21.1.22.orig.tar.gz out/xorg-ddx
+bash thirdparty/debian/xorg/build.sh xorg-server_21.1.16.orig.tar.gz out/xorg-ddx
 bash tests/graphics/stage-dri3.sh out/lvp-root out/xorg-ddx/build
 ```
 
@@ -533,10 +534,19 @@ and requires the server to signal it again for each frame. The timed loop
 reuses the same pixmap. It measures serialized X11 Present copy and
 event round trips, independent of Vulkan draw time and physical scanout.
 
+On the GPU desktop of a `--with-browsers` disk, run
+`vk-check venus-intel dri3-flip` as the desktop user with the screen
+unobstructed. It submits two full-screen flips and a forced copy per
+cycle. It checks the completion modes, matching idle events and the
+pixel in the restored screen buffer. The 34 cycles retire more than
+the 64 imported GEM handles allowed at once. This exercises the
+virtual KMS flip path. The physical display still belongs to Honoka.
+
 Only coherent, writable, single-plane linear XRGB8888 and ARGB8888
 imports and their re-export are supported. Other pixmaps stay with fb.
-No glamor, hardware flips, implicit device fencing or arbitrary DMA-BUF
-layout support is implied. The regular Xorg fixture keeps the distribution
+The DDX only flips full-screen 24-bit pixmaps on one active unrotated
+CRTC with a linear front buffer and no software cursor. The client
+finishes rendering before it sends Present. The regular Xorg fixture keeps the distribution
 driver for direct Lavapipe and the optional Venus CPU WSI build. With
 the module staged, test the stock Mesa Venus XCB swapchain using
 `--venus-drm --vulkan-x11`. The launcher selects the DRI3 module for

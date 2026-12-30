@@ -1,0 +1,154 @@
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -1126,6 +1126,7 @@
+
+    bool                                         has_dri3_modifiers;
+    bool                                         has_mit_shm;
++   bool                                         blit_pixmaps;
+    bool                                         has_async_may_tear;
+    bool                                         try_upload;
+    xcb_shm_seg_t                                upload_seg;
+@@ -1953,7 +1954,7 @@
+    x11_capture_trace(chain);
+
+    VkResult result;
+-   if (chain->base.wsi->sw && !chain->has_mit_shm)
++   if (chain->base.wsi->sw && !chain->has_mit_shm && !chain->blit_pixmaps)
+       result = x11_present_to_x11_sw(chain, image_index);
+    else
+ #ifdef HAVE_X11_DRM
+@@ -2508,6 +2509,106 @@
+    return VK_ERROR_INITIALIZATION_FAILED;
+ }
+
++#ifdef HAVE_X11_DRM
++/* Import coherent Venus blit buffers into the local X server. The queue
++ * waits for rendering before Present. The X idle fence protects reuse.
++ * Convert the whole chain before starting its threads, or leave it on
++ * the existing synchronous upload path. */
++static bool
++x11_blit_pixmap(struct x11_swapchain *chain, struct x11_image *image)
++{
++   const struct wsi_image_info *layout = &chain->base.image_info;
++   if (!image->base.cpu_map || image->base.row_pitches[0] != layout->linear_stride)
++      return false;
++
++   const VkMemoryGetFdInfoKHR info = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
++      .memory = image->base.blit.memory,
++      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++   };
++   int fd;
++   if (chain->base.wsi->get_cpu_blit_fd(chain->base.device, &info, &fd) != VK_SUCCESS)
++      return false;
++
++   xcb_connection_t *conn = chain->conn;
++   const xcb_pixmap_t pixmap = xcb_generate_id(conn);
++   xcb_void_cookie_t cookie = xcb_dri3_pixmap_from_buffer_checked(
++      conn, pixmap, chain->window, layout->linear_size,
++      chain->extent.width, chain->extent.height, layout->linear_stride,
++      chain->depth, 32, fd); /* libxcb takes the fd */
++   xcb_generic_error_t *error = xcb_request_check(conn, cookie);
++   if (error) {
++      free(error);
++      return false;
++   }
++
++   const xcb_xfixes_region_t region = xcb_generate_id(conn);
++   cookie = xcb_xfixes_create_region_checked(conn, region, 0, NULL);
++   error = xcb_request_check(conn, cookie);
++   if (error) {
++      free(error);
++      goto fail_pixmap;
++   }
++
++   fd = xshmfence_alloc_shm();
++   if (fd < 0)
++      goto fail_region;
++   struct xshmfence *fence = xshmfence_map_shm(fd);
++   if (!fence) {
++      close(fd);
++      goto fail_region;
++   }
++   const xcb_sync_fence_t sync = xcb_generate_id(conn);
++   cookie = xcb_dri3_fence_from_fd_checked(conn, pixmap, sync, false, fd);
++   error = xcb_request_check(conn, cookie);
++   if (error || xcb_connection_has_error(conn)) {
++      free(error);
++      xshmfence_unmap_shm(fence);
++      goto fail_region;
++   }
++   xshmfence_trigger(fence);
++   image->pixmap = pixmap;
++   image->update_region = region;
++   image->sync_fence = sync;
++   image->shm_fence = fence;
++   return true;
++
++fail_region:
++   xcb_xfixes_destroy_region(conn, region);
++fail_pixmap:
++   xcb_free_pixmap(conn, pixmap);
++   return false;
++}
++
++static bool
++x11_use_blit_pixmaps(struct x11_swapchain *chain, const struct wsi_x11_connection *conn)
++{
++   if (!chain->base.image_info.export_cpu_blit || !conn->has_dri3 ||
++       !conn->has_present || chain->base.image_info.linear_stride > UINT16_MAX ||
++       chain->base.image_count < 2 ||
++       !debug_get_bool_option("NANAMI_X11_DRI3", true))
++      return false;
++
++   for (uint32_t i = 0; i < chain->base.image_count; ++i) {
++      if (x11_blit_pixmap(chain, &chain->images[i]))
++         continue;
++      while (i) {
++         struct x11_image *image = &chain->images[--i];
++         xcb_sync_destroy_fence(chain->conn, image->sync_fence);
++         xshmfence_unmap_shm(image->shm_fence);
++         xcb_free_pixmap(chain->conn, image->pixmap);
++         xcb_xfixes_destroy_region(chain->conn, image->update_region);
++         image->shm_fence = NULL;
++         image->sync_fence = XCB_NONE;
++         image->pixmap = XCB_NONE;
++         image->update_region = XCB_NONE;
++      }
++      return false;
++   }
++   return true;
++}
++#endif
++
+ static void
+ x11_image_finish(struct x11_swapchain *chain,
+                  const VkAllocationCallbacks* pAllocator,
+@@ -2519,7 +2620,7 @@
+       close(image->blit_fd);
+    }
+    xcb_void_cookie_t cookie;
+-   if (!chain->base.wsi->sw || chain->has_mit_shm) {
++   if (!chain->base.wsi->sw || chain->has_mit_shm || chain->blit_pixmaps) {
+ #ifdef HAVE_X11_DRM
+       cookie = xcb_sync_destroy_fence(chain->conn, image->sync_fence);
+       xcb_discard_reply(chain->conn, cookie.sequence);
+@@ -3000,6 +3101,7 @@
+    chain->status = VK_SUCCESS;
+    chain->has_dri3_modifiers = wsi_conn->has_dri3_modifiers;
+    chain->has_mit_shm = wsi_conn->has_mit_shm;
++   chain->blit_pixmaps = false;
+    chain->try_upload = wsi_conn->can_upload_shm && x11_can_upload(chain);
+    chain->base.image_info.export_cpu_blit = x11_can_share_blit(chain);
+    chain->has_async_may_tear = present_caps & XCB_PRESENT_CAPABILITY_ASYNC_MAY_TEAR;
+@@ -3076,6 +3178,10 @@
+          goto fail_init_images;
+    }
+
++#ifdef HAVE_X11_DRM
++   chain->blit_pixmaps = x11_use_blit_pixmaps(chain, wsi_conn);
++#endif
++
+    /* The queues have a length of base.image_count + 1 because we will
+     * occasionally use UINT32_MAX to signal the other thread that an error
+     * has occurred and we don't want an overflow.

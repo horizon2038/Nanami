@@ -235,10 +235,9 @@ def configuration(desktop=False, graphics=False, private_icd=False, user=False):
             "MESA_LOADER_DRIVER_OVERRIDE=zink", "GALLIUM_DRIVER=zink",
         ]
         if desktop:
-            # The bundled modesetting DDX uses AccelMethod none. It has
-            # no DRI3 modifier negotiation. Load Kopper's X11 Vulkan WSI
-            # for both EGL and GLX. The complete desktop also ships the
-            # software GLX provider for systems without a render node.
+            # Load Kopper's X11 Vulkan WSI for EGL and GLX. The DRI3
+            # module imports linear images. Keep working with the stock
+            # modesetting driver when no render node is available.
             config["process"]["env"] += ["LIBGL_KOPPER_DRI2=true", "NANAMI_XORG_GLX=1"]
     return config
 
@@ -419,6 +418,30 @@ def install_zink(entries, root, binaries, profile_paths):
     launcher.write_bytes(b'#!/bin/sh\n' + vendor + upload + b'exec /usr/lib/nanami/surf/libexec/surf "$@"\n')
     launcher.chmod(0o755)
     profile_paths.add(launcher.relative_to(root).as_posix())
+
+
+def install_xorg(entries, root, binaries, profile_paths):
+    config = "etc/X11/xorg-nanami-dri3.conf"
+    paths = (DRI3_DRIVER, config, "usr/lib/nanami/dri3/COPYING")
+    for name in paths:
+        if name in entries:
+            raise ValueError(f"private Xorg driver conflicts with packaged /{name}")
+    if (binaries / DRI3_DRIVER).is_file():
+        # The disk recipe already staged the module and checked its dynamic
+        # paths in Debian. The host can be macOS without Linux ELF tools.
+        check_amd64(binaries / DRI3_DRIVER)
+        for name in paths:
+            target = root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(binaries / name, target)
+            target.chmod(0o644)
+            profile_paths.add(name)
+    else:
+        # --xorg-build accepts the uninstalled Meson tree on Linux.
+        check_amd64(binaries / "build/hw/xfree86/drivers/modesetting/modesetting_drv.so")
+        subprocess.run(["bash", str(HERE / "xorg/stage-dri3.sh"), str(root),
+                        str(binaries / "build")], check=True)
+        profile_paths.update((DRI3_DRIVER, config))
 
 
 def install_surf(root, binaries, profile_paths, executable):
@@ -620,11 +643,7 @@ def assemble(archive, output, shared_linux=None, graphics=False, venus_build=Non
                 if zink_build is not None:
                     install_zink(entries, root, zink_build, profile_paths)
             if xorg_build is not None:
-                # Resolve the module against the guest's libraries at runtime.
-                check_amd64(xorg_build / "build/hw/xfree86/drivers/modesetting/modesetting_drv.so")
-                subprocess.run(["bash", str(HERE / "xorg/stage-dri3.sh"), str(root),
-                                str(xorg_build / "build")], check=True)
-                profile_paths.update((DRI3_DRIVER, "etc/X11/xorg-nanami-dri3.conf"))
+                install_xorg(entries, root, xorg_build, profile_paths)
             if graphics_checks:
                 install_graphics_checks(root, check_binaries)
                 profile_paths.update(("usr/local/bin/vk-check", "usr/local/bin/gl-check",
@@ -824,12 +843,12 @@ def build_environment(args):
     return system
 
 
-def package(args, directory, graphics_dir=None, surf_dir=None, zink_dir=None):
+def package(args, directory, graphics_dir=None, surf_dir=None, zink_dir=None, xorg_dir=None):
     shared = args.shared_linux_dir
     if args.no_shared_linux or (shared and not shared.exists()):
         shared = None
     output = assemble(args.rootfs_tar, directory.absolute(), shared, args.with_graphics, graphics_dir or args.venus_build,
-                      args.with_graphics_checks or (args.with_tests and args.with_graphics), args.xorg_build,
+                      args.with_graphics_checks or (args.with_tests and args.with_graphics), xorg_dir or args.xorg_build,
                       graphics_dir, auto_graphics=args.action == "disk", user_profiles=args.action == "disk",
                       browsers=args.with_browsers, audio=args.with_audio, surf_build=surf_dir,
                       zink_build=zink_dir)
@@ -896,11 +915,12 @@ def main(argv=None):
     graphics_dir = prepare("graphics.toml")
     surf_dir = prepare("surf.toml") if args.with_browsers else None
     zink_dir = prepare("zink.toml") if args.with_browsers else None
+    xorg_dir = prepare("xorg.toml") if args.with_browsers else None
     # Only publish a complete disk. The overlay and the second copy of the
     # root filesystem can be discarded as soon as xtask finishes.
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".debian-", dir=args.output.parent) as tmp:
-        work = package(args, Path(tmp) / "work", graphics_dir, surf_dir, zink_dir)
+        work = package(args, Path(tmp) / "work", graphics_dir, surf_dir, zink_dir, xorg_dir)
         result = Path(tmp) / "result"
         result.mkdir()
         disk = result / "nanami-debian.img"

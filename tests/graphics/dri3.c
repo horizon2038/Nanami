@@ -262,3 +262,129 @@ void present_dri3(const uint32_t *pixels, uint32_t side) {
     printf("Present copy complete+idle mean-ns=%" PRIu64 "\n", (now_ns() - start) / 64);
     close_dri3(t);
 }
+
+// Fullscreen on a single unrotated output with the Nanami DRI3 module.
+// Check both page flips and the return to the ordinary screen pixmap.
+struct flip_image {
+    xcb_pixmap_t pixmap;
+    xcb_sync_fence_t fence;
+    struct xshmfence *idle;
+};
+
+static struct flip_image flip_image(xcb_connection_t *c, xcb_window_t window,
+                                    uint16_t width, uint16_t height, int card,
+                                    uint32_t color) {
+    struct drm_mode_create_dumb bo = {.width = width, .height = height, .bpp = 32};
+    CHECK(!ioctl(card, DRM_IOCTL_MODE_CREATE_DUMB, &bo));
+    CHECK(bo.pitch >= width * 4u && bo.pitch <= UINT16_MAX && bo.size <= UINT32_MAX);
+    struct drm_prime_handle prime = {.handle = bo.handle, .flags = DRM_CLOEXEC | DRM_RDWR};
+    CHECK(!ioctl(card, DRM_IOCTL_PRIME_HANDLE_TO_FD, &prime));
+    struct drm_mode_destroy_dumb destroy = {.handle = bo.handle};
+    CHECK(!ioctl(card, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy));
+    uint32_t *pixels = mmap(NULL, bo.size, PROT_READ | PROT_WRITE, MAP_SHARED, prime.fd, 0);
+    CHECK(pixels != MAP_FAILED);
+    struct dma_buf_sync sync = {.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE};
+    CHECK(!ioctl(prime.fd, DMA_BUF_IOCTL_SYNC, &sync));
+    for (size_t i = 0; i < bo.size / 4; i++)
+        pixels[i] = color;
+    sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
+    CHECK(!ioctl(prime.fd, DMA_BUF_IOCTL_SYNC, &sync));
+    CHECK(!munmap(pixels, bo.size));
+
+    struct flip_image image = {.pixmap = xcb_generate_id(c), .fence = xcb_generate_id(c)};
+    check_x(c, xcb_dri3_pixmap_from_buffer_checked(c, image.pixmap, window, bo.size,
+                                                  width, height, bo.pitch, 24, 32, prime.fd));
+    int fd = xshmfence_alloc_shm();
+    CHECK(fd >= 0);
+    image.idle = xshmfence_map_shm(fd);
+    CHECK(image.idle);
+    check_x(c, xcb_dri3_fence_from_fd_checked(c, image.pixmap, image.fence, 0, fd));
+    return image;
+}
+
+static xcb_ge_generic_event_t *next_present(xcb_connection_t *c, uint8_t opcode) {
+    xcb_generic_event_t *msg;
+    while (!(msg = xcb_poll_for_event(c))) {
+        struct pollfd fd = {.fd = xcb_get_file_descriptor(c), .events = POLLIN};
+        CHECK(!xcb_connection_has_error(c) && poll(&fd, 1, 5000) == 1 && (fd.revents & POLLIN));
+    }
+    xcb_ge_generic_event_t *ge = (void *)msg;
+    CHECK(msg->response_type == XCB_GE_GENERIC && ge->extension == opcode);
+    return ge;
+}
+
+void present_dri3_flips(void) {
+    xcb_connection_t *c = xcb_connect(NULL, NULL);
+    CHECK(c && !xcb_connection_has_error(c));
+    xcb_screen_t *s = xcb_setup_roots_iterator(xcb_get_setup(c)).data;
+    CHECK(s && s->root_depth == 24);
+    uint16_t width = s->width_in_pixels, height = s->height_in_pixels;
+    xcb_window_t window = xcb_generate_id(c);
+    uint32_t override = 1;
+    check_x(c, xcb_create_window_checked(c, 24, window, s->root, 0, 0, width, height, 0,
+        XCB_WINDOW_CLASS_INPUT_OUTPUT, s->root_visual, XCB_CW_OVERRIDE_REDIRECT, &override));
+    check_x(c, xcb_map_window_checked(c, window));
+    check_node(c, window);
+    const xcb_query_extension_reply_t *ext = xcb_get_extension_data(c, &xcb_present_id);
+    CHECK(ext && ext->present);
+    uint32_t event = xcb_generate_id(c);
+    check_x(c, xcb_present_select_input_checked(c, event, window,
+        XCB_PRESENT_EVENT_MASK_COMPLETE_NOTIFY | XCB_PRESENT_EVENT_MASK_IDLE_NOTIFY));
+    int card = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    CHECK(card >= 0);
+    // Retire more than the KMS limit of 64 imported handles over these cycles.
+    for (uint32_t cycle = 0; cycle < 34; cycle++) {
+        struct flip_image images[3];
+        const uint32_t color = 0x201040 + cycle;
+        const uint32_t first = 1 + cycle * 3;
+        uint32_t idle = 0;
+        for (unsigned i = 0; i < 3; i++) {
+            images[i] = flip_image(c, window, width, height, card, color + (i << 20));
+            uint32_t options = i == 2 ? XCB_PRESENT_OPTION_COPY : 0;
+            check_x(c, xcb_present_pixmap_checked(c, window, images[i].pixmap, first + i,
+                0, 0, 0, 0, 0, 0, images[i].fence, options, 0, 0, 0, 0, NULL));
+            unsigned complete = 0;
+            const uint32_t released = i == 2 ? 7 : i;
+            while (!complete || idle != released) {
+                xcb_ge_generic_event_t *ge = next_present(c, ext->major_opcode);
+                if (ge->event_type == XCB_PRESENT_COMPLETE_NOTIFY) {
+                    xcb_present_complete_notify_event_t *e = (void *)ge;
+                    CHECK(e->event == event && e->window == window && e->serial == first + i);
+                    CHECK(!complete && e->kind == XCB_PRESENT_COMPLETE_KIND_PIXMAP);
+                    CHECK(e->mode == (options ? XCB_PRESENT_COMPLETE_MODE_COPY
+                                               : XCB_PRESENT_COMPLETE_MODE_FLIP));
+                    complete = 1;
+                } else {
+                    CHECK(ge->event_type == XCB_PRESENT_IDLE_NOTIFY);
+                    xcb_present_idle_notify_event_t *e = (void *)ge;
+                    unsigned id = e->serial - first;
+                    CHECK(e->event == event && e->window == window && id <= i);
+                    CHECK(e->pixmap == images[id].pixmap && e->idle_fence == images[id].fence);
+                    CHECK((released & (1u << id)) && !(idle & (1u << id)));
+                    idle |= 1u << id;
+                }
+                free(ge);
+            }
+            if (!options)
+                CHECK(!xshmfence_query(images[i].idle));
+        }
+        // The ordinary screen must contain the third image after unflip.
+        xcb_get_image_reply_t *reply = xcb_get_image_reply(c, xcb_get_image(
+            c, XCB_IMAGE_FORMAT_Z_PIXMAP, window, width / 2, height / 2, 1, 1, 0xffffff), NULL);
+        CHECK(reply && xcb_get_image_data_length(reply) == 4);
+        uint32_t pixel;
+        memcpy(&pixel, xcb_get_image_data(reply), sizeof(pixel));
+        CHECK((pixel & 0xffffff) == color + (2 << 20));
+        free(reply);
+        for (unsigned i = 0; i < 3; i++) {
+            CHECK(xshmfence_query(images[i].idle));
+            check_x(c, xcb_sync_destroy_fence_checked(c, images[i].fence));
+            xshmfence_unmap_shm(images[i].idle);
+            check_x(c, xcb_free_pixmap_checked(c, images[i].pixmap));
+        }
+    }
+    CHECK(!close(card));
+    check_x(c, xcb_destroy_window_checked(c, window));
+    xcb_disconnect(c);
+    puts("PASS DRI3 fullscreen 68 flips, 34 copy returns and 102 idle fences");
+}

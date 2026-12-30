@@ -309,6 +309,17 @@ python3 tests/alter-linux/qemu-smoke.py --image out/lvp.img --accel kvm \
   --smp 4 --gpu virtio --venus-drm --venus-cpu-wsi --vulkan-swapchain
 ```
 
+The browser disk adds [X11 Present support](../nanami/servers/apps/alter/shared/mesa/mesa-26.0.3-x11-present.patch)
+for coherent CPU blit buffers on local DRI3 connections. The ICD
+creates a pixmap, damage region and shared idle fence for each image
+before starting the queue threads. If any import fails, it releases
+the partial set and keeps the upload path for the entire swapchain.
+The X11 thread waits for the Vulkan transfer fence before presenting
+a pixmap. The X server signals when the pixmap can be reused. With
+the [private modesetting module](../tests/graphics/README.md#dri3-and-present)
+a full-screen presentation can skip the copy into Xorg's screen
+buffer. Set `NANAMI_X11_DRI3=false` to compare the upload path.
+
 The patch keeps the existing imported-semaphore path where available.
 On CPU devices without import, software WSI waits for rendering before
 presenting. After the guest consumes the temporary acquisition payload,

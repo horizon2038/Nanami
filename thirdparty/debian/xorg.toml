@@ -1,0 +1,24 @@
+# Build only the modesetting module. The guest runs Debian's Xorg binary.
+sources = ["xorg_server"]
+packages = [
+    "build-essential", "meson", "ninja-build", "pkg-config", "patch", "chrpath",
+    "x11proto-dev", "xtrans-dev", "x11-xkb-utils", "libxkbfile-dev",
+    "libpixman-1-dev", "libxfont-dev", "libxcb1-dev", "libxcvt-dev",
+    "libpciaccess-dev", "libdrm-dev", "libxshmfence-dev", "libxdmcp-dev",
+    "libxau-dev", "nettle-dev",
+]
+inputs = [
+    "thirdparty/debian/xorg/stage-dri3.sh", "thirdparty/debian/profile/etc/X11/xorg-nanami.conf",
+    "thirdparty/debian/xorg/build.sh", "thirdparty/debian/xorg/nanami-dri3.c",
+    "thirdparty/debian/xorg/nanami-present.h", "thirdparty/debian/xorg/xserver-21.1.22.patch",
+]
+commands = [
+    ["bash", "thirdparty/debian/xorg/build.sh", "{xorg_server}", "{work}/server"],
+    ["install", "-Dm644", "thirdparty/debian/profile/etc/X11/xorg-nanami.conf", "{work}/stage/etc/X11/xorg-nanami.conf"],
+    ["bash", "thirdparty/debian/xorg/stage-dri3.sh", "{work}/stage", "{work}/server/build"],
+]
+
+[outputs]
+"usr/lib/nanami/dri3/drivers/modesetting_drv.so" = "stage/usr/lib/nanami/dri3/drivers/modesetting_drv.so"
+"etc/X11/xorg-nanami-dri3.conf" = "stage/etc/X11/xorg-nanami-dri3.conf"
+"usr/lib/nanami/dri3/COPYING" = "server/source/COPYING"

@@ -35,3 +35,7 @@ sha256 = "f4b9fc0be852fe5f65401d18ae6218e4aea3ff7a3c9f8d265939b9c4704915f7"
 [gst_base_debian]
 url = "https://deb.debian.org/debian/pool/main/g/gst-plugins-base1.0/gst-plugins-base1.0_1.26.2-1+deb13u3.debian.tar.xz"
 sha256 = "aa4c50792f894527988edacc3da92cee9cccf7c92fe83a520dbd35717748ddaf"
+
+[xorg_server]
+url = "https://deb.debian.org/debian/pool/main/x/xorg-server/xorg-server_21.1.16.orig.tar.gz"
+sha256 = "59fa52b63f6f8747ee2c4716decb29ced249c4c574e2a18c96b7d3b1420f7fd9"

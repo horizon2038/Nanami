@@ -28,3 +28,27 @@
      'pageflip.c',
      'present.c',
      'vblank.c',
+--- a/hw/xfree86/drivers/modesetting/present.c
++++ b/hw/xfree86/drivers/modesetting/present.c
+@@ -437,6 +437,8 @@
+     present_event_notify(event_id, 0, 0);
+     ms->drmmode.present_flipping = FALSE;
+ }
++#else
++#include "nanami-present.h"
+ #endif
+
+ static present_screen_info_rec ms_present_screen_info = {
+@@ -449,12 +451,10 @@
+     .flush = ms_present_flush,
+
+     .capabilities = PresentCapabilityNone,
+-#ifdef GLAMOR_HAS_GBM
+     .check_flip = NULL,
+     .check_flip2 = ms_present_check_flip,
+     .flip = ms_present_flip,
+     .unflip = ms_present_unflip,
+-#endif
+ };
+
+ Bool

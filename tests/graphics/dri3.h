@@ -12,3 +12,4 @@ void end_read_dri3(struct dri3_target *target);
 void show_dri3(struct dri3_target *target);
 void close_dri3(struct dri3_target *target);
 void present_dri3(const uint32_t *pixels, uint32_t side);
+void present_dri3_flips(void);

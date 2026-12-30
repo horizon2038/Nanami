@@ -148,6 +148,7 @@ fn layout(request: Word) -> Result<(Word, Word, Word), i32> {
         0x1e | 0x1f => (0, 0),
         0x2d | 0x2e => (12, 3),
         0x3b | 0x3c => (24, 3),
+        0x60 => (24, 2), // DRM_IOCTL_NANAMI_PRESENT_COUNTERS
         0xa0 => (64, 3),
         0xa1 | 0xa2 => (104, 3),
         0xa3 => (28, 3),
@@ -294,6 +295,13 @@ pub(super) fn ioctl(
         0x3b | 0x3c => return sequence::ioctl(runtime, pid, id, number, argument, &mut data[..bytes]),
         0x2d => return prime::export(runtime, pid, id, argument, &mut data[..bytes], cloexec),
         0x2e => return prime::import(runtime, pid, id, argument, &mut data[..bytes]),
+        0x60 => {
+            let session = device(runtime, id)?.session;
+            let counters = drm_surface::counters(runtime, session)?;
+            for (index, counter) in counters.into_iter().enumerate() {
+                put64(&mut data, index * 8, counter);
+            }
+        }
         0xa0 => {
             let framebuffers: Vec<_> = device(runtime, id)?.framebuffers.keys().copied().collect();
             array(

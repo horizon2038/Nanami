@@ -15,6 +15,52 @@ spec.loader.exec_module(youtube)
 
 
 class YouTube(unittest.TestCase):
+    def test_display_sampling_checks_driver_and_keeps_one_descriptor(self):
+        import ctypes
+        driver = b"nanami"
+
+        def ioctl(card, request, data):
+            self.assertIs(card, device.return_value)
+            if request == 0xc0406400:
+                self.assertEqual(len(data), 8)
+                self.assertGreaterEqual(data[2], len(driver))
+                ctypes.memmove(data[3], driver, len(driver))
+                data[2] = len(driver)
+            else:
+                self.assertEqual(request, 0x80186460)
+                self.assertEqual(len(data), 3)
+                data[0] = 305
+
+        with mock.patch("builtins.open") as device, \
+                mock.patch.object(youtube.fcntl, "ioctl", side_effect=ioctl) as query:
+            device.return_value.__enter__.return_value = device.return_value
+            with youtube.display_card() as card:
+                self.assertEqual(youtube.display_sample(card)[1:], (305, 0, 0))
+            driver = b"nanami-other"
+            with youtube.display_card() as card:
+                self.assertIsNone(youtube.display_sample(card))
+            self.assertEqual(query.call_count, 3)
+            query.side_effect = OSError()
+            self.assertIsNone(youtube.display_sample(device.return_value))
+            with self.assertRaisesRegex(OSError, "player"), youtube.display_card() as card:
+                self.assertIsNone(card)
+                raise OSError("player")
+
+    def test_display_deltas_require_one_profile_and_forward_counters(self):
+        sample = youtube.display_counts
+        start = (100, 10, 4 << 32 | 0xfffffffe, 0xfffffffe << 32 | 0xffffffff)
+        end = (100000100, 17, 4 << 32 | 4, 2 << 32 | 4)
+        local = dict(windowMs=100, kmsCommits=7)
+        self.assertEqual(sample(start, end), dict(local, pipeRefreshes=6, latched=5, consecutive=4))
+        for pipe, latch in ((5 << 32 | 4, 0), (0, 0), (start[2] - 1, 0),
+                            (end[2], 11), (end[2], 8 << 32 | 4)):
+            self.assertEqual(sample(start, (*end[:2], pipe, latch)), local)
+        self.assertEqual(sample((100, 10, 0, 0), (*end[:2], 0, 0)), local)
+        self.assertIsNone(sample(None, end))
+        self.assertIsNone(sample(start, None))
+        self.assertIsNone(sample(start, start))
+        self.assertIsNone(sample(start, (end[0], 9, *end[2:])))
+
     def test_replay_includes_waiting_time_and_uses_drop_counters(self):
         sample = dict(duration=30.021, seconds=32, total=1800, dropped=104, callbacks=1200)
         self.assertEqual(youtube.measure(sample), 53)

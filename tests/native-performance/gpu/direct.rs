@@ -236,6 +236,51 @@ fn plane(display: &mut hardware::Scanout, id: Word, color: u8) -> Buffer {
 }
 
 #[test]
+fn profile_samples_bind_observed_latches_to_a_live_pipe_and_one_run() {
+    reset();
+    let mut display = scanout();
+    display.mode.refresh_millihz = 60_000;
+    display.render_service = true;
+    let a = plane(&mut display, 101, 1);
+    let b = plane(&mut display, 102, 2);
+    let sample = DISPLAY_PROFILE_FLIP_SAMPLE;
+    assert!(display.profile_request(sample).is_err());
+    display.profile_request(DISPLAY_PROFILE_START).unwrap();
+    let run = display.profile_request(sample).unwrap().0 >> 32;
+    assert_ne!(run, 0);
+    let mut latch = |buffer, frame| {
+        display.queue_scanout_us(buffer, &[]).unwrap();
+        MODEL.with_borrow_mut(|m| {
+            m.mmio[FRAME / 4] = frame;
+            m.mmio[LIVE / 4] = m.mmio[SURFACE / 4];
+        });
+        display.wait_scanout(buffer).unwrap();
+        display.profile_request(sample).unwrap()
+    };
+    assert_eq!(latch(a, u32::MAX), (run << 32 | u32::MAX as Word, 1));
+    assert_eq!(latch(b, 0), (run << 32, 1 << 32 | 2));
+    assert_eq!(latch(a, 3), (run << 32 | 3, 1 << 32 | 3));
+    assert_eq!(latch(b, 3), (run << 32 | 3, 1 << 32 | 3));
+    // A static front still consumes refreshes. A backwards counter
+    // or another profiling run invalidates a previously collected pair.
+    MODEL.with_borrow_mut(|m| m.mmio[FRAME / 4] = 7);
+    assert_eq!(display.profile_request(sample), Ok((run << 32 | 7, 1 << 32 | 3)));
+    display.queue_scanout_us(a, &[]).unwrap();
+    MODEL.with_borrow_mut(|m| {
+        m.mmio[FRAME / 4] = 1;
+        m.mmio[LIVE / 4] = m.mmio[SURFACE / 4];
+    });
+    display.wait_scanout(a).unwrap();
+    let next = display.profile_request(sample).unwrap().0 >> 32;
+    assert_ne!(next, run);
+    display.profile_request(DISPLAY_PROFILE_STOP).unwrap();
+    assert!(display.profile_request(sample).is_err());
+    display.profile_request(DISPLAY_PROFILE_START).unwrap();
+    assert_ne!(display.profile_request(sample).unwrap().0 >> 32, next);
+    assert_eq!(display.profile_request(sample).unwrap().1, 0);
+}
+
+#[test]
 fn flip_intervals_count_latches_across_wrap_and_freeze_after_stop() {
     reset();
     let mut display = scanout();

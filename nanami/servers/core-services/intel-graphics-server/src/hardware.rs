@@ -379,6 +379,9 @@ impl Scanout {
     }
 
     pub fn profile_request(&mut self, operation: Word) -> Result<(Word, Word), RequestError> {
+        if operation == nanami_client::gfx::DISPLAY_PROFILE_FLIP_SAMPLE {
+            return self.profile.sample(self.vblank_counter()?);
+        }
         self.profile.request(self.timer, operation)
     }
 

@@ -1,7 +1,9 @@
 #!/usr/bin/python3 -IS
 """Measure a visible 1080p60 YouTube replay in an isolated Debian Chromium."""
 import argparse
+import array
 import contextlib
+import fcntl
 import json
 import os
 import select
@@ -313,6 +315,55 @@ def measure(report):
     return round((report["total"] - report["dropped"]) / report["seconds"], 2)
 
 
+@contextlib.contextmanager
+def display_card():
+    # 0x60 is driver-specific. Only send it to an identified Nanami KMS
+    # device. Keep the same file across both samples. Never request master.
+    with contextlib.ExitStack() as stack:
+        card = None
+        try:
+            candidate = stack.enter_context(open("/dev/dri/card0", "rb", buffering=0))
+            name = array.array("B", bytes(16))
+            version = array.array("Q", [0] * 8)
+            version[2], version[3] = len(name), name.buffer_info()[0]
+            fcntl.ioctl(candidate, 0xc0406400, version)  # DRM_IOCTL_VERSION, LP64
+            if name[:version[2]].tobytes() == b"nanami":
+                card = candidate
+        except OSError:
+            pass
+        yield card
+
+
+def display_sample(card):
+    if card is None:
+        return None
+    data = array.array("Q", [0] * 3)
+    try:
+        fcntl.ioctl(card, 0x80186460, data)  # DRM_IOCTL_NANAMI_PRESENT_COUNTERS
+    except OSError:
+        return None
+    return (time.monotonic_ns(), *data)
+
+
+def display_counts(start, end):
+    if not start or not end:
+        return None
+    t0, kms0, pipe0, flips0 = start
+    t1, kms1, pipe1, flips1 = end
+    if t1 <= t0 or kms1 < kms0:
+        return None
+    result = dict(windowMs=round((t1 - t0) / 1e6, 1), kmsCommits=kms1 - kms0)
+    # Counters cover the whole physical display while the native profile
+    # is active. A restart or modeset invalidates only the pipe sample.
+    if pipe0 >> 32 and pipe0 >> 32 == pipe1 >> 32:
+        refreshes = (pipe1 - pipe0) & 0xffffffff
+        latches = (flips1 - flips0) & 0xffffffff
+        adjacent = ((flips1 >> 32) - (flips0 >> 32)) & 0xffffffff
+        if 0 < refreshes < 2**31 and adjacent <= latches <= refreshes + 1:
+            result.update(pipeRefreshes=refreshes, latched=latches, consecutive=adjacent)
+    return result
+
+
 def run_browser(profile, launch, replays):
     start = time.monotonic()
     with chromium(profile, launch) as browser:
@@ -345,8 +396,13 @@ def run_browser(profile, launch, replays):
         else:
             raise RuntimeError(f"no full HD replay available ({last})")
         for i in range(replays):
-            report = browser.evaluate(REPLAY, timeout=120)
+            with display_card() as card:
+                start_sample = display_sample(card)
+                report = browser.evaluate(REPLAY, timeout=120)
+                counts = display_counts(start_sample, display_sample(card))
             report["nonDroppedFps"] = measure(report)
+            if counts is not None:
+                report["display"] = counts
             del report["error"]
             report["seconds"] = round(report["seconds"], 3)
             report["launch"] = launch

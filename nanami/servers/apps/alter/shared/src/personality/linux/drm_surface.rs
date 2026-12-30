@@ -59,6 +59,19 @@ impl Surfaces {
     }
 }
 
+/// Read this session's successful KMS publications without acquiring
+/// a writable image. The optional pipe sample covers the whole display
+/// and requires an active profile started outside the guest.
+pub(super) fn counters(runtime: &Runtime, id: Word) -> Result<[Word; 3], i32> {
+    let images = &runtime.drm_images;
+    let surface = images.windows.get(&id).ok_or(ENODEV)?;
+    let port = images.display.filter(|&port| port != 0).ok_or(ENODEV)?;
+    use nanami_client::gfx::{display_service_profile, DISPLAY_PROFILE_FLIP_SAMPLE};
+    let (frame, latches) = display_service_profile(port, DISPLAY_PROFILE_FLIP_SAMPLE)
+        .unwrap_or_default();
+    Ok([surface.stream.commits(), frame, latches])
+}
+
 pub(super) fn ensure(
     runtime: &mut Runtime,
     id: Word,

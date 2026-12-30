@@ -358,6 +358,14 @@ nanami-youtube-check --launches 3 --replays 1
   の間で求めた毎秒の要求数。`unobserved` はコールバックを受け取れなかった
   途中の要求数。`gapsOver50Ms` は連続した要求を両方観測できた場合に限り、
   50 ms を超えた間隔を数える。実際に画面に出た枚数は別途確認する。
+- `display.kmsCommits` は Xorg などが Honoka に渡した画像の数。
+  `display.windowMs` は再生コマンドの送受信を含む計測時間。
+  対応する Intel ドライバーでプロファイルが有効なら、同じ区間の画面更新回数
+  `pipeRefreshes`、表示面の切り替えを確認した回数 `latched`、そのうち
+  直前の切り替えから 1 更新後だった回数 `consecutive` も表示する。
+  画面全体が対象なので、動画以外の描画も含む。同じ画像が続く間も
+  `pipeRefreshes` は増える。計測中にモード変更やプロファイルの再開始が
+  あれば、該当する回の画面全体の値は省略する。
 - 起動ごとに結果が大きく変わる場合は `clocksource` も比較する。
   `tsc`、`hpet`、`timer-server` で時刻の取得経路が変わる。
 

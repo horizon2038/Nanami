@@ -154,6 +154,10 @@ fn notify_graphics_session(_: Session) -> Result<(), i32> {
 }
 mod drm_surface {
     use super::*;
+    pub(super) fn counters(_: &Runtime, id: Word) -> Result<[Word; 3], i32> {
+        assert_eq!(id, 1);
+        Ok([987, 3 << 32 | 1000, 800 << 32 | 822])
+    }
     pub(super) fn ensure(runtime: &mut Runtime, id: Word, _: impl Iterator<Item=[Word; 4]>) -> Result<Word, i32> {
         ensure_framebuffer_mapping(runtime, 1, id, 3)
     }
@@ -356,7 +360,7 @@ fn ioctl(
 ) -> Result<Word, i32> {
     let direction = match number {
         0x09 | 0x0d => 1,
-        0x02 => 2,
+        0x02 | 0x60 => 2,
         0x1e | 0x1f => 0,
         _ => 3,
     };
@@ -388,6 +392,23 @@ fn open(runtime: &mut Runtime) -> LinuxFile {
     runtime.files[fd]
 }
 #[test]
+fn presentation_sample_is_read_only_and_does_not_take_master() {
+    let mut r = runtime();
+    let master = open(&mut r);
+    let client = open(&mut r);
+    let mut data = [0; 24];
+    assert_eq!(ioctl(&mut r, client, 0x60, &mut data), Ok(0));
+    assert_eq!(get(&data, 0), 987);
+    assert_eq!((get(&data, 8), get(&data, 12)), (1000, 3));
+    assert_eq!((get(&data, 16), get(&data, 20)), (822, 800));
+    assert_eq!(ioctl(&mut r, client, 0x60, &mut data[..16]), Err(ENOTTY));
+    assert_eq!(drm::ioctl(&mut r, 1, client, 0xc018_6460, 0, 0), Err(ENOTTY));
+    assert_eq!(drm::ioctl(&mut r, 1, client, 0x8018_6460, 0, 0), Err(EFAULT));
+    assert!(r.poll_objects.drm_mut(master.resource).unwrap().master);
+    assert!(!r.poll_objects.drm_mut(client.resource).unwrap().master);
+}
+
+#[test]
 fn headless_render_discovery_does_not_grant_display_access() {
     let mut r = runtime();
     r.framebuffer = Box::default();
@@ -412,6 +433,8 @@ fn headless_render_discovery_does_not_grant_display_access() {
     put64(&mut version, 24, name.as_mut_ptr() as usize);
     assert_eq!(ioctl(&mut r, render, 0x00, &mut version), Ok(0));
     assert_eq!(&name, b"virtio_gpu");
+    assert_eq!(ioctl(&mut r, card, 0x60, &mut [0; 24]), Err(ENODEV));
+    assert_eq!(ioctl(&mut r, render, 0x60, &mut [0; 24]), Err(EACCES));
     assert_eq!(ioctl(&mut r, render, 0xa0, &mut [0; 64]), Err(EACCES));
     assert_eq!(ioctl(&mut r, render, 0xa2, &mut [0; 104]), Err(EACCES));
 }

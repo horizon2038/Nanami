@@ -40,6 +40,7 @@ impl Cadence {
 #[derive(Default)]
 pub struct Profile {
     cadence: Cadence,
+    sequence: u32,
     enabled: bool,
     failed: bool,
     clock: MonotonicReader,
@@ -50,18 +51,37 @@ pub struct Profile {
 impl Profile {
     pub fn observe_latch(&mut self, frame: u32) {
         if self.enabled && !self.failed {
+            if self.cadence.previous.is_some_and(|last| frame.wrapping_sub(last) > i32::MAX as u32) {
+                self.break_sequence();
+            }
             self.cadence.observe(frame);
         }
     }
 
     pub fn break_sequence(&mut self) {
         self.cadence.previous = None;
+        self.sequence = self.sequence.wrapping_add(1).max(1);
+    }
+
+    // Sample the live pipe even when no new front has latched. Using
+    // only the first and last flip would hide a stall at either end.
+    pub fn sample(&self, frame: u32) -> Result<(Word, Word), RequestError> {
+        if !self.enabled || self.failed {
+            return Err(RequestError::Unsupported);
+        }
+        let c = &self.cadence;
+        let latches = c.intervals.wrapping_add(Word::from(c.previous.is_some()));
+        Ok((
+            ((self.sequence as Word) << 32) | frame as Word,
+            (c.adjacent << 32) | (latches as u32 as Word),
+        ))
     }
 
     pub fn request(&mut self, timer: Word, operation: Word) -> Result<(Word, Word), RequestError> {
         match operation {
             DISPLAY_PROFILE_START => {
-                *self = Self::default();
+                *self = Self { sequence: self.sequence, ..Self::default() };
+                self.break_sequence();
                 self.enabled = true;
                 if self.now(timer).is_none() {
                     self.enabled = false;

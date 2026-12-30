@@ -2227,6 +2227,19 @@ series. The profile is removed when the command finishes.
   `gapsOver50Ms` counts known gaps over 50 ms between consecutive
   submissions. A skipped callback leaves those intervals unknown.
   Missing or inconsistent metadata can make `submissions` null.
+* On Nanami KMS, `display.kmsCommits` counts publications to the current
+  Honoka window. The mailbox can replace a publication before Honoka
+  consumes it. `display.windowMs` brackets the DevTools replay command,
+  including its two pipe transfers. It can exceed the player duration.
+  Older systems and sessions without an image stream omit `display`.
+* Start `nanami-info display --profile start` before launching Debian on
+  Intel to include physical display counters in each replay. `pipeRefreshes`
+  counts refreshes even when the same front stays visible. `latched`
+  counts observed primary flips on distinct refreshes. `consecutive`
+  counts those one refresh after the preceding observed flip. All three
+  cover the entire monitor, including desktop updates. A mode change or
+  a profile restart invalidates this part of a sample. Stop profiling with
+  `nanami-info display --profile stop` after leaving Debian.
 * The warmup waits for a visible 1920×1080 video box and can re-enter
   fullscreen if the player exits it. A layout change during a measured
   replay fails that run. Compare the video dimensions and the displayed

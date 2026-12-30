@@ -19,7 +19,8 @@ struct connection {
     unsigned attached, released, controls, presented, kicks;
     uint64_t readback_ns;
     uint32_t tail;
-    int disconnect;
+    uint64_t blob;
+    enum { CONNECTED, LOSE_RING_REPLY, DISCONNECTED } state;
 };
 int nn_venus_probe(struct connection *, uint32_t, struct nn_report *);
 static uint64_t retired;
@@ -39,8 +40,10 @@ uint64_t nn_venus_clock_ns(struct connection *c)
 
 int nn_venus_control(struct connection *c, const uint32_t *words, size_t bytes)
 {
+    if (c->state == DISCONNECTED)
+        return -1;
     c->controls++;
-    return nn_vkr_submit(c->ctx, words, bytes) && !c->disconnect ? 0 : -1;
+    return nn_vkr_submit(c->ctx, words, bytes) && c->state != LOSE_RING_REPLY ? 0 : -1;
 }
 
 static void released(void *cookie, void *ptr, size_t bytes)
@@ -60,6 +63,7 @@ int nn_venus_map(struct connection *c, uint64_t blob, size_t bytes)
     if (!c->map)
         return -1;
     c->bytes = bytes;
+    c->blob = blob;
     c->attached++;
     assert(!nn_vkr_map(c->ctx, blob, bytes, released, c));
     return 0;
@@ -91,6 +95,8 @@ int nn_venus_indirect(struct connection *c, const uint32_t *data, size_t bytes,
 
 int nn_venus_publish(struct connection *c, const uint32_t *data, size_t bytes, uint32_t *seq)
 {
+    if (c->state == DISCONNECTED)
+        return -1;
     if (bytes > RING || bytes % 4 || c->stream[0] != c->tail || !(c->stream[128/4] & 1))
         return -1;
     size_t pos = c->tail % RING;
@@ -166,6 +172,36 @@ int nn_venus_present(struct connection *c, size_t w, size_t h)
     return 0;
 }
 
+// Lose the producer after the staging allocation has been bound and mapped.
+// Drop the client's cleanup commands so only the renderer can revoke it.
+static int disconnect_mapped(const struct nn_venus_device *device, void *data)
+{
+    struct connection *c = data;
+    assert(c->map && c->bytes >= device->capacity && c->blob);
+    assert(c->attached == 1 && !c->released);
+    c->state = DISCONNECTED;
+    return -1;
+}
+
+static void check_mapped_disconnect(const uint32_t *caps, size_t bytes, bool detach)
+{
+    struct connection c = { .ctx = nn_vkr_create(1, retire) };
+    memcpy(c.caps, caps, sizeof(c.caps));
+    assert(c.ctx && nn_vkr_attach(c.ctx, RESOURCE, c.stream, sizeof(c.stream)));
+    assert(nn_venus_run(&c, RESOURCE, bytes, disconnect_mapped, &c) != 0);
+    assert(c.state == DISCONNECTED && c.map && !c.released);
+    if (detach) {
+        // A live ring loses its command resource first. Its fatal state
+        // must still allow an explicit unmap of the other resource.
+        assert(nn_vkr_detach(c.ctx, RESOURCE));
+        assert(nn_vkr_unmap(c.ctx, c.blob));
+        assert(!c.map && c.released == 1);
+        assert(!nn_vkr_unmap(c.ctx, c.blob));
+    }
+    nn_vkr_destroy(c.ctx);
+    assert(!c.map && c.released == 1);
+}
+
 #ifdef NANAMI_NO_GPU_WRITES
 __attribute__((visibility("default")))
 int nn_renderer_negative(void *opaque)
@@ -183,7 +219,7 @@ int main(int argc, char **argv)
     assert(bytes >= 37*4 && bytes <= sizeof(c.caps) && (c.caps[5] & 1));
     // Lose the client after CREATE_RING. Destroying the live ring's
     // resource must prevent further submissions and allow all UNREFs.
-    struct connection lost = { .ctx = nn_vkr_create(1, retire), .disconnect = 1 };
+    struct connection lost = { .ctx = nn_vkr_create(1, retire), .state = LOSE_RING_REPLY };
     memcpy(lost.caps, c.caps, sizeof(c.caps));
     assert(lost.ctx && nn_vkr_attach(lost.ctx, RESOURCE, lost.stream, sizeof(lost.stream)));
     assert(nn_vkr_attach(lost.ctx, RESOURCE + 1, c.stream, sizeof(c.stream)));
@@ -195,6 +231,13 @@ int main(int argc, char **argv)
     assert(!nn_vkr_attach(lost.ctx, RESOURCE, lost.stream, sizeof(lost.stream)));
     assert(nn_vkr_detach(lost.ctx, RESOURCE + 1));
     nn_vkr_destroy(lost.ctx);
+
+    // Reuse the context and stream IDs across both teardown orders and
+    // the reported browser allocation sizes before the normal pixel test.
+    for (unsigned i = 0; i < 2; ++i) {
+        check_mapped_disconnect(c.caps, 42840132, i != 0);
+        check_mapped_disconnect(c.caps, 1920000, i == 0);
+    }
     memset(&report, 0, sizeof(report));
     assert(!nn_vkr_create(0, retire) && !nn_vkr_create(1, NULL));
     c.ctx = nn_vkr_create(1, retire);

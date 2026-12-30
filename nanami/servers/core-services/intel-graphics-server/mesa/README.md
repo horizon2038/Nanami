@@ -131,6 +131,21 @@ cargo test --release --locked --manifest-path tests/native-performance/Cargo.tom
     --test gpu-blt -- --ignored mesa_resident --test-threads=1 --nocapture
 ```
 
+The renderer test interrupts four clients after binding and mapping
+a staging buffer. It requests 42,840,132 and 1,920,000 bytes, the sizes
+seen in the browser reports. Each size is exercised with both teardown
+orders. One path detaches the live ring before unmapping the buffer.
+The other closes the context with the device and mapping still live.
+Both paths must invoke the release callback exactly once. The next
+client reuses the same context and resource IDs.
+
+These interruptions intentionally produce `destroying context ... with
+a valid instance` and `destroying device with valid objects`. Those
+messages report what the client left for the renderer to destroy.
+The resident test checks that the simulated device has no live handles
+or mappings after cleanup. The ordinary host check also verifies pixels
+from the next client.
+
 NANAMI_MESA_INTEL is the test's Meson tree. NANAMI_INTEL_MESA is the
 server's archive directory one level below it. The resident test iterates
 the complete PCI inventory in nanami-uapi. Direct results

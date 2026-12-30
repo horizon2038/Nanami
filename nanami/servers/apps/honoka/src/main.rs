@@ -238,18 +238,6 @@ fn is_present_notification(identifier: nanami_runtime::Word) -> bool {
     (identifier & nanami_client::gfx::honoka::HONOKA_NOTIFICATION_PRESENT) != 0
 }
 
-fn render_until_idle(compositor: &mut Compositor) {
-    let before = nanami_runtime::diagnostics::stamp();
-    while compositor.render_if_needed() {}
-    nanami_runtime::diagnostics::rpc(
-        nanami_runtime::diagnostics::RpcStage::HonokaRender,
-        before,
-        nanami_runtime::diagnostics::stamp(),
-        0,
-        false,
-    );
-}
-
 fn log_framebuffer_ready(framebuffer: &crate::framebuffer::Framebuffer) {
     let screen = framebuffer.screen();
     nanami_runtime::println!(

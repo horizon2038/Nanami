@@ -609,6 +609,10 @@ fn setup_with_vblank(vblank: bool) -> (Compositor, Vec<u32>) {
 }
 
 fn setup_framebuffer(fb: framebuffer::Framebuffer) -> Compositor {
+    setup_with_timer(fb, 0)
+}
+
+fn setup_with_timer(fb: framebuffer::Framebuffer, timer: Word) -> Compositor {
     let theme = include_bytes!("../../../nanami/servers/apps/honoka/assets/themes/default.theme");
     let fields = [
         "Kernel Version: A9N v0.3.4",
@@ -618,7 +622,7 @@ fn setup_framebuffer(fb: framebuffer::Framebuffer) -> Compositor {
     ]
     .map(String::from);
     let mut compositor =
-        Compositor::new(fb, font::TextRenderer, 0, 0, 0, 0, theme, fields).unwrap();
+        Compositor::new(fb, font::TextRenderer, 0, 0, 0, timer, theme, fields).unwrap();
     compositor.create_window(18, 80, 80, 400, 300).unwrap();
     while compositor.render_if_needed() {}
     PRESENTED.with(|rects| rects.borrow_mut().clear());
@@ -1878,4 +1882,280 @@ fn missed_flip_keeps_the_planes_immutable_until_the_compositor_rechecks_the_latc
             assert_eq!(f.scanout_address, back);
         });
     }
+}
+
+fn queued_pixels() -> (usize, Vec<u32>) {
+    gpu_mock::FAKE.with_borrow(|fake| {
+        let address = fake.scanout_address;
+        assert_ne!(address, 0);
+        let screen = gpu_screen();
+        let pixels = unsafe {
+            core::slice::from_raw_parts(address as *const u32, screen.width * screen.height)
+        };
+        (address, pixels.to_vec())
+    })
+}
+
+#[test]
+fn queued_full_repaint_can_finish_while_the_preceding_plane_waits_for_vblank() {
+    let (mut cpu, expected) = setup_with_vblank(true);
+    let full = framebuffer::Rect::new(0, 0, 800, 600);
+    let mut display = setup_with_timer(
+        queued_screen(true, false, None, Some(8), true),
+        timer::PROFILE_PORT,
+    );
+    #[cfg(not(feature = "honoka-frame-events"))]
+    display.profile_request(gfx::honoka::HONOKA_PROFILE_START).unwrap();
+    display.enable_queued_scanout();
+    let mut frames = Vec::new();
+    let mut addresses = Vec::new();
+    let paint = |target: &mut Compositor, n| {
+        target.process_input(move_by(17, -6));
+        target.set_clock(10, 20, n);
+        target.queue_damage_for_test(full, false);
+        while target.render_if_needed() {}
+    };
+    let (first, old) = queued_pixels();
+    let startup = gpu_mock::live(); // two planes and the background canvas
+    for n in 1..=9 {
+        paint(&mut cpu, n);
+        frames.push(expected.clone());
+        paint(&mut display, n);
+        if n == 1 {
+            assert_eq!(gpu_mock::live(), startup);
+            assert_eq!(display.scanout_delay_us(), Some(8000));
+            continue;
+        }
+        if n == 2 {
+            // First contention requests a spare. The driver cannot test
+            // scanout allocations until the pending flip has retired.
+            assert!(display.has_pending_render());
+            assert_eq!(queued_pixels().0, first);
+            assert!(queued_pixels().1 == old);
+            display.poll_scanout();
+            while display.render_if_needed() {}
+        } else {
+            assert!(!display.has_pending_render());
+            gpu_mock::FAKE.with_borrow_mut(|f| f.retry_us = Some(1000));
+            display.poll_scanout();
+            assert_eq!(display.scanout_delay_us(), Some(1000));
+            assert!(queued_pixels().1 == frames[usize::from(n) - 3]);
+            display.poll_scanout();
+        }
+        let (address, pixels) = queued_pixels();
+        assert!(pixels == frames[usize::from(n) - 2]);
+        addresses.push(address);
+        assert_eq!(gpu_mock::live(), startup + 1);
+        assert_eq!(display.scanout_delay_us(), Some(8000));
+    }
+    assert!(addresses.windows(3).all(|v| v[0] != v[1] && v[1] != v[2] && v[0] != v[2]));
+    display.retire_scanout();
+    assert!(queued_pixels().1 == expected);
+    // The first sparse frame after a full-screen stream uses the normal
+    // repair path. Neither the old spare's contents nor old clock may leak.
+    for step in [move_by(-55, 12), move_by(87, -2)] {
+        cpu.process_input(step);
+        while cpu.render_if_needed() {}
+        display.process_input(step);
+        while display.render_if_needed() {}
+        display.retire_scanout();
+        assert!(queued_pixels().1 == expected);
+    }
+    #[cfg(not(feature = "honoka-frame-events"))]
+    {
+        display.profile_request(gfx::honoka::HONOKA_PROFILE_STOP).unwrap();
+        assert_eq!(display.profile_request(gfx::honoka::HONOKA_PROFILE_OVERLAP).unwrap(), (7, 7));
+    }
+    drop(display);
+    assert_eq!(gpu_mock::live(), 0);
+}
+
+const FULL: framebuffer::Rect = framebuffer::Rect::new(0, 0, 800, 600);
+
+fn queued_paint(fb: &mut framebuffer::Framebuffer, color: u32) {
+    assert!(fb.try_begin_repaint(&[FULL]));
+    fb.prepare_scanout(&[FULL]);
+    fb.fill_rect(0, 0, 800, 600, color);
+    fb.present_composited(&[FULL]).unwrap();
+}
+
+fn request_extra_plane(reject: bool) -> framebuffer::Framebuffer {
+    let mut fb = queued_screen(true, false, None, Some(7), true);
+    fb.enable_queued_scanout();
+    queued_paint(&mut fb, 0x112233);
+    queued_paint(&mut fb, 0x223344);
+    assert!(!fb.try_begin_repaint(&[FULL]));
+    assert_eq!(gpu_mock::live(), 2);
+    gpu_mock::FAKE.with_borrow_mut(|f| f.no_scanout_memory = reject);
+    fb.poll_scanout().unwrap();
+    assert_eq!(gpu_mock::live(), if reject { 2 } else { 3 });
+    gpu_mock::FAKE.with_borrow_mut(|f| f.no_scanout_memory = false);
+    fb
+}
+
+#[test]
+fn queued_full_repaint_keeps_the_worker_target_if_the_ack_arrives_mid_draw() {
+    let mut fb = request_extra_plane(false);
+    queued_paint(&mut fb, 0x334455);
+    let queued = fb.vaddr();
+    let (front, pixels) = queued_pixels();
+    assert!(!fb.try_begin_repaint(&[framebuffer::Rect::new(0, 0, 799, 600)]));
+    assert!(fb.try_begin_repaint(&[FULL]));
+    let target = fb.vaddr();
+    assert_ne!(target, front);
+    assert_ne!(target, queued);
+    fb.prepare_scanout(&[FULL]);
+    fb.fill_rect(0, 0, 800, 300, 0x445566);
+    assert!(queued_pixels().1 == pixels);
+    fb.poll_scanout().unwrap();
+    let (current, latched) = queued_pixels();
+    assert_eq!(queued, current);
+    assert!(latched.iter().all(|&p| p & 0xffffff == 0x334455));
+    assert_eq!(fb.vaddr(), target);
+    fb.fill_rect(0, 300, 800, 300, 0x556677);
+    fb.present_composited(&[FULL]).unwrap();
+    fb.retire_scanout().unwrap();
+    let (current, latched) = queued_pixels();
+    assert_eq!(target, current);
+    let (top, bottom) = latched.split_at(800 * 300);
+    assert!(top.iter().all(|&p| p & 0xffffff == 0x445566));
+    assert!(bottom.iter().all(|&p| p & 0xffffff == 0x556677));
+    drop(fb);
+    assert_eq!(gpu_mock::live(), 0);
+}
+
+#[test]
+fn queued_full_repaint_drains_two_points_on_alarm_failure_or_drop() {
+    for drain in [false, true] {
+        let mut fb = request_extra_plane(false);
+        queued_paint(&mut fb, 0x334455);
+        queued_paint(&mut fb, 0x445566);
+        let target = fb.vaddr();
+        assert!(!fb.try_begin_repaint(&[FULL]));
+        fb.put_pixel(0, 0, 0xabcdef);
+        if drain {
+            fb.retire_scanout().unwrap();
+            assert!(fb.scanout_delay_us().is_none());
+            let (current, latched) = queued_pixels();
+            assert_eq!(target, current);
+            assert!(latched.iter().all(|&p| p & 0xffffff == 0x445566));
+        }
+        drop(fb);
+        assert_eq!(gpu_mock::live(), 0);
+        gpu_mock::FAKE.with_borrow(|f| {
+            assert_eq!(f.pending_plane, None);
+            assert_eq!(f.scanout, None);
+        });
+    }
+}
+
+#[test]
+fn queued_full_repaint_keeps_two_planes_after_allocation_failure() {
+    let mut fb = request_extra_plane(true);
+    for value in [0x334455, 0x445566, 0x556677] {
+        queued_paint(&mut fb, value);
+        assert!(!fb.try_begin_repaint(&[FULL]));
+        fb.poll_scanout().unwrap();
+        assert_eq!(gpu_mock::live(), 2);
+        assert!(queued_pixels().1.iter().all(|&p| p & 0xffffff == value));
+    }
+    drop(fb);
+    assert_eq!(gpu_mock::live(), 0);
+}
+
+#[test]
+fn queued_full_repaint_lost_ack_does_not_publish_or_reuse_the_staged_image() {
+    let mut fb = request_extra_plane(false);
+    queued_paint(&mut fb, 0x334455);
+    let queued = fb.vaddr();
+    let front = queued_pixels();
+    queued_paint(&mut fb, 0x445566);
+    let target = fb.vaddr();
+    gpu_mock::FAKE.with_borrow_mut(|f| f.fail_work = true);
+    assert!(fb.poll_scanout().is_err());
+    assert!(!fb.healthy());
+    fb.put_pixel(0, 0, 0xabcdef);
+    assert!(queued_pixels() == front);
+    assert_eq!(unsafe { (queued as *const u32).read() } & 0xffffff, 0x334455);
+    assert_eq!(unsafe { (target as *const u32).read() } & 0xffffff, 0x445566);
+    drop(fb);
+    assert_eq!(gpu_mock::live(), 3);
+}
+
+#[test]
+fn queued_full_repaint_rejects_partial_submission_of_a_stale_spare() {
+    let mut fb = request_extra_plane(false);
+    queued_paint(&mut fb, 0x334455);
+    let (front, pixels) = queued_pixels();
+    assert!(fb.try_begin_repaint(&[FULL]));
+    assert!(!fb.try_begin_repaint(&[FULL]));
+    let small = framebuffer::Rect::new(0, 0, 12, 12);
+    fb.fill_rect(0, 0, 12, 12, 0xff00ff);
+    assert_eq!(fb.present_composited(&[small]), Err(RequestError::InvalidArgument));
+    assert_eq!(front, queued_pixels().0);
+    assert!(queued_pixels().1 == pixels);
+    fb.fill_rect(0, 0, 800, 600, 0x456789);
+    fb.present_composited(&[FULL]).unwrap();
+    fb.retire_scanout().unwrap();
+    assert!(queued_pixels().1.iter().all(|&p| p & 0xffffff == 0x456789));
+    drop(fb);
+    assert_eq!(gpu_mock::live(), 0);
+}
+
+#[test]
+fn queued_full_repaint_interleaves_with_repairs_and_zero_delay_flips() {
+    let mut fb = request_extra_plane(false);
+    let mut expected = vec![0x223344; 800 * 600];
+    let mut pending: Option<Vec<u32>> = None;
+    let mut seed = 69u32;
+    let check = |wanted: &[u32]| {
+        let (_, actual) = queued_pixels();
+        assert!(actual.iter().zip(wanted).all(|(&a, &b)| a & 0xffffff == b));
+    };
+    for i in 1..=48 {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let rect = if seed & 4 == 0 {
+            FULL
+        } else {
+            framebuffer::Rect::new((seed % 700) as i32, ((seed >> 9) % 500) as i32, 55, 82)
+        };
+        let mut draw = fb.try_begin_repaint(&[rect]);
+        if let Some(previous) = pending.take() {
+            assert_eq!(draw, rect == FULL);
+            if !draw || seed & 1 == 0 {
+                fb.poll_scanout().unwrap();
+                check(&expected);
+                if !draw {
+                    draw = fb.try_begin_repaint(&[rect]);
+                }
+            } else {
+                check(&previous);
+            }
+        }
+        assert!(draw);
+        fb.prepare_scanout(&[rect]);
+        let color = 0x234500 + i;
+        fb.fill_rect(rect.x, rect.y, rect.width, rect.height, color);
+        let before = expected.clone();
+        for y in rect.y..rect.y + rect.height {
+            let start = y as usize * 800 + rect.x as usize;
+            expected[start..start + rect.width as usize].fill(color);
+        }
+        let overlap = fb.drawing_ahead();
+        gpu_mock::FAKE.with_borrow_mut(|f| f.queue_delay = Some(if i % 5 == 0 { 0 } else { 7 }));
+        fb.present_composited(&[rect]).unwrap();
+        if overlap {
+            fb.poll_scanout().unwrap();
+        }
+        if fb.scanout_delay_us().is_some() {
+            check(&before);
+            pending = Some(before);
+        } else {
+            check(&expected);
+        }
+    }
+    fb.retire_scanout().unwrap();
+    check(&expected);
+    drop(fb);
+    assert_eq!(gpu_mock::live(), 0);
 }

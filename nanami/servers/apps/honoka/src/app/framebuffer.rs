@@ -286,7 +286,7 @@ impl Framebuffer {
     }
 
     fn writable(&self) -> bool {
-        self.healthy() && self.scanout_delay_us().is_none()
+        self.healthy() && (self.scanout_delay_us().is_none() || self.drawing_ahead())
     }
 
     pub fn copy_rect_from(&self, source: &Self, rect: Rect) {
@@ -914,7 +914,7 @@ pub fn parse_screen_info(detail0: Word, detail1: Word) -> ScreenInfo {
 
 impl Drop for Framebuffer {
     fn drop(&mut self) {
-        // A lost acknowledgement leaves both images pinned.
+        // A lost acknowledgement leaves every potentially visible image pinned.
         if self.retire_scanout().is_ok() && self.healthy() {
             if let Some(front) = self.direct.take() {
                 front.release();

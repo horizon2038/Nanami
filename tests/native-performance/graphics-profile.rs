@@ -65,6 +65,27 @@ fn disabled_profile_or_missing_port_never_queries_timer() {
 
 #[test]
 #[cfg(not(feature = "honoka-frame-events"))]
+fn overlap_counts_have_the_same_window_as_repaints_without_extra_clock_reads() {
+    use gfx::honoka::*;
+    let mut profile = profile::Profile::new(42);
+    clock(1_000, 1_000_000_000);
+    profile.begin_overlap();
+    assert_eq!(profile.request(HONOKA_PROFILE_OVERLAP).unwrap(), (0, 0));
+    profile.request(HONOKA_PROFILE_START).unwrap();
+    let reads = FAKE.with_borrow(|f| f.reads);
+    profile.begin_overlap();
+    profile.finish_overlap();
+    profile.begin_overlap();
+    profile.request(HONOKA_PROFILE_STOP).unwrap();
+    profile.finish_overlap();
+    assert_eq!(profile.request(HONOKA_PROFILE_OVERLAP).unwrap(), (2, 1));
+    assert_eq!(FAKE.with_borrow(|f| f.reads), reads);
+    profile.request(HONOKA_PROFILE_START).unwrap();
+    assert_eq!(profile.request(HONOKA_PROFILE_OVERLAP).unwrap(), (0, 0));
+}
+
+#[test]
+#[cfg(not(feature = "honoka-frame-events"))]
 fn rpc_counters_measure_completed_repaint_batches_and_freeze_on_stop() {
     use gfx::honoka::*;
     let mut profile = profile::Profile::new(42);

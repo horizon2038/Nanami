@@ -42,10 +42,14 @@ mod motion_damage;
 #[path = "../../../nanami/servers/apps/honoka/src/app/profile.rs"]
 mod profile;
 pub mod timer {
+    pub const PROFILE_PORT: usize = 77;
     #[derive(Default)]
     pub struct MonotonicReader;
     impl MonotonicReader {
         pub fn sample(&mut self, port: usize) -> Result<(usize, usize), super::RequestError> {
+            if port == PROFILE_PORT {
+                return Ok((1, 1_000_000));
+            }
             timer_service_monotonic_ticks(port)
         }
         pub fn uses_local_counter(&self) -> bool {

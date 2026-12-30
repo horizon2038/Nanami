@@ -339,6 +339,13 @@ fn write_frame_profile(text: &mut FixedText) -> Result<(), nanami_runtime::Reque
             if let Ok((requests, batch)) = honoka_profile(port, HONOKA_PROFILE_RPC) {
                 let _ = writeln!(text, "  window RPCs: {} max repaint batch={}", requests, batch);
             }
+            if let Ok((started, ready)) = honoka_profile(port, HONOKA_PROFILE_OVERLAP) {
+                let _ = writeln!(
+                    text,
+                    "  While awaiting the previous flip, {} frames started and {} finished",
+                    started, ready
+                );
+            }
             write_driver_profile(text, nanami_client::gfx::DISPLAY_PROFILE_STOP);
         }
         _ => return Err(RequestError::InvalidArgument),

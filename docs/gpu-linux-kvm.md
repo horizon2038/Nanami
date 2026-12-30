@@ -3282,6 +3282,29 @@ flip deadline. WAIT_SCANOUT and POLL_SCANOUT recheck the caller,
 image and exact reservation. Only SURFLIVE can advance the presentation
 and release points. The ordinary synchronous path remains available.
 
+After the first full repaint that has to wait, Honoka tries to import
+one more linear scanout image at the next acknowledgement. The Intel
+provider cannot validate a new image during a pending flip. Failure
+leaves the two original images in use and avoids repeated allocation
+attempts. At a 7,680-byte stride, the extra 1080p image holds 8,294,400
+bytes of pixels. Ordinary sparse desktop updates do not request it.
+
+With the extra image, Honoka can compose one full replacement while
+the front and queued image remain pinned. It arms the flip timer
+before starting that work. If composition finishes first, the image
+waits until the previous latch is acknowledged. If the latch comes
+first, Honoka rotates the two display images without changing the
+worker's destination. Later partial repaints wait for the front they
+need for repairs. There is still at most one pending driver request.
+
+Use `nanami-info display --profile start` and `--profile stop` to
+count compositions started and completed during a previous flip.
+The `honoka-motion` test with nine full repaints starts and finishes
+seven in that interval and compares the visible pixels to a reference
+after each simulated latch. The counts measure overlap with an
+outstanding acknowledgement. Physical refreshes and observed flips
+come from the Intel display counters.
+
 Before and after splitting the transaction, the release-mode
 `direct_scanout_service_time_before_an_independent_request` register
 test alternated two imported images. A different client requested

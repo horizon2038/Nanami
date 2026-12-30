@@ -7,7 +7,7 @@ use crate::constants::{
     MAX_REQUESTS_PER_RENDER, RENDER_NOTIFICATION_IDENTIFIER, SLOT_NOTIFICATION,
     SLOT_RENDER_NOTIFICATION, SLOT_SERVICE_PORT,
 };
-use crate::{handle_notification, log_error, pump_input, render_until_idle, server::handle_request};
+use crate::{handle_notification, log_error, pump_input, server::handle_request};
 
 pub fn run(
     rtc_port: Word,
@@ -25,7 +25,7 @@ pub fn run(
     loop {
         if pending_reply.is_none() {
             if pump_input(input_queue, compositor) != 0 || compositor.has_pending_render() {
-                render_until_idle(compositor);
+                render_until_idle(compositor, clock.as_mut());
             }
         }
         if let Some(clock) = clock.as_mut() {
@@ -75,7 +75,7 @@ pub fn run(
                         }
                         render_notification_event(identifier, rtc_port, input_queue, compositor, clock.as_mut());
                         requests = 0;
-                    } else if !waiting && !render_queued {
+                    } else if !render_queued && (!waiting || compositor.can_render_ahead()) {
                         // Coalesce dirty RPCs behind their replies. When no sender is
                         // queued, Reply-Receive consumes this wake without blocking.
                         ipc::notification_notify(render_notification)
@@ -100,12 +100,37 @@ pub fn run(
     }
 }
 
+fn render_until_idle(compositor: &mut Compositor, mut clock: Option<&mut Clock>) {
+    let before = nanami_runtime::diagnostics::stamp();
+    loop {
+        // A poll or a completed Vulkan frame may just have posted a flip.
+        // Count down its latch estimate while composing the next image.
+        if compositor.can_render_ahead() {
+            if let (Some(clock), Some(delay)) = (clock.as_deref_mut(), compositor.scanout_delay_us()) {
+                if clock.update(compositor.has_visible_polled_fbdev(), Some(delay)).is_err() {
+                    compositor.retire_scanout();
+                }
+            }
+        }
+        if !compositor.render_if_needed() {
+            break;
+        }
+    }
+    nanami_runtime::diagnostics::rpc(
+        nanami_runtime::diagnostics::RpcStage::HonokaRender,
+        before,
+        nanami_runtime::diagnostics::stamp(),
+        0,
+        false,
+    );
+}
+
 fn render_notification_event(
     identifier: Word,
     rtc_port: Word,
     input_queue: &mut InputEventQueue,
     compositor: &mut Compositor,
-    clock: Option<&mut Clock>,
+    mut clock: Option<&mut Clock>,
 ) {
     #[cfg(feature = "honoka-frame-events")]
     if identifier != 0 {
@@ -115,8 +140,8 @@ fn render_notification_event(
         );
     }
     let received = nanami_runtime::diagnostics::stamp();
-    let panel_tick = handle_notification(identifier, rtc_port, input_queue, compositor, clock);
-    render_until_idle(compositor);
+    let panel_tick = handle_notification(identifier, rtc_port, input_queue, compositor, clock.as_deref_mut());
+    render_until_idle(compositor, clock);
     #[cfg(feature = "honoka-frame-events")]
     if panel_tick {
         compositor.report_frame_events();

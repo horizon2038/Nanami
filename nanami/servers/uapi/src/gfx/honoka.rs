@@ -176,6 +176,9 @@ pub const HONOKA_PROFILE_RPC: Word = 6;
 /// Completed Vulkan tiles and pixels since compositor attachment.
 /// Unsupported on CPU-only builds and after worker failure.
 pub const HONOKA_PROFILE_VULKAN: Word = 7;
+/// Full-frame compositions started and finished while the preceding
+/// primary plane was awaiting a latch acknowledgement.
+pub const HONOKA_PROFILE_OVERLAP: Word = 8;
 
 pub const HONOKA_NOTIFICATION_PRESENT: Word = 1 << 48;
 

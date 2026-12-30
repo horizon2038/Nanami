@@ -1,5 +1,5 @@
-//! Double buffering for a display that can latch a complete linear
-//! image. Only the released surface may be used as a drawing target.
+//! Keep the latched and queued planes immutable. A producer that outruns
+//! the display can compose one complete frame in a separate spare.
 use super::{gpu, Framebuffer, Rect};
 use core::sync::atomic::{fence, Ordering};
 use nanami_runtime::{RequestError, Word};
@@ -12,9 +12,32 @@ pub(super) struct Front {
     count: usize,
     queued: bool,
     pending: Option<gpu::display::QueuedScanout>,
+    extra: Extra,
 }
 
-impl Front {
+struct Plane {
+    surface: gpu::Surface,
+    image: gpu::display::Image,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Idle,
+    Drawing,
+    Ready,
+}
+
+// No extra allocation until a full repaint has actually waited for
+// vblank. During Drawing and Ready the slot holds the immutable queued
+// plane, and Framebuffer keeps the same target throughout composition.
+enum Extra {
+    Cold,
+    Requested,
+    Unavailable,
+    Allocated(Plane, Stage),
+}
+
+impl Plane {
     fn new(port: Word, layout: gpu::Layout, accelerated: Word) -> Result<Self, RequestError> {
         let surface = gpu::display::create_scanout(port, layout, accelerated)?;
         let image = match gpu::display::Image::import(&surface) {
@@ -29,12 +52,26 @@ impl Front {
             let _ = gpu::destroy(&surface);
             return Err(error);
         }
+        Ok(Self { surface, image })
+    }
+
+    fn release(self) {
+        if self.image.release().is_ok() {
+            let _ = gpu::destroy(&self.surface);
+        }
+    }
+}
+
+impl Front {
+    fn new(port: Word, layout: gpu::Layout, accelerated: Word) -> Result<Self, RequestError> {
+        let Plane { surface, image } = Plane::new(port, layout, accelerated)?;
         Ok(Self {
             surface,
             image,
             point: 0,
             queued: false,
             pending: None,
+            extra: Extra::Cold,
             damage: [gpu::Rect::default(); gpu::display::MAX_DAMAGE],
             count: 0,
         })
@@ -75,9 +112,10 @@ impl Front {
     }
 
     pub(super) fn release(self) {
-        if self.image.release().is_ok() {
-            let _ = gpu::destroy(&self.surface);
+        if let Extra::Allocated(plane, _) = self.extra {
+            plane.release();
         }
+        Plane { surface: self.surface, image: self.image }.release();
     }
 }
 
@@ -91,6 +129,55 @@ impl Framebuffer {
     pub(crate) fn enable_queued_scanout(&mut self) {
         if let Some(front) = &mut self.direct {
             front.queued = front.image.features & gpu::display::QUEUED_SCANOUT != 0;
+        }
+    }
+
+    pub(crate) fn drawing_ahead(&self) -> bool {
+        self.direct.as_ref().is_some_and(|front| {
+            matches!(front.extra, Extra::Allocated(_, Stage::Drawing))
+        })
+    }
+
+    fn full_repaint(&self, rects: &[Rect]) -> bool {
+        rects == [Rect::new(0, 0, self.screen.width as i32, self.screen.height as i32)]
+    }
+
+    pub(crate) fn can_render_ahead(&self, rects: &[Rect]) -> bool {
+        self.direct.as_ref().is_some_and(|front| {
+            front.pending.is_some()
+                && matches!(front.extra, Extra::Cold | Extra::Allocated(_, Stage::Idle))
+                && self.full_repaint(rects)
+                && self.healthy()
+        })
+    }
+
+    // Only a guaranteed replacement of every pixel can use an arbitrarily
+    // old spare. Sparse updates still need the previous frame for repair.
+    pub(crate) fn try_begin_repaint(&mut self, rects: &[Rect]) -> bool {
+        if self.scanout_delay_us().is_none() {
+            return true;
+        }
+        if !self.can_render_ahead(rects) {
+            return false;
+        }
+        let (Some(front), Some(image), Some(surface)) =
+            (&mut self.direct, &mut self.image, &mut self.gpu)
+        else {
+            return false;
+        };
+        match &mut front.extra {
+            Extra::Cold => {
+                front.extra = Extra::Requested;
+                false
+            }
+            Extra::Allocated(plane, stage) if *stage == Stage::Idle => {
+                core::mem::swap(image, &mut plane.image);
+                core::mem::swap(surface, &mut plane.surface);
+                self.vaddr = surface.address;
+                *stage = Stage::Drawing;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -118,10 +205,12 @@ impl Framebuffer {
     }
 
     pub(crate) fn retire_scanout(&mut self) -> Result<(), RequestError> {
-        let Some(flip) = self.direct.as_mut().and_then(|front| front.pending.take()) else {
-            return Ok(());
-        };
-        self.finish_scanout(flip.wait())
+        // Completing the first point can immediately queue the one
+        // prepared frame. Both have to drain before teardown.
+        while let Some(flip) = self.direct.as_mut().and_then(|front| front.pending.take()) {
+            self.finish_scanout(flip.wait())?;
+        }
+        Ok(())
     }
 
     // Called only for a fresh screen before composition. Keep the
@@ -129,10 +218,9 @@ impl Framebuffer {
     pub(super) fn enable_scanout(&mut self) -> Result<(), RequestError> {
         let surface = self.gpu.as_ref().ok_or(RequestError::Unsupported)?;
         let image = self.image.as_ref().ok_or(RequestError::Unsupported)?;
-        let make = || Front::new(surface.port, surface.layout, surface.accelerated);
-        let spare = make()?;
+        let spare = Front::new(surface.port, surface.layout, surface.accelerated)?;
         if image.test_scanout().is_err() {
-            let replacement = match make() {
+            let replacement = match Plane::new(surface.port, surface.layout, surface.accelerated) {
                 Ok(value) => value,
                 Err(error) => {
                     spare.release();
@@ -208,7 +296,9 @@ impl Framebuffer {
         if !self.writable() {
             return Err(RequestError::Transport);
         }
-        if rects.len() > self.present_batch_size() {
+        if rects.len() > self.present_batch_size()
+            || (self.drawing_ahead() && !self.full_repaint(rects))
+        {
             return Err(RequestError::InvalidArgument);
         }
         let mut damage = [gpu::Rect::default(); gpu::display::MAX_DAMAGE];
@@ -221,6 +311,12 @@ impl Framebuffer {
             return Ok(());
         }
         let front = self.direct.as_mut().ok_or(RequestError::Protocol)?;
+        if let Extra::Allocated(_, stage @ Stage::Drawing) = &mut front.extra {
+            // The earlier plane is still in flight. Its completion
+            // will submit this finished image with a full writeback.
+            *stage = Stage::Ready;
+            return Ok(());
+        }
         let image = self.image.as_ref().ok_or(RequestError::Protocol)?;
         fence(Ordering::Release);
         let (writes, write_count) = front.writes(&damage[..count], image.max_damage());
@@ -261,9 +357,32 @@ impl Framebuffer {
             }
         };
         fence(Ordering::Acquire);
+        if let Extra::Allocated(plane, stage) = &mut front.extra {
+            if *stage != Stage::Idle {
+                // Release the previous front to the spare slot. The
+                // rendering target may still be in use by the worker.
+                core::mem::swap(&mut front.image, &mut plane.image);
+                core::mem::swap(&mut front.surface, &mut plane.surface);
+                front.point = result.presented;
+                let ready = *stage == Stage::Ready;
+                *stage = Stage::Idle;
+                if ready {
+                    let full = Rect::new(0, 0, self.screen.width as i32, self.screen.height as i32);
+                    return self.present_composited(&[full]);
+                }
+                return Ok(());
+            }
+        }
         core::mem::swap(&mut front.image, image);
         core::mem::swap(&mut front.surface, surface);
         self.vaddr = surface.address;
+        if matches!(front.extra, Extra::Requested) {
+            // TEST_SCANOUT is valid only after the previous point retires.
+            front.extra = match Plane::new(surface.port, surface.layout, surface.accelerated) {
+                Ok(plane) => Extra::Allocated(plane, Stage::Idle),
+                Err(_) => Extra::Unavailable,
+            };
+        }
         let first = front.point == 0;
         if first {
             nanami_runtime::println!("[honoka] first direct scanout latched point={}", result.presented);
@@ -290,7 +409,7 @@ impl Framebuffer {
         use gpu::display::{mode, ATOMIC_COMMIT, MODESET};
         let image = self.image.as_ref().ok_or(RequestError::Unsupported)?;
         let port = self.gpu.as_ref().ok_or(RequestError::Unsupported)?.port;
-        if !self.writable() || refresh == 0
+        if !self.writable() || self.scanout_delay_us().is_some() || refresh == 0
             || image.features & (MODESET | ATOMIC_COMMIT) != (MODESET | ATOMIC_COMMIT)
             || self.direct.as_ref().is_none_or(|front| front.point == 0)
         {

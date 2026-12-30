@@ -2275,6 +2275,12 @@ series. The profile is removed when the command finishes.
   cover the entire monitor, including desktop updates. A mode change or
   a profile restart invalidates this part of a sample. Stop profiling with
   `nanami-info display --profile stop` after leaving Debian.
+  Honoka also reports how many full frames started and finished
+  composition while the preceding flip was pending. This is an
+  aggregate for the entire profile. A frame can start before the
+  acknowledgement and finish after it. Compare these counts with
+  the latch counts to distinguish rendering ahead from displaying
+  a new frame. VirtIO without queued scanout reports zero overlap.
 * The warmup waits for a visible 1920×1080 video box and can re-enter
   fullscreen if the player exits it. A layout change during a measured
   replay fails that run. Compare the video dimensions and the displayed

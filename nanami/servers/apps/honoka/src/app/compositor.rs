@@ -352,17 +352,18 @@ impl Compositor {
         if matches!(self.cursor_plane, CursorPlane::Active(_)) {
             self.flush_cursor_motion();
         }
-        // A queued primary owns both buffers. Keep accumulating live damage
-        // while servicing input, window RPCs and the independent cursor.
-        if self.scanout_delay_us().is_some() {
-            return false;
-        }
         #[cfg(honoka_vulkan)]
         if let Some(worker) = &mut self.framebuffer.vulkan {
             worker.drain();
             if self.frame.active() {
+                // A running frame already owns its destination, even
+                // when a latch arrived during the worker request.
                 return self.resume_frame();
             }
+        }
+        // Sparse damage waits for the latched pixels it needs to repair.
+        if !self.framebuffer.try_begin_repaint(&self.dirty_rects[..self.dirty_count]) {
+            return false;
         }
         self.flush_motion_damage();
         if self.dirty_count == 0 {
@@ -384,6 +385,9 @@ impl Compositor {
         }
 
         let before = self.profile.now();
+        if self.framebuffer.drawing_ahead() {
+            self.profile.begin_overlap();
+        }
         self.framebuffer.prepare_scanout(&self.dirty_rects[..count]);
         #[cfg(honoka_vulkan)]
         if self.framebuffer.vulkan.as_ref().is_some_and(crate::vulkan::Worker::ready) {
@@ -403,6 +407,7 @@ impl Compositor {
 
     fn present_frame(&mut self, count: usize, before: Option<u64>) -> bool {
         let composited = self.profile.now();
+        let ahead = self.framebuffer.drawing_ahead();
         let mut presented = true;
         let mut present_count = count;
         if self.framebuffer.merged_present() && count > self.framebuffer.present_batch_size() {
@@ -418,6 +423,9 @@ impl Compositor {
             } else if option_env!("NANAMI_FB_PROFILE") == Some("1") {
                 self.profile.transaction_kind = self.framebuffer.transaction_kind();
             }
+        }
+        if presented && ahead {
+            self.profile.finish_overlap();
         }
         self.profile.record(before, composited, count);
         presented
@@ -455,6 +463,10 @@ impl Compositor {
             InputEvent::Key { code, pressed } => self.handle_key(code, pressed),
             InputEvent::Unknown => false,
         }
+    }
+
+    pub fn can_render_ahead(&self) -> bool {
+        self.framebuffer.can_render_ahead(&self.dirty_rects[..self.dirty_count])
     }
 
     pub fn has_pending_render(&self) -> bool {

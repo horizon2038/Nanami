@@ -18,6 +18,8 @@ pub struct Profile {
     requests: Word,
     frame_requests: Word,
     max_request_batch: Word,
+    overlap_started: Word,
+    overlap_ready: Word,
     start: Option<u64>,
     renders: u64,
     pub transaction_kind: Option<&'static str>,
@@ -130,7 +132,8 @@ impl Profile {
             | HONOKA_PROFILE_PRESENT
             | HONOKA_PROFILE_CAPTURE
             | HONOKA_PROFILE_INPUT
-            | HONOKA_PROFILE_RPC => {}
+            | HONOKA_PROFILE_RPC
+            | HONOKA_PROFILE_OVERLAP => {}
             _ => return Err(RequestError::InvalidArgument),
         }
         if self.failed.get() {
@@ -143,7 +146,20 @@ impl Profile {
             HONOKA_PROFILE_CAPTURE => Ok((self.capture as Word, self.max_capture as Word)),
             HONOKA_PROFILE_INPUT => Ok((self.input_events, self.input_backlogs)),
             HONOKA_PROFILE_RPC => Ok((self.requests, self.max_request_batch)),
+            HONOKA_PROFILE_OVERLAP => Ok((self.overlap_started, self.overlap_ready)),
             _ => Err(RequestError::InvalidArgument),
+        }
+    }
+
+    pub fn begin_overlap(&mut self) {
+        if self.enabled {
+            self.overlap_started = self.overlap_started.saturating_add(1);
+        }
+    }
+
+    pub fn finish_overlap(&mut self) {
+        if self.enabled {
+            self.overlap_ready = self.overlap_ready.saturating_add(1);
         }
     }
 

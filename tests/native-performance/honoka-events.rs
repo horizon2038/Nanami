@@ -24,7 +24,10 @@ mod fbdev_clock {
                     if s.fail_alarm_after == Some(s.handled.len()) {
                         return Err(());
                     }
-                    s.pending |= nanami_uapi::timer::TIMER_NOTIFICATION_IDENTIFIER_BIT;
+                    s.alarm_armed = true;
+                    if !s.next_full {
+                        s.pending |= nanami_uapi::timer::TIMER_NOTIFICATION_IDENTIFIER_BIT;
+                    }
                 }
                 Ok(())
             })
@@ -51,6 +54,10 @@ struct State {
     processed_input: usize,
     now: Word,
     inject_input: bool,
+    next_full: bool,
+    queue_after_draw: bool,
+    alarm_armed: bool,
+    overlaps: Vec<(usize, bool)>,
     inject_late_wake: bool,
     fail_notify: bool,
     fail_reply: Option<Word>,
@@ -79,6 +86,9 @@ pub mod compositor {
             });
             self.waiting = false;
         }
+        pub fn can_render_ahead(&self) -> bool {
+            self.waiting && self.dirty && super::STATE.with_borrow(|s| s.next_full)
+        }
         pub fn has_pending_render(&self) -> bool {
             self.dirty
         }
@@ -98,6 +108,10 @@ pub mod gfx {
     }
 }
 pub mod diagnostics {
+    pub enum RpcStage {
+        HonokaRender,
+    }
+    pub fn rpc(_: RpcStage, _: Option<usize>, _: Option<usize>, _: usize, _: bool) {}
     pub enum InputStage {
         Honoka,
     }
@@ -251,8 +265,21 @@ fn handle_notification(
     }
     is_timer_notification(identifier)
 }
-fn render_until_idle(compositor: &mut compositor::Compositor) {
-    if compositor.dirty && !compositor.waiting {
+impl compositor::Compositor {
+    fn render_if_needed(&mut self) -> bool {
+        if self.can_render_ahead() {
+            STATE.with_borrow_mut(|s| {
+                assert!(s.caller.is_none());
+                s.overlaps.push((s.replies.len(), s.alarm_armed));
+                s.next_full = false;
+            });
+            self.dirty = false;
+            return false;
+        }
+        if !self.dirty || self.waiting {
+            return false;
+        }
+        self.dirty = false;
         STATE.with_borrow_mut(|s| {
             assert!(s.caller.is_none(), "vblank wait held an unanswered RPC");
             assert_eq!(s.input, 0, "rendering ignored queued input");
@@ -262,8 +289,13 @@ fn render_until_idle(compositor: &mut compositor::Compositor) {
                 s.inject_late_wake = false;
                 s.pending |= RENDER_NOTIFICATION_IDENTIFIER;
             }
+            if std::mem::take(&mut s.queue_after_draw) {
+                self.waiting = true;
+                self.dirty = true;
+                s.next_full = true;
+            }
         });
-        compositor.dirty = false;
+        self.dirty
     }
 }
 fn request(id: Word, code: Word) -> ServiceEvent {
@@ -473,4 +505,31 @@ fn read_only_streams_cannot_starve_a_queued_flip_and_input_runs_before_wait() {
             assert_eq!(s.wakes, 0);
         });
     }
+}
+
+#[test]
+fn a_full_damage_request_behind_a_flip_does_not_wait_for_the_latch_to_start_painting() {
+    setup([request(1, 1), request(2, 1)]);
+    STATE.with_borrow_mut(|s| s.next_full = true);
+    let mut compositor = compositor::Compositor { waiting: true, dirty: false };
+    assert_eq!(event_loop::run(25, &mut compositor, &mut input::InputEventQueue,
+                              Some(fbdev_clock::Clock)), Err(RequestError::End));
+    STATE.with_borrow(|s| {
+        assert_eq!(s.wakes, 1);
+        assert_eq!(s.overlaps, [(2, true)]);
+        assert_eq!(s.renders, []);
+    });
+}
+
+#[test]
+fn a_second_full_frame_does_not_push_back_the_first_flip_deadline() {
+    setup([request(1, 1)]);
+    STATE.with_borrow_mut(|s| s.queue_after_draw = true);
+    let mut compositor = compositor::Compositor::default();
+    assert_eq!(event_loop::run(25, &mut compositor, &mut input::InputEventQueue,
+                              Some(fbdev_clock::Clock)), Err(RequestError::End));
+    STATE.with_borrow(|s| {
+        assert_eq!(s.overlaps, [(1, true)]);
+        assert_eq!(s.renders, [1]);
+    });
 }

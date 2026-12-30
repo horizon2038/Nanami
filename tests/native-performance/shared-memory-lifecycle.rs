@@ -3084,6 +3084,13 @@ fn splitting_a_render_grant_does_not_look_up_each_just_created_reference() {
         assert_eq!(a.handle_render_lease(prepare), Ok((0, grant.arg2)));
         let visits = a.processes.take_physical_page_point_visits();
         assert!(visits <= 4, "{visits} ledger probes for a split of {pages} pages");
+        // Subsequent loans must re-check every live record, including a
+        // medium grant that fits below the single-walk index threshold.
+        for limit in [4096 + 10 * pages, 6 * pages] {
+            assert_eq!(a.handle_render_lease(prepare), Ok((0, grant.arg2)));
+            let visits = a.processes.take_physical_page_point_visits();
+            assert!(visits <= limit, "{visits} ledger probes to reuse {pages} pages");
+        }
         assert!(a.processes.find_active_physical_allocation_reference(1, grant.arg1, pages).is_none());
         for i in 0..pages {
             let va = grant.arg1 + i * PAGE_SIZE;

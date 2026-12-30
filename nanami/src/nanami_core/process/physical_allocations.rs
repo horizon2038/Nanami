@@ -43,7 +43,7 @@ pub(super) struct PhysicalAllocations {
     references: ReferenceCounts,
     lookup: core::cell::RefCell<AllocationLookup>,
     // A hint for when to build the optional index, never a cached result.
-    page_miss_work: core::cell::Cell<(usize, usize)>,
+    page_probe_work: core::cell::Cell<(usize, usize)>,
     // One hole proved by a full walk of BOTH active and deferred backing.
     // Splitting extents, swapping backing at the same VA, deferring or
     // deleting records cannot fill it. Insertion and rebinding can.
@@ -117,8 +117,8 @@ use allocation_nodes::{Slot, NODES_PER_CHUNK};
 // Activate optional buckets only after an expensive ownership walk. This is
 // a work threshold, not a limit on process mappings or physical allocations.
 const LOOKUP_SCAN_THRESHOLD: usize = 1024;
-// Amortize indexing over several complete walks for a medium-sized owner.
-const PAGE_MISS_WORK_THRESHOLD: usize = 4 * LOOKUP_SCAN_THRESHOLD;
+// Amortize indexing over repeated page searches for a medium-sized owner.
+const PAGE_PROBE_WORK_THRESHOLD: usize = 4 * LOOKUP_SCAN_THRESHOLD;
 // Bound request-local probe work, not ownership, mapping or result counts.
 const SMALL_INDEXED_RANGE_PAGES: usize = 64;
 
@@ -939,36 +939,39 @@ impl PhysicalAllocations {
         }
         let mut next = self.heads(state).get(pid);
         let mut inspected = 0;
+        let mut result = None;
         while let Some(index) = next {
             let node = self.nodes.read(index);
             #[cfg(test)]
             self.point_visits.set(self.point_visits.get() + 1);
+            inspected += 1;
             if node.allocation.base_va == base && node.allocation.page_count == pages {
-                return Some(node.allocation);
+                result = Some(node.allocation);
+                break;
             }
             next = node.next.get();
-            inspected += 1;
             if inspected == LOOKUP_SCAN_THRESHOLD && next.is_some() && self.index_owner(pid) {
                 return self.find_indexed(state, pid, base, pages);
             }
         }
-        // Releasing untouched reservations can repeatedly miss just below
-        // the single-walk threshold. Charge only complete active page misses.
+        // Probing all pages of a split DMA grant can walk the same owner
+        // quadratically without ever crossing the single-walk threshold.
+        // Charge long active page hits as well as misses on untouched RAM.
         // Switching owners or reusing a PID can only change when we index.
         if state == AllocationState::Active && pages == 1
             && inspected > SMALL_INDEXED_RANGE_PAGES && inspected <= LOOKUP_SCAN_THRESHOLD
         {
-            let (owner, work) = self.page_miss_work.get();
+            let (owner, work) = self.page_probe_work.get();
             let work = if owner == pid { work + inspected } else { inspected };
-            if work >= PAGE_MISS_WORK_THRESHOLD {
-                self.page_miss_work.set((pid, 0));
+            if work >= PAGE_PROBE_WORK_THRESHOLD {
+                self.page_probe_work.set((pid, 0));
                 // The completed walk is authoritative even if allocation fails.
                 self.index_owner(pid);
             } else {
-                self.page_miss_work.set((pid, work));
+                self.page_probe_work.set((pid, work));
             }
         }
-        None
+        result
     }
 
     fn find_indexed(
@@ -2800,11 +2803,33 @@ mod tests {
     }
 
     #[test]
+    fn long_active_page_hits_survive_optional_index_failure_and_retry() {
+        let mut a = PhysicalAllocations::default();
+        let first = sample(0, 1, 1);
+        for i in 0..512 { a.insert(Active, 1, sample(i * 4096, i + 1, 1)); }
+        a.lookup.get_mut().fail_growth = true;
+        for _ in 0..PAGE_PROBE_WORK_THRESHOLD / 512 {
+            assert!(a.find(Active, 1, 0, 1) == Some(first));
+            assert!(a.lookup.borrow().owners.get(1).is_none());
+        }
+        assert!(!a.lookup.borrow().fail_growth);
+        assert_lookup_integrity(&a, &[1]);
+        for _ in 0..PAGE_PROBE_WORK_THRESHOLD / 512 {
+            assert!(a.find(Active, 1, 0, 1) == Some(first));
+        }
+        assert!(a.lookup.borrow().owners.get(1).is_some());
+        assert_lookup_integrity(&a, &[1]);
+        assert!(a.defer(1, 0, 1) == Some(first));
+        assert!(a.find(Active, 1, 0, 1).is_none());
+        assert!(a.find(AllocationState::Deferred, 1, 0, 1) == Some(first));
+    }
+
+    #[test]
     fn repeated_page_misses_amortize_indexing_without_caching_absence() {
         let mut a = PhysicalAllocations::default();
         let missing = 0x800000;
         for i in 0..512 { a.insert(Active, 1, sample(i * 4096, i + 1, 1)); }
-        for _ in 1..PAGE_MISS_WORK_THRESHOLD / 512 {
+        for _ in 1..PAGE_PROBE_WORK_THRESHOLD / 512 {
             assert!(a.find(Active, 1, missing, 1).is_none());
             assert!(a.lookup.borrow().owners.get(1).is_none());
         }

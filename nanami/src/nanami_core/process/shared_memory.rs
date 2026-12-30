@@ -481,6 +481,24 @@ impl ProcessManager {
         Ok(())
     }
 
+    /// Install the full set before the first write. No stream with a copied
+    /// prefix or an uncertain write may replace its backing.
+    pub(crate) fn register_source_pages(&mut self, pid: usize, reservation: SharedMemoryReservation,
+        pages: &[usize]) -> Result<SharedMemoryReservation, CapabilityError> {
+        let pid = self.memory_owner_pid(pid);
+        if pages.len() != reservation.page_count || reservation.references != ReferenceUnit::SourceExtent
+            || self.source_initialization(pid, reservation.base_va).and_then(|p| p.copied) != Some(0)
+            || self.shared_memory_reservation(pid, reservation.base_va, pages.len()) != Some(reservation)
+        {
+            return Err(CapabilityError::IllegalOperation);
+        }
+        self.register_pool_aliases(pid, reservation.base_va, reservation.start_slot, pages.iter().copied())?;
+        // Registration only changes the physical ledger.
+        let stored = self.shared_memory.get_mut(&pid).unwrap().active.get_mut(&reservation.base_va).unwrap();
+        stored.references = ReferenceUnit::SourcePage;
+        Ok(*stored)
+    }
+
     pub fn source_initialization(&self, pid: usize, base: usize) -> Option<SourceInitialization> {
         let pid = self.memory_owner_pid(pid);
         self.shared_memory.get(&pid)?.initializing.get(&base).copied()

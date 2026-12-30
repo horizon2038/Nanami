@@ -17,6 +17,7 @@ fn align_down(value: usize, alignment: usize) -> usize {
 
 #[path = "../../nanami/src/nanami_core/physical_allocator.rs"]
 mod ram_allocator;
+use ram_allocator::SourceRam;
 
 #[derive(Default)]
 struct Machine {
@@ -31,6 +32,7 @@ struct Machine {
     freed: usize,
     zero_calls: usize,
     initialization_calls: usize,
+    source_copies: Vec<(usize, usize, usize, usize)>,
     large_initialization: bool,
     large_zero_initializations: usize,
     user_map_calls: usize,
@@ -188,6 +190,23 @@ impl Memory {
     }
     fn allocate_physical_any(&mut self, bytes: usize) -> Result<usize, CapabilityError> {
         self.allocate_ram(bytes, false)
+    }
+    fn allocate_source_ram(&mut self, bytes: usize) -> Result<SourceRam, CapabilityError> {
+        if machine(|m| m.ram.is_none()) {
+            return self.allocate_page_aligned_ram(bytes).map(SourceRam::Extent);
+        }
+        machine(|m| {
+            operation(m)?;
+            let grant = m.ram.as_mut().unwrap().allocate_source_ram(bytes)
+                .map_err(|_| CapabilityError::IllegalOperation)?;
+            match &grant {
+                SourceRam::Extent(first) => { assert!(m.live.insert(*first, bytes / PAGE_SIZE).is_none()); }
+                SourceRam::Pages(pages) => {
+                    for &page in pages { assert!(m.live.insert(page, 1).is_none()); }
+                }
+            }
+            Ok(grant)
+        })
     }
     fn allocate_page_aligned_ram(&mut self, bytes: usize) -> Result<usize, CapabilityError> {
         self.allocate_ram(bytes, true)
@@ -426,8 +445,9 @@ impl Alpha {
         }
         Ok(true)
     }
-    fn initialize_owned_physical_pages(&mut self, first: usize, pages: usize, _: PageSource) -> Result<(), CapabilityError> {
+    fn initialize_owned_physical_pages(&mut self, first: usize, pages: usize, source: PageSource) -> Result<(), CapabilityError> {
         machine(|m| {
+            m.source_copies.push((first, pages, source.address, source.bytes));
             m.initialization_calls += 1;
             operation(m)?;
             for p in first..first+pages { assert!(m.pool_frames.contains_key(&pool_frame(p))); m.zeroed.insert(p); }

@@ -32,6 +32,12 @@ pub struct PhysicalAllocation {
     pub is_device: bool,
 }
 
+/// An immutable source has one virtual address but no physical address ABI.
+pub(crate) enum SourceRam {
+    Extent(usize),
+    Pages(Vec<usize>),
+}
+
 #[derive(Clone, Copy)]
 pub struct PhysicalMemoryInfo {
     pub total_pages: usize,
@@ -481,10 +487,59 @@ impl PhysicalAllocator {
         let base = self.normal.find_first_fit(pages)
             .or_else(|| self.normal.adjacent_fit(pages))
             .ok_or(PhysicalAllocError::OutOfMemory)?;
+        self.allocate_checked_run(base, pages)
+    }
+
+    fn allocate_checked_run(
+        &mut self, base: usize, pages: usize,
+    ) -> Result<PhysicalAllocation, PhysicalAllocError> {
         if base.checked_add(pages).is_none_or(|end| end > usize::MAX >> PAGE_BITS) {
             return Err(PhysicalAllocError::OutOfMemory);
         }
-        self.allocate_at(base << PAGE_BITS, size_bytes, false)
+        self.allocate_at(base << PAGE_BITS, pages << PAGE_BITS, false)
+    }
+
+    /// Prefer the single-reference representation. A large library can also
+    /// occupy several ordinary RAM runs separated by live or device pages.
+    pub(crate) fn allocate_source_ram(&mut self, bytes: usize) -> Result<SourceRam, PhysicalAllocError> {
+        if bytes == 0 || !is_page_aligned(bytes) {
+            return Err(PhysicalAllocError::InvalidArgument);
+        }
+        match self.allocate_page_aligned_ram(bytes) {
+            Ok(run) => return Ok(SourceRam::Extent(run.base_page)),
+            Err(PhysicalAllocError::OutOfMemory) => {}
+            Err(error) => return Err(error),
+        }
+        let count = bytes >> PAGE_BITS;
+        if count < 2 || count > self.normal.free_page_count() {
+            return Err(PhysicalAllocError::OutOfMemory);
+        }
+        let mut pages = Vec::new();
+        pages.try_reserve_exact(count).map_err(|_| PhysicalAllocError::OutOfMemory)?;
+        // The pool only shrinks until completion. Once a buddy size is
+        // exhausted, no further search at that size is needed.
+        let mut size = 1usize << (count - 1).ilog2();
+        while pages.len() < count {
+            size = size.min(count - pages.len());
+            let run = match self.normal.find_first_fit(size) {
+                Some(base) => self.allocate_checked_run(base, size),
+                None if size > 1 => {
+                    size = 1usize << (size - 1).ilog2();
+                    continue;
+                }
+                None => Err(PhysicalAllocError::OutOfMemory),
+            };
+            match run {
+                Ok(run) => pages.extend(run.base_page..run.base_page + size),
+                Err(error) => {
+                    for &page in pages.iter().rev() {
+                        self.free(page << PAGE_BITS, PAGE_SIZE)?;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(SourceRam::Pages(pages))
     }
 
     /// Reserve an aligned power-of-two RAM block within an untyped extent.

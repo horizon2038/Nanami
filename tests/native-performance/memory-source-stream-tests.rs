@@ -309,3 +309,137 @@ fn streamed_begin_initialization_failure_rolls_back_unpublished_source_and_allow
         assert_empty();
     }
 }
+
+fn scattered_library_ram() {
+    machine(|m| {
+        let mut ram = ram_allocator::PhysicalAllocator::new();
+        for (first, pages, device) in [
+            (0x8000, 4, false), (0x8004, 32, true), (0x9000, 2, false),
+            (0x9100, 1, false), (0x9200, 1, false),
+        ] {
+            ram.add_region(first * PAGE_SIZE, pages * PAGE_SIZE, device, false)
+                .unwrap_or_else(|_| panic!("RAM region"));
+        }
+        assert_eq!(ram.memory_info().free_pages, 8);
+        m.ram = Some(ram);
+    });
+}
+
+fn scattered_free_pages() -> usize {
+    machine(|m| m.ram.as_ref().unwrap().memory_info().free_pages)
+}
+
+#[test]
+fn fragmented_stream_handles_a_split_append_and_preserves_the_snapshot_after_close() {
+    let mut a = large_arena();
+    let (input, _) = a.handle_shared_memory_request(owned_request(5 * PAGE_SIZE, 0, 0)).unwrap();
+    scattered_library_ram();
+    let bytes = 7 * PAGE_SIZE + 13;
+    let (source, copied) = a.handle_memory_source_request(begin(input, bytes, 3 * PAGE_SIZE)).unwrap();
+    assert_eq!(copied, 3 * PAGE_SIZE);
+    assert_eq!(scattered_free_pages(), 0);
+    assert!(a.check_private_snapshot_source(1, source, PAGE_SIZE).is_err());
+    let append = OsRequestEvent {
+        identifier: 1, arg0: source, arg1: copied, arg2: input, arg3: bytes - copied,
+    };
+    assert_eq!(a.handle_memory_source_request(append), Ok((source, bytes)));
+    assert!(a.handle_memory_source_request(append).is_err());
+    let copies = machine(|m| m.source_copies.clone());
+    let mut cursor = 0;
+    for (first, pages, address, copied) in copies {
+        let local = if cursor < 3 * PAGE_SIZE { cursor } else { cursor - 3 * PAGE_SIZE };
+        assert_eq!(address, input + local);
+        assert_eq!(copied, (bytes - cursor).min(pages * PAGE_SIZE));
+        for offset in 0..pages {
+            let va = source + cursor + offset * PAGE_SIZE;
+            assert_eq!(a.processes.vm_space(1).unwrap().find_frame(va), Some(pool_frame(first + offset)));
+        }
+        cursor += copied;
+    }
+    assert_eq!(cursor, bytes);
+    let len = 8 * PAGE_SIZE;
+    a.check_private_snapshot_source(1, source, len).unwrap();
+    let refs = a.processes.physical_pages_in_range(1, source, source + len);
+    assert_eq!(refs.len(), 8);
+    let mut physical: Vec<_> = refs.iter().map(|page| page.base_page).collect();
+    physical.sort_unstable();
+    assert_eq!(physical, [0x8000, 0x8001, 0x8002, 0x8003, 0x9000, 0x9001, 0x9100, 0x9200]);
+    for (i, page) in refs.iter().enumerate() {
+        let va = source + i * PAGE_SIZE;
+        let vm = a.processes.vm_space(1).unwrap();
+        assert_eq!(vm.permissions(va), 0);
+        assert_eq!(vm.find_frame(va), Some(pool_frame(page.base_page)));
+    }
+    let e = a.processes.find_entry_by_pid(2).unwrap();
+    a.processes.install_process(2, 1, e.root_slot, e.root_node, e.pcb, e.address_space, e.os_port,
+        e.os_port_identifier, e.affinity, e.next_frame_slot, e.user_heap_next_va, e.user_heap_limit_va).unwrap();
+    a.processes.seal_capabilities(2).unwrap();
+    let dst = 0x500000;
+    a.map_process_private_snapshot(1, 2, source, dst, len, 5).unwrap();
+    release(&mut a, 1, source, 8).unwrap();
+    assert_eq!(scattered_free_pages(), 0);
+    for (i, page) in refs.iter().enumerate() {
+        let va = dst + i * PAGE_SIZE;
+        let frame = a.processes.vm_space(2).unwrap().find_frame(va).unwrap();
+        assert_eq!(frame, pool_frame(page.base_page));
+        arch::address_space::unmap(e.address_space, frame, va).unwrap();
+        a.processes.vm_space_mut(2).unwrap().forget_frame(va);
+        a.processes.retire_active_physical_allocation(2, va, 1, |p, last| {
+            assert!(last);
+            a.memory.free_physical(p.base_page * PAGE_SIZE, PAGE_SIZE)
+        }).unwrap();
+    }
+    assert_eq!(scattered_free_pages(), 8);
+    machine(|m| m.ram = None);
+    release(&mut a, 1, input, 5).unwrap();
+    assert_empty();
+}
+
+#[test]
+fn fragmented_stream_does_not_leak_or_publish_on_exhaustion_or_cancel() {
+    let mut a = large_arena();
+    let (input, _) = a.handle_shared_memory_request(owned_request(PAGE_SIZE, 0, 0)).unwrap();
+    scattered_library_ram();
+    for _ in 0..3 {
+        assert!(a.handle_memory_source_request(begin(input, 9 * PAGE_SIZE, PAGE_SIZE)).is_err());
+        assert_eq!(scattered_free_pages(), 8);
+        let (source, _) = a.handle_memory_source_request(begin(input, 8 * PAGE_SIZE, PAGE_SIZE)).unwrap();
+        assert_eq!(scattered_free_pages(), 0);
+        assert!(a.check_private_snapshot_source(1, source, PAGE_SIZE).is_err());
+        release(&mut a, 1, source, 8).unwrap();
+        assert_eq!(scattered_free_pages(), 8);
+    }
+    machine(|m| m.ram = None);
+    release(&mut a, 1, input, 1).unwrap();
+    assert_empty();
+}
+
+#[test]
+fn fragmented_stream_closes_on_each_failure_inside_a_multi_run_write() {
+    // Allocation + eight Frame conversions + four initializer calls.
+    for failure in 1..=13 {
+        let mut a = large_arena();
+        let (input, _) = a.handle_shared_memory_request(owned_request(8 * PAGE_SIZE, 0, 0)).unwrap();
+        scattered_library_ram();
+        let req = begin(input, 8 * PAGE_SIZE, 8 * PAGE_SIZE);
+        machine(|m| m.fail_at = Some(m.operation + failure));
+        assert!(a.handle_memory_source_request(req).is_err());
+        assert_eq!(scattered_free_pages(), 8);
+        machine(|m| m.fail_at = None);
+        let (base, n) = a.handle_memory_source_request(begin(input, 8 * PAGE_SIZE, PAGE_SIZE)).unwrap();
+        let append = OsRequestEvent {
+            identifier: 1, arg0: base, arg1: n, arg2: input, arg3: 7 * PAGE_SIZE,
+        };
+        // Includes failures after several runs have been written.
+        machine(|m| m.fail_at = Some(m.operation + failure.min(11)));
+        assert!(a.handle_memory_source_request(append).is_err());
+        machine(|m| m.fail_at = None);
+        assert_eq!(a.handle_memory_source_request(append), Err(CapabilityError::IllegalOperation));
+        assert!(a.check_private_snapshot_source(1, base, PAGE_SIZE).is_err());
+        release(&mut a, 1, base, 8).unwrap();
+        assert_eq!(scattered_free_pages(), 8);
+        machine(|m| m.ram = None);
+        release(&mut a, 1, input, 8).unwrap();
+        assert_empty();
+    }
+}

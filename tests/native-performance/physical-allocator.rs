@@ -260,6 +260,62 @@ fn page_aligned_dma_matches_contiguous_runs_across_every_small_free_map() {
 }
 
 #[test]
+fn source_ram_covers_every_small_map_and_uses_pages_only_across_holes() {
+    use production::SourceRam;
+    const N: usize = 9;
+    for free in 0usize..1 << N {
+        let mut ram = normal(N);
+        ram.add_region((N + 1) * PAGE, 32 * PAGE, true, false).unwrap_or_else(|_| panic!("device"));
+        for i in 0..N {
+            if free & (1 << i) == 0 { allocate(&mut ram, i + 1, 1); }
+        }
+        for count in 1..=N {
+            let before = ram.memory_info().free_pages;
+            let mask = (1 << count) - 1;
+            let fits = (0..=N - count).any(|start| (free >> start) & mask == mask);
+            match ram.allocate_source_ram(count * PAGE) {
+                Ok(SourceRam::Extent(first)) => {
+                    assert!(fits);
+                    assert!(first > 0 && first + count <= N + 1);
+                    assert_eq!((free >> (first - 1)) & mask, mask);
+                    release(&mut ram, first, count);
+                }
+                Ok(SourceRam::Pages(pages)) => {
+                    assert!(!fits);
+                    assert_eq!(pages.len(), count);
+                    assert_eq!(ram.memory_info().free_pages, before - count);
+                    let mut left = free;
+                    for page in pages.into_iter().rev() {
+                        assert!((1..=N).contains(&page));
+                        let bit = 1 << (page - 1);
+                        assert_ne!(left & bit, 0);
+                        left &= !bit;
+                        release(&mut ram, page, 1);
+                    }
+                }
+                Err(PhysicalAllocError::OutOfMemory) => assert!(count > before),
+                _ => panic!("unexpected RAM error"),
+            }
+            assert_eq!(ram.memory_info().free_pages, before);
+        }
+    }
+}
+
+#[test]
+fn source_ram_returns_earlier_runs_if_the_last_address_is_unrepresentable() {
+    let mut ram = PhysicalAllocator::new();
+    ram.add_region(4 * PAGE, 4 * PAGE, false, false).unwrap_or_else(|_| panic!("normal RAM"));
+    ram.add_region(usize::MAX & !(PAGE - 1), PAGE, false, false)
+        .unwrap_or_else(|_| panic!("high region"));
+    let before = production::free_lists(&ram);
+    for size in [0, PAGE - 1, PAGE + 1, usize::MAX, 5 * PAGE] {
+        assert!(ram.allocate_source_ram(size).is_err());
+        assert_eq!(production::free_lists(&ram), before);
+    }
+    assert_eq!(allocation_result(ram.allocate_page_aligned_ram(4 * PAGE)), Ok((4, 4, false)));
+}
+
+#[test]
 fn page_aligned_dma_prefers_a_single_block_and_reuses_split_indexed_runs() {
     let mut ram = normal(2048);
     let mut control = normal(2048);

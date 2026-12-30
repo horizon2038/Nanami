@@ -20,7 +20,7 @@ use sources::PhysicalSource;
 
 use crate::nanami_core::kernel_object::{self, KernelObjectKind};
 use crate::nanami_core::physical_allocator::{
-    PhysicalAllocError, PhysicalAllocator, PhysicalMemoryInfo,
+    PhysicalAllocError, PhysicalAllocator, PhysicalMemoryInfo, SourceRam,
 };
 use crate::nanami_core::vm_space::VmTracker;
 use crate::nanami_utils::descriptor::{make_child_slot_descriptor, make_root_slot_descriptor};
@@ -699,6 +699,13 @@ impl MemoryManager {
             .ok_or(CapabilityError::InvalidArgument)?
             .allocate_page_aligned_ram(size_bytes)
             .map(|allocation| allocation.base_page)
+            .map_err(map_physical_alloc_error)
+    }
+
+    pub(crate) fn allocate_source_ram(&mut self, bytes: usize) -> Result<SourceRam, CapabilityError> {
+        self.physical_allocator.as_mut()
+            .ok_or(CapabilityError::InvalidArgument)?
+            .allocate_source_ram(bytes)
             .map_err(map_physical_alloc_error)
     }
 

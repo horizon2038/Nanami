@@ -504,6 +504,7 @@ fn create_buffer(runtime: &mut Runtime, id: Word, data: &mut [u8]) -> Result<(),
             anonymous: false,
             retirement_uncertain: false,
             backing: None,
+            granted: None,
             pages: Default::default(),
             resident: Default::default(),
             size: bytes,
@@ -634,9 +635,8 @@ fn present(runtime: &mut Runtime, id: Word, framebuffer: u32) -> Result<(), i32>
     Ok(())
 }
 
-// Resolve a group of resident GEM pages with one tree walk. Look up
-// holes individually, outside the RefCell borrow, since the ordinary
-// pager can allocate a page or reject an unmapped render lease.
+// Render grants already have a complete page directory. For sparse GEM
+// pages use one tree walk and resolve holes outside the RefCell borrow.
 fn scanout_pages(
     runtime: &mut Runtime, memory: Word, first: Word, pages: &mut [Word],
 ) -> Result<(), i32> {
@@ -647,6 +647,11 @@ fn scanout_pages(
     }
     let mut missing = (1usize << pages.len()) - 1;
     if let Some(Object::Memory(file)) = runtime.poll_objects.get(memory) {
+        if let Some(grant) = &file.granted {
+            let span = grant.get(first..).and_then(|rest| rest.get(..pages.len())).ok_or(EFAULT)?;
+            pages.copy_from_slice(span);
+            return Ok(());
+        }
         for (&index, &address) in file.pages.borrow().range(first..) {
             let i = index - first;
             if i >= pages.len() { break; }

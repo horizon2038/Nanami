@@ -305,7 +305,7 @@ fn install_blob(
     header.resource = lease.resource();
     let memory = r.poll_objects.insert(Object::Memory(MemoryFile {
         sysv: None, anonymous: false, retirement_uncertain: false, backing: None,
-        pages: core::cell::RefCell::new(pages.into_iter().enumerate().collect()),
+        granted: Some(pages), pages: Default::default(),
         resident: Default::default(), size: bytes, offset: 0, status_flags: 0, seals: 0,
         maps: Vec::new(),
     })).ok_or(ENOMEM)?;

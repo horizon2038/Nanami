@@ -126,6 +126,7 @@ pub(super) fn create(
             anonymous: false,
             retirement_uncertain: false,
             backing: None,
+            granted: None,
             pages: Default::default(),
             resident: Default::default(),
             size: 0,
@@ -150,13 +151,19 @@ pub(super) fn size(runtime: &Runtime, file: LinuxFile) -> Result<Word, i32> {
     Ok(object(runtime, file.resource)?.size)
 }
 
+// Only sparse RAM files can have holes. A missing provider page must
+// never be satisfied by an unrelated zero page or newly allocated RAM.
+fn known_page(memory: &MemoryFile, index: Word) -> Result<Option<Word>, i32> {
+    match &memory.granted {
+        Some(pages) => pages.get(index).copied().map(Some).ok_or(EFAULT),
+        None => Ok(memory.pages.borrow().get(&index).copied()),
+    }
+}
+
 pub(super) fn page(runtime: &Runtime, id: Word, index: Word) -> Result<Word, i32> {
     let memory = object(runtime, id)?;
-    if let Some(address) = memory.pages.borrow().get(&index).copied() {
+    if let Some(address) = known_page(memory, index)? {
         return Ok(address);
-    }
-    if runtime.poll_objects.render_leases.contains_key(&id) {
-        return Err(EFAULT);
     }
     let address = if let Some(fd) = memory.backing {
         let offset = index * LINUX_PAGE_SIZE;
@@ -174,6 +181,11 @@ pub(super) fn page(runtime: &Runtime, id: Word, index: Word) -> Result<Word, i32
 
 fn backing_pages(runtime: &Runtime, id: Word, first: Word, sources: &mut [Word]) -> Result<(), i32> {
     let memory = object(runtime, id)?;
+    if let Some(pages) = &memory.granted {
+        let span = pages.get(first..).and_then(|rest| rest.get(..sources.len())).ok_or(EFAULT)?;
+        sources.copy_from_slice(span);
+        return Ok(());
+    }
     if sources.len() > 1 && sources.len() <= OS_MEMORY_PAGES_MAX && memory.backing.is_none()
         && (cfg!(test) || BATCH_ANONYMOUS_PAGES)
     {
@@ -260,8 +272,7 @@ pub(super) fn io(
                     );
                 }
             } else {
-                let address = object(runtime, file.resource)?.pages.borrow()
-                    .get(&(current / LINUX_PAGE_SIZE)).copied();
+                let address = known_page(object(runtime, file.resource)?, current / LINUX_PAGE_SIZE)?;
                 if let Some(address) = address {
                     super::copyout_from(runtime, pid, target, address + in_page, chunk)?;
                 } else {
@@ -742,8 +753,9 @@ pub(super) fn map(
             return alias_anonymous_range(runtime, file.resource, mapping, valid);
         }
         for page_offset in (0..valid).step_by(LINUX_PAGE_SIZE) {
-            let source = object(runtime, file.resource)?.pages.borrow()
-                .get(&((offset + page_offset) / LINUX_PAGE_SIZE)).copied();
+            let source = known_page(
+                object(runtime, file.resource)?, (offset + page_offset) / LINUX_PAGE_SIZE,
+            )?;
             // This destination is still an unbacked reservation. Copy
             // through Alpha's initializer and publish final rights once;
             // do not alias mutable memfd backing as an immutable snapshot.
@@ -820,6 +832,7 @@ pub(super) fn map_shared_file(
         anonymous: false,
         retirement_uncertain: false,
         backing: Some(fd),
+        granted: None,
         pages: Default::default(),
         resident: Default::default(),
         size,
@@ -1307,7 +1320,7 @@ pub(super) fn unmap(runtime: &mut Runtime, pid: Word, base: Word, bytes: Word) -
 
 pub(super) fn allocate(runtime: &mut Runtime, file: LinuxFile, offset: Word, end: Word, keep_size: bool) -> Result<Word, i32> {
     let memory = object(runtime, file.resource)?;
-    if memory.backing.is_some() {
+    if memory.backing.is_some() || memory.granted.is_some() {
         return Err(EBADF);
     }
     // Reservation does not change existing bytes. WRITE seals forbid writes,
@@ -1335,6 +1348,7 @@ pub(super) fn truncate(runtime: &mut Runtime, file: LinuxFile, length: Word) -> 
         return Err(EINVAL);
     }
     let memory = object(runtime, file.resource)?;
+    if memory.granted.is_some() { return Err(EBADF); }
     let old = memory.size;
     if (length < old && memory.seals & SEAL_SHRINK != 0)
         || (length > old && memory.seals & SEAL_GROW != 0)
@@ -1655,6 +1669,7 @@ pub(super) fn allocate_ring(runtime: &mut Runtime, bytes: Word) -> Result<Word, 
             backing: None,
             anonymous: true,
             retirement_uncertain: false,
+            granted: None,
             pages: Default::default(),
             resident: Default::default(),
             size: bytes,
@@ -1719,6 +1734,7 @@ pub(super) fn map_anonymous(
             anonymous: true,
             retirement_uncertain: false,
             backing: None,
+            granted: None,
             pages: Default::default(),
             resident: Default::default(),
             size: bytes,

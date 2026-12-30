@@ -1262,6 +1262,33 @@ fn transfer_exchange_keeps_a_poll_boundary_for_an_active_producer() {
 }
 
 #[test]
+fn render_page_directory_preserves_every_provider_address_without_sparse_nodes() {
+    gpu::TRACE.with_borrow_mut(|trace| *trace = Default::default());
+    let mut r = runtime();
+    let client = virtgpu::open(&mut r, 1, 0).unwrap();
+    let params = [1u64, 4, 2, 1];
+    let mut args = [2, params.as_ptr() as u64];
+    assert_eq!(call(&mut r, client, CONTEXT, &mut args), Ok(Some(0)));
+    const PAGES: Word = 469;
+    let mut create = [2 | (1 << 32), 0, (PAGES * LINUX_PAGE_SIZE) as u64, 0, 0, 0];
+    assert_eq!(call(&mut r, client, BLOB, &mut create), Ok(Some(0)));
+    let id = *r.poll_objects.render_leases.keys().next().unwrap();
+    for (index, address) in gpu::TRACE.with_borrow(|trace| trace.directory(PAGES))
+        .into_iter().enumerate().rev()
+    {
+        assert_eq!(memfd::page(&r, id, index), Ok(address));
+    }
+    for index in [PAGES, Word::MAX] {
+        assert_eq!(memfd::page(&r, id, index), Err(EFAULT));
+    }
+    assert!(r.poll_objects.memory_mut(id).unwrap().pages.get_mut().is_empty());
+    assert_eq!(close_mapped_blob(&mut r, client, create[1] as u32), id);
+    assert!(r.poll_objects.render_leases.is_empty());
+    assert_eq!(memfd::page(&r, id, 0), Err(EBADF));
+    close_linux_fd(&mut r, 1, client).unwrap();
+}
+
+#[test]
 fn service_linear_transfer_across_pages_pins_both_stores_until_fence_signal() {
     use nanami_uapi::gpu::venus::render as api;
     use poll_objects::{syncobj::Snapshot, virtgpu::Fence};
@@ -1284,6 +1311,7 @@ fn service_linear_transfer_across_pages_pins_both_stores_until_fence_signal() {
     let second = memfd::page(&r, memory, 1).unwrap();
     assert_ne!(address, second);
     assert_eq!(memfd::page(&r, memory, 2), Err(EFAULT));
+    assert!(r.poll_objects.memory_mut(memory).unwrap().pages.get_mut().is_empty());
     let mut request = [handle, 31, 30 | 3 << 32, 1, 4094, 0];
     let mut bad = request;
     bad[4] = 8192 - 264 - 119;

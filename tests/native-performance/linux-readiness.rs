@@ -5146,7 +5146,7 @@ fn poll_typed_accessors_reject_wrong_kinds_and_keep_live_timer_values() {
         Object::Counter(EventCounter { value: 1, semaphore: false, edge_registered: false, nonblocking: false }),
         Object::Timer(Timer { clock: 1, deadline: Some(100), interval: 0, expirations: 0, nonblocking: false }),
         Object::Signals(SignalFd { mask: 0, nonblocking: false }),
-        Object::Memory(MemoryFile { sysv: None, anonymous: false, retirement_uncertain: false, backing: None, pages: Default::default(), resident: Default::default(), size: 0, offset: 0, status_flags: 0, seals: 0, maps: Vec::new() }),
+        Object::Memory(MemoryFile { sysv: None, anonymous: false, retirement_uncertain: false, backing: None, granted: None, pages: Default::default(), resident: Default::default(), size: 0, offset: 0, status_flags: 0, seals: 0, maps: Vec::new() }),
         Object::Epoll(Epoll { watches: Vec::new(), cursor: 0, source_mask: std::cell::Cell::new(None) }),
         Object::Ring(IoUring { memory: 0, sqes: 0, entries: 0, cq_entries: 0, cq_offset: 0, ring_bytes: 0, sqe_bytes: 0, array: false, head: 0, tail: 0, cancel_next: false, overflow: Default::default() }),
     ];
@@ -5913,6 +5913,37 @@ fn shared_memfd_profile_keeps_batched_work_separate_from_the_outer_map() {
 }
 
 #[test]
+fn render_directory_shared_mappings_preserve_the_offset_and_never_fill_holes() {
+    const PAGE: Word = LINUX_PAGE_SIZE;
+    for available in [0, 37, 38] {
+        let (mut r, file, expected) = final_memfd_fixture(0, 38, 2);
+        let memory = r.poll_objects.memory_mut(file.resource).unwrap();
+        let pages = std::mem::take(memory.pages.get_mut());
+        memory.granted = Some(pages.into_values().take(available).collect());
+        r.memfd_batch.borrow_mut().0 = Ok(true);
+        SHARE_PAGES_SUPPORT.with(|supported| supported.set(Some(true)));
+        assert_eq!(memfd::allocate(&mut r, file, 0, PAGE, true), Err(EBADF));
+        assert_eq!(memfd::truncate(&mut r, file, 0), Err(EBADF));
+        let mapping = memfd::map(&mut r, 1, 0, 37 * PAGE, 1, 1, file, PAGE);
+        if available == 38 {
+            let base = mapping.unwrap();
+            ALIASES.with_borrow(|aliases| {
+                for i in 1..38 {
+                    let alias = &aliases[&(1, base + (i - 1) * PAGE)];
+                    assert_eq!(&alias.0[..], expected[i]);
+                    assert_eq!(alias.0.as_ptr() as Word, memfd::page(&r, file.resource, i).unwrap());
+                }
+            });
+        } else {
+            assert_eq!(mapping, Err(EFAULT));
+            ALIASES.with_borrow(|aliases| assert!(aliases.is_empty()));
+        }
+        assert!(r.poll_objects.memory_mut(file.resource).unwrap().pages.get_mut().is_empty());
+        assert!(r.memfd_batch.borrow().1.is_empty());
+    }
+}
+
+#[test]
 fn shared_anonymous_constructor_batches_uniform_rights_without_copying_backing() {
     for offset in [0, LINUX_PAGE_SIZE] {
         for prot in [0, 1, 2, 3, 5, 7] {
@@ -6298,7 +6329,7 @@ fn memfd_inherit_snapshot_keeps_all_ids_and_order_across_inline_boundary() {
             let mut maps = Vec::with_capacity(2);
             maps.push(poll_objects::MemoryMapping { offset: 0, shared: false, ..lookup_mapping(1, va) });
             ids.push(r.poll_objects.insert(Object::Memory(MemoryFile {
-                sysv: None, anonymous: false, retirement_uncertain: false, backing: None, pages: Default::default(), resident: Default::default(),
+                sysv: None, anonymous: false, retirement_uncertain: false, backing: None, granted: None, pages: Default::default(), resident: Default::default(),
                 size: LINUX_PAGE_SIZE, offset: 0, status_flags: 0, seals: 0, maps,
             })).unwrap());
         }

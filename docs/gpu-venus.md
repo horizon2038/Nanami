@@ -165,6 +165,14 @@ contexts.
    pending ioctl. A late grant after cancellation is released. Closing
    the context retires any uncollected loan in the provider.
 
+For both synchronous and queued requests, Alter keeps the checked
+directory of page addresses for the lifetime of the render lease.
+This also applies to linear transfer buffers. Each address belongs
+to an individual page. Adjacent entries can refer to disjoint
+mappings. A device-only lease has an empty directory. A mapping
+outside the directory fails with `EFAULT`, and only the provider
+can retire these pages.
+
 See the [provider tests](../tests/native-performance/gpu/render.rs)
 and [Linux ioctl tests](../tests/native-performance/linux-virtgpu.rs).
 

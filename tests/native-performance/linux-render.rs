@@ -35,6 +35,10 @@ pub struct Trace {
 }
 
 impl Trace {
+    pub fn directory(&self, count: usize) -> Vec<Word> {
+        self.pages[self.pages.len() - count..].iter().map(|p| p.0.as_ptr() as Word).collect()
+    }
+
     fn page(&mut self) -> Word {
         let mut p = Box::new(Page([0;ring_notifications::BYTES]));
         let address = p.0.as_mut_ptr() as Word;

@@ -552,12 +552,15 @@ scanline boundaries in a single page walk. For spans of at least
 1 MiB that start and end on source page boundaries and have a
 64-byte aligned destination, the x86-64 supervisor uses integer
 [MOVNTI stores](https://intel.github.io/SDM/instruction/MOVNTI.html).
-It looks up groups of up to 16 resident pages in one walk of the GEM
-page map. Holes go through the ordinary pager and retain its access
-checks. The copy prefetches the first four cache lines of each page
-and streams 128 bytes at a time from each page in turn. It fences
-the writes before composing a cursor, publishing the buffer
-or returning a page lookup failure. The [DRM tests](../tests/native-performance/linux-drm.rs)
+It resolves groups of up to 16 pages at a time. A renderer-backed
+GEM buffer supplies a slice of its checked page directory. A short
+directory aborts the update before damage is published. For sparse
+GEM buffers, a single tree walk finds the resident pages and the
+ordinary pager handles holes. The copy prefetches the first four
+cache lines of each page and streams 128 bytes at a time from each
+page in turn. It fences the writes before composing a cursor,
+publishing the buffer or returning a page lookup failure.
+The [DRM tests](../tests/native-performance/linux-drm.rs)
 cover a missing page midway through a copy, a retry, partial updates,
 padded pitch and a misaligned destination.
 

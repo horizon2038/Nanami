@@ -624,6 +624,40 @@ fn large_scanout_preserves_pitch_bounds_and_recovers_after_a_missing_page() {
 
 #[cfg(target_arch = "x86_64")]
 #[test]
+fn packed_scanout_uses_the_render_directory_and_rejects_a_short_grant() {
+    const PAGE: usize = LINUX_PAGE_SIZE;
+    const COUNT: usize = 272; // Above the streaming threshold, in groups of 16.
+    let mut r = runtime();
+    r.graphics[0].width = PAGE / 4;
+    r.graphics[0].height = COUNT;
+    r.graphics[0].framebuffer_bytes = COUNT * PAGE;
+    r.framebuffer = vec![0xa5; COUNT * PAGE + 128].into_boxed_slice();
+    let start = 64 + r.framebuffer.as_ptr().align_offset(64);
+    r.display_offset = start;
+    let file = open(&mut r);
+    let (handle, pitch, bytes) = buffer(&mut r, file);
+    assert_eq!(bytes, COUNT * PAGE);
+    let id = fb(&mut r, file, handle, pitch);
+    let memory = r.poll_objects.drm_mut(file.resource).unwrap().buffers[&handle].view.memory;
+    let pixels: Vec<u8> = (0..bytes).map(|i| (i / PAGE) as u8).collect();
+    let sources = (0..COUNT).map(|i| pixels.as_ptr() as Word + (i * 13 % COUNT) * PAGE);
+    r.poll_objects.memory_mut(memory).unwrap().granted = Some(sources.collect());
+    modeset(&mut r, file, id);
+    assert_eq!(r.page_calls, 0);
+    for (i, page) in r.framebuffer[start..start + bytes].chunks_exact(PAGE).enumerate() {
+        assert!(page.iter().all(|&v| v == (i * 13 % COUNT) as u8));
+    }
+    r.damage.borrow_mut().clear();
+    r.poll_objects.memory_mut(memory).unwrap().granted.as_mut().unwrap().pop();
+    let mut dirty = [0; 24];
+    put(&mut dirty, 0, id);
+    assert_eq!(ioctl(&mut r, file, 0xb1, &mut dirty), Err(EFAULT));
+    assert_eq!(r.page_calls, 0);
+    assert!(r.damage.borrow().is_empty());
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
 fn packed_scanout_preserves_scattered_pages_and_retries_only_missing_backing() {
     const PAGES: usize = 275;
     let mut r = runtime();

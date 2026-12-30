@@ -126,7 +126,10 @@ pub struct MemoryFile {
     /// A retained POSIX FD for VFS-owned, read-only shared file pages. The FD
     /// outlives every guest alias; normal memfd/anonymous RAM has no backing.
     pub backing: Option<Word>,
-    /// Page index -> owned server mapping. Aliases reference the same RAM.
+    /// A render lease supplies the complete directory in page order. Some(empty)
+    /// is a device-only resource. These mappings are retired by the provider.
+    pub granted: Option<Vec<Word>>,
+    /// Sparse owned or VFS mappings. Always empty for a render lease.
     pub pages: RefCell<BTreeMap<Word, Word>>,
     /// On-demand aliases, keyed by VM group and guest page address.
     pub resident: RefCell<BTreeMap<(Word, Word), FilePageState>>,

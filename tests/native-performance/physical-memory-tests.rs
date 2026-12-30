@@ -2051,10 +2051,10 @@ fn webkit_dma_uses_one_contiguous_grant_across_distinct_frame_nodes() {
     memory.free_physical(start, PAGES * PAGE).unwrap();
     let free = memory.physical_memory_info().unwrap().free_pages;
     assert!(memory.allocate_physical_any(PAGES * PAGE).is_err());
-    assert!(memory.allocate_page_aligned_dma((PAGES + 1) * PAGE).is_err());
+    assert!(memory.allocate_page_aligned_ram((PAGES + 1) * PAGE).is_err());
     assert_eq!(memory.physical_memory_info().unwrap().free_pages, free);
 
-    let base = memory.allocate_page_aligned_dma(PAGES * PAGE).unwrap();
+    let base = memory.allocate_page_aligned_ram(PAGES * PAGE).unwrap();
     assert_eq!(base * PAGE, start);
     assert_eq!(memory.physical_memory_info().unwrap().free_pages, free - PAGES);
     let mut seen = std::collections::BTreeSet::new();
@@ -2075,7 +2075,7 @@ fn webkit_dma_uses_one_contiguous_grant_across_distinct_frame_nodes() {
         }
     });
     memory.free_physical(start, PAGES * PAGE).unwrap();
-    assert_eq!(memory.allocate_page_aligned_dma(PAGES * PAGE).unwrap(), base);
+    assert_eq!(memory.allocate_page_aligned_ram(PAGES * PAGE).unwrap(), base);
 }
 
 #[test]

@@ -8,6 +8,56 @@ fn begin(input: usize, bytes: usize, prefix: usize) -> OsRequestEvent {
     }
 }
 
+fn source_across_adjacent_blocks(stream: bool, bytes: usize) {
+    let mut a = alpha();
+    let entry = a.processes.find_entry_by_pid(1).unwrap();
+    a.processes.install_process(1, entry.reaper_pid, entry.root_slot, entry.root_node, entry.pcb,
+        entry.address_space, entry.os_port, entry.os_port_identifier, entry.affinity,
+        entry.next_frame_slot, entry.user_heap_next_va, 256 << 20).unwrap();
+    a.processes.ensure_vm_space_for_pid(1).unwrap();
+    let pages = bytes.div_ceil(PAGE_SIZE);
+    let first = 32768 + 3;
+    let (input, _) = a.handle_shared_memory_request(owned_request(PAGE_SIZE, 0, 0)).unwrap();
+    machine(|m| {
+        let mut ram = ram_allocator::PhysicalAllocator::new();
+        ram.add_region(first * PAGE_SIZE, pages * PAGE_SIZE, false, false)
+            .unwrap_or_else(|_| panic!("normal RAM"));
+        assert!(ram.allocate_any(pages * PAGE_SIZE).is_err());
+        m.ram = Some(ram);
+    });
+    let free = || machine(|m| m.ram.as_ref().unwrap().memory_info().free_pages);
+    for _ in 0..3 {
+        let req = if stream {
+            begin(input, bytes, PAGE_SIZE)
+        } else {
+            owned_request(bytes, input, PAGE_SIZE)
+        };
+        let (source, _) = a.handle_memory_source_request(req).unwrap();
+        let grant = a.processes.find_active_physical_allocation_reference(1, source, pages).unwrap();
+        assert_eq!((grant.base_page, grant.page_count, free()), (first, pages, 0));
+        // Incomplete streams must be releasable without ever exposing their tail.
+        if stream {
+            assert!(a.processes.shared_memory_containing_range(1, source, PAGE_SIZE).is_none());
+        }
+        release(&mut a, 1, source, pages).unwrap();
+        assert_eq!(free(), pages);
+    }
+    machine(|m| m.ram = None);
+    release(&mut a, 1, input, 1).unwrap();
+    assert_empty();
+}
+
+#[test]
+fn streamed_source_uses_adjacent_ram_for_the_debian_webkit_library() {
+    // libwebkit2gtk-4.1.so.0.24.8 on trixie occupies 23,727 pages.
+    source_across_adjacent_blocks(true, 97_185_552);
+}
+
+#[test]
+fn synchronous_source_uses_adjacent_normal_ram() {
+    source_across_adjacent_blocks(false, 17 * PAGE_SIZE);
+}
+
 #[test]
 fn streamed_source_query_is_native_only_and_creates_no_reservations() {
     let mut alpha = large_arena();

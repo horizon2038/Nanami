@@ -613,7 +613,7 @@ impl Alpha {
         initializer: Option<PageSource>, pid: usize, peer_pid: usize,
     ) -> Result<(usize, usize), CapabilityError> {
         let pages = bytes / PAGE_SIZE;
-        let base_page = match self.memory.allocate_physical_any(bytes) {
+        let base_page = match self.memory.allocate_page_aligned_ram(bytes) {
             Ok(page) => page,
             Err(error) => {
                 for mapping in mappings.iter() {

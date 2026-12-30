@@ -470,7 +470,7 @@ impl PhysicalAllocator {
 
     /// The caller needs contiguous normal RAM with only page alignment.
     /// Preserve the ordinary choice whenever one buddy block suffices.
-    pub fn allocate_page_aligned_dma(
+    pub fn allocate_page_aligned_ram(
         &mut self,
         size_bytes: usize,
     ) -> Result<PhysicalAllocation, PhysicalAllocError> {

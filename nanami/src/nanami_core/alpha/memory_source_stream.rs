@@ -46,7 +46,7 @@ impl Alpha {
             self.processes.recycle_shared_memory(pid, reservation);
             return Err(error);
         }
-        let first = match self.memory.allocate_physical_any(capacity) {
+        let first = match self.memory.allocate_page_aligned_ram(capacity) {
             Ok(first) => first,
             Err(error) => {
                 self.processes.recycle_shared_memory(pid, reservation);

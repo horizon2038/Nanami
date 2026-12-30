@@ -117,7 +117,7 @@ impl Alpha {
         let reservation = self.processes.reserve_process_heap_with(
             pid, page_count, PAGE_SIZE, PROCESS_FRAME_TOTAL_PAGES, 1,
             |bytes| if page_aligned {
-                self.memory.allocate_page_aligned_dma(bytes)
+                self.memory.allocate_page_aligned_ram(bytes)
             } else {
                 self.memory.allocate_physical_any(bytes)
             },

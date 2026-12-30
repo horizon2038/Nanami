@@ -15,8 +15,12 @@ fn align_down(value: usize, alignment: usize) -> usize {
     value & !(alignment - 1)
 }
 
+#[path = "../../nanami/src/nanami_core/physical_allocator.rs"]
+mod ram_allocator;
+
 #[derive(Default)]
 struct Machine {
+    ram: Option<ram_allocator::PhysicalAllocator>,
     frames: BTreeMap<usize, usize>,
     pool_frames: BTreeMap<usize, usize>,
     maps: BTreeMap<(usize, usize), usize>,
@@ -183,10 +187,28 @@ impl Memory {
         machine(|m| m.pool_frames.contains_key(&frame))
     }
     fn allocate_physical_any(&mut self, bytes: usize) -> Result<usize, CapabilityError> {
+        self.allocate_ram(bytes, false)
+    }
+    fn allocate_page_aligned_ram(&mut self, bytes: usize) -> Result<usize, CapabilityError> {
+        self.allocate_ram(bytes, true)
+    }
+    fn allocate_ram(&mut self, bytes: usize, page_aligned: bool) -> Result<usize, CapabilityError> {
         machine(|m| {
             operation(m)?;
-            let page = m.next_page;
-            m.next_page += bytes / PAGE_SIZE;
+            let page = if let Some(ram) = &mut m.ram {
+                let grant = if page_aligned {
+                    ram.allocate_page_aligned_ram(bytes)
+                } else {
+                    ram.allocate_any(bytes)
+                }.map_err(|_| CapabilityError::IllegalOperation)?;
+                assert!(!grant.is_device);
+                assert_eq!(grant.page_count, bytes / PAGE_SIZE);
+                grant.base_page
+            } else {
+                let page = m.next_page;
+                m.next_page += bytes / PAGE_SIZE;
+                page
+            };
             m.live.insert(page, bytes / PAGE_SIZE);
             Ok(page)
         })
@@ -218,6 +240,9 @@ impl Memory {
                 count != 0 && page + count <= base + length,
                 "wrong allocation range"
             );
+            if let Some(ram) = &mut m.ram {
+                ram.free(page * PAGE_SIZE, bytes).unwrap_or_else(|_| panic!("free RAM"));
+            }
             m.live.remove(&base);
             if base < page {
                 m.live.insert(base, page - base);

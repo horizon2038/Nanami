@@ -210,7 +210,7 @@ fn page_aligned_dma_uses_adjacent_ram_for_the_webkit_retry_sizes() {
     let mut ram = normal(pages);
     for bytes in [42_840_132usize, 42_844_160].repeat(3) {
         assert_eq!(allocation_result(ram.allocate_any(bytes)), Err(2));
-        assert_eq!(allocation_result(ram.allocate_page_aligned_dma(bytes)), Ok((1, pages, false)));
+        assert_eq!(allocation_result(ram.allocate_page_aligned_ram(bytes)), Ok((1, pages, false)));
         assert_eq!(ram.memory_info().free_pages, 0);
         release(&mut ram, 1, pages);
         assert_eq!(ram.memory_info().free_pages, pages);
@@ -224,13 +224,13 @@ fn page_aligned_dma_never_spans_a_gap_or_substitutes_device_pages() {
     ram.add_region(20 * PAGE, 32 * PAGE, true, false).unwrap_or_else(|_| panic!("device"));
     let before = production::free_lists(&ram);
     for size in [0, 11 * PAGE, usize::MAX] {
-        assert!(ram.allocate_page_aligned_dma(size).is_err());
+        assert!(ram.allocate_page_aligned_ram(size).is_err());
         assert_eq!(production::free_lists(&ram), before);
     }
-    assert_eq!(allocation_result(ram.allocate_page_aligned_dma(10 * PAGE)), Ok((10, 10, false)));
+    assert_eq!(allocation_result(ram.allocate_page_aligned_ram(10 * PAGE)), Ok((10, 10, false)));
     release(&mut ram, 10, 10);
     release(&mut ram, 9, 1);
-    assert_eq!(allocation_result(ram.allocate_page_aligned_dma(19 * PAGE)), Ok((1, 19, false)));
+    assert_eq!(allocation_result(ram.allocate_page_aligned_ram(19 * PAGE)), Ok((1, 19, false)));
 }
 
 #[test]
@@ -245,7 +245,7 @@ fn page_aligned_dma_matches_contiguous_runs_across_every_small_free_map() {
             let mask = (1 << count) - 1;
             let fits = (0..=N - count).any(|start| (free >> start) & mask == mask);
             let before = ram.memory_info().free_pages;
-            let result = allocation_result(ram.allocate_page_aligned_dma(count * PAGE - 3));
+            let result = allocation_result(ram.allocate_page_aligned_ram(count * PAGE - 3));
             assert_eq!(result.is_ok(), fits, "free={free:b}, count={count}");
             if let Ok((base, len, device)) = result {
                 assert_eq!((len, device), (count, false));
@@ -266,7 +266,7 @@ fn page_aligned_dma_prefers_a_single_block_and_reuses_split_indexed_runs() {
     for count in [1, 15, 3, 125, 65, 64] {
         let expected = allocation_result(control.allocate_any(count * PAGE));
         assert!(expected.is_ok());
-        assert_eq!(allocation_result(ram.allocate_page_aligned_dma(count * PAGE)), expected);
+        assert_eq!(allocation_result(ram.allocate_page_aligned_ram(count * PAGE)), expected);
         assert_eq!(production::free_lists(&ram), production::free_lists(&control));
     }
 
@@ -279,7 +279,7 @@ fn page_aligned_dma_prefers_a_single_block_and_reuses_split_indexed_runs() {
         let mut live = Vec::new();
         for _ in 0..1024 {
             let (page, pages, device) =
-                allocation_result(ram.allocate_page_aligned_dma(4 * PAGE)).unwrap();
+                allocation_result(ram.allocate_page_aligned_ram(4 * PAGE)).unwrap();
             assert_eq!((page % 8, pages, device), (2, 4, false));
             live.push(page);
         }
@@ -299,7 +299,7 @@ fn page_aligned_dma_checks_the_end_before_carving_any_pages() {
         .unwrap_or_else(|_| panic!("high region"));
     let before = production::free_lists(&ram);
     for pages in 1..=4 {
-        assert!(ram.allocate_page_aligned_dma(pages * PAGE).is_err());
+        assert!(ram.allocate_page_aligned_ram(pages * PAGE).is_err());
         assert_eq!(production::free_lists(&ram), before);
     }
 }

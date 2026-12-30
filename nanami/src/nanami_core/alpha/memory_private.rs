@@ -136,13 +136,14 @@ impl Alpha {
         // for an ineligible newest match at the same address.
         let mut cursor = vm.snapshot_page_cursor();
         let reserved = self.processes.single_page_reservations(source);
+        let mut pool = self.memory.physical_frame_reader();
         references.retain(|owner| {
             let Some(allocation) = owner.allocation(candidates) else { return false; };
             let (va, permissions) = candidates[owner.index()];
             if !can_share(va, permissions) { return false; }
             let expected = if allocation.owns_frame_cap {
                 Some(process_frame_descriptor(source_memory.root_node, allocation.start_slot))
-            } else { self.memory.physical_frame_descriptor_from_index(allocation.base_page) };
+            } else { pool(allocation.base_page) };
             let count = self.processes.physical_reference_count(allocation);
             expected.is_some_and(|frame| cursor.page_matches(va, frame, frame, count)) && !reserved(va)
         });

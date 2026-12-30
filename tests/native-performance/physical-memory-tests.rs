@@ -108,6 +108,9 @@ fn reserved_large_initialization_keeps_one_reservation_and_exports_only_small_fr
     assert_eq!(memory.physical_memory_info().unwrap().free_pages, reserved);
     memory.ensure_alpha_frames_for_allocation(first - 1, 1).unwrap();
     let key = memory.physical_frame_descriptor_from_index(first).unwrap();
+    let pages = [first, first + 1, first + 511, first - 1, first + 64];
+    let descriptors = pages.map(|page| memory.physical_frame_descriptor_from_index(page));
+    assert_eq!(pages.map(memory.physical_frame_reader()), descriptors);
     let maps = FAKE.with_borrow(|f| f.frame_maps.len());
     assert_eq!(memory.map_private_large_alias(key, None).unwrap().unwrap().1, 512);
     FAKE.with_borrow(|f| assert_eq!(f.frame_maps[maps..].iter().map(|&(_,bits)|bits).collect::<Vec<_>>(), vec![21]));
@@ -1686,6 +1689,46 @@ fn bounded_frame_ranges_coexist_with_later_ordinary_and_overlapping_requests() {
     assert_eq!(memory.physical_frame_descriptor_from_index(first),Some(original));
     let mut ranges=FAKE.with_borrow(|fake|fake.frames.values().map(|&(base,pages)|(base,base+pages*4096)).collect::<Vec<_>>());
     ranges.sort_unstable();assert!(ranges.windows(2).all(|pair|pair[0].1<=pair[1].0));
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn fork_frame_reader_does_not_confuse_private_slices_and_demoted_frames() {
+    let (mut memory, _) = boot(30, true);
+    let first = memory.allocate_private_large_frame().unwrap().unwrap().first;
+    let pages = (first..first + 512).chain((first..first + 512).rev());
+    let before = memory.frame_range_probe_count();
+    let slices: Vec<_> = pages.clone().map(memory.physical_frame_reader()).collect();
+    assert_eq!(memory.frame_range_probe_count() - before, 1);
+    for (i, value) in pages.clone().zip(&slices) {
+        assert_eq!(*value, memory.physical_frame_descriptor_from_index(i));
+        assert_ne!(value.unwrap() >> (usize::BITS - 1), 0);
+    }
+    memory.demote_private_large_pool(first).unwrap();
+    let before = memory.frame_range_probe_count();
+    let ordinary: Vec<_> = pages.clone().map(memory.physical_frame_reader()).collect();
+    assert_eq!(memory.frame_range_probe_count() - before, 1);
+    for (i, value) in pages.zip(ordinary) {
+        assert_eq!(value, memory.physical_frame_descriptor_from_index(i));
+        assert_eq!(value.unwrap() >> (usize::BITS - 1), 0);
+    }
+}
+
+#[test]
+fn fork_frame_reader_reuses_only_the_live_node_and_checks_every_page() {
+    let (mut memory, _) = boot(40, true);
+    let first = 0x200000000usize >> 12;
+    for start in [first, first + 256] {
+        memory.ensure_alpha_frames_for_allocation(start, 256).unwrap();
+    }
+    let pages = (first..first + 512).chain((first..first + 512).rev())
+        .chain([first + 512, usize::MAX, first, first + 255, first + 256]);
+    let expected: Vec<_> = pages.clone().map(|p| memory.physical_frame_descriptor_from_index(p)).collect();
+    let probes = memory.frame_range_probe_count();
+    let actual: Vec<_> = pages.map(memory.physical_frame_reader()).collect();
+    assert_eq!(actual, expected);
+    assert_eq!(actual[1024..1026], [None, None]);
+    assert!(memory.frame_range_probe_count() - probes <= 6);
 }
 
 #[test]

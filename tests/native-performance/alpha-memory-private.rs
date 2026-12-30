@@ -161,6 +161,9 @@ impl Memory {
     fn is_pool_frame_descriptor(&self, frame: usize) -> bool { frame >= 1_000_000_000 }
 }
 impl Memory {
+    fn physical_frame_reader(&self) -> impl FnMut(usize) -> Option<usize> + Copy + '_ {
+        move |page| self.physical_frame_descriptor_from_index(page)
+    }
     fn physical_frame_descriptor_from_index(&self, physical: usize) -> Option<usize> {
         KERNEL.with(|kernel| {
             let mut kernel = kernel.borrow_mut();

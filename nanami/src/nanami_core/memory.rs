@@ -256,11 +256,7 @@ impl MemoryManager {
         &self,
         frame_index: usize,
     ) -> Option<CapabilityDescriptor> {
-        let address = frame_index.checked_mul(PAGE_SIZE)?;
-        if self.bootstrap_large_heap.is_some_and(|heap| heap.overlaps(address, PAGE_SIZE)) { return None; }
-        let range = self.frame_range(frame_index)?;
-        if let Some(key) = self.private_large_frame_key(range, frame_index) { return Some(key); }
-        range.descriptor(frame_index)
+        self.physical_frame_reader()(frame_index)
     }
 
     pub fn frame_descriptor_from_physical(

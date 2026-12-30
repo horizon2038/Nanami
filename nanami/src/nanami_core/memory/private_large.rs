@@ -12,6 +12,10 @@ const TEMP: usize = 0x6a00_0000;
 // Leave room for pools used by small pages during the next large allocation.
 const RECENT_DEMOTIONS: usize = 16;
 
+fn slice_key(range: FrameRange, page: usize) -> Option<CapabilityDescriptor> {
+    range.logical_descriptor(page).map(|key| key | SLICE)
+}
+
 pub(super) fn is_slice_key(key: usize) -> bool { key & SLICE != 0 }
 
 #[derive(Clone, Copy)]
@@ -131,7 +135,27 @@ impl MemoryManager {
     }
     pub(super) fn private_large_frame_key(&self, range: FrameRange, page: usize) -> Option<usize> {
         let record = self.private_large.records.get(&range.node()?)?;
-        (record.huge && !record.failed).then(|| range.logical_descriptor(page).map(|key| key | SLICE)).flatten()
+        (record.huge && !record.failed).then(|| slice_key(range, page)).flatten()
+    }
+
+    /// Resolve an immutable walk of candidate fork pages. Reuse only the
+    /// last node and its representation. Each page still has to lie inside
+    /// the node and outside the bootstrap heap. The borrow ends before a
+    /// private large Frame can be demoted or the node reclaimed.
+    pub(crate) fn physical_frame_reader(&self) -> impl FnMut(usize) -> Option<CapabilityDescriptor> + Copy + '_ {
+        let mut previous: Option<(FrameRange, bool)> = None;
+        move |page| {
+            let address = page.checked_mul(PAGE_SIZE)?;
+            if self.bootstrap_large_heap.is_some_and(|heap| heap.overlaps(address, PAGE_SIZE)) { return None; }
+            if let Some((range, large)) = previous {
+                let hit = if large { slice_key(range, page) } else { range.descriptor(page) };
+                if hit.is_some() { return hit; }
+            }
+            let range = self.frame_range(page)?;
+            let key = self.private_large_frame_key(range, page);
+            previous = Some((range, key.is_some()));
+            key.or_else(|| range.descriptor(page))
+        }
     }
 
     /// Prefer an idle 2 MiB pool over splitting another untyped source.

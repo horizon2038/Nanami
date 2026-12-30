@@ -589,6 +589,9 @@ impl Memory {
         if let Some((first, pages))=hint { assert!(page>=first && page-first<pages); }
         self.ensure_alpha_frame_at_physical_index(page)
     }
+    fn physical_frame_reader(&self) -> impl FnMut(usize) -> Option<usize> + Copy + '_ {
+        move |page| self.physical_frame_descriptor_from_index(page)
+    }
     fn physical_frame_descriptor_from_index(&self, page: usize) -> Option<usize> {
         let huge=self.large.range(..=page).next_back().is_some_and(|(&first,r)|page<first+512 && r.huge);
         (self.pages.contains_key(&page) && self.fail_ensure != Some(page))

@@ -499,7 +499,12 @@ in separate bitmaps. Both walks recheck the current task, preserve slot
 order and inspect every slot beyond the bitmap. An eventfd-only wake
 visits the slots that watch counters or other poll objects. The broader
 object set lets the wake path check whether a thread sharing the file
-table has replaced a descriptor. A PTY read can acquire an
+table has replaced a descriptor. A full poll scan records Unix socket
+interests across the entire array. While the file table generation is
+unchanged, a notification for unrelated sockets can skip even a wide
+array. Possible matches on arrays larger than the selection mask still
+rescan all entries, including those past the inline buffer.
+A PTY read can acquire an
 inter-byte deadline after parking. Timers shared by a thread group keep
 running while its tasks are stopped. The scheduler skips the process timer
 scan only when none remain armed, including periodic timers with a signal

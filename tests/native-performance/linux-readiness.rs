@@ -3615,32 +3615,76 @@ fn unrelated_unix_wakes_borrow_waiter_files_without_per_fd_pid_lookups() {
 }
 
 #[test]
-fn qualified_unix_wakes_observe_fd_replacement_after_changed_or_unknown_epochs() {
-    for replacement in 0..4 {
-        let mut r = runtime();
-        let descriptor = r.allocate_linux_file(1, LinuxFile {
-            kind: LinuxFileKind::SocketUnix, resource: 17, ..LinuxFile::EMPTY
-        }, 0).unwrap();
-        FILES_GENERATION.with(|epoch| epoch.set(41));
-        let mut fds = [fd(descriptor as i32, LINUX_POLLIN)];
-        assert_eq!(poll(&mut r, &mut fds, -1), EmulationAction::Park);
-        match replacement {
-            0 => { r.files[descriptor].resource = 60; r.unix_ready = LINUX_POLLIN; }
-            1 => { r.files[descriptor] = LinuxFile::EMPTY; }
-            2 => { r.files[descriptor].kind = LinuxFileKind::PipeRead; r.pipe.len = 1; }
-            _ => { r.files[descriptor].resource = 60; r.unix_ready = LINUX_POLLHUP; }
+fn wide_unix_poll_skips_unrelated_notifications_but_keeps_the_last_entry() {
+    for count in [65, 256, 1100] {
+        for (source, events) in [(READY_UNIX_READ, LINUX_POLLIN), (READY_UNIX_WRITE, LINUX_POLLOUT)] {
+            let mut r = runtime();
+            let mut socket = |resource| r.allocate_linux_file(1, LinuxFile {
+                kind: LinuxFileKind::SocketUnix, resource, ..LinuxFile::EMPTY
+            }, 0).unwrap() as i32;
+            let first = socket(17);
+            let last = socket(111);
+            FILES_GENERATION.with(|epoch| epoch.set(41));
+            let mut fds = vec![fd(first, events); count];
+            fds[count - 1] = fd(last, events);
+            assert_eq!(poll(&mut r, &mut fds, -1), EmulationAction::Park);
+            fds.fill(fd(-1, 0));
+            let wake = |r: &mut Runtime, id| {
+                r.unix_queries.set(0);
+                r.readiness_changes = source;
+                if source == READY_UNIX_READ { r.unix_wake_targets.note_read(id); }
+                else { r.unix_wake_targets.note_write(Some(id)); }
+                handle_readiness_changes(r);
+                r.unix_queries.get()
+            };
+            assert_eq!(wake(&mut r, 5), if stable_unix_filter_enabled() { 0 } else { count });
+            assert!(r.managed[0].readiness_wait.is_some());
+            // A hash collision must not exclude a possible match.
+            assert_eq!(wake(&mut r, 111 + Word::BITS as Word), count);
+            assert!(r.managed[0].readiness_wait.is_some());
+            r.unix_ready_by_id.insert(111, events);
+            assert_eq!(wake(&mut r, 111), count);
+            assert!(r.managed[0].readiness_wait.is_none());
+            assert_eq!(fds[count - 1].revents, events);
+            assert!(fds[..count - 1].iter().all(|entry| entry.revents == 0));
         }
-        FILES_GENERATION.with(|epoch| epoch.set(if replacement == 3 { 0 } else { 42 }));
-        r.readiness_changes = READY_UNIX_READ;
-        r.unix_wake_targets.note_read(60);
-        handle_readiness_changes(&mut r);
-        assert!(r.managed[0].readiness_wait.is_none(), "replacement={replacement}");
-        assert_eq!(fds[0].revents, match replacement {
-            1 => LINUX_POLLNVAL,
-            3 => LINUX_POLLHUP,
-            _ => LINUX_POLLIN,
-        });
     }
+}
+
+#[test]
+fn qualified_unix_wakes_observe_fd_replacement_after_changed_or_unknown_epochs() {
+    for count in [1, 65, 1100] {
+        for replacement in 0..4 {
+            check_unix_fd_replacement(count, replacement);
+        }
+    }
+}
+
+fn check_unix_fd_replacement(count: usize, replacement: usize) {
+    let mut r = runtime();
+    let descriptor = r.allocate_linux_file(1, LinuxFile {
+        kind: LinuxFileKind::SocketUnix, resource: 17, ..LinuxFile::EMPTY
+    }, 0).unwrap();
+    FILES_GENERATION.with(|epoch| epoch.set(41));
+    let mut fds = vec![fd(-1, 0); count];
+    fds[count - 1] = fd(descriptor as i32, LINUX_POLLIN);
+    assert_eq!(poll(&mut r, &mut fds, -1), EmulationAction::Park);
+    match replacement {
+        0 => { r.files[descriptor].resource = 60; r.unix_ready = LINUX_POLLIN; }
+        1 => { r.files[descriptor] = LinuxFile::EMPTY; }
+        2 => { r.files[descriptor].kind = LinuxFileKind::PipeRead; r.pipe.len = 1; }
+        _ => { r.files[descriptor].resource = 60; r.unix_ready = LINUX_POLLHUP; }
+    }
+    FILES_GENERATION.with(|epoch| epoch.set(if replacement == 3 { 0 } else { 42 }));
+    r.readiness_changes = READY_UNIX_READ;
+    r.unix_wake_targets.note_read(60);
+    handle_readiness_changes(&mut r);
+    assert!(r.managed[0].readiness_wait.is_none(), "replacement={replacement}");
+    assert_eq!(fds[count - 1].revents, match replacement {
+        1 => LINUX_POLLNVAL,
+        3 => LINUX_POLLHUP,
+        _ => LINUX_POLLIN,
+    });
 }
 
 #[test]

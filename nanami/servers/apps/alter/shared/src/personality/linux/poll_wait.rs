@@ -274,8 +274,7 @@ fn unix_wait_selection(runtime: &Runtime, index: usize, wait: &ReadinessWait,
     sources: Word, targets: UnixWakeTargets) -> Option<Word>
 {
     let relevant = wait.sources & sources;
-    if relevant & !(READY_UNIX_READ | READY_UNIX_WRITE) != 0
-        || wait.count > Word::BITS as usize { return None; }
+    if relevant & !(READY_UNIX_READ | READY_UNIX_WRITE) != 0 { return None; }
     if wait.unix_io_resource != 0 {
         return if targets.matches(relevant, wait.unix_io_resource,
             wait.entries[0].events & (super::LINUX_POLLIN | super::LINUX_POLLRDNORM) != 0,
@@ -291,6 +290,9 @@ fn unix_wait_selection(runtime: &Runtime, index: usize, wait: &ReadinessWait,
     if descriptions_unchanged && !targets.intersects(relevant, wait.unix_interests.masks()) {
         return Some(0);
     }
+    // A full scan records interests from the entire snapshot, including
+    // wide polls. Only inline entries can use a per-position bit mask.
+    if wait.count > Word::BITS as usize { return None; }
     let mut selected = 0;
     let mut previously_empty = true;
     // Consult current descriptions rather than caching descriptor identities:

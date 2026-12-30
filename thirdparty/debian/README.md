@@ -193,6 +193,13 @@ enabled. The [upstream default](https://git.suckless.org/surf/file/config.def.h.
 disables WebGL at compile time. On a GPU desktop, `command -v surf`
 should print `/usr/lib/nanami/surf/bin/surf`. This build uses the
 matching private web extension and the installed WebKitGTK libraries.
+The launcher selects a private GStreamer GL plugin and a separate plugin
+registry for the Vulkan desktop. On WebKit CPU video buffers it uploads the
+texture planes and sets the GL fence in one dispatch. GL and DMA-BUF inputs
+keep their original synchronization. Explicit GStreamer plugin paths or
+registry settings take precedence. Run `GST_PLUGIN_PATH_1_0= surf` for a
+comparison using the packaged plugin. See the
+[upload and readback check](../../tests/graphics/README.md#surf-video-uploads).
 The display-only desktop, manual rootfs import and in-guest APT
 instructions below use the package-owned `/usr/bin/surf`. Installing
 an updated Surf with APT updates that copy. Rebuild the image when

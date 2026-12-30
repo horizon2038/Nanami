@@ -340,15 +340,40 @@ class RecipeTest(unittest.TestCase):
             build.install_zink({}, root, vendor, set())
         self.assertFalse((root / build.SURF_DIR / "bin/surf").exists())
 
+    def test_surf_upload_respects_browser_and_gstreamer_overrides(self):
+        hook = (build.HERE / "browser-zink").read_text() + (build.HERE / "surf-gstreamer").read_text()
+
+        def env(**changes):
+            values = {"HOME": "/home/test", "GALLIUM_DRIVER": "zink", **changes}
+            output = subprocess.check_output(["sh", "-eu", "-c", hook + "env"], env=values, text=True)
+            return dict(line.split("=", 1) for line in output.splitlines() if line.startswith("GST_"))
+
+        plugin = "/usr/lib/nanami/surf/gstreamer-1.0"
+        registry = "/gstreamer-1.0/registry.nanami-surf.x86_64.bin"
+        self.assertEqual(env(), {"GST_PLUGIN_PATH_1_0": plugin,
+                                 "GST_REGISTRY_1_0": "/home/test/.cache" + registry})
+        self.assertEqual(env(XDG_CACHE_HOME="/home/test/my cache")["GST_REGISTRY_1_0"],
+                         "/home/test/my cache" + registry)
+        self.assertFalse(env(HOME=""))
+        self.assertFalse(env(GALLIUM_DRIVER="llvmpipe"))
+        self.assertFalse(env(__GLX_VENDOR_LIBRARY_NAME="mesa"))
+        self.assertFalse(env(__EGL_VENDOR_LIBRARY_FILENAMES="/tmp/explicit.json"))
+        for name in ("GST_PLUGIN_PATH", "GST_PLUGIN_SYSTEM_PATH", "GST_REGISTRY"):
+            for suffix in ("", "_1_0"):
+                for value in ("", "/tmp/explicit"):
+                    settings = {name + suffix: value}
+                    self.assertEqual(env(**settings), settings)
+
     def test_gpu_browser_disk_builds_private_surf_without_replacing_debian(self):
         graphics = self.cached_graphics()
         recipe = build.HERE / "surf.toml"
         surf = self.cache / "gpu-browser"
         surf.mkdir()
         binary = (graphics / "vk-check").read_bytes()
-        for name in ("surf", "webext-surf.so"):
+        for name in ("surf", "webext-surf.so", "libgstopengl.so"):
             (surf / name).write_bytes(binary)
         (surf / "LICENSE").write_text("license")
+        (surf / "COPYING").write_text("plugin license")
         zink = self.cache / "zink"
         zink.mkdir()
         checksums = {}
@@ -380,7 +405,10 @@ class RecipeTest(unittest.TestCase):
                 base = "debian/rootfs/"
                 private = base + "usr/lib/nanami/surf/"
                 self.assertEqual(overlay.extractfile(base + "usr/bin/surf").read(), b"packaged")
-                for name in ("libexec/surf", "extensions/webext-surf.so"):
+                system = base + build.GST_DIR + "/libgstopengl.so"
+                self.assertEqual(overlay.extractfile(system).read(), b"packaged")
+                self.assertEqual(overlay.extractfile(private + "COPYING.gst").read(), b"plugin license")
+                for name in ("libexec/surf", "extensions/webext-surf.so", "gstreamer-1.0/libgstopengl.so"):
                     member = overlay.getmember(private + name)
                     self.assertEqual(overlay.extractfile(member).read(), binary)
                     self.assertEqual((member.uid, member.gid), (0, 0))
@@ -392,7 +420,9 @@ class RecipeTest(unittest.TestCase):
                 self.assertEqual(hook.mode & 0o777, 0o644)
                 vendor = (build.HERE / "browser-zink").read_bytes()
                 self.assertEqual(overlay.extractfile(hook).read(), vendor + (build.HERE / "chromium-vulkan").read_bytes())
-                self.assertEqual(launcher, b'#!/bin/sh\n' + vendor + b'exec /usr/lib/nanami/surf/libexec/surf "$@"\n')
+                upload = (build.HERE / "surf-gstreamer").read_bytes()
+                self.assertEqual(launcher, b'#!/bin/sh\n' + vendor + upload +
+                                 b'exec /usr/lib/nanami/surf/libexec/surf "$@"\n')
                 for lib in build.ZINK_LIBRARIES:
                     member = overlay.getmember(base + "usr/lib/x86_64-linux-gnu/" + lib)
                     self.assertEqual(overlay.extractfile(member).read(), binary)
@@ -418,11 +448,13 @@ class RecipeTest(unittest.TestCase):
         manifest = json.loads((self.output / "manifest.json").read_text())
         self.assertEqual(manifest["zink_sha256"], checksums)
         self.assertEqual(manifest["surf_webgl_sha256"], hashlib.sha256(binary).hexdigest())
+        self.assertEqual(manifest["surf_gst_sha256"], hashlib.sha256(binary).hexdigest())
         pins = foreign.tomllib.loads(foreign.REGISTRY.read_text())
         spec = foreign.tomllib.loads(recipe.read_text())
-        self.assertEqual(spec["sources"], ["surf", "surf_debian"])
+        self.assertEqual(spec["sources"], ["surf", "surf_debian", "gst_base", "gst_base_debian"])
+        self.assertIn("libgstopengl.so", spec["outputs"])
         for name in spec["sources"]:
-            self.assertIn("2.1+git20250419", pins[name]["url"])
+            self.assertIn("1.26.2" if name.startswith("gst_") else "2.1+git20250419", pins[name]["url"])
             self.assertRegex(pins[name]["sha256"], "^[0-9a-f]{64}$")
 
     def test_automatic_profiles_share_one_disk_and_preserve_the_old_names(self):

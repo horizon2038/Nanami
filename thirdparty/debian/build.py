@@ -415,7 +415,8 @@ def install_zink(entries, root, binaries, profile_paths):
     profile_paths.add(hook.relative_to(root).as_posix())
     launcher = root / SURF_DIR / "bin/surf"
     launcher.parent.mkdir(parents=True, exist_ok=True)
-    launcher.write_bytes(b'#!/bin/sh\n' + vendor + b'exec /usr/lib/nanami/surf/libexec/surf "$@"\n')
+    upload = (HERE / "surf-gstreamer").read_bytes()
+    launcher.write_bytes(b'#!/bin/sh\n' + vendor + upload + b'exec /usr/lib/nanami/surf/libexec/surf "$@"\n')
     launcher.chmod(0o755)
     profile_paths.add(launcher.relative_to(root).as_posix())
 
@@ -424,8 +425,10 @@ def install_surf(root, binaries, profile_paths, executable):
     # Keep Debian's package-owned /usr/bin/surf and its extension intact.
     for name, target, mode in (("surf", executable, 0o755),
                                ("webext-surf.so", "extensions/webext-surf.so", 0o644),
+                               ("libgstopengl.so", "gstreamer-1.0/libgstopengl.so", 0o644),
+                               ("COPYING", "COPYING.gst", 0o644),
                                ("LICENSE", "LICENSE", 0o644)):
-        if name != "LICENSE":
+        if name not in ("LICENSE", "COPYING"):
             check_amd64(binaries / name)
         path = root / SURF_DIR / target
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -679,6 +682,8 @@ def assemble(archive, output, shared_linux=None, graphics=False, venus_build=Non
         if surf_build is not None:
             with (root / SURF_DIR / executable).open("rb") as stream:
                 manifest["surf_webgl_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+            with (root / SURF_DIR / "gstreamer-1.0/libgstopengl.so").open("rb") as stream:
+                manifest["surf_gst_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
         if graphics:
             manifest["graphics_checks"] = graphics_checks
         if xorg_build is not None:

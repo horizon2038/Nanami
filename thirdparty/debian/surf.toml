@@ -1,16 +1,27 @@
 # GPU desktop only. Keep the Debian binary and its extension together for
 # machines without a render node and for users who select /usr/bin/surf.
-sources = ["surf", "surf_debian"]
+sources = ["surf", "surf_debian", "gst_base", "gst_base_debian"]
 packages = [
     "build-essential", "pkg-config", "patch", "xz-utils", "libgcr-3-dev",
     "libglib2.0-dev", "libgtk-3-dev", "libwebkit2gtk-4.1-dev",
+    "meson", "ninja-build", "chrpath",
+    "libgstreamer1.0-dev", "liborc-0.4-dev", "libgraphene-1.0-dev",
+    "libgl-dev", "libegl-dev", "libgles-dev", "libx11-xcb-dev", "libdrm-dev",
+    "libgbm-dev", "libgudev-1.0-dev", "libwayland-dev", "wayland-protocols",
+    "libpng-dev", "libjpeg-dev",
 ]
-inputs = ["thirdparty/debian/build-surf.sh"]
+inputs = [
+    "thirdparty/debian/build-surf.sh", "thirdparty/debian/build-gst-upload.sh",
+    "thirdparty/debian/gst-plugins-base-1.26.2-upload.patch",
+]
 commands = [
     ["sh", "thirdparty/debian/build-surf.sh", "{surf}", "{surf_debian}", "{work}/browser"],
+    ["sh", "thirdparty/debian/build-gst-upload.sh", "{gst_base}", "{gst_base_debian}", "{work}/base"],
 ]
 
 [outputs]
 "surf" = "browser/surf"
 "webext-surf.so" = "browser/webext-surf.so"
 "LICENSE" = "browser/LICENSE"
+"libgstopengl.so" = "base/build/ext/gl/libgstopengl.so"
+"COPYING" = "base/COPYING"

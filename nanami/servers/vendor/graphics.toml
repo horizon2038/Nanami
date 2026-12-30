@@ -27,3 +27,11 @@ sha256 = "5d864a97d64536460f65d105afe78fb7c129723396b126e19d59ebd4df29c58e"
 [surf_debian]
 url = "https://deb.debian.org/debian/pool/main/s/surf/surf_2.1+git20250419-1.debian.tar.xz"
 sha256 = "5c9ad7e21d4ebc4b04bd15e2deb28f457a8ba2ad6089ce1881ed047eb1c6db76"
+
+[gst_base]
+url = "https://deb.debian.org/debian/pool/main/g/gst-plugins-base1.0/gst-plugins-base1.0_1.26.2.orig.tar.xz"
+sha256 = "f4b9fc0be852fe5f65401d18ae6218e4aea3ff7a3c9f8d265939b9c4704915f7"
+
+[gst_base_debian]
+url = "https://deb.debian.org/debian/pool/main/g/gst-plugins-base1.0/gst-plugins-base1.0_1.26.2-1+deb13u3.debian.tar.xz"
+sha256 = "aa4c50792f894527988edacc3da92cee9cccf7c92fe83a520dbd35717748ddaf"

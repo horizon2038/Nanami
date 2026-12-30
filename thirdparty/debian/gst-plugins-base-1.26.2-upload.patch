@@ -1,0 +1,102 @@
+--- a/ext/gl/gstgluploadelement.c
++++ b/ext/gl/gstgluploadelement.c
+@@ -277,6 +277,90 @@
+   return gst_gl_upload_set_caps (upload->upload, in_caps, out_caps);
+ }
+
++/* WebKit maps the planes in a second GL context. A sync meta with no
++ * sync point makes the consumer finish the producer's entire command
++ * stream when it draws the video. Issue every lazy texture upload and
++ * mark its completion in the same GL thread dispatch. */
++typedef struct
++{
++  GstGLUpload *upload;
++  GstBuffer *in;
++  GstBuffer **out;
++  GstGLUploadReturn result;
++  gboolean called;
++} CpuUpload;
++
++static void
++upload_and_fence (GstGLContext * context, gpointer data)
++{
++  CpuUpload *job = data;
++  GstGLSyncMeta *sync;
++  GstBuffer *out;
++  guint i, n;
++
++  job->called = TRUE;
++  job->result = gst_gl_upload_perform_with_buffer (job->upload, job->in,
++      job->out);
++  if (job->result != GST_GL_UPLOAD_DONE)
++    return;
++
++  out = *job->out;
++  if (!out || out == job->in || !gst_buffer_is_writable (out))
++    return;
++
++  sync = gst_buffer_get_gl_sync_meta (out);
++  if (!sync || sync->context != context || sync->data || sync->set_sync ||
++      !sync->set_sync_gl)
++    return;
++
++  n = gst_buffer_n_memory (out);
++  if (!n || n > GST_VIDEO_MAX_PLANES)
++    return;
++  for (i = 0; i < n; i++) {
++    GstMemory *mem = gst_buffer_peek_memory (out, i);
++    GstMapInfo info;
++
++    if (!gst_is_gl_memory (mem) ||
++        GST_GL_BASE_MEMORY_CAST (mem)->context != context ||
++        !gst_memory_map (mem, &info, GST_MAP_READ | GST_MAP_GL))
++      return;
++    gst_memory_unmap (mem, &info);
++  }
++  gst_gl_sync_meta_set_sync_point (sync, context);
++}
++
++static GstGLUploadReturn
++upload_buffer (GstGLUploadElement * element, GstBuffer * in, GstBuffer ** out)
++{
++  GstGLUpload *upload = element->upload;
++  CpuUpload job = { .upload = upload, .in = in, .out = out };
++  GstGLContext *context;
++  guint n = gst_buffer_n_memory (in);
++  guint i;
++
++  /* Only opt in the CPU allocator used by WebKit. In particular, keep
++   * upstream GL, DMA-BUF, and producer-owned sync objects on their usual
++   * path and never move their mapping callbacks to another thread. */
++  if (!n || n > GST_VIDEO_MAX_PLANES || gst_buffer_get_gl_sync_meta (in) ||
++      gst_buffer_get_video_gl_texture_upload_meta (in))
++    goto normal;
++  for (i = 0; i < n; i++) {
++    if (!gst_memory_is_type (gst_buffer_peek_memory (in, i), "FastMalloc"))
++      goto normal;
++  }
++  context = gst_gl_base_filter_get_gl_context (GST_GL_BASE_FILTER (element));
++  if (!context)
++    goto normal;
++  if (upload->context == context)
++    gst_gl_context_thread_add (context, upload_and_fence, &job);
++  gst_object_unref (context);
++  if (job.called)
++    return job.result;
++
++normal:
++  return gst_gl_upload_perform_with_buffer (upload, in, out);
++}
++
+ GstFlowReturn
+ gst_gl_upload_element_prepare_output_buffer (GstBaseTransform * bt,
+     GstBuffer * buffer, GstBuffer ** outbuf)
+@@ -296,7 +380,7 @@
+     return GST_FLOW_NOT_NEGOTIATED;
+
+ again:
+-  ret = gst_gl_upload_perform_with_buffer (upload->upload, buffer, outbuf);
++  ret = upload_buffer (upload, buffer, outbuf);
+   if (ret == GST_GL_UPLOAD_RECONFIGURE) {
+     GstPad *sinkpad = GST_BASE_TRANSFORM_SINK_PAD (bt);
+     GstCaps *incaps = gst_pad_get_current_caps (sinkpad);

@@ -1,0 +1,15 @@
+# Keep Surf's GL upload plugin and GStreamer's cached plugin filenames
+# local to the private GPU browser. Respect explicit GStreamer settings.
+if [ "${GALLIUM_DRIVER:-}" = zink ] &&
+   [ "${__GLX_VENDOR_LIBRARY_NAME:-}" = nanami ] &&
+   [ "${__EGL_VENDOR_LIBRARY_FILENAMES:-}" = /usr/lib/nanami/venus/zink.json ] &&
+   [ -z "${GST_PLUGIN_PATH+x}${GST_PLUGIN_PATH_1_0+x}" ] &&
+   [ -z "${GST_PLUGIN_SYSTEM_PATH+x}${GST_PLUGIN_SYSTEM_PATH_1_0+x}" ] &&
+   [ -z "${GST_REGISTRY+x}${GST_REGISTRY_1_0+x}" ]; then
+    case "${XDG_CACHE_HOME:-${HOME:-}}" in
+        /*)
+            export GST_PLUGIN_PATH_1_0=/usr/lib/nanami/surf/gstreamer-1.0
+            export GST_REGISTRY_1_0="${XDG_CACHE_HOME:-$HOME/.cache}/gstreamer-1.0/registry.nanami-surf.x86_64.bin"
+            ;;
+    esac
+fi

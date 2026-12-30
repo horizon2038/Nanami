@@ -312,6 +312,56 @@ All comparisons include draining and verifying each frame. The background
 changes each time, so stale or swapped buffers fail the test. The
 reported ns/frame values measure batch throughput including CPU checks.
 
+## Surf video uploads
+
+On a Debian 13 host, install the GStreamer core and base development
+packages, the base runtime plugins, `gstreamer1.0-gl`, `libgl1-mesa-dri`,
+`xauth`, `xvfb`, `pkg-config` and a C compiler. Run from the source root.
+
+```sh
+(
+    set -eu
+    plugin=$(python3 -B xtask/foreign.py --prepare thirdparty/debian/surf.toml)
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    mkdir "$tmp/plugin"
+    cp "$plugin/libgstopengl.so" "$tmp/plugin/"
+    cc -std=c11 -O2 -Wall -Wextra -Werror tests/graphics/gst-upload.c \
+        -o "$tmp/check" $(pkg-config --cflags --libs gstreamer-app-1.0 gstreamer-gl-1.0 gstreamer-video-1.0)
+    GST_PLUGIN_PATH_1_0="$tmp/plugin" GST_REGISTRY_1_0="$tmp/registry.bin" \
+        GST_GL_API=opengl3 GST_GL_PLATFORM=glx GST_GL_WINDOW=x11 \
+        LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a "$tmp/check"
+)
+```
+
+Check that the first line names the copy in the temporary directory. The test
+alternates one FastMalloc allocation, three FastMalloc planes, ordinary
+memory and mixed allocators in each I420 stream. Only the two all-FastMalloc
+layouts should own a populated fence before the first texture read. Each run
+checks the timestamps and compares every visible byte in all three planes
+at 1920×1080, 1280×720 and 126×70. The narrow frame exercises padded rows.
+This host check uses a software GL context. Measure Surf on the guest desktop
+to assess GPU performance and responsiveness.
+
+An N150 KVM comparison used a 1920×1080 Xfce desktop, four vCPUs, 4 GiB
+and Surf in fullscreen. The test alternated four launches per plugin
+in balanced order, each with eight seconds of VP9 and eight seconds of
+H.264 through Media Source Extensions. A diagnostic build logged the
+first two uploads and then every 180th. The host sampled the numbered
+video and input markers on scanout updates for eight seconds from the
+playback notification. Each configuration received 144 keystrokes.
+
+| GL plugin | Visible VP9 fps | Visible H.264 fps | Key to display p50 / p95 (ms) | Ended |
+| --- | ---: | ---: | ---: | ---: |
+| Debian | 14.22 | 12.38 | 147.3 / 236.7 | 8/8 |
+| Batched upload with fence | 17.81 | 14.56 | 138.9 / 231.0 | 7/8 |
+
+One H.264 run reached 8.033 s but timed out waiting for the browser's
+`ended` event. Its eight-second sample is included. Counting through
+the end of the wait instead gives 11.72 fps for this H.264 group.
+These measurements cover short local files and do not establish 60 fps
+on YouTube or performance on a physical Intel display.
+
 ## Presentation checks
 
 The Vulkan fixture now also needs GBM headers and libgbm. Stage with

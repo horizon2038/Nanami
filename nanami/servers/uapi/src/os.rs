@@ -40,6 +40,9 @@ pub const OS_REQUEST_PAGE_ALLOC: Word = 0x1004;
 pub const OS_REQUEST_SERVICE_CONNECT: Word = 0x1005;
 
 pub const OS_REQUEST_DMA_REQUEST: Word = 0x1006;
+// Optional arg1. The driver accepts any page-aligned contiguous run
+// of ordinary RAM, including one spanning adjacent free buddy blocks.
+pub const DMA_PAGE_ALIGNED: Word = 1;
 
 pub const OS_REQUEST_MMIO_REQUEST: Word = 0x1007;
 
@@ -648,6 +651,10 @@ pub const OS_RESPONSE_INVALID_DESCRIPTOR: Word = 3;
 pub const OS_RESPONSE_ILLEGAL_OPERATION: Word = 4;
 
 pub const OS_RESPONSE_FATAL: Word = 5;
+
+/// DMA_PAGE_ALIGNED only. No physical memory, heap range or frame
+/// slots were committed. A smaller request may succeed.
+pub const OS_RESPONSE_DMA_UNAVAILABLE: Word = 6;
 
 pub const OS_RESPONSE_PONG_MAGIC: Word = 0x504f_4e47;
 

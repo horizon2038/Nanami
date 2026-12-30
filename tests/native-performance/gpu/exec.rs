@@ -554,6 +554,49 @@ fn cold_unrelated_large_or_low_headroom_requests_keep_the_exact_dma_size() {
 }
 
 #[test]
+fn only_an_uncommitted_rounded_dma_miss_retries_the_exact_size() {
+    use nanami_uapi::os::{OS_RESPONSE_DMA_UNAVAILABLE, OS_RESPONSE_INVALID_ARGUMENT};
+    let miss = RequestError::Status(OS_RESPONSE_DMA_UNAVAILABLE);
+    for error in [RequestError::Transport, RequestError::Protocol,
+        RequestError::Status(OS_RESPONSE_INVALID_ARGUMENT), miss] {
+        let hw = reset();
+        let mut ctx = limited(7, 256 * PAGE, |_, _| unreachable!());
+        ctx.allocate(1, 8 * PAGE).unwrap();
+        ctx.close(1).unwrap();
+        hw.0.borrow_mut().reject_dma.push((16 * PAGE, error));
+        let result = ctx.allocate(2, 9 * PAGE);
+        let usage = ctx.buffer_memory().unwrap();
+        if error == miss {
+            assert_eq!(result, Ok(()));
+            assert_eq!((usage.live, usage.peak, usage.reserved), (9, 9, 17));
+        } else {
+            assert_eq!(result, Err(error));
+            assert_eq!((usage.live, usage.peak, usage.reserved), (0, 8, 8));
+        }
+        assert!(hw.0.borrow().reject_dma.is_empty());
+        assert!(hw.0.borrow().partitions.is_empty());
+        assert_eq!(ctx.idle_pages(), (8, 8));
+    }
+}
+
+#[test]
+fn exhausted_retry_leaves_the_pool_and_handle_available() {
+    let hw = reset();
+    let mut ctx = limited(7, 256 * PAGE, |_, _| unreachable!());
+    let miss = RequestError::Status(nanami_uapi::os::OS_RESPONSE_DMA_UNAVAILABLE);
+    hw.0.borrow_mut().reject_dma.push((8 * PAGE, miss));
+    assert_eq!(ctx.allocate(1, 8 * PAGE), Err(miss));
+    ctx.allocate(1, 8 * PAGE).unwrap();
+    ctx.close(1).unwrap();
+    hw.0.borrow_mut().reject_dma.extend([(9 * PAGE, miss), (16 * PAGE, miss)]);
+    assert_eq!(ctx.allocate(2, 9 * PAGE), Err(miss));
+    assert!(hw.0.borrow().reject_dma.is_empty());
+    assert_eq!(ctx.buffer_memory().unwrap().reserved, 8);
+    ctx.allocate(2, 8 * PAGE).unwrap();
+    assert_eq!(ctx.buffer_memory().unwrap().reserved, 8);
+}
+
+#[test]
 fn uncertain_fresh_dma_split_quarantines_the_entire_rounded_grant() {
     let hw = reset();
     let mut ctx = limited(7, 256 * PAGE, |_, _| unreachable!());

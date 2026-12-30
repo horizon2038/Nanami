@@ -251,7 +251,8 @@ fn put(base: Word, index: Word, value: u64) {
     }
 }
 pub fn dma(bytes: Word) -> Result<(Word, Word), RequestError> {
-    let (physical, local) = nanami_runtime::request_dma(bytes)?;
+    // GGTT and PPGTT entries both address individual 4 KiB pages.
+    let (physical, local) = nanami_runtime::request_page_aligned_dma(bytes)?;
     if physical & 4095 != 0
         || local & 4095 != 0
         || local == 0

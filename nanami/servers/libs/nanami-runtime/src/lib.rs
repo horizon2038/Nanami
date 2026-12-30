@@ -12,6 +12,7 @@ pub mod streaming;
 mod mmio;
 mod device_views;
 pub use device_views::{
+    request_dma, request_page_aligned_dma,
     device_page_leases_supported, request_device_page_leases, DeviceLeaseProgress,
     prepare_render_dma_pages, request_render_device_lease, request_render_dma_lease,
     confirm_dma_exclusive, request_dma_lease, confirm_device_page_absent, readonly_device_views_supported, request_device_page_lease,
@@ -281,17 +282,6 @@ pub fn request_heap(size_bytes: Word) -> Result<(Word, Word), RequestError> {
         return Err(RequestError::Protocol);
     }
     Ok((base, mapped_size))
-}
-
-pub fn request_dma(size_bytes: Word) -> Result<(Word, Word), RequestError> {
-    if size_bytes == 0 {
-        return Err(RequestError::InvalidArgument);
-    }
-    let (status, paddr, vaddr) = call_os_port(OS_REQUEST_DMA_REQUEST, size_bytes, 0, 0, 0, 2)?;
-    if status != OS_RESPONSE_OK {
-        return Err(RequestError::Status(status));
-    }
-    Ok((paddr, vaddr))
 }
 
 pub use mmio::{request_mmio, request_mmio_with_mapping};

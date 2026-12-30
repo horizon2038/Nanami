@@ -213,6 +213,8 @@ pub fn prepare_render_dma_pages(local: Word, bytes: Word) -> Result<(), RequestE
         }
     })
 }
+pub use request_dma as request_page_aligned_dma;
+
 pub fn request_dma(bytes: Word) -> Result<(Word, Word), RequestError> {
     MODEL.with(|model| {
         let mut model = model.borrow_mut();

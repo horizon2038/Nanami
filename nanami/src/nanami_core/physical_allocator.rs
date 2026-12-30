@@ -241,6 +241,35 @@ impl BuddyPool {
         None
     }
 
+    /// Search only after a single-block miss. For N >= 2, let B be
+    /// the largest power of two at most N/2. Any free run of N pages
+    /// contains an aligned B-page block. Coalescing can have moved it
+    /// into a larger block, so inspect all nonempty orders from B up.
+    fn adjacent_fit(&self, pages: usize) -> Option<usize> {
+        let first = floor_log2(pages / 2)?;
+        if self.free_page_count() < pages {
+            return None;
+        }
+        for blocks in self.free_lists.get(first..)?.iter().rev() {
+            for &base in blocks {
+                // The aligned block can be in the middle of the run.
+                // Walk left by whole blocks, then check the exact span.
+                let mut start = base;
+                while let Some((_, _, left)) = start.checked_sub(1)
+                    .and_then(|page| self.find_containing_block(page))
+                {
+                    start = left;
+                }
+                if start.checked_add(pages).is_some_and(|end| end <= usize::MAX >> PAGE_BITS)
+                    && self.contains_range(start, pages)
+                {
+                    return Some(start);
+                }
+            }
+        }
+        None
+    }
+
     fn find_containing_block(&self, page: usize) -> Option<(usize, usize, usize)> {
         #[cfg(test)]
         CONTAINING_SEARCHES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -437,6 +466,25 @@ impl PhysicalAllocator {
             .ok_or(PhysicalAllocError::OutOfMemory)?;
 
         self.allocate_at(base_page << PAGE_BITS, req_count << PAGE_BITS, false)
+    }
+
+    /// The caller needs contiguous normal RAM with only page alignment.
+    /// Preserve the ordinary choice whenever one buddy block suffices.
+    pub fn allocate_page_aligned_dma(
+        &mut self,
+        size_bytes: usize,
+    ) -> Result<PhysicalAllocation, PhysicalAllocError> {
+        let pages = bytes_to_pages(size_bytes);
+        if pages == 0 {
+            return Err(PhysicalAllocError::InvalidArgument);
+        }
+        let base = self.normal.find_first_fit(pages)
+            .or_else(|| self.normal.adjacent_fit(pages))
+            .ok_or(PhysicalAllocError::OutOfMemory)?;
+        if base.checked_add(pages).is_none_or(|end| end > usize::MAX >> PAGE_BITS) {
+            return Err(PhysicalAllocError::OutOfMemory);
+        }
+        self.allocate_at(base << PAGE_BITS, size_bytes, false)
     }
 
     /// Reserve an aligned power-of-two RAM block within an untyped extent.

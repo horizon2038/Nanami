@@ -20,6 +20,35 @@ fn check(hw: &Hardware, vm: &PageTables, at: Word, pages: Word, local: Option<Wo
 }
 
 #[test]
+fn webkit_buffer_across_a_physical_buddy_boundary_binds_and_retires() {
+    let hw = reset();
+    let physical = (1 << 26) - PAGE;
+    hw.0.borrow_mut().next_physical = physical;
+    let bytes = 10_460 * PAGE;
+    let buffer = GpuBuffer::allocate(bytes).unwrap();
+    assert_eq!(hw.0.borrow().local(physical), buffer.local());
+
+    let mut vm = PageTables::for_render(8, Gen9(CoffeeLake)).unwrap();
+    let start = (1 << 30) - PAGE;
+    let objects = [Object {
+        buffer: &buffer,
+        offset: start,
+        flags: PINNED | ADDRESS_48,
+    }];
+    let work = Submission::bind(&mut vm, &objects, 0, 8).unwrap();
+    check(&hw, &vm, start, bytes / PAGE, Some(buffer.local()));
+    assert_eq!(
+        hw.0.borrow().ppgtt(vm.root(), start + bytes - 1),
+        buffer.local() + bytes - 1
+    );
+    check(&hw, &vm, start - PAGE, 1, None);
+    check(&hw, &vm, start + bytes, 1, None);
+    work.retire(&mut vm).unwrap();
+    check(&hw, &vm, start, bytes / PAGE, None);
+    assert!(vm.vacant());
+}
+
+#[test]
 fn render_holes_always_resolve_to_private_read_only_zeroes() {
     let hardware = reset();
     let (physical, data) = request_dma(2 * REGION).unwrap();

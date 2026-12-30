@@ -752,9 +752,11 @@ impl Alpha {
                 self.handle_initial_framebuffer_information_request(request),
             ),
             OS_REQUEST_EXIT => response_from_status_result(self.handle_exit_request(request)),
-            OS_REQUEST_DMA_REQUEST => {
-                response_from_details_result(self.handle_dma_request(request))
-            }
+            OS_REQUEST_DMA_REQUEST => match self.handle_dma_request(request) {
+                Ok(Some((physical, local))) => (OS_RESPONSE_OK, physical, local),
+                Ok(None) => (nanami_uapi::os::OS_RESPONSE_DMA_UNAVAILABLE, 0, 0),
+                Err(error) => response_from_status_result(Err(error)),
+            },
             OS_REQUEST_MMIO_REQUEST => {
                 response_from_details_result(self.handle_mmio_request(request))
             }

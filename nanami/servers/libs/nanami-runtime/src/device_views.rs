@@ -1,7 +1,31 @@
 //! Device page views and revocable DMA extents are separate protocols.
 use crate::{call_os_port, RequestError, Word, OS_RESPONSE_OK};
-use nanami_uapi::os::{OS_REQUEST_READONLY_DEVICE_VIEW, OS_READONLY_DEVICE_VIEW_MAGIC,
-    OS_READONLY_DEVICE_VIEW_VERSION};
+use nanami_uapi::os::{
+    DMA_PAGE_ALIGNED, OS_REQUEST_DMA_REQUEST, OS_REQUEST_READONLY_DEVICE_VIEW,
+    OS_READONLY_DEVICE_VIEW_MAGIC, OS_READONLY_DEVICE_VIEW_VERSION,
+};
+
+pub fn request_dma(size_bytes: Word) -> Result<(Word, Word), RequestError> {
+    request_dma_with_flags(size_bytes, 0)
+}
+
+/// For hardware that only needs 4 KiB alignment, including when a
+/// contiguous buffer is larger than the largest available buddy block.
+pub fn request_page_aligned_dma(size_bytes: Word) -> Result<(Word, Word), RequestError> {
+    request_dma_with_flags(size_bytes, DMA_PAGE_ALIGNED)
+}
+
+fn request_dma_with_flags(size_bytes: Word, flags: Word) -> Result<(Word, Word), RequestError> {
+    if size_bytes == 0 {
+        return Err(RequestError::InvalidArgument);
+    }
+    let words = if flags == 0 { 2 } else { 3 };
+    let (status, paddr, vaddr) = call_os_port(OS_REQUEST_DMA_REQUEST, size_bytes, flags, 0, 0, words)?;
+    if status != OS_RESPONSE_OK {
+        return Err(RequestError::Status(status));
+    }
+    Ok((paddr, vaddr))
+}
 
 pub fn readonly_device_views_supported() -> Result<(), RequestError> {
     let (status, magic, version) = call_os_port(OS_REQUEST_READONLY_DEVICE_VIEW, 0, 0, 0, 0, 1)?;

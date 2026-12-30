@@ -111,8 +111,8 @@ impl BufferPool {
     }
 
     /// Called on a miss. Repeated small increases would strand every old
-    /// grant. If a slightly smaller target is already idle, keep the rest
-    /// of the buddy block Alpha searches for anyway. Use at most 1/16 of
+    /// grant. If a slightly smaller target is already idle, try keeping
+    /// the rest of a power-of-two block for reuse. Use at most 1/16 of
     /// the budget per rounded grant, and keep the second half exact.
     fn grant_size(&self, bytes: Word) -> Word {
         let Some(rounded) = bytes.checked_next_power_of_two() else { return bytes; };
@@ -145,10 +145,18 @@ impl BufferPool {
             run
         } else {
             let grant = self.grant_size(bytes);
-            let remaining = self.remaining.get().checked_sub(grant)
-                .ok_or(RequestError::Unsupported)?;
-            let new = GpuBuffer::fresh_extent(grant)?;
-            self.remaining.set(remaining);
+            let remaining = self.remaining.get();
+            if grant > remaining {
+                return Err(RequestError::Unsupported);
+            }
+            let new = match GpuBuffer::fresh_extent(grant) {
+                // Only the extra space is speculative. An ambiguous IPC
+                // failure or an unusable mapping may already own pages.
+                Err(RequestError::Status(nanami_uapi::os::OS_RESPONSE_DMA_UNAVAILABLE))
+                    if grant > bytes => GpuBuffer::fresh_extent(bytes)?,
+                result => result?,
+            };
+            self.remaining.set(remaining - new.bytes);
             new
         };
         if run.bytes > bytes {

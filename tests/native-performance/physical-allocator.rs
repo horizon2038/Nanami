@@ -204,6 +204,107 @@ fn first_fit_matches_address_based_selection_and_list_order_under_churn() {
 }
 
 #[test]
+fn page_aligned_dma_uses_adjacent_ram_for_the_webkit_retry_sizes() {
+    // An exact 40.86 MiB run at 4 KiB has no 64 MiB buddy block.
+    let pages = 10_460;
+    let mut ram = normal(pages);
+    for bytes in [42_840_132usize, 42_844_160].repeat(3) {
+        assert_eq!(allocation_result(ram.allocate_any(bytes)), Err(2));
+        assert_eq!(allocation_result(ram.allocate_page_aligned_dma(bytes)), Ok((1, pages, false)));
+        assert_eq!(ram.memory_info().free_pages, 0);
+        release(&mut ram, 1, pages);
+        assert_eq!(ram.memory_info().free_pages, pages);
+    }
+}
+
+#[test]
+fn page_aligned_dma_never_spans_a_gap_or_substitutes_device_pages() {
+    let mut ram = normal(19);
+    allocate(&mut ram, 9, 1);
+    ram.add_region(20 * PAGE, 32 * PAGE, true, false).unwrap_or_else(|_| panic!("device"));
+    let before = production::free_lists(&ram);
+    for size in [0, 11 * PAGE, usize::MAX] {
+        assert!(ram.allocate_page_aligned_dma(size).is_err());
+        assert_eq!(production::free_lists(&ram), before);
+    }
+    assert_eq!(allocation_result(ram.allocate_page_aligned_dma(10 * PAGE)), Ok((10, 10, false)));
+    release(&mut ram, 10, 10);
+    release(&mut ram, 9, 1);
+    assert_eq!(allocation_result(ram.allocate_page_aligned_dma(19 * PAGE)), Ok((1, 19, false)));
+}
+
+#[test]
+fn page_aligned_dma_matches_contiguous_runs_across_every_small_free_map() {
+    const N: usize = 9;
+    for free in 0usize..1 << N {
+        let mut ram = normal(N);
+        for page in 0..N {
+            if free & (1 << page) == 0 { allocate(&mut ram, page + 1, 1); }
+        }
+        for count in 1..=N {
+            let mask = (1 << count) - 1;
+            let fits = (0..=N - count).any(|start| (free >> start) & mask == mask);
+            let before = ram.memory_info().free_pages;
+            let result = allocation_result(ram.allocate_page_aligned_dma(count * PAGE - 3));
+            assert_eq!(result.is_ok(), fits, "free={free:b}, count={count}");
+            if let Ok((base, len, device)) = result {
+                assert_eq!((len, device), (count, false));
+                assert!(base > 0 && base + len <= N + 1);
+                assert_eq!((free >> (base - 1)) & mask, mask);
+                assert_eq!(ram.memory_info().free_pages, before - count);
+                release(&mut ram, base, count);
+            }
+            assert_eq!(ram.memory_info().free_pages, before);
+        }
+    }
+}
+
+#[test]
+fn page_aligned_dma_prefers_a_single_block_and_reuses_split_indexed_runs() {
+    let mut ram = normal(2048);
+    let mut control = normal(2048);
+    for count in [1, 15, 3, 125, 65, 64] {
+        let expected = allocation_result(control.allocate_any(count * PAGE));
+        assert!(expected.is_ok());
+        assert_eq!(allocation_result(ram.allocate_page_aligned_dma(count * PAGE)), expected);
+        assert_eq!(production::free_lists(&ram), production::free_lists(&control));
+    }
+
+    // Every four-page run straddles a buddy boundary. Keep a guard
+    // page on either side and churn the indexed order-one free list.
+    let mut ram = normal(8192);
+    allocate(&mut ram, 1, 8192);
+    for i in 0..1024 { release(&mut ram, 8 * i + 2, 4); }
+    for _ in 0..2 {
+        let mut live = Vec::new();
+        for _ in 0..1024 {
+            let (page, pages, device) =
+                allocation_result(ram.allocate_page_aligned_dma(4 * PAGE)).unwrap();
+            assert_eq!((page % 8, pages, device), (2, 4, false));
+            live.push(page);
+        }
+        assert_eq!(ram.memory_info().free_pages, 0);
+        live.sort_unstable();
+        for (i, page) in live.into_iter().enumerate() {
+            assert_eq!(page, 8 * i + 2);
+            release(&mut ram, page, 4);
+        }
+    }
+}
+
+#[test]
+fn page_aligned_dma_checks_the_end_before_carving_any_pages() {
+    let mut ram = PhysicalAllocator::new();
+    ram.add_region(usize::MAX & !(PAGE - 1), 4 * PAGE, false, false)
+        .unwrap_or_else(|_| panic!("high region"));
+    let before = production::free_lists(&ram);
+    for pages in 1..=4 {
+        assert!(ram.allocate_page_aligned_dma(pages * PAGE).is_err());
+        assert_eq!(production::free_lists(&ram), before);
+    }
+}
+
+#[test]
 fn first_fit_exact_and_non_power_of_two_requests_keep_rounding_failure_and_device_policy() {
     for bytes in [0, 1, PAGE - 1, PAGE, 3 * PAGE - 1, 63 * PAGE, 64 * PAGE,
         65 * PAGE, 511 * PAGE, 512 * PAGE, 513 * PAGE, 1024 * PAGE,

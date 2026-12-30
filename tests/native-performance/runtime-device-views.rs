@@ -121,6 +121,21 @@ fn unknown_device_grant_needs_explicit_absence_ack() {
 }
 
 #[test]
+fn dma_grants_opt_into_page_alignment_without_changing_the_legacy_request() {
+    reset();
+    assert_eq!(production::request_page_aligned_dma(0), Err(RequestError::InvalidArgument));
+    assert_eq!(production::request_dma(4096), Ok((0x800000, 4096)));
+    assert_eq!(production::request_page_aligned_dma(42_844_160), Ok((0x800000, 4096)));
+    FAKE.with_borrow(|fake| assert_eq!(fake.calls, [
+        vec![OS_REQUEST_DMA_REQUEST, 4096],
+        vec![OS_REQUEST_DMA_REQUEST, 42_844_160, DMA_PAGE_ALIGNED],
+    ]));
+    FAKE.with_borrow_mut(|fake| fake.reply = Some(Ok((OS_RESPONSE_DMA_UNAVAILABLE, 0, 0))));
+    assert_eq!(production::request_page_aligned_dma(65536),
+        Err(RequestError::Status(OS_RESPONSE_DMA_UNAVAILABLE)));
+}
+
+#[test]
 fn dma_loan_checks_complete_extent_and_authenticated_return_address() {
     reset();
     for (peer, source, bytes, remote) in [(0, 4096, 4096, 0), (1, 0, 4096, 0),

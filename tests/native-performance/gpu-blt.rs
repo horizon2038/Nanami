@@ -52,6 +52,7 @@ struct Model {
     next_grant: Option<Memory>,
     partitions: Vec<(Word, Word)>,
     refuse_partition: bool,
+    reject_dma: Vec<(Word, RequestError)>,
     next_physical: Word,
     regs: BTreeMap<Word, u32>,
     ggtt: Vec<u64>,
@@ -87,6 +88,7 @@ impl Default for Model {
             next_grant: None,
             partitions: Vec::new(),
             refuse_partition: false,
+            reject_dma: Vec::new(),
             next_physical: 0x1000000,
             regs: [
                 (0x2209c, 0),
@@ -397,6 +399,14 @@ pub fn prepare_render_dma_pages(local: Word, bytes: Word) -> Result<(), RequestE
         Ok(())
     })
 }
+pub fn request_page_aligned_dma(bytes: Word) -> Result<(Word, Word), RequestError> {
+    if let Some((expected, error)) = MODEL.with(|model| model.borrow_mut().reject_dma.pop()) {
+        assert_eq!(bytes, expected);
+        return Err(error);
+    }
+    request_dma(bytes)
+}
+
 pub fn request_dma(bytes: Word) -> Result<(Word, Word), RequestError> {
     MODEL.with(|model| {
         let mut model = model.borrow_mut();

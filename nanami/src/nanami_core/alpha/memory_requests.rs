@@ -98,20 +98,34 @@ impl Alpha {
         Ok((heap_base, mapped_size))
     }
 
+    /// Only a failed reservation may report a retryable miss. After
+    /// commitment even a mapping error can leave pages owned by the caller.
     pub(super) fn handle_dma_request(
         &mut self,
         request: OsRequestEvent,
-    ) -> Result<(usize, usize), CapabilityError> {
+    ) -> Result<Option<(usize, usize)>, CapabilityError> {
         let pid = request.identifier;
         if pid == 0 {
             return Err(CapabilityError::PermissionDenied);
         }
         let page_count = request.arg0.div_ceil(PAGE_SIZE);
-        let ((root_node, address_space, base_va, start_slot), base_page) =
-            self.processes.reserve_process_heap_with(
-                pid, page_count, PAGE_SIZE, PROCESS_FRAME_TOTAL_PAGES, 1,
-                |bytes| self.memory.allocate_physical_any(bytes),
-            )?;
+        let page_aligned = match request.arg1 {
+            0 => false,
+            nanami_uapi::os::DMA_PAGE_ALIGNED => true,
+            _ => return Err(CapabilityError::InvalidArgument),
+        };
+        let reservation = self.processes.reserve_process_heap_with(
+            pid, page_count, PAGE_SIZE, PROCESS_FRAME_TOTAL_PAGES, 1,
+            |bytes| if page_aligned {
+                self.memory.allocate_page_aligned_dma(bytes)
+            } else {
+                self.memory.allocate_physical_any(bytes)
+            },
+        );
+        let ((root_node, address_space, base_va, start_slot), base_page) = match reservation {
+            Err(CapabilityError::InvalidArgument) if page_aligned && page_count != 0 => return Ok(None),
+            other => other?,
+        };
         let mapped_size = page_count * PAGE_SIZE;
         let base_paddr = base_page * PAGE_SIZE;
         self.processes
@@ -140,7 +154,7 @@ impl Alpha {
             "[dma] granted pid={:>3} size={:#x} paddr={:#018x} vaddr={:#018x}",
             pid, mapped_size, base_paddr, base_va
         );
-        Ok((base_paddr, base_va))
+        Ok(Some((base_paddr, base_va)))
     }
 
     /// DMA and framebuffer grants already copied every 4 KiB cap into

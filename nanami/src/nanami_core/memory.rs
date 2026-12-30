@@ -694,6 +694,14 @@ impl MemoryManager {
         }
     }
 
+    pub fn allocate_page_aligned_dma(&mut self, size_bytes: usize) -> Result<usize, CapabilityError> {
+        self.physical_allocator.as_mut()
+            .ok_or(CapabilityError::InvalidArgument)?
+            .allocate_page_aligned_dma(size_bytes)
+            .map(|allocation| allocation.base_page)
+            .map_err(map_physical_alloc_error)
+    }
+
     pub fn allocate_physical_any(&mut self, size_bytes: usize) -> Result<usize, CapabilityError> {
         let allocator = self
             .physical_allocator

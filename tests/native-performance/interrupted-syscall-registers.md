@@ -50,6 +50,36 @@ private futex handoffs per path. The timed register operation averaged
 write (9,435 wakes). These measurements include the timestamp overhead
 and exclude queue management, resume and guest scheduling.
 
+### Register writes under browser load
+
+A separate diagnostic on an Intel N150 with four KVM vCPUs timed the
+two branches of `write_wait_result` after accepting the saved state.
+It placed fenced TSC reads immediately around the old read and write
+or the single six-word write. The counter ran at 806.4 MHz. Samples
+include preemption, with no outlier exclusion.
+
+Chromium 156 used ANGLE, Venus and Intel graphics with CPU AV1 decoding
+for the [numbered 1080p60 clip](../alter-linux/README.md#youtube-replay-on-a-full-hd-desktop).
+Excluding the first replay left ten in the same browser. The order was
+old, new, new, old, new, old, old, new, new, old. Counts cover all
+eligible Alter/Linux tasks from 200 ms before each replay through its end.
+
+| Wait | Old calls | Old mean ticks | New calls | New mean ticks |
+| --- | ---: | ---: | ---: | ---: |
+| Futex | 413,204 | 1,397 | 412,657 | 1,172 |
+| Poll, select and epoll | 146,276 | 2,001 | 145,214 | 1,513 |
+| Sleep | 40,144 | 1,831 | 40,053 | 1,240 |
+| Other | 3,704 | 3,274 | 3,669 | 1,486 |
+| All | 603,328 | 1,584 | 601,593 | 1,261 |
+
+Mean register time fell from 1.96 to 1.56 µs. Display cadence showed
+no clear improvement. Counting changes of the video number on QEMU's
+DMA-BUF output over the full replay, including startup, gave 55.78 ± 0.98
+and 55.43 ± 0.99 fps respectively (mean and sample standard deviation,
+five replays each). Each run used a 1920×1080 desktop. Unrecognized
+numbers received no credit. These observations cover the virtual
+display only.
+
 ## Regression checks
 
 `linux-signal-delivery` models IPC-clobbered arguments for non-restarting poll,

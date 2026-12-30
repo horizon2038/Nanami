@@ -496,7 +496,10 @@ existing one-shot deadline scheduler.
 
 Alter/Linux records the task slots parked for sleep and descriptor readiness
 in separate bitmaps. Both walks recheck the current task, preserve slot
-order and inspect every slot beyond the bitmap. A PTY read can acquire an
+order and inspect every slot beyond the bitmap. An eventfd-only wake
+visits the slots that watch counters or other poll objects. The broader
+object set lets the wake path check whether a thread sharing the file
+table has replaced a descriptor. A PTY read can acquire an
 inter-byte deadline after parking. Timers shared by a thread group keep
 running while its tasks are stopped. The scheduler skips the process timer
 scan only when none remain armed, including periodic timers with a signal

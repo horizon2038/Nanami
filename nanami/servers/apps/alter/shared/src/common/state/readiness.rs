@@ -60,9 +60,12 @@ pub fn counter_writable(id: Word) -> Word {
 mod wait_slots;
 pub(crate) use wait_slots::WaitSlots;
 
-// Frequent single-source notifications can skip unrelated task records.
-// A mixed notification may need file generation checks or a broad rescan.
-const INDEXED_SOURCES: [Word; 4] = [READY_TIMER, READY_UNIX_READ, READY_PIPE_READ, READY_PIPE_WRITE];
+// An FD replacement can change the counter a waiter observes. Include
+// general object waiters for the live FD generation check in poll_wait.
+const OBJECT_SOURCES: Word = READY_OBJECT | READY_COUNTERS;
+const INDEXED_SOURCES: [Word; 5] = [
+    READY_TIMER, READY_UNIX_READ, READY_PIPE_READ, READY_PIPE_WRITE, OBJECT_SOURCES,
+];
 
 /// Sparse hints for the common task-slot prefix. The unindexed tail is always
 /// scanned, so this is neither a task limit nor an allocation requirement.
@@ -142,7 +145,13 @@ impl WaiterSlots {
 
     pub fn next_for(&self, from: usize, limit: usize, sources: Word) -> Option<usize> {
         if option_env!("NANAMI_SPARSE_READINESS") != Some("0") {
-            if let Some(index) = INDEXED_SOURCES.iter().position(|&source| source == sources) {
+            // A mixed source can also wake tasks outside this index.
+            let key = if sources != 0 && sources & !OBJECT_SOURCES == 0 {
+                OBJECT_SOURCES
+            } else {
+                sources
+            };
+            if let Some(index) = INDEXED_SOURCES.iter().position(|&source| source == key) {
                 return self.interested[index].next(from, limit);
             }
         }

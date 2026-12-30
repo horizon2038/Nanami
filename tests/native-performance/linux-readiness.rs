@@ -2565,7 +2565,7 @@ fn readiness_walk_completes_waiters_in_root_directory_and_unindexed_slots() {
 }
 
 #[test]
-fn readiness_visits_only_matching_pipe_unix_and_timer_slots() {
+fn readiness_visits_only_matching_slots_for_indexed_sources() {
     let mut r = runtime();
     let mut fds = [fd(4, LINUX_POLLIN)];
     assert_eq!(poll(&mut r, &mut fds, -1), EmulationAction::Park);
@@ -2573,7 +2573,8 @@ fn readiness_visits_only_matching_pipe_unix_and_timer_slots() {
     let prefix = WaiterSlots::PREFIX;
     r.managed.resize_with(prefix + 2, Process::default);
     let sources = [READY_INPUT, READY_UNIX_READ, READY_TIMER, READY_PIPE_READ,
-        READY_PIPE_WRITE, READY_OBJECT, READY_UNIX_READ | READY_TIMER];
+        READY_PIPE_WRITE, READY_OBJECT, READY_UNIX_READ | READY_TIMER, READY_UNIX_WRITE,
+        counter_readable(18), READY_OBJECT | counter_writable(12), READY_DRM_SYNC, READY_UNIX];
     for slot in 0..prefix + 2 {
         let pid = slot + 10;
         r.managed[slot].pid = pid;
@@ -2585,16 +2586,24 @@ fn readiness_visits_only_matching_pipe_unix_and_timer_slots() {
     }
     let check = |r: &Runtime| {
         for source in [READY_PIPE_READ, READY_PIPE_WRITE, READY_UNIX_READ, READY_TIMER,
-            READY_PIPE_READ | READY_TIMER, READY_PIPE, READY_OBJECT, counter_readable(12)]
+            READY_UNIX_WRITE, READY_DRM_SYNC, READY_UNIX, READY_OBJECT, counter_readable(12),
+            counter_readable(18) | counter_writable(17), READY_OBJECT | counter_writable(12),
+            READY_PIPE_READ | READY_TIMER, READY_PIPE, READY_UNIX_READ | counter_writable(12), 0]
         {
             let limit = r.managed.len();
-            let indexed = matches!(source, READY_PIPE_READ | READY_PIPE_WRITE | READY_UNIX_READ | READY_TIMER);
+            let filter = match source {
+                READY_PIPE_READ | READY_PIPE_WRITE | READY_UNIX_READ | READY_TIMER => Some(source),
+                v if v != 0 && v & !(READY_COUNTERS | READY_OBJECT) == 0 => {
+                    Some(READY_COUNTERS | READY_OBJECT)
+                }
+                _ => None,
+            };
             let mut cursor = 0;
             loop {
                 let expected = (cursor..limit).find(|&slot| {
                     option_env!("NANAMI_SPARSE_READINESS") == Some("0")
                         || slot >= prefix || r.managed[slot].readiness_wait.as_ref().is_some_and(|w| {
-                            !indexed || w.sources & source != 0 || source == READY_TIMER && w.deadline.is_some()
+                            filter.is_none_or(|mask| w.wake_sources() & mask != 0)
                         })
                 });
                 let next = r.readiness_waiters.next_for(cursor, limit, source);
@@ -4620,6 +4629,27 @@ fn counter_wakes_only_rescan_matching_stable_waits_and_preserve_mixed_notificati
     r.unix_wake_targets.note_read(17);
     handle_readiness_changes(&mut r);
     assert_eq!(r.network_queries, 1);
+    assert_eq!(fds[0].revents, LINUX_POLLIN);
+    assert!(r.managed[0].readiness_wait.is_none());
+}
+
+#[test]
+fn counter_only_wake_finds_an_object_waiter_after_fd_replacement() {
+    let mut r = runtime();
+    let old = eventfd::create(&mut r, 1, 0, 0).unwrap();
+    let new = eventfd::create(&mut r, 1, 0, 0).unwrap();
+    handle_readiness_changes(&mut r);
+    let mut fds = [fd(old as i32, LINUX_POLLIN)];
+    FILES_GENERATION.with(|epoch| epoch.set(17));
+    assert_eq!(poll(&mut r, &mut fds, -1), EmulationAction::Park);
+    let wait = r.managed[0].readiness_wait.unwrap();
+    assert_ne!(wait.sources & READY_OBJECT, 0);
+    assert_eq!(wait.sources & counter_readable(counter_file(&r, new).resource), 0);
+    r.files[old] = r.files[new];
+    FILES_GENERATION.with(|epoch| epoch.set(18));
+    counter_write(&mut r, new, 1).unwrap();
+    assert_eq!(r.readiness_changes, counter_readable(counter_file(&r, new).resource));
+    handle_readiness_changes(&mut r);
     assert_eq!(fds[0].revents, LINUX_POLLIN);
     assert!(r.managed[0].readiness_wait.is_none());
 }

@@ -48,6 +48,23 @@ The same normal Alpha/Booter remain
 `f4ef37df11c58ad3d391ccdc3d8ca005531572e152293191418ee5ea3bf02e81` /
 `88b46ff1b89041982fa3ff748454920376ed4b096f2221391c7850dd217999c3`.
 
+## Reusing timer and display deadlines
+
+The expiry pass now shares its next deadline with alarm programming.
+A known empty queue and an unknown minimum have separate states. A new
+timer or page flip can lower a known minimum. Removing the earliest
+deadline, even in a tie, makes the minimum unknown until the next pass.
+The same applies when a caller takes a mutable timer or enum reference.
+Reading an expiration count leaves the deadline intact.
+
+In `linux-readiness`, eight repeated deadline queries over three armed
+timers went from 24 member visits to zero after the first query.
+The 100 typed-update rounds above went from 100 visits in deadline
+queries to zero. Eight counter replacements with one timer went from
+25 counted inspections to 16, the same count as with no timer. The
+remaining 16 are insertion and moved-slot checks. These counts describe
+the operations in the tests. They do not measure playback speed.
+
 ## Final normal-browser comparison
 
 Four uninstrumented 4-CPU/4-GiB x86_64 TCG snapshot VMs use old/new/new/old

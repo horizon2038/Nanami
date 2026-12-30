@@ -4826,6 +4826,56 @@ fn timer_expiry_bound_skips_repeated_checks_and_keeps_consumed_counts_clear() {
 }
 
 #[test]
+fn next_poll_deadline_reuses_expiry_across_clock_checks_and_tracks_display_events() {
+    use poll_objects::{drm, Object, Objects, Timer};
+    let mut objects = Objects::new();
+    let add = |o: &mut Objects, end, interval| {
+        o.insert(Object::Timer(Timer {
+            clock: 1, deadline: Some(end), interval, expirations: 0, nonblocking: false,
+        })).unwrap()
+    };
+    let display = objects.insert(Object::Drm(drm::Device::new(1, true))).unwrap();
+    let first = add(&mut objects, 100, 8);
+    let other = add(&mut objects, 100, 0);
+    let last = add(&mut objects, 200, 0);
+    let check = |o: &mut Objects, end| {
+        assert_eq!(o.timer_deadline(), end);
+        poll_objects::take_timer_inspections();
+        for _ in 0..8 {
+            assert_eq!(o.timer_deadline(), end);
+        }
+        assert_eq!(poll_objects::take_timer_inspections(), 0);
+    };
+    check(&mut objects, Some(100));
+    objects.remove(other);
+    check(&mut objects, Some(100));
+    let event = [0; drm::EVENT_BYTES];
+    objects.schedule_drm_event(display, 120, event).unwrap();
+    let rollback = objects.schedule_drm_event(display, 90, event).unwrap();
+    check(&mut objects, Some(90));
+    objects.cancel_drm_event(display, rollback);
+    check(&mut objects, Some(100));
+    assert!(!objects.expire_timers(101));
+    poll_objects::take_timer_inspections();
+    assert_eq!(objects.timer_deadline(), Some(108));
+    assert_eq!(poll_objects::take_timer_inspections(), 0);
+    objects.remove(first);
+    check(&mut objects, Some(120));
+    assert!(objects.expire_timers(120));
+    check(&mut objects, Some(200));
+    objects.schedule_drm_event(display, 165, event).unwrap();
+    check(&mut objects, Some(165));
+    objects.remove(display);
+    check(&mut objects, Some(200));
+    objects.timer_mut(last).unwrap().deadline = None;
+    check(&mut objects, None);
+    objects.timer_mut(last).unwrap().deadline = Some(0);
+    check(&mut objects, Some(0));
+    assert!(!objects.expire_timers(0));
+    check(&mut objects, None);
+}
+
+#[test]
 fn timer_expiry_bound_matches_linear_scan_across_mutations_and_backwards_time() {
     use poll_objects::{EventCounter, Object, Objects, Timer};
     fn timer(deadline: Word, interval: Word) -> Timer { Timer { clock: 1, deadline: Some(deadline), interval, expirations: 0, nonblocking: false } }
@@ -4897,7 +4947,7 @@ fn poll_timer_membership_tracks_creation_and_swap_churn_without_rebuilds() {
     }
     println!("poll timer inspections creation/churn-no-timer/churn-one-timer: {counts:?}");
     // Include the new insertion/moved-slot kind checks, not just query work.
-    assert_eq!(counts, [OBJECT_LIMIT, 16, 25]);
+    assert_eq!(counts, [OBJECT_LIMIT, 16, 16]);
 }
 
 #[test]
@@ -5031,7 +5081,7 @@ fn poll_typed_counter_updates_keep_timer_membership_warm() {
         assert!(matches!(objects.get(first), Some(Object::Counter(c)) if c.value == 7));
     }
     println!("poll timer inspections across counter updates no-timer/one-timer: {counts:?}");
-    assert_eq!(counts, [0, 9]);
+    assert_eq!(counts, [0, 0]);
 }
 
 #[test]
@@ -5098,7 +5148,7 @@ fn poll_timer_index_skips_non_timer_objects_after_warmup() {
         counts.push(poll_objects::take_timer_inspections());
     }
     println!("poll timer object inspections no-timer/one-timer: {counts:?}; Objects bytes={}", core::mem::size_of::<Objects>());
-    assert_eq!(counts, [0, 9]);
+    assert_eq!(counts, [0, 0]);
 }
 
 #[test]
@@ -6752,9 +6802,9 @@ fn typed_drm_inotify_and_pidfd_updates_keep_all_membership_and_timer_bounds_warm
         assert!(objects.pidfd_mut(Word::MAX).is_none());
         query(&mut objects, step as Word);
     }
-    // One member of each kind per query; no full-table rebuild, and no
-    // timer-expiry inspection before its existing conservative deadline.
-    assert_eq!(poll_objects::take_timer_inspections(), 100);
+    // The timer minimum is unchanged. Only epoll and ring members
+    // need to be inspected again for each query.
+    assert_eq!(poll_objects::take_timer_inspections(), 0);
     assert_eq!(poll_objects::take_epoll_inspections(), 100);
     assert_eq!(poll_objects::take_ring_inspections(), 100);
     objects.expire_timers(100);

@@ -219,6 +219,14 @@ pub enum Object {
 }
 
 impl Object {
+    fn deadline(&self) -> Option<Word> {
+        match self {
+            Self::Timer(timer) => timer.deadline,
+            Self::Drm(device) => device.deadline(),
+            _ => None,
+        }
+    }
+
     fn timed(&self) -> bool {
         matches!(self, Self::Timer(_))
             || matches!(self, Self::Drm(device) if device.deadline().is_some())
@@ -251,9 +259,9 @@ pub struct Objects {
     #[cfg(test)]
     pub edge_watch_visits: usize,
     ring_slots: core::cell::Cell<Option<[u64; TIMER_WORDS]>>,
-    // None: unknown. Some(None): no armed timers. Some(Some(t)): no timer
-    // can expire before t. Removal may leave this conservative bound early.
-    expiry_bound: Option<Option<Word>>,
+    // Share the exact minimum between timer expiry and alarm rearming.
+    // The outer None requires a scan. Some(None) means no armed deadlines.
+    next_expiry: core::cell::Cell<Option<Option<Word>>>,
 }
 
 impl Objects {
@@ -279,7 +287,7 @@ impl Objects {
             #[cfg(test)]
             edge_watch_visits: 0,
             ring_slots: core::cell::Cell::new(Some([0; TIMER_WORDS])),
-            expiry_bound: Some(None),
+            next_expiry: core::cell::Cell::new(Some(None)),
         }
     }
 
@@ -366,17 +374,34 @@ impl Objects {
     }
 
     pub fn timer_deadline(&self) -> Option<Word> {
-        Self::timer_indices(self.timer_slots())
-            .filter_map(|index| match &self.entries[index].1 {
-                Object::Timer(timer) => timer.deadline,
-                Object::Drm(device) => device.deadline(),
-                _ => None,
-            }).min()
+        if let Some(deadline) = self.next_expiry.get() {
+            return deadline;
+        }
+        let next = Self::timer_indices(self.timer_slots())
+            .filter_map(|index| self.entries[index].1.deadline())
+            .min();
+        self.next_expiry.set(Some(next));
+        next
+    }
+
+    fn include_deadline(&self, deadline: Word) {
+        if let Some(current) = self.next_expiry.get() {
+            if current.is_none_or(|end| deadline < end) {
+                self.next_expiry.set(Some(Some(deadline)));
+            }
+        }
+    }
+
+    fn forget_deadline(&self, deadline: Word) {
+        if self.next_expiry.get() == Some(Some(deadline)) {
+            // A tie may remain. Recompute at the next query or expiry.
+            self.next_expiry.set(None);
+        }
     }
 
     /// True when a clock deadline also made a DRM description readable.
     pub fn expire_timers(&mut self, now: Word) -> bool {
-        if self.expiry_bound.is_some_and(|bound| bound.is_none_or(|deadline| now < deadline)) {
+        if self.next_expiry.get().is_some_and(|bound| bound.is_none_or(|deadline| now < deadline)) {
             return false;
         }
         let mut next: Option<Word> = None;
@@ -405,7 +430,7 @@ impl Objects {
         if readable {
             self.timer_slots.set(Some(slots));
         }
-        self.expiry_bound = Some(next);
+        self.next_expiry.set(Some(next));
         readable
     }
 
@@ -419,7 +444,6 @@ impl Objects {
             }
             self.timer_slots.set(Some(slots));
         }
-        self.expiry_bound = None;
     }
 
     // Equal deadlines retire in submission order. The caller reserves
@@ -433,6 +457,7 @@ impl Objects {
         let pos = device.pending.partition_point(|&(tick, _)| tick > deadline);
         device.pending.insert(pos, (deadline, event));
         self.set_drm_timer(index, true);
+        self.include_deadline(deadline);
         Some(pos)
     }
 
@@ -440,9 +465,10 @@ impl Objects {
     pub fn cancel_drm_event(&mut self, id: Word, pos: usize) {
         let Some(index) = self.index(id) else { return };
         let Object::Drm(device) = &mut self.entries[index].1 else { return };
-        device.pending.remove(pos);
+        let (deadline, _) = device.pending.remove(pos);
         let armed = !device.pending.is_empty();
         self.set_drm_timer(index, armed);
+        self.forget_deadline(deadline);
     }
 
     pub fn insert(&mut self, object: Object) -> Option<Word> {
@@ -470,8 +496,8 @@ impl Objects {
             if matches!(&self.entries[index].1, Object::Epoll(_)) { slots[index / 64] |= bit; }
             self.epoll_slots.set(Some(slots));
         }
-        if is_timer {
-            self.expiry_bound = None;
+        if let Some(deadline) = self.entries[index].1.deadline() {
+            self.include_deadline(deadline);
         }
         if let Some(mut slots) = self.timer_slots.get() {
             let bit = 1u64 << (index % 64);
@@ -522,7 +548,7 @@ impl Objects {
         self.timer_slots.set(None);
         self.epoll_slots.set(None);
         self.ring_slots.set(None);
-        self.expiry_bound = None;
+        self.next_expiry.set(None);
         Some(&mut self.entries[slot].1)
     }
 
@@ -538,6 +564,9 @@ impl Objects {
             }
             if !self.drm_commits.is_empty() && matches!(self.entries[index].1, Object::Drm(_)) {
                 self.drm_commits.retain(|device| *device != id);
+            }
+            if let Some(deadline) = self.entries[index].1.deadline() {
+                self.forget_deadline(deadline);
             }
             self.entries.swap_remove(index);
             if let Some(mut slots) = self.ring_slots.get() {
@@ -583,14 +612,14 @@ impl Objects {
     pub fn timer_mut(&mut self, id: Word) -> Option<&mut Timer> {
         let slot = self.index(id)?;
         match &mut self.entries[slot].1 {
-            Object::Timer(value) => { self.expiry_bound = None; Some(value) },
+            Object::Timer(value) => { self.next_expiry.set(None); Some(value) },
             _ => None,
         }
     }
     pub fn clear_timer_expirations(&mut self, id: Word) -> bool {
         let Some(slot) = self.index(id) else { return false; };
         match &mut self.entries[slot].1 {
-            // Consuming a count cannot move any future expiration earlier.
+            // Reading a count leaves the deadline unchanged.
             Object::Timer(timer) => { timer.expirations = 0; true },
             _ => false,
         }

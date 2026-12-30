@@ -644,7 +644,7 @@ pub struct Runtime {
     pub pipe_wake_targets: Word,
     pub record_locks: record_locks::Table,
     pub readiness_waiters: readiness::WaiterSlots,
-    pub sleepers: readiness::WaitSlots,
+    pub(crate) sleepers: readiness::WaitSlots,
     pub process_timers: bool,
     pub unix_wake_targets: readiness::UnixWakeTargets,
     pub framebuffer_deadline: Option<Word>,

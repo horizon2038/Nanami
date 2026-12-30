@@ -25,7 +25,6 @@ const LINUX_CPU_MASK_BYTES: Word = 8;
 const LINUX_ITIMERVAL_BYTES: Word = 32;
 const LINUX_ITIMER_PROF: Word = 2;
 const LINUX_PAGE_SIZE: Word = 4096;
-const LINUX_TIMESPEC_BYTES: Word = 16;
 const SYS_NANOSLEEP: Word = 35;
 const SYS_CLOCK_NANOSLEEP: Word = 230;
 

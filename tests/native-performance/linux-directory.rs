@@ -30,7 +30,6 @@ const LINUX_DIRENT64_NAME_OFFSET: usize = 19;
 const LINUX_DT_UNKNOWN: usize = 0;
 const LINUX_DT_DIR: usize = 4;
 const LINUX_DT_REG: usize = 8;
-const LINUX_DT_BLK: usize = 6;
 const LINUX_DT_CHR: usize = 2;
 const LINUX_DT_SOCK: usize = 12;
 const LINUX_DT_LNK: usize = 10;

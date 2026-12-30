@@ -316,7 +316,6 @@ mod pipe_limits;
 use pipe_limits::LINUX_PIPE_BYTES;
 const LINUX_POLLFD_BYTES: usize = 8;
 const LINUX_POLLFD_MAX: usize = 2048;
-const LINUX_TIMESPEC_BYTES: usize = 16;
 const LINUX_POLLIN: i16 = 1;
 const LINUX_POLLPRI: i16 = 2;
 const LINUX_POLLOUT: i16 = 4;
@@ -860,7 +859,6 @@ mod pidfd {
         }
     }
 }
-use readiness::*;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/poll_set.rs"]
 mod poll_set;
 use poll_set::*;
@@ -3006,11 +3004,13 @@ fn ppoll_timespec_validation_remaining_time_and_temporary_mask() {
         sys_poll_action(&mut r, 1, ctx),
         EmulationAction::Return(-22)
     );
+    assert_eq!(ts, [0, -1]);
     ts[1] = 1_000_000_000;
     assert_eq!(
         sys_poll_action(&mut r, 1, ctx),
         EmulationAction::Return(-22)
     );
+    assert_eq!(ts, [0, 1_000_000_000]);
     mask = 1;
     ts = [0, 1];
     std::hint::black_box(&mut ts);

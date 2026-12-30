@@ -290,7 +290,6 @@ mod orphans;
 
 #[path = "linux/readiness.rs"]
 mod readiness;
-use readiness::*;
 #[path = "linux/poll_set.rs"]
 mod poll_set;
 use poll_set::*;

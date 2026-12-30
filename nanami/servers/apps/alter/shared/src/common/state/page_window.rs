@@ -19,11 +19,11 @@ const _: () = assert!(SLOTS <= u64::BITS as usize);
 pub const MAX_BATCH_PAGES: usize = CONTIGUOUS_WRITE_PAGES;
 const _: () = assert!(CONTIGUOUS_WRITE_PAGES <= SLOTS);
 
-#[cfg(not(test))]
+#[cfg(all(feature = "syscall-scope", not(test)))]
 static LEASE_DIAGNOSTICS: [core::sync::atomic::AtomicUsize; 8] =
     [const { core::sync::atomic::AtomicUsize::new(0) }; 8];
 
-#[cfg(not(test))]
+#[cfg(all(feature = "syscall-scope", not(test)))]
 pub(crate) fn report_lease_diagnostics(phase: &str, owner: Word) {
     if option_env!("NANAMI_LEASE_HASH_DIAG") == Some("1") {
         use core::sync::atomic::Ordering;
@@ -132,7 +132,7 @@ impl Cache {
         ((index ^ hash ^ (hash >> 31)) as Word) & (SETS - 1)
     }
 
-    #[cfg(not(test))]
+    #[cfg(all(feature = "syscall-scope", not(test)))]
     #[inline]
     fn record(&self, event: usize) {
         if option_env!("NANAMI_LEASE_HASH_DIAG") == Some("1") {
@@ -208,7 +208,7 @@ impl Cache {
             let index = first + way;
             let local = self.base + index * PAGE;
             if state.leases[index].occupied {
-                #[cfg(not(test))]
+                #[cfg(all(feature = "syscall-scope", not(test)))]
                 if option_env!("NANAMI_LEASE_HASH_DIAG") == Some("1") {
                     self.record(1);
                     if state.leases[index].owner != owner && state.leases[index].page == page { self.record(2); }
@@ -227,7 +227,7 @@ impl Cache {
                 occupied: true,
                 ready: false,
             };
-            #[cfg(not(test))]
+            #[cfg(all(feature = "syscall-scope", not(test)))]
             self.record(0);
             match effects.grant(pid, page, local) {
                 Ok(()) => state.leases[index].ready = true,
@@ -298,7 +298,7 @@ impl Cache {
             for &index in &indices[..count] {
                 if state.leases[index].occupied {
                     state.leases[index].ready = false;
-                    #[cfg(not(test))]
+                    #[cfg(all(feature = "syscall-scope", not(test)))]
                     self.record(1);
                 }
             }
@@ -306,7 +306,7 @@ impl Cache {
         }
         for (entry, &index) in pending[..count].iter().zip(&indices[..count]) {
             state.leases[index] = Lease { owner, generation, page: entry.page, occupied: true, ready: false };
-            #[cfg(not(test))]
+            #[cfg(all(feature = "syscall-scope", not(test)))]
             self.record(0);
         }
         // A lost/malformed response may hide any installed prefix. Retain all
@@ -372,7 +372,7 @@ impl Cache {
                 lease.page.checked_add(PAGE).is_none_or(|stop| lease.page < end && stop > base)
             }) {
                 lease.ready = false;
-                #[cfg(not(test))]
+                #[cfg(all(feature = "syscall-scope", not(test)))]
                 self.record(3);
                 selected |= 1 << index;
             }

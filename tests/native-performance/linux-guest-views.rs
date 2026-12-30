@@ -123,7 +123,7 @@ mod large_fault {
 const EINVAL: i32 = 22;
 const ENOMEM: i32 = 12;
 mod guest_views {
-    pub(super) use super::production::{BeforeMmap, invalidate_range};
+    pub(super) use super::production::BeforeMmap;
 }
 mod file_remap {
     use super::*;
@@ -741,7 +741,7 @@ fn large_first_touch_only_after_a_committed_private_reservation_upgrade() {
 #[test]
 #[cfg(target_os = "linux")]
 fn completed_private_mmap_preserves_disjoint_native_views_and_replacement_revalidates() {
-    let mut runtime=runtime(&[0u8;32],OsPersonality::Linux);
+    let runtime = runtime(&[0u8; 32], OsPersonality::Linux);
     INSTALL_READ_VIEWS.with(|mode|mode.set(true));
     INSTALL_VIEWS.with(|mode|mode.set(true));
     let mut output=[core::mem::MaybeUninit::uninit();8];

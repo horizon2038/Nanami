@@ -512,8 +512,6 @@ pub(super) const LINUX_WUNTRACED: Word = 2;
 
 pub(super) const LINUX_NSIG: Word = 64;
 
-pub(super) const LINUX_TIMESPEC_BYTES: Word = 16;
-
 pub(super) const ALTER_FB_PRESENT_HZ: Word = 60;
 
 pub(super) const ARCH_SET_FS: Word = 0x1002;
@@ -563,8 +561,6 @@ pub(super) const LINUX_DT_UNKNOWN: Word = 0;
 pub(super) const LINUX_DT_CHR: Word = 2;
 
 pub(super) const LINUX_DT_DIR: Word = 4;
-
-pub(super) const LINUX_DT_BLK: Word = 6;
 
 pub(super) const LINUX_DT_REG: Word = 8;
 pub(super) const LINUX_DT_LNK: Word = 10;

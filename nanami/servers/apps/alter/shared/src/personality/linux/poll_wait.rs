@@ -6,10 +6,12 @@ use super::{
 use crate::state::readiness::*;
 
 #[cfg(test)]
-static PENDING_WAIT_BYTES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+std::thread_local! {
+    static PENDING_WAIT_BYTES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
 #[cfg(test)]
 pub(super) fn take_pending_wait_bytes() -> usize {
-    PENDING_WAIT_BYTES.swap(0, core::sync::atomic::Ordering::Relaxed)
+    PENDING_WAIT_BYTES.replace(0)
 }
 
 fn retain_pending_wait(runtime: &mut Runtime, index: usize, wait: &ReadinessWait) {
@@ -35,19 +37,19 @@ fn retain_pending_wait(runtime: &mut Runtime, index: usize, wait: &ReadinessWait
                 target.revents = scanned.revents;
             }
             #[cfg(test)]
-            PENDING_WAIT_BYTES.fetch_add(
-                core::mem::size_of_val(&wait.sources) + core::mem::size_of_val(&wait.deadline)
+            PENDING_WAIT_BYTES.set(
+                PENDING_WAIT_BYTES.get() + core::mem::size_of_val(&wait.sources)
+                    + core::mem::size_of_val(&wait.deadline)
                     + core::mem::size_of_val(&wait.files_generation)
                     + core::mem::size_of_val(&wait.unix_interests)
                     + wait.count * core::mem::size_of::<i16>(),
-                core::sync::atomic::Ordering::Relaxed,
             );
             return;
         }
     }
     runtime.managed[index].readiness_wait = Some(*wait);
     #[cfg(test)]
-    PENDING_WAIT_BYTES.fetch_add(core::mem::size_of::<ReadinessWait>(), core::sync::atomic::Ordering::Relaxed);
+    PENDING_WAIT_BYTES.set(PENDING_WAIT_BYTES.get() + core::mem::size_of::<ReadinessWait>());
 }
 
 pub(super) fn sys_poll_action(

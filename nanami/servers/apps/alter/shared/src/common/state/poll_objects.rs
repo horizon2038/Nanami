@@ -21,22 +21,22 @@ const EPOLL_HANGUP: u32 = 16;
 const TIMER_WORDS: usize = OBJECT_LIMIT.div_ceil(64);
 
 #[cfg(test)]
-static TIMER_INSPECTIONS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-#[cfg(test)]
-static EPOLL_INSPECTIONS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-#[cfg(test)]
-static RING_INSPECTIONS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+std::thread_local! {
+    static TIMER_INSPECTIONS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    static EPOLL_INSPECTIONS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    static RING_INSPECTIONS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
 #[cfg(test)]
 pub fn take_ring_inspections() -> usize {
-    RING_INSPECTIONS.swap(0, core::sync::atomic::Ordering::Relaxed)
+    RING_INSPECTIONS.replace(0)
 }
 #[cfg(test)]
 pub fn take_epoll_inspections() -> usize {
-    EPOLL_INSPECTIONS.swap(0, core::sync::atomic::Ordering::Relaxed)
+    EPOLL_INSPECTIONS.replace(0)
 }
 #[cfg(test)]
 pub fn take_timer_inspections() -> usize {
-    TIMER_INSPECTIONS.swap(0, core::sync::atomic::Ordering::Relaxed)
+    TIMER_INSPECTIONS.replace(0)
 }
 
 #[derive(Clone, Copy)]
@@ -294,7 +294,7 @@ impl Objects {
         let mut slots = [0; TIMER_WORDS];
         for (index, (_, object)) in self.entries.iter().enumerate() {
             #[cfg(test)]
-            TIMER_INSPECTIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            TIMER_INSPECTIONS.set(TIMER_INSPECTIONS.get() + 1);
             if object.timed() {
                 slots[index / 64] |= 1u64 << (index % 64);
             }
@@ -308,7 +308,7 @@ impl Objects {
         let mut slots = [0u64; TIMER_WORDS];
         for (index, (_, object)) in self.entries.iter().enumerate() {
             #[cfg(test)]
-            EPOLL_INSPECTIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            EPOLL_INSPECTIONS.set(EPOLL_INSPECTIONS.get() + 1);
             if matches!(object, Object::Epoll(_)) { slots[index / 64] |= 1u64 << (index % 64); }
         }
         self.epoll_slots.set(Some(slots));
@@ -320,7 +320,7 @@ impl Objects {
         let mut slots = [0u64; TIMER_WORDS];
         for (index, (_, object)) in self.entries.iter().enumerate() {
             #[cfg(test)]
-            RING_INSPECTIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            RING_INSPECTIONS.set(RING_INSPECTIONS.get() + 1);
             if matches!(object, Object::Ring(_)) { slots[index / 64] |= 1u64 << (index % 64); }
         }
         self.ring_slots.set(Some(slots));
@@ -330,7 +330,7 @@ impl Objects {
     pub fn ring_references_memory(&self, id: Word) -> bool {
         Self::slot_indices(self.ring_slots()).any(|index| {
             #[cfg(test)]
-            RING_INSPECTIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            RING_INSPECTIONS.set(RING_INSPECTIONS.get() + 1);
             matches!(self.entries.get(index), Some((_, Object::Ring(ring)))
                 if ring.memory == id || ring.sqes == id)
         })
@@ -352,7 +352,7 @@ impl Objects {
     fn timer_indices(slots: [u64; TIMER_WORDS]) -> impl Iterator<Item = usize> {
         Self::slot_indices(slots).map(|index| {
             #[cfg(test)]
-            TIMER_INSPECTIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            TIMER_INSPECTIONS.set(TIMER_INSPECTIONS.get() + 1);
             index
         })
     }
@@ -360,7 +360,7 @@ impl Objects {
     fn epoll_indices(&self) -> impl Iterator<Item = usize> {
         Self::slot_indices(self.epoll_slots()).map(|index| {
             #[cfg(test)]
-            EPOLL_INSPECTIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            EPOLL_INSPECTIONS.set(EPOLL_INSPECTIONS.get() + 1);
             index
         })
     }
@@ -456,7 +456,7 @@ impl Objects {
         let index = self.entries.len() - 1;
         self.slots[id % OBJECT_LIMIT] = index as u16;
         #[cfg(test)]
-        TIMER_INSPECTIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        TIMER_INSPECTIONS.set(TIMER_INSPECTIONS.get() + 1);
         let is_timer = self.entries[index].1.timed();
         if let Some(mut slots) = self.ring_slots.get() {
             let bit = 1u64 << (index % 64);
@@ -561,7 +561,7 @@ impl Objects {
                 slots[last / 64] &= !(1u64 << (last % 64));
                 if let Some((_, object)) = self.entries.get(index) {
                     #[cfg(test)]
-                    TIMER_INSPECTIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    TIMER_INSPECTIONS.set(TIMER_INSPECTIONS.get() + 1);
                     if object.timed() {
                         slots[index / 64] |= 1u64 << (index % 64);
                     }
@@ -686,7 +686,7 @@ impl Objects {
         let slots = self.epoll_slots();
         for index in Self::slot_indices(slots) {
             #[cfg(test)]
-            EPOLL_INSPECTIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            EPOLL_INSPECTIONS.set(EPOLL_INSPECTIONS.get() + 1);
             let Some((_, object)) = self.entries.get_mut(index) else { continue; };
             if let Object::Epoll(epoll) = object {
                 let previous = epoll.watches.len();

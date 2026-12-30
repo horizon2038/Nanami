@@ -9,10 +9,12 @@ const ONESHOT: u32 = 1 << 30;
 const EVENT_BATCH: usize = 256;
 
 #[cfg(test)]
-static WATCH_QUERIES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+std::thread_local! {
+    static WATCH_QUERIES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
 #[cfg(test)]
 pub(super) fn take_watch_queries() -> usize {
-    WATCH_QUERIES.swap(0, core::sync::atomic::Ordering::Relaxed)
+    WATCH_QUERIES.replace(0)
 }
 
 fn regular_kind(kind: LinuxFileKind) -> bool {
@@ -236,7 +238,7 @@ fn watch_events(
     input_pumped: &mut bool,
 ) -> Result<u32, i32> {
     #[cfg(test)]
-    WATCH_QUERIES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    WATCH_QUERIES.set(WATCH_QUERIES.get() + 1);
     let watch = object(runtime, id)?.watches[index];
     let quiet_edges = option_env!("NANAMI_EPOLL_EDGE_QUIET") != Some("0");
     if !watch.armed || (quiet_edges && watch.events & EDGE != 0 && watch.pending == 0) {

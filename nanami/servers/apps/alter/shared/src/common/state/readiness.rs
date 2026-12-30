@@ -41,28 +41,28 @@ impl PollLocality {
     }
 }
 
-// Reserve the low 16 bits for general sources. A counter update can only
-// wake readers or free space for writers of that open description. Aliases
-// share its object ID. A bucket collision merely causes an extra live scan.
-const COUNTER_BASE: u32 = 16;
-const COUNTER_BUCKETS: u32 = (Word::BITS - COUNTER_BASE) / 2;
-pub const READY_COUNTERS: Word = Word::MAX << COUNTER_BASE;
+// The low 16 bits identify general sources. Counter updates and DRM events
+// target readers or writers of one open description. Aliases share its ID.
+// A bucket collision merely causes an extra live scan.
+const HINT_BASE: u32 = 16;
+const HINT_BUCKETS: u32 = (Word::BITS - HINT_BASE) / 2;
+pub const READY_OBJECT_HINTS: Word = Word::MAX << HINT_BASE;
 
-pub fn counter_readable(id: Word) -> Word {
-    1 << (COUNTER_BASE + (id % COUNTER_BUCKETS as Word) as u32)
+pub fn object_readable(id: Word) -> Word {
+    1 << (HINT_BASE + (id % HINT_BUCKETS as Word) as u32)
 }
 
-pub fn counter_writable(id: Word) -> Word {
-    counter_readable(id) << COUNTER_BUCKETS
+pub fn object_writable(id: Word) -> Word {
+    object_readable(id) << HINT_BUCKETS
 }
 
 #[path = "wait_slots.rs"]
 mod wait_slots;
 pub(crate) use wait_slots::WaitSlots;
 
-// An FD replacement can change the counter a waiter observes. Include
+// An FD replacement can change the object a waiter observes. Include
 // general object waiters for the live FD generation check in poll_wait.
-const OBJECT_SOURCES: Word = READY_OBJECT | READY_COUNTERS;
+const OBJECT_SOURCES: Word = READY_OBJECT | READY_OBJECT_HINTS;
 const INDEXED_SOURCES: [Word; 5] = [
     READY_TIMER, READY_UNIX_READ, READY_PIPE_READ, READY_PIPE_WRITE, OBJECT_SOURCES,
 ];

@@ -2841,7 +2841,7 @@ fn readiness_visits_only_matching_slots_for_indexed_sources() {
     r.managed.resize_with(prefix + 2, Process::default);
     let sources = [READY_INPUT, READY_UNIX_READ, READY_TIMER, READY_PIPE_READ,
         READY_PIPE_WRITE, READY_OBJECT, READY_UNIX_READ | READY_TIMER, READY_UNIX_WRITE,
-        counter_readable(18), READY_OBJECT | counter_writable(12), READY_DRM_SYNC, READY_UNIX];
+        object_readable(18), READY_OBJECT | object_writable(12), READY_DRM_SYNC, READY_UNIX];
     for slot in 0..prefix + 2 {
         let pid = slot + 10;
         r.managed[slot].pid = pid;
@@ -2853,15 +2853,15 @@ fn readiness_visits_only_matching_slots_for_indexed_sources() {
     }
     let check = |r: &Runtime| {
         for source in [READY_PIPE_READ, READY_PIPE_WRITE, READY_UNIX_READ, READY_TIMER,
-            READY_UNIX_WRITE, READY_DRM_SYNC, READY_UNIX, READY_OBJECT, counter_readable(12),
-            counter_readable(18) | counter_writable(17), READY_OBJECT | counter_writable(12),
-            READY_PIPE_READ | READY_TIMER, READY_PIPE, READY_UNIX_READ | counter_writable(12), 0]
+            READY_UNIX_WRITE, READY_DRM_SYNC, READY_UNIX, READY_OBJECT, object_readable(12),
+            object_readable(18) | object_writable(17), READY_OBJECT | object_writable(12),
+            READY_PIPE_READ | READY_TIMER, READY_PIPE, READY_UNIX_READ | object_writable(12), 0]
         {
             let limit = r.managed.len();
             let filter = match source {
                 READY_PIPE_READ | READY_PIPE_WRITE | READY_UNIX_READ | READY_TIMER => Some(source),
-                v if v != 0 && v & !(READY_COUNTERS | READY_OBJECT) == 0 => {
-                    Some(READY_COUNTERS | READY_OBJECT)
+                v if v != 0 && v & !(READY_OBJECT_HINTS | READY_OBJECT) == 0 => {
+                    Some(READY_OBJECT_HINTS | READY_OBJECT)
                 }
                 _ => None,
             };
@@ -4937,6 +4937,103 @@ fn epoll_one_shot_rearms_and_fault_does_not_consume_the_event() {
     assert_eq!(&output[TEST_EVENT_BYTES - 8..], &8u64.to_le_bytes());
 }
 
+fn drm_poll_file(r: &mut Runtime) -> (Word, Word) {
+    let dev = poll_objects::drm::Device::new(1, true);
+    let fd = eventfd::allocate(r, 1, LinuxFileKind::Drm, poll_objects::Object::Drm(dev), 0).unwrap();
+    (fd, r.linux_file(1, fd).unwrap().resource)
+}
+
+fn queue_drm_event(r: &mut Runtime, id: Word) {
+    let events = &mut r.poll_objects.drm_mut(id).unwrap().events;
+    events.push_back([0; poll_objects::drm::EVENT_BYTES]);
+    r.readiness_changes |= object_readable(id);
+}
+
+#[test]
+fn drm_events_only_rescan_matching_readers_and_keep_aliases() {
+    let mut r = runtime();
+    let (source, id) = drm_poll_file(&mut r);
+    let (other, unrelated) = drm_poll_file(&mut r);
+    let alias = r.allocate_linux_file(1, r.files[source], 0).unwrap();
+    FILES_GENERATION.with(|epoch| epoch.set(41));
+    let mut fds = [fd(alias as i32, LINUX_POLLRDNORM), fd(other as i32, LINUX_POLLOUT),
+        fd(6, LINUX_POLLIN)];
+    assert_eq!(poll(&mut r, &mut fds, -1), EmulationAction::Park);
+    r.network_queries = 0;
+    queue_drm_event(&mut r, unrelated);
+    handle_readiness_changes(&mut r);
+    assert_eq!(r.network_queries, 0);
+    assert!(r.managed[0].readiness_wait.is_some());
+    queue_drm_event(&mut r, id);
+    handle_readiness_changes(&mut r);
+    assert_eq!(r.network_queries, 1);
+    assert_eq!(fds[0].revents, LINUX_POLLRDNORM);
+    assert_eq!(fds[1].revents, 0);
+    assert!(r.managed[0].readiness_wait.is_none());
+}
+
+#[test]
+fn drm_event_wakes_a_replaced_description_even_with_a_mixed_notification() {
+    let mut r = runtime();
+    let old = eventfd::create(&mut r, 1, 0, 0).unwrap();
+    let (new, id) = drm_poll_file(&mut r);
+    FILES_GENERATION.with(|epoch| epoch.set(17));
+    let mut fds = [fd(old as i32, LINUX_POLLIN)];
+    assert_eq!(poll(&mut r, &mut fds, -1), EmulationAction::Park);
+    assert_eq!(r.managed[0].readiness_wait.unwrap().sources & object_readable(id), 0);
+    r.files[old] = r.files[new];
+    FILES_GENERATION.with(|epoch| epoch.set(18));
+    queue_drm_event(&mut r, id);
+    r.readiness_changes |= READY_UNIX_READ;
+    r.unix_wake_targets.note_read(17);
+    handle_readiness_changes(&mut r);
+    assert_eq!(fds[0].revents, LINUX_POLLIN);
+    assert!(r.managed[0].readiness_wait.is_none());
+}
+
+#[test]
+fn drm_poll_and_epoll_follow_live_registration_changes_and_bucket_collisions() {
+    for poll_epoll in [false, true] {
+        let mut r = runtime();
+        let (first, old) = drm_poll_file(&mut r);
+        let (second, new) = drm_poll_file(&mut r);
+        let ep = epoll::create(&mut r, 1, 0).unwrap();
+        FILES_GENERATION.with(|epoch| epoch.set(42));
+        watch(&mut r, ep, first, 1, LINUX_POLLIN as u32, 99).unwrap();
+        handle_readiness_changes(&mut r);
+        let mut fds = [fd(ep as i32, LINUX_POLLIN)];
+        let mut output = [0u8; TEST_EVENT_BYTES];
+        let context = epoll_context(ep, &mut output, -1);
+        let parked = if poll_epoll {
+            poll(&mut r, &mut fds, -1)
+        } else {
+            sys_poll_action(&mut r, 1, context)
+        };
+        assert_eq!(parked, EmulationAction::Park);
+        watch(&mut r, ep, first, 2, 0, 0).unwrap();
+        watch(&mut r, ep, second, 1, LINUX_POLLIN as u32, 1024).unwrap();
+        handle_readiness_changes(&mut r);
+        epoll::take_watch_queries();
+        queue_drm_event(&mut r, old);
+        handle_readiness_changes(&mut r);
+        assert_eq!(epoll::take_watch_queries(), 0);
+        let collision = (new + 1..new + 65)
+            .find(|&id| object_readable(id) == object_readable(new)).unwrap();
+        r.readiness_changes = object_readable(collision);
+        handle_readiness_changes(&mut r);
+        assert_eq!(epoll::take_watch_queries(), 1);
+        assert!(r.managed[0].readiness_wait.is_some());
+        queue_drm_event(&mut r, new);
+        handle_readiness_changes(&mut r);
+        assert!(r.managed[0].readiness_wait.is_none());
+        if poll_epoll {
+            assert_eq!(fds[0].revents, LINUX_POLLIN);
+        } else {
+            assert_eq!(&output[TEST_EVENT_BYTES - 8..], &1024u64.to_le_bytes());
+        }
+    }
+}
+
 #[test]
 fn counter_wakes_only_rescan_matching_stable_waits_and_preserve_mixed_notifications() {
     let mut r = runtime();
@@ -4978,11 +5075,11 @@ fn counter_only_wake_finds_an_object_waiter_after_fd_replacement() {
     assert_eq!(poll(&mut r, &mut fds, -1), EmulationAction::Park);
     let wait = r.managed[0].readiness_wait.unwrap();
     assert_ne!(wait.sources & READY_OBJECT, 0);
-    assert_eq!(wait.sources & counter_readable(counter_file(&r, new).resource), 0);
+    assert_eq!(wait.sources & object_readable(counter_file(&r, new).resource), 0);
     r.files[old] = r.files[new];
     FILES_GENERATION.with(|epoch| epoch.set(18));
     counter_write(&mut r, new, 1).unwrap();
-    assert_eq!(r.readiness_changes, counter_readable(counter_file(&r, new).resource));
+    assert_eq!(r.readiness_changes, object_readable(counter_file(&r, new).resource));
     handle_readiness_changes(&mut r);
     assert_eq!(fds[0].revents, LINUX_POLLIN);
     assert!(r.managed[0].readiness_wait.is_none());
@@ -5019,9 +5116,9 @@ fn counter_notification_rechecks_new_epoll_registrations_and_bucket_collisions()
     handle_readiness_changes(&mut r);
     let id = counter_file(&r, counter).resource;
     let collision = (id + 1..=id + Word::BITS as Word)
-        .find(|&other| counter_readable(other) == counter_readable(id)).unwrap();
-    assert_ne!(counter_writable(collision), counter_readable(id));
-    r.readiness_changes = counter_readable(collision);
+        .find(|&other| object_readable(other) == object_readable(id)).unwrap();
+    assert_ne!(object_writable(collision), object_readable(id));
+    r.readiness_changes = object_readable(collision);
     handle_readiness_changes(&mut r);
     assert!(r.managed[0].readiness_wait.is_some());
     counter_write(&mut r, counter, 1).unwrap();
@@ -7288,10 +7385,13 @@ fn drm_event_readiness_uses_the_existing_blocking_io_wait() {
     runtime.files.push(file);
     let fd = runtime.files.len() - 1;
     let mut pumped = false;
-    assert_eq!(readiness::file_sources(file, LINUX_POLLIN), READY_OBJECT);
+    let sources = READY_OBJECT | object_readable(id);
+    assert_eq!(readiness::file_sources(file, LINUX_POLLIN), sources);
+    assert_eq!(readiness::file_sources(file, LINUX_POLLOUT), READY_OBJECT);
     assert_eq!(readiness::fd_readiness(&mut runtime, 1, fd, file, LINUX_POLLIN, &mut pumped), Ok(0));
     let context = LinuxSyscallContext { number: SYS_READ, args: [fd, 1, 32, 0, 0, 0] };
     assert!(pipe_wait::park(&mut runtime, 1, context));
+    assert_eq!(runtime.managed[0].readiness_wait.unwrap().sources, sources);
     if let Some(poll_objects::Object::Drm(device)) = runtime.poll_objects.get_mut(id) {
         device.events.push_back([0; poll_objects::drm::EVENT_BYTES]);
     }

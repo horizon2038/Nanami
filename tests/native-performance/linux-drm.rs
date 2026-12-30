@@ -54,6 +54,7 @@ mod state {
     pub mod readiness {
         pub const READY_OBJECT: usize = 1;
         pub const READY_DRM_SYNC: usize = 32768;
+        pub fn object_readable(id: usize) -> usize { 1 << (16 + id % 24) }
     }
 }
 mod honoka {
@@ -917,8 +918,10 @@ fn flip_completion_samples_the_clock_after_publication() {
         put(&mut flip, 0, 1);
         put(&mut flip, 4, framebuffer);
         put(&mut flip, 8, 1);
+        r.readiness_changes = 0;
         assert_eq!(ioctl(&mut r, file, 0xb0, &mut flip), Ok(0));
         assert_eq!(r.damage.borrow().len(), 1);
+        assert_eq!(r.readiness_changes, state::readiness::object_readable(file.resource));
         let mut event = [0; 32];
         assert_eq!(drm::read(&mut r, 1, file, event.as_mut_ptr() as Word, 32), Ok(32));
         let stamp = (get(&event, 16), get(&event, 20), get(&event, 24));

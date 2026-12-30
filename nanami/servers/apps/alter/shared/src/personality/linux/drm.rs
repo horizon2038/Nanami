@@ -625,7 +625,7 @@ fn flip(
         put32(&mut event, 24, sequence);
         put32(&mut event, 28, CRTC);
         device.events.push_back(event);
-        runtime.readiness_changes |= crate::state::readiness::READY_OBJECT;
+        runtime.readiness_changes |= crate::state::readiness::object_readable(id);
     }
     Ok(())
 }

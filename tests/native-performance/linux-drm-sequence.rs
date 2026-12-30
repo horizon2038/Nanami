@@ -59,7 +59,9 @@ fn session_clock_and_event_ownership_survive_slot_moves_and_late_alarms() {
     assert_eq!(queue(&mut r, listener, 1, 1, Word::MAX), Ok(61));
     assert_eq!(queue(&mut r, listener, 2, 20, 2), Ok(61));
     assert_eq!(queue(&mut r, listener, 3, 0, 3), Ok(61));
+    r.readiness_changes = 0;
     assert_eq!(queue(&mut r, listener, 0, 1, 4), Ok(60));
+    assert_eq!(r.readiness_changes, state::readiness::object_readable(listener.resource));
     event(&mut r, listener, 60, 4);
     r.poll_objects.remove(spare.resource);
     assert_eq!(r.poll_objects.timer_deadline(), Some(1018));

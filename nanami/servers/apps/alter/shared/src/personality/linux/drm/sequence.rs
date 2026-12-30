@@ -105,7 +105,7 @@ fn queue(
     } else {
         output(runtime, pid, address, data)?;
         device_mut(runtime, id)?.events.push_back(event);
-        runtime.readiness_changes |= crate::state::readiness::READY_OBJECT;
+        runtime.readiness_changes |= crate::state::readiness::object_readable(id);
     }
     Ok(0)
 }

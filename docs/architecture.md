@@ -507,10 +507,15 @@ existing one-shot deadline scheduler.
 
 Alter/Linux records the task slots parked for sleep and descriptor readiness
 in separate bitmaps. Both walks recheck the current task, preserve slot
-order and inspect every slot beyond the bitmap. An eventfd-only wake
-visits the slots that watch counters or other poll objects. The broader
-object set lets the wake path check whether a thread sharing the file
-table has replaced a descriptor. A full poll scan records Unix socket
+order and inspect every slot beyond the bitmap. An eventfd update or a
+new DRM flip or vblank event visits waiters for poll objects. A hint
+based on the open file description and direction skips unrelated
+waits when the file table is stable. Aliases share the hint. A collision
+causes an extra scan. If a thread sharing the file table could have
+replaced a descriptor, Alter checks the current set of descriptors.
+Close and registration changes still wake the broader set of waiters.
+
+A full poll scan records Unix socket
 interests across the entire array. While the file table generation is
 unchanged, a notification for unrelated sockets can skip even a wide
 array. Possible matches on arrays larger than the selection mask still

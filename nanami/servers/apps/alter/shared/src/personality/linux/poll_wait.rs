@@ -393,12 +393,12 @@ fn wake_readiness_targets(
             && wait
                 .deadline
                 .is_some_and(|deadline| deadline <= runtime.monotonic_ticks);
-        // Only stable descriptions can exclude a counter notification.
-        // A CLONE_FILES peer might now refer to a different counter. Promote
+        // Only stable descriptions can exclude an object notification.
+        // A CLONE_FILES peer might now refer to a different object. Promote
         // a stale miss to the ordinary object scan, even on a mixed wake.
-        let sources = if sources & READY_COUNTERS != 0
+        let sources = if sources & READY_OBJECT_HINTS != 0
             && wait.sources & READY_OBJECT != 0
-            && wait.sources & sources & READY_COUNTERS == 0
+            && wait.sources & sources & READY_OBJECT_HINTS == 0
             && (wait.files_generation == 0 || !runtime.linux_files_at(index)
                 .is_some_and(|(_, generation)| generation == wait.files_generation))
         {

@@ -1,6 +1,6 @@
 use super::*;
 use crate::state::poll_objects::{EventCounter, Object};
-use crate::state::readiness::{counter_readable, counter_writable, READY_OBJECT};
+use crate::state::readiness::{object_readable, object_writable, READY_OBJECT};
 
 pub(super) fn allocate(
     runtime: &mut Runtime,
@@ -81,7 +81,7 @@ pub(super) fn read(
     if counter.edge_registered {
         runtime.poll_objects.notify_file(file, LINUX_POLLOUT as u32);
     }
-    runtime.readiness_changes |= counter_writable(file.resource);
+    runtime.readiness_changes |= object_writable(file.resource);
     Ok(8)
 }
 
@@ -111,7 +111,7 @@ pub(super) fn write(
     if counter.edge_registered {
         runtime.poll_objects.notify_file(file, LINUX_POLLIN as u32);
     }
-    runtime.readiness_changes |= counter_readable(file.resource);
+    runtime.readiness_changes |= object_readable(file.resource);
     Ok(8)
 }
 
@@ -154,7 +154,7 @@ pub(super) fn signal(runtime: &mut Runtime, id: Word) {
         };
         runtime.poll_objects.notify_file(file, events as u32);
     }
-    runtime.readiness_changes |= counter_readable(id);
+    runtime.readiness_changes |= object_readable(id);
 }
 
 pub(super) fn readiness(runtime: &Runtime, file: LinuxFile) -> i16 {

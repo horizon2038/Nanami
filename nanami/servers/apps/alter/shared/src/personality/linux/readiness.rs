@@ -16,15 +16,22 @@ pub(super) fn file_sources(file: LinuxFile, events: i16) -> Word {
         LinuxFileKind::PipeWrite => READY_PIPE | if events & (LINUX_POLLOUT | LINUX_POLLWRNORM) != 0 {
             READY_PIPE_WRITE
         } else { 0 },
-        LinuxFileKind::PidFd | LinuxFileKind::Inotify | LinuxFileKind::Drm | LinuxFileKind::DrmFence | LinuxFileKind::DmaBuf | LinuxFileKind::Epoll => READY_OBJECT,
+        LinuxFileKind::PidFd | LinuxFileKind::Inotify | LinuxFileKind::DrmFence | LinuxFileKind::DmaBuf | LinuxFileKind::Epoll => READY_OBJECT,
+        LinuxFileKind::Drm => {
+            // Flips and immediate vblank events make only this DRM event
+            // queue readable. Close and registration changes still broadcast.
+            READY_OBJECT | if events & (LINUX_POLLIN | LINUX_POLLRDNORM) != 0 {
+                object_readable(file.resource)
+            } else { 0 }
+        }
         LinuxFileKind::EventFd => {
             // Registration changes and final close still broadcast READY_OBJECT.
             let mut sources = READY_OBJECT;
             if events & (LINUX_POLLIN | LINUX_POLLRDNORM) != 0 {
-                sources |= counter_readable(file.resource);
+                sources |= object_readable(file.resource);
             }
             if events & (LINUX_POLLOUT | LINUX_POLLWRNORM) != 0 {
-                sources |= counter_writable(file.resource);
+                sources |= object_writable(file.resource);
             }
             sources
         }

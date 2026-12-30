@@ -130,7 +130,7 @@ impl Alpha {
                 // It retains every frame cap. No alias or VMA is created.
                 return Ok((0, bytes));
             }
-            let (_, remote) = self.share_ram_extent(request, Some(allocation), supervised)?;
+            let (_, remote) = self.share_checked_dma_extent(request, allocation, supervised)?;
             return Ok((remote, bytes));
         }
         // A peer that already released the mapping may have reused the

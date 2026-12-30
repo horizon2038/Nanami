@@ -312,6 +312,20 @@ impl MemoryManager {
         (max_bits < PHYSICAL_CHUNK_RADIX).then_some(AllocationFrameHint { first, end, max_bits })
     }
 
+    /// Check the permanent 4K pool backing a DMA grant, without converting
+    /// RAM or building any new capabilities. Verify every intersecting node.
+    pub(crate) fn dma_frames_ready(&self, first: usize, pages: usize) -> bool {
+        let Some(end) = first.checked_add(pages) else { return false };
+        let mut page = first;
+        while page < end {
+            let Some(range) = self.frame_range(page) else { return false };
+            let count = (range.page_count - (page - range.base_page)).min(end - page);
+            if self.checked_ram_slots(range, page, count).is_none() { return false; }
+            page += count;
+        }
+        pages != 0
+    }
+
     /// Walk an owned, contiguous DMA allocation in source capability order.
     /// Each node may have a different radix. Resolve it once, and stop at
     /// the first failed conversion or copy before touching the next node.
@@ -376,7 +390,7 @@ impl MemoryManager {
         let range = self.frame_range(first)?;
         let count = limit.min(range.page_count - (first - range.base_page));
         if count < 3 { return None; }
-        self.ready_ram_slots(first, count).map(|(node, slot)| (node, slot, count))
+        self.checked_ram_slots(range, first, count).map(|(node, slot)| (node, slot, count))
     }
 
     /// A range call needs ordinary adjacent slots in the *same* live Node.
@@ -384,7 +398,12 @@ impl MemoryManager {
     pub(crate) fn ready_ram_slots(&self, first: usize, count: usize)
         -> Option<(CapabilityDescriptor, usize)>
     {
-        let range = self.frame_range(first)?;
+        self.checked_ram_slots(self.frame_range(first)?, first, count)
+    }
+
+    fn checked_ram_slots(&self, range: FrameRange, first: usize, count: usize)
+        -> Option<(CapabilityDescriptor, usize)>
+    {
         if !range.ready || range.failed || range.quarantined || range.device
             || !range.contains(first.checked_add(count.checked_sub(1)?)?)
             || self.private_large_frame_key(range, first).is_some()

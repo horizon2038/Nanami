@@ -488,6 +488,7 @@ fn private_large_slices_cannot_be_kernel_capabilities_and_alias_exact_subpages()
     let allocation = memory.allocate_private_large_frame().unwrap().unwrap();
     assert!(allocation.large);
     assert_eq!(memory.ready_ram_slots(allocation.first, 64), None);
+    assert!(!memory.dma_frames_ready(allocation.first, 512));
     assert_eq!(allocation.first & 511, 0);
     assert_eq!(memory.physical_memory_info().unwrap().free_pages, before - 512);
     let first = memory.physical_frame_descriptor_from_index(allocation.first).unwrap();
@@ -2098,6 +2099,9 @@ fn dma_frame_runs_bound_cold_conversion_and_keep_exact_capability_identities() {
         for (i, frame) in copied.iter().enumerate() {
             assert_eq!(Some(*frame), memory.physical_frame_descriptor_from_index(first + i));
         }
+        let start = memory.frame_range_probe_count();
+        assert!(memory.dma_frames_ready(first + 1, pages - 2));
+        assert!(memory.frame_range_probe_count() - start <= pages.div_ceil(2048));
         let probes = memory.frame_range_probe_count();
         let calls = FAKE.with_borrow(|fake| fake.calls);
         memory.visit_dma_frames(first + 1, pages - 2, |i, frame| {
@@ -2125,7 +2129,10 @@ fn dma_frame_runs_stop_before_the_next_conversion_if_a_copy_fails() {
     assert_eq!(result, Err(CapabilityError::IllegalOperation));
     assert_eq!(seen, 2047);
     assert!(memory.physical_frame_descriptor_from_index(first + 2048).is_none());
+    assert!(memory.dma_frames_ready(first, 2048));
+    assert!(!memory.dma_frames_ready(first + 2047, 2));
     for (base, pages) in [(first, 0), (usize::MAX, 1), (first, usize::MAX), (usize::MAX >> 12, 1)] {
+        assert!(!memory.dma_frames_ready(base, pages));
         assert!(memory.visit_dma_frames(base, pages, |_, _| unreachable!()).is_err());
     }
 }
@@ -2260,6 +2267,8 @@ fn device_frame_pools_are_not_retyped_even_when_firmware_descriptions_overlap_fr
     let address = 0x200000000;
     let frame = map(&mut memory, address, true);
     assert_eq!(memory.ready_ram_slots(address / 4096, 1), None);
+    assert!(!memory.dma_frames_ready(address / 4096, 1));
+    assert!(memory.visit_dma_frames(address / 4096, 1, |_, _| unreachable!()).is_err());
     let events = FAKE.with_borrow(|fake| fake.heap_events.len());
     assert_eq!(production::reclaim_metadata(&mut memory), Err(CapabilityError::InvalidArgument));
     assert_eq!(FAKE.with_borrow(|fake| fake.heap_events.len()), events);

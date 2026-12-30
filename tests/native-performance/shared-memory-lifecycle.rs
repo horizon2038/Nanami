@@ -257,6 +257,9 @@ impl Memory {
         }
         Ok(())
     }
+    fn dma_frames_ready(&self, first: usize, pages: usize) -> bool {
+        machine(|m| (first..first + pages).all(|page| m.pool_frames.contains_key(&pool_frame(page))))
+    }
     fn physical_frame_descriptor_from_index(&self, page: usize) -> Option<usize> {
         machine(|m| {
             m.descriptor_lookups += 1;
@@ -2982,6 +2985,37 @@ fn staging_extent(alpha: &mut Alpha, pages: usize) -> OsRequestEvent {
         vm.set_permissions(va, 7);
     }
     OsRequestEvent { identifier: 1, arg0: 2, arg1: base, arg2: pages * PAGE_SIZE, arg3: 0 }
+}
+
+#[test]
+fn dma_share_checks_pool_coverage_before_publishing_the_peer() {
+    for supervised in [false, true] {
+        let mut a = alpha();
+        let pages = 469;
+        let request = staging_extent(&mut a, pages);
+        let allocation = a.processes.find_active_physical_allocation_reference(1, request.arg1, pages)
+            .unwrap();
+        let missing = pool_frame(allocation.base_page + pages / 2);
+        let old = machine(|m| m.pool_frames.remove(&missing).unwrap());
+        let share = |a: &mut Alpha| if supervised {
+            a.handle_render_lease(request)
+        } else {
+            a.handle_dma_lease(request)
+        };
+        assert_eq!(share(&mut a), Err(CapabilityError::InvalidArgument));
+        assert_eq!(a.processes.physical_reference_count(a.processes
+            .find_active_physical_allocation_reference(1, request.arg1,
+                if supervised { 1 } else { pages }).unwrap()), 1);
+        machine(|m| { m.pool_frames.insert(missing, old); });
+        let before = machine(|m| m.descriptor_lookups);
+        let (remote, bytes) = share(&mut a).unwrap();
+        let lookups = machine(|m| m.descriptor_lookups) - before;
+        assert!(lookups <= pages, "{lookups} Frame probes for a {pages} page loan");
+        assert_eq!(bytes, pages * PAGE_SIZE);
+        let revoke = OsRequestEvent { arg3: remote, ..request };
+        let release = if supervised { a.handle_render_lease(revoke) } else { a.handle_dma_lease(revoke) };
+        assert_eq!(release, Ok((remote, bytes)));
+    }
 }
 
 #[test]

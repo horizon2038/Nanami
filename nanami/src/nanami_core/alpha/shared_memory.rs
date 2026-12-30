@@ -297,10 +297,10 @@ impl Alpha {
 
     /// A private DMA run is validated by the owner request handler. A
     /// caller supplying a VA alone never selects a backing or a relay.
-    pub(super) fn share_ram_extent(&mut self, request: OsRequestEvent,
-        dma: Option<ProcessPhysicalAllocation>, supervised: bool)
+    pub(super) fn share_checked_dma_extent(&mut self, request: OsRequestEvent,
+        allocation: ProcessPhysicalAllocation, supervised: bool)
         -> Result<(Word, Word), CapabilityError> {
-        self.map_ram_extent(request, dma.map(|allocation| (allocation, supervised)), false)
+        self.map_ram_extent(request, Some((allocation, supervised)), false)
     }
 
     fn map_ram_extent(&mut self, request: OsRequestEvent,
@@ -376,25 +376,34 @@ impl Alpha {
         {
             return Err(CapabilityError::InvalidArgument);
         }
-        let source = self
-            .processes
-            .memory_entry(pid)
-            .ok_or(CapabilityError::InvalidArgument)?;
-        let vm = self
-            .processes
-            .vm_space_mut(pid)
-            .ok_or(CapabilityError::InvalidArgument)?;
-        for page in 0..pages {
-            let expected = self
-                .memory
-                .physical_frame_descriptor_from_index(allocation.base_page + page)
+        if dma.is_some() {
+            // lend_dma just matched every live child Frame and its rights.
+            // Splitting its ownership records does not change the VM. Still
+            // prove that all backing pool Frames exist before reserving a peer.
+            if !self.memory.dma_frames_ready(allocation.base_page, pages) {
+                return Err(CapabilityError::InvalidArgument);
+            }
+        } else {
+            let source = self
+                .processes
+                .memory_entry(pid)
                 .ok_or(CapabilityError::InvalidArgument)?;
-            // Both descriptors name the registered physical object; ordinary
-            // private RAM still records its existing child capability.
-            let child = process_frame_descriptor(source.root_node, allocation.start_slot + page);
-            let current = vm.find_frame(source_va + page * PAGE_SIZE);
-            if current != Some(expected) && current != Some(child) {
-                return Err(CapabilityError::IllegalOperation);
+            let vm = self
+                .processes
+                .vm_space_mut(pid)
+                .ok_or(CapabilityError::InvalidArgument)?;
+            for page in 0..pages {
+                let expected = self
+                    .memory
+                    .physical_frame_descriptor_from_index(allocation.base_page + page)
+                    .ok_or(CapabilityError::InvalidArgument)?;
+                // Both descriptors name the registered physical object; ordinary
+                // private RAM still records its existing child capability.
+                let child = process_frame_descriptor(source.root_node, allocation.start_slot + page);
+                let current = vm.find_frame(source_va + page * PAGE_SIZE);
+                if current != Some(expected) && current != Some(child) {
+                    return Err(CapabilityError::IllegalOperation);
+                }
             }
         }
         // Restrict ordinary RAM without turning its reservation into a DMA loan.

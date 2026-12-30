@@ -67,6 +67,93 @@ const INDEXED_SOURCES: [Word; 5] = [
     READY_TIMER, READY_UNIX_READ, READY_PIPE_READ, READY_PIPE_WRITE, OBJECT_SOURCES,
 ];
 
+/// Poll timeouts are independent of timerfd, audio and other timer-driven
+/// providers. Keep timeout candidates in deadline order for alarm selection
+/// and in process order for delivery. WaitSlots also covers the unindexed tail.
+struct PollTimeouts {
+    slots: WaitSlots,
+    // Short, frequently replaced waits go near the end. On allocation
+    // failure the bitmap alone still represents every finite timeout.
+    by_time: Option<Vec<(Word, usize)>>,
+}
+
+impl PollTimeouts {
+    const fn new() -> Self {
+        Self { slots: WaitSlots::new(), by_time: Some(Vec::new()) }
+    }
+
+    fn update(&mut self, slot: usize, end: Option<Word>) {
+        if slot >= WaitSlots::PREFIX || option_env!("NANAMI_SPARSE_READINESS") == Some("0") {
+            return;
+        }
+        if self.slots.contains(slot) {
+            if let Some(entries) = &mut self.by_time {
+                if let Some(at) = entries.iter().rposition(|&(_, i)| i == slot) {
+                    if end == Some(entries[at].0) { return; }
+                    entries.remove(at);
+                }
+            }
+            self.slots.remove(slot);
+        }
+        let Some(end) = end else { return };
+        self.slots.insert(slot);
+        let Some(entries) = &mut self.by_time else { return };
+        if entries.try_reserve(1).is_err() {
+            self.by_time = None;
+            return;
+        }
+        let at = entries.partition_point(|&(t, _)| t > end);
+        entries.insert(at, (end, slot));
+    }
+
+    /// Stopped and cancelled tasks can leave stale hints. Revalidate the
+    /// earliest live entry and check every slot beyond the indexed prefix.
+    fn earliest(&self, limit: usize, mut live: impl FnMut(usize) -> Option<Word>) -> Option<Word> {
+        if option_env!("NANAMI_SPARSE_READINESS") == Some("0") {
+            return (0..limit).filter_map(live).min();
+        }
+        let mut cursor = 0;
+        let mut next = None;
+        if let Some(entries) = &self.by_time {
+            cursor = WaitSlots::PREFIX;
+            for &(expected, slot) in entries.iter().rev() {
+                if slot >= limit { continue; }
+                let Some(end) = live(slot) else { continue };
+                // A reschedule must update the index. If the entry has
+                // changed, use the live values in the bitmap instead.
+                if expected == end { next = Some(end); } else { cursor = 0; }
+                break;
+            }
+        }
+        while let Some(slot) = self.slots.next(cursor, limit) {
+            cursor = slot + 1;
+            if let Some(end) = live(slot) { next = Some(end.min(next.unwrap_or(end))); }
+        }
+        next
+    }
+
+    // Re-read provider interests on each step. For a small number of
+    // expirations find the earliest process slot and merge it with the
+    // next timer-backed provider. For a burst, walk both bitmaps once.
+    #[inline]
+    fn next_timer(&self, providers: &WaitSlots, from: usize, limit: usize, now: Word) -> Option<usize> {
+        const BATCH: usize = 8;
+        let Some(entries) = &self.by_time else { return providers.next_union(&self.slots, from, limit) };
+        if entries.last().is_none_or(|&(end, _)| end > now) {
+            return providers.next(from, limit);
+        }
+        if entries.len() > BATCH && entries[entries.len() - BATCH - 1].0 <= now {
+            return providers.next_union(&self.slots, from, limit);
+        }
+        let mut due = limit;
+        for &(end, slot) in entries.iter().rev() {
+            if end > now { break; }
+            if slot >= from { due = due.min(slot); }
+        }
+        providers.next(from, due).or((due < limit).then_some(due))
+    }
+}
+
 /// Sparse hints for the common task-slot prefix. The unindexed tail is always
 /// scanned, so this is neither a task limit nor an allocation requirement.
 /// Cancellation may leave a bit set; the wake walker prunes stale records.
@@ -76,6 +163,7 @@ pub struct WaiterSlots {
     pub gpu: alloc::collections::BTreeMap<usize, alloc::rc::Rc<super::poll_objects::virtgpu::Pending>>,
     pub drm_sync: alloc::collections::BTreeMap<usize, super::poll_objects::drm::SyncWait>,
     slots: WaitSlots,
+    timeouts: PollTimeouts,
     interested: [WaitSlots; INDEXED_SOURCES.len()],
     // Large poll snapshots live only for the duration of a parked wait.
     // ManagedProcess copies never own or retain pointers to these buffers.
@@ -89,11 +177,17 @@ impl WaiterSlots {
         Self {
             retired_imports: Vec::new(),
             slots: WaitSlots::new(),
+            timeouts: PollTimeouts::new(),
             interested: [const { WaitSlots::new() }; INDEXED_SOURCES.len()],
             wide: Vec::new(),
             drm_sync: alloc::collections::BTreeMap::new(),
             gpu: alloc::collections::BTreeMap::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn drop_timeout_order(&mut self) {
+        self.timeouts.by_time = None;
     }
 
     pub fn store_entries(&mut self, slot: usize, entries: Vec<PollFd>) -> bool {
@@ -120,7 +214,8 @@ impl WaiterSlots {
         self.wide.get_mut(slot).map(core::mem::take).unwrap_or_default()
     }
 
-    pub fn insert(&mut self, slot: usize, sources: Word) {
+    pub fn insert(&mut self, slot: usize, sources: Word, deadline: Option<Word>) {
+        self.timeouts.update(slot, deadline);
         self.slots.insert(slot);
         for (slots, source) in self.interested.iter_mut().zip(INDEXED_SOURCES) {
             if sources & source != 0 {
@@ -137,13 +232,18 @@ impl WaiterSlots {
         if let Some(view) = self.gpu.remove(&slot).and_then(|pending| pending.import) {
             self.retired_imports.push(view.memory);
         }
+        self.timeouts.update(slot, None);
         self.slots.remove(slot);
         for slots in &mut self.interested {
             slots.remove(slot);
         }
     }
 
-    pub fn next_for(&self, from: usize, limit: usize, sources: Word) -> Option<usize> {
+    /// Select a candidate for this pass without snapshotting the set of
+    /// waiters. A provider can park a new task later in the same pass.
+    pub fn next_wake(
+        &self, from: usize, limit: usize, sources: Word, now: Word,
+    ) -> Option<usize> {
         if option_env!("NANAMI_SPARSE_READINESS") != Some("0") {
             // A mixed source can also wake tasks outside this index.
             let key = if sources != 0 && sources & !OBJECT_SOURCES == 0 {
@@ -152,10 +252,20 @@ impl WaiterSlots {
                 sources
             };
             if let Some(index) = INDEXED_SOURCES.iter().position(|&source| source == key) {
-                return self.interested[index].next(from, limit);
+                let providers = &self.interested[index];
+                if sources == READY_TIMER {
+                    return self.timeouts.next_timer(providers, from, limit, now);
+                }
+                return providers.next(from, limit);
             }
         }
         self.next(from, limit)
+    }
+
+    pub fn next_deadline(
+        &self, limit: usize, live: impl FnMut(usize) -> Option<Word>,
+    ) -> Option<Word> {
+        self.timeouts.earliest(limit, live)
     }
 
     /// Read live bits rather than snapshotting them: a provider may install a
@@ -181,7 +291,7 @@ impl Runtime {
         self.clear_readiness_wait_at(slot);
         if !self.readiness_waiters.store_entries(slot, wide) { return false; }
         self.managed[slot].readiness_wait = Some(wait);
-        self.readiness_waiters.insert(slot, wait.wake_sources());
+        self.readiness_waiters.insert(slot, wait.sources, wait.deadline);
         true
     }
 
@@ -303,11 +413,4 @@ pub struct ReadinessWait {
     pub unix_interests: UnixWakeTargets,
     pub deadline: Option<Word>,
     pub select: bool,
-}
-
-impl ReadinessWait {
-    // Timeouts also wake waits with no timer-backed descriptor.
-    pub fn wake_sources(&self) -> Word {
-        if self.deadline.is_some() { self.sources | READY_TIMER } else { self.sources }
-    }
 }

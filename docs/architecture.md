@@ -468,6 +468,17 @@ hangup and packet events feed the existing readiness queue; VMIN/VTIME deadlines
 share its one-shot alarm. Readiness changes produced by completing another
 waiter are propagated before the server blocks in receive again.
 
+Alter/Linux indexes finite poll deadlines separately from descriptors
+that need a timer tick, such as timerfd. It selects the earliest live
+deadline for the one-shot alarm, skipping stopped tasks. On expiry it
+visits due waits and timer-backed descriptors in process-table order,
+checking the current interests after each wake. A burst of more than
+eight due waits uses the combined bitmaps. The same bitmaps cover
+allocation failure when building the ordered list. Slots outside the
+indexed prefix are always checked. The [readiness tests](../tests/native-performance/linux-readiness.rs)
+compare delivery with a live table walk, including waits changed during
+a callback.
+
 Alter owns session/process-group identity and controlling-terminal association;
 these are not added to Alpha or A9N. `TIOCGPGRP`/`TIOCSPGRP`/`TIOCGSID` read and
 update actual foreground-group/session state. Fork inherits group membership,

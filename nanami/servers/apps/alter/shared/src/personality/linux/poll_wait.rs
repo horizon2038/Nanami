@@ -16,7 +16,7 @@ pub(super) fn take_pending_wait_bytes() -> usize {
 
 fn retain_pending_wait(runtime: &mut Runtime, index: usize, wait: &ReadinessWait) {
     // A retry can change the provider set, including epoll subscriptions.
-    runtime.readiness_waiters.insert(index, wait.wake_sources());
+    runtime.readiness_waiters.insert(index, wait.sources, wait.deadline);
     // Small ordinary waitsets retain their immutable interest snapshot. The
     // scan updates only sources/revents; publish the deadline as well. I/O
     // retry contexts keep the original whole-snapshot replacement below.
@@ -376,7 +376,9 @@ fn wake_readiness_targets(
     let mut clock_sampled = timer;
     let mut deadline_changed = false;
     let mut cursor = 0;
-    while let Some(index) = runtime.readiness_waiters.next_for(cursor, runtime.managed.len(), sources) {
+    while let Some(index) = runtime.readiness_waiters.next_wake(
+        cursor, runtime.managed.len(), sources, runtime.monotonic_ticks,
+    ) {
         cursor = index + 1;
         let process = &runtime.managed[index];
         let Some(wait) = process.readiness_wait.as_ref() else {
@@ -438,7 +440,7 @@ fn wake_readiness_targets(
             // update_deadline changes only this field. Publish it before the
             // scan/PTY retry without copying the entire interest snapshot.
             runtime.managed[index].readiness_wait.as_mut().unwrap().deadline = wait.deadline;
-            runtime.readiness_waiters.insert(index, wait.wake_sources());
+            runtime.readiness_waiters.insert(index, wait.sources, wait.deadline);
         }
         #[cfg(feature = "wait-shape")]
         let mut scanned = None;

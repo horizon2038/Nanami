@@ -797,10 +797,15 @@ fn refresh_clock(r: &mut Runtime) -> Result<(), i32> {
     }
 }
 fn arm_clock_timer(r: &mut Runtime) -> Result<(), i32> {
+    let live = |i: usize| {
+        let p = &r.managed[i];
+        let end = p.readiness_wait.as_ref()?.deadline?;
+        (p.pid != 0 && !p.exited && !p.signal_stopped()).then_some(end)
+    };
+    let timeout = r.readiness_waiters.next_deadline(r.managed.len(), live);
+    assert_eq!(timeout, (0..r.managed.len()).filter_map(live).min());
     r.arms.push(
-        r.managed
-            .iter()
-            .filter_map(|p| p.readiness_wait.as_ref().and_then(|w| w.deadline))
+        timeout.into_iter()
             .chain(r.poll_objects.timer_deadline())
             .chain(r.poll_objects.render_release_deadline)
             .chain(futex::next_deadline(r))
@@ -2626,6 +2631,207 @@ fn readiness_walk_completes_waiters_in_root_directory_and_unindexed_slots() {
 }
 
 #[test]
+fn earliest_poll_timeout_matches_live_rows_after_replacement_cancellation_and_stop() {
+    let mut slots = WaiterSlots::new();
+    let limit = WaiterSlots::PREFIX + 13;
+    let mut entries = vec![None; limit];
+    let mut stopped = vec![false; limit];
+    let mut sequence = 311usize;
+    let mut next = || {
+        sequence = sequence.wrapping_mul(1664525).wrapping_add(1013904223);
+        sequence >> 9
+    };
+    for step in 0..6000 {
+        let slot = next() % limit;
+        match next() % 8 {
+            0 => stopped[slot] = !stopped[slot],
+            1 => entries[slot] = None, // cancellation may leave a stale hint
+            2 => {
+                entries[slot] = None;
+                slots.remove(slot);
+            }
+            _ => {
+                let end = match next() % 6 {
+                    0 => None,
+                    1 => Some(Word::MAX),
+                    _ => Some(next() % 18),
+                };
+                let source = if next() % 2 != 0 { READY_TIMER } else { READY_PIPE_WRITE };
+                slots.insert(slot, source, end);
+                entries[slot] = end;
+            }
+        }
+        for len in [next() % limit, WaiterSlots::PREFIX, limit] {
+            let live = |index: usize| if stopped[index] { None } else { entries[index] };
+            assert_eq!(slots.next_deadline(len, live), (0..len).filter_map(live).min(),
+                "step={step} limit={len}");
+        }
+    }
+}
+
+#[test]
+fn an_unexpected_timeout_value_falls_back_to_live_timers() {
+    let mut slots = WaiterSlots::new();
+    slots.insert(2, READY_UNIX, Some(10));
+    slots.insert(3, READY_PIPE, Some(20));
+    assert_eq!(slots.next_deadline(4, |i| match i {
+        2 => Some(30),
+        3 => Some(20),
+        _ => None,
+    }), Some(20));
+}
+
+#[test]
+fn missing_timeout_order_keeps_existing_and_new_timeouts_eligible() {
+    let limit = WaiterSlots::PREFIX + 2;
+    let mut slots = WaiterSlots::new();
+    slots.insert(12, READY_TIMER, None);
+    slots.insert(15, READY_PIPE_READ, Some(172));
+    slots.insert(21, READY_UNIX, Some(244));
+    slots.drop_timeout_order();
+    slots.insert(38, READY_UNIX, Some(8));
+    slots.insert(21, READY_UNIX, None);
+    slots.insert(limit - 1, READY_PIPE_WRITE, Some(16));
+    let mut rows = vec![None; limit];
+    rows[15] = Some(172);
+    rows[38] = Some(8);
+    rows[limit - 1] = Some(16);
+    for (remove, earliest) in [(None, Some(8)), (Some(38), Some(16)),
+        (Some(limit - 1), Some(172)), (Some(15), None)]
+    {
+        if let Some(slot) = remove {
+            slots.remove(slot);
+            rows[slot] = None;
+        }
+        assert_eq!(slots.next_deadline(limit, |slot| rows[slot]), earliest);
+        let mut cursor = 0;
+        let mut observed = Vec::new();
+        while let Some(i) = slots.next_wake(cursor, limit, READY_TIMER, Word::MAX) {
+            assert!(i >= cursor && i < limit);
+            if i == 12 || rows[i].is_some() { observed.push(i); }
+            cursor = i + 1;
+        }
+        assert_eq!(observed, (0..limit).filter(|&i| i == 12 || rows[i].is_some()).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn earliest_poll_timeout_skips_provider_only_waits_and_checks_ties_live() {
+    let mut slots = WaiterSlots::new();
+    for slot in 0..200 {
+        slots.insert(slot, READY_TIMER, (slot >= 50).then_some(300 - slot / 2));
+    }
+    let mut visits = Vec::new();
+    let end = slots.next_deadline(200, |slot| {
+        visits.push(slot);
+        (slot >= 50 && slot < 198).then_some(300 - slot / 2)
+    });
+    assert_eq!(end, Some(202));
+    if option_env!("NANAMI_SPARSE_READINESS") != Some("0") {
+        assert_eq!(visits.len(), 3);
+    }
+}
+
+#[test]
+fn timer_updates_during_delivery_match_a_live_table_walk() {
+    // A retry may move a PTY deadline or repark a later waiter.
+    // Cover the indexed prefix, a short table, and the unindexed tail.
+    let len = WaiterSlots::PREFIX + 39;
+    let mut slots = WaiterSlots::new();
+    let mut rows = vec![None; len];
+    let mut state = 21u32;
+    let mut step = |n: usize| {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        (state as usize >> 4) % n
+    };
+    let change = |i: usize, x: usize, s: &mut WaiterSlots, rows: &mut [Option<(Word, Option<Word>)>]| {
+        if x % 5 == 0 {
+            s.remove(i);
+            rows[i] = None;
+        } else {
+            let src = if x % 3 == 0 { READY_TIMER } else { READY_UNIX_READ };
+            let end = (x & 1 != 0).then_some(x % 31);
+            s.insert(i, src, end);
+            rows[i] = Some((src, end));
+        }
+    };
+    for i in 0..len { change(i, step(10000), &mut slots, &mut rows); }
+    for pass in 0..160 {
+        if pass == 120 { slots.drop_timeout_order(); }
+        let limit = step(len + 1);
+        let mut now = step(30);
+        let mut from = 0;
+        while from < limit {
+            change(step(len), step(10000), &mut slots, &mut rows);
+            let ready = |i: usize| rows[i].is_some_and(|(src, d)|
+                src & READY_TIMER != 0 || d.is_some_and(|t| t <= now));
+            let candidate = slots.next_wake(from, limit, READY_TIMER, now).unwrap_or(limit);
+            assert!((from..=limit).contains(&candidate));
+            assert!(!(from..candidate).any(ready));
+            from = candidate + 1;
+            if step(16) == 0 { now += 1; }
+        }
+        let live = |i: usize| rows[i].and_then(|(_, end)| end).filter(|_| (i + pass) % 7 != 0);
+        assert_eq!(slots.next_deadline(limit, live), (0..limit).filter_map(live).min());
+    }
+}
+
+#[test]
+fn timer_wake_visits_live_providers_and_expired_slots_in_process_order() {
+    let prefix = WaiterSlots::PREFIX;
+    let limit = prefix + 2;
+    let mut slots = WaiterSlots::new();
+    let mut rows = vec![None; limit];
+    let mut set = |slot: usize, source, deadline| {
+        slots.insert(slot, source, deadline);
+        rows[slot] = Some((source, deadline));
+    };
+    for slot in 0..limit {
+        set(slot, READY_UNIX, Some(1000 + slot));
+    }
+    for i in [3, 44, 168, 445] { set(i, READY_TIMER, None); }
+    for i in [9, 73, 145] { set(i, READY_OBJECT | READY_TIMER, Some(1300)); }
+    for i in [443, 101, 32, 5, 67, 83, 340, 88] { set(i, READY_PTY, Some(32)); }
+    let check = |slots: &WaiterSlots, rows: &[Option<(Word, Option<Word>)>], now: Word| {
+        let mut seen = Vec::new();
+        let mut cursor = 0;
+        while let Some(i) = slots.next_wake(cursor, limit, READY_TIMER, now) {
+            assert!(i >= cursor && i < limit);
+            cursor = i + 1;
+            seen.push(i);
+        }
+        let expected = |i: usize| {
+            i >= prefix || rows[i].is_some_and(|(src, deadline)|
+                src & READY_TIMER != 0 || deadline.is_some_and(|end| end <= now))
+        };
+        assert_eq!(seen.iter().copied().filter(|&i| expected(i)).collect::<Vec<_>>(),
+            (0..limit).filter(|&i| expected(i)).collect::<Vec<_>>());
+        seen.len()
+    };
+    let dense = option_env!("NANAMI_SPARSE_READINESS") == Some("0");
+    assert_eq!(check(&slots, &rows, 31), if dense { limit } else { 9 });
+    assert_eq!(check(&slots, &rows, 32), if dense { limit } else { 17 });
+    // More than eight simultaneous deadlines fall back to the bitmap.
+    check(&slots, &rows, 1100);
+    check(&slots, &rows, Word::MAX);
+    for i in [44, 145, 443, 340, 5] { slots.remove(i); rows[i] = None; }
+    assert_eq!(check(&slots, &rows, 32), if dense { limit } else { 12 });
+    // A provider registered during this pass can precede the next timeout.
+    assert_eq!(slots.next_wake(0, limit, READY_TIMER, 32), Some(if dense { 0 } else { 3 }));
+    slots.insert(4, READY_TIMER, Some(1300));
+    assert_eq!(slots.next_wake(4, limit, READY_TIMER, 32), Some(4));
+    slots.insert(4, READY_UNIX, Some(1300));
+    assert_eq!(slots.next_wake(4, limit, READY_TIMER, 32), Some(if dense { 4 } else { 9 }));
+    slots.insert(4, READY_UNIX, Some(31));
+    assert_eq!(slots.next_wake(4, limit, READY_TIMER, 32), Some(4));
+    for src in [READY_UNIX, READY_TIMER | READY_OBJECT, READY_PIPE_READ] {
+        for from in 0..=limit {
+            assert_eq!(slots.next_wake(from, limit, src, 32), slots.next_wake(from, limit, src, Word::MAX));
+        }
+    }
+}
+
+#[test]
 fn readiness_visits_only_matching_slots_for_indexed_sources() {
     let mut r = runtime();
     let mut fds = [fd(4, LINUX_POLLIN)];
@@ -2664,10 +2870,11 @@ fn readiness_visits_only_matching_slots_for_indexed_sources() {
                 let expected = (cursor..limit).find(|&slot| {
                     option_env!("NANAMI_SPARSE_READINESS") == Some("0")
                         || slot >= prefix || r.managed[slot].readiness_wait.as_ref().is_some_and(|w| {
-                            filter.is_none_or(|mask| w.wake_sources() & mask != 0)
+                            filter.is_none_or(|mask| w.sources & mask != 0
+                                || (mask & READY_TIMER != 0 && w.deadline.is_some()))
                         })
                 });
-                let next = r.readiness_waiters.next_for(cursor, limit, source);
+                let next = r.readiness_waiters.next_wake(cursor, limit, source, Word::MAX);
                 assert_eq!(next, expected, "source={source:#x} cursor={cursor}");
                 let Some(slot) = next else { break; };
                 cursor = slot + 1;
@@ -2693,7 +2900,7 @@ fn readiness_sparse_slots_match_prefix_bits_and_keep_the_unindexed_tail() {
     let prefix = WaiterSlots::PREFIX;
     let indices = [0, word - 1, word, 2 * word - 1, 2 * word, 3 * word, 4 * word, 6 * word,
         prefix - 1, prefix, prefix + 17];
-    for index in indices { slots.insert(index, Word::MAX); }
+    for index in indices { slots.insert(index, Word::MAX, None); }
     for limit in [0, 1, word, word + 1, 2 * word, 256, 257, 385, prefix - 1, prefix, prefix + 20] {
         for from in 0..=limit + 1 {
             let expected = (from..limit).find(|index| {
@@ -2925,8 +3132,10 @@ fn pty_deadline_is_published_before_scan_and_preserves_the_interest_snapshot() {
         r.pty_deadline_override = Some(deadline);
         wake_readiness_waiters(&mut r, READY_PTY);
         assert_eq!(r.pty_observed_deadline.get(), deadline);
+        assert_eq!(r.readiness_waiters.next_deadline(1,
+            |slot| r.managed[slot].readiness_wait.as_ref()?.deadline), deadline);
         if option_env!("NANAMI_SPARSE_READINESS") != Some("0") {
-            assert_eq!(r.readiness_waiters.next_for(0, 1, READY_TIMER), deadline.map(|_| 0));
+            assert_eq!(r.readiness_waiters.next_wake(0, 1, READY_TIMER, Word::MAX), deadline.map(|_| 0));
         }
     }
 }
@@ -4136,7 +4345,7 @@ fn parked_epoll_tracks_pipe_notifications_across_registration_changes() {
         handle_readiness_changes(&mut r);
         let wait = r.managed[0].readiness_wait.as_ref().unwrap();
         assert_eq!(wait.sources & READY_PIPE_READ != 0, operation == 1);
-        assert_eq!(r.readiness_waiters.next_for(0, 1, READY_PIPE_READ),
+        assert_eq!(r.readiness_waiters.next_wake(0, 1, READY_PIPE_READ, Word::MAX),
             (dense || operation == 1).then_some(0));
     }
     r.pipe.len = 1;
@@ -5492,7 +5701,7 @@ fn parked_unix_io_filters_and_retries_its_held_description_not_a_reused_fd() {
         assert_eq!(r.readiness_changes, 0);
         let dense = option_env!("NANAMI_SPARSE_READINESS") == Some("0");
         assert_eq!(r.readiness_waiters.next(0, 1), dense.then_some(0));
-        assert_eq!(r.readiness_waiters.next_for(0, 1, READY_UNIX_READ), dense.then_some(0));
+        assert_eq!(r.readiness_waiters.next_wake(0, 1, READY_UNIX_READ, Word::MAX), dense.then_some(0));
     }
 }
 

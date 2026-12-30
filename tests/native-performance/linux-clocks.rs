@@ -159,9 +159,14 @@ mod wait_slots;
 // Scan all parked slots to exercise deadline selection independently
 // of the source filter covered by linux-readiness.
 impl wait_slots::WaitSlots {
-    fn next_for(&self, from: usize, limit: usize, source: Word) -> Option<usize> {
-        assert_eq!(source, state::readiness::READY_TIMER);
-        self.next(from, limit)
+    fn next_deadline(&self, limit: usize, mut live: impl FnMut(usize) -> Option<Word>) -> Option<Word> {
+        let mut cursor = 0;
+        let mut next = None;
+        while let Some(index) = self.next(cursor, limit) {
+            cursor = index + 1;
+            if let Some(end) = live(index) { next = Some(end.min(next.unwrap_or(end))); }
+        }
+        next
     }
 }
 

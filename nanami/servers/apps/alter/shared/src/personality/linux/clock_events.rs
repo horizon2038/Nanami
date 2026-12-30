@@ -19,17 +19,13 @@ fn task_deadline(runtime: &mut Runtime) -> Option<Word> {
         }
     }
     // A PTY retry can add or clear an inter-byte deadline after parking.
-    // The timer index follows those changes as well as explicit timeouts.
-    cursor = 0;
-    while let Some(index) = runtime.readiness_waiters.next_for(
-        cursor, runtime.managed.len(), crate::state::readiness::READY_TIMER,
-    ) {
-        cursor = index + 1;
+    // The timeout index follows those changes as well as explicit timeouts.
+    if let Some(end) = runtime.readiness_waiters.next_deadline(runtime.managed.len(), |index| {
         let task = &runtime.managed[index];
-        if task.pid == 0 || task.exited { continue; }
-        if let Some(end) = task.readiness_wait.as_ref().and_then(|wait| wait.deadline) {
-            if !task.signal_stopped() { include(end); }
-        }
+        let end = task.readiness_wait.as_ref()?.deadline?;
+        (task.pid != 0 && !task.exited && !task.signal_stopped()).then_some(end)
+    }) {
+        include(end);
     }
     // Process timers are shared across threads and run while stopped.
     // Do not key them to a particular thread, which may already be gone.

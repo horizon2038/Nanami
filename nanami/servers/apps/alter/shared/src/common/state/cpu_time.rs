@@ -235,7 +235,13 @@ impl Runtime {
     // referenced slot, CPU or priority. A missing boundary invalidates all
     // pending intervals. Still apply membership changes exactly once.
     fn settle_cpu_time(&mut self, now: Option<Word>) {
-        let end = self.cpu_stamp().zip(now);
+        // A calibrated TSC already gives the local time in nanoseconds.
+        // Keep a closing boundary for transitions queued before calibration.
+        let end = if self.clock_reader.uses_tsc() && self.cpu_accounting.len == 0 {
+            None
+        } else {
+            self.cpu_stamp().zip(now)
+        };
         let accounting = &mut self.cpu_accounting;
         let start = core::mem::replace(&mut accounting.anchor, end);
         let len = core::mem::take(&mut accounting.len);
@@ -403,10 +409,13 @@ impl Runtime {
         if current == runnable || (runnable && process.exited) {
             return;
         }
-        if let Some(stamp) = self.cpu_stamp() {
-            if self.cpu_accounting.defer(Change { stamp, index, transition }) {
-                return;
-            }
+        // Batch expensive provider reads. With an already calibrated
+        // clock the transition itself costs one local stamp, and a later
+        // observation need not reconstruct the interval from two samples.
+        if !self.clock_reader.uses_tsc() && self.cpu_stamp().is_some_and(|stamp| {
+            self.cpu_accounting.defer(Change { stamp, index, transition })
+        }) {
+            return;
         }
         let sample = self.cpu_sample();
         self.apply_runnable(index, transition, sample);

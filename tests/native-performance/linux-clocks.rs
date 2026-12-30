@@ -1054,7 +1054,8 @@ fn idle_hints_use_the_actual_cpu_sets_after_pending_joins_and_leaves() {
             f.continuous_hz = Some(f.hz);
             f.local_stamp = Some(1);
         });
-        // Anchor the local clock and then defer a change on CPU 1.
+        // Queue a change on CPU 1 before selecting the calibrated clock.
+        r.clock_reader.native_offset = None;
         r.thread_cpu_ns(3, 2_000_000, 1_000_000_000).unwrap();
         FAKE.with_borrow_mut(|f| f.local_stamp = Some(101));
         if leaving {
@@ -1066,6 +1067,7 @@ fn idle_hints_use_the_actual_cpu_sets_after_pending_joins_and_leaves() {
             f.ticks = 2_000_200;
             f.local_stamp = Some(201);
         });
+        r.clock_reader.native_offset = Some(0);
         r.resume_guest(2, 2).unwrap();
         let expected = if leaving { 0b1010 } else { 0b1000 };
         FAKE.with_borrow(|f| assert_eq!(f.moves, [(2, expected, 1)]));

@@ -193,6 +193,24 @@ fn bursts_of_short_sleeps_use_bounded_storage_and_only_one_fresh_query() {
 }
 
 #[test]
+fn calibrated_transitions_do_not_depend_on_a_later_stamp() {
+    let mut r = start();
+    r.clock_reader.native_offset = Some(0);
+    r.resume_guest(1, 1).unwrap();
+    at(75);
+    r.pause_guest(1);
+    // A missing stamp at a later observation cannot erase an interval
+    // whose endpoints were both available in calibrated nanoseconds.
+    at(100);
+    FAKE.with_borrow_mut(|f| f.local_stamp = None);
+    assert_eq!(r.thread_cpu_ns(1, 100, HZ), Some(75));
+    at(150);
+    r.resume_guest(1, 1).unwrap();
+    at(175);
+    assert_eq!(r.thread_cpu_ns(1, 175, HZ), Some(100));
+}
+
+#[test]
 fn pending_pause_is_charged_to_the_old_group_before_slot_reuse() {
     let mut r = start();
     r.managed[1].tgid = 1;
@@ -243,8 +261,9 @@ fn lost_sources_do_not_bridge_sleep_or_corrupt_the_runnable_count() {
 
 #[test]
 fn replay_matches_sampling_each_change_across_cpu_and_priority_changes() {
-    fn run(batch: bool) -> (Vec<[Word; 5]>, usize) {
+    fn run(batch: bool, calibrated: bool) -> (Vec<[Word; 5]>, usize) {
         let mut r = start();
+        r.clock_reader.native_offset = calibrated.then_some(0);
         if !batch {
             FAKE.with_borrow_mut(|f| f.continuous_hz = None);
         }
@@ -280,8 +299,10 @@ fn replay_matches_sampling_each_change_across_cpu_and_priority_changes() {
         }
         (observed, reads())
     }
-    let (direct, full_reads) = run(false);
-    let (replayed, batch_reads) = run(true);
+    let (direct, full_reads) = run(false, false);
+    let (replayed, batch_reads) = run(true, false);
+    let (local, _) = run(true, true);
+    assert_eq!(direct, local);
     assert_eq!(direct, replayed);
     assert!(batch_reads * 4 < full_reads);
 }

@@ -1,4 +1,4 @@
-//! Production suspended-child inheritance, not a concurrent live-VM mapper.
+//! Suspended-child inheritance during fork.
 use super::*;
 
 fn parent_snapshot() -> Vec<(Word, Word, Word)> {
@@ -45,6 +45,61 @@ fn shared_inherit_queries_before_effects_and_keeps_old_alpha_scalar_compatibilit
             });
         }
     }
+}
+
+fn batches_releases() -> bool {
+    enabled() && option_env!("NANAMI_BATCH_SHARED_RAM") != Some("0")
+        && option_env!("NANAMI_BATCH_SHARED_RELEASE") != Some("0")
+}
+
+#[test]
+fn shared_inherit_releases_one_batch_before_each_share_and_the_eof_tail_last() {
+    if !batches_releases() { return; }
+    for support in [Some(true), Some(false), None] {
+        let (mut r, _, base, _) = inherit_memfd_fixture(40, 37, true, 0);
+        let before = parent_snapshot();
+        RELEASE_PAGES_SUPPORT.with(|s| s.set(support));
+        SPARSE_RELEASE_TRACE.with(|t| *t.borrow_mut() = Some((Vec::new(), None)));
+        let result = memfd::inherit(&mut r, 1, 2);
+        assert_parent(&before);
+        assert_eq!(RELEASE_PAGES_QUERIES.with(|q| q.get()), 1);
+        let expected = [(2, base, 17), (2, base + 17 * LINUX_PAGE_SIZE, 17),
+            (2, base + 34 * LINUX_PAGE_SIZE, 3), (2, base + 37 * LINUX_PAGE_SIZE, 3)];
+        RELEASE_PAGES_CALLS.with_borrow(|calls| assert_eq!(calls.as_slice(),
+            if support == Some(true) { &expected[..] } else { &[] }));
+        assert_eq!(RELEASE_SCALAR_RPCS.with(|n| n.get()), if support == Some(false) { 40 } else { 0 });
+        if support.is_none() {
+            assert_eq!(result, Err(EIO));
+            SPARSE_RELEASE_TRACE.with_borrow(|t| assert!(t.as_ref().unwrap().0.is_empty()));
+            SHARE_PAGES_CALLS.with_borrow(|calls| assert!(calls.is_empty()));
+        } else {
+            result.unwrap();
+            SHARE_PAGES_CALLS.with_borrow(|calls| assert_eq!(calls, &[17, 17, 3]));
+        }
+    }
+}
+
+#[test]
+fn shared_inherit_does_not_share_or_retry_after_an_uncertain_release() {
+    if !batches_releases() { return; }
+    for (i, n) in [17, 17, 3, 3].into_iter().enumerate() {
+        for after in 0..=n {
+            let (mut r, _, _, _) = inherit_memfd_fixture(40, 37, true, 0);
+            let before = parent_snapshot();
+            RELEASE_PAGES_LOST_AFTER.with(|at| at.set(Some((i + 1, after))));
+            assert_eq!(memfd::inherit(&mut r, 1, 2), Err(EIO));
+            assert_parent(&before);
+            assert_eq!(RELEASE_SCALAR_RPCS.with(|n| n.get()), 0);
+            RELEASE_PAGES_CALLS.with_borrow(|calls| assert_eq!(calls.len(), i + 1));
+            SHARE_PAGES_CALLS.with_borrow(|calls| assert_eq!(calls.len(), i));
+        }
+    }
+    let (mut r, _, _, _) = inherit_memfd_fixture(37, 37, true, 0);
+    RELEASE_PAGES_MALFORMED.with(|bad| bad.set(true));
+    assert_eq!(memfd::inherit(&mut r, 1, 2), Err(EIO));
+    RELEASE_PAGES_CALLS.with_borrow(|calls| assert_eq!(calls.len(), 1));
+    assert_eq!(RELEASE_SCALAR_RPCS.with(|n| n.get()), 0);
+    SHARE_PAGES_CALLS.with_borrow(|calls| assert!(calls.is_empty()));
 }
 
 #[test]
@@ -114,6 +169,36 @@ fn shared_inherit_respects_first_match_rights_in_overlapping_legacy_vmas() {
         for (index, prot) in desired.iter().enumerate() { assert_eq!(aliases[&(2, base + index * LINUX_PAGE_SIZE)].1, *prot); }
     });
     PROTECT_TRACE.with_borrow(|trace| assert_eq!(trace.0.as_ref().unwrap().len(), if enabled() { 5 } else { 37 }));
+}
+
+#[test]
+fn shared_inherit_keeps_render_grants_and_never_fills_a_missing_page() {
+    for available in [0, 16, 17, 18, 19] {
+        let (mut r, id, base, rights) = inherit_memfd_fixture(19, 19, true, 2);
+        let before = parent_snapshot();
+        let memory = r.poll_objects.memory_mut(id).unwrap();
+        let pages = std::mem::take(memory.pages.get_mut());
+        memory.granted = Some(pages.into_values().take(available).collect());
+        let result = memfd::inherit(&mut r, 1, 2);
+        assert_parent(&before);
+        assert!(r.poll_objects.memory_mut(id).unwrap().pages.get_mut().is_empty());
+        if available < 19 {
+            assert_eq!(result, Err(EFAULT));
+            if enabled() && option_env!("NANAMI_BATCH_SHARED_RAM") != Some("0") {
+                SHARE_PAGES_CALLS.with_borrow(|calls| assert_eq!(calls.len(), available / 17));
+            }
+            continue;
+        }
+        result.unwrap();
+        ALIASES.with_borrow(|aliases| {
+            for (i, &prot) in rights.iter().enumerate() {
+                let address = base + i * LINUX_PAGE_SIZE;
+                let child = &aliases[&(2, address)];
+                assert_eq!(child.1, prot);
+                assert!(std::rc::Rc::ptr_eq(&aliases[&(1, address)].0, &child.0));
+            }
+        });
+    }
 }
 
 #[test]

@@ -614,13 +614,12 @@ fn inherit_shared_ram(runtime: &Runtime, id: Word, mapping: MemoryMapping, valid
     let mut protection: Option<(Word, Word)> = None;
     while first < valid {
         let count = mode.count(valid - first);
-        for (index, source) in sources[..count].iter_mut().enumerate() {
-            let offset = first + index * LINUX_PAGE_SIZE;
-            nanami_runtime::request_process_mapping_release_sparse(mapping.pid,
-                mapping.base + offset, LINUX_PAGE_SIZE).map_err(map_request_error)?;
-            *source = page(runtime, id, (mapping.offset + offset) / LINUX_PAGE_SIZE)?;
-        }
-        share_page_batch(mapping.pid, &sources[..count], mapping.base + first, mode)?;
+        // Release only this batch of private child pages. A failed or lost
+        // reply must stop before any replacement aliases are installed.
+        let target = mapping.base + first;
+        release_anonymous_range(runtime, mapping.pid, target, target + count * LINUX_PAGE_SIZE)?;
+        backing_pages(runtime, id, (mapping.offset + first) / LINUX_PAGE_SIZE, &mut sources[..count])?;
+        share_page_batch(mapping.pid, &sources[..count], target, mode)?;
         for index in 0..count {
             let target = mapping.base + first + index * LINUX_PAGE_SIZE;
             // Sample exactly the same child page starts as alias_page. Do not
@@ -640,11 +639,7 @@ fn inherit_shared_ram(runtime: &Runtime, id: Word, mapping: MemoryMapping, valid
         nanami_runtime::request_process_mapping_protect(mapping.pid, start,
             mapping.base + valid - start, prot).map_err(map_request_error)?;
     }
-    for offset in (valid..mapping.bytes).step_by(LINUX_PAGE_SIZE) {
-        nanami_runtime::request_process_mapping_release_sparse(mapping.pid,
-            mapping.base + offset, LINUX_PAGE_SIZE).map_err(map_request_error)?;
-    }
-    Ok(())
+    release_anonymous_range(runtime, mapping.pid, mapping.base + valid, mapping.base + mapping.bytes)
 }
 
 pub(super) fn map(

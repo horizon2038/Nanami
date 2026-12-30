@@ -1,46 +1,74 @@
 # Batched inheritance of shared RAM in an unpublished fork child
 
-The fork constructor used to release, SHARE and protect each shared RAM page
-individually. It now keeps independent one-page releases/owners but sends SHARE
-requests in bounded 17-address stack batches and protects consecutive pages
-with equal desired rights as one range. A two-word pending run spans batch
-boundaries without a temporary heap list. No payload is copied by this path.
-For N uniform valid pages, requests drop from 3N to N + ceil(N/17) + 1, plus
-the existing once-per-server support query if not already cached.
+The fork constructor replaces the child's private copies of shared RAM with
+aliases to the parent's backing pages. For each run of up to 17 valid pages
+it releases the child's pages, resolves the backing pages and issues one
+SHARE request. A protection run can continue across several batches.
+There is no payload copy in this path. Alpha retains a separate owner for
+each page.
 
-This changes only Alter/Linux. The existing userland Alpha protocol is reused;
-Kernel, Alpha, Kernel ABI and a9n_abi/types are unchanged in this experiment.
-The fresh shared mapping constructor now reuses extracted negotiation/reply
-helpers with identical behavior. Materializing a source page also retains one
-borrowed memory-object reference instead of looking its ID up three times on a
-miss. That metadata reuse is common to both comparison builds and is not
-separately credited in the measured inheritance change.
+For N > 1 valid, already backed pages with uniform rights and no EOF holes,
+the original constructor used 3N mapping requests. Batching SHARE and
+protection reduced this to N + ceil(N/17) + 1. Batching releases brings the
+count to 2 × ceil(N/17) + 1 when both vector operations are supported.
+These counts exclude the cached support queries. The implementation reuses
+the existing Alpha protocol and requires no kernel changes.
 
 ## Publication, rights and ownership
 
-`fork::sys_fork` is the sole production caller of `memfd::inherit`. Alpha
-constructs the child suspended, Runtime marks it prepared, and resumes it only
-after files, mappings, inherited signals, SysV bookkeeping and TID handling
-finish. Every error discards the unpublished child. CLONE_VM thread creation
-takes a separate earlier path and does not use this optimization.
+`fork::sys_fork` calls `memfd::inherit` on a suspended child. It resumes
+the child only after files, mappings, inherited signals, SysV bookkeeping
+and TID handling succeed. CLONE_VM threads take a separate path.
 
-Thus a failed child constructor may have a different partial child-only effect
-prefix; this is never exposed to an executing child. No SHARE is replayed on a
-failure, malformed reply or lost reply. Existing fork failure cleanup forgets
-the child's memory-file records and discards its root; source/parent ownership
-is unchanged. A failed support query happens before child mapping effects.
-Old Alpha support absence retains scalar SHARE with coalesced protection.
+A failed request can leave a different prefix of mappings in the child.
+Fork cleanup forgets that child's memory-file records and discards its root.
+Neither a partial completion nor a lost or malformed reply causes a retry.
+A failed release prevents the corresponding SHARE. Missing release support
+keeps scalar releases, and missing SHARE support keeps one-page batches.
+The parent retains the original ownership, bytes and protections.
 
 Page protections are sampled at exactly the original child page starts,
 including first-match fallback for overlapping/legacy VMAs. Jumping straight to
 one selected VMA's end would incorrectly skip a higher-precedence interior
 entry. Equal rights coalesce, but readonly, PROT_NONE and RX transitions remain
 distinct. One-page and empty valid ranges keep the original path and need no
-new negotiation. EOF releases remain independent and occur after valid-page
-protection succeeds. VFS-backed shared mappings and private inheritance keep
-their existing paths.
+new negotiation. For larger shared mappings the constructor releases any
+EOF tail in separate batches only after protecting the valid portion.
+Demand-paged files and private mappings keep their existing paths.
 
-## Regression coverage
+## Release batching during fork
+
+The host tests inject a failed support query, unsupported service, malformed
+completion and a lost response after every possible prefix of each release.
+They verify the number of SHARE calls and the parent's frame identities,
+contents and protections. They also cover inherited renderer grants that end
+before the last requested page. Missing grant pages must fail with `EFAULT`.
+
+A diagnostic Alter/Linux binary switched between the previous scalar release
+loop and the new release and backing-page batches in the same four-vCPU
+x86_64 KVM guest with 4 GiB of RAM. Both paths retained vector SHARE and
+coalesced protection. One warmup was followed by four blocks in ABBA, BAAB,
+BAAB and ABBA order. Each run of `tests/alter-linux/shared-ram-inherit.c`
+checks both aliases, the partial EOF page and the child's access restrictions.
+All 17 runs passed. The table covers the parent's fork syscall, excluding
+the subsequent wait.
+
+| Segment bytes | Samples per path | Previous median / max (ms) | Batched median / max (ms) |
+| ---: | ---: | ---: | ---: |
+| 17 | 8 | 0.259 / 0.468 | 0.238 / 4.358 |
+| 69,649 | 8 | 0.537 / 1.309 | 0.414 / 0.474 |
+| 4,194,321 | 24 | 22.892 / 34.943 | 18.501 / 34.987 |
+
+For each large alias the constructor now issues 61 release requests for
+1,025 pages. The large-case median fell by 19%, while the maximum barely
+changed. The one-page path is unchanged. The fixture measures one part of
+process creation and cannot predict browser startup or video throughput.
+
+## Earlier SHARE and protection experiment
+
+The following measurements predate batched releases during fork.
+
+### Regression coverage
 
 The original integration assertion is red on the old per-page implementation
 and green on the new implementation. The full `linux-readiness` suite passes
@@ -88,7 +116,7 @@ Unchanged Kernel:
 `42b3e543aad77336fc49a4a17a86786682a913d73fce49523f884c26abfc2887`.
 Raw logs/scripts are retained under `out/vm-peers-8t4X3i/shared-inherit-*`.
 
-## Uncontended native A/B/B/A fork timing
+### Uncontended native A/B/B/A fork timing
 
 Each of the four producers completed all native guards. There are six large
 fork observations per variant, three in each VM, with no discarded outliers.
@@ -119,7 +147,7 @@ x86_64 Alter/FreeBSD release builds succeed. The native fixture passes both
 the per-page control and default constructor, including its expected guest
 SIGSEGV checks; these are not Kernel faults.
 
-## Normal Surf A/B/B/A comparison
+### Normal Surf A/B/B/A comparison
 
 All four normal producers terminated successfully. Both variants passed six
 window/HTTP/JavaScript/HTTPS checks and 60 loaded-window replies. This uses

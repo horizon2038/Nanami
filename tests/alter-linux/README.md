@@ -2508,6 +2508,30 @@ title and samples the visible colors of tiles 3 and 4, then sends
 `GET /workers/done` and a clean browser exit. Before the extended task
 table, Chromium could report `pthread_create` failures on this page.
 
+### Repeated Surf launches on a fragmented guest
+
+Use a 4 GiB guest with four vCPUs and VirtIO Venus. In one desktop
+session, start a fresh Surf for each pair of 1080p60 MSE clips (WebM,
+then MP4) and close it after the pair. Repeat 12 times. Then ask the
+loader to map the dependencies without starting another WebKit process.
+
+```sh
+for i in $(seq 1 15)
+do
+    LD_TRACE_LOADED_OBJECTS=1 /usr/lib/nanami/surf/libexec/surf || break
+done
+```
+
+With Debian WebKitGTK 2.54.5, one of the segments reads 97,185,552
+bytes from the library. Before Alpha could stream that data into
+multiple physical runs, launches 10 through 12 and all 15 loader
+checks failed to map the segment (exit 127). Repeating the run with
+the fragmented allocation path in `fcb50fa3` gave 12 clean process
+exits and 15 successful loader checks. Each browser launch still had
+to fill the library on a cache miss. Check the player separately.
+All 24 clips started, but the first MP4 reached 8.033 s without the
+page seeing the end event before its timeout.
+
 ### Two browsers on one desktop
 
 Use the same server, observer and UID 1000 desktop. Arrange for the

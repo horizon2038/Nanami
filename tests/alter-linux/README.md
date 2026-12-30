@@ -1945,8 +1945,11 @@ use `-fno-pie` in place of `-no-pie`. A peer retries each wake until it
 releases exactly one waiter. The waiter alternates
 between an absolute deadline and an untimed wait for 256 rounds. It
 checks all six syscall argument registers on return, including after
-a timeout and an immediate `EAGAIN` on a mismatched word. Expect
-`FUTEX-REGISTERS-PASS` on Linux and on Alter/Linux.
+a timeout and an immediate `EAGAIN` on a mismatched word. It also
+checks timed `poll`, `nanosleep` and `clock_nanosleep` calls. Each
+call puts a different value in RBX so the check detects a reply that
+restores the previous wait's registers. Run with one and four CPUs.
+Expect `FUTEX-REGISTERS-PASS` on Linux and on Alter/Linux.
 
 Build `receiver-sync.c` with the same compiler options to check filter
 synchronization. Two running peers first issue 128 `getpgrp` or private

@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <linux/futex.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -36,22 +37,29 @@ static void *waker(void *unused) {
     return NULL;
 }
 
-/* libc's syscall wrapper can reuse these registers before the caller sees
- * them. Use read/write operands so the compiler checks their values after
- * syscall, including the unused fifth argument. */
-static long wait_for_wake(unsigned op, const struct timespec *ts, unsigned int expected) {
-    register uintptr_t timeout __asm__("r10") = (uintptr_t)ts;
-    register uintptr_t sentinel __asm__("r8") = 0x290123456789abcdUL;
-    register uintptr_t mask __asm__("r9") = 0x76abf183UL;
-    uintptr_t p = (uintptr_t)&word, mode = op, value = expected;
-    long result = SYS_futex;
+/* Check the raw return before libc can reuse any argument registers.
+ * RBX is in the prefix between the result and the first two arguments.
+ * Vary it on each call to catch a previous wait's saved value. */
+static long checked_call(long nr, uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+    static uintptr_t seed = 0x6d728491da738b21UL;
+    const uintptr_t saved = ++seed;
+    uintptr_t bx = saved, di = a0, si = a1, dx = a2;
+    register uintptr_t r10 __asm__("r10") = a3;
+    register uintptr_t r8 __asm__("r8") = 0x290123456789abcdUL;
+    register uintptr_t r9 __asm__("r9") = 0x76abf183UL;
+    long result = nr;
     __asm__ volatile ("syscall"
-        : "+a"(result), "+D"(p), "+S"(mode), "+d"(value),
-          "+r"(timeout), "+r"(sentinel), "+r"(mask)
+        : "+a"(result), "+b"(bx), "+D"(di), "+S"(si), "+d"(dx),
+          "+r"(r10), "+r"(r8), "+r"(r9)
         : : "rcx", "r11", "memory", "cc");
-    CHECK(p == (uintptr_t)&word && mode == op && value == expected);
-    CHECK(timeout == (uintptr_t)ts && sentinel == 0x290123456789abcdUL && mask == 0x76abf183UL);
+    CHECK(bx == saved);
+    CHECK(di == a0 && si == a1 && dx == a2);
+    CHECK(r10 == a3 && r8 == 0x290123456789abcdUL && r9 == 0x76abf183UL);
     return result;
+}
+
+static long wait_for_wake(unsigned op, const struct timespec *ts, unsigned int expected) {
+    return checked_call(SYS_futex, (uintptr_t)&word, op, expected, (uintptr_t)ts);
 }
 
 int main(void) {
@@ -73,6 +81,15 @@ int main(void) {
     const struct timespec timeout = {0, 2000000};
     CHECK(wait_for_wake(FUTEX_WAIT_PRIVATE, &timeout, word) == -ETIMEDOUT);
     CHECK(wait_for_wake(FUTEX_WAIT_PRIVATE, NULL, word + 1) == -EAGAIN);
+    struct timespec left = {0};
+    struct pollfd ignored = {.fd = -1, .events = POLLIN};
+    for (int i = 0; i < 8; i++) {
+        CHECK(checked_call(SYS_nanosleep, (uintptr_t)&timeout, (uintptr_t)&left, 0x1234, 0xabcd) == 0);
+        CHECK(checked_call(SYS_poll, (uintptr_t)&ignored, 1, 2, 0x4321) == 0);
+        CHECK(ignored.revents == 0);
+        CHECK(checked_call(SYS_clock_nanosleep, CLOCK_MONOTONIC, 0,
+                           (uintptr_t)&timeout, (uintptr_t)&left) == 0);
+    }
     puts("FUTEX-REGISTERS-PASS");
     return 0;
 }

@@ -63,12 +63,12 @@ fn session_clock_and_event_ownership_survive_slot_moves_and_late_alarms() {
     event(&mut r, listener, 60, 4);
     r.poll_objects.remove(spare.resource);
     assert_eq!(r.poll_objects.timer_deadline(), Some(1018));
-    assert!(!r.poll_objects.expire_timers(1017));
+    assert!(!r.poll_objects.expire_timers(1017).drm);
     assert!(!drm::ready(&r, listener.resource));
-    assert!(r.poll_objects.expire_timers(1018));
+    assert!(r.poll_objects.expire_timers(1018).drm);
     assert!(!drm::ready(&r, f.resource));
     assert_eq!(r.poll_objects.timer_deadline(), Some(1052));
-    assert!(r.poll_objects.expire_timers(5000));
+    assert!(r.poll_objects.expire_timers(5000).drm);
     for cookie in [Word::MAX, 2, 3] {
         event(&mut r, listener, 61, cookie);
     }
@@ -98,7 +98,7 @@ fn failed_queue_does_not_publish_or_steal_an_existing_deadline() {
     r.files[0] = LinuxFile::EMPTY;
     drm::release(&mut r, f);
     assert_eq!(r.poll_objects.timer_deadline(), None);
-    assert!(!r.poll_objects.expire_timers(3000));
+    assert!(!r.poll_objects.expire_timers(3000).drm);
 }
 
 #[test]
@@ -113,7 +113,7 @@ fn pending_events_share_the_flip_quota_and_capacity_is_reusable() {
     put(&mut flip, 8, 1);
     assert_eq!(ioctl(&mut r, f, 0xb0, &mut flip), Err(EBUSY));
     assert_eq!(queue(&mut r, f, 1, 0, 1), Err(EBUSY));
-    assert!(r.poll_objects.expire_timers(1018));
+    assert!(r.poll_objects.expire_timers(1018).drm);
     assert_eq!(queue(&mut r, f, 1, 1, 1), Err(EBUSY));
     event(&mut r, f, 61, 0);
     assert_eq!(ioctl(&mut r, f, 0xb0, &mut flip), Ok(0));
@@ -151,8 +151,8 @@ fn legacy_query_deadline_and_event_wrap_share_the_same_clock() {
     put64(&mut data, 8, Word::MAX);
     assert_eq!(drm::wait_vblank(&mut r, 1, 0, address), Ok(None));
     assert_eq!(r.poll_objects.timer_deadline(), Some(1 << 32));
-    assert!(!r.poll_objects.expire_timers(r.monotonic_ticks));
-    assert!(r.poll_objects.expire_timers(1 << 32));
+    assert!(!r.poll_objects.expire_timers(r.monotonic_ticks).drm);
+    assert!(r.poll_objects.expire_timers(1 << 32).drm);
     let mut data = [0u8; 32];
     assert_eq!(
         drm::read(&mut r, 1, f, data.as_mut_ptr() as Word, 32),

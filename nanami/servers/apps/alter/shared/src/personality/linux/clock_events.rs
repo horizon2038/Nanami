@@ -157,7 +157,7 @@ pub fn handle_timer_notification(runtime: &mut Runtime, identifier: Word) {
     super::queued_io::watchdog(runtime);
     if runtime.process_timers { super::posix_timers::expire(runtime); }
     super::virtgpu::driver::poll_timelines(runtime);
-    let drm_ready = runtime.poll_objects.expire_timers(runtime.monotonic_ticks);
+    let fired = runtime.poll_objects.expire_timers(runtime.monotonic_ticks);
     super::futex::pump_deadlines(runtime);
     super::signals_runtime::pump(runtime, 0);
     let mut cursor = 0;
@@ -183,7 +183,7 @@ pub fn handle_timer_notification(runtime: &mut Runtime, identifier: Word) {
         }
     }
     let mut sources = crate::state::readiness::READY_TIMER;
-    if drm_ready {
+    if fired.drm {
         sources |= crate::state::readiness::READY_OBJECT;
     }
     super::wake_readiness_waiters(runtime, sources);

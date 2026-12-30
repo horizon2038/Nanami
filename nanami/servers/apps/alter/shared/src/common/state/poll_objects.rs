@@ -233,6 +233,12 @@ impl Object {
     }
 }
 
+#[derive(Default)]
+pub struct TimerEvents {
+    pub timerfd: bool,
+    pub drm: bool,
+}
+
 pub struct Objects {
     entries: Vec<(Word, Object)>,
     next_id: Word,
@@ -399,22 +405,24 @@ impl Objects {
         }
     }
 
-    /// True when a clock deadline also made a DRM description readable.
-    pub fn expire_timers(&mut self, now: Word) -> bool {
+    /// Report new timerfd readiness and queued DRM completions separately.
+    pub fn expire_timers(&mut self, now: Word) -> TimerEvents {
+        let mut fired = TimerEvents::default();
         if self.next_expiry.get().is_some_and(|bound| bound.is_none_or(|deadline| now < deadline)) {
-            return false;
+            return fired;
         }
         let mut next: Option<Word> = None;
-        let mut readable = false;
         let mut slots = self.timer_slots();
         for index in Self::timer_indices(slots) {
             let deadline = match &mut self.entries[index].1 {
                 Object::Timer(timer) => {
+                    let unread = timer.expirations != 0;
                     timer.expire(now);
+                    fired.timerfd |= !unread && timer.expirations != 0;
                     timer.deadline
                 }
                 Object::Drm(device) => {
-                    readable |= device.expire(now);
+                    fired.drm |= device.expire(now);
                     let deadline = device.deadline();
                     if deadline.is_none() {
                         slots[index / 64] &= !(1u64 << (index % 64));
@@ -427,11 +435,11 @@ impl Objects {
                 next = Some(next.map_or(deadline, |previous| previous.min(deadline)));
             }
         }
-        if readable {
+        if fired.drm {
             self.timer_slots.set(Some(slots));
         }
         self.next_expiry.set(Some(next));
-        readable
+        fired
     }
 
     fn set_drm_timer(&mut self, index: usize, armed: bool) {

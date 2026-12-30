@@ -1806,6 +1806,58 @@ fn replacing_a_finite_wait_with_an_indefinite_wait_cancels_its_alarm() {
 }
 
 #[test]
+fn timerfd_query_publishes_other_expirations_before_the_alarm_can_be_cancelled() {
+    let mut r = runtime();
+    r.managed.push(Process { pid: 2, pcb: 102, ..Process::default() });
+    let timer = fd_events::timer_create(&mut r, 1, 1, LINUX_O_NONBLOCK).unwrap();
+    let other = fd_events::timer_create(&mut r, 2, 1, LINUX_O_NONBLOCK).unwrap();
+    let input = [0usize, 0, 0, 25_000_000];
+    fd_events::timer_set(&mut r, 1, timer, 0, input.as_ptr() as Word, 0).unwrap();
+    handle_readiness_changes(&mut r);
+    let mut fds = [fd(timer as i32, LINUX_POLLIN)];
+    assert_eq!(poll(&mut r, &mut fds, -1), EmulationAction::Park);
+
+    // A peer queries its own disarmed FD just as the first timer expires.
+    // Another wait can reprogram the shared alarm before its IRQ arrives.
+    r.monotonic_ticks = 125;
+    let mut output = [Word::MAX; 4];
+    fd_events::timer_get(&mut r, 2, other, output.as_mut_ptr() as Word).unwrap();
+    assert_eq!(output, [0; 4]);
+    arm_clock_timer(&mut r).unwrap();
+    assert_eq!(r.clock_deadline, None);
+    handle_readiness_changes(&mut r);
+    assert!(r.managed[0].readiness_wait.is_none());
+    assert_eq!(fds[0].revents, LINUX_POLLIN);
+    RETURNS.with(|v| assert_eq!(&*v.borrow(), &[(101, 1)]));
+    assert_eq!(r.readiness_changes, 0);
+}
+
+#[test]
+fn accumulating_more_expirations_does_not_restart_the_object_wake_pass() {
+    let mut r = runtime();
+    let timer = fd_events::timer_create(&mut r, 1, 1, LINUX_O_NONBLOCK).unwrap();
+    let input = [0usize, 1_000_000, 0, 1_000_000];
+    fd_events::timer_set(&mut r, 1, timer, 0, input.as_ptr() as Word, 0).unwrap();
+    handle_readiness_changes(&mut r);
+    let mut output = [0usize; 4];
+    for tick in 101..105 {
+        r.monotonic_ticks = tick;
+        fd_events::timer_get(&mut r, 1, timer, output.as_mut_ptr() as Word).unwrap();
+        assert_eq!(r.readiness_changes, if tick == 101 { READY_OBJECT } else { 0 });
+        handle_readiness_changes(&mut r);
+    }
+    let file = r.linux_file(1, timer).unwrap();
+    let mut count = 0u64;
+    let out = &mut count as *mut u64 as Word;
+    assert_eq!(fd_events::read(&mut r, 1, file, out, 8), Ok(8));
+    assert_eq!(count, 4);
+    handle_readiness_changes(&mut r);
+    r.monotonic_ticks = 105;
+    fd_events::timer_get(&mut r, 1, timer, output.as_mut_ptr() as Word).unwrap();
+    assert_eq!(r.readiness_changes, READY_OBJECT);
+}
+
+#[test]
 fn timerfd_queries_keep_provider_rearming_even_when_the_wait_stays_pending() {
     let mut r = runtime();
     let timer = fd_events::timer_create(&mut r, 1, 1, LINUX_O_NONBLOCK).unwrap();
@@ -4855,13 +4907,15 @@ fn next_poll_deadline_reuses_expiry_across_clock_checks_and_tracks_display_event
     check(&mut objects, Some(90));
     objects.cancel_drm_event(display, rollback);
     check(&mut objects, Some(100));
-    assert!(!objects.expire_timers(101));
+    let fired = objects.expire_timers(101);
+    assert!(fired.timerfd && !fired.drm);
     poll_objects::take_timer_inspections();
     assert_eq!(objects.timer_deadline(), Some(108));
     assert_eq!(poll_objects::take_timer_inspections(), 0);
     objects.remove(first);
     check(&mut objects, Some(120));
-    assert!(objects.expire_timers(120));
+    let fired = objects.expire_timers(120);
+    assert!(fired.drm && !fired.timerfd);
     check(&mut objects, Some(200));
     objects.schedule_drm_event(display, 165, event).unwrap();
     check(&mut objects, Some(165));
@@ -4871,7 +4925,7 @@ fn next_poll_deadline_reuses_expiry_across_clock_checks_and_tracks_display_event
     check(&mut objects, None);
     objects.timer_mut(last).unwrap().deadline = Some(0);
     check(&mut objects, Some(0));
-    assert!(!objects.expire_timers(0));
+    assert!(objects.expire_timers(0).timerfd);
     check(&mut objects, None);
 }
 

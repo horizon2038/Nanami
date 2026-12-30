@@ -133,11 +133,12 @@ struct PollObjects {
     render_release_deadline: Option<Word>,
     render_timelines: Vec<Timeline>,
 }
+struct TimerEvents { drm: bool }
 impl PollObjects {
     fn timer_deadline(&self) -> Option<Word> {
         None
     }
-    fn expire_timers(&mut self, _: Word) -> bool { false }
+    fn expire_timers(&mut self, _: Word) -> TimerEvents { TimerEvents { drm: false } }
 }
 mod signals_runtime {
     pub fn pump(_: &mut super::Runtime, _: usize) {}

@@ -9,7 +9,11 @@ const TIMER_ABSTIME: Word = 1;
 const TIMER_CANCEL_ON_SET: Word = 2;
 
 fn expire_timers(runtime: &mut Runtime) {
-    if runtime.poll_objects.expire_timers(runtime.monotonic_ticks) {
+    // The clock may advance a peer's timerfd as well. Its alarm can
+    // be replaced before a queued IRQ is delivered. Wake the object
+    // readers here, only on a transition to readable for timerfds.
+    let fired = runtime.poll_objects.expire_timers(runtime.monotonic_ticks);
+    if fired.timerfd || fired.drm {
         runtime.readiness_changes |= READY_OBJECT;
     }
 }

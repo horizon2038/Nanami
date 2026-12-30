@@ -87,6 +87,18 @@ rearms the remaining waits. An earlier deadline still replaces the
 alarm immediately, and removing the last deadline cancels it. This
 also applies when another thread interrupts a timed poll.
 
+A timerfd query or read can also expire other timerfds and DRM events.
+When a timerfd becomes readable or a DRM completion is queued, Alter
+notifies object waiters during the same dispatch. This covers a peer
+cancelling the last alarm before its interrupt arrives. Further ticks
+on a readable timerfd accumulate without restarting the object scan.
+
+In `linux-readiness`, one task starts a poll at tick 100. At tick 125
+a peer queries an unrelated, disarmed timerfd and the shared alarm is
+cancelled before any interrupt. The poll must return one readable FD.
+Another test accumulates four ticks on a periodic timerfd, reads the
+count, then checks for a fresh notification on the fifth tick.
+
 A sender already waiting for Alter/Linux takes precedence over a bound
 timer notification in A9N's receive path. After 32 consecutive faults or
 requests, Alter/Linux checks the notification port once before receiving

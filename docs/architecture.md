@@ -1281,6 +1281,12 @@ The empty execution root is one Alpha-owned Node, not a new per-process tree.
 This is a user-level authority boundary, not a Kernel ABI change or COW itself.
 
 The x86_64 Linux fork path additionally opts into private-page sharing.
+When the source contains device views, Alpha checks and installs each
+view in the child before cloning RAM. This keeps the high timer page
+from triggering a full index build over the child's new mappings. The
+destination checks still include retained RAM without a page-table
+entry. Each device view splits the ordered RAM runs and retains the
+source permissions, cache policy and loan lifetime.
 Alpha aliases only tracked, owned backing; eligible writable runs use COW,
 while the stack, hot allocator prefix and PROT_NONE pages retain eager copies.
 Alpha keeps the backed addresses and their permissions in order. On x86_64

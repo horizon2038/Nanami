@@ -159,10 +159,17 @@ impl Alpha {
         let mut deferred_pages = 0usize;
         #[cfg(not(test))]
         let mut deferred_writable_pages = 0usize;
+        // Install device aliases before adding RAM to the child. Otherwise
+        // checking one high timer page can index all the RAM below it.
+        // Keep the destination checks for retained child ownership and
+        // split RAM runs at each device so its bytes are never copied.
+        for &(va, page) in &devices {
+            let i = pages.binary_search_by_key(&va, |p| p.0).map_err(|_| CapabilityError::Fatal)?;
+            self.clone_device_view(source, va, target, va, page, pages[i].1)?;
+        }
         let mut device_cursor = 0;
         while begin < pages.len() {
-            if let Some(&(va, page)) = devices.get(device_cursor).filter(|(va, _)| *va == pages[begin].0) {
-                self.clone_device_view(source, va, target, va, page, pages[begin].1)?;
+            if devices.get(device_cursor).is_some_and(|(va, _)| *va == pages[begin].0) {
                 device_cursor += 1;
                 begin += 1;
                 continue;

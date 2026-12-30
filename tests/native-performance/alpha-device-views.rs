@@ -199,6 +199,50 @@ fn device_release_requires_both_unmap_and_cap_removal_acknowledgements() {
 }
 
 #[test]
+fn fork_device_admission_checks_unmapped_child_ownership_before_copying_ram() {
+    let (mut alpha, _) = setup();
+    alpha.handle_readonly_device_view(request()).unwrap();
+    let lo = VIEW - PAGE_SIZE;
+    alpha.map_process_initialized_pages_protected(GUEST, Some(lo), 1, None, 3).unwrap();
+    alpha.map_process_initialized_pages_protected(CHILD, Some(VIEW), 1, None, 3).unwrap();
+    release(&mut alpha, CHILD).unwrap();
+    assert!(alpha.processes.physical_ownership_overlaps(CHILD, VIEW, VIEW + PAGE_SIZE));
+    let copies = KERNEL.with_borrow(|kernel| kernel.cap_copies);
+    assert_eq!(alpha.clone_process_vm_private_cow(GUEST, CHILD), Err(CapabilityError::IllegalOperation));
+    let vm = alpha.processes.vm_space(CHILD).unwrap();
+    assert!(!vm.has_backed_pages(lo, VIEW + PAGE_SIZE));
+    assert!(vm.device_page(VIEW).is_none());
+    assert!(alpha.processes.shared_memory_reservation(CHILD, VIEW, 1).is_none());
+    assert_eq!(KERNEL.with_borrow(|kernel| kernel.cap_copies), copies);
+    assert!(alpha.processes.vm_space(GUEST).unwrap().find_frame(lo).is_some());
+    assert!(alpha.processes.physical_ownership_overlaps(CHILD, VIEW, VIEW + PAGE_SIZE));
+}
+
+#[test]
+fn high_device_view_does_not_search_the_new_childs_private_image() {
+    let (mut alpha, source) = setup();
+    let pages = 1024;
+    let base = VIEW - pages * PAGE_SIZE;
+    alpha.handle_readonly_device_view(request()).unwrap();
+    alpha.map_process_initialized_pages_protected(GUEST, Some(base), pages, None, 1).unwrap();
+    alpha.map_process_initialized_pages_protected(GUEST, Some(VIEW + PAGE_SIZE), 1, None, 1).unwrap();
+    alpha.processes.take_physical_page_range_visits();
+    alpha.clone_process_vm_private_cow(GUEST, CHILD).unwrap();
+    let visits = alpha.processes.take_physical_page_range_visits();
+    let vm = alpha.processes.vm_space(CHILD).unwrap();
+    assert_eq!(vm.device_page(VIEW).unwrap().canonical, source.canonical);
+    for va in [base, VIEW - PAGE_SIZE, VIEW + PAGE_SIZE] {
+        assert!(vm.find_frame(va).is_some());
+        assert_eq!(vm.permissions(va), 1);
+        assert!(vm.device_page(va).is_none());
+    }
+    // The source walk may visit each RAM record once. No image-sized
+    // walk of the child is needed to validate the one device address.
+    assert!(visits <= pages + 1, "visited {visits} ownership records");
+    release(&mut alpha, CHILD).unwrap();
+}
+
+#[test]
 fn eager_and_cow_fork_alias_device_caps_instead_of_copying_device_bytes() {
     for cow in [false, true] {
         for none in [false, true] {

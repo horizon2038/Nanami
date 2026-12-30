@@ -2189,7 +2189,20 @@ warmup and both replays. Use `--replays 1` for one replay. If the video
 clock stops for eight seconds in the final half second of warmup,
 the check announces a single restart. Timed replays never retry.
 
+To reproduce failures across browser restarts, use
+`nanami-youtube-check --launches 3 --replays 1`. The three launches reuse
+one disposable profile. Each opens a fresh Chromium process, warms up the
+player, measures one replay and closes the browser. The check waits for
+that child to exit before starting the next. The first failure stops the
+series. The profile is removed when the command finishes.
+
+* Group records by `launch`. `devToolsReadyMs` measures elapsed time from
+  just before starting Chromium until its first version reply. It excludes
+  page navigation. `exitCode` is zero on a clean exit. A negative value
+  gives the signal number with its sign reversed.
 * Check `renderer`, `compositor` and `vulkan` before and after playback.
+  Compare `gpuPids` within a launch. Different IDs indicate that the
+  GPU process list changed. Inspect the GPU log to learn why.
   In `players`, look for `kResolution` of `1920x1080` and the decoder name.
   A Vulkan renderer can still use a CPU decoder such as Dav1dVideoDecoder.
 * Compare `clocksource` between boots. A change from `tsc` to `hpet`

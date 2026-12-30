@@ -175,6 +175,79 @@ for (const sample of [undefined, {presentedFrames:10, presentationTime:1},
             with mock.patch("builtins.open", side_effect=error):
                 self.assertIsNone(youtube.clocksource())
 
+    def test_relaunches_use_one_temporary_profile_and_stop_on_failure(self):
+        calls = []
+
+        def browser(profile, launch, replays):
+            self.assertTrue(Path(profile).is_dir())
+            calls.append((profile, launch, replays))
+            if launch == 3:
+                raise RuntimeError("pipe closed")
+
+        with mock.patch.object(youtube, "run_browser", side_effect=browser):
+            with self.assertRaisesRegex(RuntimeError, "launch 3 of 4 failed .*pipe closed"):
+                youtube.run(2, 4)
+            first = calls[0][0]
+            self.assertEqual(calls, [(first, n, 2) for n in (1, 2, 3)])
+            self.assertFalse(Path(first).exists())
+            youtube.run(1)
+            self.assertNotEqual(calls[-1][0], first)
+            self.assertEqual(calls[-1][1:], (1, 1))
+
+    def test_report_child_exit_and_do_not_lose_an_existing_failure(self):
+        with mock.patch.object(os, "fork", return_value=42), \
+             mock.patch.object(youtube.Browser, "call", return_value={}), \
+             mock.patch.object(os, "waitpid", side_effect=[(42, 0), (42, 7 << 8), (42, 11), (42, 127 << 8)]), \
+             mock.patch("builtins.print") as output:
+            with youtube.chromium("/unused", 1):
+                pass
+            with self.assertRaisesRegex(RuntimeError, "status 7"):
+                with youtube.chromium("/unused", 2):
+                    pass
+            with self.assertRaisesRegex(RuntimeError, "signal 11"):
+                with youtube.chromium("/unused", 3):
+                    pass
+            with self.assertRaisesRegex(RuntimeError, "startup"):
+                with youtube.chromium("/unused", 4):
+                    raise RuntimeError("startup")
+        self.assertEqual([json.loads(c.args[0]) for c in output.call_args_list],
+                         [dict(launch=i, pid=42, exitCode=code)
+                          for i, code in enumerate((0, 7, -11, 127), 1)])
+
+    def test_malformed_reply_is_reported_and_does_not_skip_reaping(self):
+        with mock.patch.object(os, "fork", return_value=42), \
+             mock.patch.object(os, "waitpid", return_value=(42, 0)) as wait, \
+             mock.patch.object(os, "write", side_effect=lambda fd, data: len(data)), \
+             mock.patch("builtins.print"):
+            with self.assertRaisesRegex(RuntimeError, "invalid DevTools message"):
+                with youtube.chromium("/unused", 1) as browser:
+                    browser.buffer.extend(b"broken\0broken\0")
+                    browser.call("Browser.getVersion")
+        wait.assert_called_once_with(42, os.WNOHANG)
+
+    def test_timeout_reaps_only_the_launched_child(self):
+        with mock.patch.object(os, "waitpid", side_effect=[(0, 0), (42, 9)]) as wait, \
+             mock.patch.object(os, "kill") as kill, \
+             mock.patch.object(youtube.time, "monotonic", side_effect=[1, 11]):
+            with self.assertRaisesRegex(RuntimeError, "did not exit"):
+                youtube.wait_for_exit(42)
+        kill.assert_called_once_with(42, youtube.signal.SIGKILL)
+        self.assertEqual(wait.call_args_list, [mock.call(42, os.WNOHANG), mock.call(42, 0)])
+
+    def test_gpu_sample_reports_only_gpu_process_ids_and_the_stage(self):
+        info = {"gpu": {"auxAttributes": {"glRenderer": "ANGLE"},
+                        "featureStatus": {"gpu_compositing": "enabled", "vulkan": "enabled"}}}
+        processes = {"processInfo": [{"type": "GPU", "id": 190}, {"type": "renderer", "id": 201}]}
+        browser = youtube.Browser(1, 2)
+        with mock.patch.object(browser, "call", side_effect=[info, processes]), \
+             mock.patch.object(youtube, "clocksource", return_value="tsc"), \
+             mock.patch("builtins.print") as output:
+            browser.gpu(3, "after")
+        self.assertEqual(json.loads(output.call_args.args[0]),
+                         dict(renderer="ANGLE", compositor="enabled", vulkan="enabled",
+                              rasterization=None, clocksource="tsc", launch=3, stage="after",
+                              gpuPids=[190]))
+
     def test_only_expected_session_media_properties_appear(self):
         browser = youtube.Browser(12, 13)
         browser.session = "tab"

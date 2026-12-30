@@ -13,42 +13,53 @@ import time
 VIDEO = "OLxY0HDakRk"  # 1800 numbered frames, about 30 seconds
 
 
+def wait_for_exit(pid):
+    deadline = time.monotonic() + 10
+    while True:
+        child, status = os.waitpid(pid, os.WNOHANG)
+        if child:
+            return os.waitstatus_to_exitcode(status)
+        if time.monotonic() >= deadline:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            raise RuntimeError("Chromium did not exit")
+        time.sleep(0.1)
+
+
 @contextlib.contextmanager
-def chromium():
-    with tempfile.TemporaryDirectory(prefix="nanami-youtube-") as profile:
-        # DevTools uses two inherited pipes. Never open a debugging port.
-        read_cmd, write_cmd = os.pipe()
-        read_reply, write_reply = os.pipe()
-        pid = os.fork()
-        if not pid:
-            try:
-                # os.pipe() returns close-on-exec fds. dup2(fd, fd) can be a no-op.
-                os.dup2(read_cmd, 3)
-                os.set_inheritable(3, True)
-                os.dup2(write_reply, 4)
-                os.set_inheritable(4, True)
-                os.execv("/usr/bin/chromium", [
-                    "chromium", "--remote-debugging-pipe", "--user-data-dir=" + profile,
-                    "--no-first-run", "--kiosk", "--window-size=1920,1080", "about:blank"])
-            finally:
-                os._exit(127)
-        os.close(read_cmd)
-        os.close(write_reply)
-        browser = Browser(write_cmd, read_reply)
+def chromium(profile, launch):
+    # DevTools uses two inherited pipes. Never open a debugging port.
+    read_cmd, write_cmd = os.pipe()
+    read_reply, write_reply = os.pipe()
+    pid = os.fork()
+    if not pid:
         try:
-            yield browser
+            # os.pipe() returns close-on-exec fds. dup2(fd, fd) can be a no-op.
+            os.dup2(read_cmd, 3)
+            os.set_inheritable(3, True)
+            os.dup2(write_reply, 4)
+            os.set_inheritable(4, True)
+            os.execv("/usr/bin/chromium", [
+                "chromium", "--remote-debugging-pipe", "--user-data-dir=" + profile,
+                "--no-first-run", "--kiosk", "--window-size=1920,1080", "about:blank"])
         finally:
-            with contextlib.suppress(OSError, RuntimeError):
-                browser.call("Browser.close", timeout=5)
-            os.close(write_cmd)
-            os.close(read_reply)
-            deadline = time.monotonic() + 10
-            while not os.waitpid(pid, os.WNOHANG)[0]:
-                if time.monotonic() >= deadline:
-                    os.kill(pid, signal.SIGKILL)
-                    os.waitpid(pid, 0)
-                    raise RuntimeError("Chromium did not exit")
-                time.sleep(0.1)
+            os._exit(127)
+    os.close(read_cmd)
+    os.close(write_reply)
+    browser = Browser(write_cmd, read_reply)
+    try:
+        yield browser
+    finally:
+        with contextlib.suppress(OSError, RuntimeError):
+            browser.call("Browser.close", timeout=5)
+        os.close(write_cmd)
+        os.close(read_reply)
+        code = wait_for_exit(pid)
+        print(json.dumps(dict(launch=launch, pid=pid, exitCode=code)), flush=True)
+    if code:
+        cause = f"signal {-code}" if code < 0 else f"status {code}"
+        raise RuntimeError(f"Chromium exited with {cause}")
 
 
 def clocksource():
@@ -88,8 +99,12 @@ class Browser:
                     raise RuntimeError("Chromium closed the pipe")
                 self.buffer.extend(part)
                 continue
-            event = json.loads(self.buffer[:end])
-            del self.buffer[:end + 1]
+            try:
+                event = json.loads(self.buffer[:end])
+            except ValueError as error:
+                raise RuntimeError("invalid DevTools message") from error
+            finally:
+                del self.buffer[:end + 1]
             if event.get("id") == self.seq:
                 if "error" in event:
                     raise RuntimeError(f"{method} failed ({event['error']['code']})")
@@ -111,13 +126,16 @@ class Browser:
             raise RuntimeError("player script failed")
         return reply["result"].get("value")
 
-    def gpu(self):
+    def gpu(self, launch, stage):
         gpu = self.call("SystemInfo.getInfo")["gpu"]
         flags = gpu["featureStatus"]
+        processes = self.call("SystemInfo.getProcessInfo")["processInfo"]
+        gpu_pids = [p["id"] for p in processes if p["type"] == "GPU"]
         print(json.dumps(dict(renderer=gpu["auxAttributes"].get("glRenderer"),
                               compositor=flags.get("gpu_compositing"),
                               rasterization=flags.get("rasterization"),
-                              vulkan=flags.get("vulkan"), clocksource=clocksource())), flush=True)
+                              vulkan=flags.get("vulkan"), clocksource=clocksource(),
+                              launch=launch, stage=stage, gpuPids=gpu_pids)), flush=True)
 
 
 PLAYER = """
@@ -295,10 +313,14 @@ def measure(report):
     return round((report["total"] - report["dropped"]) / report["seconds"], 2)
 
 
-def run(replays):
-    with chromium() as browser:
-        print(browser.call("Browser.getVersion", timeout=60)["product"], flush=True)
-        browser.gpu()
+def run_browser(profile, launch, replays):
+    start = time.monotonic()
+    with chromium(profile, launch) as browser:
+        product = browser.call("Browser.getVersion", timeout=60)["product"]
+        elapsed = time.monotonic() - start
+        print(json.dumps(dict(launch=launch, browser=product,
+                              devToolsReadyMs=round(elapsed * 1000, 1))), flush=True)
+        browser.gpu(launch, "before")
         tabs = browser.call("Target.getTargets")["targetInfos"]
         tab = next((t for t in tabs if t["type"] == "page" and t["url"] in ("", "about:blank")), None)
         if not tab:
@@ -327,19 +349,35 @@ def run(replays):
             report["nonDroppedFps"] = measure(report)
             del report["error"]
             report["seconds"] = round(report["seconds"], 3)
+            report["launch"] = launch
             report["replay"] = i + 1
             print(json.dumps(report), flush=True)
-        print(json.dumps(dict(players=list(browser.players.values()))), flush=True)
-        browser.gpu()
+        print(json.dumps(dict(players=list(browser.players.values()), launch=launch)), flush=True)
+        browser.gpu(launch, "after")
+
+
+def run(replays, launches=1):
+    # Share only this invocation's disposable profile. Wait for the previous
+    # process to exit before Chromium can forward a command to another window.
+    with tempfile.TemporaryDirectory(prefix="nanami-youtube-") as profile:
+        for launch in range(1, launches + 1):
+            try:
+                run_browser(profile, launch, replays)
+            except (OSError, RuntimeError) as error:
+                raise RuntimeError(f"launch {launch} of {launches} failed ({error})") from error
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--replays", type=int, choices=range(1, 6), default=2)
+    parser.add_argument("--launches", type=int, default=1,
+                        help="run Chromium repeatedly with the same temporary profile")
     args = parser.parse_args()
+    if args.launches < 1:
+        parser.error("--launches must be positive")
     if os.getuid() == 0:
         parser.error("use the ordinary desktop account")
     try:
-        run(args.replays)
+        run(args.replays, args.launches)
     except (OSError, RuntimeError) as failure:
         sys.exit(str(failure))

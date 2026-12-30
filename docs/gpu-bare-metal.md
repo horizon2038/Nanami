@@ -336,6 +336,17 @@ nanami-youtube-check --replays 3
 通信できる環境で、同意画面が出たら操作する。Chromium が番号付きの動画を
 一度再生してから、全画面・等速で 3 回測定する。測定中はウィンドウを覆わない。
 
+起動を繰り返すと失敗する場合は、次のコマンドで一時プロファイルを共有して
+Chromium を 3 回起動する。毎回ウォームアップ後に 1 回再生し、終了を確認してから
+次を起動する。失敗した回で止まる。
+
+```sh
+nanami-youtube-check --launches 3 --replays 1
+```
+
+- `launch` ごとに、起動から最初のバージョン応答までの `devToolsReadyMs` と
+  終了時の `exitCode` を確認する。正常終了は 0、シグナル終了は負の値になる。
+  同じ起動回の再生前後で `gpuPids` が変わったら、GPU プロセスのログも確認する。
 - `renderer`、`compositor`、`vulkan` を再生の前後で見比べる。
   `players` の `kResolution` と `kVideoDecoderName` も記録する。
   Vulkan で合成しながら CPU でデコードすることがある。

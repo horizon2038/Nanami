@@ -250,6 +250,167 @@ fn a_late_conflict_rolls_back_a_reconnected_directory_link() {
 }
 
 #[test]
+fn paired_render_runs_reconnect_together_and_stay_detached_on_partial_rebind() {
+    let hw = reset();
+    let mut vm = PageTables::for_render(8, Gen9(CoffeeLake)).unwrap();
+    let (a, first) = request_dma(REGION).unwrap();
+    let (b, second) = request_dma(REGION).unwrap();
+    let head = BASE + 8 * PAGE;
+    let tail = BASE + 336 * PAGE;
+    let large = 320 * PAGE;
+    let small = 160 * PAGE;
+    for n in 0..3 {
+        hw.0.borrow_mut().flushes.clear();
+        {
+            let mut edit = vm.edit();
+            edit.map(head, a, large).unwrap();
+            edit.map(tail, b, small).unwrap();
+        }
+        check(&hw, &vm, head, 320, Some(first));
+        check(&hw, &vm, head + large, 8, None);
+        check(&hw, &vm, tail, 160, Some(second));
+        {
+            let mut edit = vm.edit();
+            edit.unmap(tail, small);
+            edit.unmap(head, large);
+        }
+        assert!(vm.vacant());
+        check(&hw, &vm, BASE, PAGES, None);
+        if n > 0 {
+            // Only the parent link should change for this complete pair.
+            assert!(matches!(hw.0.borrow().flushes[..], [(_, 8), (_, 8)]));
+        }
+    }
+
+    // Returning early from an edit must not publish the second span.
+    {
+        let mut edit = vm.edit();
+        edit.map(head, a, large).unwrap();
+        assert!(matches!(
+            edit.map(head, b, PAGE),
+            Err(RequestError::Protocol)
+        ));
+    }
+    check(&hw, &vm, head, 320, Some(first));
+    check(&hw, &vm, tail, 160, None);
+    vm.map(tail, b, small).unwrap();
+    vm.unmap(tail, small);
+    check(&hw, &vm, head, 320, Some(first));
+    check(&hw, &vm, tail, 160, None);
+    vm.unmap(head, large);
+    assert!(vm.vacant());
+}
+
+#[test]
+fn paired_render_edit_replaces_changed_pages_and_never_links_an_old_neighbor() {
+    let hw = reset();
+    let mut vm = PageTables::for_render(8, Gen9(CoffeeLake)).unwrap();
+    let (a, first) = request_dma(REGION).unwrap();
+    let (b, second) = request_dma(REGION).unwrap();
+    let (c, third) = request_dma(REGION).unwrap();
+    let low = BASE + 32 * PAGE;
+    let high = BASE + 192 * PAGE;
+    let bind = |vm: &mut PageTables| {
+        let mut edit = vm.edit();
+        edit.map(high, a, 300 * PAGE).unwrap();
+        edit.map(low, b, 128 * PAGE).unwrap();
+    };
+    let retire = |vm: &mut PageTables| {
+        let mut edit = vm.edit();
+        edit.unmap(low, 128 * PAGE);
+        edit.unmap(high, 300 * PAGE);
+    };
+    let hole = hw.0.borrow().translation(vm.root(), BASE);
+    assert!(!hole.unwrap().1);
+    for (gpu, dma, local, pages) in [
+        (low, c, third, 128),
+        (low, b, second, 96),
+        (BASE, b, second, 128),
+        (BASE, c, third, 180),
+    ] {
+        bind(&mut vm);
+        retire(&mut vm);
+        {
+            let mut edit = vm.edit();
+            edit.map(high, a, 300 * PAGE).unwrap();
+            edit.map(gpu, dma, pages * PAGE).unwrap();
+        }
+        check(&hw, &vm, high, 300, Some(first));
+        for n in 0..192 {
+            let at = BASE + n * PAGE;
+            let expected = if (gpu..gpu + pages * PAGE).contains(&at) {
+                Some((local + (at - gpu), true))
+            } else {
+                hole
+            };
+            assert_eq!(hw.0.borrow().translation(vm.root(), at), expected);
+        }
+        // Partial unbind of either span, leaving the other live.
+        vm.unmap(high + PAGE, 299 * PAGE);
+        check(&hw, &vm, gpu, pages, Some(local));
+        check(&hw, &vm, high, 1, Some(first));
+        check(&hw, &vm, high + PAGE, 299, None);
+        vm.unmap(BASE, REGION);
+        assert!(vm.vacant());
+    }
+    bind(&mut vm);
+    retire(&mut vm);
+    // Abort after reconnecting just the first span. The old low mapping
+    // must not survive the rollback or the next single, different bind.
+    {
+        let mut edit = vm.edit();
+        edit.map(high, a, 300 * PAGE).unwrap();
+        edit.unmap(high, 300 * PAGE);
+    }
+    vm.map(high, c, PAGE).unwrap();
+    check(&hw, &vm, high, 1, Some(third));
+    check(&hw, &vm, high + PAGE, 319, None);
+    check(&hw, &vm, BASE, 192, None);
+}
+
+#[test]
+fn retiring_paired_leaves_together_preserves_other_spans_and_clears_recycled_tables() {
+    let hw = reset();
+    let mut vm = PageTables::for_render(8, Broadwell).unwrap();
+    let (a, local) = request_dma(REGION).unwrap();
+    let (b, other) = request_dma(REGION).unwrap();
+    let mid = BASE + REGION / 2;
+    let next = BASE + REGION;
+    let pair = |vm: &mut PageTables| {
+        let mut edit = vm.edit();
+        edit.map(BASE, a, REGION / 2).unwrap();
+        edit.map(next, b, REGION / 2).unwrap();
+        edit.map(mid, b, REGION / 4).unwrap();
+        edit.map(mid + REGION, a, REGION / 4).unwrap();
+    };
+    let retire = |vm: &mut PageTables| {
+        let mut edit = vm.edit();
+        edit.unmap(mid, REGION / 4);
+        edit.unmap(mid + REGION, REGION / 4);
+        edit.unmap(next, REGION / 2);
+        edit.unmap(BASE, REGION / 2);
+    };
+    pair(&mut vm);
+    // A third mapping survives one of the two staged unmaps.
+    vm.map(next - PAGE, a, PAGE).unwrap();
+    retire(&mut vm);
+    check(&hw, &vm, next - PAGE, 1, Some(local));
+    check(&hw, &vm, BASE, PAGES - 1, None);
+    check(&hw, &vm, next, PAGES, None);
+    vm.unmap(next - PAGE, PAGE);
+    pair(&mut vm);
+    check(&hw, &vm, mid, PAGES / 4, Some(other));
+    check(&hw, &vm, mid + REGION, PAGES / 4, Some(local));
+    retire(&mut vm);
+    assert!(vm.vacant());
+    let far = BASE + (1 << 39);
+    vm.map(far, b, PAGE).unwrap();
+    check(&hw, &vm, far, 1, Some(other));
+    check(&hw, &vm, far + PAGE, PAGES - 1, None);
+    check(&hw, &vm, BASE, 2 * PAGES, None);
+}
+
+#[test]
 fn mixed_edits_match_an_independent_page_map_across_leaf_boundaries() {
     let hw = reset();
     let mut vm = PageTables::for_render(8, Gen9(CoffeeLake)).unwrap();

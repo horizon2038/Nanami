@@ -414,6 +414,7 @@ impl PageTables {
         Edit {
             tables: self,
             dirty: false,
+            staged: 0,
         }
     }
 }
@@ -425,10 +426,19 @@ impl PageTables {
 pub struct Edit<'a> {
     tables: &'a mut PageTables,
     dirty: bool,
+    staged: usize,
 }
 
 impl Drop for Edit<'_> {
     fn drop(&mut self) {
+        // Partial and failed edits may have consumed only one run of a
+        // pair. Repair every such leaf while the VM is still idle. A full
+        // bind/retire with both runs has nothing pending and skips the walk.
+        if self.staged != 0 {
+            for leaf in &mut self.tables.leaves.bound {
+                leaf.finish_staged();
+            }
+        }
         if self.dirty {
             crate::cache::finish_flush();
         }
@@ -480,6 +490,7 @@ impl Edit<'_> {
                 physical + offset,
                 self.tables.pat,
                 self.tables.render.is_some(),
+                &mut self.staged,
             );
             self.dirty = true;
         }
@@ -492,7 +503,7 @@ impl Edit<'_> {
         };
         for leaf in self.tables.leaves.within(gpu, end) {
             let (base, count, _) = leaf.span(gpu, end);
-            leaf.remove(base, count);
+            leaf.remove(base, count, &mut self.staged);
             self.dirty = true;
         }
     }

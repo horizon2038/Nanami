@@ -3631,6 +3631,23 @@ and changing backing, the median went from 354 to 356 ns for one
 worker and 560 to 430 ns for four. These are CPU bind and retire
 costs in independent VMs. The test does not run the GPU.
 
+### Two buffer spans in one render leaf
+
+A retired leaf can retain one additional disjoint span of at least 32 pages
+alongside its first long run. During reverse retirement, removing that span
+switches the parent to the VM's private scratch table. Only an exact removal
+of the first span with no other live slots in the same edit retains both.
+The software occupancy still protects the directory slot from reuse.
+
+A matching first bind leaves the parent pointing at scratch until the
+neighbor has been checked. Both the physical page number and the virtual
+range must match to reuse a span. A changed range erases the old entries.
+If the edit finishes early, including on error, it clears the unclaimed
+neighbor before restoring the link. Recycling the table clears both
+detached runs. All changes precede the existing edit barrier and the next
+descriptor submission. None of this permits reuse after uncertain DMA
+retirement.
+
 ### Debian and queue setup checks
 
 The complete host run after the warm bind change passed 4,469 tests

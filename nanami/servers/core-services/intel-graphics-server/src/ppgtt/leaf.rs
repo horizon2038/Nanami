@@ -1,16 +1,26 @@
-//! Reuse the first run in a retired render leaf **off** the active
+//! Reuse up to two runs in a retired render leaf **off** the active
 //! page walk. A directory entry is the unit of publication. This is
 //! private to an idle RCS address space, never the firmware or scanout.
 use super::{put, Table, Word, ENTRIES, ENTRY, PAGE};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Run {
-    physical: Word,
+    // The 39-bit DMA limit leaves at most 27 bits in the page number.
+    page: u32,
     first: u16,
     count: u16,
 }
 
 impl Run {
+    fn covers(self, first: Word, count: Word) -> bool {
+        self.first as Word == first && self.count as Word == count
+    }
+
+    fn overlaps(self, first: Word, count: Word) -> bool {
+        let start = self.first as Word;
+        first < start + self.count as Word && start < first + count
+    }
+
     fn erase(self, local: Word, empty: u64) {
         let base = local + self.first as Word * ENTRY;
         clear(base, self.count as Word, empty);
@@ -24,14 +34,22 @@ fn clear(base: Word, count: Word, empty: u64) {
     crate::cache::flush_lines(base, count * ENTRY);
 }
 
+// Four cache lines of PTEs. The long run already pays for the parent
+// update. Keep short or isolated mappings on the in-place path.
+const MIN_NEIGHBOR_PAGES: Word = 32;
+
 #[derive(Default, Clone, Copy)]
 pub(super) enum Image {
     #[default]
     Ordinary,
-    // Installed in an empty leaf. Other mappings may coexist with it.
-    First(Run),
+    // A long run installed first, plus at most one large neighbor.
+    // Other disjoint mappings may coexist with these two.
+    Live(Run, Option<Run>),
     // Only the fallback PDE. Software still reserves the parent slot.
-    Detached(Run),
+    Detached(Run, Option<Run>),
+    // The first run is live and the second is unbound. Leave the
+    // parent detached until the second run is rebound or erased.
+    Staged(Run, Run),
 }
 
 impl Table {
@@ -42,8 +60,19 @@ impl Table {
     }
 
     pub(super) fn clear_detached(&self) {
-        if let Image::Detached(old) = self.image {
-            old.erase(self.local, self.empty);
+        if let Image::Detached(first, other) = self.image {
+            first.erase(self.local, self.empty);
+            if let Some(other) = other {
+                other.erase(self.local, self.empty);
+            }
+        }
+    }
+
+    pub(super) fn finish_staged(&mut self) {
+        if let Image::Staged(first, other) = self.image {
+            other.erase(self.local, self.empty);
+            self.image = Image::Live(first, None);
+            self.link(self.physical as u64 | 3);
         }
     }
 
@@ -54,36 +83,55 @@ impl Table {
         physical: Word,
         pat: u64,
         render: bool,
+        staged: &mut usize,
     ) {
         let first = (base - self.local) / ENTRY;
         debug_assert!(count != 0 && first + count <= ENTRIES);
         let run = Run {
-            physical,
+            page: (physical / PAGE) as u32,
             first: first as u16,
             count: count as u16,
         };
         let detached = match self.image {
-            Image::Detached(old) => Some(old),
+            Image::Detached(a, Some(b)) if a == run => {
+                // The first run alone cannot certify its neighbor.
+                self.image = Image::Staged(a, b);
+                *staged += 1;
+                Some(a)
+            }
+            Image::Detached(old, other) => {
+                if let Some(other) = other {
+                    other.erase(self.local, self.empty);
+                }
+                Some(old)
+            }
+            Image::Staged(a, b) => {
+                self.image = Image::Live(a, None);
+                *staged -= 1;
+                Some(b)
+            }
             _ => None,
         };
         // A different span could otherwise expose an old prefix or tail.
         // A changed physical range of the same length is overwritten in full.
         if let Some(old) = detached {
-            if old.first != run.first || old.count != run.count {
+            if !old.covers(first, count) {
                 old.erase(self.local, self.empty);
             }
         }
         // map() has already ruled out any overlap. A neighbor cannot
         // change the first run, even if it fills the rest of this leaf.
-        if !matches!(self.image, Image::First(_)) {
-            self.image = if render && count * PAGE >= super::MIN_REUSE_BYTES
-                && self.slots.iter().all(|&s| s == 0)
+        self.image = match self.image {
+            Image::Live(a, None) if count >= MIN_NEIGHBOR_PAGES => Image::Live(a, Some(run)),
+            Image::Live(..) | Image::Staged(..) => self.image,
+            _ if render
+                && count * PAGE >= super::MIN_REUSE_BYTES
+                && self.slots.iter().all(|&s| s == 0) =>
             {
-                Image::First(run)
-            } else {
-                Image::Ordinary
-            };
-        }
+                Image::Live(run, None)
+            }
+            _ => Image::Ordinary,
+        };
         for (slot, bits) in self.masks(base, count) {
             self.slots[slot] |= bits;
         }
@@ -93,32 +141,50 @@ impl Table {
             }
             crate::cache::flush_lines(base, count * ENTRY);
         }
-        if detached.is_some() {
+        if detached.is_some() && !matches!(self.image, Image::Staged(..)) {
             // There is no running descriptor. The Edit fence publishes
             // both the leaf and the restored link before the next post.
             self.link(self.physical as u64 | 3);
         }
     }
 
-    pub(super) fn remove(&mut self, base: Word, count: Word) {
-        if matches!(self.image, Image::Detached(_)) {
+    pub(super) fn remove(&mut self, base: Word, count: Word, staged: &mut usize) {
+        if matches!(self.image, Image::Detached(..)) {
             return;
         }
+        let first = (base - self.local) / ENTRY;
         for (slot, bits) in self.masks(base, count) {
             self.slots[slot] &= !bits;
         }
-        if let Image::First(run) = self.image {
-            let start = self.local + run.first as Word * ENTRY;
-            let pages = run.count as Word;
-            if start == base && pages == count && self.slots.iter().all(|&s| s == 0) {
-                self.link(self.parent_empty);
-                self.image = Image::Detached(run);
+        if let Image::Staged(a, b) = self.image {
+            *staged -= 1;
+            if a.covers(first, count) && self.slots.iter().all(|&s| s == 0) {
+                // Both runs are gone. The PDE already points at scratch.
+                self.image = Image::Detached(a, Some(b));
                 return;
             }
-            // Any overlap that cannot detach the entire leaf invalidates
-            // the cached span. Disjoint removals still clear their PTEs.
-            if base < start + pages * ENTRY && start < base + count * ENTRY {
+            self.finish_staged();
+        }
+        if let Image::Live(a, other) = self.image {
+            if a.covers(first, count) && self.slots.iter().all(|&s| s == 0) {
+                self.link(self.parent_empty);
+                self.image = Image::Detached(a, None);
+                return;
+            }
+            if a.overlaps(first, count) {
                 self.image = Image::Ordinary;
+            } else if let Some(b) = other {
+                if b.covers(first, count) {
+                    // Retire in reverse order. Only keep the two spans
+                    // if the same edit also unmaps the entire first run.
+                    self.link(self.parent_empty);
+                    self.image = Image::Staged(a, b);
+                    *staged += 1;
+                    return;
+                }
+                if b.overlaps(first, count) {
+                    self.image = Image::Live(a, None);
+                }
             }
         }
         clear(base, count, self.empty);

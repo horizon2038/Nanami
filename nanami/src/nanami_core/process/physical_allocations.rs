@@ -139,6 +139,8 @@ struct AllocationLookup {
     partitions: [LookupPartition; REFERENCE_PARTITIONS],
     #[cfg(test)]
     fail_growth: bool,
+    #[cfg(test)]
+    insert_probes: usize,
 }
 
 #[derive(Default)]
@@ -231,26 +233,30 @@ impl AllocationLookup {
         self.extents.remove(pid);
     }
 
-    fn insert(&mut self, nodes: &Nodes, index: usize) {
+    // A missing or discarded index stays absent throughout a batch for
+    // the same owner. Only index_owner can build it again.
+    fn insert(&mut self, nodes: &Nodes, index: usize) -> bool {
+        #[cfg(test)]
+        { self.insert_probes += 1; }
         let node = nodes.read(index);
         let pid = node.owner;
-        let Some(count) = self.owners.get(pid) else { return; };
+        let Some(count) = self.owners.get(pid) else { return false; };
         if node_is_unaligned(&node) && self.unaligned.get(pid).is_none()
             && self.unaligned.try_reserve(1).is_err() {
             self.drop_owner(nodes, pid);
-            return;
+            return false;
         }
         if node.allocation.page_count != 1 && self.extents.get(pid).is_none()
             && self.extents.try_reserve(1).is_err()
         {
             self.drop_owner(nodes, pid);
-            return;
+            return false;
         }
         if self.insert_raw(nodes, index).is_err() {
             // Optional acceleration must not limit ownership or leak a
             // partially indexed owner after a failed bucket allocation.
             self.drop_owner(nodes, pid);
-            return;
+            return false;
         }
         self.owners.insert(pid, count + 1);
         if node_is_unaligned(&node) {
@@ -259,6 +265,7 @@ impl AllocationLookup {
         if node.allocation.page_count != 1 {
             self.extents.update(pid, |count| count.unwrap_or(0) + 1);
         }
+        true
     }
 
     // Unlink just the bucket entry. A rekey of a single aligned page
@@ -546,6 +553,7 @@ impl PhysicalAllocations {
         // Build the same newest-first chain without re-searching/publishing its
         // PID head for every page. No fallible work or external callback follows.
         self.active.update(pid, |mut head| {
+            let mut indexed = true;
             for offset in 0..pages {
                 let page = ProcessPhysicalAllocation {
                     base_va: allocation.base_va + offset * super::USER_PAGE_SIZE,
@@ -556,7 +564,7 @@ impl PhysicalAllocations {
                 };
                 references.increment(Self::key(page));
                 let index = Self::push_node(nodes, free, AllocationState::Active, pid, page, head);
-                lookup.insert(nodes, index);
+                if indexed { indexed = lookup.insert(nodes, index); }
                 head = Some(index);
             }
             head.unwrap()
@@ -683,11 +691,11 @@ impl PhysicalAllocations {
         heads.update(pid, |previous| {
             references.increment(Self::key(first));
             let mut head = Self::push_node(nodes, free, state, pid, first, previous);
-            lookup.insert(nodes, head);
+            let mut indexed = lookup.insert(nodes, head);
             for allocation in allocations {
                 references.increment(Self::key(allocation));
                 head = Self::push_node(nodes, free, state, pid, allocation, Some(head));
-                lookup.insert(nodes, head);
+                if indexed { indexed = lookup.insert(nodes, head); }
             }
             head
         });
@@ -4024,7 +4032,10 @@ mod tests {
                         row.owns_frame_cap = page % 3 == 0;
                         row
                     }).collect();
+                    actual.lookup.get_mut().insert_probes = 0;
                     actual.insert_many(state, 1, rows.iter().copied());
+                    assert_eq!(actual.lookup.borrow().insert_probes,
+                        if indexed { length } else { length.min(1) });
                     scalar_owner_insert(&mut scalar, state, 1, &rows);
                     for owner in [1, 2] {
                         for state in [Active, AllocationState::Deferred] {
@@ -4065,7 +4076,9 @@ mod tests {
             let mut scalar = fixture();
             let rows: Vec<_> = (0..4096).map(|page| sample((page + 65) * 4096
                 + usize::from(unaligned && page % 7 == 0), 20000 + page % 127, 1)).collect();
+            actual.lookup.get_mut().insert_probes = 0;
             actual.insert_many(Active, 1, rows.iter().copied());
+            assert!(actual.lookup.borrow().insert_probes < rows.len());
             scalar_owner_insert(&mut scalar, Active, 1, &rows);
             assert!(!actual.lookup.borrow().fail_growth);
             assert!(actual.lookup.borrow().owners.get(1).is_none());
@@ -4088,7 +4101,9 @@ mod tests {
             let neighbor = sample(4096 * (pages + 1), 100 + pages, 1);
             allocations.insert(Active, 1, neighbor);
             allocations.insert(Active, 1, original);
+            allocations.lookup.get_mut().insert_probes = 0;
             allocations.split_unique_extent(1, original).unwrap();
+            assert_eq!(allocations.lookup.borrow().insert_probes, usize::from(pages > 1));
             let references = allocations.page_references(1, 4096, 4096 * (pages + 1));
             assert_eq!(references.len(), pages);
             for (offset, reference) in references.iter().enumerate() {

@@ -40,6 +40,12 @@ GST_ALSA = f"{GST_DIR}/libgstalsa.so"
 GST_VIDEO = ("matroska", "vpx", "opus", "isomp4", "audioparsers", "videoparsersbad", "libav", "opengl")
 GPU_CHECK = REPO / "tests/graphics/nanami-gpu-check"
 VENUS_ICD = "usr/share/vulkan/icd.d/virtio_icd.json"
+# Chromium's pre-sandbox hooks dlopen these names directly, even when
+# VK_DRIVER_FILES selects Venus. Alter exposes a virtio render node and
+# neither native driver can service it. Keep Mesa's Venus and Lavapipe.
+NATIVE_ICDS = tuple((f"usr/lib/x86_64-linux-gnu/libvulkan_{name}.so",
+                     f"usr/share/vulkan/icd.d/{name}_icd.json")
+                    for name in ("intel", "radeon"))
 PRIVATE_ICD = "usr/lib/nanami/venus/icd.json"
 PRIVATE_LIBRARY = "usr/lib/nanami/venus/libvulkan_virtio.so"
 SURF_DIR = "usr/lib/nanami/surf"
@@ -80,9 +86,12 @@ def bootstrap_command(archive, mirror, mode="auto", graphics=False, browsers=Fal
     if mirror.rstrip("/") == DEFAULT_MIRROR:
         sources.append(f"deb {DEFAULT_MIRROR}-security {SUITE}-security main")
     packages = bootstrap_packages(graphics, browsers, audio)
+    filters = []
+    if graphics and browsers:
+        filters = [f"--dpkgopt=path-exclude=/{path}" for pair in NATIVE_ICDS for path in pair]
     return ["mmdebstrap", f"--mode={mode}", "--architectures=amd64", "--variant=minbase",
             "--aptopt=Apt::Install-Recommends=false", "--include=" + ",".join(packages),
-            SUITE, str(archive), *sources]
+            *filters, SUITE, str(archive), *sources]
 
 
 def bootstrap_backend(backend):
@@ -339,6 +348,24 @@ def check_amd64(path):
         raise ValueError(f"expected an amd64 Linux ELF binary at {path}")
 
 
+def cached_native_icds(source, entries):
+    """Match complete Debian ICD pairs in archives built before path-exclude."""
+    targets = {archive_name(m.linkname) for m in entries.values() if m.islnk()}
+    for library, icd in NATIVE_ICDS:
+        if any(p in targets or p not in entries or not entries[p].isfile() for p in (library, icd)):
+            continue
+        if entries[icd].size > 4096:
+            continue
+        with source.extractfile(entries[icd]) as stream:
+            try:
+                path = json.load(stream)["ICD"]["library_path"]
+            except (KeyError, TypeError, ValueError, RecursionError):
+                continue
+        if path in (PurePosixPath(library).name, "/" + library):
+            yield library
+            yield icd
+
+
 def install_graphics(entries, root, venus_build):
     for name in (VENUS_ICD, "usr/lib/x86_64-linux-gnu/libvulkan_virtio.so",
                  "usr/lib/x86_64-linux-gnu/dri/zink_dri.so", "usr/bin/vulkaninfo"):
@@ -582,6 +609,8 @@ def assemble(archive, output, shared_linux=None, graphics=False, venus_build=Non
         profiles = [("debian", False, auto_graphics), ("debian-desktop", True, auto_graphics)]
         if graphics:
             install_graphics(entries, root, venus_build)
+            if browsers:
+                profile_paths.update(cached_native_icds(source, entries))
             if surf_build is not None:
                 executable = "libexec/surf" if zink_build is not None else "bin/surf"
                 install_surf(root, surf_build, profile_paths, executable)

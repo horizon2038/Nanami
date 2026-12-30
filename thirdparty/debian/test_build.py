@@ -114,6 +114,9 @@ class DebianBuild(unittest.TestCase):
                     self.assertEqual(browsers.intersection(packages), browsers if enabled else set())
                     self.assertEqual("x11-utils" in packages, enabled or graphics)
                     self.assertEqual("mesa-vulkan-drivers" in packages, graphics)
+                    excluded = {a for a in command if a.startswith("--dpkgopt=path-exclude=")}
+                    expected = {"--dpkgopt=path-exclude=/" + p for pair in build.NATIVE_ICDS for p in pair}
+                    self.assertEqual(excluded, expected if graphics and enabled else set())
 
     def test_browser_archive_has_a_regular_desktop_and_the_url_prompt(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -328,6 +331,52 @@ class DebianBuild(unittest.TestCase):
                                 [{"name": "glx_extension_override", "value": "-GLX_OML_sync_control"}],
                                 [{"name": "mesa_extension_override", "value": "-GL_EXT_multisampled_render_to_texture"}],
                             ])
+
+    def test_browser_venus_only_omits_unused_native_drivers_from_reused_images(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "debian.tar"
+            entries = [(p, b"test", None) for p in (
+                *build.BROWSER_PROGRAMS, "usr/bin/vulkaninfo", "usr/lib/x86_64-linux-gnu/dri/zink_dri.so",
+                "usr/lib/x86_64-linux-gnu/libLLVM.so.19.1",
+                *(f"{build.GST_DIR}/libgst{name}.so" for name in build.GST_VIDEO))]
+            entries += [("etc/passwd", b"root:x:0:0::/root:/bin/sh\\n", None),
+                        ("etc/group", b"root:x:0:\\n", None)]
+            native = set()
+            for name in ("intel", "radeon", "intel_hasvk", "lvp", "virtio"):
+                base = f"libvulkan_{name}.so"
+                library = "usr/lib/x86_64-linux-gnu/" + base
+                icd = f"usr/share/vulkan/icd.d/{name}_icd.json"
+                descriptor = json.dumps({"ICD": {"library_path": "/" + library if name == "intel" else base}})
+                entries.extend(((library, b"driver", None), (icd, descriptor.encode(), None)))
+                if name in ("intel", "radeon"):
+                    native.update((library, icd))
+            archive(path, entries)
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            for gpu in (False, True):
+                for browser in (False, True):
+                    output = root / f"image-{gpu}-{browser}"
+                    build.assemble(path, output, graphics=gpu, browsers=browser)
+                    with tarfile.open(output / "overlay.tar") as overlay:
+                        files = {p.removeprefix("debian/rootfs/") for p in overlay.getnames()}
+                    self.assertEqual({p for p, _, _ in entries} - files, native if gpu and browser else set())
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
+
+    def test_cached_icds_preserve_links_and_custom_descriptors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "debian.tar"
+            library, icd = build.NATIVE_ICDS[0]
+            descriptor = b'{"ICD":{"library_path":"libvulkan_intel.so"}}'
+            for extra in (
+                [(icd, descriptor, None), ("usr/share/alias", b"", (tarfile.LNKTYPE, "./" + library))],
+                [(icd, descriptor, None), ("usr/share/alias", b"", (tarfile.LNKTYPE, icd))],
+                [(icd, b"", (tarfile.SYMTYPE, "other.json"))],
+                [(icd, b'{"ICD":{"library_path":"/opt/vendor/custom.so"}}', None)],
+                [(icd, b"invalid", None)], [],
+            ):
+                archive(path, [(library, b"driver", None), *extra])
+                with tarfile.open(path) as source:
+                    self.assertEqual(list(build.cached_native_icds(source, build.archive_entries(source))), [])
 
     def test_only_graphics_bundles_select_the_private_venus_icd(self):
         with tempfile.TemporaryDirectory() as tmp:

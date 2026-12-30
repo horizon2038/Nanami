@@ -247,6 +247,18 @@ flushing the GPU channel for each video submission. No video decoder is
 forced. See the [browser check](../../tests/alter-linux/README.md#browser-gpu-rendering)
 to inspect the selected renderer and measure displayed frames.
 
+Images with both browsers and graphics omit Debian's native Intel and
+Radeon Vulkan libraries and their ICD manifests. Chromium 156 loads
+these libraries by name during device probing, even with Venus selected.
+In Alter the guest sees a virtio render node. The Intel renderer runs
+outside Debian. Both guest Venus drivers and Lavapipe stay available.
+
+New browser archives use dpkg path exclusions. When importing an older
+archive, the builder skips the same regular files in the output if the
+ICD points at the expected library and neither file backs a hard link.
+The source archive stays unchanged. Reinstalling Mesa inside an older
+guest can restore the files.
+
 Quit Chromium completely and run `NANAMI_CHROMIUM_VULKAN=0 chromium` to
 compare the same private drivers with Debian's normal browser flags.
 The launcher also skips these options for an explicit GLVND override,

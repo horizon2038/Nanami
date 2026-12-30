@@ -515,7 +515,11 @@ mod memfd {
         pub shared: bool,
         pub offset: usize,
     }
+    thread_local! {
+        pub static WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
     pub fn mappings(runtime: &super::Runtime, _: usize) -> impl Iterator<Item = (usize, Mapping)> + '_ {
+        WALKS.set(WALKS.get() + 1);
         runtime.memory_maps.iter().copied().map(|mapping| (1, mapping))
     }
 }
@@ -662,6 +666,62 @@ fn maps_streams_more_than_one_read_window_with_partial_lines_and_eof() {
     runtime.managed[0].exited = false;
     runtime.managed[0].mappings.push(Mapping { base: usize::MAX - 1, size: 4096, prot: 3 });
     assert_eq!(procfs::read(&mut runtime, 9, value, 0, &mut buffer), Err(EIO));
+}
+
+#[test]
+fn maps_reads_the_live_object_list_once_per_window_in_a_large_process() {
+    let mut r = Runtime::new();
+    r.managed[0].mappings = (0..1100).rev().map(|i| Mapping {
+        base: 0x10000 + i * 8192, size: 4096, prot: i % 8,
+    }).collect();
+    r.memory_maps = (0..1100).rev().step_by(11).map(|i| memfd::Mapping {
+        base: 0x10000 + i * 8192, bytes: 4096, shared: true, offset: i * 4096,
+    }).collect();
+    let value = entry(&r, 9, b"/proc/self/maps");
+    let mut out = [0; 4096];
+    for offset in [0, 4095, 56 * 1099, 56 * 1100, usize::MAX] {
+        memfd::WALKS.set(0);
+        let count = procfs::read(&mut r, 9, value, offset, &mut out).unwrap();
+        assert_eq!(count, (1100usize * 56).saturating_sub(offset).min(out.len()));
+        assert_eq!(memfd::WALKS.get(), 1);
+    }
+    // No state from the previous read may conceal edits in either table.
+    r.managed[0].mappings[0].prot = 5;
+    r.memory_maps[0].offset = 0x123456789;
+    let n = procfs::read(&mut r, 9, value, 56 * 1099, &mut out).unwrap();
+    assert!(out[..n].ends_with(b" r-xs 123456789 00:00 0\n"));
+}
+
+#[test]
+fn maps_splits_objects_at_gaps_and_preserves_overlapping_object_precedence() {
+    let mut r = Runtime::new();
+    r.managed[0].mappings = vec![
+        Mapping { base: 0x6000, size: 0x3000, prot: 0 },
+        Mapping { base: 0x1000, size: 0x3000, prot: 7 },
+    ];
+    r.memory_maps = vec![
+        memfd::Mapping { base: 0x8000, bytes: 0x1000, shared: false, offset: 0x44000 },
+        memfd::Mapping { base: 0x2000, bytes: 0x5000, shared: true, offset: 1 << 36 },
+    ];
+    let value = entry(&r, 9, b"/proc/self/maps");
+    let expected = concat!(
+        "0000000000001000-0000000000002000 rwxp 00000000 00:00 0\n",
+        "0000000000002000-0000000000004000 rwxs 1000000000 00:00 0\n",
+        "0000000000006000-0000000000007000 ---s 1000004000 00:00 0\n",
+        "0000000000007000-0000000000008000 ---p 00000000 00:00 0\n",
+        "0000000000008000-0000000000009000 ---p 00044000 00:00 0\n",
+    );
+    for offset in 0..=expected.len() {
+        let mut out = [0x55; 13];
+        let n = procfs::read(&mut r, 9, value, offset, &mut out).unwrap();
+        assert_eq!(n, (expected.len() - offset).min(out.len()));
+        assert_eq!(&out[..n], &expected.as_bytes()[offset..offset+n]);
+        assert!(out[n..].iter().all(|&b| b == 0x55));
+    }
+    r.memory_maps.push(memfd::Mapping { base: 0x3000, bytes: 0x4000, shared: false, offset: 0x10 });
+    let text = read(&mut r, value);
+    assert!(text.contains("0000000000003000-0000000000004000 rwxs 00000010 00:00 0\n"));
+    assert!(text.contains("0000000000006000-0000000000007000 ---s 00003010 00:00 0\n"));
 }
 
 #[test]

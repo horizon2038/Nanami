@@ -826,6 +826,70 @@ pub(super) fn read(
     Ok(read_bytes(&text.bytes[..text.used], offset, out))
 }
 
+// Format only the part of a row that can reach this read. The offset has
+// a minimum width of eight hex digits but large objects can require more.
+fn maps_row(text: &mut Window<'_>, cursor: Word, end: Word, prot: Word,
+    sharing: char, file_offset: Word) -> Result<(), i32> {
+    const WIDTH: usize = b"0000000000000000-0000000000000000 ---- 00000000 00:00 0\n".len();
+    if text.skip >= WIDTH && file_offset <= u32::MAX as Word {
+        text.skip -= WIDTH;
+        return Ok(());
+    }
+    writeln!(text, "{cursor:016x}-{end:016x} {}{}{}{sharing} {file_offset:08x} 00:00 0",
+        if prot & 1 != 0 { 'r' } else { '-' },
+        if prot & 2 != 0 { 'w' } else { '-' },
+        if prot & 4 != 0 { 'x' } else { '-' },
+    ).map_err(|_| EIO)
+}
+
+// Rebuild the order from the live tables once per read. Overlap within
+// either table needs the permission intersection and object precedence of
+// the boundary walk. Decline before touching the output in that case.
+fn ordered_maps(runtime: &Runtime, process: &ManagedProcess, text: &mut Window<'_>) -> Option<()> {
+    let mut ranges = alloc::vec::Vec::new();
+    ranges.try_reserve_exact(process.mappings.len()).ok()?;
+    for m in process.mappings.iter().filter(|m| m.base != 0 && m.size != 0) {
+        let end = m.base.checked_add(m.size)?;
+        if end == Word::MAX { return None; }
+        ranges.push((m.base, end, m.prot));
+    }
+    ranges.sort_unstable_by_key(|r| r.0);
+    if ranges.windows(2).any(|p| p[0].1 > p[1].0) { return None; }
+
+    let mut objects = alloc::vec::Vec::new();
+    for (_, m) in super::memfd::mappings(runtime, process.pid) {
+        let end = m.base.checked_add(m.bytes)?;
+        m.offset.checked_add(m.bytes.checked_sub(1)?)?;
+        objects.try_reserve(1).ok()?;
+        objects.push((m.base, end, m.offset, m.shared));
+    }
+    objects.sort_unstable_by_key(|r| r.0);
+    if objects.windows(2).any(|p| p[0].1 > p[1].0) { return None; }
+
+    let mut next = 0;
+    for (mut cursor, limit, prot) in ranges {
+        while cursor < limit {
+            while next < objects.len() && objects[next].1 <= cursor { next += 1; }
+            let mut end = limit;
+            let mut sharing = 'p';
+            let mut offset = 0;
+            if let Some(&(base, last, initial, shared)) = objects.get(next) {
+                if base > cursor {
+                    end = limit.min(base);
+                } else {
+                    end = limit.min(last);
+                    offset = initial + (cursor - base);
+                    if shared { sharing = 's'; }
+                }
+            }
+            maps_row(text, cursor, end, prot, sharing, offset).ok()?;
+            if text.used == text.bytes.len() { return Some(()); }
+            cursor = end;
+        }
+    }
+    Some(())
+}
+
 // Describe logical VMAs, including nonresident reservations, not just pages
 // currently backed by Alpha. glibc uses this file to discover the initial
 // thread's stack bounds. Private file mappings are copied into anonymous native
@@ -834,6 +898,14 @@ fn maps(runtime: &Runtime, process: &ManagedProcess, offset: Word, out: &mut [u8
     if process.exited || out.is_empty() {
         return Ok(0);
     }
+    let mut text = Window { bytes: out, skip: offset, used: 0 };
+    if ordered_maps(runtime, process, &mut text).is_some() {
+        return Ok(text.used);
+    }
+    maps_unordered(runtime, process, offset, text.bytes)
+}
+
+fn maps_unordered(runtime: &Runtime, process: &ManagedProcess, offset: Word, out: &mut [u8]) -> Result<usize, i32> {
     let mut text = Window { bytes: out, skip: offset, used: 0 };
     let mut cursor = 0;
     loop {
@@ -874,11 +946,7 @@ fn maps(runtime: &Runtime, process: &ManagedProcess, offset: Word, out: &mut [u8
             break;
         }
         if covered {
-            writeln!(text, "{cursor:016x}-{end:016x} {}{}{}{sharing} {file_offset:08x} 00:00 0",
-                if prot & 1 != 0 { 'r' } else { '-' },
-                if prot & 2 != 0 { 'w' } else { '-' },
-                if prot & 4 != 0 { 'x' } else { '-' },
-            ).map_err(|_| EIO)?;
+            maps_row(&mut text, cursor, end, prot, sharing, file_offset)?;
             if text.used == text.bytes.len() {
                 break;
             }

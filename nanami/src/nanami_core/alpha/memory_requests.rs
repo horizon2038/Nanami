@@ -106,20 +106,13 @@ impl Alpha {
         if pid == 0 {
             return Err(CapabilityError::PermissionDenied);
         }
-        let size_bytes = request.arg0;
-        if size_bytes == 0 {
-            return Err(CapabilityError::InvalidArgument);
-        }
-
-        let mapped_size = align_up(size_bytes, PAGE_SIZE);
-        let page_count = mapped_size / PAGE_SIZE;
-        let (root_node, address_space, base_va, start_slot) = self.processes.reserve_process_heap(
-            pid,
-            page_count,
-            PAGE_SIZE,
-            PROCESS_FRAME_TOTAL_PAGES,
-        )?;
-        let base_page = self.memory.allocate_physical_any(mapped_size)?;
+        let page_count = request.arg0.div_ceil(PAGE_SIZE);
+        let ((root_node, address_space, base_va, start_slot), base_page) =
+            self.processes.reserve_process_heap_with(
+                pid, page_count, PAGE_SIZE, PROCESS_FRAME_TOTAL_PAGES, 1,
+                |bytes| self.memory.allocate_physical_any(bytes),
+            )?;
+        let mapped_size = page_count * PAGE_SIZE;
         let base_paddr = base_page * PAGE_SIZE;
         self.processes
             .register_physical_allocation(pid, base_va, start_slot, base_page, page_count)?;

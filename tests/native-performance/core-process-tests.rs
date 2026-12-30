@@ -330,6 +330,53 @@ fn dma_capacity_tracks_the_shared_heap_and_frame_slots_without_reserving_them() 
 }
 
 #[test]
+fn failed_contiguous_dma_requests_do_not_consume_heap_or_frame_slots() {
+    const PAGE: usize = 4096;
+    const START: usize = 0x200000;
+    const CAPACITY: usize = 16384;
+    const FIRST: usize = 7;
+    const LIMIT: usize = FIRST + CAPACITY;
+    let mut m = manager();
+    m.install_process(1, 0, 201, 31, 32, 33, 34, 1, 0, FIRST,
+        START, START + CAPACITY * PAGE).unwrap();
+    install(&mut m, 2, 202);
+    m.share_address_space(2, 1).unwrap();
+
+    // A failed WebKit allocation can be retried on multiple Vulkan memory
+    // types. Each would fit on its own, but two would exhaust this heap.
+    for size in [42_840_132usize, 42_844_160].repeat(3) {
+        let pages = size.div_ceil(PAGE);
+        let result = m.reserve_process_heap_with(2, pages, PAGE, LIMIT, 1, |bytes| {
+            assert_eq!(bytes, 42_844_160);
+            Err::<usize, _>(CapabilityError::IllegalOperation)
+        });
+        assert_eq!(result, Err(CapabilityError::IllegalOperation));
+        assert_eq!(m.remaining_heap_pages(1, PAGE, LIMIT), Ok(CAPACITY));
+    }
+    let (grant, physical) = m.reserve_process_heap_with(2, CAPACITY, PAGE, LIMIT, 1, |bytes| {
+        assert_eq!(bytes, CAPACITY * PAGE);
+        Ok(123usize)
+    }).unwrap();
+    assert_eq!(grant, (31, 33, START, FIRST));
+    assert_eq!(physical, 123);
+    assert_eq!(m.remaining_heap_pages(2, PAGE, LIMIT), Ok(0));
+}
+
+#[test]
+fn rejected_dma_ranges_never_call_the_physical_allocator() {
+    let mut m = manager();
+    install(&mut m, 1, 201);
+    for (pid, pages, limit) in [(7, 1, 1), (1, 0, 1), (1, 2, 1),
+                                (1, 513, 1024), (1, usize::MAX, usize::MAX)] {
+        let result = m.reserve_process_heap_with(pid, pages, 4096, limit, 1, |_| {
+            panic!("invalid range must not acquire physical pages")
+        });
+        assert_eq!(result, Err::<(_, usize), _>(CapabilityError::InvalidArgument));
+    }
+    assert_eq!(m.remaining_heap_pages(1, 4096, 1024), Ok(512));
+}
+
+#[test]
 fn preferred_heap_alignment_keeps_exact_slots_shared_cursor_and_space_fallback() {
     let mut m = manager();
     install(&mut m, 1, 201);

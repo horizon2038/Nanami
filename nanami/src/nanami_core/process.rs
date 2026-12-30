@@ -1904,6 +1904,22 @@ impl ProcessManager {
         max_frame_slots: usize,
         alignment: usize,
     ) -> Result<(CapabilityDescriptor, CapabilityDescriptor, usize, usize), CapabilityError> {
+        self.reserve_process_heap_with(
+            pid, page_count, page_size, max_frame_slots, alignment, |_| Ok(()),
+        ).map(|(range, ())| range)
+    }
+
+    /// Validate both limits before asking for backing. A failed contiguous
+    /// DMA allocation must not advance the shared VA or frame-slot cursor.
+    pub(crate) fn reserve_process_heap_with<T>(
+        &mut self,
+        pid: usize,
+        page_count: usize,
+        page_size: usize,
+        max_frame_slots: usize,
+        alignment: usize,
+        acquire: impl FnOnce(usize) -> Result<T, CapabilityError>,
+    ) -> Result<((CapabilityDescriptor, CapabilityDescriptor, usize, usize), T), CapabilityError> {
         let pid = self.memory_owner_pid(pid);
         if page_count == 0 || page_size == 0 || !alignment.is_power_of_two() {
             return Err(CapabilityError::InvalidArgument);
@@ -1932,10 +1948,11 @@ impl ProcessManager {
                 return Err(CapabilityError::InvalidArgument);
             }
 
+            let backing = acquire(bytes)?;
             let start_slot = entry.next_frame_slot;
             entry.next_frame_slot = next_slot;
             entry.user_heap_next_va = heap_end;
-            return Ok((entry.root_node, entry.address_space, heap_base, start_slot));
+            return Ok(((entry.root_node, entry.address_space, heap_base, start_slot), backing));
         }
 
         Err(CapabilityError::InvalidArgument)

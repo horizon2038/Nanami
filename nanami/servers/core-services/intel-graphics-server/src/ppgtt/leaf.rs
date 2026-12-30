@@ -52,11 +52,35 @@ pub(super) enum Image {
     Staged(Run, Run),
 }
 
+// A sorted bind (or reverse retirement) touches consecutive links in
+// the directory above the leaf tables. Keep the last written entry on
+// the current cache line until the walk changes lines or the edit ends.
+// The table bytes change immediately and the VM is idle for this edit.
+#[derive(Default)]
+pub(super) struct Changes {
+    pub(super) staged: usize,
+    link: Option<Word>,
+}
+
+impl Changes {
+    pub(super) fn flush_link(&mut self) {
+        if let Some(entry) = self.link.take() {
+            crate::cache::flush_lines(entry, ENTRY);
+        }
+    }
+}
+
 impl Table {
-    fn link(&self, value: u64) {
+    fn link(&self, value: u64, changes: &mut Changes) {
         debug_assert_ne!(self.parent_entry, 0);
+        if changes
+            .link
+            .is_some_and(|old| old / 64 != self.parent_entry / 64)
+        {
+            changes.flush_link();
+        }
         put(self.parent_entry, 0, value);
-        crate::cache::flush_lines(self.parent_entry, ENTRY);
+        changes.link = Some(self.parent_entry);
     }
 
     pub(super) fn clear_detached(&self) {
@@ -68,11 +92,11 @@ impl Table {
         }
     }
 
-    pub(super) fn finish_staged(&mut self) {
+    pub(super) fn finish_staged(&mut self, changes: &mut Changes) {
         if let Image::Staged(first, other) = self.image {
             other.erase(self.local, self.empty);
             self.image = Image::Live(first, None);
-            self.link(self.physical as u64 | 3);
+            self.link(self.physical as u64 | 3, changes);
         }
     }
 
@@ -83,7 +107,7 @@ impl Table {
         physical: Word,
         pat: u64,
         render: bool,
-        staged: &mut usize,
+        changes: &mut Changes,
     ) {
         let first = (base - self.local) / ENTRY;
         debug_assert!(count != 0 && first + count <= ENTRIES);
@@ -96,7 +120,7 @@ impl Table {
             Image::Detached(a, Some(b)) if a == run => {
                 // The first run alone cannot certify its neighbor.
                 self.image = Image::Staged(a, b);
-                *staged += 1;
+                changes.staged += 1;
                 Some(a)
             }
             Image::Detached(old, other) => {
@@ -107,7 +131,7 @@ impl Table {
             }
             Image::Staged(a, b) => {
                 self.image = Image::Live(a, None);
-                *staged -= 1;
+                changes.staged -= 1;
                 Some(b)
             }
             _ => None,
@@ -144,11 +168,11 @@ impl Table {
         if detached.is_some() && !matches!(self.image, Image::Staged(..)) {
             // There is no running descriptor. The Edit fence publishes
             // both the leaf and the restored link before the next post.
-            self.link(self.physical as u64 | 3);
+            self.link(self.physical as u64 | 3, changes);
         }
     }
 
-    pub(super) fn remove(&mut self, base: Word, count: Word, staged: &mut usize) {
+    pub(super) fn remove(&mut self, base: Word, count: Word, changes: &mut Changes) {
         if matches!(self.image, Image::Detached(..)) {
             return;
         }
@@ -157,17 +181,17 @@ impl Table {
             self.slots[slot] &= !bits;
         }
         if let Image::Staged(a, b) = self.image {
-            *staged -= 1;
+            changes.staged -= 1;
             if a.covers(first, count) && self.slots.iter().all(|&s| s == 0) {
                 // Both runs are gone. The PDE already points at scratch.
                 self.image = Image::Detached(a, Some(b));
                 return;
             }
-            self.finish_staged();
+            self.finish_staged(changes);
         }
         if let Image::Live(a, other) = self.image {
             if a.covers(first, count) && self.slots.iter().all(|&s| s == 0) {
-                self.link(self.parent_empty);
+                self.link(self.parent_empty, changes);
                 self.image = Image::Detached(a, None);
                 return;
             }
@@ -177,9 +201,9 @@ impl Table {
                 if b.covers(first, count) {
                     // Retire in reverse order. Only keep the two spans
                     // if the same edit also unmaps the entire first run.
-                    self.link(self.parent_empty);
+                    self.link(self.parent_empty, changes);
                     self.image = Image::Staged(a, b);
-                    *staged += 1;
+                    changes.staged += 1;
                     return;
                 }
                 if b.overlaps(first, count) {

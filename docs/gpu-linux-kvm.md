@@ -3666,6 +3666,37 @@ from 1,149.5 to 1,135.5 ns and from 1,609 to 1,456 ns respectively.
 The four workers edit independent page tables on CPUs 0–3. These
 figures cover CPU binding and retirement only.
 
+#### Render page directory writeback
+
+Restoring an idle render VM or retiring it in reverse order can touch
+eight neighboring directory entries on one 64-byte line. Each store
+still happens immediately. Within one exclusive edit the server writes
+back the pending line when moving to another line, before recycling
+page tables, or at the final visibility barrier. No state survives
+the edit. In `neighboring_render_links_flush_each_parent_line_once_per_edit`
+an 11-entry span crosses a 1 GiB boundary. Rebinding and retiring
+the 22 MiB span take four directory writebacks instead of 22. The
+test also checks a rejected duplicate, both barriers, and translations
+for all 5,632 pages while mapped and after retirement.
+
+The ignored `leaf_tests::render_directory_benchmark` release test in
+`gpu-blt` measures CPU time for the same mapping and unmapping after
+populating all levels. Each process reports the median of 101 groups
+of 64 pairs. With `--ignored --nocapture --test-threads=1` on an N150,
+16 alternating pairs of processes gave these medians in nanoseconds
+per map and unmap. A separate VM was starting up on the host. All 16
+comparisons at each size were faster with grouped writebacks.
+
+| 4 KiB pages | Per entry (ns) | Per line (ns) |
+| ---: | ---: | ---: |
+| 2,025 (1920×1080×4) | 1,315 | 479 |
+| 10,460 | 5,688 | 1,621 |
+| 13,696 | 7,131.5 | 2,088.5 |
+| 16,384 | 8,526.5 | 2,399.5 |
+
+The test uses the real x86 cache instructions on private page tables.
+It submits no GPU work and does not measure scanout or video playback.
+
 ### Debian and queue setup checks
 
 The complete host run after the warm bind change passed 4,469 tests

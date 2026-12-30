@@ -490,3 +490,79 @@ fn mixed_edits_match_an_independent_page_map_across_leaf_boundaries() {
         assert_eq!(vm.vacant(), pages.iter().all(Option::is_none));
     }
 }
+
+#[test]
+fn neighboring_render_links_flush_each_parent_line_once_per_edit() {
+    // Three entries before the 1 GiB boundary and eight after it.
+    // Exercise the ascending bind and reverse retirement orders used
+    // by softpin, with two physical page directories.
+    let hw = reset();
+    let mut vm = PageTables::for_render(8, Gen9(CoffeeLake)).unwrap();
+    let base = (512 - 3) * REGION;
+    let (physical, local) = request_dma(11 * REGION).unwrap();
+    vm.map(base, physical, 11 * REGION).unwrap();
+    vm.unmap(base, 11 * REGION);
+    let barriers = hw.0.borrow().table_barriers;
+    hw.0.borrow_mut().flushes.clear();
+    {
+        let mut edit = vm.edit();
+        for i in 0..11 {
+            edit.map(base + i * REGION, physical + i * REGION, REGION)
+                .unwrap();
+        }
+        assert!(edit.map(base, physical, PAGE).is_err());
+    }
+    check(&hw, &vm, base, 11 * PAGES, Some(local));
+    {
+        let mut edit = vm.edit();
+        for i in (0..11).rev() {
+            edit.unmap(base + i * REGION, REGION);
+        }
+    }
+    check(&hw, &vm, base, 11 * PAGES, None);
+    assert!(vm.vacant());
+    let model = hw.0.borrow();
+    assert_eq!(model.table_barriers - barriers, 2);
+    let lines: Vec<_> = model
+        .flushes
+        .iter()
+        .map(|&(address, _)| address / 64)
+        .collect();
+    assert_eq!(lines.len(), 4);
+    assert_ne!(lines[0], lines[1]);
+    assert_eq!(lines[0], lines[3]);
+    assert_eq!(lines[1], lines[2]);
+}
+
+/// Measure a stable render working set using the host's real x86 cache
+/// maintenance instructions. The page tables are ordinary test allocations.
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "run optimized on an otherwise idle x86-64 host"]
+fn render_directory_benchmark() {
+    use std::time::Instant;
+
+    reset();
+    cache::HOST_FLUSH.set(true);
+    host_cache::initialize();
+    let mut vm = PageTables::for_render(8, Gen9(CoffeeLake)).unwrap();
+    let base = 0x0005_4000_0000;
+    for pages in [2025, 10460, 13696, 16384] {
+        let bytes = pages * PAGE;
+        let mut samples = [0u128; 101];
+        // Populate all levels before timing repeated bind/retire pairs.
+        vm.map(base, 0x4000_0000, bytes).unwrap();
+        vm.unmap(base, bytes);
+        for sample in &mut samples {
+            let start = Instant::now();
+            for _ in 0..64 {
+                vm.map(base, 0x4000_0000, bytes).unwrap();
+                vm.unmap(base, bytes);
+            }
+            *sample = start.elapsed().as_nanos() / 64;
+        }
+        samples.sort_unstable();
+        std::println!("render {pages} pages bind+unbind median={} ns", samples[50]);
+    }
+    cache::HOST_FLUSH.set(false);
+}

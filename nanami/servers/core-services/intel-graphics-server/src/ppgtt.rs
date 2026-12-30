@@ -415,7 +415,7 @@ impl PageTables {
         Edit {
             tables: self,
             dirty: false,
-            staged: 0,
+            changes: leaf::Changes::default(),
         }
     }
 }
@@ -427,7 +427,7 @@ impl PageTables {
 pub struct Edit<'a> {
     tables: &'a mut PageTables,
     dirty: bool,
-    staged: usize,
+    changes: leaf::Changes,
 }
 
 impl Drop for Edit<'_> {
@@ -435,12 +435,13 @@ impl Drop for Edit<'_> {
         // Partial and failed edits may have consumed only one run of a
         // pair. Repair every such leaf while the VM is still idle. A full
         // bind/retire with both runs has nothing pending and skips the walk.
-        if self.staged != 0 {
+        if self.changes.staged != 0 {
             for leaf in &mut self.tables.leaves.bound {
-                leaf.finish_staged();
+                leaf.finish_staged(&mut self.changes);
             }
         }
         if self.dirty {
+            self.changes.flush_link();
             crate::cache::finish_flush();
         }
     }
@@ -477,6 +478,8 @@ impl Edit<'_> {
         let leaves = if bound.len() == last - first + 1 {
             bound
         } else {
+            // Population may recycle a directory page.
+            self.changes.flush_link();
             self.tables.populate(gpu, end, first, last)?;
             self.tables.leaves.within(gpu, end)
         };
@@ -491,7 +494,7 @@ impl Edit<'_> {
                 physical + offset,
                 self.tables.pat,
                 self.tables.render.is_some(),
-                &mut self.staged,
+                &mut self.changes,
             );
             self.dirty = true;
         }
@@ -504,7 +507,7 @@ impl Edit<'_> {
         };
         for leaf in self.tables.leaves.within(gpu, end) {
             let (base, count, _) = leaf.span(gpu, end);
-            leaf.remove(base, count, &mut self.staged);
+            leaf.remove(base, count, &mut self.changes);
             self.dirty = true;
         }
     }

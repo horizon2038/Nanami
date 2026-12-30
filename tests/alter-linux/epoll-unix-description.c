@@ -44,11 +44,12 @@ static int receive_fd(int socket) {
         || control.level != 1 || control.type != 1 || msg.flags != 0) { return -1; }
     return control.fd;
 }
-static int duplicate_and_reuse(void) {
+static int duplicate_and_reuse(unsigned mask) {
     int target[2];
     CHECK(pair(target));
     int ep = (int)s3(291,0,0,0);
     CHECK(ep >= 0 && watch(ep,1,target[0],1,17) == 0);
+    if (mask) { CHECK(watch(ep,3,target[0],(1U<<31)|mask,17) == 0); }
     int duplicate = (int)s3(32,target[0],0,0);
     CHECK(duplicate >= 0 && close_fd(target[0]));
     int replacement = (int)s3(290,1,0,0);
@@ -56,12 +57,44 @@ static int duplicate_and_reuse(void) {
     struct event event = {0};
     CHECK(wait_event(ep,&event) == 0);
     CHECK(s3(1,target[1],"d",1) == 1);
-    CHECK(wait_event(ep,&event) == 1 && event.events == 1 && event.data == 17);
+    unsigned expected = mask ? mask : 1;
+    CHECK(wait_event(ep,&event) == 1 && event.events == expected && event.data == 17);
+    if (mask) {
+        // With unread data, only the next send can set a new edge.
+        CHECK(wait_event(ep,&event) == 0);
+        CHECK(s3(1,target[1],"e",1) == 1);
+        CHECK(wait_event(ep,&event) == 1 && event.events == mask && event.data == 17);
+        CHECK(wait_event(ep,&event) == 0);
+    }
     char byte = 0;
     CHECK(s3(0,duplicate,&byte,1) == 1 && byte == 'd');
+    if (mask) { CHECK(s3(0,duplicate,&byte,1) == 1 && byte == 'e'); }
     CHECK(close_fd(duplicate));
     CHECK(wait_event(ep,&event) == 0);
     CHECK(close_fd(replacement) && close_fd(target[1]) && close_fd(ep));
+    return 0;
+}
+static int change_direction(void) {
+    int target[2];
+    CHECK(pair(target));
+    int ep = (int)s3(291,0,0,0);
+    CHECK(ep >= 0 && watch(ep,1,target[0],(1U<<31)|1,8) == 0);
+    static char buf[4096];
+    long total = 0, n;
+    while ((n = s3(1,target[0],buf,sizeof(buf))) > 0) { total += n; }
+    CHECK(total > 0 && n == -11);
+    // MOD must record WRNORM even if the only earlier edge was for IN.
+    CHECK(watch(ep,3,target[0],(1U<<31)|0x100,9) == 0);
+    struct event event = {0};
+    CHECK(wait_event(ep,&event) == 0);
+    while (total > 0) {
+        n = s3(0,target[1],buf,sizeof(buf));
+        CHECK(n > 0 && n <= total);
+        total -= n;
+    }
+    CHECK(wait_event(ep,&event) == 1 && event.events == 0x100 && event.data == 9);
+    CHECK(wait_event(ep,&event) == 0);
+    CHECK(close_fd(target[0]) && close_fd(target[1]) && close_fd(ep));
     return 0;
 }
 static int inflight(unsigned flags) {
@@ -110,7 +143,10 @@ static int discard_inflight(void) {
     return 0;
 }
 long test_main(void) {
-    int result = duplicate_and_reuse();
+    int result = duplicate_and_reuse(0);
+    if (result == 0) { result = duplicate_and_reuse(1); }
+    if (result == 0) { result = duplicate_and_reuse(0x40); }
+    if (result == 0) { result = change_direction(); }
     if (result == 0) {
         static const unsigned modes[] = {0,1U<<31,(1U<<31)|(1U<<30)};
         for (word mode = 0; mode < sizeof(modes)/sizeof(modes[0]); ++mode) {

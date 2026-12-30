@@ -258,7 +258,9 @@ thread_local! {
     static CLOSE_RIGHTS_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HELD_UNIX_FILES: std::cell::RefCell<Vec<LinuxFile>> = const { std::cell::RefCell::new(Vec::new()) };
 }
-struct UnixSocketMock;
+struct UnixSocketMock {
+    edge_interests: Vec<(Word, u16)>,
+}
 impl UnixSocketMock {
     fn references(&self, file: LinuxFile) -> bool {
         CLOSE_RIGHTS_LOOKUPS.with(|count| count.set(count.get() + 1));
@@ -278,6 +280,9 @@ mod unix {
     ) -> Option<Result<Word, i32>> {
         runtime.unix_retries.push(file.resource);
         Some(runtime.io_result)
+    }
+    pub(super) fn note_edge_interest(r: &mut Runtime, id: Word, events: u16) {
+        r.unix_sockets.edge_interests.push((id, events));
     }
     pub(super) fn supports_edge(_: &Runtime, file: LinuxFile) -> bool {
         file.kind == LinuxFileKind::SocketUnix
@@ -1461,7 +1466,7 @@ fn runtime() -> Runtime {
         tcp_receive: tcp_receive::TcpReceive::new(),
         posix_port: 0,
         tasks: task_sync::Tasks::new(),
-        unix_sockets: UnixSocketMock,
+        unix_sockets: UnixSocketMock { edge_interests: Vec::new() },
         io_calls: 0,
         drain_pipe_on_read: false,
         io_result: Ok(0),
@@ -3564,6 +3569,24 @@ fn quiet_edge_rechecks_stale_notifications_and_preserves_peeks_failed_output_and
     assert_eq!(sys_poll_action(&mut r, 1, context), EmulationAction::Return(1));
     assert_eq!(u32::from_le_bytes(output[..4].try_into().unwrap()), (LINUX_POLLERR | LINUX_POLLHUP) as u32);
     assert_eq!(sys_poll_action(&mut r, 1, context), EmulationAction::Return(0));
+}
+
+#[test]
+fn only_successful_unix_edge_registrations_publish_interest() {
+    let mut r = runtime();
+    let file = LinuxFile { kind: LinuxFileKind::SocketUnix, resource: 111, ..LinuxFile::EMPTY };
+    let fd = r.allocate_linux_file(1, file, 0).unwrap();
+    let ep = epoll::create(&mut r, 1, 0).unwrap();
+    let edge = 1 << 31;
+    watch(&mut r, ep, fd, 1, LINUX_POLLIN as u32, 0).unwrap();
+    assert_eq!(watch(&mut r, ep, fd, 1, edge | LINUX_POLLIN as u32, 0), Err(EEXIST));
+    assert!(r.unix_sockets.edge_interests.is_empty());
+    watch(&mut r, ep, fd, 3, edge | LINUX_POLLWRNORM as u32, 0).unwrap();
+    watch(&mut r, ep, fd, 2, 0, 0).unwrap();
+    watch(&mut r, ep, fd, 1, edge | LINUX_POLLRDNORM as u32, 0).unwrap();
+    assert_eq!(r.unix_sockets.edge_interests, [
+        (111, LINUX_POLLWRNORM as u16), (111, LINUX_POLLRDNORM as u16),
+    ]);
 }
 
 #[test]

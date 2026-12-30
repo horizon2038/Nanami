@@ -475,6 +475,12 @@ pub(super) fn supports_edge(runtime: &Runtime, file: LinuxFile) -> bool {
             .is_some_and(|socket| socket.kind == Kind::Stream)
 }
 
+pub(super) fn note_edge_interest(runtime: &mut Runtime, id: Word, events: u16) {
+    if let Some(socket) = runtime.unix_sockets.get_mut(id) {
+        socket.edge_interests |= events;
+    }
+}
+
 pub(super) fn notify_edge(runtime: &mut Runtime, id: Word, events: i16) -> bool {
     // Only a pure I/O edge has an exact direction in the cached epoll
     // subscriptions. Close and error hints also reach other watch types.
@@ -502,6 +508,14 @@ pub(super) fn notify_edge(runtime: &mut Runtime, id: Word, events: i16) -> bool 
         // read-half-close bit. The subsequent readiness query filters out a
         // full HUP when only the peer's write side has closed.
         events |= LINUX_POLLRDHUP;
+    }
+    // Ordinary sends and receives need no epoll walk until an edge
+    // registration asks for this direction. DEL and ONESHOT can leave
+    // extra bits. Shutdown and error notifications still take the full path.
+    if source != 0 && runtime.unix_sockets.get(id)
+        .is_some_and(|s| s.edge_interests & events as u16 == 0)
+    {
+        return false;
     }
     runtime.poll_objects.notify_file_if(file(id, 0), events as u16 as u32, |mask| {
         source == 0 || targets.intersects(source, mask.endpoints)

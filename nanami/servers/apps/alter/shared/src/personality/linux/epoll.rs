@@ -144,6 +144,8 @@ pub(super) fn control(
         if let Some(counter) = runtime.poll_objects.counter_mut(file.resource) {
             counter.edge_registered = true;
         }
+    } else if events & EDGE != 0 && file.kind == LinuxFileKind::SocketUnix {
+        super::unix::note_edge_interest(runtime, file.resource, events as u16);
     }
     runtime.readiness_changes |= READY_OBJECT;
     Ok(0)

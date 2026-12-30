@@ -4,8 +4,10 @@
 It checks registered open descriptions through dup, original-FD close/reuse,
 SCM_RIGHTS retention without any task owning an FD slot, receive/rearm, final
 close, and discard of unread ancillary references. Level, edge and one-shot
-registrations must keep their event identity and lifetime. It does not add
-packages to the default image.
+registrations must keep their event identity and lifetime. It also switches
+a level watch to edge mode, sends twice without draining through a duplicate
+(IN and RDNORM), and switches an IN watch to WRNORM on a full stream before
+the peer drains it. It does not add packages to the default image.
 
 Build and import into a disposable guest:
 

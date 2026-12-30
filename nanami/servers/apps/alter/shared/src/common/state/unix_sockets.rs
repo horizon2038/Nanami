@@ -96,6 +96,9 @@ pub struct Socket {
     pub reset_pending: bool,
     // Shared by duplicated descriptors and retries of parked I/O.
     pub reported_disconnects: u8,
+    // A sticky union over successful EPOLLET registrations on this
+    // description, shared by dup, fork and SCM_RIGHTS recipients.
+    pub edge_interests: u16,
     pub receive_limit: usize,
     pub send_limit: usize,
     pub marked: bool,
@@ -136,6 +139,7 @@ impl Socket {
             write_closed: false,
             reset_pending: false,
             reported_disconnects: 0,
+            edge_interests: 0,
             receive_limit: QUEUE_BYTES,
             send_limit: QUEUE_BYTES,
             marked: false,

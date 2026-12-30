@@ -1284,12 +1284,37 @@ fn quiet_stream_edges_publish_read_half_close_for_shutdown_and_last_peer_close()
 }
 
 #[test]
+fn level_stream_traffic_does_not_walk_epoll_edge_lists() {
+    use poll_objects::{Epoll, Object, Watch};
+    let mut r = Runtime::new();
+    let [a, b] = pair(&mut r, 1 | LINUX_SOCK_NONBLOCK);
+    let file = r.linux_file(10, b as Word).unwrap();
+    r.poll_objects.insert(Object::Epoll(Epoll {
+        watches: vec![Watch {
+            fd: b as Word, file, terminal: 0, events: LINUX_POLLIN as u32,
+            data: 9, armed: true, pending: 0,
+        }],
+        cursor: 0,
+        source_mask: core::cell::Cell::new(None),
+    })).unwrap();
+    r.readiness_changes = 0;
+    assert_eq!(send(&mut r, a, b"ab"), EmulationAction::Return(2));
+    assert_ne!(r.readiness_changes & READY_UNIX_READ, 0);
+    assert_ne!(unix::readiness(&r, file.resource).unwrap() & LINUX_POLLIN, 0);
+    let mut data = [0; 2];
+    assert_eq!(receive(&mut r, b, &mut data), EmulationAction::Return(2));
+    assert_eq!(&data, b"ab");
+    assert_eq!(r.poll_objects.edge_watch_visits, 0);
+}
+
+#[test]
 fn stream_edges_skip_unrelated_watch_lists_but_preserve_collisions_and_close() {
     use poll_objects::{Epoll, EpollSources, Object, Watch, EPOLL_EDGE};
     let mut r = Runtime::new();
     let [a, b] = pair(&mut r, 1 | LINUX_SOCK_NONBLOCK);
     let file = r.linux_file(10, b as Word).unwrap();
     let other = r.linux_file(10, a as Word).unwrap().resource;
+    unix::note_edge_interest(&mut r, file.resource, LINUX_POLLRDNORM as u16);
     let mut interests = UnixWakeTargets::EMPTY;
     interests.note_read(file.resource);
     let id = r.poll_objects.insert(Object::Epoll(Epoll {
@@ -1314,8 +1339,11 @@ fn stream_edges_skip_unrelated_watch_lists_but_preserve_collisions_and_close() {
     assert_eq!(epoll.watches[0].pending, LINUX_POLLRDNORM as u32);
 
     epoll.watches[0].pending = 0;
-    epoll.watches[0].events = EPOLL_EDGE | LINUX_POLLWRNORM as u32;
     epoll.source_mask.set(None);
+    assert!(!unix::notify_edge(&mut r, file.resource, LINUX_POLLOUT));
+    assert_eq!(r.poll_objects.edge_watch_visits, 2);
+    unix::note_edge_interest(&mut r, file.resource, LINUX_POLLWRNORM as u16);
+    r.poll_objects.epoll_mut(id).unwrap().watches[0].events = EPOLL_EDGE | LINUX_POLLWRNORM as u32;
     assert!(unix::notify_edge(&mut r, file.resource, LINUX_POLLOUT));
     let epoll = r.poll_objects.epoll_mut(id).unwrap();
     assert_eq!(epoll.watches[0].pending, LINUX_POLLWRNORM as u32);
@@ -1351,6 +1379,7 @@ fn stream_edges_notify_new_appended_payload_but_not_partial_reads_and_signal_pee
         }))
         .unwrap();
     assert!(unix::supports_edge(&r, file));
+    unix::note_edge_interest(&mut r, file.resource, LINUX_POLLIN as u16);
     assert_eq!(send(&mut r, a, b"abc"), EmulationAction::Return(3));
     assert_eq!(r.poll_objects.epoll_mut(id).unwrap().watches[0].pending, 1);
     r.poll_objects.epoll_mut(id).unwrap().watches[0].pending = 0;

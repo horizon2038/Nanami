@@ -413,6 +413,84 @@ fn pending_frame_run_checks_every_boundary_before_recording_a_partial_word() {
 }
 
 #[test]
+fn dma_frame_walk_matches_current_rights_and_identity_for_every_subrange() {
+    use vm_space::DevicePage;
+    const START: usize = 0x23f000;
+    const PAGES: usize = 131;
+    let frame = |i: usize| 0x50000 + (i ^ 63);
+    let addr = |i: usize| START + 4096 * i;
+    for fault in 0..8 {
+        let mut vm = VmSpace::new();
+        for i in 0..PAGES {
+            let va = addr(i);
+            vm.prepare_frame_word(va, PAGES - i);
+            if i == 64 {
+                if fault == 1 { continue; }
+                if fault == 2 {
+                    vm.record_device_page(va, DevicePage {
+                        frame: frame(i), canonical: 99, cache: 0, maximum: 3, view: false,
+                    }).unwrap();
+                }
+            }
+            let substituted = i == 64 && fault == 3;
+            vm.record_frame(va, if substituted { frame(PAGES) } else { frame(i) }).unwrap();
+            vm.set_permissions(va, if i % 2 == 0 { 3 } else { 7 });
+            if i == 64 {
+                match fault {
+                    4 => vm.mark_mapping_deferred(va),
+                    5 => vm.mark_mapping_uncertain(va),
+                    6 => vm.set_permissions(va, 5),
+                    7 => vm.set_permissions(va, 2),
+                    _ => {}
+                }
+            }
+        }
+        // Irrelevant unaligned keys must not hide a hole or affect a grant.
+        vm.record_frame(addr(1) + 1, 9).unwrap();
+        vm.set_permissions(addr(1) + 1, 0);
+        vm.mark_mapping_uncertain(addr(1) + 1);
+        for lo in 0..PAGES {
+            for hi in lo + 1..=PAGES {
+                assert_eq!(
+                    vm.writable_ram_frames_match(addr(lo), addr(hi), |i| frame(lo + i)),
+                    fault == 0 || !(lo..hi).contains(&64),
+                    "fault={fault} pages={lo}..{hi}"
+                );
+            }
+        }
+        for (lo, hi) in [(0, 0), (4096, 0), (1, 4096), (0, 4095)] {
+            assert!(!vm.writable_ram_frames_match(START + lo, START + hi, |_| unreachable!()));
+        }
+    }
+}
+
+#[test]
+fn webkit_dma_frame_walk_allocates_nothing_and_rechecks_changed_pages() {
+    let mut vm = VmSpace::new();
+    let pages = 10_460;
+    let base = 0x800000;
+    let end = base + pages * 4096;
+    for i in 0..pages {
+        let va = base + i * 4096;
+        if i % 64 == 0 { vm.prepare_frame_word(va, pages - i); }
+        vm.record_frame(va, i + 1).unwrap();
+    }
+    let valid = |vm: &VmSpace| vm.writable_ram_frames_match(base, end, |i| i + 1);
+    COUNTS.with(|counts| counts.set(Allocations::default()));
+    TRACK.with(|track| track.set(true));
+    let ok = valid(&vm);
+    TRACK.with(|track| track.set(false));
+    assert!(ok);
+    assert_eq!(COUNTS.with(Cell::get).calls, 0);
+    for va in [base, base + 63 * 4096, end - 4096] {
+        vm.set_permissions(va, 1);
+        assert!(!valid(&vm));
+        vm.set_permissions(va, 3);
+        assert!(valid(&vm));
+    }
+}
+
+#[test]
 fn aligned_frame_walk_stops_at_a_hole_and_ignores_unaligned_records() {
     let mut vm = VmSpace::new();
     let base = 0x240000;

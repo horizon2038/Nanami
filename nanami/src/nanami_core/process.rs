@@ -1371,13 +1371,18 @@ impl ProcessManager {
     /// A renderer's private DMA grant was a single extent at allocation.
     /// Convert its ledger once, while uniquely held, so partial guest VMAs
     /// and the original frame caps all retain the same physical pages.
+    /// Return the first newly installed page for this request only.
     pub fn split_dma_references(&mut self, pid: usize, allocation: ProcessPhysicalAllocation)
-        -> Result<(), CapabilityError> {
+        -> Result<ProcessPhysicalAllocation, CapabilityError> {
         if !allocation.owns_frame_cap || self.memory_owner_pid(pid) != pid {
             return Err(CapabilityError::PermissionDenied);
         }
         self.physical_allocations.split_unique_extent(pid, allocation)
-            .map_err(|_| CapabilityError::IllegalOperation)
+            .map_err(|_| CapabilityError::IllegalOperation)?;
+        // The split checked sole ownership and all page reference keys,
+        // then installed consecutive VAs, slots and physical pages without
+        // yielding. Subsequent loans must validate the live records again.
+        Ok(ProcessPhysicalAllocation { page_count: 1, ..allocation })
     }
 
     /// Commit a copied private page without another search or refcount gap.

@@ -1254,12 +1254,43 @@ impl VmSpace {
     pub fn visit_aligned_frame_run(
         &self, start: usize, end: usize, mut visit: impl FnMut(CapabilityDescriptor),
     ) -> bool {
+        self.check_aligned_frames(start, end, |_, frame| {
+            visit(frame);
+            true
+        })
+    }
+
+    /// Recheck every Frame identity and the current rights before lending
+    /// a DMA grant. A filled word alone proves neither ownership nor access.
+    pub(crate) fn writable_ram_frames_match(
+        &self, start: usize, end: usize, mut expected: impl FnMut(usize) -> CapabilityDescriptor,
+    ) -> bool {
+        if start >= end || (start | end) & 4095 != 0 { return false; }
+        // A few point queries cost less than setting up the ordered walks.
+        // permissions() returns zero for uncertain mappings.
+        if end - start <= 4 * 4096 {
+            return (start..end).step_by(4096).enumerate().all(|(i, va)| {
+                self.find_frame(va) == Some(expected(i))
+                    && self.permissions(va) & 3 == 3
+                    && !self.mapping_deferred(va)
+                    && self.device_page(va).is_none()
+            });
+        }
+        self.user_range_allowed(start, end, 1)
+            && self.user_range_allowed(start, end, 2)
+            && !self.has_deferred_mappings(start, end)
+            && !self.has_device_pages(start, end)
+            && self.check_aligned_frames(start, end, |va, frame| frame == expected((va - start) >> 12))
+    }
+
+    fn check_aligned_frames(
+        &self, start: usize, end: usize, mut accept: impl FnMut(usize, CapabilityDescriptor) -> bool,
+    ) -> bool {
         if start >= end || (start | end) & 4095 != 0 { return false; }
         let mut next = start;
         self.frame_by_va.try_visit_range(start, end, |va, frame| {
             if va & 4095 != 0 { return Ok(()); }
-            if va != next { return Err(()); }
-            visit(frame);
+            if va != next || !accept(va, frame) { return Err(()); }
             next += 4096;
             Ok(())
         }).is_ok() && next == end

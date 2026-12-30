@@ -117,21 +117,13 @@ impl Alpha {
                 .processes
                 .vm_space(owner)
                 .ok_or(CapabilityError::InvalidArgument)?;
-            for i in 0..pages {
-                let va = source + i * PAGE_SIZE;
-                let frame = process_frame_descriptor(caller.root_node, allocation.start_slot + i);
-                if vm.find_frame(va) != Some(frame)
-                    || vm.permissions(va) & 3 != 3
-                    || vm.mapping_is_uncertain(va)
-                    || vm.mapping_deferred(va)
-                    || vm.device_page(va).is_some()
-                {
-                    return Err(CapabilityError::PermissionDenied);
-                }
+            if !vm.writable_ram_frames_match(source, source + bytes, |i| {
+                process_frame_descriptor(caller.root_node, allocation.start_slot + i)
+            }) {
+                return Err(CapabilityError::PermissionDenied);
             }
             if supervised && allocation.page_count > 1 {
-                self.processes.split_dma_references(owner, allocation)?;
-                allocation = self.owned_dma_run(owner, source, pages, true)?;
+                allocation = self.processes.split_dma_references(owner, allocation)?;
             }
             if peer == 0 {
                 // The render allocator can now split this idle grant.

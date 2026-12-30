@@ -132,20 +132,11 @@ impl Alpha {
             .register_physical_allocation(pid, base_va, start_slot, base_page, page_count)?;
 
         self.ensure_process_frame_chunks(pid, root_node, start_slot, page_count)?;
-        let mut i = 0usize;
-        while i < page_count {
-            let frame_index = base_page + i;
-            self.memory.copy_alpha_frame_to_process_node(
-                frame_index,
-                process_frame_chunk_descriptor(
-                    root_node,
-                    (start_slot + i) / PROCESS_FRAME_CHUNK_PAGES,
-                ),
-                PROCESS_FRAME_NODE_RADIX,
-                (start_slot + i) % PROCESS_FRAME_CHUNK_PAGES,
-            )?;
-            i += 1;
-        }
+        self.memory.visit_dma_frames(base_page, page_count, |i, frame| {
+            let slot = start_slot + i;
+            let node = process_frame_chunk_descriptor(root_node, slot / PROCESS_FRAME_CHUNK_PAGES);
+            arch::node::copy(node, slot % PROCESS_FRAME_CHUNK_PAGES, frame)
+        })?;
 
         self.map_copied_frames(pid, root_node, address_space, base_va, start_slot, page_count,
             nun::capability_call::address_space::Attribute::ALL)?;

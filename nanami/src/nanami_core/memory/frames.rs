@@ -312,6 +312,38 @@ impl MemoryManager {
         (max_bits < PHYSICAL_CHUNK_RADIX).then_some(AllocationFrameHint { first, end, max_bits })
     }
 
+    /// Walk an owned, contiguous DMA allocation in source capability order.
+    /// Each node may have a different radix. Resolve it once, and stop at
+    /// the first failed conversion or copy before touching the next node.
+    pub(crate) fn visit_dma_frames(
+        &mut self, first: usize, pages: usize,
+        mut copy: impl FnMut(usize, CapabilityDescriptor) -> Result<(), CapabilityError>,
+    ) -> Result<(), CapabilityError> {
+        let address = first.checked_mul(PAGE_SIZE).ok_or(CapabilityError::InvalidArgument)?;
+        let bytes = pages.checked_mul(PAGE_SIZE).ok_or(CapabilityError::InvalidArgument)?;
+        address.checked_add(bytes).ok_or(CapabilityError::InvalidArgument)?;
+        if pages == 0 || self.bootstrap_large_heap.is_some_and(|heap| heap.overlaps(address, bytes)) {
+            return Err(CapabilityError::InvalidArgument);
+        }
+        let hint = self.allocation_frame_hint(first, pages);
+        let mut offset = 0;
+        while offset < pages {
+            let page = first + offset;
+            self.ensure_alpha_frame_for_allocation(page, hint)?;
+            let range = self.frame_range(page)
+                .filter(|r| r.ready && !r.failed && !r.quarantined && !r.device)
+                .ok_or(CapabilityError::InvalidArgument)?;
+            let node = range.node.ok_or(CapabilityError::InvalidArgument)?;
+            let slot = page - range.base_page;
+            let count = (range.page_count - slot).min(pages - offset);
+            for i in 0..count {
+                copy(offset + i, make_child_slot_descriptor(node, range.radix, slot + i))?;
+            }
+            offset += count;
+        }
+        Ok(())
+    }
+
     /// Prepare the permanent 4K Frames for an already reserved allocation.
     /// Conversion and quarantine still run at the first page of each new
     /// range. A Ready range needs no more work before its end.

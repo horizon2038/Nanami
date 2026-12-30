@@ -3042,6 +3042,65 @@ fn dma_loan_rejects_partial_immutable_unknown_and_sealed_mappings() {
 }
 
 #[test]
+fn render_dma_checks_interior_frames_before_splitting_and_on_each_new_loan() {
+    for split in [false, true] {
+        let mut a = alpha();
+        let grant = staging_extent(&mut a, 129);
+        let prepare = OsRequestEvent { arg0: 0, ..grant };
+        if split {
+            assert_eq!(a.handle_render_lease(prepare), Ok((0, grant.arg2)));
+        }
+        let va = grant.arg1 + 64 * PAGE_SIZE;
+        let vm = a.processes.vm_space_mut(1).unwrap();
+        let original = vm.forget_frame(va).unwrap();
+        vm.record_frame(va, original + 1).unwrap();
+        assert_eq!(a.handle_render_lease(prepare), Err(CapabilityError::PermissionDenied));
+        assert_eq!(a.handle_render_lease(grant), Err(CapabilityError::PermissionDenied));
+        let vm = a.processes.vm_space_mut(1).unwrap();
+        vm.record_frame(va, original).unwrap();
+        vm.set_permissions(va, 3);
+        vm.mark_mapping_deferred(va);
+        assert_eq!(a.handle_render_lease(grant), Err(CapabilityError::PermissionDenied));
+        let vm = a.processes.vm_space_mut(1).unwrap();
+        vm.complete_deferred_mapping(va);
+        assert_eq!(a.handle_render_lease(prepare), Ok((0, grant.arg2)));
+    }
+}
+
+#[test]
+fn splitting_a_render_grant_does_not_look_up_each_just_created_reference() {
+    for pages in [469, 2025, 10_460] {
+        let mut a = alpha();
+        let e = a.processes.find_entry_by_pid(1).unwrap();
+        a.processes.install_process(1, e.reaper_pid, e.root_slot, e.root_node, e.pcb,
+            e.address_space, e.os_port, e.os_port_identifier, e.affinity,
+            e.next_frame_slot, e.user_heap_next_va, 0x4000000).unwrap();
+        a.processes.ensure_vm_space_for_pid(1).unwrap();
+        let grant = staging_extent(&mut a, pages);
+        let prepare = OsRequestEvent { arg0: 0, ..grant };
+        let original = a.processes.find_active_physical_allocation_reference(1, grant.arg1, pages)
+            .unwrap();
+        a.processes.take_physical_page_point_visits();
+        assert_eq!(a.handle_render_lease(prepare), Ok((0, grant.arg2)));
+        let visits = a.processes.take_physical_page_point_visits();
+        assert!(visits <= 4, "{visits} ledger probes for a split of {pages} pages");
+        assert!(a.processes.find_active_physical_allocation_reference(1, grant.arg1, pages).is_none());
+        for i in 0..pages {
+            let va = grant.arg1 + i * PAGE_SIZE;
+            let page = a.processes.find_active_physical_allocation_reference(1, va, 1).unwrap();
+            assert!(page.owns_frame_cap);
+            assert_eq!((page.base_va, page.base_page, page.start_slot, page.page_count),
+                (va, original.base_page + i, original.start_slot + i, 1));
+            assert_eq!(a.processes.physical_reference_count(page), 1);
+        }
+        assert_eq!(a.handle_render_lease(prepare), Ok((0, grant.arg2)));
+        let va = grant.arg1 + (pages / 2) * PAGE_SIZE;
+        a.processes.release_physical_allocation_reference(1, va, 1).unwrap();
+        assert_eq!(a.handle_render_lease(prepare), Err(CapabilityError::PermissionDenied));
+    }
+}
+
+#[test]
 fn render_dma_partition_requires_unique_ownership_and_keeps_neighbours_independent() {
     let mut a = alpha();
     let grant = staging_extent(&mut a, 8);

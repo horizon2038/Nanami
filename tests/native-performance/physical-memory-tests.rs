@@ -2039,6 +2039,98 @@ fn fragmented_untyped_ram(bits: usize) -> MemoryManager {
 }
 
 #[test]
+fn webkit_dma_uses_one_contiguous_grant_across_distinct_frame_nodes() {
+    const PAGE: usize = 4096;
+    const PAGES: usize = 10_460;
+    let (mut memory, _) = boot(30, true);
+    let start = 0x200000000 + 3 * PAGE;
+    memory.allocate_physical_at(0x200000000, 64 << 20, false).unwrap();
+    // Keep only small blocks for metadata and a single non-buddy run for DMA.
+    while memory.allocate_physical_any(8 << 20).is_ok() {}
+    memory.free_physical(start, PAGES * PAGE).unwrap();
+    let free = memory.physical_memory_info().unwrap().free_pages;
+    assert!(memory.allocate_physical_any(PAGES * PAGE).is_err());
+    assert!(memory.allocate_page_aligned_dma((PAGES + 1) * PAGE).is_err());
+    assert_eq!(memory.physical_memory_info().unwrap().free_pages, free);
+
+    let base = memory.allocate_page_aligned_dma(PAGES * PAGE).unwrap();
+    assert_eq!(base * PAGE, start);
+    assert_eq!(memory.physical_memory_info().unwrap().free_pages, free - PAGES);
+    let mut seen = std::collections::BTreeSet::new();
+    memory.visit_dma_frames(base, PAGES, |offset, frame| {
+        assert_eq!(offset, seen.len());
+        assert!(seen.insert(frame));
+        Ok(())
+    }).unwrap();
+    assert_eq!(seen.len(), PAGES);
+    FAKE.with_borrow(|fake| {
+        for i in 0..PAGES {
+            let address = start + i * PAGE;
+            let (&node, &(first, _)) = fake.frames.iter().find(|(_, (a, n))| {
+                address >= *a && address - *a < *n * PAGE
+            }).unwrap();
+            let frame = make_child_slot_descriptor(node, fake.caps[&node].radix, (address - first) / PAGE);
+            assert_eq!(memory.physical_frame_descriptor_from_index(base + i), Some(frame));
+        }
+    });
+    memory.free_physical(start, PAGES * PAGE).unwrap();
+    assert_eq!(memory.allocate_page_aligned_dma(PAGES * PAGE).unwrap(), base);
+}
+
+#[test]
+fn dma_frame_runs_bound_cold_conversion_and_keep_exact_capability_identities() {
+    for pages in [469, 512, 775, 1024, 2025, 10_460] {
+        let (mut memory, _) = boot(30, true);
+        let first = 0x200000000usize >> 12;
+        memory.allocate_physical_at(first * 4096, pages * 4096, false).unwrap();
+        let created = || FAKE.with_borrow(|fake| fake.frames.values().map(|(_, n)| n).sum::<usize>());
+        let before = created();
+        let mut copied = Vec::new();
+        memory.visit_dma_frames(first, pages, |i, frame| {
+            assert_eq!(i, copied.len());
+            copied.push(frame);
+            Ok(())
+        }).unwrap();
+        if pages <= 2048 {
+            assert_eq!(created() - before, pages.next_power_of_two());
+        }
+        assert_eq!(copied.len(), pages);
+        for (i, frame) in copied.iter().enumerate() {
+            assert_eq!(Some(*frame), memory.physical_frame_descriptor_from_index(first + i));
+        }
+        let probes = memory.frame_range_probe_count();
+        let calls = FAKE.with_borrow(|fake| fake.calls);
+        memory.visit_dma_frames(first + 1, pages - 2, |i, frame| {
+            assert_eq!(frame, copied[i + 1]);
+            Ok(())
+        }).unwrap();
+        assert_eq!(FAKE.with_borrow(|fake| fake.calls), calls);
+        let visits = memory.frame_range_probe_count() - probes;
+        assert!(visits <= 2 * pages.div_ceil(2048), "{visits} source probes for {pages} pages");
+    }
+}
+
+#[test]
+fn dma_frame_runs_stop_before_the_next_conversion_if_a_copy_fails() {
+    let (mut memory, _) = boot(30, true);
+    let first = 0x200000000usize >> 12;
+    memory.allocate_physical_at(first * 4096, 4096 * 4096, false).unwrap();
+    let mut seen = 0;
+    let result = memory.visit_dma_frames(first, 4096, |i, _| {
+        assert_eq!(i, seen);
+        if i == 2047 { return Err(CapabilityError::IllegalOperation); }
+        seen += 1;
+        Ok(())
+    });
+    assert_eq!(result, Err(CapabilityError::IllegalOperation));
+    assert_eq!(seen, 2047);
+    assert!(memory.physical_frame_descriptor_from_index(first + 2048).is_none());
+    for (base, pages) in [(first, 0), (usize::MAX, 1), (first, usize::MAX), (usize::MAX >> 12, 1)] {
+        assert!(memory.visit_dma_frames(base, pages, |_, _| unreachable!()).is_err());
+    }
+}
+
+#[test]
 fn device_mapping_can_refill_metadata_from_fragmented_untyped_ram() {
     for bits in [21, 22] {
         let mut memory = fragmented_untyped_ram(bits);

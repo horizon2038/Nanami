@@ -333,6 +333,10 @@ nanami-youtube-check --replays 3
   `nonDroppedFps` は `total` から `dropped` を引き、再生要求から終了までの
   秒数で割った値で、開始時の待ち時間も含む。`callbackGapsOver50Ms` は
   連続する映像コールバックの間隔が 50 ms を超えた回数。
+- `submissions.fps` は最初と最後に観測した [映像の合成要求](https://wicg.github.io/video-rvfc/#dom-videoframecallbackmetadata-presentedframes)
+  の間で求めた毎秒の要求数。`unobserved` はコールバックを受け取れなかった
+  途中の要求数。`gapsOver50Ms` は連続した要求を両方観測できた場合に限り、
+  50 ms を超えた間隔を数える。実際に画面に出た枚数は別途確認する。
 - 起動ごとに結果が大きく変わる場合は `clocksource` も比較する。
   `tsc`、`hpet`、`timer-server` で時刻の取得経路が変わる。
 

@@ -2203,6 +2203,14 @@ the check announces a single restart. Timed replays never retry.
   the longest gap between subsequent timestamps. `maxCallbackGapMs`
   includes the initial gap as well. `callbackGapsOver50Ms` counts
   intervals over 50 ms between successive callbacks, excluding startup.
+* `submissions` covers only the first through the last observed
+  [frame submitted for composition](https://wicg.github.io/video-rvfc/#dom-videoframecallbackmetadata-presentedframes).
+  `frames` includes both endpoints. `fps` divides the number of intervals
+  by the difference between the two submission timestamps in seconds.
+  `unobserved` counts intermediate submissions without a callback.
+  `gapsOver50Ms` counts known gaps over 50 ms between consecutive
+  submissions. A skipped callback leaves those intervals unknown.
+  Missing or inconsistent metadata can make `submissions` null.
 * The warmup waits for a visible 1920×1080 video box and can re-enter
   fullscreen if the player exits it. A layout change during a measured
   replay fails that run. Compare the video dimensions and the displayed

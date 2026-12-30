@@ -31,12 +31,13 @@ class YouTube(unittest.TestCase):
         scripts += "const replay = () => {\n" + youtube.PLAYER + youtube.REPLAY + "}\n"
         scenario = """
 const assert = require('node:assert/strict');
-let clock = 0, clicks = 0, starts = 0, frame;
+let clock = 0, clicks = 0, starts = 0, frame, end;
 const performance = {now: () => clock};
 const video = {paused:true, readyState:4, videoWidth:1920, videoHeight:1080,
     clientWidth:1348, clientHeight:758, playbackRate:1, ended:false,
     requestVideoFrameCallback(cb) { frame = cb; },
-    getVideoPlaybackQuality: () => ({}), addEventListener() {}};
+    getVideoPlaybackQuality: () => ({}),
+    addEventListener(name, handler) { if (name === 'ended') end = handler; }};
 const player = {getVideoData: () => ({video_id:VIDEO}), classList:{contains: () => false},
     playVideo() { starts++; },
     querySelector(sel) {
@@ -129,10 +130,10 @@ assert.equal(clicks, 4);
 document.fullscreenElement = player;
 assert.equal(prepare(), 'ready');
 const result = replay();
-frame(clock + 105);
-frame(clock + 122);
-frame(clock + 172);
-frame(clock + 223);
+frame(clock + 105, {presentedFrames:107, presentationTime:clock + 93});
+frame(clock + 122, {presentedFrames:108, presentationTime:clock + 110});
+frame(clock + 172, {presentedFrames:111, presentationTime:clock + 166});
+frame(clock + 223, {presentedFrames:112, presentationTime:clock + 218});
 video.clientWidth = 1919;
 frame(clock + 350);
 result.then(report => {
@@ -141,7 +142,27 @@ result.then(report => {
     assert.equal(report.maxBetweenCallbacksMs, 51);
     assert.equal(report.callbackGapsOver50Ms, 1);
     assert.equal(report.maxCallbackGapMs, 105);
+    assert.deepEqual(report.submissions, {frames:6, fps:40, unobserved:2, gapsOver50Ms:1});
 });
+video.clientWidth = 1920;
+const complete = replay();
+frame(clock + 100, {presentedFrames:120, presentationTime:clock + 80});
+frame(clock + 180, {presentedFrames:124, presentationTime:clock + 150});
+frame(clock + 199, {presentedFrames:125, presentationTime:clock + 165});
+end();
+complete.then(report => {
+    assert.equal(report.error, null);
+    assert.equal(report.callbackGapsOver50Ms, 1);
+    assert.deepEqual(report.submissions, {frames:6, fps:58.82, unobserved:3, gapsOver50Ms:0});
+});
+for (const sample of [undefined, {presentedFrames:10, presentationTime:1},
+                      {presentedFrames:11, presentationTime:0}]) {
+    const broken = replay();
+    frame(clock + 1, {presentedFrames:10, presentationTime:1});
+    frame(clock + 2, sample);
+    end();
+    broken.then(report => assert.equal(report.submissions, null));
+}
 """
         subprocess.run(["node", "--unhandled-rejections=strict", "-e",
                         "const VIDEO = " + json.dumps(youtube.VIDEO) + ";\n" + scripts + scenario],

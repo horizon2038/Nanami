@@ -219,6 +219,17 @@ return new Promise(resolve => {
     const start = performance.now();
     let frames = 0, previous = start, waits = 0;
     let first = 0, between = 0, gapsOver50 = 0;
+    let initial, last, submissionGaps = 0, validSamples = true;
+    function submissions() {
+        if (!validSamples || frames < 2) return null;
+        const delta = last.presentedFrames - initial.presentedFrames;
+        const elapsed = last.presentationTime - initial.presentationTime;
+        if (elapsed <= 0) return null;
+        // The two endpoints span delta intervals. Count both endpoints
+        // when comparing the browser's counter with observed callbacks.
+        return {frames:delta + 1, fps:Math.round(delta * 100000 / elapsed) / 100,
+                unobserved:delta + 1 - frames, gapsOver50Ms:submissionGaps};
+    }
     function finish(error) {
         listeners.abort();
         const after = v.getVideoPlaybackQuality();
@@ -227,9 +238,9 @@ return new Promise(resolve => {
             dropped:after.droppedVideoFrames-before.droppedVideoFrames,
             callbacks:frames, maxCallbackGapMs:Math.round(Math.max(first, between)), waits,
             firstCallbackMs:Math.round(first), maxBetweenCallbacksMs:Math.round(between),
-            callbackGapsOver50Ms:gapsOver50});
+            callbackGapsOver50Ms:gapsOver50, submissions:submissions()});
     }
-    function frame(now) {
+    function frame(now, sample) {
         if (listeners.signal.aborted) return;
         if (!valid()) return finish('playback conditions changed, ' + layout());
         if (frames === 0) first = Math.max(0, now - start);
@@ -238,6 +249,18 @@ return new Promise(resolve => {
             between = Math.max(between, gap);
             if (gap > 50) gapsOver50++;
         }
+        if (!Number.isInteger(sample?.presentedFrames) || !Number.isFinite(sample.presentationTime)) {
+            validSamples = false;
+        } else if (frames === 0) {
+            initial = sample;
+        } else if (validSamples) {
+            const count = sample.presentedFrames - last.presentedFrames;
+            const elapsed = sample.presentationTime - last.presentationTime;
+            if (count <= 0 || elapsed < 0) validSamples = false;
+            // A skipped callback leaves the intermediate timings unknown.
+            if (count === 1 && elapsed > 50) submissionGaps++;
+        }
+        last = sample;
         previous = now;
         frames++;
         v.requestVideoFrameCallback(frame);

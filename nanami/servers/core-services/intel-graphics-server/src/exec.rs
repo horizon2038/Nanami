@@ -102,6 +102,13 @@ pub trait Engine {
 pub struct Mapping(Rc<GpuBuffer>, Rc<()>);
 
 impl Mapping {
+    // Keep the pin and the exact BO extent together for the whole loan.
+    pub(super) fn dma_ranges(
+        &self, local: Word, bytes: Word,
+    ) -> Result<impl ExactSizeIterator<Item = (Word, Word)> + '_, RequestError> {
+        self.0.dma_ranges(local, bytes)
+    }
+
     #[cfg(test)]
     pub fn local(&self) -> Word {
         self.0.local()

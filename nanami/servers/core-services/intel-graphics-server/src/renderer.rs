@@ -13,45 +13,9 @@ use nanami_runtime::{self as rt, RequestError, Word};
 mod render;
 
 
-#[derive(Default)]
-struct Loan {
-    peer: Word,
-    remote: Word,
-    supervised: bool,
-}
-
-impl Loan {
-    fn request(&self, local: Word, bytes: Word, revoke: Word) -> Result<Word, RequestError> {
-        if self.supervised {
-            rt::request_render_dma_lease(self.peer, local, bytes, revoke)
-        } else {
-            rt::request_dma_lease(self.peer, local, bytes, revoke)
-        }
-    }
-    fn lend(&mut self, peer: Word, local: Word, bytes: Word) -> Result<Word, RequestError> {
-        if self.peer != 0 {
-            return Err(RequestError::Protocol);
-        }
-        self.peer = peer;
-        self.remote = self.request(local, bytes, 0)?;
-        Ok(self.remote)
-    }
-
-    fn revoke(&mut self, local: Word, bytes: Word) -> Result<(), RequestError> {
-        if self.peer != 0 {
-            if self.remote == 0 {
-                // A missing acknowledgement can leave an unknown peer VA.
-                rt::confirm_dma_exclusive(local, bytes)?;
-            } else if let Err(error) = self.request(local, bytes, self.remote) {
-                // A peer can already have dropped the alias and reused the VA.
-                // Only a positive uniqueness check allows us to forget it.
-                rt::confirm_dma_exclusive(local, bytes).map_err(|_| error)?;
-            }
-            *self = Self::default();
-        }
-        Ok(())
-    }
-}
+#[path = "renderer/loan.rs"]
+mod loan;
+use loan::Loan;
 
 type Release = Cell<Option<(Word, Word)>>;
 
@@ -216,7 +180,7 @@ impl<E: Engine> Driver for Device<'_, E> {
         {
             return Err(RequestError::Unsupported);
         }
-        let ring = c.stream.lend(owner, c.local, STREAM)?;
+        let ring = c.stream.lend(owner, c.local, STREAM, false)?;
         Ok(Stream {
             resource: id,
             ring,
@@ -256,7 +220,7 @@ impl<E: Engine> Driver for Device<'_, E> {
             return Err(RequestError::InvalidArgument);
         }
         export.pin = Some(c.producer.pin(self.vm, export.local, bytes)?);
-        rt::confirm_dma_exclusive(export.local, bytes)
+        loan::confirm(export.pin.as_ref(), export.local, bytes)
     }
 
     fn lend<'a>(
@@ -275,7 +239,7 @@ impl<E: Engine> Driver for Device<'_, E> {
             Role::Owner => &mut e.owner,
             Role::Consumer => &mut e.consumer,
         };
-        loan.lend(peer, e.local, bytes).map(Pages::Linear)
+        loan.lend_buffer(peer, e.local, bytes, e.pin.as_ref(), false)
     }
 
     fn revoke(&mut self, c: &mut Context, role: Role) -> Result<(), RequestError> {
@@ -284,10 +248,10 @@ impl<E: Engine> Driver for Device<'_, E> {
                 Role::Owner => &mut e.owner,
                 Role::Consumer => &mut e.consumer,
             };
-            loan.revoke(e.local, e.bytes)?;
+            loan.revoke()?;
         }
         if role == Role::Owner {
-            c.stream.revoke(c.local, STREAM)?;
+            c.stream.revoke()?;
         }
         Ok(())
     }
@@ -295,7 +259,7 @@ impl<E: Engine> Driver for Device<'_, E> {
     fn close(&mut self, c: &mut Context) -> Result<(), RequestError> {
         if let Some(e) = &c.export {
             if e.pin.is_some() {
-                rt::confirm_dma_exclusive(e.local, e.bytes)?;
+                loan::confirm(e.pin.as_ref(), e.local, e.bytes)?;
             }
         }
         if !c.renderer.is_null() {

@@ -6,6 +6,8 @@ use super::*;
 mod live;
 #[path = "resident.rs"]
 mod resident;
+#[path = "dma-loan.rs"]
+mod dma_loan_tests;
 use crate::exec::*;
 use crate::softpin::{ADDRESS_48, PINNED};
 
@@ -680,29 +682,91 @@ fn adjacent_grants_satisfy_a_larger_buffer_only_after_retirement() {
 fn adjacent_grants_cover_the_webkit_request_after_six_full_hd_buffers() {
     const FRAME: usize = 1920 * 1080 * 4 / PAGE;
     const REQUEST_BYTES: usize = 42_840_132_usize.next_multiple_of(PAGE);
-    let hw = reset();
-    let mut storage = vec![0; (6 * FRAME + 1) * PAGE];
-    let mut ctx = limited(7, 6 * FRAME * PAGE, |_, _| unreachable!());
-    let base = adjacent_grants(&hw, &mut ctx, &mut storage, &[FRAME; 6], 0, 0);
-    for handle in 1..=6 {
-        let view = ctx.map(handle).unwrap();
-        ctx.write(&view, 0, PAGE, |p| p.fill(handle as u8)).unwrap();
-        ctx.close(handle).unwrap();
+    for physical_gap in [0, 17 * PAGE] {
+        let hw = reset();
+        let mut storage = vec![0; (6 * FRAME + 1) * PAGE];
+        let mut ctx = limited(7, 6 * FRAME * PAGE, |_, _| unreachable!());
+        let base = adjacent_grants(&hw, &mut ctx, &mut storage, &[FRAME; 6], 0, physical_gap);
+        for handle in 1..=6 {
+            let view = ctx.map(handle).unwrap();
+            ctx.write(&view, 0, PAGE, |p| p.fill(handle as u8)).unwrap();
+            ctx.close(handle).unwrap();
+        }
+        assert_eq!(ctx.idle_pages(), (6 * FRAME, FRAME));
+        ctx.allocate(7, REQUEST_BYTES).unwrap();
+        let image = ctx.map(7).unwrap();
+        assert_eq!(image.local(), base);
+        assert!(ctx.read(&image, 0, REQUEST_BYTES, |p| p.iter().all(|&v| v == 0)).unwrap());
+        // Only the first 335 pages of the sixth buffer are part of the loan.
+        let ranges = image.dma_ranges(base, REQUEST_BYTES).unwrap().collect::<Vec<_>>();
+        if physical_gap == 0 {
+            assert_eq!(ranges, [(base, REQUEST_BYTES)]);
+        } else {
+            assert_eq!(ranges.len(), 6);
+            for (i, &(va, bytes)) in ranges.iter().enumerate() {
+                assert_eq!(va, base + i * FRAME * PAGE);
+                assert_eq!(bytes, if i < 5 { FRAME * PAGE } else { 335 * PAGE });
+            }
+        }
+        assert_eq!(ctx.idle_pages(), (1690, 1690));
+        assert_eq!(ctx.buffer_memory().unwrap().reserved as usize, 6 * FRAME);
     }
-    assert_eq!(ctx.idle_pages(), (6 * FRAME, FRAME));
-    ctx.allocate(7, REQUEST_BYTES).unwrap();
-    let image = ctx.map(7).unwrap();
-    assert_eq!(image.local(), base);
-    assert!(ctx.read(&image, 0, REQUEST_BYTES, |p| p.iter().all(|&v| v == 0)).unwrap());
-    assert_eq!(ctx.idle_pages(), (1690, 1690));
-    assert_eq!(ctx.buffer_memory().unwrap().reserved as usize, 6 * FRAME);
 }
 
 #[test]
-fn adjacent_grants_require_matching_addresses_and_explicit_dma_exhaustion() {
-    for (va, pa, failure) in [
-        (PAGE, 0, None), (0, PAGE, None), (0, 0, Some(RequestError::Transport)),
-        (0, 0, Some(RequestError::Status(nanami_uapi::os::OS_RESPONSE_DMA_UNAVAILABLE))),
+fn fragmented_render_buffer_binds_each_physical_run_and_keeps_a_single_cpu_view() {
+    let hw = reset();
+    let mut storage = vec![0; 17 * PAGE];
+    let base = std::cell::Cell::new(0);
+    let mut ctx = limited(7, 16 * PAGE, |root, batch| {
+        let model = hw.0.borrow();
+        assert_eq!(model.ppgtt(root, batch), base.get() + 5 * PAGE + 8);
+        for page in 0..13 {
+            assert_eq!(model.ppgtt(root, (1 + page) * PAGE), base.get() + page * PAGE);
+        }
+        Retirement::Retired
+    });
+    base.set(adjacent_grants(&hw, &mut ctx, &mut storage, &[4, 5, 7], 0, 6 * PAGE));
+    for (handle, n) in [(1, 4), (2, 5), (3, 7)] {
+        let view = ctx.map(handle).unwrap();
+        ctx.write(&view, 0, n * PAGE, |p| p.fill(0x87)).unwrap();
+        ctx.close(handle).unwrap();
+    }
+    assert_eq!(ctx.idle_pages(), (16, 7));
+    ctx.allocate(1, 13 * PAGE).unwrap();
+    let view = ctx.map(1).unwrap();
+    assert_eq!(view.local(), base.get());
+    assert!(ctx.read(&view, 0, 13 * PAGE, |p| p.iter().all(|&v| v == 0)).unwrap());
+    let offset = base.get() - storage.as_ptr() as usize;
+    assert!(storage[offset + 13 * PAGE..offset + 16 * PAGE].iter().all(|&v| v == 0x87));
+    assert_eq!(ctx.idle_pages(), (3, 3));
+    ctx.write(&view, 4 * PAGE - 8, 16, |p| p.fill(0xb1)).unwrap();
+    for _ in 0..3 {
+        let request = ExecBuffer { batch_start: (5 * PAGE + 8) as _, ..REQUEST };
+        assert_eq!(ctx.submit(&request), Ok(Outcome::Complete));
+    }
+    assert_eq!(ctx.read(&view, 4 * PAGE - 8, 16, |p| p == [0xb1; 16]), Ok(true));
+    ctx.close(1).unwrap();
+    assert_eq!(ctx.allocate(2, 13 * PAGE), Err(RequestError::Unsupported));
+    drop(view);
+    assert_eq!(ctx.idle_pages(), (16, 7));
+    ctx.allocate(2, 16 * PAGE).unwrap();
+    let view = ctx.map(2).unwrap();
+    assert!(ctx.read(&view, 0, 16 * PAGE, |p| p.iter().all(|&v| v == 0)).unwrap());
+    assert_eq!(ctx.buffer_memory().unwrap().reserved, 16);
+}
+
+#[test]
+fn adjacent_grants_require_matching_virtual_addresses_and_explicit_dma_exhaustion() {
+    let unavailable = RequestError::Status(nanami_uapi::os::OS_RESPONSE_DMA_UNAVAILABLE);
+    for (va, pa, failure, reuse) in [
+        (PAGE, 0, None, false),
+        (0, PAGE, None, true),
+        (0, 0, Some(RequestError::Transport), false),
+        (0, PAGE, Some(RequestError::Transport), false),
+        (0, 0, Some(unavailable), true),
+        (0, PAGE, Some(unavailable), true),
+        (PAGE, PAGE, Some(unavailable), false),
     ] {
         let hw = reset();
         let mut storage = vec![0; 11 * PAGE];
@@ -714,7 +778,7 @@ fn adjacent_grants_require_matching_addresses_and_explicit_dma_exhaustion() {
             hw.0.borrow_mut().reject_dma.push((9 * PAGE, error));
         }
         let result = ctx.allocate(1, 9 * PAGE);
-        if matches!(failure, Some(RequestError::Status(_))) {
+        if reuse {
             result.unwrap();
             assert_eq!(ctx.map(1).unwrap().local(), base);
             assert_eq!(ctx.buffer_memory().unwrap().reserved, 9);
@@ -724,6 +788,31 @@ fn adjacent_grants_require_matching_addresses_and_explicit_dma_exhaustion() {
             assert!(hw.0.borrow().partitions.is_empty());
         }
     }
+}
+
+#[test]
+fn failed_scatter_confirmation_scrubs_nothing_and_retires_only_the_uncertain_extent() {
+    let hw = reset();
+    let mut storage = vec![0; 17 * PAGE];
+    let mut ctx = limited(7, 16 * PAGE, |_, _| unreachable!());
+    let start = adjacent_grants(&hw, &mut ctx, &mut storage, &[4, 5, 7], 0, PAGE);
+    for (h, n) in [(1, 4), (2, 5), (3, 7)] {
+        let view = ctx.map(h).unwrap();
+        ctx.write(&view, 0, n * PAGE, |p| p.fill(0x92)).unwrap();
+        ctx.close(h).unwrap();
+    }
+    hw.0.borrow_mut().reject_partition_at = Some(start + 4 * PAGE);
+    assert_eq!(ctx.allocate(4, 13 * PAGE), Err(RequestError::Transport));
+    let offset = start - storage.as_ptr() as Word;
+    assert!(storage[offset..offset + 16 * PAGE].iter().all(|&v| v == 0x92));
+    assert_eq!(ctx.idle_pages(), (11, 7));
+    assert_eq!(ctx.allocate(4, 11 * PAGE), Err(RequestError::Unsupported));
+    ctx.allocate(4, 4 * PAGE).unwrap();
+    ctx.allocate(5, 7 * PAGE).unwrap();
+    assert_eq!(ctx.map(4).unwrap().local(), start);
+    assert_eq!(ctx.map(5).unwrap().local(), start + 9 * PAGE);
+    let usage = ctx.buffer_memory().unwrap();
+    assert_eq!((usage.live, usage.peak, usage.reserved), (11, 16, 16));
 }
 
 #[test]

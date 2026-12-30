@@ -108,21 +108,30 @@ memory. Pages still mapped by a client stay in `live`. An extent whose
 ownership Alpha could not confirm stays charged in `reserved` and is
 excluded from `idle_pages`.
 
-When a request exceeds the remaining budget or Alpha reports that it
-cannot allocate the DMA pages, the driver also tries adjacent idle
-extents. Both the service addresses and the physical pages have to
-be contiguous. After preparing each grant for independent page loans,
-Alpha checks the entire span for consecutive frame slots, the expected
-mappings and exclusive ownership. The driver clears the reused pages
-only after this check. A lost DMA reply never triggers this fallback.
+When the budget or Alpha's physical allocator cannot supply a fresh
+grant, the driver searches for neighboring idle grants. They must cover
+one consecutive range of service addresses so the ICD can use one
+pointer. If the physical pages are also consecutive, Alpha checks the
+combined frame slots, mappings and exclusive ownership before merging
+them into one grant.
 
-The [render pool tests](../tests/native-performance/gpu/exec.rs)
-model six adjacent 1920×1080 buffers of 2,025 pages each. After their
-release, a 42,840,132-byte request uses 10,460 pages and leaves 1,690
-idle without growing the pool. The same total free memory split by
-a live image or a physical gap may still be unusable. This test covers
-the allocator underneath Mesa. It cannot establish the cause of the
-Coffee Lake heap rejection above.
+For a render BO, the private PPGTT can also map physically separate
+grants at consecutive GPU addresses. Each grant keeps its own Alpha
+authorization. The driver verifies each piece before clearing the
+buffer. Venus sends the borrower a list of page addresses in buffer
+order. The driver tracks each loan until it receives a revoke reply
+or confirms exclusive ownership. A lost DMA allocation reply never
+triggers this fallback. Command streams still require a single grant.
+
+The [pool tests](../tests/native-performance/gpu/exec.rs) model six
+1920×1080 buffers of 2,025 pages each. With and without a physical gap,
+a 42,840,132-byte request after their release uses 10,460 pages and
+leaves 1,690 idle without growing the pool. A live buffer or a gap in
+the service address range can still prevent reuse. The
+[loan tests](../tests/native-performance/gpu/dma-loan.rs) cover lost
+replies and partial revocation. These checks exercise the allocator
+underneath Mesa. The cause of the Coffee Lake heap rejection above
+still needs hardware confirmation.
 
 ### Cost of clearing a reused buffer
 

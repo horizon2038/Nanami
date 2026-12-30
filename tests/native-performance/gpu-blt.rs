@@ -52,6 +52,7 @@ struct Model {
     next_grant: Option<Memory>,
     partitions: Vec<(Word, Word)>,
     refuse_partition: bool,
+    reject_partition_at: Option<Word>,
     refuse_join: bool,
     reject_dma: Vec<(Word, RequestError)>,
     next_physical: Word,
@@ -89,6 +90,7 @@ impl Default for Model {
             next_grant: None,
             partitions: Vec::new(),
             refuse_partition: false,
+            reject_partition_at: None,
             refuse_join: false,
             reject_dma: Vec::new(),
             next_physical: 0x1000000,
@@ -412,7 +414,7 @@ pub fn prepare_render_dma_pages(local: Word, bytes: Word) -> Result<(), RequestE
             }
         }
         model.partitions.push((local, bytes));
-        if model.refuse_partition {
+        if model.refuse_partition || model.reject_partition_at == Some(local) {
             return Err(RequestError::Transport);
         }
         Ok(())

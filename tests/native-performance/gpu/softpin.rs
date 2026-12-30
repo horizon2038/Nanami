@@ -159,6 +159,59 @@ fn packed_render_chains_reconnect_the_long_run_in_each_shared_leaf() {
 }
 
 #[test]
+fn scatter_binding_rolls_back_whole_objects_and_the_current_prefix_on_a_late_conflict() {
+    use nanami_uapi::intel_graphics::{Generation, Platform};
+    let hardware = reset();
+    let mut vm = ppgtt::PageTables::for_render(8, Platform::Gen9(Generation::CoffeeLake)).unwrap();
+    let (guard, local) = request_dma(PAGE).unwrap();
+    let batch = GpuBuffer::allocate(PAGE).unwrap();
+    let mut storage = vec![0; 14 * PAGE];
+    let start = (storage.as_mut_ptr() as Word).next_multiple_of(PAGE);
+    let pool = crate::softpin::BufferPool::new(13 * PAGE);
+    let mut grants = Vec::new();
+    for (page, n) in [(0, 4), (4, 7), (11, 2)] {
+        hardware.0.borrow_mut().next_physical += 5 * PAGE;
+        hardware.0.borrow_mut().next_grant = Some(Memory {
+            local: start + page * PAGE, physical: 0, bytes: n * PAGE, release: |_, _| {},
+        });
+        grants.push(pool.allocate(n * PAGE).unwrap());
+    }
+    drop(grants);
+    // A stream requires a single DMA loan even under pressure.
+    assert!(matches!(pool.allocate(13 * PAGE), Err(RequestError::Unsupported)));
+    let packed = pool.allocate_for(13 * PAGE, &vm).unwrap();
+    let base = 0x540000000;
+    let tail = base + 505 * PAGE;
+    let end = tail + 13 * PAGE;
+    let empty = hardware.0.borrow().translation(vm.root(), base);
+    let objects = [object(&batch, base), object(&packed, tail)];
+    let lookup = |root, addr| hardware.0.borrow().translation(root, addr);
+    let duplicate = [object(&packed, base), object(&packed, tail)];
+    assert!(matches!(Submission::bind(&mut vm, &duplicate, 0, 8), Err(RequestError::InvalidArgument)));
+    for conflict in [tail + 5 * PAGE, tail + 12 * PAGE] {
+        vm.map(conflict, guard, PAGE).unwrap();
+        assert!(matches!(Submission::bind(&mut vm, &objects, 0, 8), Err(RequestError::Protocol)));
+        for addr in (base..=end).step_by(PAGE) {
+            let expected = if addr == conflict { Some((local, true)) } else { empty };
+            assert_eq!(lookup(vm.root(), addr), expected, "after rollback at {addr:#x}");
+        }
+        vm.unmap(conflict, PAGE);
+        assert!(vm.vacant());
+        let work = Submission::bind(&mut vm, &objects, 11 * PAGE + 8, 0).unwrap();
+        assert_eq!(work.batch, tail + 11 * PAGE + 8);
+        assert_eq!(lookup(vm.root(), base), Some((batch.local(), true)));
+        for addr in (tail..end).step_by(PAGE) {
+            assert_eq!(lookup(vm.root(), addr), Some((start + (addr - tail), true)));
+        }
+        work.retire(&mut vm).unwrap();
+        assert!(vm.vacant());
+        for addr in (base..=end).step_by(PAGE) {
+            assert_eq!(lookup(vm.root(), addr), empty);
+        }
+    }
+}
+
+#[test]
 fn a_conflict_after_reordering_keeps_the_prior_mapping_and_discards_new_runs() {
     use nanami_uapi::intel_graphics::{Generation, Platform};
 

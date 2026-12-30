@@ -7,6 +7,7 @@ use super::{GpuBuffer, RequestError, Word, PAGE};
 use alloc::{
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
+    vec::Vec,
 };
 use core::cell::{Cell, RefCell};
 
@@ -18,6 +19,23 @@ pub(super) struct Extent {
     // Start VA of an extent checked by Alpha for independent page loans.
     // Only pieces of the same verified extent can rejoin without another check.
     pub partition: Option<Word>,
+}
+
+// CPU access, including persistent ANV mappings, needs one consecutive VA
+// range. Each element here is an independent, contiguous DMA grant. Only
+// the pressure path needs storage for a list of grants.
+pub(super) enum Backing {
+    Linear(Extent),
+    Scatter(Vec<Extent>),
+}
+
+impl Backing {
+    pub fn runs(&self) -> &[Extent] {
+        match self {
+            Self::Linear(run) => core::slice::from_ref(run),
+            Self::Scatter(runs) => runs,
+        }
+    }
 }
 
 impl Extent {
@@ -79,6 +97,26 @@ impl Idle {
             span.partition = None;
             if span.bytes >= bytes {
                 return Some(span);
+            }
+        }
+        None
+    }
+
+    // A PPGTT can stitch physical runs, but the CPU must be able to use
+    // a single pointer. No live or unowned page may fall inside this span.
+    fn linear_view(&self, bytes: Word) -> Option<(Word, usize)> {
+        let mut start = 0;
+        let mut end = 0;
+        let mut count = 0;
+        for run in self.runs.values() {
+            if count == 0 || end != run.local {
+                start = run.local;
+                count = 0;
+            }
+            count += 1;
+            end = run.local.checked_add(run.bytes)?;
+            if end - start >= bytes {
+                return Some((start, count));
             }
         }
         None
@@ -148,13 +186,14 @@ impl BufferPool {
     }
 
     pub fn allocate(self: &Rc<Self>, bytes: Word) -> Result<Rc<GpuBuffer>, RequestError> {
-        self.acquire(bytes, false)
+        // The command stream is lent as a single linear DMA grant.
+        self.acquire(bytes, false, false)
     }
 
     pub fn allocate_for(
         self: &Rc<Self>, bytes: Word, tables: &crate::ppgtt::PageTables,
     ) -> Result<Rc<GpuBuffer>, RequestError> {
-        self.acquire(bytes, tables.render_snoops_cpu())
+        self.acquire(bytes, tables.render_snoops_cpu(), true)
     }
 
     // An Alpha reply confirms both exclusive ownership and the page
@@ -171,9 +210,6 @@ impl BufferPool {
     }
 
     fn join_idle(&self, bytes: Word) -> Result<Option<Extent>, RequestError> {
-        if self.idle_pages().0 < bytes / PAGE {
-            return Ok(None);
-        }
         let Some(span) = self.idle.borrow().adjacent(bytes) else { return Ok(None) };
         let end = span.local + span.bytes;
         // Convert whole grants first. If one fails, only that grant leaves
@@ -201,9 +237,52 @@ impl BufferPool {
         self.partition(span).map(Some)
     }
 
-    fn reserve(&self, bytes: Word) -> Result<(Extent, bool), RequestError> {
+    fn prefix(&self, mut run: Extent, bytes: Word) -> Extent {
+        if run.bytes > bytes {
+            debug_assert!(run.partition.is_some());
+            self.idle.borrow_mut().insert(Extent {
+                local: run.local + bytes,
+                physical: run.physical + bytes,
+                bytes: run.bytes - bytes,
+                partition: run.partition,
+            });
+            run.bytes = bytes;
+        }
+        run
+    }
+
+    // Every piece keeps its own Alpha authorization. A gap in physical
+    // memory must never be interpreted as part of a single DMA grant.
+    fn scatter(&self, bytes: Word) -> Result<Option<Backing>, RequestError> {
+        let Some((mut local, count)) = self.idle.borrow().linear_view(bytes) else {
+            return Ok(None);
+        };
+        let mut runs = Vec::new();
+        runs.try_reserve_exact(count).map_err(|_| RequestError::Unsupported)?;
+        let mut left = bytes;
+        for _ in 0..count {
+            let run = self.idle.borrow_mut().remove(local);
+            let run = match self.partition(run) {
+                Ok(run) => run,
+                Err(error) => {
+                    // Only the failed grant is quarantined. Earlier runs
+                    // have not been scrubbed, bound or lent to anyone.
+                    for prior in runs { self.idle.borrow_mut().insert(prior); }
+                    return Err(error);
+                }
+            };
+            let part = self.prefix(run, left);
+            runs.push(part);
+            local += part.bytes;
+            left -= part.bytes;
+        }
+        debug_assert_eq!(left, 0);
+        Ok(Some(Backing::Scatter(runs)))
+    }
+
+    fn reserve(&self, bytes: Word, allow_scatter: bool) -> Result<(Backing, bool), RequestError> {
         if let Some(run) = self.idle.borrow_mut().take(bytes) {
-            return Ok((run, true));
+            return Ok((Backing::Linear(run), true));
         }
         let grant = self.grant_size(bytes);
         let remaining = self.remaining.get();
@@ -220,37 +299,47 @@ impl BufferPool {
             match fresh {
                 Ok(run) => {
                     self.remaining.set(remaining - run.bytes);
-                    return Ok((run, false));
+                    return Ok((Backing::Linear(run), false));
                 }
                 Err(e @ RequestError::Status(nanami_uapi::os::OS_RESPONSE_DMA_UNAVAILABLE)) => e,
                 Err(error) => return Err(error),
             }
         };
         // Keep the scan off normal requests and never retry a lost reply.
-        self.join_idle(bytes)?.map(|run| (run, true)).ok_or(exhausted)
+        if self.idle_pages().0 < bytes / PAGE {
+            return Err(exhausted);
+        }
+        if let Some(run) = self.join_idle(bytes)? {
+            return Ok((Backing::Linear(run), true));
+        }
+        if allow_scatter {
+            if let Some(backing) = self.scatter(bytes)? {
+                return Ok((backing, true));
+            }
+        }
+        Err(exhausted)
     }
 
-    fn acquire(self: &Rc<Self>, bytes: Word, snooped: bool) -> Result<Rc<GpuBuffer>, RequestError> {
+    fn acquire(
+        self: &Rc<Self>, bytes: Word, snooped: bool, allow_scatter: bool,
+    ) -> Result<Rc<GpuBuffer>, RequestError> {
         if bytes == 0 || bytes % PAGE != 0 {
             return Err(RequestError::InvalidArgument);
         }
-        let (mut run, reused) = self.reserve(bytes)?;
-        if run.bytes > bytes {
-            run = self.partition(run)?;
-            self.idle.borrow_mut().insert(Extent {
-                local: run.local + bytes,
-                physical: run.physical + bytes,
-                bytes: run.bytes - bytes,
-                partition: run.partition,
-            });
-            run.bytes = bytes;
+        let (mut backing, reused) = self.reserve(bytes, allow_scatter)?;
+        if let Backing::Linear(run) = &mut backing {
+            if run.bytes > bytes {
+                *run = self.prefix(self.partition(*run)?, bytes);
+            }
         }
         if reused {
             // The last CPU mapping, external loan and submission have
             // retired. Fresh DMA has already been cleared by ppgtt::dma.
-            unsafe { core::ptr::write_bytes(run.local as *mut u8, 0, bytes) };
+            for run in backing.runs() {
+                unsafe { core::ptr::write_bytes(run.local as *mut u8, 0, run.bytes) };
+            }
         }
-        let mut buffer = GpuBuffer::cleared(run, snooped);
+        let mut buffer = GpuBuffer::cleared(backing, bytes, snooped);
         // Count each distinct physical extent once. Mapping, sharing and
         // importing keep it live through the GpuBuffer reference count.
         let live = self.live.get() + bytes;

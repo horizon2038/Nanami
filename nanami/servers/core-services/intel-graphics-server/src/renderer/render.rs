@@ -33,9 +33,9 @@ struct Resource {
 
 impl Resource {
     fn revoke(&mut self) -> Result<(), RequestError> {
-        self.loan.revoke(self.local, self.bytes)?;
+        self.loan.revoke()?;
         if self.pin.is_some() || self.stream.is_some() {
-            rt::confirm_dma_exclusive(self.local, self.bytes)?;
+            loan::confirm(self.pin.as_ref(), self.local, self.bytes)?;
         }
         Ok(())
     }
@@ -278,10 +278,9 @@ impl<E: Engine> nanami_gpu::render::Driver for Device<'_, E> {
         if flags & MAPPABLE == 0 {
             return Ok((id, Pages::DeviceOnly));
         }
-        rt::confirm_dma_exclusive(r.local, bytes)?;
-        r.loan.supervised = true;
-        let remote = r.loan.lend(peer, r.local, bytes)?;
-        Ok((id, Pages::Linear(remote)))
+        loan::confirm(r.pin.as_ref(), r.local, bytes)?;
+        let pages = r.loan.lend_buffer(peer, r.local, bytes, r.pin.as_ref(), true)?;
+        Ok((id, pages))
     }
 
     fn submit(

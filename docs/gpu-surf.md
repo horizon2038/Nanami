@@ -103,11 +103,26 @@ attempt. `idle_pages` counts reusable 4 KiB pages and
 `largest_idle_pages` gives the size of the largest single idle extent.
 Round the requested bytes up to pages and compare with both
 `largest_idle_pages` and the remaining budget (`budget - reserved`).
-If neither can cover the request but `idle_pages + budget - reserved`
-can, the available space is fragmented. A fresh allocation also depends
-on Alpha finding contiguous physical memory. Pages still mapped by a
-client stay in `live`. A grant whose split Alpha could not confirm
-stays charged in `reserved` and is excluded from `idle_pages`.
+A fresh allocation also depends on Alpha finding contiguous physical
+memory. Pages still mapped by a client stay in `live`. An extent whose
+ownership Alpha could not confirm stays charged in `reserved` and is
+excluded from `idle_pages`.
+
+When a request exceeds the remaining budget or Alpha reports that it
+cannot allocate the DMA pages, the driver also tries adjacent idle
+extents. Both the service addresses and the physical pages have to
+be contiguous. After preparing each grant for independent page loans,
+Alpha checks the entire span for consecutive frame slots, the expected
+mappings and exclusive ownership. The driver clears the reused pages
+only after this check. A lost DMA reply never triggers this fallback.
+
+The [render pool tests](../tests/native-performance/gpu/exec.rs)
+model six adjacent 1920×1080 buffers of 2,025 pages each. After their
+release, a 42,840,132-byte request uses 10,460 pages and leaves 1,690
+idle without growing the pool. The same total free memory split by
+a live image or a physical gap may still be unusable. This test covers
+the allocator underneath Mesa. It cannot establish the cause of the
+Coffee Lake heap rejection above.
 
 ### Cost of clearing a reused buffer
 

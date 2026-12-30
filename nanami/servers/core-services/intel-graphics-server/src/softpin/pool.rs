@@ -1,5 +1,5 @@
 //! DMA frame capabilities outlive a GEM handle. Keep a size index for
-//! best fit and a VA index to join adjacent idle pieces of the same grant.
+//! best fit and a VA index for adjacent idle pages.
 //! Both indexes are local to the render service's allocation budget.
 extern crate alloc;
 
@@ -15,17 +15,19 @@ pub(super) struct Extent {
     pub local: Word,
     pub physical: Word,
     pub bytes: Word,
-    // The original, nonzero grant VA after Alpha has confirmed that
-    // page-sized references can be tracked and revoked independently.
+    // Start VA of an extent checked by Alpha for independent page loans.
+    // Only pieces of the same verified extent can rejoin without another check.
     pub partition: Option<Word>,
 }
 
 impl Extent {
+    fn adjacent(self, right: Self) -> bool {
+        self.local.checked_add(self.bytes) == Some(right.local)
+            && self.physical.checked_add(self.bytes) == Some(right.physical)
+    }
+
     fn precedes(self, right: Self) -> bool {
-        self.partition.is_some()
-            && self.partition == right.partition
-            && self.local + self.bytes == right.local
-            && self.physical + self.bytes == right.physical
+        self.partition.is_some() && self.partition == right.partition && self.adjacent(right)
     }
 }
 
@@ -61,6 +63,25 @@ impl Idle {
         let entry = self.runs.insert(run.local, run);
         let added = self.sizes.insert((run.bytes, run.local));
         debug_assert!(entry.is_none() && added);
+    }
+
+    // Called only after best fit and a fresh allocation both missed.
+    // Walk in VA order and stop as soon as a contiguous run fits.
+    fn adjacent(&self, bytes: Word) -> Option<Extent> {
+        let mut entries = self.runs.values().copied();
+        let mut span = entries.next()?;
+        for next in entries {
+            if !span.adjacent(next) {
+                span = next;
+                continue;
+            }
+            span.bytes = span.bytes.checked_add(next.bytes)?;
+            span.partition = None;
+            if span.bytes >= bytes {
+                return Some(span);
+            }
+        }
+        None
     }
 
     fn take(&mut self, bytes: Word) -> Option<Extent> {
@@ -136,38 +157,86 @@ impl BufferPool {
         self.acquire(bytes, tables.render_snoops_cpu())
     }
 
+    // An Alpha reply confirms both exclusive ownership and the page
+    // references needed for a partial loan. Never hold the indexes across
+    // the IPC or recycle storage after an uncertain reply.
+    fn partition(&self, mut run: Extent) -> Result<Extent, RequestError> {
+        if run.partition.is_none() {
+            nanami_runtime::prepare_render_dma_pages(run.local, run.bytes).inspect_err(|_| {
+                self.quarantined.set(self.quarantined.get() + run.bytes);
+            })?;
+            run.partition = Some(run.local);
+        }
+        Ok(run)
+    }
+
+    fn join_idle(&self, bytes: Word) -> Result<Option<Extent>, RequestError> {
+        if self.idle_pages().0 < bytes / PAGE {
+            return Ok(None);
+        }
+        let Some(span) = self.idle.borrow().adjacent(bytes) else { return Ok(None) };
+        let end = span.local + span.bytes;
+        // Convert whole grants first. If one fails, only that grant leaves
+        // the pool. All previously prepared pieces remain usable alone.
+        let mut at = span.local;
+        while at < end {
+            let part = self.idle.borrow().runs[&at];
+            if part.partition.is_none() && part.bytes > PAGE {
+                self.idle.borrow_mut().remove(at);
+                let prepared = self.partition(part)?;
+                self.idle.borrow_mut().insert(prepared);
+            }
+            at += part.bytes;
+        }
+        // Address adjacency alone does not imply consecutive frame slots
+        // or an unchanged physical ledger. Have Alpha check the complete
+        // range before scrubbing or exposing a single byte of it.
+        {
+            let mut idle = self.idle.borrow_mut();
+            at = span.local;
+            while at < end {
+                at += idle.remove(at).bytes;
+            }
+        }
+        self.partition(span).map(Some)
+    }
+
+    fn reserve(&self, bytes: Word) -> Result<(Extent, bool), RequestError> {
+        if let Some(run) = self.idle.borrow_mut().take(bytes) {
+            return Ok((run, true));
+        }
+        let grant = self.grant_size(bytes);
+        let remaining = self.remaining.get();
+        let exhausted = if grant > remaining {
+            RequestError::Unsupported
+        } else {
+            let fresh = match GpuBuffer::fresh_extent(grant) {
+                // Only the extra space is speculative. An ambiguous IPC
+                // failure or an unusable mapping may already own pages.
+                Err(RequestError::Status(nanami_uapi::os::OS_RESPONSE_DMA_UNAVAILABLE))
+                    if grant > bytes => GpuBuffer::fresh_extent(bytes),
+                result => result,
+            };
+            match fresh {
+                Ok(run) => {
+                    self.remaining.set(remaining - run.bytes);
+                    return Ok((run, false));
+                }
+                Err(e @ RequestError::Status(nanami_uapi::os::OS_RESPONSE_DMA_UNAVAILABLE)) => e,
+                Err(error) => return Err(error),
+            }
+        };
+        // Keep the scan off normal requests and never retry a lost reply.
+        self.join_idle(bytes)?.map(|run| (run, true)).ok_or(exhausted)
+    }
+
     fn acquire(self: &Rc<Self>, bytes: Word, snooped: bool) -> Result<Rc<GpuBuffer>, RequestError> {
         if bytes == 0 || bytes % PAGE != 0 {
             return Err(RequestError::InvalidArgument);
         }
-        let spare = self.idle.borrow_mut().take(bytes);
-        let mut run = if let Some(run) = spare {
-            run
-        } else {
-            let grant = self.grant_size(bytes);
-            let remaining = self.remaining.get();
-            if grant > remaining {
-                return Err(RequestError::Unsupported);
-            }
-            let new = match GpuBuffer::fresh_extent(grant) {
-                // Only the extra space is speculative. An ambiguous IPC
-                // failure or an unusable mapping may already own pages.
-                Err(RequestError::Status(nanami_uapi::os::OS_RESPONSE_DMA_UNAVAILABLE))
-                    if grant > bytes => GpuBuffer::fresh_extent(bytes)?,
-                result => result?,
-            };
-            self.remaining.set(remaining - new.bytes);
-            new
-        };
+        let (mut run, reused) = self.reserve(bytes)?;
         if run.bytes > bytes {
-            if run.partition.is_none() {
-                // No mutable borrow spans the IPC. If Alpha cannot confirm
-                // uniqueness the entire grant stays charged and unavailable.
-                nanami_runtime::prepare_render_dma_pages(run.local, run.bytes).inspect_err(|_| {
-                    self.quarantined.set(self.quarantined.get() + run.bytes);
-                })?;
-                run.partition = Some(run.local);
-            }
+            run = self.partition(run)?;
             self.idle.borrow_mut().insert(Extent {
                 local: run.local + bytes,
                 physical: run.physical + bytes,
@@ -176,7 +245,7 @@ impl BufferPool {
             });
             run.bytes = bytes;
         }
-        if spare.is_some() {
+        if reused {
             // The last CPU mapping, external loan and submission have
             // retired. Fresh DMA has already been cleared by ppgtt::dma.
             unsafe { core::ptr::write_bytes(run.local as *mut u8, 0, bytes) };

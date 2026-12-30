@@ -52,6 +52,7 @@ struct Model {
     next_grant: Option<Memory>,
     partitions: Vec<(Word, Word)>,
     refuse_partition: bool,
+    refuse_join: bool,
     reject_dma: Vec<(Word, RequestError)>,
     next_physical: Word,
     regs: BTreeMap<Word, u32>,
@@ -88,6 +89,7 @@ impl Default for Model {
             next_grant: None,
             partitions: Vec::new(),
             refuse_partition: false,
+            refuse_join: false,
             reject_dma: Vec::new(),
             next_physical: 0x1000000,
             regs: [
@@ -390,8 +392,25 @@ impl Registers for Hardware {
 pub fn prepare_render_dma_pages(local: Word, bytes: Word) -> Result<(), RequestError> {
     MODEL.with(|model| {
         let mut model = model.borrow_mut();
-        assert!(model.memory.iter().any(|m| m.local == local && m.bytes == bytes));
-        assert!(!model.partitions.contains(&(local, bytes)));
+        let grant = model.memory.iter().any(|m| m.local == local && m.bytes == bytes);
+        if grant {
+            assert!(!model.partitions.contains(&(local, bytes)));
+        } else {
+            // A union may begin or end inside a previously split grant.
+            let mut first = None;
+            for offset in (0..bytes).step_by(PAGE) {
+                let p = local + offset;
+                let grant = model.memory.iter()
+                    .find(|m| m.local <= p && p < m.local + m.bytes).unwrap();
+                assert!(grant.bytes == PAGE ||
+                    model.partitions.iter().any(|&(a, n)| a <= p && p < a + n));
+                let physical = grant.physical + (p - grant.local);
+                assert_eq!(physical, *first.get_or_insert(physical) + offset);
+            }
+            if model.refuse_join {
+                return Err(RequestError::Transport);
+            }
+        }
         model.partitions.push((local, bytes));
         if model.refuse_partition {
             return Err(RequestError::Transport);

@@ -3015,7 +3015,10 @@ fn deferred_protection_failure_restores_logical_rights_and_original_absence() {
 mod dma_lease;
 
 fn staging_extent(alpha: &mut Alpha, pages: usize) -> OsRequestEvent {
-    let base = 0x200000;
+    staging_extent_at(alpha, 0x200000, pages)
+}
+
+fn staging_extent_at(alpha: &mut Alpha, base: usize, pages: usize) -> OsRequestEvent {
     let (root, _, slot) = alpha.processes.reserve_process_heap_at(
         1, base, pages, PAGE_SIZE, PROCESS_FRAME_TOTAL_PAGES,
     ).unwrap();
@@ -3183,6 +3186,45 @@ fn splitting_a_render_grant_does_not_look_up_each_just_created_reference() {
         let va = grant.arg1 + (pages / 2) * PAGE_SIZE;
         a.processes.release_physical_allocation_reference(1, va, 1).unwrap();
         assert_eq!(a.handle_render_lease(prepare), Err(CapabilityError::PermissionDenied));
+    }
+}
+
+#[test]
+fn render_dma_join_checks_slots_physical_pages_and_live_aliases_across_grants() {
+    for gap in 0..=2 {
+        let mut a = alpha();
+        let first = staging_extent(&mut a, 3);
+        if gap == 1 {
+            a.processes.reserve_process_heap_at(
+                1, 0x300000, 1, PAGE_SIZE, PROCESS_FRAME_TOTAL_PAGES,
+            ).unwrap();
+        }
+        if gap == 2 {
+            a.memory.allocate_physical_any(PAGE_SIZE).unwrap();
+        }
+        let second = staging_extent_at(&mut a, first.arg1 + first.arg2, 4);
+        let joined = OsRequestEvent { arg2: first.arg2 + second.arg2, ..first };
+        let prepare = |req| OsRequestEvent { arg0: 0, ..req };
+        assert!(a.handle_render_lease(prepare(joined)).is_err());
+        for run in [first, second] {
+            assert_eq!(a.handle_render_lease(prepare(run)), Ok((0, run.arg2)));
+        }
+        if gap != 0 {
+            assert!(a.handle_render_lease(prepare(joined)).is_err());
+            assert!(a.handle_render_lease(joined).is_err());
+            continue;
+        }
+        let (remote, _) = a.handle_render_lease(second).unwrap();
+        assert!(a.handle_render_lease(prepare(joined)).is_err());
+        a.handle_render_lease(OsRequestEvent { arg3: remote, ..second }).unwrap();
+        assert_eq!(a.handle_render_lease(prepare(joined)), Ok((0, joined.arg2)));
+        let (remote, bytes) = a.handle_render_lease(joined).unwrap();
+        assert_eq!(bytes, joined.arg2);
+        for run in [first, second] {
+            assert!(a.handle_render_lease(prepare(run)).is_err());
+        }
+        a.handle_render_lease(OsRequestEvent { arg3: remote, ..joined }).unwrap();
+        assert_eq!(a.handle_render_lease(prepare(joined)), Ok((0, joined.arg2)));
     }
 }
 

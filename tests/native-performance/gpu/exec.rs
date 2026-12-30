@@ -616,6 +616,171 @@ fn uncertain_fresh_dma_split_quarantines_the_entire_rounded_grant() {
     assert_ne!(ctx.map(3).unwrap().local(), hw.0.borrow().partitions[0].0);
 }
 
+// Lend the model neighboring pieces of one aligned host allocation.
+// The backing belongs to the test and outlives all of the handles.
+fn adjacent_grants<F: FnMut(Word, Word) -> Retirement>(
+    hw: &Hardware, ctx: &mut Context<Inspector<F>>, storage: &mut [u8],
+    pages: &[usize], virtual_gap: usize, physical_gap: usize,
+) -> Word {
+    let start = (storage.as_mut_ptr() as Word).next_multiple_of(PAGE);
+    let mut local = start;
+    for (i, &n) in pages.iter().enumerate() {
+        if i == 1 {
+            local += virtual_gap;
+            hw.0.borrow_mut().next_physical += physical_gap;
+        }
+        let bytes = n * PAGE;
+        assert!(local + bytes <= storage.as_ptr() as Word + storage.len());
+        hw.0.borrow_mut().next_grant = Some(Memory { local, physical: 0, bytes, release: |_, _| {} });
+        ctx.allocate(i as u32 + 1, bytes).unwrap();
+        assert!(hw.0.borrow().next_grant.is_none());
+        local += bytes;
+    }
+    start
+}
+
+#[test]
+fn adjacent_grants_satisfy_a_larger_buffer_only_after_retirement() {
+    let hw = reset();
+    let mut storage = vec![0; 13 * PAGE];
+    let start = std::cell::Cell::new(0);
+    let mut ctx = limited(7, 12 * PAGE, |root, batch| {
+        let model = hw.0.borrow();
+        assert_eq!(model.ppgtt(root, batch), start.get() + 8);
+        for i in 0..10 {
+            assert_eq!(model.ppgtt(root, PAGE + i * PAGE), start.get() + i * PAGE);
+        }
+        Retirement::Retired
+    });
+    start.set(adjacent_grants(&hw, &mut ctx, &mut storage, &[3, 4, 5], 0, 0));
+    let pinned = ctx.map(2).unwrap();
+    ctx.write(&pinned, 0, 4 * PAGE, |p| p.fill(0x8a)).unwrap();
+    for handle in 1..=3 { ctx.close(handle).unwrap(); }
+    assert_eq!(ctx.allocate(1, 10 * PAGE), Err(RequestError::Unsupported));
+    assert!(hw.0.borrow().partitions.is_empty());
+    assert!(ctx.read(&pinned, 0, 4 * PAGE, |p| p.iter().all(|&v| v == 0x8a)).unwrap());
+    drop(pinned);
+    assert_eq!(ctx.idle_pages(), (12, 5));
+    ctx.allocate(1, 10 * PAGE).unwrap();
+    let whole = ctx.map(1).unwrap();
+    assert_eq!(whole.local(), start.get());
+    assert!(ctx.read(&whole, 0, 10 * PAGE, |p| p.iter().all(|&v| v == 0)).unwrap());
+    assert_eq!(ctx.submit(&REQUEST), Ok(Outcome::Complete));
+    assert_eq!(ctx.idle_pages(), (2, 2));
+    ctx.close(1).unwrap();
+    drop(whole);
+    assert_eq!(ctx.idle_pages(), (12, 12));
+    ctx.allocate(1, 12 * PAGE).unwrap();
+    let usage = ctx.buffer_memory().unwrap();
+    assert_eq!((usage.live, usage.peak, usage.reserved), (12, 12, 12));
+    assert_eq!(hw.0.borrow().partitions.len(), 4);
+}
+
+#[test]
+fn adjacent_grants_cover_the_webkit_request_after_six_full_hd_buffers() {
+    const FRAME: usize = 1920 * 1080 * 4 / PAGE;
+    const REQUEST_BYTES: usize = 42_840_132_usize.next_multiple_of(PAGE);
+    let hw = reset();
+    let mut storage = vec![0; (6 * FRAME + 1) * PAGE];
+    let mut ctx = limited(7, 6 * FRAME * PAGE, |_, _| unreachable!());
+    let base = adjacent_grants(&hw, &mut ctx, &mut storage, &[FRAME; 6], 0, 0);
+    for handle in 1..=6 {
+        let view = ctx.map(handle).unwrap();
+        ctx.write(&view, 0, PAGE, |p| p.fill(handle as u8)).unwrap();
+        ctx.close(handle).unwrap();
+    }
+    assert_eq!(ctx.idle_pages(), (6 * FRAME, FRAME));
+    ctx.allocate(7, REQUEST_BYTES).unwrap();
+    let image = ctx.map(7).unwrap();
+    assert_eq!(image.local(), base);
+    assert!(ctx.read(&image, 0, REQUEST_BYTES, |p| p.iter().all(|&v| v == 0)).unwrap());
+    assert_eq!(ctx.idle_pages(), (1690, 1690));
+    assert_eq!(ctx.buffer_memory().unwrap().reserved as usize, 6 * FRAME);
+}
+
+#[test]
+fn adjacent_grants_require_matching_addresses_and_explicit_dma_exhaustion() {
+    for (va, pa, failure) in [
+        (PAGE, 0, None), (0, PAGE, None), (0, 0, Some(RequestError::Transport)),
+        (0, 0, Some(RequestError::Status(nanami_uapi::os::OS_RESPONSE_DMA_UNAVAILABLE))),
+    ] {
+        let hw = reset();
+        let mut storage = vec![0; 11 * PAGE];
+        let mut ctx = limited(7, if failure.is_some() { 18 * PAGE } else { 9 * PAGE },
+            |_, _| unreachable!());
+        let base = adjacent_grants(&hw, &mut ctx, &mut storage, &[4, 5], va, pa);
+        for handle in 1..=2 { ctx.close(handle).unwrap(); }
+        if let Some(error) = failure {
+            hw.0.borrow_mut().reject_dma.push((9 * PAGE, error));
+        }
+        let result = ctx.allocate(1, 9 * PAGE);
+        if matches!(failure, Some(RequestError::Status(_))) {
+            result.unwrap();
+            assert_eq!(ctx.map(1).unwrap().local(), base);
+            assert_eq!(ctx.buffer_memory().unwrap().reserved, 9);
+        } else {
+            assert_eq!(result, Err(failure.unwrap_or(RequestError::Unsupported)));
+            assert_eq!(ctx.idle_pages(), (9, 5));
+            assert!(hw.0.borrow().partitions.is_empty());
+        }
+    }
+}
+
+#[test]
+fn adjacent_grants_can_start_with_a_split_tail_and_end_with_single_pages() {
+    for fail in [true, false] {
+        let hw = reset();
+        let mut storage = vec![0; 10 * PAGE];
+        let mut ctx = limited(7, 9 * PAGE, |_, _| unreachable!());
+        let base = adjacent_grants(&hw, &mut ctx, &mut storage, &[4, 3, 1, 1], 0, 0);
+        ctx.close(1).unwrap();
+        ctx.allocate(1, 2 * PAGE).unwrap();
+        let live = ctx.map(1).unwrap();
+        ctx.write(&live, 0, 2 * PAGE, |p| p.fill(0x52)).unwrap();
+        for handle in 2..=4 { ctx.close(handle).unwrap(); }
+        hw.0.borrow_mut().refuse_partition = fail;
+        let result = ctx.allocate(2, 7 * PAGE);
+        hw.0.borrow_mut().refuse_partition = false;
+        if fail {
+            assert_eq!(result, Err(RequestError::Transport));
+            assert_eq!(ctx.idle_pages(), (4, 2));
+            ctx.allocate(2, 2 * PAGE).unwrap();
+            ctx.allocate(3, 2 * PAGE).unwrap();
+            assert_eq!(ctx.map(3).unwrap().local(), base + 7 * PAGE);
+            assert_eq!(ctx.allocate(4, PAGE), Err(RequestError::Unsupported));
+        } else {
+            result.unwrap();
+            assert_eq!(hw.0.borrow().partitions, [
+                (base, 4 * PAGE), (base + 4 * PAGE, 3 * PAGE), (base + 2 * PAGE, 7 * PAGE),
+            ]);
+        }
+        assert_eq!(ctx.map(2).unwrap().local(), base + 2 * PAGE);
+        assert!(ctx.read(&live, 0, 2 * PAGE, |p| p.iter().all(|&v| v == 0x52)).unwrap());
+    }
+}
+
+#[test]
+fn adjacent_grants_require_final_confirmation_before_scrubbing() {
+    let hw = reset();
+    let mut storage = vec![0; 10 * PAGE];
+    let mut ctx = limited(7, 9 * PAGE, |_, _| unreachable!());
+    let base = adjacent_grants(&hw, &mut ctx, &mut storage, &[4, 5], 0, 0);
+    for (handle, n) in [(1, 4), (2, 5)] {
+        let view = ctx.map(handle).unwrap();
+        ctx.write(&view, 0, n * PAGE, |p| p.fill(0x91)).unwrap();
+        ctx.close(handle).unwrap();
+    }
+    hw.0.borrow_mut().refuse_join = true;
+    assert_eq!(ctx.allocate(1, 9 * PAGE), Err(RequestError::Transport));
+    hw.0.borrow_mut().refuse_join = false;
+    let usage = ctx.buffer_memory().unwrap();
+    assert_eq!((usage.live, usage.peak, usage.reserved), (0, 9, 9));
+    assert_eq!(ctx.idle_pages(), (0, 0));
+    assert_eq!(ctx.allocate(1, PAGE), Err(RequestError::Unsupported));
+    let offset = base - storage.as_ptr() as Word;
+    assert!(storage[offset..offset + 9 * PAGE].iter().all(|&v| v == 0x91));
+}
+
 #[test]
 fn dma_parts_pin_and_scrub_only_their_own_pages_then_rejoin() {
     let hw = reset();

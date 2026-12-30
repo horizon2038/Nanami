@@ -3648,6 +3648,24 @@ detached runs. All changes precede the existing edit barrier and the next
 descriptor submission. None of this permits reuse after uncertain DMA
 retirement.
 
+Eight alternating pairs of `packed_binding_latency` on the N150 compared
+one retained span with two on the same 17-BO WebKit layout. No browser
+VM ran during the test. Values are medians across runs in µs.
+
+| Workers | Input order | One span p50 | Two spans p50 | One span p95 | Two spans p95 |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | Ascending | 7.80 | 4.63 | 8.39 | 4.86 |
+| 1 | Descending | 7.89 | 4.73 | 8.66 | 5.08 |
+| 4 | Ascending | 10.51 | 5.33 | 11.43 | 5.60 |
+| 4 | Descending | 10.57 | 5.49 | 11.52 | 5.70 |
+
+A single BO has no second span to reuse. In four alternating control
+pairs with changing backing, the 4 KiB median rose from 355 to 363 ns
+for one worker and from 427.5 to 428.5 ns for four. At 2 MiB it fell
+from 1,149.5 to 1,135.5 ns and from 1,609 to 1,456 ns respectively.
+The four workers edit independent page tables on CPUs 0–3. These
+figures cover CPU binding and retirement only.
+
 ### Debian and queue setup checks
 
 The complete host run after the warm bind change passed 4,469 tests
@@ -4933,6 +4951,34 @@ notifications. In the last 15 s, reading the changing frame numbers
 from the host scanout yielded 42.7 and 55.0 distinct frames/s.
 These are individual runs, with CPU AV1 decoding, below 60 frames/s.
 They do not measure the physical Coffee Lake display path.
+
+### Venus sleep intervals during video playback
+
+A separate N150 run used the same browser, video and VM size with
+`sharing=true timelines=false`. The GPU process used Venus 26.0.3
+through ANGLE and the video decoder was dav1d. One warmup replay was
+excluded. The next 16 replays alternated between four settings for the
+early sleeps in `vn_relax_unbounded`. Each kept the initial yield and
+all watchdog checks. The settings changed on a 33 s monotonic clock
+boundary and each replay stayed within one interval. In table order
+(numbered 0–3) the measured sequence was `2032310302101321`.
+
+| Fence sleep (µs) | Ring sleep (µs) | Visible frames/s ± sample SD | Chromium drops / 1800 | Gaps over 50 ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 800 | 800 | 57.24 ± 0.22 | 57.5 | 4.50 |
+| 150 | 800 | 57.42 ± 0.91 | 52.0 | 4.75 |
+| 1600 | 800 | 57.20 ± 0.46 | 59.25 | 3.00 |
+| 800 | 150 | 56.51 ± 0.84 | 71.75 | 6.00 |
+
+Each row averages four runs. A host listener sampled the displayed
+number at each QEMU DMA-BUF update. It counted changes, checked for
+a consistent 1–60 sequence over 30 cycles, and divided by elapsed
+replay time including startup. Gaps are between changes of number.
+The observer compared every 120th mapped sample with a GL readback
+and found 263 matches in 263 checks. Chromium reported no buffering
+events in these 16 replays. Reducing a fixed sleep did not reliably
+improve both cadence and long gaps. These measurements describe the
+virtual scanout before the deferred syscall reply optimization.
 
 ### Performance on the release fixtures
 

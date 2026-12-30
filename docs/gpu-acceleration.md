@@ -2166,6 +2166,11 @@ failure or a bad output pointer withdraw the new event. The existing
 clock alarm wakes object waiters when a scheduled event becomes ready.
 This needs no polling task or kernel change. The virtual clock continues
 through mode changes. Flip events still indicate a completed CPU copy.
+For both legacy and atomic page flips, Alter samples the virtual clock
+after publishing the image to Honoka. The event timestamp and sequence
+use this same sample even when the copy crosses a refresh boundary.
+If that read fails, the event uses the sample taken before copying.
+The physical display can latch the image later.
 
 The eight Linux host suites passed 503 tests including rollback, close,
 slot moves, an intentionally indivisible clock frequency and a quota

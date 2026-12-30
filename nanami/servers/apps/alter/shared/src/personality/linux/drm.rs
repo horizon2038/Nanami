@@ -604,6 +604,10 @@ fn flip(
         present(runtime, id, framebuffer)?;
     }
     if let Some(cookie) = cookie {
+        // Use the publication time for both the timestamp and sequence.
+        // Once visible, a flip must complete even if the second sample
+        // fails. The preflight clock reading remains valid in that case.
+        let _ = refresh_clock(runtime);
         let now = (runtime.monotonic_ticks as u128 * 1_000_000
             / runtime.monotonic_tick_hz.max(1) as u128) as u64;
         let sequence = drm_refresh::current(runtime) as u32;

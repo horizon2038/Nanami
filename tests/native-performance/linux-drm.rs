@@ -87,6 +87,7 @@ struct Runtime {
     scope_tick: std::cell::Cell<u64>,
     page_fail_at: Option<usize>,
     damage_error: bool,
+    clock_after_damage: Option<Result<Word, i32>>,
     alarm_error: bool,
     reject_output: bool,
     page_calls: usize,
@@ -112,6 +113,7 @@ fn runtime() -> Runtime {
         scope_tick: std::cell::Cell::new(0),
         page_fail_at: None,
         damage_error: false,
+        clock_after_damage: None,
         alarm_error: false,
         reject_output: false,
         page_calls: 0,
@@ -169,7 +171,12 @@ mod drm_surface {
 fn arm_clock_timer(runtime: &mut Runtime) -> Result<(), i32> {
     if runtime.alarm_error { Err(EIO) } else { Ok(()) }
 }
-fn refresh_clock(_: &mut Runtime) -> Result<(), i32> {
+fn refresh_clock(r: &mut Runtime) -> Result<(), i32> {
+    if !r.damage.borrow().is_empty() {
+        if let Some(sample) = r.clock_after_damage {
+            r.monotonic_ticks = sample?;
+        }
+    }
     Ok(())
 }
 fn map_request_error(_: ()) -> i32 {
@@ -835,6 +842,35 @@ fn dumb_buffers_map_present_and_emit_complete_events_without_consuming_faulted_r
     );
     assert!(!drm::ready(&runtime, file.resource));
 }
+#[test]
+fn flip_completion_samples_the_clock_after_publication() {
+    for sample in [Ok(124_000_005), Err(EIO)] {
+        let mut r = runtime();
+        let file = open(&mut r);
+        let (handle, pitch, _) = buffer(&mut r, file);
+        let framebuffer = fb(&mut r, file, handle, pitch);
+        modeset(&mut r, file, framebuffer);
+        r.damage.borrow_mut().clear();
+        r.monotonic_ticks = 123_999_960;
+        r.clock_after_damage = Some(sample);
+
+        let mut flip = [0; 24];
+        put(&mut flip, 0, 1);
+        put(&mut flip, 4, framebuffer);
+        put(&mut flip, 8, 1);
+        assert_eq!(ioctl(&mut r, file, 0xb0, &mut flip), Ok(0));
+        assert_eq!(r.damage.borrow().len(), 1);
+        let mut event = [0; 32];
+        assert_eq!(drm::read(&mut r, 1, file, event.as_mut_ptr() as Word, 32), Ok(32));
+        let stamp = (get(&event, 16), get(&event, 20), get(&event, 24));
+        // The copy crosses a refresh boundary. A clock error after
+        // publication must still deliver one event with the last sample.
+        let expected = if sample.is_ok() { (124, 5, 7440) } else { (123, 999_960, 7439) };
+        assert_eq!(stamp, expected);
+        assert!(!drm::ready(&r, file.resource));
+    }
+}
+
 #[test]
 fn gem_close_retains_framebuffer_but_forbids_new_mapping_and_releases_after_rmfb() {
     let mut runtime = runtime();

@@ -21,6 +21,20 @@ impl Run {
         first < start + self.count as Word && start < first + count
     }
 
+    // Replacement is in the same idle edit. Erase only the old PTEs
+    // outside its span. The new mapping overwrites the intersection.
+    fn erase_outside(self, local: Word, empty: u64, first: Word, count: Word) {
+        let start = self.first as Word;
+        let end = start + self.count as Word;
+        if start < first {
+            clear(local + start * ENTRY, end.min(first) - start, empty);
+        }
+        let tail = start.max(first + count);
+        if tail < end {
+            clear(local + tail * ENTRY, end - tail, empty);
+        }
+    }
+
     fn erase(self, local: Word, empty: u64) {
         let base = local + self.first as Word * ENTRY;
         clear(base, self.count as Word, empty);
@@ -116,50 +130,46 @@ impl Table {
             first: first as u16,
             count: count as u16,
         };
-        let detached = match self.image {
-            Image::Detached(a, Some(b)) if a == run => {
-                // The first run alone cannot certify its neighbor.
-                self.image = Image::Staged(a, b);
+        let long = render && count * PAGE >= super::MIN_REUSE_BYTES;
+        let neighbor = (count >= MIN_NEIGHBOR_PAGES).then_some(run);
+        // map() has ruled out overlap with all live spans. A detached leaf
+        // is empty, even if it retains the PTEs of two retired mappings.
+        let (image, detached) = match self.image {
+            Image::Detached(a, Some(b)) if long && !b.overlaps(first, count) => {
+                // The first run may move or change backing. Keep the
+                // disjoint neighbor detached until independently rebound.
                 changes.staged += 1;
-                Some(a)
+                (Image::Staged(run, b), Some(a))
             }
             Image::Detached(old, other) => {
                 if let Some(other) = other {
-                    other.erase(self.local, self.empty);
+                    other.erase_outside(self.local, self.empty, first, count);
                 }
-                Some(old)
+                let next = if long {
+                    Image::Live(run, None)
+                } else {
+                    Image::Ordinary
+                };
+                (next, Some(old))
             }
             Image::Staged(a, b) => {
-                self.image = Image::Live(a, None);
                 changes.staged -= 1;
-                Some(b)
+                (Image::Live(a, neighbor), Some(b))
             }
-            _ => None,
+            Image::Live(a, None) => (Image::Live(a, neighbor), None),
+            Image::Ordinary if long && self.slots.iter().all(|&s| s == 0) => {
+                (Image::Live(run, None), None)
+            }
+            _ => (self.image, None),
         };
-        // A different span could otherwise expose an old prefix or tail.
-        // A changed physical range of the same length is overwritten in full.
-        if let Some(old) = detached {
-            if !old.covers(first, count) {
-                old.erase(self.local, self.empty);
-            }
-        }
-        // map() has already ruled out any overlap. A neighbor cannot
-        // change the first run, even if it fills the rest of this leaf.
-        self.image = match self.image {
-            Image::Live(a, None) if count >= MIN_NEIGHBOR_PAGES => Image::Live(a, Some(run)),
-            Image::Live(..) | Image::Staged(..) => self.image,
-            _ if render
-                && count * PAGE >= super::MIN_REUSE_BYTES
-                && self.slots.iter().all(|&s| s == 0) =>
-            {
-                Image::Live(run, None)
-            }
-            _ => Image::Ordinary,
-        };
+        self.image = image;
         for (slot, bits) in self.masks(base, count) {
             self.slots[slot] |= bits;
         }
         if detached != Some(run) {
+            if let Some(old) = detached {
+                old.erase_outside(self.local, self.empty, first, count);
+            }
             for index in 0..count {
                 put(base, index, (physical + index * PAGE) as u64 | pat | 3);
             }

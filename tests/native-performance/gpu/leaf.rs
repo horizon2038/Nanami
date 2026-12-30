@@ -331,6 +331,86 @@ fn paired_render_runs_reconnect_together_and_stay_detached_on_partial_rebind() {
 }
 
 #[test]
+fn replacement_render_runs_flush_only_new_or_vacated_pages() {
+    let hw = reset();
+    let mut vm = PageTables::for_render(8, Gen9(CoffeeLake)).unwrap();
+    let (a, first) = request_dma(REGION).unwrap();
+    let (b, second) = request_dma(REGION).unwrap();
+    let (c, third) = request_dma(REGION).unwrap();
+    let tail = BASE + 336 * PAGE;
+    let retire = |vm: &mut PageTables, at, bytes| {
+        let mut edit = vm.edit();
+        edit.unmap(tail, 160 * PAGE);
+        edit.unmap(at, bytes);
+    };
+    let seed = |vm: &mut PageTables| {
+        let mut edit = vm.edit();
+        edit.map(BASE + 8 * PAGE, a, 320 * PAGE).unwrap();
+        edit.map(tail, b, 160 * PAGE).unwrap();
+    };
+    for (start, pages) in [(8, 320), (24, 256), (0, 336), (0, 240), (48, 288)] {
+        seed(&mut vm);
+        retire(&mut vm, BASE + 8 * PAGE, 320 * PAGE);
+        hw.0.borrow_mut().flushes.clear();
+        let at = BASE + start * PAGE;
+        {
+            let mut edit = vm.edit();
+            edit.map(at, c, pages * PAGE).unwrap();
+            edit.map(tail, b, 160 * PAGE).unwrap();
+        }
+        check(&hw, &vm, BASE, start, None);
+        check(&hw, &vm, at, pages, Some(third));
+        check(&hw, &vm, at + pages * PAGE, 336 - start - pages, None);
+        check(&hw, &vm, tail, 160, Some(second));
+        let touched = (start + pages).max(328) - start.min(8);
+        let flushed: usize = hw.0.borrow().flushes.iter().map(|&(_, bytes)| bytes).sum();
+        // One directory entry plus each PTE in the union. The stable
+        // neighbor should need no new writes or cache maintenance.
+        assert!(flushed <= (1 + touched) * 8, "pages={pages} flushed={flushed}");
+        retire(&mut vm, at, pages * PAGE);
+        assert!(vm.vacant());
+        check(&hw, &vm, BASE, PAGES, None);
+    }
+    // Only the changed range is bound if a later mapping fails.
+    {
+        let mut edit = vm.edit();
+        edit.map(BASE, a, 256 * PAGE).unwrap();
+        assert!(edit.map(BASE, c, PAGE).is_err());
+    }
+    check(&hw, &vm, BASE, 256, Some(first));
+    check(&hw, &vm, BASE + 256 * PAGE, PAGES - 256, None);
+}
+
+#[test]
+fn replacement_render_run_covering_both_old_spans_never_republishes_their_edges() {
+    let hw = reset();
+    let mut vm = PageTables::for_render(8, Gen9(CoffeeLake)).unwrap();
+    let (a, _) = request_dma(REGION).unwrap();
+    let (b, _) = request_dma(REGION).unwrap();
+    let (c, third) = request_dma(REGION).unwrap();
+    {
+        let mut edit = vm.edit();
+        edit.map(BASE, a, 304 * PAGE).unwrap();
+        edit.map(BASE + 320 * PAGE, b, 192 * PAGE).unwrap();
+    }
+    {
+        let mut edit = vm.edit();
+        edit.unmap(BASE + 320 * PAGE, 192 * PAGE);
+        edit.unmap(BASE, 304 * PAGE);
+    }
+    hw.0.borrow_mut().flushes.clear();
+    vm.map(BASE + 32 * PAGE, c, 448 * PAGE).unwrap();
+    check(&hw, &vm, BASE, 32, None);
+    check(&hw, &vm, BASE + 32 * PAGE, 448, Some(third));
+    check(&hw, &vm, BASE + 480 * PAGE, 32, None);
+    let flushed: usize = hw.0.borrow().flushes.iter().map(|&(_, bytes)| bytes).sum();
+    assert!(flushed <= PAGE + 8, "flushed={flushed}");
+    vm.unmap(BASE, REGION);
+    assert!(vm.vacant());
+    check(&hw, &vm, BASE, PAGES, None);
+}
+
+#[test]
 fn paired_render_edit_replaces_changed_pages_and_never_links_an_old_neighbor() {
     let hw = reset();
     let mut vm = PageTables::for_render(8, Gen9(CoffeeLake)).unwrap();

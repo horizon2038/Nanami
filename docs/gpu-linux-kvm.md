@@ -3662,9 +3662,18 @@ switches the parent to the VM's private scratch table. Only an exact removal
 of the first span with no other live slots in the same edit retains both.
 The software occupancy still protects the directory slot from reuse.
 
-A matching first bind leaves the parent pointing at scratch until the
-neighbor has been checked. Both the physical page number and the virtual
-range must match to reuse a span. A changed range erases the old entries.
+The first bind of at least 128 pages can move or change its backing.
+If it remains disjoint from the retired neighbor, the parent still points
+at scratch until the edit checks that neighbor. Each span needs an exact
+match of physical page number, virtual start and page count to reuse its
+entries. A replacement writes the entire new span and clears only old
+pages outside it, even when it crosses both retired spans.
+
+The `replacement_render_run` tests walk the resulting page tables and
+bound the bytes passed to cache maintenance. Replacing 320 pages beside
+an unchanged 160-page neighbor requires at most 2,568 bytes, including
+one directory entry. A replacement covering the middle of both retired
+spans requires at most 4,104 bytes across the 512-page leaf and its link.
 If the edit finishes early, including on error, it clears the unclaimed
 neighbor before restoring the link. Recycling the table clears both
 detached runs. All changes precede the existing edit barrier and the next

@@ -19,13 +19,13 @@ pub(super) fn file_sources(file: LinuxFile, events: i16) -> Word {
         LinuxFileKind::PidFd | LinuxFileKind::Inotify | LinuxFileKind::DrmFence | LinuxFileKind::DmaBuf | LinuxFileKind::Epoll => READY_OBJECT,
         LinuxFileKind::Drm => {
             // Flips and immediate vblank events make only this DRM event
-            // queue readable. Close and registration changes still broadcast.
+            // queue readable. Final close still broadcasts READY_OBJECT.
             READY_OBJECT | if events & (LINUX_POLLIN | LINUX_POLLRDNORM) != 0 {
                 object_readable(file.resource)
             } else { 0 }
         }
         LinuxFileKind::EventFd => {
-            // Registration changes and final close still broadcast READY_OBJECT.
+            // Final close still broadcasts READY_OBJECT.
             let mut sources = READY_OBJECT;
             if events & (LINUX_POLLIN | LINUX_POLLRDNORM) != 0 {
                 sources |= object_readable(file.resource);

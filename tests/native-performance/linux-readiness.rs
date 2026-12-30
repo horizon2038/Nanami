@@ -4335,6 +4335,7 @@ fn epoll_interest_cache_tracks_shared_mod_del_and_oneshot_without_fd_epoch_chang
 #[test]
 fn parked_epoll_tracks_pipe_notifications_across_registration_changes() {
     let mut r = runtime();
+    FILES_GENERATION.with(|epoch| epoch.set(42));
     let ep = epoll::create(&mut r, 1, 0).unwrap();
     let mut output = [0u8; TEST_EVENT_BYTES];
     assert_eq!(sys_poll_action(&mut r, 1, epoll_context(ep, &mut output, -1)),
@@ -4719,7 +4720,7 @@ fn epoll_input_pump_is_shared_by_watches_and_outer_poll_scan() {
     }
     assert_eq!(readiness::scan_readiness(&mut r, 1, &mut wait), Ok(0));
     assert!(wait.entries[..3].iter().all(|entry| entry.revents == 0));
-    assert_eq!(wait.sources, READY_OBJECT | READY_INPUT);
+    assert_eq!(wait.sources, READY_OBJECT | READY_INPUT | object_readable(file.resource));
     println!("epoll input pumps ready/complete/mixed-poll: {:?}", [ready_pumps, complete_pumps, r.pumps]);
     assert_eq!([ready_pumps, complete_pumps, r.pumps], [1, 1, 1]);
 }
@@ -4790,6 +4791,65 @@ fn epoll_input_pump_resets_between_batches_and_skips_disarmed_or_write_only() {
 }
 
 #[test]
+fn epoll_control_wakes_empty_sets_and_one_shot_waiters_across_aliases() {
+    let mut r = runtime();
+    let ep = epoll::create(&mut r, 1, 0).unwrap();
+    let desc = r.linux_file(1, ep).unwrap();
+    let alias = r.allocate_linux_file(1, desc, 0).unwrap();
+    let counter = eventfd::create(&mut r, 1, 1, 0).unwrap();
+    let hint = object_readable(desc.resource);
+    assert_ne!(hint, object_readable(r.linux_file(1, counter).unwrap().resource));
+    FILES_GENERATION.with(|epoch| epoch.set(73));
+    handle_readiness_changes(&mut r);
+    for op in [1, 3] {
+        let mut output = [0u8; TEST_EVENT_BYTES];
+        let ctx = epoll_context(ep, &mut output, -1);
+        assert_eq!(sys_poll_action(&mut r, 1, ctx), EmulationAction::Park);
+        let wait = r.managed[0].readiness_wait.as_ref().unwrap();
+        assert_eq!(wait.sources, READY_OBJECT | hint);
+        let data = (100 + op) as u64;
+        watch(&mut r, alias, counter, op, LINUX_POLLIN as u32 | (1 << 30), data).unwrap();
+        assert_eq!(r.readiness_changes, hint);
+        handle_readiness_changes(&mut r);
+        assert!(r.managed[0].readiness_wait.is_none());
+        assert_eq!(&output[TEST_EVENT_BYTES - 8..], &data.to_le_bytes());
+    }
+}
+
+#[test]
+fn epoll_control_skips_unrelated_stable_poll_but_rechecks_replaced_descriptors() {
+    for generation in [0, 41] {
+        let mut r = runtime();
+        let ep = epoll::create(&mut r, 1, 0).unwrap();
+        let peer = epoll::create(&mut r, 1, 0).unwrap();
+        let event = eventfd::create(&mut r, 1, 1, 0).unwrap();
+        let hint = object_readable(r.linux_file(1, peer).unwrap().resource);
+        assert_ne!(hint, object_readable(r.linux_file(1, ep).unwrap().resource));
+        FILES_GENERATION.with(|epoch| epoch.set(generation));
+        handle_readiness_changes(&mut r);
+        let mut fds = [fd(ep as i32, LINUX_POLLIN), fd(6, LINUX_POLLIN)];
+        assert_eq!(poll(&mut r, &mut fds, -1), EmulationAction::Park);
+        r.network_queries = 0;
+        for op in [1, 3, 2] {
+            watch(&mut r, peer, event, op, LINUX_POLLIN as u32, 20).unwrap();
+            assert_eq!(r.readiness_changes, hint);
+            handle_readiness_changes(&mut r);
+            assert!(r.managed[0].readiness_wait.is_some());
+            assert_eq!(core::mem::take(&mut r.network_queries), usize::from(generation == 0));
+        }
+        assert_eq!(watch(&mut r, peer, event, 2, 0, 0), Err(ENOENT));
+        assert_eq!(r.readiness_changes, 0);
+        r.files[ep] = r.files[peer];
+        FILES_GENERATION.with(|epoch| epoch.set(42));
+        watch(&mut r, peer, event, 1, LINUX_POLLIN as u32, 21).unwrap();
+        handle_readiness_changes(&mut r);
+        assert!(r.managed[0].readiness_wait.is_none());
+        assert_eq!(fds[0].revents, LINUX_POLLIN);
+        assert_eq!(r.network_queries, 1);
+    }
+}
+
+#[test]
 fn epoll_source_mask_tracks_registration_disarm_rearm_and_final_close() {
     fn check(r: &Runtime, ep: Word) -> Word {
         let file = r.linux_file(1, ep).unwrap();
@@ -4798,7 +4858,7 @@ fn epoll_source_mask_tracks_registration_disarm_rearm_and_final_close() {
             _ => panic!("expected epoll"),
         };
         let expected = object.watches.iter().filter(|w| w.armed)
-            .fold(READY_OBJECT, |mask, w| mask | readiness::file_sources(w.file, w.events as i16));
+            .fold(READY_OBJECT | object_readable(file.resource), |mask, w| mask | readiness::file_sources(w.file, w.events as i16));
         for _ in 0..8 {
             assert_eq!(epoll::sources(r, file.resource), expected);
             assert_eq!(object.source_mask.get().map(|cached| cached.sources), Some(expected));
@@ -4810,29 +4870,30 @@ fn epoll_source_mask_tracks_registration_disarm_rearm_and_final_close() {
         kind: LinuxFileKind::SocketUnix, resource: 111, ..LinuxFile::EMPTY
     }, 0).unwrap();
     let ep = epoll::create(&mut r, 1, 0).unwrap();
-    assert_eq!(check(&r, ep), READY_OBJECT);
+    let base = READY_OBJECT | object_readable(r.linux_file(1, ep).unwrap().resource);
+    assert_eq!(check(&r, ep), base);
     watch(&mut r, ep, fd, 1, LINUX_POLLIN as u32 | (1 << 30), 5).unwrap();
-    assert_eq!(check(&r, ep), READY_OBJECT | READY_UNIX | READY_UNIX_READ);
+    assert_eq!(check(&r, ep), base | READY_UNIX | READY_UNIX_READ);
     assert_eq!(watch(&mut r, ep, fd, 1, 0, 0), Err(EEXIST));
-    assert_eq!(check(&r, ep), READY_OBJECT | READY_UNIX | READY_UNIX_READ);
+    assert_eq!(check(&r, ep), base | READY_UNIX | READY_UNIX_READ);
     r.unix_ready = LINUX_POLLIN;
     let mut output = [0u8; TEST_EVENT_BYTES];
     let ctx = epoll_context(ep, &mut output, 0);
     r.copy_error = true;
     assert_eq!(sys_poll_action(&mut r, 1, ctx), EmulationAction::Return(-(EFAULT as isize)));
-    assert_eq!(check(&r, ep), READY_OBJECT | READY_UNIX | READY_UNIX_READ);
+    assert_eq!(check(&r, ep), base | READY_UNIX | READY_UNIX_READ);
     r.copy_error = false;
     assert_eq!(sys_poll_action(&mut r, 1, ctx), EmulationAction::Return(1));
-    assert_eq!(check(&r, ep), READY_OBJECT);
+    assert_eq!(check(&r, ep), base);
     watch(&mut r, ep, fd, 3, LINUX_POLLOUT as u32, 6).unwrap();
-    assert_eq!(check(&r, ep), READY_OBJECT | READY_UNIX | READY_UNIX_WRITE);
+    assert_eq!(check(&r, ep), base | READY_UNIX | READY_UNIX_WRITE);
     epoll::control(&mut r, 1, ep, 2, fd, 0).unwrap();
-    assert_eq!(check(&r, ep), READY_OBJECT);
+    assert_eq!(check(&r, ep), base);
     watch(&mut r, ep, fd, 1, LINUX_POLLIN as u32, 7).unwrap();
     check(&r, ep);
     let file = r.linux_file(1, fd).unwrap();
     r.poll_objects.forget_file(file, 0);
-    assert_eq!(check(&r, ep), READY_OBJECT);
+    assert_eq!(check(&r, ep), base);
     assert_eq!(epoll::sources(&r, usize::MAX), READY_OBJECT);
 }
 
@@ -4892,7 +4953,7 @@ fn unix_epoll_one_shot_rearm_retains_direction_and_failed_copy_preserves_event()
     handle_readiness_changes(&mut r);
     assert_eq!(
         r.managed[0].readiness_wait.unwrap().sources,
-        READY_OBJECT | READY_UNIX | READY_UNIX_READ
+        READY_OBJECT | object_readable(r.linux_file(1, ep).unwrap().resource) | READY_UNIX | READY_UNIX_READ
     );
     r.unix_queries.set(0);
     r.unix_ready = LINUX_POLLIN;

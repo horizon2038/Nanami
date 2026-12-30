@@ -41,8 +41,8 @@ impl PollLocality {
     }
 }
 
-// The low 16 bits identify general sources. Counter updates and DRM events
-// target readers or writers of one open description. Aliases share its ID.
+// The low 16 bits identify general sources. Counter updates, DRM events
+// and epoll changes target a single description. Aliases share its ID.
 // A bucket collision merely causes an extra live scan.
 const HINT_BASE: u32 = 16;
 const HINT_BUCKETS: u32 = (Word::BITS - HINT_BASE) / 2;

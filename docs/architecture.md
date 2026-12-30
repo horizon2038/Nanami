@@ -507,13 +507,18 @@ existing one-shot deadline scheduler.
 
 Alter/Linux records the task slots parked for sleep and descriptor readiness
 in separate bitmaps. Both walks recheck the current task, preserve slot
-order and inspect every slot beyond the bitmap. An eventfd update or a
-new DRM flip or vblank event visits waiters for poll objects. A hint
+order and inspect every slot beyond the bitmap. An eventfd update, a DRM
+flip or vblank event, or an epoll registration change visits waiters
+for poll objects. A hint
 based on the open file description and direction skips unrelated
 waits when the file table is stable. Aliases share the hint. A collision
 causes an extra scan. If a thread sharing the file table could have
 replaced a descriptor, Alter checks the current set of descriptors.
-Close and registration changes still wake the broader set of waiters.
+An epoll wait includes the epoll description itself, even if the set is
+empty or every watch is disarmed. A peer can register an already ready
+descriptor or rearm a one-shot through an alias. On deletion, a parked
+wait refreshes its interests to drop the old provider. Final close still
+wakes the broader set of waiters.
 
 A full poll scan records Unix socket
 interests across the entire array. While the file table generation is

@@ -101,7 +101,8 @@ pub(super) fn control(
         (events, data)
     };
     let terminal = runtime.terminal_id(pid).unwrap_or(0);
-    let epoll = object_mut(runtime, epoll.resource)?;
+    let id = epoll.resource;
+    let epoll = object_mut(runtime, id)?;
     let index = epoll
         .watches
         .iter()
@@ -147,7 +148,7 @@ pub(super) fn control(
     } else if events & EDGE != 0 && file.kind == LinuxFileKind::SocketUnix {
         super::unix::note_edge_interest(runtime, file.resource, events as u16);
     }
-    runtime.readiness_changes |= READY_OBJECT;
+    runtime.readiness_changes |= object_readable(id);
     Ok(0)
 }
 
@@ -190,7 +191,13 @@ pub(super) fn sources(runtime: &Runtime, id: Word) -> Word {
 fn interests(runtime: &Runtime, id: Word) -> Result<EpollSources, i32> {
     let epoll = object(runtime, id)?;
     if let Some(interests) = epoll.source_mask.get() { return Ok(interests); }
-    let mut interests = EpollSources { sources: READY_OBJECT, endpoints: (0, 0) };
+    // A peer can add a ready watch to an empty set or rearm a one-shot
+    // through a duplicate FD. Include this description even when none
+    // of the watched providers can wake the caller yet.
+    let mut interests = EpollSources {
+        sources: READY_OBJECT | object_readable(id),
+        endpoints: (0, 0),
+    };
     let mut unix = UnixWakeTargets::EMPTY;
     let mut pipes = (0, 0);
     for watch in epoll.watches.iter().filter(|watch| watch.armed) {

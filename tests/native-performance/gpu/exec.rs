@@ -565,6 +565,7 @@ fn uncertain_fresh_dma_split_quarantines_the_entire_rounded_grant() {
     hw.0.borrow_mut().refuse_partition = false;
     let usage = ctx.buffer_memory().unwrap();
     assert_eq!((usage.live, usage.peak, usage.reserved), (0, 8, 24));
+    assert_eq!(ctx.idle_pages(), (8, 8));
     ctx.allocate(2, 7 * PAGE).unwrap();
     assert_eq!(ctx.map(2).unwrap().local(), old);
     ctx.allocate(3, 16 * PAGE).unwrap();
@@ -641,6 +642,36 @@ fn dma_parts_pin_and_scrub_only_their_own_pages_then_rejoin() {
 }
 
 #[test]
+fn idle_pages_separate_reusable_extents_from_charged_and_pinned_storage() {
+    let hw = reset();
+    let mut ctx = limited(7, 16 * PAGE, |_, _| unreachable!());
+    assert_eq!(ctx.idle_pages(), (0, 0));
+    ctx.allocate(1, 12 * PAGE).unwrap();
+    ctx.allocate(2, 3 * PAGE).unwrap();
+    ctx.close(1).unwrap();
+    let pinned = ctx.map(2).unwrap();
+    ctx.close(2).unwrap();
+    assert_eq!(ctx.idle_pages(), (12, 12));
+    ctx.allocate(3, 4 * PAGE).unwrap();
+    ctx.allocate(4, 2 * PAGE).unwrap();
+    ctx.close(3).unwrap();
+    // The middle two pages are still in use. Neither side can
+    // satisfy seven pages, even with another grant of one page.
+    assert_eq!(ctx.allocate(5, 7 * PAGE), Err(RequestError::Unsupported));
+    assert_eq!(ctx.idle_pages(), (10, 6));
+    drop(pinned);
+    assert_eq!(ctx.idle_pages(), (13, 6));
+    ctx.close(4).unwrap();
+    assert_eq!(ctx.idle_pages(), (15, 12));
+    // A failed split takes its entire original grant out of circulation.
+    hw.0.borrow_mut().refuse_partition = true;
+    assert_eq!(ctx.allocate(6, 2 * PAGE), Err(RequestError::Transport));
+    assert_eq!(ctx.idle_pages(), (12, 12));
+    let pages = ctx.buffer_memory().unwrap();
+    assert_eq!((pages.live, pages.reserved, pages.budget), (0, 15, 16));
+}
+
+#[test]
 fn unconfirmed_dma_partition_is_quarantined_without_scrubbing_or_reuse() {
     let hw = reset();
     let mut ctx = limited(7, 3 * PAGE, |_, _| unreachable!());
@@ -655,6 +686,7 @@ fn unconfirmed_dma_partition_is_quarantined_without_scrubbing_or_reuse() {
     hw.0.borrow_mut().refuse_partition = false;
     let usage = ctx.buffer_memory().unwrap();
     assert_eq!((usage.live, usage.peak, usage.reserved, usage.budget), (0, 3, 3, 3));
+    assert_eq!(ctx.idle_pages(), (0, 0));
     assert_eq!(ctx.allocate(2, PAGE), Err(RequestError::Unsupported));
     assert_eq!(ctx.allocate(2, 3 * PAGE), Err(RequestError::Unsupported));
     assert!(unsafe { std::slice::from_raw_parts(local as *const u8, 3 * PAGE) }

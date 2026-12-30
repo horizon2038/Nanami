@@ -204,9 +204,10 @@ impl<E: Engine> Resident<E> {
         let requested = unsafe { *size } as Word;
         let allocation = vm.create(requested);
         if let Err(error) = allocation {
+            let (idle, largest) = vm.context.idle_pages();
             nanami_runtime::println!(
-                "[intel-graphics] BO allocation failed bytes={} error={} pages={:?}",
-                requested, error, vm.buffer_memory()
+                "[intel-graphics] BO allocation failed bytes={} error={} pages={:?} idle_pages={} largest_idle_pages={}",
+                requested, error, vm.buffer_memory(), idle, largest
             );
         }
         status(allocation.map(|(id, bytes)| unsafe {

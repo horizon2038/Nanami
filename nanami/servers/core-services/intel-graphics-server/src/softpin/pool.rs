@@ -74,6 +74,7 @@ pub struct BufferPool {
     remaining: Cell<Word>,
     live: Cell<Word>,
     peak: Cell<Word>,
+    quarantined: Cell<Word>,
     idle: RefCell<Idle>,
 }
 
@@ -84,6 +85,7 @@ impl BufferPool {
             remaining: Cell::new(budget),
             live: Cell::new(0),
             peak: Cell::new(0),
+            quarantined: Cell::new(0),
             idle: RefCell::new(Idle::default()),
         })
     }
@@ -96,6 +98,16 @@ impl BufferPool {
             reserved: pages(self.budget - self.remaining.get())?,
             budget: pages(self.budget)?,
         })
+    }
+
+    /// Total reusable pages and the largest single idle extent. A failed
+    /// request must not need to walk a potentially fragmented pool.
+    pub fn idle_pages(&self) -> (Word, Word) {
+        let reserved = self.budget - self.remaining.get();
+        let reusable = reserved - self.live.get() - self.quarantined.get();
+        let largest = self.idle.borrow().sizes.last().map_or(0, |&(bytes, _)| bytes);
+        debug_assert!(largest <= reusable);
+        (reusable / PAGE, largest / PAGE)
     }
 
     /// Called on a miss. Repeated small increases would strand every old
@@ -143,7 +155,9 @@ impl BufferPool {
             if run.partition.is_none() {
                 // No mutable borrow spans the IPC. If Alpha cannot confirm
                 // uniqueness the entire grant stays charged and unavailable.
-                nanami_runtime::prepare_render_dma_pages(run.local, run.bytes)?;
+                nanami_runtime::prepare_render_dma_pages(run.local, run.bytes).inspect_err(|_| {
+                    self.quarantined.set(self.quarantined.get() + run.bytes);
+                })?;
                 run.partition = Some(run.local);
             }
             self.idle.borrow_mut().insert(Extent {

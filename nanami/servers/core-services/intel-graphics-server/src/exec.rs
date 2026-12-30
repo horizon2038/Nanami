@@ -188,6 +188,10 @@ impl<E: Engine> Context<E> {
         self.pool.memory()
     }
 
+    pub fn idle_pages(&self) -> (Word, Word) {
+        self.pool.idle_pages()
+    }
+
     pub fn lost(&self) -> bool {
         self.lost
     }

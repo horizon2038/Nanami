@@ -98,6 +98,17 @@ request, usage and limit when a request exceeds the remaining heap.
 Compare that line with `BO allocation failed` to distinguish this check
 from exhaustion or fragmentation in the shared allocator.
 
+On a BO failure, the Intel service reports the pool after the failed
+attempt. `idle_pages` counts reusable 4 KiB pages and
+`largest_idle_pages` gives the size of the largest single idle extent.
+Round the requested bytes up to pages and compare with both
+`largest_idle_pages` and the remaining budget (`budget - reserved`).
+If neither can cover the request but `idle_pages + budget - reserved`
+can, the available space is fragmented. A fresh allocation also depends
+on Alpha finding contiguous physical memory. Pages still mapped by a
+client stay in `live`. A grant whose split Alpha could not confirm
+stays charged in `reserved` and is excluded from `idle_pages`.
+
 ### Cost of clearing a reused buffer
 
 The driver zeroes every extent before handing it to a new owner.

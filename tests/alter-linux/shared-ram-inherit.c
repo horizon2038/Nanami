@@ -82,7 +82,53 @@ static int trial(word size, int fault_check) {
     TEXT(" wait_ns="); number(finished - forked); TEXT("\n");
     return 1;
 }
+/* Sealed shared memfds are faulted in on demand. Include an offset,
+ * gaps, a singleton and a protection change crossing page 17 of a run. */
+static int sparse_trial(void) {
+    const word page = 4096, bytes = 32 * 1024 * 1024, offset = 3 * page;
+    long fd = call(319, (word)"sparse-inherit", 2, 0);
+    if (fd < 0 || call(77, fd, offset + bytes, 0) != 0
+        || call(72, fd, 1033, 7) != 0) { return 0; }
+    long base = linux_call(9, 0, bytes, 3, 1, fd, offset);
+    if (base < 0 || call(3, fd, 0, 0) != 0) { return 0; }
+    volatile unsigned char *a = (volatile unsigned char *)base;
+    /* Bound RAM read-ahead at the end of each short run. */
+    if (call(10, base + 42 * page, page, 0) != 0
+        || call(10, base + 100 * page, page, 0) != 0) { return 0; }
+    for (word i = 5; i < 42; ++i) { a[i * page] = i; }
+    a[99 * page] = 0xab;
+    for (word i = 0; i < 25; ++i) { a[bytes - (25 - i) * page] = 99 + i; }
+    if (call(10, base + 21 * page, 3 * page, 1) != 0) { return 0; }
+    word before = now();
+    long child = call(57, 0, 0, 0);
+    if (child < 0) { return 0; }
+    if (child == 0) {
+        int good = a[99 * page] == 0xab && a[101 * page] == 0;
+        for (word i = 5; i < 42; ++i) {
+            if (a[i * page] != i) { good = 0; }
+        }
+        for (word i = 0; i < 25; ++i) {
+            if (a[bytes - (25 - i) * page] != 99 + i) { good = 0; }
+        }
+        a[20 * page] = 0x21; a[24 * page] = 0x25;
+        a[101 * page] = 0xbe; a[bytes - 1] = 0xef;
+        call(60, good ? 0 : 1, 0, 0);
+        return 0;
+    }
+    word forked = now();
+    if (before == 0 || forked < before || !waited(child, 0)
+        || a[20 * page] != 0x21 || a[24 * page] != 0x25
+        || a[101 * page] != 0xbe || a[bytes - 1] != 0xef) { return 0; }
+    child = call(57, 0, 0, 0);
+    if (child < 0) { return 0; }
+    if (child == 0) { a[22 * page] = 0; call(60, 1, 0, 0); return 0; }
+    if (!waited(child, 11) || a[22 * page] != 22
+        || call(11, base, bytes, 0) != 0) { return 0; }
+    TEXT("SPARSE-INHERIT pages=63 fork_ns="); number(forked - before); TEXT("\n");
+    return 1;
+}
 int test_main(void) {
+    if (!sparse_trial()) { TEXT("SPARSE-INHERIT-FAIL\n"); return 1; }
     if (!trial(17, 0) || !trial(17 * 4096 + 17, 0)) {
         TEXT("SHARED-INHERIT-FAIL\n"); return 1;
     }

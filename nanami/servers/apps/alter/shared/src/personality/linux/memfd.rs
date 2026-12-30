@@ -1035,6 +1035,51 @@ pub(crate) fn bus_fault(runtime: &Runtime, pid: Word, address: Word) -> bool {
     })
 }
 
+// Only the suspended fork child is being changed. A hole has no
+// native leaf in either process. Never release it or fault it in here.
+fn inherit_resident_pages(
+    runtime: &Runtime, id: Word, parent: Word, mapping: MemoryMapping, valid: Word,
+) -> Result<(), i32> {
+    let pages = file_aliases(runtime, id, parent, mapping.base, mapping.base + valid)?;
+    if pages.is_empty() { return Ok(()); }
+    let memory = object(runtime, id)?;
+    let group = runtime.vm_group(parent);
+    let child = runtime.vm_group(mapping.pid);
+    let batch = option_env!("NANAMI_BATCH_SHARED_INHERIT") != Some("0")
+        && option_env!("NANAMI_BATCH_SHARED_RAM") != Some("0");
+    for run in pages.chunk_by(|&a, &b| batch && a + LINUX_PAGE_SIZE == b) {
+        let base = run[0];
+        let count = run.len();
+        {
+            let aliases = memory.resident.borrow();
+            if run.iter().any(|&va| aliases.get(&(group, va)) != Some(&FilePageState::Resident)) {
+                return Err(EIO);
+            }
+        }
+        if count == 1 {
+            nanami_runtime::request_process_mapping_release_sparse(mapping.pid, base, LINUX_PAGE_SIZE)
+                .map_err(map_request_error)?;
+            alias_page(runtime, id, mapping, base - mapping.base)?;
+            continue;
+        }
+        let bytes = count * LINUX_PAGE_SIZE;
+        let span = MemoryMapping {
+            base, bytes, offset: mapping.offset + (base - mapping.base), ..mapping
+        };
+        // A failed SHARE can leave a mapped prefix without final rights.
+        // Keep it pending until fork cleanup discards this VM. Never retry
+        // the batch or expose any of it as a completed fault on failure.
+        let mark = |state| {
+            let mut aliases = memory.resident.borrow_mut();
+            for &va in run { aliases.insert((child, va), state); }
+        };
+        mark(FilePageState::Pending);
+        inherit_shared_ram(runtime, id, span, bytes)?;
+        mark(FilePageState::Resident);
+    }
+    Ok(())
+}
+
 pub(super) fn inherit(runtime: &mut Runtime, parent: Word, child: Word) -> Result<(), i32> {
     let maps: Snapshot<_> = mappings(runtime, parent).collect();
     for &(id, mapping) in maps.iter() {
@@ -1052,17 +1097,7 @@ pub(super) fn inherit(runtime: &mut Runtime, parent: Word, child: Word) -> Resul
             LINUX_PAGE_SIZE,
         ));
         if mapping.on_demand {
-            let pages = file_aliases(runtime, id, parent, mapping.base, mapping.base + valid)?;
-            let group = runtime.vm_group(parent);
-            let memory = object(runtime, id)?;
-            for &target in pages.iter() {
-                if memory.resident.borrow().get(&(group, target)) != Some(&FilePageState::Resident) {
-                    return Err(EIO);
-                }
-                nanami_runtime::request_process_mapping_release_sparse(child, target, LINUX_PAGE_SIZE)
-                    .map_err(map_request_error)?;
-                alias_page(runtime, id, child_mapping, target - mapping.base)?;
-            }
+            inherit_resident_pages(runtime, id, parent, child_mapping, valid)?;
             continue;
         }
         if mapping.shared && valid > LINUX_PAGE_SIZE

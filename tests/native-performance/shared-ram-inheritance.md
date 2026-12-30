@@ -34,7 +34,32 @@ entry. Equal rights coalesce, but readonly, PROT_NONE and RX transitions remain
 distinct. One-page and empty valid ranges keep the original path and need no
 new negotiation. For larger shared mappings the constructor releases any
 EOF tail in separate batches only after protecting the valid portion.
-Demand-paged files and private mappings keep their existing paths.
+
+### Sparse shared mappings
+
+For a demand-paged file or a fixed-size shared memfd, fork walks the
+parent VM group's resident addresses within the valid part of the mapping.
+The final partial page counts as one page. The walk stops at each gap and
+leaves it for the first access. A singleton uses the one-page operation.
+Longer runs share the same batching code as ordinary shared RAM, with the
+file offset adjusted to the beginning of the run.
+
+An incomplete parent alias stops the fork. In the unpublished child a run
+stays pending until every SHARE and protection request has succeeded.
+An error discards the child, including any partially installed prefix.
+Private mappings continue to use their existing path.
+
+The `shared-ram-inherit` guest test also maps a 32 MiB sealed memfd at
+a nonzero file offset. It touches 63 pages, limits read-ahead with guard
+pages, and marks three pages read-only across a SHARE boundary. The child
+checks the data and modifies both existing pages and a previously untouched
+page. A second child must receive SIGSEGV on a protected write.
+
+A four-vCPU Nanami KVM run alternated the two paths after one warm-up
+on the same boot. For the first fork in this test, eight samples per path
+gave a median of 1.93 ms for one-page inheritance and 1.36 ms for batched
+inheritance. The elapsed time includes creating the child. This measurement
+covers the freestanding test, independent of browser frame timing.
 
 ## Release batching during fork
 

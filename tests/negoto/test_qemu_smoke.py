@@ -87,8 +87,12 @@ class LaunchObservationTests(unittest.TestCase):
             args = SimpleNamespace(scope_disk_readout=False, app_syscall_scope=None,
                                    tinycore_file_mapping=file_mapping, app_launch_timeline=timeline,
                                    tinycore_apps=apps, debian=False, debian_desktop=False)
-            exec(code, dict(args=args, time=clock, re=re,
-                            wait_for=lambda predicate: observations.append(bool(predicate(serial)))))
+            def observe(predicate):
+                observations.append(bool(predicate(serial)))
+                self.assertTrue(predicate(serial + "[               shell] input-ready\n"))
+                self.assertFalse(predicate("[               shell] input-ready\n"))
+
+            exec(code, dict(args=args, time=clock, re=re, wait_for=observe))
             diagnostic = file_mapping or timeline or apps
             self.assertEqual(observations, [diagnostic])
             self.assertEqual(clock.now, 10_000_000_000 if diagnostic else 0)

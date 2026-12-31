@@ -491,7 +491,9 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
                      or "[              honoka] initial render done" in text
                      or "[              honoka] online" in text)
         else:
-            wait_for(lambda text: re.search(r"\[\s*shell\] font init end", text)
+            # SMP output can split the font line. The same shell emits
+            # input-ready later. Still require the compositor to be ready.
+            wait_for(lambda text: re.search(r"\[\s*shell\] (?:font init end|input-ready)", text)
                      and ("[              honoka] online" in text
                           or "[              honoka] initial render done" in text))
         time.sleep(2)

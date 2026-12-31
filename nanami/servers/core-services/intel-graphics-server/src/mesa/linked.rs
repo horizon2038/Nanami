@@ -68,6 +68,7 @@ backends! {
     fn nn_vkr_detach(context: *mut c_void, id: u32) -> bool;
     fn nn_vkr_unmap(context: *mut c_void, blob: u64) -> bool;
     fn nn_vkr_share_types(context: *mut c_void, blob: u64) -> u32;
+    fn nn_vkr_export_bo(context: *mut c_void, blob: u64, bytes: usize, memory_types: *mut u32) -> u32;
     fn nn_vkr_fence(context: *mut c_void, ring: u32, cookie: u64) -> bool;
     fn nn_vkr_defer(context: *mut c_void, ring: u32) -> u32;
     fn nn_vkr_poll(context: *mut c_void, take: bool, closing: bool) -> u64;

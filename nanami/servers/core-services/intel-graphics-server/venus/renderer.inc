@@ -1,5 +1,8 @@
 /* Compiled inside vkr_context.c to share the upstream resource table. */
 #include "nanami_renderer.h"
+#ifdef NN_PRIVATE_IMPORT
+#include "resource.h"
+#endif
 
 size_t nn_vkr_caps(void *dst, size_t bytes)
 {
@@ -106,6 +109,26 @@ uint32_t nn_vkr_share_types(struct vkr_context *ctx, uint64_t blob)
    return mem && mem->mapping && mem->might_export && mem->memory_type_index < 32
       ? 1u << mem->memory_type_index : 0;
 }
+
+#ifdef NN_PRIVATE_IMPORT
+/* A shareable device-local allocation can lack HOST_VISIBLE. Resolve its
+ * backing object without mapping it or installing a CPU release callback.
+ * The caller pins this handle in the same producer before the next submit.
+ */
+uint32_t nn_vkr_export_bo(struct vkr_context *ctx, uint64_t blob, size_t bytes,
+                          uint32_t *memory_types)
+{
+   struct vkr_device_memory *mem = lookup_memory(ctx, blob);
+   if (!mem || !memory_types || !mem->might_export || mem->mapping ||
+       vkr_context_get_fatal(ctx) || mem->memory_type_index >= 32 ||
+       !mem->allocation_size || mem->allocation_size > UINT64_MAX - 4095 ||
+       bytes != ((mem->allocation_size + 4095) & ~UINT64_C(4095)))
+      return 0;
+
+   *memory_types = 1u << mem->memory_type_index;
+   return nn_anv_export_bo(mem->base.handle.device_memory);
+}
+#endif
 
 bool nn_vkr_unmap(struct vkr_context *ctx, uint64_t blob)
 {

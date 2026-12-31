@@ -13,6 +13,7 @@ struct nn_import_memory {
 };
 
 int nn_resource_info(uint32_t id, uint64_t *bytes, uint32_t *memory_types);
+uint32_t nn_anv_export_bo(VkDeviceMemory memory);
 
 #ifdef NN_ANV
 VkResult nn_anv_import_bo(struct anv_device *device, uint32_t resource,

@@ -103,7 +103,7 @@ impl GpuBuffer {
         write: bool,
     ) -> Result<Word, RequestError> {
         if self.shared.get()
-            || !self.pool.ptr_eq(&Rc::downgrade(owner))
+            || !self.belongs_to(owner)
             || bytes == 0
             || offset >= self.bytes
             || bytes > self.bytes - offset
@@ -144,8 +144,12 @@ impl GpuBuffer {
         Ok(())
     }
 
+    pub(super) fn belongs_to(&self, owner: &Rc<BufferPool>) -> bool {
+        self.pool.ptr_eq(&Rc::downgrade(owner))
+    }
+
     pub fn shared_address(&self, owner: &Rc<BufferPool>) -> Result<*mut u8, RequestError> {
-        if !self.shared.get() || !self.pool.ptr_eq(&Rc::downgrade(owner)) {
+        if !self.shared.get() || !self.belongs_to(owner) {
             return Err(RequestError::InvalidArgument);
         }
         Ok(self.local as *mut u8)

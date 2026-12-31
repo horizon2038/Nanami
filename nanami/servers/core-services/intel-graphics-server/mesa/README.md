@@ -88,12 +88,14 @@ archives and the matching server together. The inventory includes the
 GT timestamp frequency so Mesa and the command streamer agree on the
 period of Vulkan timestamps. The resource callback resolves
 a supervisor-authorized Venus resource to its page span, original memory
-type and producer-local GEM handle. The renderer accepts coherent mapped
-allocations requested for DMA-BUF export and pins the complete BO. The
-recipient binds the same pages into its own PPGTT. A repeated import in
-one producer reuses its handle. Removing the grant prevents new imports
-while existing handle and mapping references retain the pages. No host fd
-or physical address crosses the Venus interface.
+type and producer-local GEM handle. The renderer pins the complete BO
+for DMA-BUF export. A CPU mapping requires coherent host-visible memory.
+For device-only exports, the private ICD identifies the dedicated BO
+directly. The server retains it without calling `vkMapMemory` or lending
+CPU pages. The recipient binds the same pages into its own PPGTT.
+Repeated imports in one producer reuse the handle. Removing the grant
+prevents new imports while existing handles and mappings retain the pages.
+No host fd or physical address crosses the Venus interface.
 
 For the supervised Venus endpoint, Alter/Linux owns the SYNC_FD files.
 Queue markers track the original submissions. The decoder consumes

@@ -254,6 +254,18 @@ impl<E: Engine> nanami_gpu::render::Driver for Device<'_, E> {
             if !r.attached {
                 return Err(RequestError::Protocol);
             }
+        } else if flags & MAPPABLE == 0 {
+            // Only SHAREABLE can reach here. Keep the producer's complete
+            // BO alive independently of VkDeviceMemory, with no CPU loan.
+            let mut types = 0;
+            let handle = unsafe { (self.driver.ops.nn_vkr_export_bo)(renderer, blob, bytes, &mut types) };
+            let grant = c.producer.access(self.vm, |vm| {
+                let grant = vm.export_device(handle, bytes, types)?;
+                vm.authorize(id, &grant)?;
+                Ok(grant)
+            })?;
+            self.grants.entries.insert(id, grant);
+            return Ok((id, Pages::DeviceOnly));
         } else {
             let cookie = Rc::as_ptr(&r.released).cast_mut().cast();
             c.producer.call(self.vm, self.driver, || unsafe {
@@ -272,11 +284,6 @@ impl<E: Engine> nanami_gpu::render::Driver for Device<'_, E> {
                 })?;
                 self.grants.entries.insert(id, grant);
             }
-        }
-        // Retain the private pin and export grant for device attachment.
-        // The supervisor must receive no memory loan for a GPU-only blob.
-        if flags & MAPPABLE == 0 {
-            return Ok((id, Pages::DeviceOnly));
         }
         loan::confirm(r.pin.as_ref(), r.local, bytes)?;
         let pages = r.loan.lend_buffer(peer, r.local, bytes, r.pin.as_ref(), true)?;

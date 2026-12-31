@@ -12,7 +12,7 @@ HERE = Path(__file__).resolve().parent
 CC = ["zig", "cc", "-target", "x86_64-linux-musl", "-fPIC", "-femulated-tls",
       "-O2", "-fno-sanitize=all", "-fno-stack-protector", "-ffreestanding",
       "-mno-red-zone", "-ffunction-sections", "-fdata-sections", "-fno-builtin"]
-VENUS = tuple("nn_vkr_" + op for op in "caps create destroy submit fence defer poll attach detach map unmap share_types".split())
+VENUS = tuple("nn_vkr_" + op for op in "caps create destroy submit fence defer poll attach detach map unmap share_types export_bo".split())
 EXPORTS = VENUS + ("nanami_intel_step", "nanami_intel_run", "nanami_intel_init", "nanami_intel_probe", "vk_icdGetInstanceProcAddr",
            "vk_icdGetPhysicalDeviceProcAddr", "vk_icdNegotiateLoaderICDInterfaceVersion")
 
@@ -44,6 +44,18 @@ def adapt(name, text, once, splice):
       }""")
         marker = "   if (fd_info && fd_info->handleType) {"
         text = once(text, marker, '#include "native/import.inc"\n' + marker)
+        # The two private ICDs use different BO layouts. Keep their handles
+        # local to the active producer and never export a slab allocation.
+        external = ("bo->is_external" if "hasvk" in name else
+                    "!bo->slab_parent && anv_bo_is_external(bo)")
+        text += f"""
+uint32_t nn_anv_export_bo(VkDeviceMemory memory)
+{{
+   ANV_FROM_HANDLE(anv_device_memory, mem, memory);
+   const struct anv_bo *bo = mem->bo;
+   return bo && {external} ? bo->gem_handle : 0;
+}}
+"""
     if name == "util/perf/u_trace.c":
         # The non-Perfetto context knows its complete trace mask at init.
         # Avoid starting a worker for a disabled tracing facility.

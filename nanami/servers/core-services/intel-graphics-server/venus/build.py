@@ -117,7 +117,8 @@ def adapt(name, src, native=False):
    void (*release)(void *, void *, size_t);""")
     if name == "vkr_device_memory.c":
         if native:
-            src = '#include "resource.h"\n' + src
+            header = '#include "vkr_device_memory.h"'
+            src = once(src, header, header + '\n#include "resource.h"')
         src = splice(src, "   /* translate VkImportMemoryResourceInfoMESA",
                      "   mem->device = dev;", (HERE / "memory.inc").read_text())
         src = splice(src, "   mem->might_export = might_export;", "   mem->allocation_size =")
@@ -227,13 +228,14 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(args.j) as pool:
         objs = list(pool.map(compile_unit, units))
     partial = out / "renderer.ro"
+    exports = EXPORTS + (["nn_vkr_export_bo"] if args.native else [])
     run("ld.lld", "-r", "--gc-sections", "--strip-debug", "-o", partial,
-        *["--undefined=" + name for name in EXPORTS], *objs)
+        *["--undefined=" + name for name in exports], *objs)
     # Localize virglrenderer's older copy of Mesa util, so that it cannot
     # resolve (or interpose on) any of the resident Vulkan driver's symbols.
     rename = ["--redefine-sym=vkGetInstanceProcAddr=vk_icdGetInstanceProcAddr"] if args.native else []
     run("llvm-objcopy", "--strip-debug", *rename,
-        *["--keep-global-symbol=" + name for name in EXPORTS], partial, out / "renderer.o")
+        *["--keep-global-symbol=" + name for name in exports], partial, out / "renderer.o")
 
 
 if __name__ == "__main__":

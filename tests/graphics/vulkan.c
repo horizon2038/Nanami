@@ -445,7 +445,7 @@ static int render(int argc, char **argv, unsigned client, int gate, int abrupt) 
     if (imported) {
         // The compute shader and descriptor address consecutive pixels.
         external_require(dri3_stride(target) == SIDE * 4, "tightly packed XRGB rows");
-        host = external_storage(gpu, dri3_fd(target), dri3_size(target), usage, &out);
+        host = external_storage(gpu, dri3_fd(target), dri3_size(target), usage, 0, &out);
     } else {
         VK(vkCreateBuffer(device, &(VkBufferCreateInfo){
             .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = readback, .usage = usage,

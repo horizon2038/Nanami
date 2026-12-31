@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <linux/sync_file.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 
 enum sharing_mode { NO_SHARING, SHARED_PIXELS, SHARED_SYNC, SHARED_FENCE,
                     SHARED_MAP, SHARED_QUEUE, SHARED_ABANDON };
@@ -64,7 +65,7 @@ static int transfer_fd(int socket, int fd) {
 
 // A successful Vulkan import takes ownership of the supplied fd.
 static VkDeviceMemory external_storage(VkPhysicalDevice gpu, int fd, VkDeviceSize bytes,
-                                       VkBufferUsageFlags usage, VkBuffer *out) {
+                                       VkBufferUsageFlags usage, int device_only, VkBuffer *out) {
     const int receiver = fd >= 0;
     const VkExternalMemoryHandleTypeFlagBits type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
     VkExternalBufferProperties props = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
@@ -106,8 +107,14 @@ static VkDeviceMemory external_storage(VkPhysicalDevice gpu, int fd, VkDeviceSiz
         VK(fd_props(device, type, import_info.fd, &allowed));
         req.memoryTypeBits &= allowed.memoryTypeBits;
     }
-    const uint32_t flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    uint32_t index = memory_type(req, flags, VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    if (device_only) {
+        for (uint32_t i = 0; i < memory.memoryTypeCount; ++i)
+            if (memory.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
+                req.memoryTypeBits &= ~(1u << i);
+    }
+    const uint32_t flags = device_only ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+        : VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    uint32_t index = memory_type(req, flags, device_only ? 0 : VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
     if (profile_sharing())
         printf("shared memory type=%u flags=%#x\n", index, memory.memoryTypes[index].propertyFlags);
     VkDeviceMemory allocation;
@@ -238,25 +245,47 @@ static void verify_fill(const uint32_t *words, size_t count, uint32_t value, uns
     }
 }
 
+static int export_memory_fd(VkDeviceMemory allocation) {
+    PFN_vkGetMemoryFdKHR get_fd =
+        (PFN_vkGetMemoryFdKHR)vkGetDeviceProcAddr(device, "vkGetMemoryFdKHR");
+    external_require(get_fd != NULL, "vkGetMemoryFdKHR dispatch");
+    int fd;
+    VK(get_fd(device, &(VkMemoryGetFdInfoKHR){
+        .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, .memory = allocation,
+        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+    }, &fd));
+    return fd;
+}
+
+// Chromium exports small, non-host-visible allocations during GPU startup.
+// Keep only the fd alive between freeing the original and importing it.
+static void external_device_only(VkPhysicalDevice gpu, int socket, int receiver) {
+    int fd = -1;
+    if (receiver) {
+        fd = transfer_fd(socket, -1);
+        external_require(mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0) == MAP_FAILED,
+                         "device-only DMA-BUF must not expose CPU pages");
+    }
+    VkBuffer buffer;
+    VkDeviceMemory allocation = external_storage(gpu, fd, 4096,
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, 1, &buffer);
+    if (!receiver) fd = export_memory_fd(allocation);
+    vkDestroyBuffer(device, buffer, NULL);
+    vkFreeMemory(device, allocation, NULL);
+    if (!receiver) transfer_fd(socket, fd);
+    else puts("PASS 4096-byte device-only DMA-BUF import after exporter release");
+}
+
 static void external_buffer(VkPhysicalDevice gpu, VkQueue queue, uint32_t family,
                             int socket, int receiver, enum sharing_mode mode, const char *backend) {
-    const VkExternalMemoryHandleTypeFlagBits type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    if (mode == SHARED_ABANDON) external_device_only(gpu, socket, receiver);
     VkBuffer buffer;
     int input = receiver ? transfer_fd(socket, -1) : -1;
     VkDeviceMemory allocation = external_storage(gpu, input, BYTES,
-        VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, &buffer);
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0, &buffer);
     void *mapping;
     VK(vkMapMemory(device, allocation, 0, BYTES, 0, &mapping));
-    if (!receiver) {
-        PFN_vkGetMemoryFdKHR get_fd =
-            (PFN_vkGetMemoryFdKHR)vkGetDeviceProcAddr(device, "vkGetMemoryFdKHR");
-        external_require(get_fd != NULL, "vkGetMemoryFdKHR dispatch");
-        int fd;
-        VK(get_fd(device, &(VkMemoryGetFdInfoKHR){
-            .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, .memory = allocation, .handleType = type,
-        }, &fd));
-        transfer_fd(socket, fd);
-    }
+    if (!receiver) transfer_fd(socket, export_memory_fd(allocation));
     if (mode == SHARED_MAP || queue_test(mode)) {
         if (queue_test(mode)) external_queues(gpu, queue, socket, receiver, backend);
         // CPU access only. Check the whole allocation from both processes,

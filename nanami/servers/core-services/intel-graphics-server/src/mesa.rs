@@ -34,7 +34,7 @@ struct Alias {
     refs: Word,
 }
 
-/// A whole, coherent allocation selected by the private renderer. These
+/// A whole allocation selected by the private renderer. These
 /// references never cross IPC. The supervisor sees only a resource number.
 #[derive(Clone)]
 pub struct Grant {
@@ -242,6 +242,14 @@ impl<E: Engine> Resident<E> {
         }
         let alias = self.accounts.aliases.get(&handle).ok_or(RequestError::Protocol)?;
         let pin = self.context.export(&alias.mapping)?;
+        Ok(Grant { pin, home: self.home.clone(), bytes, memory_types })
+    }
+
+    pub fn export_device(&self, handle: u32, bytes: Word, memory_types: u32) -> Result<Grant, RequestError> {
+        if !memory_types.is_power_of_two() {
+            return Err(RequestError::InvalidArgument);
+        }
+        let pin = self.context.export_device(handle, bytes)?;
         Ok(Grant { pin, home: self.home.clone(), bytes, memory_types })
     }
 

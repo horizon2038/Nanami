@@ -313,6 +313,51 @@ fn producer_handles_and_syncs_are_private_with_a_shared_residency_limit() {
 }
 
 #[test]
+fn device_only_grants_survive_exporter_release_and_never_map_into_the_importer() {
+    use crate::mesa::{abi::Resource, Client};
+    let hw = reset();
+    let mut vm = resident(1, |root, batch| {
+        assert_ne!(hw.0.borrow().ppgtt(root, batch), 0);
+        Retirement::Retired
+    });
+    let (mut producer, mut consumer) = (Client::default(), Client::default());
+    let grant = vm.with_client(&mut producer, |vm| {
+        let (bo, _) = vm.create(PAGE).unwrap();
+        assert!(vm.export_device(0, PAGE, 1).is_err());
+        assert!(vm.export_device(bo, PAGE - 1, 1).is_err());
+        assert!(vm.export_device(bo, PAGE, 0).is_err());
+        assert!(vm.export_device(bo, PAGE, 3).is_err());
+        let grant = vm.export_device(bo, PAGE, 1).unwrap();
+        vm.close(bo).unwrap();
+        grant
+    }).unwrap();
+    assert!(producer.drained());
+    assert_eq!(vm.buffer_memory().unwrap().live, 1);
+    let mut other = resident(1, |_, _| unreachable!());
+    assert!(other.authorize(1, &grant).is_err());
+    vm.with_client(&mut consumer, |vm| {
+        vm.authorize(1, &grant).unwrap();
+        drop(grant);
+        let mut request = Resource { id: 1, op: 1, bytes: PAGE as u64, memory_type: 0, handle: 0 };
+        unsafe { vm.with_api(|api| {
+            let mut wrong = Resource { memory_type: 1, ..request };
+            assert_ne!((api.resource)(api.state, &mut wrong), 0);
+            assert_eq!((api.resource)(api.state, &mut request), 0);
+        }) };
+        vm.revoke(1);
+        let imported = request.handle;
+        assert!(unsafe { vm.map(imported, 0, PAGE) }.is_err());
+        assert!(vm.export_device(imported, PAGE, 1).is_err());
+        assert!(vm.create(PAGE).is_err());
+        let batch = Binding::new(imported, PAGE, ADDRESS_48 | PINNED, PAGE);
+        assert_eq!(vm.execute(&ExecBuffer { objects: &[batch], ..REQUEST }), Ok(Outcome::Complete));
+        vm.close(imported).unwrap();
+    }).unwrap();
+    assert!(consumer.drained() && vm.drained());
+    assert_eq!(vm.buffer_memory().unwrap().live, 0);
+}
+
+#[test]
 fn private_memory_grants_alias_only_the_authorized_bo_and_survive_detach() {
     use crate::mesa::{abi::Resource, Client};
     let hw = reset();

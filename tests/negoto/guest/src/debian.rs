@@ -39,6 +39,7 @@ pub fn negative(console: &Console, timer: Word, broadwell: bool) {
     let text = String::from_utf8_lossy(&output);
     nanami_runtime::println!("[debian.map] {}", text);
     assert!(text.contains("DEBIAN-MAP-0\r\n"));
+    assert!(text.contains("PASS 4096-byte device-only DMA-BUF import after exporter release"));
     assert!(text.contains("PASS cross-process DMA-BUF CPU mappings and SYNC_FD queue completion"));
     assert!(text.contains("PASS abandoned pending fence reported EIO and peer queue remained usable"));
     assert_eq!(text.matches("SYNC_FD pending fences=4 binary semaphore imports=4").count(), 2);

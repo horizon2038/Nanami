@@ -120,15 +120,18 @@ impl Mapping {
 // BO itself so that closing and reusing a GEM handle cannot redirect it.
 pub struct DriverMapping(Rc<DriverPin>, Rc<()>);
 
-// The source and its imports share one cache-coherency lease. Each
-// producer still receives a mapping tied to its own private handle table.
+// All imports pin the BO. Only a CPU-visible grant also holds a
+// cache-coherency lease and permits mappings in the receiving producer.
 pub(super) struct DriverPin {
     buffer: Rc<GpuBuffer>,
+    cpu_shared: bool,
 }
 
 impl Drop for DriverPin {
     fn drop(&mut self) {
-        self.buffer.unshare();
+        if self.cpu_shared {
+            self.buffer.unshare();
+        }
     }
 }
 
@@ -221,6 +224,9 @@ impl<E: Engine> Context<E> {
         if self.lost {
             return Err(RequestError::Transport);
         }
+        if self.handles.imports.get(&handle).is_some_and(|pin| !pin.cpu_shared) {
+            return Err(RequestError::InvalidArgument);
+        }
         self.handles.buffers
             .get(&handle)
             .cloned()
@@ -234,7 +240,18 @@ impl<E: Engine> Context<E> {
             return Ok(DriverMapping(pin.clone(), mapping.1));
         }
         mapping.0.share(&self.pool)?;
-        Ok(DriverMapping(Rc::new(DriverPin { buffer: mapping.0 }), mapping.1))
+        Ok(DriverMapping(Rc::new(DriverPin { buffer: mapping.0, cpu_shared: true }), mapping.1))
+    }
+
+    pub(super) fn export_device(&self, handle: u32, bytes: Word) -> Result<Rc<DriverPin>, RequestError> {
+        if self.lost {
+            return Err(RequestError::Transport);
+        }
+        let buffer = self.handles.buffers.get(&handle).ok_or(RequestError::InvalidArgument)?;
+        if self.handles.imports.contains_key(&handle) || buffer.len() != bytes {
+            return Err(RequestError::InvalidArgument);
+        }
+        Ok(Rc::new(DriverPin { buffer: buffer.clone(), cpu_shared: false }))
     }
 
     pub(super) fn export(&self, mapping: &DriverMapping) -> Result<Rc<DriverPin>, RequestError> {
@@ -247,12 +264,11 @@ impl<E: Engine> Context<E> {
     pub(super) fn import(
         &mut self, next: u32, pin: &Rc<DriverPin>, bytes: Word,
     ) -> Result<u32, RequestError> {
-        if self.lost || next == 0 || pin.buffer.len() != bytes || self.handles.buffers.contains_key(&next) {
+        if self.lost || next == 0 || pin.buffer.len() != bytes || !pin.buffer.belongs_to(&self.pool)
+            || self.handles.buffers.contains_key(&next)
+        {
             return Err(RequestError::InvalidArgument);
         }
-        // This also checks the physical device's allocator identity. No
-        // address from the caller is used to find an allocation.
-        pin.buffer.shared_address(&self.pool)?;
         // Mesa's per-device BO cache requires a stable handle for repeated
         // imports, including an export imported by its own producer.
         if let Some((&handle, _)) = self.handles.buffers.iter()

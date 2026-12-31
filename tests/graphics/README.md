@@ -1051,8 +1051,13 @@ the interactive Negoto test. The two pairs doing GPU writes require
 four additional host render clients. The queue-only test does not count
 towards that requirement.
 
-The private Intel console observer also runs `external-abandon`. The
-importing child exits with a pending fence and no way to signal its
+The private Intel console observer also runs `external-abandon`. First it
+exports a 4096-byte device-local allocation without host visibility,
+frees the original Vulkan allocation and passes the DMA-BUF to the other
+process. The receiver checks that CPU mapping fails and Vulkan import
+and binding succeed. This exercises the share-only blob used at Chromium
+startup on Intel. After the ordinary mapped tests, the importing child
+exits with a pending fence and no way to signal its
 timeline. The parent must see an error on that fence and retain a
 working queue. Run this case only with the synchronous resident provider.
 It requires cancellation of software dependencies on last close.

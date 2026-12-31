@@ -25,3 +25,6 @@ void *nn_vkr_map(struct vkr_context *, uint64_t blob, size_t bytes,
                  nn_vkr_release release, void *cookie);
 bool nn_vkr_unmap(struct vkr_context *, uint64_t blob);
 uint32_t nn_vkr_share_types(struct vkr_context *, uint64_t blob);
+#ifdef NN_PRIVATE_IMPORT
+uint32_t nn_vkr_export_bo(struct vkr_context *, uint64_t blob, size_t bytes, uint32_t *memory_types);
+#endif

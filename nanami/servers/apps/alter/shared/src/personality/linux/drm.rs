@@ -35,6 +35,7 @@ const MAX_BUFFER_BYTES: Word = 64 * 1024 * 1024;
 const XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
 const CLIP_LIMIT: usize = 256;
 const PAGE_FLIP_EVENT: u32 = 1;
+const PAGE_FLIP_ASYNC: u32 = 2;
 
 fn device(runtime: &Runtime, id: Word) -> Result<&Device, i32> {
     match runtime.poll_objects.get(id) {
@@ -272,7 +273,8 @@ pub(super) fn ioctl(
                 0x13 | 0x14 => 1,      // binary and timeline syncobj
                 8 | 9 if !render => cursor::SIDE,
                 0x12 => 1, // CRTC id in vblank events
-                2 | 7 | 0xa..=0x11 | 0x15 => 0, // no async flip or modifiers
+                7 => Word::from(!render), // ASYNC_PAGE_FLIP on the virtual CRTC
+                2 | 0xa..=0x11 | 0x15 => 0, // no modifiers or atomic async flips
                 _ => return Err(EINVAL),
             };
             put64(&mut data, 8, value);

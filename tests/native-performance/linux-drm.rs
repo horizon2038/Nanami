@@ -460,6 +460,14 @@ fn headless_render_discovery_does_not_grant_display_access() {
     assert_eq!(ioctl(&mut r, render, 0x60, &mut [0; 32]), Err(EACCES));
     assert_eq!(ioctl(&mut r, render, 0xa0, &mut [0; 64]), Err(EACCES));
     assert_eq!(ioctl(&mut r, render, 0xa2, &mut [0; 104]), Err(EACCES));
+    let mut cap = [0; 16];
+    put64(&mut cap, 0, 7);
+    put64(&mut cap, 8, Word::MAX);
+    assert_eq!(ioctl(&mut r, render, 0x0c, &mut cap), Ok(0));
+    assert_eq!(&cap[8..], &[0; 8]);
+    let mut flip = [0; 24];
+    put(&mut flip, 8, 2);
+    assert_eq!(ioctl(&mut r, render, 0xb0, &mut flip), Err(EACCES));
 }
 #[test]
 fn gem_close_removes_the_handle_before_releasing_the_backing() {
@@ -994,7 +1002,7 @@ fn unsupported_capabilities_invalid_encodings_and_limits_are_explicit() {
     let mut runtime = runtime();
     let file = open(&mut runtime);
     // DUMB_PREFER_SHADOW is a supported query. The mapped buffer is regular RAM.
-    for (cap, expected) in [(1, 1), (3, 24), (4, 0), (5, 3), (6, 1), (0x10, 0)] {
+    for (cap, expected) in [(1, 1), (3, 24), (4, 0), (5, 3), (6, 1), (7, 1), (0x10, 0), (0x15, 0)] {
         let mut data = [0; 16];
         put64(&mut data, 0, cap);
         put64(&mut data, 8, usize::MAX);

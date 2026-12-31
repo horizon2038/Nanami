@@ -332,6 +332,10 @@ void present_dri3_flips(void) {
         XCB_PRESENT_EVENT_MASK_COMPLETE_NOTIFY | XCB_PRESENT_EVENT_MASK_IDLE_NOTIFY));
     int card = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
     CHECK(card >= 0);
+    xcb_present_query_capabilities_reply_t *caps = xcb_present_query_capabilities_reply(
+        c, xcb_present_query_capabilities(c, window), NULL);
+    CHECK(caps && (caps->capabilities & XCB_PRESENT_CAPABILITY_ASYNC));
+    free(caps);
     // Retire more than the KMS limit of 64 imported handles over these cycles.
     for (uint32_t cycle = 0; cycle < 34; cycle++) {
         struct flip_image images[3];
@@ -340,7 +344,8 @@ void present_dri3_flips(void) {
         uint32_t idle = 0;
         for (unsigned i = 0; i < 3; i++) {
             images[i] = flip_image(c, window, width, height, card, color + (i << 20));
-            uint32_t options = i == 2 ? XCB_PRESENT_OPTION_COPY : 0;
+            uint32_t options = i == 2 ? XCB_PRESENT_OPTION_COPY :
+                               (cycle & 1) ? XCB_PRESENT_OPTION_ASYNC : 0;
             check_x(c, xcb_present_pixmap_checked(c, window, images[i].pixmap, first + i,
                 0, 0, 0, 0, 0, 0, images[i].fence, options, 0, 0, 0, 0, NULL));
             unsigned complete = 0;
@@ -351,7 +356,7 @@ void present_dri3_flips(void) {
                     xcb_present_complete_notify_event_t *e = (void *)ge;
                     CHECK(e->event == event && e->window == window && e->serial == first + i);
                     CHECK(!complete && e->kind == XCB_PRESENT_COMPLETE_KIND_PIXMAP);
-                    CHECK(e->mode == (options ? XCB_PRESENT_COMPLETE_MODE_COPY
+                    CHECK(e->mode == (i == 2 ? XCB_PRESENT_COMPLETE_MODE_COPY
                                                : XCB_PRESENT_COMPLETE_MODE_FLIP));
                     complete = 1;
                 } else {
@@ -365,7 +370,7 @@ void present_dri3_flips(void) {
                 }
                 free(ge);
             }
-            if (!options)
+            if (i != 2)
                 CHECK(!xshmfence_query(images[i].idle));
         }
         // The ordinary screen must contain the third image after unflip.

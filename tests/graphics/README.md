@@ -536,11 +536,16 @@ event round trips, independent of Vulkan draw time and physical scanout.
 
 On the GPU desktop of a `--with-browsers` disk, run
 `vk-check venus-intel dri3-flip` as the desktop user with the screen
-unobstructed. It submits two full-screen flips and a forced copy per
-cycle. It checks the completion modes, matching idle events and the
-pixel in the restored screen buffer. The 34 cycles retire more than
-the 64 imported GEM handles allowed at once. This exercises the
-virtual KMS flip path. The physical display still belongs to Honoka.
+unobstructed. It checks Present's async capability and alternates between
+ordinary and asynchronous cycles. Each cycle submits two full-screen flips
+and one forced copy. Check the completion modes, matching idle events and
+the pixel in the restored screen buffer. The 34 cycles retire more than
+the 64 imported GEM handles allowed at once.
+
+Legacy async flips on Alter's virtual CRTC can publish immediately after
+the buffer's writer fence signals. The virtual render node and atomic
+modesetting do not advertise this capability. Honoka still controls the
+physical display and its refresh timing.
 
 Only coherent, writable, single-plane linear XRGB8888 and ARGB8888
 imports and their re-export are supported. Other pixmaps stay with fb.

@@ -112,8 +112,11 @@ fn pending_events_share_the_flip_quota_and_capacity_is_reusable() {
     let mut flip = [0; 24];
     put(&mut flip, 0, 1);
     put(&mut flip, 4, fb);
+    for flags in [1, 3] {
+        put(&mut flip, 8, flags);
+        assert_eq!(ioctl(&mut r, f, 0xb0, &mut flip), Err(EBUSY));
+    }
     put(&mut flip, 8, 1);
-    assert_eq!(ioctl(&mut r, f, 0xb0, &mut flip), Err(EBUSY));
     assert_eq!(queue(&mut r, f, 1, 0, 1), Err(EBUSY));
     assert!(r.poll_objects.expire_timers(1018).drm);
     assert_eq!(queue(&mut r, f, 1, 1, 1), Err(EBUSY));

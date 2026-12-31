@@ -76,12 +76,15 @@ pub(in super::super) fn submit_display(
         0xb0 => {
             let flags = get32(packet, 8);
             if get32(packet, 0) != CRTC
-                || flags & !PAGE_FLIP_EVENT != 0
+                || flags & !(PAGE_FLIP_EVENT | PAGE_FLIP_ASYNC) != 0
                 || get32(packet, 12) != 0
                 || device(runtime, id)?.current == 0
             {
                 return Err(EINVAL);
             }
+            // The virtual CRTC publishes as soon as the writer is done.
+            // ASYNC needs no vblank wait and still goes through the same
+            // reservation, publication and event accounting below.
             let cookie = (flags & PAGE_FLIP_EVENT != 0).then(|| get64(packet, 16));
             (LegacyUpdate::Flip(cookie), get32(packet, 4))
         }

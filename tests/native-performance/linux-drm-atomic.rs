@@ -123,7 +123,12 @@ fn mode_test_only_then_flip_and_disable_retain_only_live_blobs() {
         }
         counts.push((keys.len() - start) as u32);
     }
-    for (flags, expected) in [(0, Err(EINVAL)), (0x501, Err(EINVAL)), (0x500, Ok(0))] {
+    for (flags, expected) in [
+        (0, Err(EINVAL)),
+        (0x501, Err(EINVAL)),
+        (0x502, Err(EINVAL)), // only the legacy page flip accepts ASYNC
+        (0x500, Ok(0)),
+    ] {
         assert_eq!(
             commit(&mut r, f, flags, &objects, &counts, &keys, &values),
             expected

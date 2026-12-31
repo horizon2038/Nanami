@@ -48,7 +48,8 @@ ms_present_check_flip(RRCrtcPtr crtc, WindowPtr window, PixmapPtr pixmap,
 }
 
 static Bool
-nanami_page_flip(ScreenPtr screen, uint32_t fb, uint64_t event_id, Bool unflip)
+nanami_page_flip(ScreenPtr screen, uint32_t fb, uint64_t event_id,
+                 Bool sync_flip, Bool unflip)
 {
     ScrnInfoPtr scrn = xf86ScreenToScrn(screen);
     modesettingPtr ms = modesettingPTR(scrn);
@@ -73,8 +74,11 @@ nanami_page_flip(ScreenPtr screen, uint32_t fb, uint64_t event_id, Bool unflip)
         free(event);
         return FALSE;
     }
-    if (drmModePageFlip(ms->fd, kms->mode_crtc->crtc_id, fb,
-                        DRM_MODE_PAGE_FLIP_EVENT, (void *)(uintptr_t)seq)) {
+    uint32_t flags = DRM_MODE_PAGE_FLIP_EVENT;
+    if (!sync_flip && ms->drmmode.can_async_flip)
+        flags |= DRM_MODE_PAGE_FLIP_ASYNC;
+    if (drmModePageFlip(ms->fd, kms->mode_crtc->crtc_id, fb, flags,
+                        (void *)(uintptr_t)seq)) {
         ms_drm_abort_seq(scrn, seq);
         return FALSE;
     }
@@ -88,7 +92,7 @@ ms_present_flip(RRCrtcPtr crtc, uint64_t event_id, uint64_t target_msc,
 {
     /* The drawable and the active mode can change while awaiting vblank. */
     uint32_t fb = nanami_flip_target(crtc, pixmap);
-    return fb && nanami_page_flip(crtc->pScreen, fb, event_id, FALSE);
+    return fb && nanami_page_flip(crtc->pScreen, fb, event_id, sync_flip, FALSE);
 }
 
 static void
@@ -96,7 +100,7 @@ ms_present_unflip(ScreenPtr screen, uint64_t event_id)
 {
     ScrnInfoPtr scrn = xf86ScreenToScrn(screen);
     modesettingPtr ms = modesettingPTR(scrn);
-    if (nanami_page_flip(screen, ms->drmmode.fb_id, event_id, TRUE))
+    if (nanami_page_flip(screen, ms->drmmode.fb_id, event_id, TRUE, TRUE))
         return;
 
     /* Present must always receive one completion, even after loss of VT. */

@@ -45,6 +45,55 @@ fn dirty_retains_coordinates_and_rechecks_the_original_writer() {
 }
 
 #[test]
+fn async_flip_waits_for_its_writer_and_only_reports_requested_events() {
+    for flags in [2, 3] {
+        let mut r = runtime();
+        let (f, image, writer) = pending(&mut r);
+        let mut packet = [0; 24];
+        put(&mut packet, 0, 1);
+        put(&mut packet, 4, image);
+        put(&mut packet, 8, flags);
+        put64(&mut packet, 16, 0x1234_abcd);
+        let plan = drm::submit_display(&mut r, 1, f, 0xc01864b0, packet.as_mut_ptr() as Word)
+            .unwrap()
+            .unwrap();
+        assert_eq!(drm::resume_display(&mut r, 1, plan.clone()), Err(EBUSY));
+        assert!(r.damage.borrow().is_empty());
+        assert!(!drm::ready(&r, f.resource));
+        packet.fill(0);
+        writer.set(Some(Signal::default()));
+        drm::resume_display(&mut r, 1, plan).unwrap();
+        assert_eq!(r.damage.borrow().len(), 1);
+        if flags == 3 {
+            let mut event = [0; 32];
+            assert_eq!(drm::read(&mut r, 1, f, event.as_mut_ptr() as Word, 32), Ok(32));
+            assert_eq!((get(&event, 0), get(&event, 8)), (2, 0x1234_abcd));
+        }
+        assert!(!drm::ready(&r, f.resource));
+    }
+}
+
+#[test]
+fn async_flip_still_needs_a_live_crtc_and_rejects_target_flags() {
+    let mut r = runtime();
+    let f = open(&mut r);
+    let (handle, pitch, _) = buffer(&mut r, f);
+    let image = fb(&mut r, f, handle, pitch);
+    let mut packet = [0; 24];
+    put(&mut packet, 0, 1);
+    put(&mut packet, 4, image);
+    put(&mut packet, 8, 3);
+    assert_eq!(ioctl(&mut r, f, 0xb0, &mut packet), Err(EINVAL));
+    modeset(&mut r, f, image);
+    for (flags, reserved) in [(3, 1), (6, 0), (10, 0), (0x12, 0)] {
+        put(&mut packet, 8, flags);
+        put(&mut packet, 12, reserved);
+        assert_eq!(ioctl(&mut r, f, 0xb0, &mut packet), Err(EINVAL));
+        assert!(!drm::ready(&r, f.resource));
+    }
+}
+
+#[test]
 fn flip_reports_no_event_on_writer_failure_or_intervening_modeset() {
     for fail in [true, false] {
         let mut r = runtime();

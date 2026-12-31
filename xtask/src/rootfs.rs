@@ -216,7 +216,7 @@ pub fn create(root: &Path, args: &Common) -> Result<PathBuf> {
             args.size_mib
         );
     } else {
-        util::write(&out, &builder.build()?, args.rebuild_rootfs)?;
+        util::write_generated(&out, args.rebuild_rootfs, |file| builder.write_file(file))?;
         eprintln!("[xtask] rootfs ready: {}", out.display());
     }
     Ok(out)
@@ -385,6 +385,52 @@ mod tests {
             image,
             fs::read(create(root.path(), &args).unwrap()).unwrap()
         );
+    }
+
+    #[test]
+    fn streamed_images_match_memory_including_group_boundaries_and_padding() {
+        use std::io::{Read, Seek};
+        for block_size in [1024, 2048, 4096] {
+            let prepare = || {
+                let mut fs = ImageBuilder::with_block_size(16 * 1024 * 1024, block_size).unwrap();
+                fs.add_file("/small", 0o600, b"unaligned".to_vec()).unwrap();
+                // Cross a block group at 1 KiB and double-indirect blocks at every size.
+                fs.add_file("/large", 0o755, vec![0x5a; 9 * 1024 * 1024 + 7])
+                    .unwrap();
+                fs.add_file("/empty", 0o644, Vec::new()).unwrap();
+                fs
+            };
+            let mut file = tempfile::tempfile().unwrap();
+            prepare().write_file(&mut file).unwrap();
+            assert!(prepare().write_file(&mut file).is_err());
+            let mut actual = Vec::new();
+            file.rewind().unwrap();
+            file.read_to_end(&mut actual).unwrap();
+            assert_eq!(actual.len(), 16 * 1024 * 1024);
+            assert!(
+                actual == prepare().build().unwrap(),
+                "{block_size}-byte blocks"
+            );
+        }
+    }
+
+    #[test]
+    fn out_of_space_during_streaming_preserves_the_old_image() {
+        let (root, mut args) = fixture();
+        let out = root.path().join("fixture.img");
+        fs::write(&out, b"original").unwrap();
+        args.rebuild_rootfs = true;
+        fs::write(
+            root.path().join("shared-linux/large"),
+            vec![1; 2 * 1024 * 1024],
+        )
+        .unwrap();
+        let error = create(root.path(), &args).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::StorageFull
+        );
+        assert_eq!(fs::read(out).unwrap(), b"original");
     }
 
     #[test]

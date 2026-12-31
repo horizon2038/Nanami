@@ -4,10 +4,11 @@
 //! See <https://www.kernel.org/doc/html/latest/filesystems/ext4/overview.html>.
 
 use std::collections::BTreeMap;
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Cursor, Seek, SeekFrom, Write};
 
 pub const BLOCK_SIZE: usize = 1024;
 pub const MAX_FILE_BYTES: usize = (12 + 256 + 256 * 256) * BLOCK_SIZE;
+const MAX_BLOCK_SIZE: usize = 4096;
 const INODES_PER_GROUP: usize = 1024;
 const INODE_SIZE: usize = 128;
 const DIR: u16 = 0x4000;
@@ -65,7 +66,7 @@ impl ImageBuilder {
 
     pub fn with_block_size(size_bytes: u64, block_size: usize) -> io::Result<Self> {
         let size = usize::try_from(size_bytes).map_err(|_| invalid("image is too large"))?;
-        if !matches!(block_size, 1024 | 2048 | 4096) {
+        if !matches!(block_size, 1024 | 2048 | MAX_BLOCK_SIZE) {
             return Err(invalid("block size must be 1024, 2048 or 4096"));
         }
         if size < 1024 * 1024 || size % block_size != 0 || size / block_size > u32::MAX as usize {
@@ -262,17 +263,39 @@ impl ImageBuilder {
     }
 
     pub fn build(self) -> io::Result<Vec<u8>> {
-        let mut disk = Disk::new(self.size, self.block_size)?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(self.size)
+            .map_err(|e| invalid(format!("cannot allocate image: {e}")))?;
+        let size = self.size;
+        self.render(Cursor::new(&mut bytes))?;
+        bytes.resize(size, 0);
+        Ok(bytes)
+    }
+
+    /// Populate a new empty file. Free ext2 blocks remain holes on hosts
+    /// supporting sparse files. Discard the file on error.
+    pub fn write_file(self, file: &mut std::fs::File) -> io::Result<()> {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() != 0 {
+            return Err(invalid("ext2 output must be empty"));
+        }
+        file.set_len(self.size as u64)?;
+        self.render(BufWriter::with_capacity(1024 * 1024, file))
+    }
+
+    fn render(self, output: impl Write + Seek) -> io::Result<()> {
+        let mut disk = Disk::new(output, self.size, self.block_size)?;
         for node in &self.nodes {
             disk.use_inode(node.inode, matches!(node.contents, Contents::Directory))?;
-            let data = match &node.contents {
-                Contents::File(data) | Contents::Symlink(data) => data.clone(),
-                Contents::Directory => directory_data(node, &self.nodes, self.block_size),
-            };
-            disk.write_node(node, &data)?;
+            match &node.contents {
+                Contents::File(data) | Contents::Symlink(data) => disk.write_node(node, data)?,
+                Contents::Directory => {
+                    disk.write_node(node, &directory_data(node, &self.nodes, self.block_size))?
+                }
+            }
         }
-        disk.finish(self.label);
-        Ok(disk.bytes)
+        disk.finish(self.label)
     }
 
     pub fn write_to<W: Write>(self, mut writer: W) -> io::Result<()> {
@@ -337,8 +360,9 @@ fn directory_data(node: &Node, nodes: &[Node], block_size: usize) -> Vec<u8> {
     result
 }
 
-#[derive(Clone)]
 struct Group {
+    // Only the two bitmaps and inode table need random access during allocation.
+    tables: Vec<u8>,
     start: usize,
     count: usize,
     block_bitmap: usize,
@@ -350,16 +374,18 @@ struct Group {
     directories: u16,
 }
 
-struct Disk {
-    bytes: Vec<u8>,
+struct Disk<W> {
+    output: W,
+    next_output_block: usize,
+    blocks: usize,
     block_size: usize,
     groups: Vec<Group>,
     gdt_blocks: usize,
     alloc_group: usize,
 }
 
-impl Disk {
-    fn new(size: usize, block_size: usize) -> io::Result<Self> {
+impl<W: Write + Seek> Disk<W> {
+    fn new(output: W, size: usize, block_size: usize) -> io::Result<Self> {
         let blocks = size / block_size;
         let first = usize::from(block_size == 1024);
         let blocks_per_group = block_size * 8;
@@ -369,13 +395,10 @@ impl Disk {
             return Err(invalid("too many block groups"));
         }
         let gdt_blocks = (group_count * 32).div_ceil(block_size);
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(size)
-            .map_err(|e| invalid(format!("cannot allocate image: {e}")))?;
-        bytes.resize(size, 0);
         let mut disk = Self {
-            bytes,
+            output,
+            next_output_block: 0,
+            blocks,
             block_size,
             groups: Vec::new(),
             gdt_blocks,
@@ -392,20 +415,22 @@ impl Disk {
                 return Err(invalid("last block group is too small for metadata"));
             }
             let used_blocks = next - start;
+            let mut tables = vec![0; (next - block_bitmap) * block_size];
             for bit in 0..block_size * 8 {
                 if bit < used_blocks || bit >= count {
-                    set_bit(&mut disk.bytes, block_bitmap * block_size, bit);
+                    set_bit(&mut tables, 0, bit);
                 }
             }
             // Inode bitmap padding is allocated too; otherwise fsck reports it.
             for bit in inodes_per_group..block_size * 8 {
-                set_bit(&mut disk.bytes, inode_bitmap * block_size, bit);
+                set_bit(&mut tables, block_size, bit);
             }
             let used_inodes = if group == 0 { 10 } else { 0 };
             for bit in 0..used_inodes {
-                set_bit(&mut disk.bytes, inode_bitmap * block_size, bit);
+                set_bit(&mut tables, block_size, bit);
             }
             disk.groups.push(Group {
+                tables,
                 start,
                 count,
                 block_bitmap,
@@ -428,11 +453,7 @@ impl Disk {
             .get_mut(index / inodes_per_group)
             .ok_or_else(|| invalid("not enough inodes in image"))?;
         if inode != 2 {
-            set_bit(
-                &mut self.bytes,
-                group.inode_bitmap * self.block_size,
-                index % inodes_per_group,
-            );
+            set_bit(&mut group.tables, self.block_size, index % inodes_per_group);
             group.used_inodes += 1;
         }
         if directory {
@@ -447,11 +468,7 @@ impl Disk {
                 let block = group.next;
                 group.next += 1;
                 group.used_blocks += 1;
-                set_bit(
-                    &mut self.bytes,
-                    group.block_bitmap * self.block_size,
-                    block - group.start,
-                );
+                set_bit(&mut group.tables, 0, block - group.start);
                 return Ok(block as u32);
             }
             self.alloc_group += 1;
@@ -460,6 +477,23 @@ impl Disk {
             io::ErrorKind::StorageFull,
             "image is too small for filesystem contents",
         ))
+    }
+
+    // Data and indirect blocks are allocated in order. Seek only when crossing
+    // a block group's metadata, keeping even short files in the buffered run.
+    fn write_block(&mut self, data: &[u8]) -> io::Result<u32> {
+        let block = self.alloc()?;
+        if block as usize != self.next_output_block {
+            self.output
+                .seek(SeekFrom::Start(u64::from(block) * self.block_size as u64))?;
+        }
+        self.output.write_all(data)?;
+        if data.len() < self.block_size {
+            self.output
+                .write_all(&[0; MAX_BLOCK_SIZE][..self.block_size - data.len()])?;
+        }
+        self.next_output_block = block as usize + 1;
+        Ok(block)
     }
 
     fn write_node(&mut self, node: &Node, data: &[u8]) -> io::Result<()> {
@@ -471,10 +505,7 @@ impl Disk {
         let block_data = if inline_link { &[][..] } else { data };
         let mut blocks = Vec::new();
         for chunk in block_data.chunks(self.block_size) {
-            let block = self.alloc()?;
-            let offset = block as usize * self.block_size;
-            self.bytes[offset..offset + chunk.len()].copy_from_slice(chunk);
-            blocks.push(block);
+            blocks.push(self.write_block(chunk)?);
         }
         let mut pointers = [0; 15];
         let direct = blocks.len().min(12);
@@ -497,45 +528,41 @@ impl Disk {
         }
         let index = node.inode as usize - 1;
         let inodes_per_group = INODES_PER_GROUP * self.block_size / BLOCK_SIZE;
-        let group = &self.groups[index / inodes_per_group];
-        let offset = group.inode_table * self.block_size + index % inodes_per_group * INODE_SIZE;
-        put16(&mut self.bytes, offset, node.mode);
+        let tables = &mut self.groups[index / inodes_per_group].tables;
+        let offset = 2 * self.block_size + index % inodes_per_group * INODE_SIZE;
+        put16(tables, offset, node.mode);
         // Linux stores the upper halves in the OS-specific inode tail.
-        put16(&mut self.bytes, offset + 2, node.uid as u16);
-        put16(&mut self.bytes, offset + 24, node.gid as u16);
-        put16(&mut self.bytes, offset + 120, (node.uid >> 16) as u16);
-        put16(&mut self.bytes, offset + 122, (node.gid >> 16) as u16);
-        put32(&mut self.bytes, offset + 4, data.len() as u32);
-        put16(&mut self.bytes, offset + 26, node.links);
+        put16(tables, offset + 2, node.uid as u16);
+        put16(tables, offset + 24, node.gid as u16);
+        put16(tables, offset + 120, (node.uid >> 16) as u16);
+        put16(tables, offset + 122, (node.gid >> 16) as u16);
+        put32(tables, offset + 4, data.len() as u32);
+        put16(tables, offset + 26, node.links);
         put32(
-            &mut self.bytes,
+            tables,
             offset + 28,
             ((blocks.len() + metadata) * (self.block_size / 512)) as u32,
         );
         if inline_link {
-            self.bytes[offset + 40..offset + 40 + data.len()].copy_from_slice(data);
+            tables[offset + 40..offset + 40 + data.len()].copy_from_slice(data);
         } else {
             for (i, block) in pointers.into_iter().enumerate() {
-                put32(&mut self.bytes, offset + 40 + i * 4, block);
+                put32(tables, offset + 40 + i * 4, block);
             }
         }
         Ok(())
     }
 
     fn pointer_block(&mut self, blocks: &[u32]) -> io::Result<u32> {
-        let block = self.alloc()?;
+        let mut data = [0; MAX_BLOCK_SIZE];
         for (i, pointer) in blocks.iter().enumerate() {
-            put32(
-                &mut self.bytes,
-                block as usize * self.block_size + i * 4,
-                *pointer,
-            );
+            put32(&mut data, i * 4, *pointer);
         }
-        Ok(block)
+        self.write_block(&data[..self.block_size])
     }
 
-    fn finish(&mut self, label: [u8; 16]) {
-        let blocks = self.bytes.len() / self.block_size;
+    fn finish(mut self, label: [u8; 16]) -> io::Result<()> {
+        let blocks = self.blocks;
         let inodes_per_group = INODES_PER_GROUP * self.block_size / BLOCK_SIZE;
         let inodes = self.groups.len() * inodes_per_group;
         let free_blocks = self
@@ -600,10 +627,14 @@ impl Disk {
             put16(&mut superblock, 90, i as u16);
             let offset = g.start * self.block_size;
             let super_offset = if i == 0 { 1024 } else { offset };
-            self.bytes[super_offset..super_offset + superblock.len()].copy_from_slice(&superblock);
-            self.bytes[offset + self.block_size..offset + self.block_size + descriptors.len()]
-                .copy_from_slice(&descriptors);
+            self.output.seek(SeekFrom::Start(super_offset as u64))?;
+            self.output.write_all(&superblock)?;
+            self.output
+                .seek(SeekFrom::Start((offset + self.block_size) as u64))?;
+            self.output.write_all(&descriptors)?;
+            self.output.write_all(&g.tables)?;
         }
+        self.output.flush()
     }
 }
 

@@ -1,10 +1,10 @@
 """Exercise incremental builds on disposable disks, with no network, mount or VM."""
-import fcntl
 import hashlib
 import json
 from pathlib import Path
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -189,8 +189,16 @@ class UpdateDisk(unittest.TestCase):
 
     def test_busy_or_invalid_image_is_rejected_before_build(self):
         with mock.patch.object(update, "compile_native", side_effect=AssertionError):
-            with self.disk.open("r+b") as stream:
-                fcntl.flock(stream, fcntl.LOCK_EX)
+            # Hold a QEMU-style byte range in a different process. POSIX record
+            # locks owned by this test process would not conflict with lockf.
+            holder = ("import fcntl, sys\n"
+                      "disk = open(sys.argv[1], 'rb')\n"
+                      "fcntl.lockf(disk, fcntl.LOCK_SH, 1, 100)\n"
+                      "print('ready', flush=True)\n"
+                      "sys.stdin.read(1)\n")
+            with subprocess.Popen([sys.executable, "-c", holder, self.disk],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+                self.assertEqual(process.stdout.readline(), b"ready\n")
                 with self.assertRaisesRegex(ValueError, "in use"):
                     build.main(self.options)
             with self.disk.open("r+b") as stream:

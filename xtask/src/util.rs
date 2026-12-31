@@ -41,14 +41,22 @@ pub fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
     write(path, bytes, true)
 }
 
-/// Same-directory temporary output: a failed build leaves the old image intact.
-/// persist_noclobber protects an existing image unless overwrite was requested.
 pub fn write(path: &Path, bytes: &[u8], overwrite: bool) -> Result<()> {
     use std::io::Write;
+    write_generated(path, overwrite, |file| file.write_all(bytes))
+}
+
+/// Same-directory temporary output leaves the old image intact on failure.
+/// persist_noclobber protects an existing image unless overwrite was requested.
+pub fn write_generated(
+    path: &Path,
+    overwrite: bool,
+    generate: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
+) -> Result<()> {
     let parent = path.parent().context("output has no parent")?;
     fs::create_dir_all(parent)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary.write_all(bytes)?;
+    generate(temporary.as_file_mut())?;
     temporary.as_file().sync_all()?;
     if overwrite {
         temporary.persist(path).map_err(|e| e.error)?;

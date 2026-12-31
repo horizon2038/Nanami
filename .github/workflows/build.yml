@@ -85,7 +85,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install --yes clang-19 clang-tools-19 lld-19 llvm-19-dev nasm ninja-build python3-venv \
+          sudo apt-get install --yes clang-19 clang-tools-19 lld-19 llvm-19-dev nasm ninja-build python3-venv e2fsprogs \
             "${{ matrix.target.emulator }}"
           echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
           python3 -m venv "$RUNNER_TEMP/cmake"
@@ -154,6 +154,7 @@ jobs:
         if: matrix.target.arch == 'x86_64' && needs.test.outputs.debian == 'true'
         run: |
           ./thirdparty/debian/build.py disk --builder docker
+          ./thirdparty/debian/build.py update --builder docker --offline --app alter-linux
           (cd out/debian && sha256sum -c SHA256SUMS)
           python3 -B tests/alpha/boot-smoke.py --arch x86_64 --accel tcg --smp 4 \
             --image out/debian/nanami-debian.img
@@ -191,6 +192,7 @@ jobs:
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rust-src --target x86_64-unknown-uefi
           command -v ninja || brew install ninja
           command -v nasm || brew install nasm
+          test -x "$(brew --prefix)/opt/e2fsprogs/sbin/debugfs" || brew install e2fsprogs
           python3 -m venv "$RUNNER_TEMP/cmake"
           "$RUNNER_TEMP/cmake/bin/pip" install --disable-pip-version-check cmake==3.31.6
           echo "$RUNNER_TEMP/cmake/bin" >> "$GITHUB_PATH"
@@ -217,6 +219,7 @@ jobs:
           "$(llvm-config --bindir)/clang-scan-deps" --version
           python3 -B -m unittest discover -s thirdparty/debian -p 'test_*.py'
           ./thirdparty/debian/build.py disk --builder docker
+          ./thirdparty/debian/build.py update --builder docker --offline --app alter-linux
           (cd out/debian && shasum -a 256 -c SHA256SUMS)
           for service in alter intel_graphics_server; do
             file "nanami/servers/target/x86_64-unknown-a9n/release/$service" | grep 'ELF 64-bit.*x86-64'

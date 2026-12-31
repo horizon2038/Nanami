@@ -234,21 +234,19 @@ fn main() -> nanami_runtime::NanamiResult {
         Some(b"--debian-desktop-observer") => Some(false),
         _ => None,
     };
-    let desktop_gpu = profile == Some(b"--debian-desktop-gpu");
-    if profile == Some(b"--debian-desktop") || desktop_gpu || desktop_observer.is_some() {
-        debian::desktop(&client, &files, timer, desktop_gpu, desktop_observer);
+    let venus = nanami_runtime::process_arg(2) == Some(b"--virtio-venus");
+    if profile == Some(b"--debian-desktop") || desktop_observer.is_some() {
+        debian::desktop(&client, &files, timer, venus, desktop_observer);
         return Ok(());
     }
     let broadwell = profile == Some(b"--debian-observer-bdw");
     let observer = broadwell || profile == Some(b"--debian-observer");
-    if profile == Some(b"--debian") || profile == Some(b"--debian-gpu") || observer {
-        let graphics = profile == Some(b"--debian-gpu") || observer;
-        let bundle = if graphics { "/alter/linux/debian-gpu" } else { "/alter/linux/debian" };
+    if profile == Some(b"--debian") || observer {
         let console = Console::connect();
         let native = NativeExec::connect();
         let test = observer.then(|| debian::observer(&native, timer, broadwell, false));
         let pid = native.spawn_cli(
-            &["run", "--bundle", bundle, "debian-smoke"],
+            &["run", "--bundle", "/alter/linux/debian", "debian-smoke"],
             Some(console.id),
         );
         console.expect(b"Debian trixie on Alter/Linux", timer);
@@ -257,7 +255,7 @@ fn main() -> nanami_runtime::NanamiResult {
         if let Some(test) = test {
             debian::negative(&console, timer, broadwell);
             native.wait(test, timer);
-        } else if graphics {
+        } else if venus {
             debian::render(&console, timer);
         }
         console.send(b"exit\n");

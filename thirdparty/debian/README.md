@@ -53,9 +53,8 @@ uses software scanout even when a Vulkan or Zink application uses a GPU.
 Honoka [selects its compositor](../../nanami/servers/apps/honoka/README.md#optional-vulkan-composition)
 independently of the guest application. The CPU handles composition
 when the display provider has no renderer.
-The old `debian-gpu` and `debian-desktop-gpu` bundle names select the
-same configurations on a complete disk. The disk omits both the
-no-execution observer and test autostart unless built for testing.
+Use the same bundle names with or without a render device. The disk
+omits both the no-execution observer and test autostart unless built for testing.
 
 ### Choose a disk size
 
@@ -792,10 +791,10 @@ sha256sum "$dir/debian/nanami-debian.img"
 If an appropriate graphics archive is available, omit `--bootstrap`. A
 minimal trixie archive lacks the required Mesa packages. Use a fresh
 directory for the guest build. The desktop and console profiles share
-the same rootfs. With the individual flags above, only debian-gpu
-and debian-desktop-gpu select the private guest ICD under
-/usr/lib/nanami/venus when supplied. The loader uses Debian's virtio
-manifest otherwise. Both profiles execute /bin/sh /init directly.
+the same rootfs. With `--with-graphics`, `debian` and `debian-desktop`
+select the private guest ICD under `/usr/lib/nanami/venus` when
+`--venus-build` is supplied. The loader uses Debian's virtio manifest
+otherwise. Both profiles execute `/bin/sh /init` directly.
 Alter publishes the DRM render node when a Venus provider is available
 and owns the transport for the lifetime of the graphics session. No
 guest-side registration or DRM master is required. The console uses
@@ -831,13 +830,13 @@ NANAMI_VIRTIO_CONTEXT_FENCES=1 python3 -B thirdparty/debian/build.py \
 ```
 
 This stages a second modesetting module and Xorg configuration.
-Only the GPU desktop uses them. The framebuffer profile retains the
-packaged module, including when the render node is absent. This setup
+Xfce selects this module when `/dev/dri/renderD128` is present and
+keeps the packaged module otherwise. This setup
 is experimental. See the [timeline constraints](../../docs/gpu-linux-kvm.md#context-timeline-qualification)
 and [distribution Mesa validation results](../../docs/gpu-linux-kvm.md#debian-dri3-and-validation-controls)
 before enabling it. Keep the default image settings for physical PCs.
 
-Inside the Debian GPU profile, `nanami-gpu-check` runs Vulkan and
+In either Debian session, `nanami-gpu-check` runs Vulkan and
 Zink pixel checks and prints the location of a private report under
 `$TMPDIR` or `/tmp`. Use `--x11` in the desktop terminal for windowed
 checks. Add `--glx` to run the same Vulkan and Zink/EGL checks followed

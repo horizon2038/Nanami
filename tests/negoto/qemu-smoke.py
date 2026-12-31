@@ -26,7 +26,7 @@ parser.add_argument("--validate-venus", action="store_true",
                     help="require host Vulkan synchronization validation for each renderer instance")
 parser.add_argument("--image", type=pathlib.Path, required=True)
 parser.add_argument("--virtio-venus", type=pathlib.Path, metavar="INTEL_RENDER_NODE",
-                    help="exercise the Debian GPU profile and check host Intel render-engine activity")
+                    help="exercise Venus on Debian and check host Intel render-engine activity")
 parser.add_argument("--intel-observer", nargs="?", choices=("anv", "hasvk"), const="anv",
                     help="require a pixel mismatch on the separate, no-execution Intel test endpoint")
 parser.add_argument("--interactive-gpu", action="store_true",
@@ -39,7 +39,7 @@ parser.add_argument("--interactive-audio", choices=["playback", "absent"],
                     help="verify ALSA via a private QEMU WAV sink or check the no-device case")
 bundles = parser.add_mutually_exclusive_group()
 bundles.add_argument("--default-bundles", action="store_true",
-                     help="type the ordinary debian and debian-desktop commands on a unified disk")
+                     help="check root sessions on a unified disk, including display-only composition")
 bundles.add_argument("--user-bundles", action="store_true",
                      help="check the non-root Debian console or Xfce session on a unified disk")
 parser.add_argument("--interactive-glx", action="store_true",
@@ -614,7 +614,7 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
         if args.intel_observer:
             guest += "-observer-bdw" if args.intel_observer == "hasvk" else "-observer"
         if args.virtio_venus and not interactive:
-            guest += "-gpu"
+            guest += " --virtio-venus"
             engine = IntelEngine(args.virtio_venus, process.pid)
             engine.start()
 
@@ -636,9 +636,7 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
                          or (kind == "framebuffer" and "fb-server] framebuffer mapped" in text))
             position = len(checked_serial())
             desktop = None
-            suffix = "" if args.default_bundles else "-gpu"
-            if args.user_bundles:
-                suffix = "-user"
+            suffix = "-user" if args.user_bundles else ""
             if args.debian_desktop:
                 desktop = Desktop(logs)
                 snapshot = (lambda: host_stats.snapshot(process.pid)) if args.host_process_stats else None

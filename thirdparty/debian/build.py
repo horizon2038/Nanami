@@ -540,7 +540,7 @@ def guest_metadata(entry):
 
 
 def assemble(archive, output, shared_linux=None, graphics=False, venus_build=None, graphics_checks=False,
-             xorg_build=None, check_binaries=None, auto_graphics=False, user_profiles=False, browsers=False, audio=False,
+             xorg_build=None, check_binaries=None, user_profiles=False, browsers=False, audio=False,
              surf_build=None, zink_build=None):
     if zink_build is not None and (surf_build is None or venus_build is None):
         raise ValueError("private Zink requires the WebGL build of Surf and the private Venus ICD")
@@ -632,7 +632,6 @@ def assemble(archive, output, shared_linux=None, graphics=False, venus_build=Non
             shutil.copyfile(REPO / "tests/alter-linux/chromium-youtube.py", check)
             check.chmod(0o755)
             profile_paths.add(check.relative_to(root).as_posix())
-        profiles = [("debian", False, auto_graphics), ("debian-desktop", True, auto_graphics)]
         if graphics:
             install_graphics(entries, root, venus_build)
             if browsers:
@@ -650,18 +649,16 @@ def assemble(archive, output, shared_linux=None, graphics=False, venus_build=Non
                                       "usr/local/bin/nanami-gpu-check"))
             if venus_build is not None:
                 profile_paths.update((PRIVATE_ICD, PRIVATE_LIBRARY))
-            # Old bundle names remain usable. On a complete disk they have
-            # exactly the same configuration as the ordinary entry points.
-            profiles += [("debian-gpu", False, True), ("debian-desktop-gpu", True, True)]
+        profiles = [("debian", False), ("debian-desktop", True)]
         provisioned = user_profiles and install_session_user(source, entries, root, profile_paths)
         if provisioned:
-            profiles += [("debian-user", False, auto_graphics), ("debian-desktop-user", True, auto_graphics)]
+            profiles += [("debian-user", False), ("debian-desktop-user", True)]
         elif user_profiles:
             print("Skipping user profiles. Check the account files, UID/GID 1000 and home directories.", file=sys.stderr)
-        for name, desktop, gpu in profiles:
+        for name, desktop in profiles:
             directory = overlay / name
             directory.mkdir(exist_ok=True)
-            config = configuration(desktop, gpu, venus_build is not None, user=name.endswith("-user"))
+            config = configuration(desktop, graphics, venus_build is not None, user=name.endswith("-user"))
             (directory / "config.json").write_text(json.dumps(config, indent=2) + "\n")
         # Keep Linux's case-sensitive namespace in tar, even on standard APFS.
         # Native ext2 import reads it directly; Thunar/thunar never collide on
@@ -693,7 +690,7 @@ def assemble(archive, output, shared_linux=None, graphics=False, venus_build=Non
             checksum = hashlib.file_digest(stream, "sha256").hexdigest()
         manifest = {"suite": SUITE, "architecture": "amd64",
                     "bootstrap_include": bootstrap_packages(graphics, browsers, audio),
-                    "profiles": [name for name, _, _ in profiles],
+                    "profiles": [name for name, _ in profiles],
                     "archive_sha256": checksum, "shared_linux": payload, "overlay_format": "tar"}
         if venus_build is not None:
             with (root / PRIVATE_LIBRARY).open("rb") as stream:
@@ -763,15 +760,15 @@ def arguments(argv=None):
     parser.add_argument("--with-browsers", action="store_true",
                         help="include Chromium, Surf, GStreamer video plugins, the Surf URL prompt and non-root profiles")
     parser.add_argument("--with-graphics", action="store_true",
-                        help="include Mesa Venus, Zink, Vulkan tools and two GPU-enabled profiles (CC targets Linux amd64)")
+                        help="enable Mesa Venus and Zink in the console and Xfce and include Vulkan tools (CC targets Linux amd64)")
     parser.add_argument("--with-graphics-checks", action="store_true",
                         help="include vk-check and gl-check without enabling any automated tests")
     parser.add_argument("--intel-observer", action="store_true",
                         help="use a renderer that executes no GPU commands (requires --with-tests)")
     parser.add_argument("--venus-build", type=Path,
-                        help="use the private ICD from nanami/servers/apps/alter/shared/mesa/build-mesa.sh for the GPU profiles")
+                        help="use the private ICD from nanami/servers/apps/alter/shared/mesa/build-mesa.sh")
     parser.add_argument("--xorg-build", type=Path,
-                        help="use the DRI3 module from thirdparty/debian/xorg/build.sh for the GPU desktop")
+                        help="use the DRI3 module from thirdparty/debian/xorg/build.sh when a render node is present")
     parser.add_argument("--size-mib", type=int,
                         help="ext2 root filesystem size in MiB (default 2048, or 4096 with --with-browsers). "
                              "The disk also includes the EFI partition, alignment and GPT.")
@@ -849,7 +846,7 @@ def package(args, directory, graphics_dir=None, surf_dir=None, zink_dir=None, xo
         shared = None
     output = assemble(args.rootfs_tar, directory.absolute(), shared, args.with_graphics, graphics_dir or args.venus_build,
                       args.with_graphics_checks or (args.with_tests and args.with_graphics), xorg_dir or args.xorg_build,
-                      graphics_dir, auto_graphics=args.action == "disk", user_profiles=args.action == "disk",
+                      graphics_dir, user_profiles=args.action == "disk",
                       browsers=args.with_browsers, audio=args.with_audio, surf_build=surf_dir,
                       zink_build=zink_dir)
     if args.image:

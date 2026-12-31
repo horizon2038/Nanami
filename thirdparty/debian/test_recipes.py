@@ -455,11 +455,17 @@ class RecipeTest(unittest.TestCase):
                 egl = overlay.extractfile(base + "usr/lib/nanami/venus/zink.json")
                 self.assertEqual(hashlib.sha256(egl.read()).hexdigest(), checksums["zink.json"])
                 self.assertNotIn(base + "usr/share/glvnd/egl_vendor.d/50_nanami.json", overlay.getnames())
+                bundles = {n for n in overlay.getnames() if n.count("/") == 1 and n.endswith("/config.json")}
+                self.assertEqual(bundles, {name + "/config.json" for name in profiles})
+                for name in profiles:
+                    config = json.load(overlay.extractfile(name + "/config.json"))
+                    self.assertEqual(config, build.configuration("desktop" in name, True, True, user=name.endswith("-user")))
                 env = json.load(overlay.extractfile("debian-desktop-user/config.json"))["process"]["env"]
                 self.assertFalse(any(var.startswith(("__GLX_", "__EGL_")) for var in env))
                 self.assertEqual(overlay.extractfile(private + "LICENSE").read(), b"license")
             Path(command[command.index("--output-image") + 1]).write_bytes(b"disk")
 
+        profiles = ["debian", "debian-desktop", "debian-user", "debian-desktop-user"]
         args = [*self.options, "--with-browsers", "--builder", "docker", "--offline"]
         with mock.patch.object(build.subprocess, "check_output", side_effect=prepare), \
                 mock.patch.object(build.subprocess, "run", side_effect=xtask), mock.patch("sys.stdout", io.StringIO()):
@@ -470,6 +476,7 @@ class RecipeTest(unittest.TestCase):
         self.assertEqual(set(module_recipe["outputs"]), set(modules))
         self.assertEqual(set(foreign.tomllib.loads(vendor.read_text())["outputs"]), set(checksums))
         manifest = json.loads((self.output / "manifest.json").read_text())
+        self.assertEqual(manifest["profiles"], profiles)
         self.assertEqual(manifest["zink_sha256"], checksums)
         self.assertEqual(manifest["dri3_driver_sha256"], hashlib.sha256(binary).hexdigest())
         self.assertEqual(manifest["surf_webgl_sha256"], hashlib.sha256(binary).hexdigest())
@@ -482,7 +489,7 @@ class RecipeTest(unittest.TestCase):
             self.assertIn("1.26.2" if name.startswith("gst_") else "2.1+git20250419", pins[name]["url"])
             self.assertRegex(pins[name]["sha256"], "^[0-9a-f]{64}$")
 
-    def test_automatic_profiles_share_one_disk_and_preserve_the_old_names(self):
+    def test_automatic_profiles_share_one_disk_without_duplicate_bundles(self):
         artifact = self.cached_graphics()
 
         def xtask(command, **kwargs):
@@ -495,7 +502,6 @@ class RecipeTest(unittest.TestCase):
                     self.assertTrue(overlay.getmember("debian/rootfs/usr/local/bin/" + name).mode & 0o111)
                 for name, desktop in (("debian", False), ("debian-desktop", True)):
                     config = json.load(overlay.extractfile(name + "/config.json"))
-                    self.assertEqual(config, json.load(overlay.extractfile(name + "-gpu/config.json")))
                     self.assertEqual(config, build.configuration(desktop, True, True))
                 self.assertIn("debian/rootfs/" + build.PRIVATE_ICD, overlay.getnames())
             Path(command[command.index("--output-image") + 1]).write_bytes(b"disk")
@@ -513,6 +519,7 @@ class RecipeTest(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.output.iterdir()), ["SHA256SUMS", "manifest.json", "nanami-debian.img"])
         self.assertEqual((self.output / "SHA256SUMS").read_text().split()[0], hashlib.sha256(b"disk").hexdigest())
         manifest = json.loads((self.output / "manifest.json").read_text())
+        self.assertEqual(manifest["profiles"], ["debian", "debian-desktop"])
         self.assertEqual(manifest["graphics"], "auto")
         self.assertNotIn("test_autostart", manifest)
         self.assertEqual(manifest["rootfs_size_mib"], 4096)

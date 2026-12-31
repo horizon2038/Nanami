@@ -378,7 +378,7 @@ class DebianBuild(unittest.TestCase):
                 with tarfile.open(path) as source:
                     self.assertEqual(list(build.cached_native_icds(source, build.archive_entries(source))), [])
 
-    def test_only_graphics_bundles_select_the_private_venus_icd(self):
+    def test_manual_graphics_build_selects_the_private_venus_icd_on_standard_bundles(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             path, output = root / "debian.tar", root / "image"
@@ -398,24 +398,24 @@ class DebianBuild(unittest.TestCase):
             with mock.patch.object(build.subprocess, "run", side_effect=compile_check):
                 build.assemble(path, output, graphics=True, venus_build=root, graphics_checks=True)
             with tarfile.open(output / "overlay.tar") as overlay:
-                def config(name):
-                    return json.load(overlay.extractfile(name + "/config.json"))
+                self.assertEqual({n for n in overlay.getnames() if n.count("/") == 1 and n.endswith("/config.json")},
+                                 {"debian/config.json", "debian-desktop/config.json"})
                 for name, desktop in [("debian", False), ("debian-desktop", True)]:
-                    self.assertEqual(config(name), build.configuration(desktop))
-                    gpu = config(name + "-gpu")
+                    plain = build.configuration(desktop)
+                    gpu = json.load(overlay.extractfile(name + "/config.json"))
                     self.assertEqual(gpu["annotations"]["io.nanami.graphics"], "true")
                     self.assertEqual(gpu["annotations"].get("io.nanami.graphics.render-only"),
                                      None if desktop else "true")
-                    self.assertEqual(gpu["process"]["args"], config(name)["process"]["args"])
+                    self.assertEqual(gpu["process"]["args"], plain["process"]["args"])
                     for var in ("VK_DRIVER_FILES", "VK_ICD_FILENAMES"):
                         self.assertIn(f"{var}=/{build.PRIVATE_ICD}", gpu["process"]["env"])
                         self.assertIn(f"{var}=/{build.VENUS_ICD}",
                                       build.configuration(desktop, graphics=True)["process"]["env"])
                     self.assertIn("GALLIUM_DRIVER=zink", gpu["process"]["env"])
                     self.assertEqual("LIBGL_KOPPER_DRI2=true" in gpu["process"]["env"], desktop)
-                    self.assertNotIn("LIBGL_KOPPER_DRI2=true", config(name)["process"]["env"])
+                    self.assertNotIn("LIBGL_KOPPER_DRI2=true", plain["process"]["env"])
                     self.assertEqual("NANAMI_XORG_GLX=1" in gpu["process"]["env"], desktop)
-                    self.assertNotIn("NANAMI_XORG_GLX=1", config(name)["process"]["env"])
+                    self.assertNotIn("NANAMI_XORG_GLX=1", plain["process"]["env"])
                 manifest = json.load(overlay.extractfile("debian/rootfs/" + build.PRIVATE_ICD))
                 self.assertEqual(manifest["ICD"]["library_path"], "/" + build.PRIVATE_LIBRARY)
                 self.assertEqual(overlay.extractfile("debian/rootfs/" + build.VENUS_ICD).read(), b"test")

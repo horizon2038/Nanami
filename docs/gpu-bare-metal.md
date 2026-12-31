@@ -414,7 +414,6 @@ Debian は通常の設定に戻り、Xfce は仮想 KMS を使う。ファーム
 そのまま失敗として扱う。
 
 コンソールからは `exit`、Xfce からはログアウトで戻る。
-旧名の `debian-gpu` と `debian-desktop-gpu` も同じ設定を参照する。
 
 GPU がないときに CPU 描画を確認するには、Debian のコンソールで次を実行する。
 

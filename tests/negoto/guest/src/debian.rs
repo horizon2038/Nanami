@@ -139,7 +139,7 @@ pub fn desktop(client: &Client, files: &files::Files, timer: Word, gpu: bool, mo
         &[
             "create",
             "--bundle",
-            if graphics { "/alter/linux/debian-desktop-gpu" } else { "/alter/linux/debian-desktop" },
+            "/alter/linux/debian-desktop",
             "--resolution",
             "1280x720",
             "debian-desktop-test",

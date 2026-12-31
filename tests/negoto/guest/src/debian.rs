@@ -61,18 +61,22 @@ pub fn credentials(console: &Console, timer: Word) {
         "sudo apt install -y \"$d/test.deb\" && ",
         "grep -qx installed /usr/share/nanami-test/result && test ! -w /usr/share/nanami-test/result",
     ));
+    check("passwd -S | grep -q '^nanami NP ' && sudo -kn passwd -S root | grep -q '^root P '");
+    let password = |value: &[u8]| {
+        console.expect(b"New password:", timer);
+        console.send(value);
+        console.expect(b"Retype new password:", timer);
+        console.send(value);
+        console.expect(b"PASSWORD-SET\r\n", timer);
+    };
     console.send(b"passwd && printf 'PASSWORD-SET\\n'\n");
-    console.expect(b"New password:", timer);
-    console.send(b"testSession47\n");
-    console.expect(b"Retype new password:", timer);
-    console.send(b"testSession47\n");
-    console.expect(b"PASSWORD-SET\r\n", timer);
+    password(b"testSession47\n");
     check("sudo -K && ! sudo -n true");
-    console.send(b"sudo -k id -u && printf 'PASSWORD-ACCEPTED\\n'\n");
+    console.send(b"sudo -k passwd root && printf 'PASSWORD-SET\\n'\n");
     console.expect(b"password for nanami:", timer);
     console.send(b"testSession47\n");
-    console.expect(b"PASSWORD-ACCEPTED\r\n", timer);
-    check("test \"$(id -u)\" = 1000 && test ! -r /etc/shadow");
+    password(b"testAdmin68\n");
+    check("test \"$(id -u)\" = 1000 && test ! -r /etc/shadow && passwd -S | grep -q '^nanami P '");
     nanami_runtime::println!("DEBIAN-USER-PASS sudo=true apt=true passwd=true no-new-privs=true");
 }
 

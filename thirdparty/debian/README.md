@@ -24,11 +24,43 @@ negoto run -b /alter/linux/debian-user u
 negoto run -b /alter/linux/debian-desktop-user --resolution 1920x1080 desktop
 ```
 
-The first two sessions run as root. The `-user` sessions start as the
-locked `nanami` account with UID and primary GID 1000, a private home in
-`/home/nanami` and a private runtime directory in `/run/user/1000`. No
-password login or privilege change is needed. All four use the same
-installed packages. See [Browsers in Xfce](#browsers-in-xfce).
+The first two sessions run as root. The `-user` sessions start as
+`nanami` with UID and primary GID 1000, a private home in `/home/nanami`
+and a private runtime directory in `/run/user/1000`. All four sessions
+share the installed packages and passwords. See [Browsers in Xfce](#browsers-in-xfce).
+
+### Passwords and package installation
+
+On a fresh disk the initial root password is `admin`. The `nanami`
+password starts empty. Debian's `sudo` checks the invoking account
+through PAM, so initially it runs without prompting. Any application
+running as `nanami` can use this privilege. Set both passwords before
+browsing or running untrusted programs.
+
+```sh
+passwd
+sudo -K
+sudo passwd root
+```
+
+The first command sets the password for `nanami`. The second clears
+cached sudo authentication. When sudo prompts, enter the new password
+for `nanami`. The last command then asks for a new root password twice.
+The Nanami shell still starts each bundle directly with its configured
+UID. Changing a guest password does not restrict access to that shell.
+
+From the user console or an Xfce terminal with networking available, run
+
+```sh
+sudo apt update
+sudo apt install hello
+hello
+```
+
+These defaults apply to newly built disks. To keep an older installation,
+build in a separate output directory. A custom `--rootfs-tar` needs
+Debian's `sudo`, `passwd`, shadow accounts and default PAM configuration.
+A configured root password in the archive is preserved.
 
 The `disk` builder creates the account for a fresh Debian archive. When
 reusing an archive it skips the two user profiles and prints a warning
@@ -112,7 +144,7 @@ The build publishes the disk, SHA256SUMS and manifest.json together.
 Temporary copies of the rootfs and overlay are discarded. No local
 files are imported unless you pass `--shared-linux-dir PATH`.
 For a cross build without a local Docker daemon, copy the Docker
-builder's `artifacts/` and `trixie-amd64-graphics.tar` together into
+builder's `artifacts/` and `trixie-amd64-graphics-sudo.tar` together into
 `out/dependencies/` and pass `--builder docker`. Only reuse a cache
 from a trusted build of the same revision. The host still compiles and
 links Nanami and creates both filesystems.
@@ -125,7 +157,7 @@ This recipe adds a separate Debian 13 (`trixie`), amd64 userspace. It does not
 replace Tiny Core or boot a Linux kernel. The default mmdebstrap include list is:
 
 ```text
-systemd-sysv,xserver-xorg,xinit,xfce4,xfce4-terminal,dbus-x11,xserver-xorg-input-evdev,iputils-ping,ca-certificates,curl,openssh-client,inetutils-telnet,iproute2,bind9-dnsutils,netcat-openbsd,wget
+systemd-sysv,xserver-xorg,xinit,xfce4,xfce4-terminal,dbus-x11,xserver-xorg-input-evdev,iputils-ping,ca-certificates,curl,openssh-client,inetutils-telnet,iproute2,bind9-dnsutils,netcat-openbsd,wget,sudo
 ```
 
 `systemd-sysv` is installed, but the supplied `/init` starts an ordinary session,
@@ -146,8 +178,8 @@ Use `--with-audio` to include `alsa-utils` and its `aplay` command.
 Adding `--with-browsers` also installs `gstreamer1.0-alsa`, which provides
 the [ALSA sink](https://gstreamer.freedesktop.org/documentation/alsa/alsasink.html)
 for Surf's WebKitGTK media pipeline. The disk builder caches
-`trixie-amd64-graphics-audio.tar` or
-`trixie-amd64-graphics-browsers-media-audio.tar` separately. A custom archive
+`trixie-amd64-graphics-sudo-audio.tar` or
+`trixie-amd64-graphics-browsers-media-sudo-audio.tar` separately. A custom archive
 must contain an executable `/usr/bin/aplay` when this option is selected.
 With both options, include the GStreamer plugin `libgstalsa.so` as well.
 
@@ -180,7 +212,7 @@ the build host.
 
 Boot `out/debian-browsers/nanami-debian.img` and start the regular desktop
 below. The browser build uses a 4 GiB root by default and caches
-`trixie-amd64-graphics-browsers-media.tar` separately from the standard archive.
+`trixie-amd64-graphics-browsers-media-sudo.tar` separately from the standard archive.
 Use the same flag with `--offline` to reuse that cache. A custom
 `--rootfs-tar` needs the browser packages and their dependencies already
 installed. Leave UID and GID 1000 available for the
@@ -422,7 +454,7 @@ generate the archive using mmdebstrap with suitable privileges, then import it:
 python3 thirdparty/debian/build.py --print-bootstrap-command
 sudo mmdebstrap --architectures=amd64 --variant=minbase \
   --aptopt=Apt::Install-Recommends=false \
-  --include=systemd-sysv,xserver-xorg,xinit,xfce4,xfce4-terminal,dbus-x11,xserver-xorg-input-evdev,iputils-ping,ca-certificates,curl,openssh-client,inetutils-telnet,iproute2,bind9-dnsutils,netcat-openbsd,wget \
+  --include=systemd-sysv,xserver-xorg,xinit,xfce4,xfce4-terminal,dbus-x11,xserver-xorg-input-evdev,iputils-ping,ca-certificates,curl,openssh-client,inetutils-telnet,iproute2,bind9-dnsutils,netcat-openbsd,wget,sudo \
   trixie /tmp/trixie-amd64.tar https://deb.debian.org/debian \
   'deb https://deb.debian.org/debian-security trixie-security main'
 ```
@@ -690,10 +722,8 @@ resizing](../../tests/alter-linux/README.md#growing-a-shared-file-mapping).
 Continuing to use the keyfile keeps existing settings and avoids depending
 on dconf's mapping behavior.
 
-The current profile has only UID/GID 0, not Linux multi-user access control.
-`etc/apt/apt.conf.d/99nanami` therefore sets `APT::Sandbox::User "root"` rather
-than pretending a drop to `_apt` succeeded. Package downloads run with the
-container's existing authority; there is no `_apt` privilege separation.
+APT uses Debian's `_apt` account for downloads. Package installation
+runs as root through `sudo` in the regular-user profiles.
 
 Alter follows `#!` interpreters during `execve`, including one optional argument,
 so Debian's Perl `x-terminal-emulator` wrapper works through the default launcher.
@@ -937,6 +967,17 @@ Xfce autostart probe and package tests. Test disks have
 `test_autostart` set to true in `manifest.json`. Omit these tests from
 the interactive disk.
 
+With a fresh test disk containing `negoto-smoke`, the following command
+tests the regular-user console without networking. It builds and installs
+a small local package, sets a test password with `passwd`, verifies sudo
+authentication and checks that `no_new_privs` blocks setuid execution.
+QEMU discards guest changes when the test ends.
+
+```sh
+python3 -B tests/negoto/qemu-smoke.py --debian --user-bundles \
+    --image out/debian-ci/nanami-debian.img --net none --accel kvm --smp 2
+```
+
 For the negative control, add `--intel-observer` to a test build.
 Cargo uses the same Intel server and Venus client recipes. This sets
 `graphics` to `intel-observer` in the manifest. The observer records
@@ -998,8 +1039,9 @@ python3 -B tests/negoto/qemu-smoke.py --debian-desktop --interactive-gpu --inter
 
 On a unified disk add `--user-bundles` to either interactive test to
 select the regular-user profiles. The shell checks for UID and primary
-GID 1000 and write access to both private directories before accepting
-the graphics result. This option also works with `--interactive-framebuffer`.
+GID 1000, write access to both private directories, sudo on the fresh
+disk and return to UID 1000 before accepting the graphics result.
+This option also works with `--interactive-framebuffer`.
 
 The second command opens the Xfce terminal with Ctrl+Alt+T, starts
 `nanami-gpu-check --glx` and logs out only after it succeeds. The

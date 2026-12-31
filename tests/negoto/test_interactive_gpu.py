@@ -108,6 +108,7 @@ class WindowSequenceTests(unittest.TestCase):
             line = enter.call_args.args[0]
             self.assertTrue(line.startswith("id -u | grep -qx 1000 && id -g | grep -qx 1000 && "))
             self.assertIn("test -w /home/nanami && test -w /run/user/1000 && ", line)
+            self.assertIn("sudo -kn id -u | grep -qx 0 && id -u | grep -qx 1000 && ", line)
             self.assertTrue(line.endswith("&& xfce4-session-logout --logout" if desktop else "&& exit"))
 
     def test_default_apps_run_before_zink_and_each_exit_gates_the_next_step(self):

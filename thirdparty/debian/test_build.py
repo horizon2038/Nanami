@@ -204,6 +204,45 @@ class DebianBuild(unittest.TestCase):
                     entry = image.getmember(name)
                     self.assertEqual((entry.uid, entry.gid), (0, 0))
 
+    def test_user_passwords_and_setuid_are_limited_to_the_session_tools(self):
+        self.assertIn("sudo", build.bootstrap_packages())
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for index, password in enumerate((b"*", b"!", b"$6$custom$already_set")):
+                source = directory / f"{index}.tar"
+                archive(source, [
+                    ("etc/passwd", b"root:x:0:0::/root:/bin/sh\n", None),
+                    ("etc/group", b"root:x:0:\n", None),
+                    ("etc/shadow", b"root:" + password + b":20000:0:99999:7:::\n", None),
+                    ("etc/sudoers", b"@includedir /etc/sudoers.d\n", None),
+                    ("etc/hosts", b"127.0.0.1 localhost\n" + (b"127.0.1.2 custom nanami\n" if index else b""), None),
+                    ("usr/bin/sudo", b"sudo", None),
+                    ("usr/bin/passwd", b"passwd", None),
+                    ("usr/lib/chromium/chrome-sandbox", b"helper", None),
+                ])
+                output = build.assemble(source, directory / str(index), user_profiles=True)
+                with tarfile.open(output / "overlay.tar") as image:
+                    def read(path):
+                        return image.extractfile("debian/rootfs/" + path).read()
+                    hashes = read("etc/shadow")
+                    initial = build.INITIAL_ROOT_HASH if index < 2 else password
+                    self.assertIn(b"root:" + initial + b":20000:0:99999:7:::\n", hashes)
+                    self.assertIn(b"nanami::1:0:99999:7:::\n", hashes)
+                    self.assertIn(b"nanami:x:1000:1000:", read("etc/passwd"))
+                    policy = read("etc/sudoers.d/nanami")
+                    self.assertIn(b"nanami ALL=(ALL:ALL) ALL", policy)
+                    self.assertIn(b"noninteractive_auth, !fqdn", policy)
+                    self.assertNotIn(b"NOPASSWD", policy)
+                    self.assertNotIn(b"rootpw", policy)
+                    hosts = read("etc/hosts")
+                    self.assertEqual(hosts.count(b"nanami"), 1)
+                    self.assertIn(b"127.0.1.2 custom nanami" if index else b"127.0.1.1\tnanami", hosts)
+                    for path, mode in (("etc/shadow", 0o600), ("etc/sudoers.d/nanami", 0o440),
+                                       ("usr/bin/sudo", 0o4755), ("usr/bin/passwd", 0o4755),
+                                       ("usr/lib/chromium/chrome-sandbox", 0o755)):
+                        member = image.getmember("debian/rootfs/" + path)
+                        self.assertEqual((member.uid, member.mode), (0, mode))
+
     def test_user_profiles_leave_existing_accounts_and_directories_alone(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -795,8 +834,7 @@ class DebianBuild(unittest.TestCase):
                 exported = subprocess.check_output(
                     ['/bin/sh', '-eu', '-c', setting + '\n/usr/bin/env'], env=env, text=True)
                 self.assertIn(f'{variable}={expected}', exported.splitlines())
-            self.assertIn('APT::Sandbox::User "root";',
-                          (guest / "etc/apt/apt.conf.d/99nanami").read_text())
+            self.assertFalse((guest / "etc/apt/apt.conf.d/99nanami").exists())
             xfwm = (guest / "etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml").read_text()
             self.assertIn('name="use_compositing" type="bool" value="false"', xfwm)
             self.assertFalse((guest / "etc/xdg/autostart/nanami-desktop-test.desktop").exists())

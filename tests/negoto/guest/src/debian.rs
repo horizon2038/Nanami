@@ -33,6 +33,49 @@ fn rejected_zink(text: &str, windowed: bool) {
     nanami_runtime::println!("DEBIAN-OBSERVER-REJECTED no-execution");
 }
 
+/// For qemu-smoke's disposable disk snapshot only. Build a tiny local
+/// package so the install exercises apt and dpkg even without a network.
+pub fn credentials(console: &Console, timer: Word) {
+    let check = |command: &str| {
+        console.send(format!("{command}; printf 'USER-RESULT-%s-END\\n' \"$?\"\n").as_bytes());
+        let output = console.collect_until(b"-END\r\n", timer);
+        let text = String::from_utf8_lossy(&output);
+        assert!(text.contains("USER-RESULT-0-END"), "user command failed: {text}");
+    };
+    check(concat!(
+        "test \"$(tty)\" = /dev/tty && test \"$(id -u)\" = 1000 && test ! -r /etc/shadow && ",
+        "setpriv --no-new-privs sh -c 'test -f /usr/bin/sudo && ! sudo -kn true' && ",
+        "test \"$(sudo -kn id -u)\" = 0 && test \"$(id -u)\" = 1000 && ",
+        "test \"$(sudo -kn -u _apt id -u)\" = \"$(id -u _apt)\" && ",
+        "test \"$(apt-config shell sandbox APT::Sandbox::User)\" = \"sandbox='_apt'\"",
+    ));
+    check(concat!(
+        "d=$(mktemp -d) && chmod 755 \"$d\" && ",
+        "mkdir -p \"$d/p/DEBIAN\" \"$d/p/usr/share/nanami-test\" && ",
+        "printf 'Package: nanami-apt-smoke\\nVersion: 1\\nArchitecture: all\\n",
+        "Maintainer: Nanami <test@example.invalid>\\nDescription: Local test\\n' > \"$d/p/DEBIAN/control\" && ",
+        "echo installed > \"$d/p/usr/share/nanami-test/result\" && ",
+        "dpkg-deb --root-owner-group -Znone -b \"$d/p\" \"$d/test.deb\"",
+    ));
+    check(concat!(
+        "sudo apt install -y \"$d/test.deb\" && ",
+        "grep -qx installed /usr/share/nanami-test/result && test ! -w /usr/share/nanami-test/result",
+    ));
+    console.send(b"passwd && printf 'PASSWORD-SET\\n'\n");
+    console.expect(b"New password:", timer);
+    console.send(b"testSession47\n");
+    console.expect(b"Retype new password:", timer);
+    console.send(b"testSession47\n");
+    console.expect(b"PASSWORD-SET\r\n", timer);
+    check("sudo -K && ! sudo -n true");
+    console.send(b"sudo -k id -u && printf 'PASSWORD-ACCEPTED\\n'\n");
+    console.expect(b"password for nanami:", timer);
+    console.send(b"testSession47\n");
+    console.expect(b"PASSWORD-ACCEPTED\r\n", timer);
+    check("test \"$(id -u)\" = 1000 && test ! -r /etc/shadow");
+    nanami_runtime::println!("DEBIAN-USER-PASS sudo=true apt=true passwd=true no-new-privs=true");
+}
+
 pub fn negative(console: &Console, timer: Word, broadwell: bool) {
     console.send(b"VN_PERF=no_fence_feedback,no_semaphore_feedback vk-check venus-intel external-abandon; printf 'DEBIAN-MAP-%d\\nEND-MAP\\n' \"$?\"\n");
     let output = console.collect_until(b"END-MAP\r\n", timer);

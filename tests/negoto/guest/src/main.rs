@@ -241,18 +241,22 @@ fn main() -> nanami_runtime::NanamiResult {
     }
     let broadwell = profile == Some(b"--debian-observer-bdw");
     let observer = broadwell || profile == Some(b"--debian-observer");
-    if profile == Some(b"--debian") || observer {
+    let user_snapshot = profile == Some(b"--debian-user-snapshot");
+    if profile == Some(b"--debian") || observer || user_snapshot {
         let console = Console::connect();
         let native = NativeExec::connect();
         let test = observer.then(|| debian::observer(&native, timer, broadwell, false));
+        let bundle = if user_snapshot { "/alter/linux/debian-user" } else { "/alter/linux/debian" };
         let pid = native.spawn_cli(
-            &["run", "--bundle", "/alter/linux/debian", "debian-smoke"],
+            &["run", "--bundle", bundle, "debian-smoke"],
             Some(console.id),
         );
         console.expect(b"Debian trixie on Alter/Linux", timer);
         console.send(b"test -f /etc/debian_version && printf 'DEBIAN-CONSOLE-OK\\n'\n");
         console.expect(b"DEBIAN-CONSOLE-OK\r\n", timer);
-        if let Some(test) = test {
+        if user_snapshot {
+            debian::credentials(&console, timer);
+        } else if let Some(test) = test {
             debian::negative(&console, timer, broadwell);
             native.wait(test, timer);
         } else if venus {

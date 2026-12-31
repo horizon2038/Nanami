@@ -164,7 +164,7 @@ jobs:
           name: debian-amd64-inputs
           path: |
             out/dependencies/artifacts/
-            out/dependencies/trixie-amd64-graphics.tar
+            out/dependencies/trixie-amd64-graphics-sudo.tar
           if-no-files-found: error
           retention-days: 1
 

@@ -137,8 +137,9 @@ if args.interactive_audio and not args.interactive_framebuffer:
     parser.error("--interactive-audio requires --interactive-framebuffer")
 if args.default_bundles and not interactive:
     parser.error("--default-bundles requires an interactive Debian check")
-if args.user_bundles and not interactive:
-    parser.error("--user-bundles requires an interactive Debian check")
+user_snapshot = args.user_bundles and not interactive
+if user_snapshot and (not args.debian or args.virtio_venus or args.intel_observer):
+    parser.error("--user-bundles needs a plain --debian test snapshot or an interactive Debian check")
 if args.interactive_software and not args.interactive_framebuffer:
     parser.error("--interactive-software requires --interactive-framebuffer")
 if interactive and (args.debian_process_churn or args.drop_tls_packet):
@@ -611,6 +612,8 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
         guest = "/alter/linux/bin/negoto-smoke"
         if args.debian or args.debian_desktop:
             guest += " --debian-desktop" if args.debian_desktop else " --debian"
+            if user_snapshot:
+                guest += "-user-snapshot"
         if args.intel_observer:
             guest += "-observer-bdw" if args.intel_observer == "hasvk" else "-observer"
         if args.virtio_venus and not interactive:
@@ -849,6 +852,10 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
             wait_for(lambda text: "DEBIAN-PASS negoto=true alter-linux=true console=true" in text)
             check_observer()
             check_rendering()
+            if user_snapshot:
+                if "DEBIAN-USER-PASS sudo=true apt=true passwd=true no-new-privs=true" not in checked_serial():
+                    raise RuntimeError("Missing Debian user checks")
+                print("PASS Debian sudo, local apt install, passwd and no_new_privs")
             print(f"PASS Debian console through negoto + Alter/Linux (smp={args.smp})", flush=True)
             raise SystemExit(0)
         if args.kms_network:

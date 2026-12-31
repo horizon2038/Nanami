@@ -20,7 +20,8 @@ def check_gpu_exits(serial, expect_no_local=False):
 def check_user(command):
     """Guard the existing guest-side exit test against a root fallback."""
     return ("id -u | grep -qx 1000 && id -g | grep -qx 1000 && "
-            "test -w /home/nanami && test -w /run/user/1000 && " + command)
+            "test -w /home/nanami && test -w /run/user/1000 && "
+            "sudo -kn id -u | grep -qx 0 && id -u | grep -qx 1000 && " + command)
 
 
 def run_framebuffer(enter, wait_for, desktop, *, apps, pixels, user=False, audio=None):

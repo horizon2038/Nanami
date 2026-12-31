@@ -25,7 +25,7 @@ DEFAULT_MIRROR = "https://deb.debian.org/debian"
 PACKAGES = ["systemd-sysv", "xserver-xorg", "xinit", "xfce4", "xfce4-terminal",
             "dbus-x11", "xserver-xorg-input-evdev", "iputils-ping", "ca-certificates", "curl",
             "openssh-client", "inetutils-telnet", "iproute2", "bind9-dnsutils",
-            "netcat-openbsd", "wget"]
+            "netcat-openbsd", "wget", "sudo"]
 GRAPHICS_PACKAGES = ["mesa-vulkan-drivers", "libgl1-mesa-dri", "libegl-mesa0",
                      "vulkan-tools", "mesa-utils", "x11-utils"]
 BROWSER_PACKAGES = ["python3", "chromium", "chromium-sandbox", "surf", "suckless-tools", "x11-utils",
@@ -478,10 +478,41 @@ def install_graphics_checks(root, binaries=None):
 
 
 USER_DIRECTORIES = ("home/nanami", "run/user/1000")
+# SHA512-crypt of the public initial password "admin". Apply it only to
+# the locked root entry in the new image, never to a configured password.
+INITIAL_ROOT_HASH = (b"$6$wpAOfyaBSP0SvHQz$/vd6AWz51tcnBwvO.TyM.E3bP/MYeAhraTUb7zE5W2hzNTY9/"
+                     b"Oe1tuNYlTA5aRuATgm0VWoIhdI5fk2XM5xEJ/")
+SESSION_SETUID = {"usr/bin/sudo", "usr/bin/passwd"}
+
+
+def session_shadow(source, member):
+    if not member.isfile() or member.size > 1024 * 1024:
+        return None
+    with source.extractfile(member) as stream:
+        records = stream.read().splitlines()
+    found = False
+    for index, line in enumerate(records):
+        fields = line.split(b":")
+        if fields[0] == b"nanami":
+            return None
+        if fields[0] != b"root":
+            continue
+        if found or len(fields) != 9:
+            return None
+        found = True
+        if fields[1] in (b"*", b"!"):
+            fields[1] = INITIAL_ROOT_HASH
+            records[index] = b":".join(fields)
+    if not found:
+        return None
+    # Let pam_unix handle the initial empty password and subsequent passwd
+    # changes. A zero last-change date would force an immediate reset.
+    records.append(b"nanami::1:0:99999:7:::")
+    return b"\n".join(records) + b"\n"
 
 
 def install_session_user(source, entries, root, profile_paths):
-    """Add a fixed, locked desktop account to a fresh Debian filesystem."""
+    """Add the UID 1000 desktop account to a fresh Debian filesystem."""
     # Leave custom archives alone when they already assign the identity or
     # contain an existing home. Never write below an archive symlink.
     for name in ("etc", "home", "run", "run/user", "tmp"):
@@ -509,6 +540,30 @@ def install_session_user(source, entries, root, profile_paths):
             if name == "etc/group" and len(fields) >= 4 and b"nanami" in fields[3].split(b","):
                 return False
         values[name] = original.rstrip(b"\n") + b"\n" + line + b"\n"
+    if "etc/shadow" in entries:
+        shadow = session_shadow(source, entries["etc/shadow"])
+        if shadow is None:
+            return False
+        values["etc/shadow"] = shadow
+        values["etc/passwd"] = values["etc/passwd"].replace(b"\nnanami:!:", b"\nnanami:x:")
+        sudoers = "etc/sudoers.d/nanami"
+        if "usr/bin/sudo" in entries and "etc/sudoers" in entries and sudoers not in entries:
+            if "etc/sudoers.d" in entries and not entries["etc/sudoers.d"].isdir():
+                return False
+            # All hosts share this local rule. Avoid DNS lookups on an
+            # offline desktop. sudo -n may authenticate through pam_unix
+            # only if the current password needs no conversation.
+            values[sudoers] = (b"Defaults:nanami noninteractive_auth, !fqdn\n"
+                               b"nanami ALL=(ALL:ALL) ALL\n")
+    # sudo resolves the kernel hostname even for local policy. Keep custom
+    # host aliases intact and work with the network disconnected.
+    hosts = entries.get("etc/hosts")
+    if hosts and hosts.isfile() and hosts.size <= 1024 * 1024:
+        with source.extractfile(hosts) as stream:
+            original = stream.read()
+        if not any(b"nanami" in line.partition(b"#")[0].lower().split()[1:]
+                   for line in original.splitlines()):
+            values["etc/hosts"] = original.rstrip(b"\n") + b"\n127.0.1.1\tnanami\n"
     machine = entries.get("etc/machine-id")
     if machine is not None and not machine.isfile():
         return False
@@ -520,7 +575,7 @@ def install_session_user(source, entries, root, profile_paths):
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
-        path.chmod(0o644)
+        path.chmod({"etc/shadow": 0o600, "etc/sudoers.d/nanami": 0o440}.get(name, 0o644))
         profile_paths.add(name)
     if "tmp" not in entries:
         (root / "tmp").mkdir(exist_ok=True)
@@ -652,6 +707,12 @@ def assemble(archive, output, shared_linux=None, graphics=False, venus_build=Non
         profiles = [("debian", False), ("debian-desktop", True)]
         provisioned = user_profiles and install_session_user(source, entries, root, profile_paths)
         if provisioned:
+            sudo = entries.get("usr/bin/sudo")
+            if (not sudo or not sudo.isfile() or sudo.uid or not sudo.mode & 0o4000
+                    or sudo.mode & 0o022 or "etc/shadow" not in profile_paths
+                    or "etc/sudoers" not in entries):
+                print("This archive lacks the default sudo setup for nanami. "
+                      "Rebuild the Debian archive with sudo for package installation.", file=sys.stderr)
             profiles += [("debian-user", False), ("debian-desktop-user", True)]
         elif user_profiles:
             print("Skipping user profiles. Check the account files, UID/GID 1000 and home directories.", file=sys.stderr)
@@ -669,7 +730,13 @@ def assemble(archive, output, shared_linux=None, graphics=False, venus_build=Non
                     continue
                 target = copy.copy(member)
                 target.name = "debian/rootfs/" + name
-                target.mode &= 0o1777
+                # Retain Debian's setuid bit only for these root-owned tools.
+                # The Chromium helper and all other package binaries stay nosuid.
+                if (provisioned and name in SESSION_SETUID and member.isfile()
+                        and member.uid == 0 and not member.mode & 0o022):
+                    target.mode &= 0o4777
+                else:
+                    target.mode &= 0o1777
                 if member.isfile():
                     target.mode |= 0o400
                 if member.islnk():
@@ -794,7 +861,7 @@ def arguments(argv=None):
         if args.shared_linux_dir and not args.no_shared_linux and not args.shared_linux_dir.is_dir():
             parser.error("--shared-linux-dir must name an existing directory")
         if args.rootfs_tar is None:
-            suffix = BROWSER_CACHE_SUFFIX if args.with_browsers else ""
+            suffix = (BROWSER_CACHE_SUFFIX if args.with_browsers else "") + "-sudo"
             if args.with_audio:
                 suffix += "-audio"
             args.rootfs_tar = args.cache_dir / f"trixie-amd64-graphics{suffix}.tar"
@@ -803,7 +870,7 @@ def arguments(argv=None):
     else:
         suffix = ""
         if args.with_browsers:
-            suffix = ("-graphics" if args.with_graphics else "") + BROWSER_CACHE_SUFFIX
+            suffix = ("-graphics" if args.with_graphics else "") + BROWSER_CACHE_SUFFIX + "-sudo"
         if args.with_audio:
             suffix += "-audio"
         args.rootfs_tar = args.rootfs_tar or (args.cache_dir or HERE / "downloads") / f"trixie-amd64{suffix}.tar"

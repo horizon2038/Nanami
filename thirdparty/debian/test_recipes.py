@@ -38,7 +38,7 @@ class RecipeTest(unittest.TestCase):
                     mock.patch("platform.machine", return_value=arch), mock.patch("shutil.which", return_value="docker"):
                 args = build.arguments(self.options)
                 self.assertEqual(args.bootstrap_backend, "docker")
-                self.assertEqual(args.rootfs_tar, self.cache / "trixie-amd64-graphics.tar")
+                self.assertEqual(args.rootfs_tar, self.cache / "trixie-amd64-graphics-sudo.tar")
                 self.assertEqual(args.size_mib, 2048)
                 self.assertTrue(args.image and args.bootstrap and args.with_graphics and args.with_graphics_checks)
                 self.assertFalse(args.with_tests)
@@ -72,7 +72,7 @@ class RecipeTest(unittest.TestCase):
 
     def test_browser_disk_has_a_separate_archive_and_offline_cache(self):
         self.cache.mkdir()
-        original = self.cache / "trixie-amd64-graphics.tar"
+        original = self.cache / "trixie-amd64-graphics-sudo.tar"
         original.write_bytes(b"keep")
         legacy = self.cache / "trixie-amd64-graphics-browsers.tar"
         legacy.write_bytes(b"without GStreamer GL")
@@ -82,7 +82,7 @@ class RecipeTest(unittest.TestCase):
         self.assertTrue(fresh.bootstrap)
         self.assertEqual(fresh.size_mib, 4096)
         self.assertEqual(build.arguments([*options, "--size-mib", "5100"]).size_mib, 5100)
-        self.assertEqual(fresh.rootfs_tar, self.cache / "trixie-amd64-graphics-browsers-media.tar")
+        self.assertEqual(fresh.rootfs_tar, self.cache / "trixie-amd64-graphics-browsers-media-sudo.tar")
         with mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
             build.arguments([*options, "--offline"])
         fresh.rootfs_tar.touch()
@@ -92,7 +92,7 @@ class RecipeTest(unittest.TestCase):
         self.assertEqual(original.read_bytes(), b"keep")
         self.assertEqual(legacy.read_bytes(), b"without GStreamer GL")
         manual = ["--with-browsers", "--cache-dir", str(self.cache), "--print-bootstrap-command"]
-        self.assertEqual(build.arguments(manual).rootfs_tar, self.cache / "trixie-amd64-browsers-media.tar")
+        self.assertEqual(build.arguments(manual).rootfs_tar, self.cache / "trixie-amd64-browsers-media-sudo.tar")
         self.assertEqual(build.arguments([*manual, "--with-graphics"]).rootfs_tar, fresh.rootfs_tar)
         self.assertEqual(build.arguments([*options, "--rootfs-tar", str(original)]).rootfs_tar, original)
 
@@ -210,7 +210,7 @@ class RecipeTest(unittest.TestCase):
 
     def cached_graphics(self):
         self.cache.mkdir()
-        tar = self.cache / "trixie-amd64-graphics.tar"
+        tar = self.cache / "trixie-amd64-graphics-sudo.tar"
         archive(tar, [(name, b"test", None) for name in [
             build.VENUS_ICD, "usr/lib/x86_64-linux-gnu/libvulkan_virtio.so",
             "usr/lib/x86_64-linux-gnu/dri/zink_dri.so", "usr/bin/vulkaninfo"]])
@@ -401,7 +401,7 @@ class RecipeTest(unittest.TestCase):
         for name, data in modules.items():
             (display / name).parent.mkdir(parents=True, exist_ok=True)
             (display / name).write_bytes(data)
-        source = self.cache / "trixie-amd64-graphics-browsers-media.tar"
+        source = self.cache / "trixie-amd64-graphics-browsers-media-sudo.tar"
         programs = list(build.BROWSER_PROGRAMS) + [
             build.VENUS_ICD, "usr/lib/x86_64-linux-gnu/libvulkan_virtio.so",
             "usr/lib/x86_64-linux-gnu/dri/zink_dri.so", "usr/bin/vulkaninfo",

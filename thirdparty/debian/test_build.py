@@ -215,10 +215,11 @@ class DebianBuild(unittest.TestCase):
             directory = Path(tmp)
             for index, password in enumerate((b"*", b"!", b"$6$custom$already_set")):
                 source = directory / f"{index}.tar"
+                day = (b"20000", b"0", b"")[index]
                 archive(source, [
                     ("etc/passwd", b"root:x:0:0::/root:/bin/sh\n", None),
                     ("etc/group", b"root:x:0:\n", None),
-                    ("etc/shadow", b"root:" + password + b":20000:0:99999:7:::\n", None),
+                    ("etc/shadow", b"root:" + password + b":" + day + b":0:99999:7:::\n", None),
                     ("etc/sudoers", b"@includedir /etc/sudoers.d\n", None),
                     ("etc/hosts", b"127.0.0.1 localhost\n" + (b"127.0.1.2 custom nanami\n" if index else b""), None),
                     ("usr/bin/sudo", b"sudo", None),
@@ -231,8 +232,9 @@ class DebianBuild(unittest.TestCase):
                         return image.extractfile("debian/rootfs/" + path).read()
                     hashes = read("etc/shadow")
                     initial = build.INITIAL_ROOT_HASH if index < 2 else password
-                    self.assertIn(b"root:" + initial + b":20000:0:99999:7:::\n", hashes)
-                    self.assertIn(b"nanami::1:0:99999:7:::\n", hashes)
+                    self.assertIn(b"root:" + initial + b":" + day + b":0:99999:7:::\n", hashes)
+                    session_day = b"20000" if index == 0 else b"1"
+                    self.assertIn(b"nanami::" + session_day + b":0:99999:7:::\n", hashes)
                     self.assertIn(b"nanami:x:1000:1000:", read("etc/passwd"))
                     policy = read("etc/sudoers.d/nanami")
                     self.assertIn(b"nanami ALL=(ALL:ALL) ALL", policy)

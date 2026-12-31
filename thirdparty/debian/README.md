@@ -981,8 +981,9 @@ the interactive disk.
 
 With a fresh test disk containing `negoto-smoke`, the following command
 tests the regular-user console without networking. It builds and installs
-a small local package, sets a test password with `passwd`, verifies sudo
-authentication and checks that `no_new_privs` blocks setuid execution.
+a small local package, sets the user password with `passwd`, authenticates
+with that password to run `sudo passwd root` and checks that
+`no_new_privs` blocks setuid execution.
 QEMU discards guest changes when the test ends.
 
 ```sh

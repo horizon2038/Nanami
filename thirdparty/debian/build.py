@@ -490,24 +490,25 @@ def session_shadow(source, member):
         return None
     with source.extractfile(member) as stream:
         records = stream.read().splitlines()
-    found = False
+    root_day = None
     for index, line in enumerate(records):
         fields = line.split(b":")
         if fields[0] == b"nanami":
             return None
         if fields[0] != b"root":
             continue
-        if found or len(fields) != 9:
+        if root_day is not None or len(fields) != 9:
             return None
-        found = True
+        root_day = fields[2]
         if fields[1] in (b"*", b"!"):
             fields[1] = INITIAL_ROOT_HASH
             records[index] = b":".join(fields)
-    if not found:
+    if root_day is None:
         return None
-    # Let pam_unix handle the initial empty password and subsequent passwd
-    # changes. A zero last-change date would force an immediate reset.
-    records.append(b"nanami::1:0:99999:7:::")
+    # Use the bootstrap account date so passwd -S is reproducible. A zero
+    # last-change day in a custom archive would force an immediate reset.
+    day = root_day if root_day.isdigit() and root_day.strip(b"0") else b"1"
+    records.append(b"nanami::" + day + b":0:99999:7:::")
     return b"\n".join(records) + b"\n"
 
 

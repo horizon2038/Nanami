@@ -246,7 +246,7 @@ selects coherent host-visible memory when the image supports it. Other
 render targets and imported allocations keep the normal memory policy.
 See the [GBM import check](../../tests/alter-linux/README.md#gbm-scanout-import).
 
-On X11 this GPU profile makes [Chromium](chromium-vulkan) request Vulkan directly
+On X11 with a render node, [Chromium](chromium-vulkan) requests Vulkan directly
 for ANGLE and the compositor. It enables sync point graph validation so
 Chromium can verify cross-channel dependencies without synchronously
 flushing the GPU channel for each video submission. No video decoder is
@@ -843,10 +843,10 @@ checks. Add `--glx` to run the same Vulkan and Zink/EGL checks followed
 by Zink with a GLX core context. This flag implies `--x11`. Leave each
 window visible. The X11 option reads each drawable
 back from the X server after presentation and checks pixels on both
-sides of the triangle diagonal. The GPU desktop sets
+sides of the triangle diagonal. With a render node, Xfce sets
 [`LIBGL_KOPPER_DRI2=true`](https://docs.mesa3d.org/envvars.html#envvar-LIBGL_KOPPER_DRI2)
 for the shipped Xorg modesetting configuration without explicit modifiers.
-Both ordinary profiles and the GPU console keep their previous environment.
+Console sessions leave this setting unset.
 
 The `--with-browsers` disk builds the private Xorg 21.1.16 modesetting
 driver using [xorg.toml](xorg.toml). The browser profile can present a
@@ -1022,7 +1022,7 @@ for profile in --debian --debian-desktop; do
 done
 ```
 
-This control uses the same GPU profile commands. With no DRM render node,
+This control uses the same bundle names. With no DRM render node,
 the session drops the Zink and loader overrides and uses the standard
 Xorg KMS configuration. The test checks the absence of the render node,
 runs `dpkg --print-architecture` and checks the successful return to the

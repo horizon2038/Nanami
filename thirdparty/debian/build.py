@@ -372,7 +372,7 @@ def install_graphics(entries, root, venus_build):
             raise ValueError(f"missing {name} in Debian archive, bootstrap with --with-graphics")
     if venus_build is not None:
         # Leave Debian's package-managed driver and default loader search
-        # path intact. Only the GPU bundles select this private ICD.
+        # path intact. The session selects the ICD through its environment.
         source = venus_build / "build/src/virtio/vulkan"
         library = source / "libvulkan_virtio.so"
         check_amd64(library)

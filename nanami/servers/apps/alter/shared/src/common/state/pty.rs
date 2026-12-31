@@ -66,6 +66,9 @@ pub struct Pty {
     pub id: usize,
     pub namespace: usize,
     pub number: u32,
+    /// The slave inode lives for this allocation of the PTY number.
+    pub owner: nanami_uapi::vfs::PathCredentials,
+    pub mode: u16,
     pub locked: bool,
     pub termios: [u8; 36],
     pub winsize: [u16; 4],
@@ -128,6 +131,8 @@ impl Ptys {
             id: self.next_id,
             namespace,
             number,
+            owner: Default::default(),
+            mode: 0o620,
             locked: true,
             termios: default_termios(),
             winsize: [24, 80, 0, 0],

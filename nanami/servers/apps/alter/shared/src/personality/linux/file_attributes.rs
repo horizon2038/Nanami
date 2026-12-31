@@ -21,8 +21,32 @@ impl Update {
     }
 }
 
+fn slave(runtime: &mut Runtime, pid: Word, id: Word, update: Update) -> Result<Word, i32> {
+    let caller = runtime.managed_process(pid).ok_or(ESRCH)?.rootfs.credentials;
+    let pair = runtime.ptys.get_mut(id).map_err(|_| ENOENT)?;
+    if caller.uid != 0 && caller.uid != pair.owner.uid { return Err(EPERM); }
+    match update {
+        Update::Mode(mode) => pair.mode = (mode & 0o777) as u16,
+        Update::Owner { uid, gid } => {
+            let uid = uid as u32;
+            let gid = gid as u32;
+            if caller.uid != 0 && ((uid != u32::MAX && uid != caller.uid)
+                || (gid != u32::MAX && gid != pair.owner.gid && gid != caller.gid))
+            {
+                return Err(EPERM);
+            }
+            if uid != u32::MAX { pair.owner.uid = uid; }
+            if gid != u32::MAX { pair.owner.gid = gid; }
+        }
+    }
+    Ok(0)
+}
+
 pub(super) fn descriptor(runtime: &mut Runtime, pid: Word, fd: Word, update: Update) -> Result<Word, i32> {
     let file = runtime.linux_file(pid, fd).ok_or(EBADF)?;
+    if file.kind == LinuxFileKind::PtySlave {
+        return slave(runtime, pid, file.resource, update);
+    }
     let fs = &runtime.managed_process(pid).ok_or(ESRCH)?.rootfs;
     if fs.readonly {
         return Err(EROFS);
@@ -65,6 +89,11 @@ pub(super) fn at(
     }
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
     let bytes = resolve_at(runtime, pid, directory, bytes, follow)?;
+    let name = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, bytes) };
+    if pty::number(name).is_some() {
+        let id = pty::path_id(runtime, pid, name)?;
+        return slave(runtime, pid, id, update);
+    }
     reject_virtual_fs_mutation(runtime, pid, runtime.posix_shm, bytes)?;
     let mut path = [0u8; LINUX_CWD_MAX];
     let bytes = bytes as usize;

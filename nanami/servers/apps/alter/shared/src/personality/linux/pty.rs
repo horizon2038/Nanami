@@ -85,6 +85,8 @@ pub(super) fn open_master(runtime: &mut Runtime, pid: Word, flags: Word) -> Resu
         .ptys
         .create(namespace(runtime, pid)?, flags & (3 | LINUX_O_NONBLOCK))
         .map_err(errno)?;
+    runtime.ptys.get_mut(id).map_err(errno)?.owner =
+        runtime.managed_process(pid).ok_or(ESRCH)?.rootfs.credentials;
     install(runtime, pid, make_file(id, description, true, flags))
 }
 
@@ -113,11 +115,17 @@ pub(super) fn open_slave(
     flags: Word,
 ) -> Result<Word, i32> {
     validate_flags(flags)?;
-    let description = runtime
-        .ptys
-        .get_mut(id)
-        .map_err(errno)?
-        .open_slave(flags & (3 | LINUX_O_NONBLOCK))
+    let caller = runtime.managed_process(pid).ok_or(ESRCH)?.rootfs.credentials;
+    let pair = runtime.ptys.get_mut(id).map_err(errno)?;
+    let access = match flags & LINUX_O_ACCMODE {
+        LINUX_O_RDONLY => 4,
+        LINUX_O_WRONLY => 2,
+        _ => 6,
+    };
+    if !caller.allows(pair.mode, pair.owner.uid, pair.owner.gid, access) {
+        return Err(EACCES);
+    }
+    let description = pair.open_slave(flags & (3 | LINUX_O_NONBLOCK))
         .map_err(errno)?;
     let fd = install(runtime, pid, make_file(id, description, false, flags))?;
     let process = runtime.managed_process(pid).ok_or(ESRCH)?;
@@ -761,6 +769,21 @@ pub(super) fn ioctl(
     Ok(0)
 }
 
+pub(super) fn slave_attrs(runtime: &Runtime, id: Word) -> Result<nanami_uapi::vfs::StatAttributes, i32> {
+    let pair = runtime.ptys.get(id).map_err(errno)?;
+    Ok(nanami_uapi::vfs::StatAttributes {
+        inode: slave_inode(id) as u32,
+        block_size: 1024,
+        uid: pair.owner.uid,
+        gid: pair.owner.gid,
+        ..Default::default()
+    })
+}
+
+fn slave_inode(id: Word) -> Word {
+    (0x10000 + id * 2) & u32::MAX as Word
+}
+
 pub(super) fn stat(
     runtime: &Runtime,
     id: Word,
@@ -774,7 +797,9 @@ pub(super) fn stat(
     };
     let minor = if master { 2 } else { pair.number as Word % 256 };
     Ok((
-        0x10000 + id * 2 + Word::from(master),
+        if master { slave_inode(id) + 1 } else {
+            slave_inode(id) | ((LINUX_S_IFCHR | pair.mode as Word) << 32) | (1 << 48)
+        },
         0,
         posix::POSIX_FILE_TYPE_CHAR_DEVICE,
         major,

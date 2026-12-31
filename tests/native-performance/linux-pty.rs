@@ -215,7 +215,12 @@ fn closed_pair_storage_is_reused_without_reusing_object_identity() {
     for _ in 0..100 {
         let (id, description) = store.create(10, 2).unwrap();
         assert!(id > last_id);
-        assert_eq!(store.get(id).unwrap().number, 0);
+        let pair = store.get_mut(id).unwrap();
+        assert_eq!(pair.number, 0);
+        assert_eq!(pair.owner, Default::default());
+        assert_eq!(pair.mode, 0o620);
+        pair.owner.uid = 123;
+        pair.mode = 0o600;
         assert!(store.close(id, description));
         assert!(store.entries(10).next().is_none());
         last_id = id;

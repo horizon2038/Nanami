@@ -204,8 +204,26 @@ pub(super) fn readlink_from_current_path(
     }
     if let Some(fd) = super::procfs::self_fd(path) {
         if len == 0 { return Err(EINVAL); }
-        let file = runtime.linux_file(pid, fd).filter(|file| file.has_posix_backend())
-            .ok_or(super::ENOENT)?;
+        let file = runtime.linux_file(pid, fd).ok_or(super::ENOENT)?;
+        let name = match file.kind {
+            super::LinuxFileKind::Terminal => Some(&b"/dev/tty"[..]),
+            super::LinuxFileKind::PtyMaster => Some(&b"/dev/pts/ptmx"[..]),
+            super::LinuxFileKind::PtySlave => {
+                let pair = runtime.ptys.get(file.resource).map_err(|_| super::ENOENT)?;
+                let mut path = [0; 24];
+                path[..9].copy_from_slice(b"/dev/pts/");
+                let count = super::append_decimal_to_array(&mut path, 9, pair.number as Word).min(len);
+                super::copyout_owned(runtime, pid, user_buffer, &path[..count])?;
+                return Ok(count);
+            }
+            _ => None,
+        };
+        if let Some(name) = name {
+            let count = name.len().min(len);
+            super::copyout_owned(runtime, pid, user_buffer, &name[..count])?;
+            return Ok(count);
+        }
+        if !file.has_posix_backend() { return Err(super::ENOENT); }
         let (size, _) = super::namespace::request_path(
             runtime, pid, nanami_client::vfs::VFS_PATH_HANDLE_NAME,
             file.posix_fd, b".", &[], 0, len.min(4096),

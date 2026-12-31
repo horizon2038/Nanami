@@ -218,12 +218,9 @@ fn descriptor_metadata(
     // The guest root is a virtual directory backed by a POSIX handle.
     let kind = if file.is_root_directory() { LinuxFileKind::Posix } else { file.kind };
     let stat = match kind {
-        LinuxFileKind::Terminal => (0, 0, posix::POSIX_FILE_TYPE_CHAR_DEVICE, 5, 0),
-        LinuxFileKind::PtyMaster | LinuxFileKind::PtySlave => super::pty::stat(
-            runtime,
-            file.resource,
-            file.kind == LinuxFileKind::PtyMaster,
-        )?,
+        LinuxFileKind::Terminal => (VirtualNode::DevTty.id(), 0, posix::POSIX_FILE_TYPE_CHAR_DEVICE, 5, 0),
+        LinuxFileKind::PtySlave => return slave_metadata(runtime, file.resource),
+        LinuxFileKind::PtyMaster => super::pty::stat(runtime, file.resource, true)?,
         LinuxFileKind::PipeRead | LinuxFileKind::PipeWrite => {
             (0, 4096, POSIX_FILE_TYPE_PIPE, 0, 0)
         }
@@ -265,6 +262,12 @@ fn descriptor_metadata(
     Ok((stat, None))
 }
 
+fn slave_metadata(
+    runtime: &Runtime, id: Word,
+) -> Result<((Word, Word, Word, Word, Word), Option<StatAttributes>), i32> {
+    Ok((super::pty::stat(runtime, id, false)?, Some(super::pty::slave_attrs(runtime, id)?)))
+}
+
 pub(super) fn stat_resolved_path(
     runtime: &mut Runtime,
     pid: Word,
@@ -286,6 +289,9 @@ pub(super) fn stat_resolved_path(
     }
     // Personality-owned /dev, /proc and /sys never request disk metadata.
     let path = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, resolved.bytes) };
+    if super::pty::number(path).is_some() {
+        return slave_metadata(runtime, super::pty::path_id(runtime, pid, path)?);
+    }
     if let Some(fd) = super::procfs::self_fd(path) {
         let file = runtime.linux_file(pid, fd).ok_or(ENOENT)?;
         if !follow {
@@ -365,12 +371,8 @@ pub(super) fn sys_fstat(
 ) -> Result<Word, i32> {
     let file = runtime.linux_file(pid, fd).ok_or(EBADF)?;
     if super::pty::is_pty(file) {
-        let stat = super::pty::stat(
-            runtime,
-            file.resource,
-            file.kind == LinuxFileKind::PtyMaster,
-        )?;
-        write_linux_stat(runtime, pid, stat_ptr, stat, None)?;
+        let (stat, attributes) = descriptor_metadata(runtime, pid, file)?;
+        write_linux_stat(runtime, pid, stat_ptr, stat, attributes)?;
         return Ok(0);
     }
     if matches!(file.kind, LinuxFileKind::MemoryFile | LinuxFileKind::DmaBuf) {
@@ -566,7 +568,7 @@ pub(super) fn fixed_descriptor_stat(file: LinuxFile) -> Option<FixedStat> {
     let (number, size, kind, major, minor) = match file.kind {
         LinuxFileKind::PipeRead | LinuxFileKind::PipeWrite => (0, 4096, POSIX_FILE_TYPE_PIPE, 0, 0),
         LinuxFileKind::SocketUnix => (file.resource, 0, POSIX_FILE_TYPE_SOCKET, 0, 0),
-        LinuxFileKind::Terminal => (0, 0, posix::POSIX_FILE_TYPE_CHAR_DEVICE, 5, 0),
+        LinuxFileKind::Terminal => (VirtualNode::DevTty.id(), 0, posix::POSIX_FILE_TYPE_CHAR_DEVICE, 5, 0),
         LinuxFileKind::VirtualFile => {
             let node = VirtualNode::from_id(file.resource)?;
             let (size, major, minor) = fixed_device(node)?;

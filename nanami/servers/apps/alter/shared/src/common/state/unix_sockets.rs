@@ -89,6 +89,8 @@ pub struct Socket {
     pub packets: VecDeque<Packet>,
     stream_spare: Vec<u8>,
     pub queued_bytes: usize,
+    /// A blocking MSG_WAITALL read needs another wake on a nonempty queue.
+    pub wait_for_more: bool,
     // Exact sum of packet.rights lengths; update with every enqueue/drain.
     pub queued_rights: usize,
     pub read_closed: bool,
@@ -134,6 +136,7 @@ impl Socket {
             packets: VecDeque::new(),
             stream_spare: Vec::new(),
             queued_bytes: 0,
+            wait_for_more: false,
             queued_rights: 0,
             read_closed: false,
             write_closed: false,

@@ -3783,3 +3783,47 @@ fn queued_sender_and_peer_credentials_use_the_receivers_pid_namespace() {
     rt.managed.pop();
     assert_eq!(visible_credentials(&rt, 10, inside).unwrap().pid, 1);
 }
+
+#[test]
+fn waitall_rearms_partial_stream_reads_including_appends() {
+    let mut r = Runtime::new();
+    let [a, b] = pair(&mut r, LINUX_SOCK_STREAM);
+    let mut output = [0u8; 4];
+    let args = [b as Word, output.as_mut_ptr() as Word, output.len(), 0x100, 0, 0];
+    assert_eq!(send(&mut r, a, b"a"), EmulationAction::Return(1));
+    assert_eq!(call(&mut r, 10, SYS_RECVFROM, args), EmulationAction::Park);
+    let wait = r.managed[0].readiness_wait.unwrap();
+    r.readiness_changes = 0;
+    assert_eq!(send(&mut r, a, b"bc"), EmulationAction::Return(2));
+    assert_ne!(r.readiness_changes & READY_UNIX_READ, 0);
+    assert_eq!(unix::retry(&mut r, 10, wait.context), Some(Err(EAGAIN)));
+    assert_eq!(output, [0; 4]);
+    r.readiness_changes = 0;
+    assert_eq!(send(&mut r, a, b"d"), EmulationAction::Return(1));
+    assert_ne!(r.readiness_changes & READY_UNIX_READ, 0);
+    assert_eq!(unix::retry(&mut r, 10, wait.context), Some(Ok(4)));
+    assert_eq!(&output, b"abcd");
+}
+
+#[test]
+fn waitall_returns_a_short_read_at_eof_or_on_nonblocking_and_message_sockets() {
+    for (kind, flags, eof) in [
+        (LINUX_SOCK_STREAM, 0, true),
+        (LINUX_SOCK_STREAM, MSG_DONTWAIT, false),
+        (LINUX_SOCK_STREAM | LINUX_SOCK_NONBLOCK, 0, false),
+        (LINUX_SOCK_DGRAM, 0, false),
+        (SOCK_SEQPACKET, 0, false),
+    ] {
+        let mut r = Runtime::new();
+        let [a, b] = pair(&mut r, kind);
+        let mut output = [0u8; 4];
+        let args = [b as Word, output.as_mut_ptr() as Word, output.len(), 0x100 | flags, 0, 0];
+        assert_eq!(send(&mut r, a, b"ok"), EmulationAction::Return(2));
+        if eof {
+            assert_eq!(call(&mut r, 10, SYS_SHUTDOWN, [a as Word, 1, 0, 0, 0, 0]),
+                EmulationAction::Return(0));
+        }
+        assert_eq!(call(&mut r, 10, SYS_RECVFROM, args), EmulationAction::Return(2));
+        assert_eq!(&output, b"ok\0\0");
+    }
+}

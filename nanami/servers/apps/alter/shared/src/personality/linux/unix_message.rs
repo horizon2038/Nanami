@@ -7,6 +7,8 @@ use crate::state::unix_sockets::{
 };
 use alloc::vec::Vec;
 
+const MSG_WAITALL: Word = 0x100;
+
 // Gather eligible multi-packet payloads once, keeping ordered checked-copy and
 // queue commit semantics. =0 restores the original path for comparison.
 const BATCH_COALESCED_RECVMSG: bool = match option_env!("NANAMI_UNIX_COALESCED_RECVMSG") {
@@ -476,6 +478,7 @@ fn send(
     }
     let mut files = rights(runtime, pid, message)?;
     let target = socket(runtime, destination)?;
+    let waiting = target.wait_for_more;
     let available = limit.saturating_sub(target.queued_bytes);
     if (kind == Kind::Stream && available == 0)
         || (kind != Kind::Stream && total > available)
@@ -490,7 +493,10 @@ fn send(
         && kind == Kind::Stream && files.is_empty()
     {
         if let Some(result) = append_stream(runtime, pid, destination, source, sender, message, count) {
-            if result.is_ok() && notify_edge(runtime, destination, LINUX_POLLIN) {
+            if result.is_ok() && (notify_edge(runtime, destination, LINUX_POLLIN) || waiting) {
+                if waiting {
+                    runtime.unix_sockets.get_mut(destination).unwrap().wait_for_more = false;
+                }
                 runtime.unix_wake_targets.note_read(destination);
                 runtime.readiness_changes |= READY_UNIX_READ;
             }
@@ -553,6 +559,7 @@ fn send(
     }
     let target = runtime.unix_sockets.get_mut(destination).unwrap();
     let became_readable = target.packets.is_empty();
+    target.wait_for_more = false;
     target.queued_bytes += count;
     target.queued_rights += files.len();
     target.packets.push_back(Packet {
@@ -562,10 +569,9 @@ fn send(
         rights: files,
         source,
     });
-    // More data in an already-readable queue cannot wake another reader.
-    // Receive still notifies writers when constrained capacity frees.
+    // A blocking MSG_WAITALL call can park on a partially filled stream.
     let edge = notify_edge(runtime, destination, LINUX_POLLIN);
-    if became_readable || edge {
+    if became_readable || edge || waiting {
         runtime.unix_wake_targets.note_read(destination);
         runtime.readiness_changes |= READY_UNIX_READ;
     }
@@ -596,7 +602,7 @@ fn receive(
     flags: Word,
     context: LinuxSyscallContext,
 ) -> Result<Word, i32> {
-    if flags & !(MSG_DONTWAIT | MSG_PEEK | MSG_TRUNC | MSG_CMSG_CLOEXEC | MSG_NOSIGNAL) != 0 {
+    if flags & !(MSG_DONTWAIT | MSG_PEEK | MSG_TRUNC | MSG_CMSG_CLOEXEC | MSG_NOSIGNAL | MSG_WAITALL) != 0 {
         return Err(EOPNOTSUPP);
     }
     let capacity = length(message)?.min(QUEUE_BYTES);
@@ -653,6 +659,18 @@ fn receive(
         if datagram || queued == capacity || !packet.rights.is_empty() {
             break;
         }
+    }
+    // Leave the prefix queued until a complete read is possible. Stop at
+    // EOF, a control boundary or the bounded queue's backpressure limit.
+    if !datagram && flags & (MSG_WAITALL | MSG_DONTWAIT) == MSG_WAITALL
+        && !nonblocking(runtime, file) && queued < capacity && queued == this.queued_bytes
+        && files.is_empty() && !this.reset_pending && this.packets.len() < QUEUE_MESSAGES
+        && this.peer.and_then(|id| runtime.unix_sockets.get(id)).is_some_and(|peer| {
+            !peer.write_closed && queued < this.receive_limit.min(peer.send_limit)
+        })
+    {
+        runtime.unix_sockets.get_mut(file.resource).ok_or(EBADF)?.wait_for_more = true;
+        return Err(EAGAIN);
     }
     let mut output_flags = if datagram && packet_length > capacity {
         MSG_TRUNC

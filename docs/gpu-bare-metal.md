@@ -337,6 +337,18 @@ negoto run -b /alter/linux/debian-desktop-user --resolution 1920x1080 desktop
 Xfce が起動したら F11 で全画面にする。表示倍率を 100% にして
 Ctrl+Alt+T で端末を開き、一般ユーザー（`id -u` が `1000`）で実行する。
 
+Chromium の起動を切り分けるには、通信なしで次の検査を実行できる。
+同じ一時プロファイルで 3 回起動し、毎回 WebGL 1 と 2 の画素を確認してから
+終了する。各回の `Nanami-WebGL-Passed` と `"exitCode": 0` を確認する。
+起動中に GPU プロセスが入れ替わった場合や、Vulkan または GPU 合成が
+無効になった場合は検査に失敗する。
+
+```sh
+nanami-youtube-check --webgl-only --launches 3
+```
+
+動画再生の測定は次のコマンドで行う。
+
 ```sh
 nanami-youtube-check --replays 3
 ```

@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -IS
-"""Measure a visible 1080p60 YouTube replay in an isolated Debian Chromium."""
+"""Check Chromium with local WebGL tests or a visible 1080p60 YouTube replay."""
 import argparse
 import array
 import contextlib
@@ -14,6 +14,7 @@ import tempfile
 import time
 
 VIDEO = "OLxY0HDakRk"  # 1800 numbered frames, about 30 seconds
+WEBGL = "file:///usr/local/share/nanami/browser-webgl.html"
 
 
 def wait_for_exit(pid):
@@ -134,11 +135,13 @@ class Browser:
         flags = gpu["featureStatus"]
         processes = self.call("SystemInfo.getProcessInfo")["processInfo"]
         gpu_pids = [p["id"] for p in processes if p["type"] == "GPU"]
-        print(json.dumps(dict(renderer=gpu["auxAttributes"].get("glRenderer"),
-                              compositor=flags.get("gpu_compositing"),
-                              rasterization=flags.get("rasterization"),
-                              vulkan=flags.get("vulkan"), clocksource=clocksource(),
-                              launch=launch, stage=stage, gpuPids=gpu_pids)), flush=True)
+        sample = dict(renderer=gpu["auxAttributes"].get("glRenderer"),
+                      compositor=flags.get("gpu_compositing"),
+                      rasterization=flags.get("rasterization"),
+                      vulkan=flags.get("vulkan"), clocksource=clocksource(),
+                      launch=launch, stage=stage, gpuPids=gpu_pids)
+        print(json.dumps(sample), flush=True)
+        return sample
 
 
 PLAYER = """
@@ -375,6 +378,30 @@ def display_counts(start, end):
     return result
 
 
+def check_webgl(browser, launch, before):
+    result = browser.call("Page.navigate", {"url": WEBGL}, timeout=60)
+    if result.get("errorText"):
+        raise RuntimeError(f"cannot open WebGL test ({result['errorText']})")
+    deadline = time.monotonic() + 75
+    while time.monotonic() < deadline:
+        time.sleep(0.5)
+        title = browser.evaluate("return document.title;")
+        if title in ("Nanami-WebGL-Passed", "Nanami-WebGL-Failed"):
+            break
+    else:
+        raise RuntimeError("WebGL test timed out")
+    details = browser.evaluate("return document.body.innerText.slice(0, 1200);")
+    print(json.dumps(dict(launch=launch, webgl=title, details=details)), flush=True)
+    after = browser.gpu(launch, "after")
+    if not before["gpuPids"] or before["gpuPids"] != after["gpuPids"]:
+        raise RuntimeError("Chromium GPU process missing or restarted")
+    if title != "Nanami-WebGL-Passed":
+        raise RuntimeError("WebGL pixel checks failed")
+    for feature in ("compositor", "vulkan"):
+        if not (after[feature] or "").startswith("enabled"):
+            raise RuntimeError(f"Chromium {feature} disabled")
+
+
 def run_browser(profile, launch, replays):
     start = time.monotonic()
     with chromium(profile, launch) as browser:
@@ -382,15 +409,17 @@ def run_browser(profile, launch, replays):
         elapsed = time.monotonic() - start
         print(json.dumps(dict(launch=launch, browser=product,
                               devToolsReadyMs=round(elapsed * 1000, 1))), flush=True)
-        browser.gpu(launch, "before")
+        before = browser.gpu(launch, "before")
         tabs = browser.call("Target.getTargets")["targetInfos"]
         tab = next((t for t in tabs if t["type"] == "page" and t["url"] in ("", "about:blank")), None)
         if not tab:
             raise RuntimeError("no blank tab")
         browser.session = browser.call("Target.attachToTarget", {
             "targetId": tab["targetId"], "flatten": True})["sessionId"]
-        browser.call("Media.enable")
         browser.call("Page.bringToFront")
+        if not replays:
+            return check_webgl(browser, launch, before)
+        browser.call("Media.enable")
         browser.call("Page.navigate", {"url": "https://www.youtube.com/watch?v=" + VIDEO}, timeout=60)
         deadline = time.monotonic() + 180
         last = None
@@ -436,7 +465,10 @@ def run(replays, launches=1):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--replays", type=int, choices=range(1, 6), default=2)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--replays", type=int, choices=range(1, 6), default=2)
+    mode.add_argument("--webgl-only", action="store_const", dest="replays", const=0,
+                      help="check local WebGL 1 and 2 pixels and GPU process stability offline")
     parser.add_argument("--launches", type=int, default=1,
                         help="run Chromium repeatedly with the same temporary profile")
     args = parser.parse_args()

@@ -682,11 +682,15 @@ def assemble(archive, output, shared_linux=None, graphics=False, venus_build=Non
             payload = module.install_shared_linux(root, shared_linux)
         # Manual only. Existing browser archives without Python remain usable.
         if browsers and "usr/bin/python3" in entries:
-            check = root / "usr/local/bin/nanami-youtube-check"
-            check.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(REPO / "tests/alter-linux/chromium-youtube.py", check)
-            check.chmod(0o755)
-            profile_paths.add(check.relative_to(root).as_posix())
+            for src, dst, mode in (
+                ("chromium-youtube.py", "usr/local/bin/nanami-youtube-check", 0o755),
+                ("browser-webgl.html", "usr/local/share/nanami/browser-webgl.html", 0o644),
+            ):
+                path = root / dst
+                path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(REPO / "tests/alter-linux" / src, path)
+                path.chmod(mode)
+                profile_paths.add(dst)
         if graphics:
             install_graphics(entries, root, venus_build)
             if browsers:

@@ -156,7 +156,9 @@ class DebianBuild(unittest.TestCase):
                 config = json.load(image.extractfile("debian-desktop-user/config.json"))
                 self.assertEqual(config["process"]["user"]["uid"], 1000)
                 check = "debian/rootfs/usr/local/bin/nanami-youtube-check"
+                webgl = "debian/rootfs/usr/local/share/nanami/browser-webgl.html"
                 self.assertNotIn(check, image.getnames())
+                self.assertNotIn(webgl, image.getnames())
                 for path, _, _ in programs:
                     member = image.getmember("debian/rootfs/" + path)
                     self.assertEqual(member.mode & 0o6001, 1)
@@ -169,6 +171,9 @@ class DebianBuild(unittest.TestCase):
                 self.assertEqual(image.getmember(check).mode, 0o755)
                 self.assertEqual(image.extractfile(check).read(),
                                  (build.REPO / "tests/alter-linux/chromium-youtube.py").read_bytes())
+                self.assertEqual(image.getmember(webgl).mode, 0o644)
+                self.assertEqual(image.extractfile(webgl).read(),
+                                 (build.REPO / "tests/alter-linux/browser-webgl.html").read_bytes())
 
     def test_user_profiles_get_private_directories_and_no_host_ownership(self):
         with tempfile.TemporaryDirectory() as tmp:

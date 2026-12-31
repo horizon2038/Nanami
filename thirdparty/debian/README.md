@@ -361,6 +361,18 @@ chromium https://example.com
 surf https://example.com
 ```
 
+To test repeated Chromium launches offline, keep the window visible and run
+
+```sh
+nanami-youtube-check --webgl-only --launches 3
+```
+
+The check reuses a temporary profile and waits for Chromium to exit after
+each launch. Look for `Nanami-WebGL-Passed` and `"exitCode": 0` three times.
+The local page checks WebGL 1 and 2 texture transfers and rendered pixels.
+The command fails if Chromium loses its GPU process during the check or
+reports disabled Vulkan or GPU compositing.
+
 On a 1920×1080 desktop, run `nanami-youtube-check` from the terminal
 to measure [YouTube replay](../../tests/alter-linux/README.md#youtube-replay-on-a-full-hd-desktop).
 It starts Chromium with a temporary profile, warms up the clip once and

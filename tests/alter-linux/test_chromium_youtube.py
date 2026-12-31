@@ -321,6 +321,40 @@ for (const sample of [undefined, {presentedFrames:10, presentationTime:1},
                               rasterization=None, clocksource="tsc", launch=3, stage="after",
                               gpuPids=[190]))
 
+    def test_webgl_stays_local_and_waits_for_pixels(self):
+        with mock.patch.object(youtube, "chromium") as chromium, \
+             mock.patch.object(youtube.time, "sleep"), mock.patch("builtins.print"):
+            browser = chromium.return_value.__enter__.return_value
+            browser.call.side_effect = [
+                {"product": "Chromium"},
+                {"targetInfos": [{"type": "page", "url": "about:blank", "targetId": "page"}]},
+                {"sessionId": "tab"}, {}, {},
+            ]
+            browser.gpu.return_value = dict(gpuPids=[191], compositor="enabled", vulkan="enabled_on")
+            browser.evaluate.side_effect = ["", "Nanami-WebGL-Passed", "Pixels OK"]
+            youtube.run_browser("profile", 3, 0)
+            self.assertEqual(browser.call.call_args_list[-1], mock.call(
+                "Page.navigate", {"url": "file:///usr/local/share/nanami/browser-webgl.html"}, timeout=60))
+            self.assertNotIn(mock.call("Media.enable"), browser.call.call_args_list)
+            self.assertEqual(browser.gpu.call_args_list, [mock.call(3, "before"), mock.call(3, "after")])
+            self.assertEqual(browser.evaluate.call_count, 3)
+
+    def test_webgl_failure_reports_gpu_loss_and_fallback(self):
+        before = dict(gpuPids=[191], compositor="enabled", vulkan="enabled_on")
+        for title, changes, message in [
+                ("Passed", {"gpuPids": [192]}, "GPU process"),
+                ("Passed", {"gpuPids": []}, "GPU process"),
+                ("Failed", {}, "pixel checks"),
+                ("Passed", {"vulkan": "disabled_off"}, "vulkan disabled"),
+                ("Passed", {"compositor": "unavailable_software"}, "compositor disabled")]:
+            browser = mock.Mock()
+            browser.call.return_value = {}
+            browser.gpu.return_value = dict(before, **changes)
+            browser.evaluate.side_effect = ["Nanami-WebGL-" + title, "details"]
+            with self.subTest(message=message), mock.patch.object(youtube.time, "sleep"), \
+                 mock.patch("builtins.print"), self.assertRaisesRegex(RuntimeError, message):
+                youtube.check_webgl(browser, 1, before)
+
     def test_only_expected_session_media_properties_appear(self):
         browser = youtube.Browser(12, 13)
         browser.session = "tab"

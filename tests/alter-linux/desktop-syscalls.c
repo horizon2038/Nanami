@@ -72,6 +72,36 @@ static int clone_fs_checks(void) {
     return 0;
 }
 
+/* Keep the rest of the desktop test running with its original IDs. */
+static int credential_checks(void) {
+    long child = call(57, 0, 0, 0, 0);
+    CHECK(child >= 0);
+    if (child == 0) {
+        const word keep = (word)-1;
+        unsigned int ids[3];
+        CHECK(call(119, 1000, 1001, 0, 0) == 0);
+        CHECK(call(117, 1000, 1002, 0, 0) == 0);
+        CHECK(call(157, 3, 0, 0, 0) == 0);
+        CHECK(call(102, 0, 0, 0, 0) == 1000 && call(107, 0, 0, 0, 0) == 1002);
+        CHECK(call(104, 0, 0, 0, 0) == 1000 && call(108, 0, 0, 0, 0) == 1001);
+        CHECK(call(117, keep, 1003, keep, 0) == -1);
+        CHECK(call(119, keep, 1003, keep, 0) == -1);
+        CHECK(call(118, (word)&ids[0], (word)&ids[1], (word)&ids[2], 0) == 0);
+        CHECK(ids[0] == 1000 && ids[1] == 1002 && ids[2] == 0);
+        CHECK(call(120, (word)&ids[0], (word)&ids[1], (word)&ids[2], 0) == 0);
+        CHECK(ids[0] == 1000 && ids[1] == 1001 && ids[2] == 0);
+        CHECK(call(114, keep, 0, 0, 0) == 0 && call(113, keep, 0, 0, 0) == 0);
+        CHECK(call(106, 1000, 0, 0, 0) == 0 && call(105, 1000, 0, 0, 0) == 0);
+        CHECK(call(106, 0, 0, 0, 0) == -1 && call(105, 0, 0, 0, 0) == -1);
+        call(60, 0, 0, 0, 0);
+        __builtin_unreachable();
+    }
+    int status = -1;
+    CHECK(call(61, child, (word)&status, 0, 0) == child && status == 0);
+    CHECK(call(107, 0, 0, 0, 0) == 0 && call(108, 0, 0, 0, 0) == 0);
+    return 0;
+}
+
 static int resid_copyout_checks(void) {
     for (long syscall = 118; syscall <= 120; syscall += 2) {
         unsigned int ids[3] = {99, 99, 99};
@@ -128,8 +158,8 @@ int test_main(void) {
     CHECK(call(11, system_pages, 8192, 0, 0) == 0);
     CHECK(call(117, 0, (word)-1, 0, 0) == 0);
     CHECK(call(119, (word)-1, 0, 0, 0) == 0);
-    CHECK(call(117, 1000, 0, 0, 0) == -95);
-    CHECK(call(119, 0, 1000, 0, 0) == -95);
+    int credential_status = credential_checks();
+    if (credential_status != 0) { return credential_status; }
     static const char name[] = "tinycore-desktop-thread-name";
     char result[17] = {0};
     result[16] = 0x55;

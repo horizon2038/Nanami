@@ -56,6 +56,10 @@ Run Xfce as UID 1000 from the Nanami shell.
 negoto run -b /alter/linux/debian-desktop-user --resolution 1920x1080 desktop
 ```
 
+On a fresh disk, `nanami` can use `sudo` without a password. Before
+browsing, [set both passwords](thirdparty/debian/README.md#passwords-and-package-installation)
+with `passwd`, `sudo -K` and `sudo passwd root`.
+
 For [PCM playback](docs/audio.md), add `--with-audio` to include
 `aplay` in Debian and `--audio` to attach Intel HD Audio in QEMU.
 

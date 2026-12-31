@@ -3294,7 +3294,9 @@ fixed-work QEMU benchmark are documented in
 Tiny Core desktop performance.
 
 `desktop-syscalls.c` and `desktop-syscalls-x86_64.S` exercise the real 64-bit
-Linux syscall ABI without libc or FPU: root-only setresuid/setresgid validation,
+Linux syscall ABI without libc or FPU. A child process tests temporary
+UID and GID changes, saved IDs, failed changes and permanent privilege
+drops. The parent keeps its original IDs. Other checks cover
 getresuid/getresgid contiguous/reversed outputs, null and protected-page error
 ordering (including unaligned cross-page words),
 prctl task names/procfs/no_new_privs, live ext2 fstatfs and virtual statfs,

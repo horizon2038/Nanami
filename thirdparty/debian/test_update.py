@@ -2,6 +2,7 @@
 import hashlib
 import json
 from pathlib import Path
+import plistlib
 import shutil
 import struct
 import subprocess
@@ -33,6 +34,19 @@ class UpdateOptions(unittest.TestCase):
                           ["update", "--with-tests"], ["update", "--size-mib", "4096"]):
                 with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
                     build.arguments([*flags, "--output", directory])
+
+    def test_macos_uses_one_lock_and_rejects_attached_images(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(sys, "platform", "darwin"), \
+                mock.patch.object(update.fcntl, "flock", side_effect=AssertionError), \
+                mock.patch.object(update.subprocess, "check_output") as info:
+            image = Path(directory) / "test.img"
+            with image.open("w+b") as disk:
+                info.return_value = plistlib.dumps({"images": []})
+                update.lock_image(image, disk)
+            with image.open("r+b") as disk:
+                info.return_value = plistlib.dumps({"images": [{"image-path": str(image)}]})
+                with self.assertRaisesRegex(ValueError, "detach"):
+                    update.lock_image(image, disk)
 
     def test_targeted_build_omits_boot_and_shared_trees(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(update.subprocess, "run") as run, \

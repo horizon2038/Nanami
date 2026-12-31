@@ -13,6 +13,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      - name: Test macOS disk locks and offline ext2 updates
+        if: runner.os == 'macOS'
+        run: |
+          test -x "$(brew --prefix)/opt/e2fsprogs/sbin/debugfs" || brew install e2fsprogs
+          python3 -B -m unittest discover -s thirdparty/debian -p 'test_update.py'
       - name: Install pinned toolchain
         run: rustup toolchain install nightly-2026-03-25 --profile minimal --component rust-src
       - name: Test benchmark checkpoints, guest pairing and analysis

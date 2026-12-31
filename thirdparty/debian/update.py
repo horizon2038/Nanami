@@ -290,9 +290,11 @@ def compile_native(work, apps, manifest, environment):
 
 def lock_image(image, disk):
     try:
-        fcntl.flock(disk, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        # QEMU locks byte ranges, which are independent of flock on Linux.
+        # QEMU uses byte-range locks. Linux also has a separate flock namespace.
+        # On macOS a second lock conflicts with our own first one.
         fcntl.lockf(disk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if sys.platform.startswith("linux"):
+            fcntl.flock(disk, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except (BlockingIOError, PermissionError) as error:
         raise ValueError(f"disk in use, stop the VM before updating {image}") from error
     resolved = image.resolve()

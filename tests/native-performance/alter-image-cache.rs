@@ -358,7 +358,7 @@ pub mod vfs {
         }
         if BACKEND.with_borrow(|b| b.deny_exec) { return Err(PathError::Filesystem(VFS_PATH_ERROR_ACCESS)); }
         assert!(PathImageStat::requested(&request));
-        let info = BACKEND.with_borrow(|b| PathImageStat { identity: b.identity, size: b.bytes.len() });
+        let info = BACKEND.with_borrow(|b| PathImageStat { identity: b.identity, size: b.bytes.len(), ..Default::default() });
         let output = (port + request.output_offset) as *mut PathImageStat;
         assert_eq!(unsafe { output.read_unaligned() }, PathImageStat::default());
         if !BACKEND.with_borrow(|b| b.fail_stat) { unsafe { output.write_unaligned(info); } }

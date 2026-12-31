@@ -20,7 +20,13 @@ pub struct RootfsContext {
     pub ns_caps: NamespaceCaps,
     // Rooted at a virtual proc directory owned by this non-recycled task.
     pub proc_root: usize,
+    /// Effective IDs authorize filesystem requests. Real and saved IDs
+    /// belong to this task and follow it across fork, even during setuid.
     pub credentials: nanami_client::vfs::PathCredentials,
+    pub real_credentials: nanami_client::vfs::PathCredentials,
+    pub saved_credentials: nanami_client::vfs::PathCredentials,
+    pub groups: [u32; 16],
+    pub group_count: u8,
     pub root: [u8; ALTER_PATH_MAX],
     pub root_len: usize,
     pub executable: [u8; ALTER_PATH_MAX],
@@ -40,6 +46,10 @@ impl RootfsContext {
         ns_caps: NamespaceCaps::NONE,
         proc_root: 0,
         credentials: nanami_client::vfs::PathCredentials { uid: 0, gid: 0 },
+        real_credentials: nanami_client::vfs::PathCredentials { uid: 0, gid: 0 },
+        saved_credentials: nanami_client::vfs::PathCredentials { uid: 0, gid: 0 },
+        groups: [0; 16],
+        group_count: 0,
         root: [0; ALTER_PATH_MAX],
         root_len: 0,
         executable: [0; ALTER_PATH_MAX],

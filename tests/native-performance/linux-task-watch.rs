@@ -200,9 +200,9 @@ mod credentials;
 #[test]
 fn credentials_report_fixed_state_and_never_grant_capabilities() {
     let mut runtime = Runtime::new();
-    assert_eq!(credentials::getgroups(0), Ok(0));
-    assert_eq!(credentials::getgroups(Word::MAX), Err(EINVAL));
-    assert_eq!(credentials::setgroups(1), Err(EPERM));
+    assert_eq!(credentials::getgroups(&runtime, 1, 0, 0), Ok(0));
+    assert_eq!(credentials::getgroups(&runtime, 1, Word::MAX, 0), Err(EINVAL));
+    assert_eq!(credentials::setgroups(&mut runtime, 1, 1, 0), Err(EPERM));
     let mut header = [0x2008_0522u32, 0];
     let mut data = [u32::MAX; 6];
     let mut context = LinuxSyscallContext {
@@ -468,6 +468,11 @@ fn pidfd_checks_context_and_survives_reaping_and_process_slot_reuse() {
 mod pid_model;
 #[derive(Clone, Copy, Debug, Default)]
 struct Root {
+    root_len: usize,
+    user_ids: user_ids::UserIds,
+    credentials: nanami_uapi::vfs::PathCredentials,
+    groups: [u32; 16],
+    group_count: u8,
     ns_caps: ns_caps::NamespaceCaps,
     proc_root: usize,
     pid_namespace: pid_model::PidNamespace,
@@ -476,3 +481,24 @@ struct Root {
 #[allow(dead_code)]
 #[path = "../../nanami/servers/apps/alter/shared/src/common/namespace_caps.rs"]
 mod ns_caps;
+#[path = "../../nanami/servers/apps/alter/shared/src/common/user_ids.rs"]
+mod user_ids;
+
+#[test]
+fn supplementary_groups_belong_to_one_rooted_task() {
+    let mut runtime = Runtime::new();
+    runtime.managed_process_mut(1).unwrap().rootfs.root_len = 10;
+    let groups = [55u32, 34];
+    let ptr = groups.as_ptr() as Word;
+    assert_eq!(credentials::setgroups(&mut runtime, 1, 2, ptr), Ok(0));
+    assert_eq!(credentials::getgroups(&runtime, 1, 0, 0), Ok(2));
+    assert_eq!(credentials::getgroups(&runtime, 1, 1, 0), Err(EINVAL));
+    assert_eq!(credentials::getgroups(&runtime, 1, 2, 0), Err(EFAULT));
+    assert_eq!(credentials::setgroups(&mut runtime, 1, 17, 0), Err(EINVAL));
+    let mut out = [0u32; 2];
+    assert_eq!(credentials::getgroups(&runtime, 1, 2, out.as_mut_ptr() as Word), Ok(2));
+    assert_eq!(out, [34, 55]);
+    runtime.managed_process_mut(1).unwrap().rootfs.credentials.uid = 1000;
+    assert_eq!(credentials::setgroups(&mut runtime, 1, 1, ptr), Err(EPERM));
+    assert_eq!(credentials::setgroups(&mut runtime, 1, 0, 0), Err(EPERM));
+}

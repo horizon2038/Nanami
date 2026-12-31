@@ -173,8 +173,7 @@ impl Runtime {
         if borrowed {
             process.mappings = MappingTable::EMPTY;
         }
-        // Executing an ordinary image installs a fresh VM. The current
-        // launcher does not grant set-ID or file capability transitions.
+        // Linux exec clears this again for a privileged replacement image.
         process.dumpable = true;
         // Replacing the VM leaves an independently shared CLONE_FS group intact.
         true

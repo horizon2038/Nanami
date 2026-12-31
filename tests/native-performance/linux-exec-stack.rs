@@ -51,6 +51,7 @@ mod user_ids;
 struct Rootfs {
     user_ids: crate::user_ids::UserIds,
     credentials: nanami_uapi::vfs::PathCredentials,
+    real_credentials: nanami_uapi::vfs::PathCredentials,
 }
 struct Process {
     rootfs: Rootfs,
@@ -107,7 +108,7 @@ fn snapshot(args: &[Vec<u8>], env: &[Vec<u8>], storage: &mut Vec<u8>) -> ExecStr
     s.buffer = storage.as_ptr() as Word; s.used = storage.len(); s
 }
 
-fn reference(args: &[Vec<u8>], env: &[Vec<u8>], path: &[u8], freebsd: bool, interp: bool, ids: nanami_uapi::vfs::PathCredentials)
+fn reference(args: &[Vec<u8>], env: &[Vec<u8>], path: &[u8], freebsd: bool, interp: bool, ids: nanami_uapi::vfs::PathCredentials, real: nanami_uapi::vfs::PathCredentials)
     -> Result<(Word, Vec<u8>, usize), i32> {
     let mut bytes = vec![0; LINUX_EXEC_STACK_BYTES];
     let base = LINUX_STACK_TOP - bytes.len();
@@ -131,8 +132,8 @@ fn reference(args: &[Vec<u8>], env: &[Vec<u8>], path: &[u8], freebsd: bool, inte
     let platform = push(PLATFORM, false)?;
     let mut aux = vec![(AT_PHDR,0x400040),(AT_PHENT,56),(AT_PHNUM,9),(AT_PAGESZ,LINUX_PAGE_SIZE),
         (AT_BASE,if interp { 0x700000 } else { 0 }),(AT_FLAGS,0),(AT_ENTRY,0x401000),
-        (AT_HWCAP,0),(AT_CLKTCK,100),(AT_UID,ids.uid as Word),(AT_EUID,ids.uid as Word),(AT_GID,ids.gid as Word),(AT_EGID,ids.gid as Word),
-        (AT_SECURE,0),(AT_RANDOM,random),(AT_EXECFN,execfn),(AT_PLATFORM,platform)];
+        (AT_HWCAP,0),(AT_CLKTCK,100),(AT_UID,real.uid as Word),(AT_EUID,ids.uid as Word),(AT_GID,real.gid as Word),(AT_EGID,ids.gid as Word),
+        (AT_SECURE,Word::from(real != ids)),(AT_RANDOM,random),(AT_EXECFN,execfn),(AT_PLATFORM,platform)];
     let vdso=VDSO.with(|v|v.get());
     if !freebsd && vdso != 0 { aux.push((33,vdso)); }
     aux.push((AT_NULL,0));
@@ -174,7 +175,11 @@ fn transmitted_stack_matches_zeroed_model_across_dirty_reuse_alignment_and_limit
             nanami_uapi::vfs::PathCredentials { uid: 70001, gid: 70002 }
         } else { Default::default() };
         r.process.rootfs.credentials = ids;
-        let expected = reference(&args,&env,&path[..pathlen],freebsd,interp,ids);
+        let real = if !freebsd && step % 5 == 0 {
+            nanami_uapi::vfs::PathCredentials { uid: 1000, gid: 1000 }
+        } else { ids };
+        r.process.rootfs.real_credentials = real;
+        let expected = reference(&args,&env,&path[..pathlen],freebsd,interp,ids,real);
         let fit = production::validate_stack(&s, pathlen, r.process.personality);
         if expected.is_err() {
             assert_eq!(fit, Err(E2BIG));

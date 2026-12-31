@@ -276,6 +276,8 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
                 let info = PathImageStat {
                     identity: file_io::versioned_file_identity(runtime, handle),
                     size: handle.size as Word,
+                    mode: file.mode as Word,
+                    owner: PathCredentials { uid: file.uid, gid: file.gid },
                 };
                 unsafe {
                     ptr::write_unaligned((session.shm_local + request.output_offset) as *mut PathImageStat, info);

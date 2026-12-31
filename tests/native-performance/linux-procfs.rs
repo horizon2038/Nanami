@@ -345,6 +345,10 @@ struct Root {
     pid_namespace: pid_model::PidNamespace,
     pub user_ids: crate::user_ids::UserIds,
     credentials: nanami_uapi::vfs::PathCredentials,
+    real_credentials: nanami_uapi::vfs::PathCredentials,
+    saved_credentials: nanami_uapi::vfs::PathCredentials,
+    groups: [u32; 16],
+    group_count: u8,
     leader: usize,
     root_len: usize,
     executable: Vec<u8>,
@@ -1113,11 +1117,16 @@ fn status_reads_subject_ids_and_current_per_thread_filter_chain() {
     let mut runtime = Runtime::new();
     let value = entry(&runtime, 9, b"/proc/3/task/8/status");
     let self_status = entry(&runtime, 9, b"/proc/self/status");
-    runtime.managed[2].rootfs.credentials = nanami_uapi::vfs::PathCredentials { uid: 70001, gid: 70002 };
+    let root = &mut runtime.managed[2].rootfs;
+    root.credentials = nanami_uapi::vfs::PathCredentials { uid: 70001, gid: 70002 };
+    root.real_credentials = nanami_uapi::vfs::PathCredentials { uid: 1000, gid: 2000 };
+    root.saved_credentials = nanami_uapi::vfs::PathCredentials { uid: 0, gid: 42 };
+    root.groups[..2].copy_from_slice(&[42, 99]);
+    root.group_count = 2;
     let before = read(&mut runtime, value);
-    assert!(before.contains("Uid:\t70001\t70001\t70001\t70001\n"));
-    assert!(before.contains("Gid:\t70002\t70002\t70002\t70002\n"));
-    assert!(before.contains("Groups:\t\n"));
+    assert!(before.contains("Uid:\t1000\t70001\t0\t70001\n"));
+    assert!(before.contains("Gid:\t2000\t70002\t42\t70002\n"));
+    assert!(before.contains("Groups:\t42 99 \n"));
     for field in ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"] {
         assert!(before.contains(&format!("{field}:\t0000000000000000\n")));
     }

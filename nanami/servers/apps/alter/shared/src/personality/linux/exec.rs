@@ -215,10 +215,23 @@ pub(super) fn sys_execve(
         return Err(ExecError::ImageReplaced);
     }
     if rootfs.root_len != 0 {
-        let context = &mut runtime
-            .managed_process_mut(pid)
-            .ok_or(ExecError::ImageReplaced)?
-            .rootfs;
+        let process = runtime.managed_process_mut(pid).ok_or(ExecError::ImageReplaced)?;
+        let context = &mut process.rootfs;
+        if personality == OsPersonality::Linux {
+            // Only a directly executed, versioned ELF in the original tree
+            // may change guest IDs. In particular ignore script mode bits.
+            if depth == 0 && !process.no_new_privs && context.proc_root == 0
+                && context.user_ids.serial == 0
+            {
+                context.credentials = super::process_ids::exec(
+                    context.credentials, loaded.identity, loaded.mode, loaded.owner,
+                );
+            }
+            context.saved_credentials = context.credentials;
+            if context.credentials != context.real_credentials || context.credentials != rootfs.credentials {
+                process.dumpable = false;
+            }
+        }
         context.set_executable(&exec_path[..path_len]).ok_or(ExecError::ImageReplaced)?;
         context.executable_identity = loaded.identity;
     }

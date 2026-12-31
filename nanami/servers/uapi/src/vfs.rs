@@ -336,6 +336,9 @@ pub struct PathImageStat {
     /// The low 32 bits hold the inode. A zero version disables immutable reuse.
     pub identity: Word,
     pub size: Word,
+    /// Mode and ownership from the same open as the versioned image.
+    pub mode: Word,
+    pub owner: PathCredentials,
 }
 
 impl PathImageStat {

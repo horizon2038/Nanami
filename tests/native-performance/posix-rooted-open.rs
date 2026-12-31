@@ -514,10 +514,11 @@ fn loader_descriptors_are_only_returned_to_a_supervisor_with_explicit_ids() {
 #[test]
 fn loader_receives_the_version_and_size_from_the_open_and_closes_invalid_results() {
     for (info, valid) in [
-        (Some(PathImageStat { identity: 0x1_0000_005f, size: 0xf000_0031 }), true),
-        (Some(PathImageStat { identity: 0x5f, size: 0 }), true),
-        (Some(PathImageStat { identity: 1 << 32, size: 42 }), false),
-        (Some(PathImageStat { identity: 3, size: 1 << 32 }), false),
+        (Some(PathImageStat { identity: 0x1_0000_005f, size: 0xf000_0031,
+            mode: 0o104755, owner: PathCredentials { uid: 0, gid: 42 } }), true),
+        (Some(PathImageStat { identity: 0x5f, size: 0, ..Default::default() }), true),
+        (Some(PathImageStat { identity: 1 << 32, size: 42, ..Default::default() }), false),
+        (Some(PathImageStat { identity: 3, size: 1 << 32, ..Default::default() }), false),
         (None, false),
     ] {
         let mut f = Fixture::new();
@@ -533,17 +534,18 @@ fn loader_receives_the_version_and_size_from_the_open_and_closes_invalid_results
         let offset = PathCredentials::offset(0, f.client.len()).unwrap();
         f.client[offset..offset + size_of::<PathCredentials>()].fill(0);
         f.client[req.target_offset..req.target_offset + req.target_bytes].fill(0);
-        f.client[1024..1042].fill(0xcd);
+        let end = req.output_offset + req.output_bytes;
+        f.client[1024..=end].fill(0xcd);
         let response = f.handle(16);
         if valid {
             let stat = info.unwrap();
             assert_eq!(response, (OS_RESPONSE_OK, 3, VFS_FILE_TYPE_REGULAR));
             let output = unsafe { f.client.as_ptr().add(req.output_offset).cast::<PathImageStat>().read_unaligned() };
             assert_eq!(output, stat);
-            assert_eq!((f.client[1024], f.client[1041]), (0xcd, 0xcd));
+            assert_eq!((f.client[1024], f.client[end]), (0xcd, 0xcd));
         } else {
             assert_eq!(response, (VFS_PATH_RESPONSE_ERROR, VFS_PATH_ERROR_IO, 0));
-            assert_eq!(&f.client[1024..1042], &[0xcd; 18]);
+            assert_eq!(&f.client[1024..=end], &[0xcd; 2 + size_of::<PathImageStat>()]);
             assert!(!f.runtime.sessions[0].fds[3].active);
             BACKEND.with_borrow(|b| assert_eq!(b.closed, [7]));
         }

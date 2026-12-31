@@ -30,6 +30,8 @@ pub mod state {
     pub struct Rootfs {
         pub user_ids: crate::user_ids::UserIds,
         pub credentials: super::vfs::PathCredentials,
+        pub real_credentials: super::vfs::PathCredentials,
+        pub root_len: usize,
     }
     #[derive(Clone, Copy, Default)]
     pub struct Process { pub rootfs: Rootfs }
@@ -490,4 +492,55 @@ fn namespace_getters_do_not_change_backing_ids_or_cache_unmapped_ids() {
         assert_eq!(identity::read_for(&mut runtime, 1, field), Ok(70001 + i / 2));
     }
     assert_eq!(runtime.processes[1].rootfs.user_ids.user(70001, 0), 65534);
+}
+
+const EPERM: i32 = 1;
+const EINVAL: i32 = 22;
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/process_ids.rs"]
+mod process_ids;
+
+#[test]
+fn setuid_exec_requires_a_versioned_trusted_file_and_keeps_the_real_uid() {
+    use vfs::PathCredentials;
+    let caller = PathCredentials { uid: 1000, gid: 1000 };
+    let owner = PathCredentials { uid: 0, gid: 42 };
+    let versioned = 0x1_0000_0008;
+    let effective = process_ids::exec(caller, versioned, 0o104755, owner);
+    assert_eq!(effective, PathCredentials { uid: 0, gid: 1000 });
+    assert_eq!(process_ids::exec(caller, versioned, 0o106755, owner), owner);
+    for (identity, mode, ids) in [
+        (8, 0o104755, owner), (versioned, 0o104775, owner), (versioned, 0o104757, owner),
+        (versioned, 0o044755, owner), (versioned, 0o100755, owner),
+        (versioned, 0o106755, PathCredentials { uid: 12, gid: 42 }),
+    ] {
+        assert_eq!(process_ids::exec(caller, identity, mode, ids), caller);
+    }
+    let mut runtime = Runtime::new(7);
+    let root = &mut runtime.processes[1].rootfs;
+    root.root_len = 8;
+    root.real_credentials = caller;
+    root.credentials = effective;
+    for (field, expected) in fields().into_iter().zip([1000, 0, 1000, 1000]) {
+        assert_eq!(identity::visible_for(&mut runtime, 1, field), Ok(expected));
+        assert_eq!(identity::read_for(&mut runtime, 1, field), Ok(expected));
+    }
+    posix::MOCK.with(|m| assert!(m.borrow().calls.is_empty()));
+}
+
+#[test]
+fn saved_ids_support_temporary_and_permanent_privilege_drops() {
+    use process_ids::change;
+    let keep = Word::MAX;
+    assert_eq!(change([1000; 3], &[0], false), Err(EPERM));
+    assert_eq!(change([1000; 3], &[keep, 0], false), Err(EPERM));
+    assert_eq!(change([1000; 3], &[keep, keep, 0], false), Err(EPERM));
+    assert_eq!(change([0; 3], &[keep], true), Err(EINVAL));
+    let temporary = change([1000, 0, 0], &[keep, 1000, keep], true).unwrap();
+    assert_eq!(temporary, [1000, 1000, 0]);
+    assert_eq!(change(temporary, &[keep, 0, keep], false), Ok([1000, 0, 0]));
+    assert_eq!(change(temporary, &[0, keep], false), Err(EPERM));
+    assert_eq!(change(temporary, &[1000, keep], false), Ok([1000; 3]));
+    let dropped = change([1000, 0, 0], &[42], true).unwrap();
+    assert_eq!(dropped, [42; 3]);
+    assert_eq!(change(dropped, &[0], false), Err(EPERM));
 }

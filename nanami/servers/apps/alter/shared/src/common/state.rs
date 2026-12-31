@@ -343,6 +343,7 @@ pub struct ManagedProcess {
     pub umask: Word,
     pub nofile: [Word; 2],
     pub data_limit: [Word; 2],
+    pub core_limit: [Word; 2],
     pub mode: nanami_uapi::alter::ExecutionMode,
     pub parent_pid: Word,
     // Guest process-tree policy belongs to Alter, never the native Kernel.
@@ -474,6 +475,7 @@ impl ManagedProcess {
         umask: 0o022,
         nofile: [LINUX_FD_DEFAULT, LINUX_FD_MAX],
         data_limit: [Word::MAX; 2],
+        core_limit: [0, Word::MAX],
         mode: nanami_uapi::alter::ExecutionMode::Isolated,
         parent_pid: 0,
         child_subreaper: false,

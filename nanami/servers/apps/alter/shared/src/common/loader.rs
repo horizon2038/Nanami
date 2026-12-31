@@ -27,6 +27,8 @@ pub enum LoadError {
 
 pub struct LoadedElfImage {
     pub identity: Word,
+    pub mode: Word,
+    pub owner: vfs::PathCredentials,
     pub address: Word,
     pub size: Word,
     pub metadata: ElfMetadata,
@@ -390,7 +392,7 @@ fn executable_identity(runtime: &Runtime, fd: Word) -> Result<vfs::PathImageStat
     if kind != posix::POSIX_FILE_TYPE_REGULAR {
         return Err(LoadError::PermissionDenied);
     }
-    Ok(vfs::PathImageStat { identity, size })
+    Ok(vfs::PathImageStat { identity, size, ..Default::default() })
 }
 
 fn load_elf_image(
@@ -408,14 +410,14 @@ fn load_elf_image(
 
     // Size and content identity belong to this open file even if another
     // client renames or replaces the pathname during loading.
-    let (fd, vfs::PathImageStat { identity, size }) = open_image(runtime, path, access)?;
+    let (fd, stat) = open_image(runtime, path, access)?;
     let result = (|| {
         // Reopening a proc link must never select a replacement file. Check
         // the opened descriptor before reading bytes or consulting the cache.
-        if expected.is_some_and(|key| key >> 32 == 0 || key != identity) {
+        if expected.is_some_and(|key| key >> 32 == 0 || key != stat.identity) {
             return Err(LoadError::NotFound);
         }
-        load_opened_image(runtime, fd, identity, size, buffer)
+        load_opened_image(runtime, fd, stat, buffer)
     })();
     let closed = posix::posix_close(runtime.posix_port, fd);
     let loaded = result?;
@@ -426,10 +428,10 @@ fn load_elf_image(
 fn load_opened_image(
     runtime: &mut Runtime,
     fd: Word,
-    identity: Word,
-    size: Word,
+    stat: vfs::PathImageStat,
     buffer: ImageBuffer,
 ) -> Result<LoadedElfImage, LoadError> {
+    let vfs::PathImageStat { identity, size, mode, owner } = stat;
     if size < 64 {
         return Err(LoadError::InvalidElf);
     }
@@ -445,6 +447,8 @@ fn load_opened_image(
     }
     Ok(LoadedElfImage {
         identity,
+        mode,
+        owner,
         address: file.address,
         size,
         metadata,

@@ -155,6 +155,10 @@ mod native {
         // A peer can still install namespace ID maps, changing visible IDs.
         if task.pid != pid || task.trace_enabled
             || task.rootfs.user_ids.serial != 0
+            // The local reply only encodes one pair of IDs and no groups.
+            || task.rootfs.real_credentials != task.rootfs.credentials
+            || task.rootfs.saved_credentials != task.rootfs.credentials
+            || task.rootfs.group_count != 0
             || task.rootfs.pid_namespace.init != 0
             || task.diagnostics_enabled
             || task.exited

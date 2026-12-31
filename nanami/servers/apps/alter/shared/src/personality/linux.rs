@@ -399,6 +399,8 @@ pub use arch_syscalls::*;
 mod identity;
 #[path = "linux/credentials.rs"]
 mod credentials;
+#[path = "linux/process_ids.rs"]
+mod process_ids;
 #[path = "linux/user_namespace.rs"]
 mod user_namespace;
 #[path = "linux/pid_namespace.rs"]
@@ -1029,12 +1031,6 @@ pub fn dispatch_syscall(
             seccomp::set_mode(runtime, native_pid, context.args[1], context.args[2])
         }
         SYS_PRCTL => prctl::prctl(runtime, native_pid, context.args),
-        SYS_SETRESUID | SYS_SETRESGID => {
-            let field = if context.number == SYS_SETRESUID { IdentityField::RealUser } else { IdentityField::RealGroup };
-            user_namespace::validate_ids(runtime, native_pid, context.number == SYS_SETRESUID, &context.args[..3])
-                .and_then(|_| map_word(identity::visible_for(runtime, native_pid, field)))
-                .and_then(|id| prctl::setresid(id as u32, context.args))
-        }
         SYS_SHMGET => sysv_shm::get(
             runtime,
             native_pid,
@@ -1237,9 +1233,8 @@ pub fn dispatch_syscall(
         }
         SYS_OPEN_BY_HANDLE_AT => Err(EPERM), // No CAP_DAC_READ_SEARCH is granted.
         SYS_WAITID => return wait_signals::sys_waitid(runtime, native_pid, context, None),
-        SYS_GETGROUPS => credentials::getgroups(context.args[0]),
-        SYS_SETGROUPS if runtime.managed_process(native_pid).is_some_and(|p| p.rootfs.user_ids.serial != 0) => Err(EPERM),
-        SYS_SETGROUPS => credentials::setgroups(context.args[0]),
+        SYS_GETGROUPS => credentials::getgroups(runtime, native_pid, context.args[0], context.args[1]),
+        SYS_SETGROUPS => credentials::setgroups(runtime, native_pid, context.args[0], context.args[1]),
         SYS_CAPGET | SYS_CAPSET => credentials::capabilities(runtime, native_pid, context),
         SYS_SETFSUID => map_word(identity::visible_for(runtime, native_pid, IdentityField::EffectiveUser)),
         SYS_SETFSGID => map_word(identity::visible_for(runtime, native_pid, IdentityField::EffectiveGroup)),
@@ -1251,11 +1246,8 @@ pub fn dispatch_syscall(
                 None => Err(ENOSYS),
             }
         }
-        SYS_SETUID | SYS_SETGID => {
-            let field = if context.number == SYS_SETUID { IdentityField::RealUser } else { IdentityField::RealGroup };
-            user_namespace::validate_ids(runtime, native_pid, context.number == SYS_SETUID, &context.args[..1])
-                .and_then(|_| map_word(identity::visible_for(runtime, native_pid, field)))
-                .and_then(|id| prctl::setid(id as u32, context.args[0]))
+        SYS_SETUID | SYS_SETGID | SYS_SETREUID | SYS_SETREGID | SYS_SETRESUID | SYS_SETRESGID => {
+            system::set_ids(runtime, native_pid, context)
         }
         SYS_GETRESUID => sys_getresid(
             runtime,

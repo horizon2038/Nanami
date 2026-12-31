@@ -56,10 +56,13 @@ pub(super) fn sys_getrlimit(
 ) -> Result<Word, i32> {
     const RLIMIT_DATA: Word = 2;
     const RLIMIT_STACK: Word = 3;
+    const RLIMIT_CORE: Word = 4;
     const RLIMIT_NOFILE: Word = 7;
     const RLIMIT_COUNT: Word = 16;
     let task = runtime.managed_process(pid).ok_or(ESRCH)?;
-    let (tgid, nofile, data_limit) = (task.tgid, task.nofile, task.data_limit);
+    let tgid = task.tgid;
+    let guest_root = task.rootfs.root_len != 0 && task.rootfs.user_ids.serial == 0
+        && task.rootfs.credentials.uid == 0;
     let (resource, update, out) = if context.number == SYS_PRLIMIT64 {
         let target = context.args[0];
         if target != 0 && target != pid && target != tgid
@@ -79,22 +82,27 @@ pub(super) fn sys_getrlimit(
         return Err(EINVAL);
     }
     let old = match resource {
-        RLIMIT_DATA => data_limit,
+        RLIMIT_DATA => task.data_limit,
         RLIMIT_STACK => [super::LINUX_STACK_BYTES; 2],
-        RLIMIT_NOFILE => nofile,
+        RLIMIT_CORE => task.core_limit,
+        RLIMIT_NOFILE => task.nofile,
         _ => [Word::MAX; 2],
     };
     if update != 0 {
         let new = super::read_guest_words::<2>(runtime, pid, update)?;
         if new[0] > new[1] { return Err(EINVAL); }
-        if matches!(resource, RLIMIT_NOFILE | RLIMIT_DATA) {
-            // No guest authority to raise a hard limit. Linux associates
-            // limits with the thread group, independently of CLONE_FILES.
-            if new[1] > old[1] { return Err(super::EPERM); }
+        if matches!(resource, RLIMIT_NOFILE | RLIMIT_DATA | RLIMIT_CORE) {
+            // Alter emits no guest core files. Keep the guest's requested
+            // core limit across sudo and PAM without changing native limits.
+            if new[1] > old[1] && !(resource == RLIMIT_CORE && guest_root) {
+                return Err(super::EPERM);
+            }
             for peer in &mut runtime.managed {
                 if peer.pid != 0 && peer.tgid == tgid {
                     if resource == RLIMIT_DATA {
                         peer.data_limit = new;
+                    } else if resource == RLIMIT_CORE {
+                        peer.core_limit = new;
                     } else {
                         peer.nofile = new;
                     }
@@ -111,6 +119,45 @@ pub(super) fn sys_getrlimit(
     Ok(0)
 }
 
+pub(super) fn set_ids(
+    runtime: &mut Runtime, pid: Word, context: LinuxSyscallContext,
+) -> Result<Word, i32> {
+    use super::{SYS_SETUID, SYS_SETGID, SYS_SETREUID, SYS_SETREGID, SYS_SETRESUID};
+    let user = matches!(context.number, SYS_SETUID | SYS_SETREUID | SYS_SETRESUID);
+    let count = match context.number {
+        SYS_SETUID | SYS_SETGID => 1,
+        SYS_SETREUID | SYS_SETREGID => 2,
+        _ => 3,
+    };
+    let args = &context.args[..count];
+    super::user_namespace::validate_ids(runtime, pid, user, args)?;
+    let task = runtime.managed_process_mut(pid).ok_or(ESRCH)?;
+    let root = &mut task.rootfs;
+    if root.root_len == 0 || root.user_ids.serial != 0 {
+        // The native session is immutable. Namespace IDs can only denote
+        // the one backing identity already installed for this task.
+        let field = if user { IdentityField::RealUser } else { IdentityField::RealGroup };
+        let id = map_word(super::identity::visible_for(runtime, pid, field))? as u32;
+        if count == 1 { return super::prctl::setid(id, args[0]); }
+        let mut requested = [Word::MAX; 6];
+        requested[..count].copy_from_slice(args);
+        return super::prctl::setresid(id, requested);
+    }
+    let privileged = root.credentials.uid == 0;
+    let previous = [root.real_credentials, root.credentials, root.saved_credentials]
+        .map(|id| if user { id.uid } else { id.gid });
+    let next = super::process_ids::change(previous, args, privileged)?;
+    if previous[1] != next[1] {
+        task.dumpable = false;
+    }
+    if user {
+        [root.real_credentials.uid, root.credentials.uid, root.saved_credentials.uid] = next;
+    } else {
+        [root.real_credentials.gid, root.credentials.gid, root.saved_credentials.gid] = next;
+    }
+    Ok(0)
+}
+
 pub(super) fn sys_getresid(
     runtime: &mut Runtime,
     pid: Word,
@@ -119,12 +166,17 @@ pub(super) fn sys_getresid(
     saved_ptr: Word,
     is_user: bool,
 ) -> Result<Word, i32> {
-    let id = if is_user {
-        map_word(super::identity::visible_for(runtime, pid, IdentityField::RealUser))?
+    let root = &runtime.managed_process(pid).ok_or(ESRCH)?.rootfs;
+    let ids = if root.root_len != 0 {
+        [root.real_credentials, root.credentials, root.saved_credentials].map(|id| {
+            if is_user { root.user_ids.user(root.credentials.uid, id.uid) }
+            else { root.user_ids.group(root.credentials.gid, id.gid) }
+        })
     } else {
-        map_word(super::identity::visible_for(runtime, pid, IdentityField::RealGroup))?
-    } as u32;
-    write_guest_u32s(runtime, pid, [real_ptr, effective_ptr, saved_ptr], [id; 3])?;
+        let field = if is_user { IdentityField::RealUser } else { IdentityField::RealGroup };
+        [map_word(super::identity::visible_for(runtime, pid, field))? as u32; 3]
+    };
+    write_guest_u32s(runtime, pid, [real_ptr, effective_ptr, saved_ptr], ids)?;
     Ok(0)
 }
 

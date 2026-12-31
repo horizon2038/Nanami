@@ -87,6 +87,8 @@ pub fn handle_prepare_context(runtime: &mut Runtime, request: ServiceRequest) ->
             input.flags & ALTER_CONTEXT_READONLY != 0,
         )?;
         rootfs.credentials = input.credentials;
+        rootfs.real_credentials = input.credentials;
+        rootfs.saved_credentials = input.credentials;
         let launch_offset = offset
             + ALTER_CONTEXT_HEADER_BYTES
             + input.root.len()

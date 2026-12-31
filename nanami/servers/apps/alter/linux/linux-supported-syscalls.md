@@ -68,11 +68,12 @@ request to another identity. The ext2 walker checks search permission on
 each directory visited through the supplied path and any symlink expansions.
 It bypasses cached canonical paths for non-root callers. Read permission is
 checked on the final inode before allocating the handle or issuing a grant.
-Prepared Linux trees can specify a fixed UID and primary GID. The default is
+Prepared Linux trees can specify an initial UID and primary GID. The default is
 zero for both. Creation checks write and search on the parent, applies umask
 and inherits the group of a setgid directory. Sticky directories constrain
 removal and replacement. File, group and other permissions are evaluated
-in that order using the backing IDs. There are no supplementary groups or ACLs.
+in that order using effective backing IDs. The VFS checks only the
+primary group. It does not implement supplementary group checks or ACLs.
 
 `/proc/self/exe` and visible `/proc/<pid>/exe` entries are symbolic links.
 Read-only open, access and stat follow the recorded executable pathname
@@ -346,7 +347,9 @@ sender is the task group that sent the data, even across fork and sender
 exit. A stream receive stops at a change of sender when this option is
 enabled. Credentials precede any `SCM_RIGHTS` records. Short control buffers
 report `MSG_CTRUNC`. This does not implement implicit abstract autobind.
-`MSG_WAITALL` and unsupported options/flags still return errors.
+On blocking AF_UNIX streams, `MSG_WAITALL` waits for enough queued data
+or returns a short read on EOF, ancillary boundaries or a full receive
+queue. Nonblocking and packet sockets retain their normal short reads.
 
 This supplies the stream and FD-passing transport used by the
 [Wayland wire protocol](https://wayland.freedesktop.org/docs/book/Protocol.html).
@@ -696,12 +699,19 @@ of this filter.
 
 ### Task identity and control
 
-A prepared tree can select a UID and primary GID at launch. Fork and exec
-preserve them, including in the auxiliary vector. `setuid` and `setgid`
-accept the current visible ID only. `setresuid` and `setresgid` also
-accept -1 for unchanged fields. `getgroups` returns an empty set and
-`setgroups` cannot install nonempty groups. `setfsuid` and `setfsgid`
-return the fixed current identity.
+Prepared Linux trees keep per-task real, effective and saved IDs across
+fork. Direct exec of a versioned root-owned regular ELF may honor the
+file's set-ID bits when group and other write permission are both clear.
+The mode and ownership come from the open that supplied the ELF bytes.
+Scripts, nested user namespaces and `no_new_privs` suppress this transition.
+Exec copies effective IDs to saved IDs, reports real and effective IDs
+separately in the auxiliary vector and sets `AT_SECURE` when they differ.
+
+`setuid`, `setgid`, `setreuid`, `setregid`, `setresuid` and `setresgid`
+support temporary switches and permanent drops within a prepared tree.
+Guest root can install up to 16 supplementary groups. `getgroups` and
+proc status report them. `setfsuid` and `setfsgid` only return the
+current effective ID. The native POSIX session retains its original IDs.
 
 `CLONE_NEWUSER` and `unshare(CLONE_NEWUSER)` create a guest user namespace
 in a rooted context. The UID and GID maps support one ID apiece. GID map
@@ -729,7 +739,8 @@ handles are not fabricated.
 comm, including truncation, NUL padding, fork inheritance and exec reset.
 Procfs stat/status/comm reflect this name without changing executable identity.
 PR_SET_NO_NEW_PRIVS/PR_GET_NO_NEW_PRIVS store an irreversible flag inherited
-across fork/clone/exec; the current exec path never grants setuid/file capabilities.
+across fork, clone and exec. The flag prevents set-ID transitions during
+exec. File capabilities remain unsupported.
 PR_SET_KEEPCAPS/PR_GET_KEEPCAPS store a flag inherited at fork and cleared at
 exec. This flag does not grant native authority or add permitted capabilities.
 It permits iputils' empty-capability setup.
@@ -978,10 +989,12 @@ existing checked guest copyout; the syscall does not touch host devices.
 Layout and rounding follow the [Linux sysinfo ABI](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/sysinfo.h)
 and [implementation](https://github.com/torvalds/linux/blob/v6.12/kernel/sys.c).
 
-`RLIMIT_NOFILE` reports the actual 256-descriptor table and `RLIMIT_STACK`
-reports the mapped stack size, not infinity. `prlimit64` validates the resource
-and target; an unchanged limit may be supplied, while resource-policy changes
-return `EOPNOTSUPP` instead of claiming enforcement.
+`RLIMIT_NOFILE` reports the current descriptor limit and `RLIMIT_STACK`
+reports the mapped stack size. `prlimit64` validates the resource and
+target. Thread groups share the file, data and core size limits. Children
+inherit these limits at fork. Alter records `RLIMIT_CORE` changes made by
+sudo and PAM. It does not produce guest core files. Changes to unsupported
+limits return `EOPNOTSUPP`.
 
 When a native [audio provider](../../../../../docs/audio.md) is available,
 Alter/Linux exposes `/dev/snd/controlC0`, `/dev/snd/pcmC0D0p` and

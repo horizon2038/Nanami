@@ -777,26 +777,39 @@ pub(super) fn read(
                 // Linux namespace rights are independent of the backing IDs.
                 // A task/ directory can name a peer with its own filters.
                 let ids = process.rootfs.credentials;
+                let real = process.rootfs.real_credentials;
+                let saved = process.rootfs.saved_credentials;
                 let reader = &runtime.managed_process(caller).ok_or(ENOENT)?.rootfs;
                 let filters = runtime.syscall_filters.count(process.pid);
                 write!(
                     text,
                     concat!(
                         "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\n",
-                        "TracerPid:\t0\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n",
-                        "Gid:\t{gid}\t{gid}\t{gid}\t{gid}\n",
-                        "FDSize:\t{}\nGroups:\t\nThreads:\t{}\nVmSize:\t{} kB\n",
+                        "TracerPid:\t0\nUid:\t{ruid}\t{uid}\t{suid}\t{uid}\n",
+                        "Gid:\t{rgid}\t{gid}\t{sgid}\t{gid}\n",
+                        "FDSize:\t{}\nGroups:\t",
+                    ),
+                    name, state, process.tgid, process.pid, parent,
+                    runtime.fd_table_len(process.pid),
+                    ruid = reader.user_ids.user(reader.credentials.uid, real.uid),
+                    rgid = reader.user_ids.group(reader.credentials.gid, real.gid),
+                    suid = reader.user_ids.user(reader.credentials.uid, saved.uid),
+                    sgid = reader.user_ids.group(reader.credentials.gid, saved.gid),
+                    uid = reader.user_ids.user(reader.credentials.uid, ids.uid),
+                    gid = reader.user_ids.group(reader.credentials.gid, ids.gid),
+                ).map_err(|_| EIO)?;
+                for &group in &process.rootfs.groups[..process.rootfs.group_count as usize] {
+                    write!(text, "{} ", reader.user_ids.group(reader.credentials.gid, group)).map_err(|_| EIO)?;
+                }
+                write!(
+                    text,
+                    concat!(
+                        "\nThreads:\t{}\nVmSize:\t{} kB\n",
                         "CapInh:\t0000000000000000\nCapPrm:\t{permitted:016x}\n",
                         "CapEff:\t{effective:016x}\nCapBnd:\t0000000000000000\n",
                         "CapAmb:\t0000000000000000\nNoNewPrivs:\t{}\n",
                         "Seccomp:\t{}\nSeccomp_filters:\t{}\n"
                     ),
-                    name,
-                    state,
-                    process.tgid,
-                    process.pid,
-                    parent,
-                    runtime.fd_table_len(process.pid),
                     threads,
                     virtual_bytes / 1024,
                     u8::from(process.no_new_privs),
@@ -804,8 +817,6 @@ pub(super) fn read(
                     filters,
                     permitted = process.rootfs.ns_caps.permitted,
                     effective = process.rootfs.ns_caps.effective,
-                    uid = reader.user_ids.user(reader.credentials.uid, ids.uid),
-                    gid = reader.user_ids.group(reader.credentials.gid, ids.gid),
                 ).map_err(|_| EIO)?;
                 // This proc mount uses the outer namespace. Only a new
                 // namespace's own reaper has a distinct inner number.

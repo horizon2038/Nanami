@@ -42,6 +42,10 @@ pub(super) fn rewrite_linux_stack(
     let pcb = task.pcb;
     let personality = task.personality;
     let mut ids = task.rootfs.credentials;
+    let real = task.rootfs.real_credentials;
+    let secure = real != ids;
+    let uid = task.rootfs.user_ids.user(ids.uid, real.uid);
+    let gid = task.rootfs.user_ids.group(ids.gid, real.gid);
     ids.uid = task.rootfs.user_ids.user(ids.uid, ids.uid);
     ids.gid = task.rootfs.user_ids.group(ids.gid, ids.gid);
     let elf = match loaded_elf {
@@ -181,11 +185,11 @@ pub(super) fn rewrite_linux_stack(
     out = write_aux(stack_buffer, out, AT_ENTRY, elf.entry_point);
     out = write_aux(stack_buffer, out, AT_HWCAP, 0);
     out = write_aux(stack_buffer, out, AT_CLKTCK, 100);
-    out = write_aux(stack_buffer, out, AT_UID, ids.uid as Word);
+    out = write_aux(stack_buffer, out, AT_UID, uid as Word);
     out = write_aux(stack_buffer, out, AT_EUID, ids.uid as Word);
-    out = write_aux(stack_buffer, out, AT_GID, ids.gid as Word);
+    out = write_aux(stack_buffer, out, AT_GID, gid as Word);
     out = write_aux(stack_buffer, out, AT_EGID, ids.gid as Word);
-    out = write_aux(stack_buffer, out, AT_SECURE, 0);
+    out = write_aux(stack_buffer, out, AT_SECURE, secure as Word);
     out = write_aux(stack_buffer, out, AT_RANDOM, stack_base + random_guest);
     out = write_aux(stack_buffer, out, AT_EXECFN, stack_base + execfn_guest);
     out = write_aux(stack_buffer, out, AT_PLATFORM, stack_base + platform_guest);

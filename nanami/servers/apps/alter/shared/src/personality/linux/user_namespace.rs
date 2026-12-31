@@ -16,7 +16,7 @@ pub(super) fn validate_ids(
     let current = if user { ns.uid } else { ns.gid };
     for &value in ids {
         let id = value as u32;
-        if ids.len() == 3 && id == u32::MAX { continue; }
+        if ids.len() > 1 && id == u32::MAX { continue; }
         if id == u32::MAX || id != current { return Err(EINVAL); }
     }
     Ok(())

@@ -246,6 +246,7 @@ pub(super) fn syscall_arg_count(number: Word) -> usize {
         super::SYS_PIDFD_SEND_SIGNAL => return 4,
         super::SYS_WAITID | super::SYS_NAME_TO_HANDLE_AT => return 5,
         super::SYS_UNSHARE | super::SYS_SETUID | super::SYS_SETGID => return 1,
+        super::SYS_SETREUID | super::SYS_SETREGID => return 2,
         super::SYS_SETRESUID
         | super::SYS_SETRESGID
         | super::SYS_SHMGET
@@ -395,6 +396,8 @@ pub(super) fn syscall_name(number: Word) -> &'static [u8] {
         super::SYS_OPEN_BY_HANDLE_AT => return b"open_by_handle_at",
         super::SYS_SETUID => return b"setuid",
         super::SYS_SETGID => return b"setgid",
+        super::SYS_SETREUID => return b"setreuid",
+        super::SYS_SETREGID => return b"setregid",
         super::SYS_SETRESUID => return b"setresuid",
         super::SYS_SETRESGID => return b"setresgid",
         super::SYS_SHMGET => return b"shmget",

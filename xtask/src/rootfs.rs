@@ -111,16 +111,7 @@ pub fn create(root: &Path, args: &Common) -> Result<PathBuf> {
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
-    let mut apps = payload::discover(root, args)?
-        .into_iter()
-        .filter(|a| !a.core && (args.rootfs_app.is_empty() || args.rootfs_app.contains(&a.name)))
-        .collect::<Vec<_>>();
-    for wanted in &args.rootfs_app {
-        ensure!(
-            apps.iter().any(|a| &a.name == wanted),
-            "unknown rootfs app: {wanted}"
-        );
-    }
+    let mut apps = payload::rootfs_apps(root, args)?;
     apps.sort_by_key(|a| {
         (
             order

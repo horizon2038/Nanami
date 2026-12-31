@@ -48,6 +48,19 @@ pub fn discover(root: &Path, args: &Common) -> Result<Vec<App>> {
     Ok(apps)
 }
 
+/// Resolve --rootfs-app before compiling, using the same installed names as the image builder.
+pub fn rootfs_apps(root: &Path, args: &Common) -> Result<Vec<App>> {
+    let mut apps = discover(root, args)?;
+    apps.retain(|a| !a.core && (args.rootfs_app.is_empty() || args.rootfs_app.contains(&a.name)));
+    for wanted in &args.rootfs_app {
+        ensure!(
+            apps.iter().any(|a| &a.name == wanted),
+            "unknown rootfs app: {wanted}"
+        );
+    }
+    Ok(apps)
+}
+
 fn discover_at(
     dir: &Path,
     prefix: &str,
@@ -339,6 +352,14 @@ mod tests {
         );
         assert_eq!(apps[1].binary, "hpet_server");
         assert!(apps[1].core);
+        let mut selection = args.clone();
+        selection.rootfs_app = vec!["alter-linux".into()];
+        assert_eq!(
+            rootfs_apps(root.path(), &selection).unwrap()[0].name,
+            "alter-linux"
+        );
+        selection.rootfs_app.push("hpet-server".into());
+        assert!(rootfs_apps(root.path(), &selection).is_err());
         let arm = Common {
             arch: Arch::Aarch64,
             ..args

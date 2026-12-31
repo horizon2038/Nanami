@@ -26,7 +26,7 @@ fn main() -> Result<()> {
         .context("xtask repository root")?;
     let cli = Cli::parse();
     let common = match &cli.task {
-        Task::Build(a) | Task::Servers(a) | Task::Rootfs(a) => a,
+        Task::Build(a) | Task::Servers(a) | Task::Apps(a) | Task::Rootfs(a) => a,
         Task::Run(a) => &a.common,
     };
     if common.offline {
@@ -38,6 +38,10 @@ fn main() -> Result<()> {
         }
         Task::Servers(args) => {
             build::servers(root, &args)?;
+        }
+        Task::Apps(args) => {
+            build::compile(root, &args, &payload::rootfs_apps(root, &args)?)?;
+            rootfs::create(root, &args)?;
         }
         Task::Rootfs(args) => {
             rootfs::create(root, &args)?;

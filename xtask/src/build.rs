@@ -11,6 +11,11 @@ use std::{
 
 pub fn servers(root: &Path, args: &Common) -> Result<()> {
     let apps = payload::discover(root, args)?;
+    compile(root, args, &apps)?;
+    package_boot_archive(root, args, &apps, false)
+}
+
+pub fn compile(root: &Path, args: &Common, apps: &[payload::App]) -> Result<()> {
     let arch = args.arch.name();
     let target = root.join(format!(
         "nanami/servers/targets/{arch}/{arch}-unknown-a9n.json"
@@ -19,7 +24,7 @@ pub fn servers(root: &Path, args: &Common) -> Result<()> {
         "nanami/servers/targets/{arch}/linker/nanami_user.ld"
     ));
     let target_dir = payload::target_dir(root);
-    for app in &apps {
+    for app in apps {
         if app.cpp {
             build_cpp(root, app, args)?;
             continue;
@@ -63,7 +68,6 @@ pub fn servers(root: &Path, args: &Common) -> Result<()> {
         }
         util::command(cmd, args.dry_run)?;
     }
-    package_boot_archive(root, args, &apps, false)?;
     Ok(())
 }
 
@@ -175,10 +179,9 @@ fn package_boot_archive(
             records.push((name, 0o100755, data));
         }
         records.sort_by(|a, b| a.0.cmp(&b.0));
-        util::write(
+        util::write_if_changed(
             &root.join("nanami/servers/initramfs.cpio"),
             &cpio::archive(&records)?,
-            true,
         )?;
     } else {
         eprintln!("[dry-run] generate initramfs.cpio from boot-list and core services");
@@ -188,7 +191,10 @@ fn package_boot_archive(
 
 pub fn image(root: &Path, args: &Common) -> Result<PathBuf> {
     let platform = args.platform()?;
-    servers(root, args)?;
+    // The booter includes the final CPIO. Never replace it with a provisional
+    // archive without Alpha, which would force a relink on every warm build.
+    let apps = payload::discover(root, args)?;
+    compile(root, args, &apps)?;
     let filesystem = rootfs::path(root, args);
     if args.rebuild_rootfs || !filesystem.exists() {
         if args.dry_run {
@@ -210,14 +216,10 @@ pub fn image(root: &Path, args: &Common) -> Result<PathBuf> {
         value["pre-link-args"]["ld.lld"][1] =
             util::path_text(&root.join(format!("spencer/Nun/arch/{}/user.ld", args.arch.name())))?
                 .into();
-        util::write(
-            &target,
-            serde_json::to_string_pretty(&value)?.as_bytes(),
-            true,
-        )?;
+        util::write_if_changed(&target, serde_json::to_string_pretty(&value)?.as_bytes())?;
     }
     alpha(root, args)?;
-    package_boot_archive(root, args, &payload::discover(root, args)?, true)?;
+    package_boot_archive(root, args, &apps, true)?;
     let common = spencer_build::cli::CommonArgs {
         arch: match args.arch {
             Arch::X86_64 => spencer_build::cli::Arch::X86_64,
@@ -281,11 +283,7 @@ fn alpha(root: &Path, args: &Common) -> Result<()> {
         )?)?;
         value["pre-link-args"]["ld.lld"][1] =
             util::path_text(&root.join(format!("targets/{}/alpha.ld", args.arch.name())))?.into();
-        util::write(
-            &target,
-            serde_json::to_string_pretty(&value)?.as_bytes(),
-            true,
-        )?;
+        util::write_if_changed(&target, serde_json::to_string_pretty(&value)?.as_bytes())?;
     }
     let mut command = util::cargo();
     command
@@ -312,7 +310,7 @@ fn alpha(root: &Path, args: &Common) -> Result<()> {
         let bytes =
             fs::read(&executable).with_context(|| format!("read {}", executable.display()))?;
         payload::validate_alpha_elf(&bytes, args.arch, &executable)?;
-        util::write(&root.join("nanami/alpha.elf"), &bytes, true)?;
+        util::write_if_changed(&root.join("nanami/alpha.elf"), &bytes)?;
     }
     Ok(())
 }

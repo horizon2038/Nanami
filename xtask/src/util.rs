@@ -31,6 +31,16 @@ pub fn cargo() -> Command {
     Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
 }
 
+/// Keep include_bytes! inputs fresh in Cargo's dependency graph across warm builds.
+pub fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64)
+        && fs::read(path)? == bytes
+    {
+        return Ok(());
+    }
+    write(path, bytes, true)
+}
+
 /// Same-directory temporary output: a failed build leaves the old image intact.
 /// persist_noclobber protects an existing image unless overwrite was requested.
 pub fn write(path: &Path, bytes: &[u8], overwrite: bool) -> Result<()> {
@@ -93,6 +103,19 @@ mod tests {
             path_text(Path::new("/a\\b/file.img")).unwrap(),
             "/a\\b/file.img"
         );
+    }
+    #[test]
+    fn unchanged_build_inputs_keep_their_timestamps() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("input");
+        write_if_changed(&path, b"abc").unwrap();
+        let original = fs::File::open(&path).unwrap();
+        let epoch = std::time::SystemTime::UNIX_EPOCH;
+        original.set_modified(epoch).unwrap();
+        write_if_changed(&path, b"abc").unwrap();
+        assert_eq!(path.metadata().unwrap().modified().unwrap(), epoch);
+        write_if_changed(&path, b"def").unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"def");
     }
     #[test]
     fn failed_noclobber_write_preserves_existing_data() {

@@ -15,6 +15,8 @@ pub enum Task {
     Build(Common),
     /// Build all native services/apps and the boot initramfs.
     Servers(Common),
+    /// Build selected rootfs applications and package them without building the boot stack.
+    Apps(Common),
     /// Package previously built applications into a Rust-generated ext2 image.
     Rootfs(Common),
     /// Boot the existing image (add --build to build first).

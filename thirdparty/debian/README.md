@@ -29,6 +29,51 @@ The first two sessions run as root. The `-user` sessions start as
 and a private runtime directory in `/run/user/1000`. All four sessions
 share the installed packages and passwords. See [Browsers in Xfce](#browsers-in-xfce).
 
+### Update Nanami on an existing disk
+
+For another boot, run `cargo xtask run --image out/debian/nanami-debian.img`.
+You only need a build after editing code. With QEMU stopped and the disk
+detached, choose the narrowest update that covers your changes.
+
+| Change | Command |
+| --- | --- |
+| Alter/Linux supervisor or receiver | `./thirdparty/debian/build.py update --app alter-linux` |
+| Several native applications | `./thirdparty/debian/build.py update --app negoto --app honoka` |
+| Core services, Intel driver, Alpha, shared libraries or multiple layers | `./thirdparty/debian/build.py update` |
+| Debian package selection, guest Mesa, Xorg, bundle scripts, size or imported files | `./thirdparty/debian/build.py disk --output out/debian-new` |
+
+Install `e2fsprogs` on the host (`brew install e2fsprogs` on macOS).
+Updates run as your normal user. Pass the **existing** `--output`
+directory containing `manifest.json` and `nanami-debian.img`, or omit
+it for `out/debian`. Keep any custom `--builder` and `--cache-dir`
+settings. With warm caches, add `--offline`. For example, after the
+[browser and audio build](../../README.md#debian-on-alterlinux) run
+
+```sh
+./thirdparty/debian/build.py update --output out/debian-audio --app alter-linux --offline
+cargo xtask run --image out/debian-audio/nanami-debian.img --audio
+```
+
+`update` changes that image file in place. Back up valuable data first.
+A full update replaces the EFI partition contents, refreshes the native
+`/bin` applications and updates `/nanami/system-list` and
+`/nanami/session-list`. Use `--app` to limit this to selected native
+executables. Both paths preserve the Debian tree under `/alter/linux`,
+including apt installations, passwords and home directories. They skip
+the Debian tar and guest graphics builds. Neither path updates an
+already flashed USB stick.
+
+The updater checks GPT, stages ext2 edits on a sparse metadata copy
+and records the original blocks before writing. If interrupted, keep
+`.nanami-update.undo` next to the image and rerun the same update
+before booting. The updater checks the journal and rolls back the
+interrupted write first.
+
+To avoid reading several GiB on each edit, an update that changes the
+disk removes its old `SHA256SUMS`. Add `--checksum` to calculate it
+again. A no-op leaves the image and any existing checksum alone.
+Running `disk --offline` still assembles a fresh filesystem.
+
 ### Passwords and package installation
 
 On a fresh disk the initial root password is `admin`. The `nanami`

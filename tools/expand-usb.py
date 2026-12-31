@@ -32,11 +32,14 @@ def tool(name):
     found = shutil.which(name)
     if found:
         return found
+    # Unprivileged Linux builds often omit /usr/sbin from PATH.
+    if sys.platform.startswith("linux") and (Path("/usr/sbin") / name).is_file():
+        return str(Path("/usr/sbin") / name)
     for prefix in ("/opt/homebrew", "/usr/local"):
         candidate = Path(prefix) / "opt/e2fsprogs/sbin" / name
         if candidate.is_file():
             return str(candidate)
-    raise ValueError(f"{name} is required (brew install e2fsprogs)")
+    raise ValueError(f"{name} is required. Install e2fsprogs (brew install e2fsprogs on macOS)")
 
 
 def read_at(stream, offset, size):

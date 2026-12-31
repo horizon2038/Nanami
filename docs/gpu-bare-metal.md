@@ -22,8 +22,17 @@ Linux / x86_64 で同じコマンドを使う。出力先は x86_64 UEFI。
 実機用のディスクは `out/debian/nanami-debian.img`。Intel 用の Mesa、
 Venus と Debian 13 を組み込む。起動時に PCI 機器を調べてドライバーを選ぶ。
 VirtIO-GPU の仮想マシンと、描画用 GPU がない環境でも同じディスクを使える。
-初回はコンパイルに時間がかかる。再ビルド時は既存のディスクを保護するため、
+初回はコンパイルに時間がかかる。Debian の構成を変えて新規作成するときは
 `--output out/debian-2` など別の出力先を指定する。
+
+Nanami のコードだけを変更した場合は、VM を停止し、イメージをアンマウントして
+`./thirdparty/debian/build.py update` を実行する。Alter/Linux だけなら
+`./thirdparty/debian/build.py update --app alter-linux` でよい。
+初回に `--output` を指定した場合は同じディレクトリを指定する。ホストに
+`e2fsprogs` が必要（macOS では `brew install e2fsprogs`）。
+Debian のパッケージや設定を保持したまま手元の `.img` を更新する。
+書き込み済みの USB メモリには反映されない。チェックサムも必要なら
+`--checksum` を付ける。
 詳細は [Debian のビルド手順](../thirdparty/debian/README.md#build-a-disk) を参照。
 GitHub Releases の標準イメージに Debian と Intel の Vulkan ドライバーは含まれない。
 

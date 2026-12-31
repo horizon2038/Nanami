@@ -34,8 +34,14 @@ newer, Docker, curl and the normal Nanami build tools.
 
 The default root filesystem is 2 GiB. For 4 GiB, add
 `--size-mib 4096`. The complete disk needs about 65 MiB more for
-UEFI and partition metadata. Use a new `--output` directory when
-rebuilding to preserve the old disk.
+UEFI and partition metadata. To boot again, use
+`cargo xtask run --image out/debian/nanami-debian.img`.
+
+After editing Nanami, stop the VM and [update the same disk](thirdparty/debian/README.md#update-nanami-on-an-existing-disk)
+with `./thirdparty/debian/build.py update`. For just Alter/Linux, use
+`./thirdparty/debian/build.py update --app alter-linux`. Both require
+`e2fsprogs` and keep your Debian packages and home directory. To build
+another fresh Debian installation, use `disk --output NEW_DIRECTORY`.
 
 Boot `out/debian/nanami-debian.img` on an x86_64 UEFI system. This
 single disk includes the console and Xfce. Nanami detects graphics

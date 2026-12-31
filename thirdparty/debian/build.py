@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Build Debian trixie for Nanami. Use 'disk' for a complete x86_64 UEFI
-image. Individual options support importing and testing custom root filesystems."""
+image, or 'update' to refresh Nanami on a stopped disk without rebuilding Debian."""
 import argparse
 import copy
 import hashlib
@@ -812,8 +812,12 @@ def desktop_probe(archive, output):
 
 def arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", nargs="?", choices=("disk",),
-                        help="build out/debian/nanami-debian.img with console, Xfce and automatic graphics")
+    parser.add_argument("action", nargs="?", choices=("disk", "update"),
+                        help="disk creates a new Debian disk, update refreshes Nanami on an existing disk")
+    parser.add_argument("--app", action="append", default=[], metavar="NAME",
+                        help="update only this native /bin application, e.g. alter-linux (repeatable)")
+    parser.add_argument("--checksum", action="store_true",
+                        help="regenerate SHA256SUMS after update (reads the entire image)")
     parser.add_argument("--bootstrap", action="store_true", help="generate the archive (macOS: Docker; Linux: native mmdebstrap)")
     parser.add_argument("--bootstrap-backend", "--builder", choices=["auto", "native", "docker"], default="auto",
                         help="build rootfs and native dependencies (disk prefers Docker when available)")
@@ -824,7 +828,7 @@ def arguments(argv=None):
     parser.add_argument("--mirror", default=DEFAULT_MIRROR)
     parser.add_argument("--mode", choices=["auto", "unshare", "root"], default="auto")
     parser.add_argument("--print-bootstrap-command", action="store_true")
-    parser.add_argument("--output", type=Path, help="new destination directory, never overwrite guest data")
+    parser.add_argument("--output", type=Path, help="output directory (new for disk, existing for update)")
     parser.add_argument("--image", action="store_true", help="also build a bootable Nanami disk")
     parser.add_argument("--with-tests", action="store_true", help="include the native negoto smoke helper (disk or --image)")
     parser.add_argument("--with-audio", action="store_true",
@@ -848,9 +852,17 @@ def arguments(argv=None):
     parser.add_argument("--shared-linux-dir", type=Path, help="explicitly import this host directory into a recipe")
     parser.add_argument("--no-shared-linux", action="store_true")
     args = parser.parse_args(argv)
+    if args.action == "update":
+        if (args.bootstrap or args.print_bootstrap_command or args.rootfs_tar or args.image or
+                args.with_tests or args.with_graphics or args.with_graphics_checks or args.intel_observer or
+                args.venus_build or args.xorg_build or args.with_audio or args.with_browsers or
+                args.size_mib is not None or args.shared_linux_dir or args.no_shared_linux):
+            parser.error("update keeps the existing Debian packages, profiles and size. Omit disk creation options")
+    elif args.app or args.checksum:
+        parser.error("--app and --checksum require update")
     if args.size_mib is None:
         args.size_mib = 4096 if args.with_browsers else 2048
-    if args.action == "disk":
+    if args.action in ("disk", "update"):
         if args.venus_build or args.xorg_build:
             parser.error("custom drivers require the individual build options without disk")
         args.image = args.with_graphics = args.with_graphics_checks = True
@@ -863,6 +875,10 @@ def arguments(argv=None):
             parser.error("the native builder requires Linux x86_64, use --builder docker")
         if args.mode == "unshare" and args.bootstrap_backend == "docker":
             parser.error("--mode unshare is native-only")
+        if args.action == "update":
+            if not args.output.is_dir():
+                parser.error(f"missing {args.output}, build disk once or select its directory with --output")
+            return args
         if args.shared_linux_dir and not args.no_shared_linux and not args.shared_linux_dir.is_dir():
             parser.error("--shared-linux-dir must name an existing directory")
         if args.rootfs_tar is None:
@@ -895,7 +911,8 @@ def arguments(argv=None):
     if args.bootstrap and args.offline:
         parser.error("--bootstrap cannot be combined with --offline")
     if not args.print_bootstrap_command and (args.output.exists() or args.output.is_symlink()):
-        parser.error(f"{args.output} already exists, choose a new --output to preserve guest data")
+        hint = "use 'update' to refresh Nanami, or " if args.action == "disk" else ""
+        parser.error(f"{args.output} already exists, {hint}choose a new --output to preserve guest data")
     if not (args.bootstrap or args.print_bootstrap_command or args.rootfs_tar.is_file()):
         parser.error(f"missing {args.rootfs_tar}, use --bootstrap or --rootfs-tar")
     return args
@@ -906,7 +923,7 @@ def build_environment(args):
     system.pop("NANAMI_INTEL_TEST_OBSERVER", None)
     if args.offline:
         system["CARGO_NET_OFFLINE"] = "true"
-    if args.action == "disk":
+    if args.action in ("disk", "update"):
         system.update(NANAMI_BUILD_CACHE=str(args.cache_dir), NANAMI_BUILD_BACKEND=args.bootstrap_backend,
                       NANAMI_BUILD_IMAGE=args.docker_image)
     return system
@@ -959,6 +976,13 @@ def package(args, directory, graphics_dir=None, surf_dir=None, zink_dir=None, xo
 
 def main(argv=None):
     args = arguments(argv)
+    if args.action == "update":
+        if __package__:
+            from .update import update_disk
+        else:
+            from update import update_disk
+        update_disk(args.output.absolute(), args.app, args.checksum, build_environment(args))
+        return
     if args.print_bootstrap_command:
         if bootstrap_backend(args.bootstrap_backend) == "docker":
             command = docker_bootstrap_command(args.mirror, args.mode, args.docker_image,

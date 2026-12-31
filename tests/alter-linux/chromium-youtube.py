@@ -17,7 +17,7 @@ VIDEO = "OLxY0HDakRk"  # 1800 numbered frames, about 30 seconds
 WEBGL = "file:///usr/local/share/nanami/browser-webgl.html"
 
 
-def wait_for_exit(pid):
+def wait_for_exit(pid, reply=None):
     deadline = time.monotonic() + 10
     while True:
         child, status = os.waitpid(pid, os.WNOHANG)
@@ -28,7 +28,13 @@ def wait_for_exit(pid):
                 os.kill(pid, signal.SIGKILL)
             os.waitpid(pid, 0)
             raise RuntimeError("Chromium did not exit")
-        time.sleep(0.1)
+        if reply is None:
+            time.sleep(0.1)
+        elif select.select([reply], [], [], 0.1)[0]:
+            # Browser.close acknowledges the request before the final
+            # target and session notifications have been written.
+            if not os.read(reply, 65536):
+                reply = None
 
 
 @contextlib.contextmanager
@@ -55,11 +61,18 @@ def chromium(profile, launch):
     try:
         yield browser
     finally:
-        with contextlib.suppress(OSError, RuntimeError):
-            browser.call("Browser.close", timeout=5)
-        os.close(write_cmd)
-        os.close(read_reply)
-        code = wait_for_exit(pid)
+        try:
+            try:
+                browser.call("Browser.close", timeout=5)
+            except (OSError, RuntimeError):
+                # A failed request may leave Chromium waiting for input.
+                os.close(write_cmd)
+                write_cmd = None
+            code = wait_for_exit(pid, read_reply)
+        finally:
+            if write_cmd is not None:
+                os.close(write_cmd)
+            os.close(read_reply)
         print(json.dumps(dict(launch=launch, pid=pid, exitCode=code)), flush=True)
     if code:
         cause = f"signal {-code}" if code < 0 else f"status {code}"

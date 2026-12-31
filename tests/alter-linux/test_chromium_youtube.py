@@ -307,6 +307,28 @@ for (const sample of [undefined, {presentedFrames:10, presentationTime:1},
         kill.assert_called_once_with(42, youtube.signal.SIGKILL)
         self.assertEqual(wait.call_args_list, [mock.call(42, os.WNOHANG), mock.call(42, 0)])
 
+    def test_shutdown_drains_late_events_before_closing_the_pipes(self):
+        commands, send = os.pipe()
+        receive, replies = os.pipe()
+        os.write(replies, b"late event\0")
+        status = iter([(0, 0), (42, 0)])
+
+        def wait(pid, flags):
+            os.fstat(send)
+            os.fstat(receive)
+            return next(status)
+
+        with mock.patch.object(os, "pipe", side_effect=[(commands, send), (receive, replies)]), \
+             mock.patch.object(os, "fork", return_value=42), mock.patch.object(os, "waitpid", side_effect=wait), \
+             mock.patch.object(youtube.Browser, "call", return_value={}), \
+             mock.patch.object(os, "read", wraps=os.read) as read, mock.patch("builtins.print"):
+            with youtube.chromium("/unused", 1):
+                pass
+            read.assert_called_once_with(receive, 65536)
+        for fd in (send, receive):
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+
     def test_gpu_sample_reports_only_gpu_process_ids_and_the_stage(self):
         info = {"gpu": {"auxAttributes": {"glRenderer": "ANGLE"},
                         "featureStatus": {"gpu_compositing": "enabled", "vulkan": "enabled"}}}

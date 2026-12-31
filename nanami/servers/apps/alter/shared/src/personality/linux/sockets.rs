@@ -8,7 +8,7 @@ use super::{
     LINUX_FD_CLOEXEC, LINUX_IPPROTO_ICMP, LINUX_IPPROTO_TCP, LINUX_IPPROTO_UDP,
     LINUX_NETLINK_ROUTE, LINUX_SOCKADDR_IN_LEN, LINUX_SOCK_CLOEXEC, LINUX_SOCK_DGRAM,
     LINUX_SOCK_NONBLOCK, LINUX_SOCK_RAW, LINUX_SOCK_STREAM, LINUX_SOCK_TYPE_MASK, LINUX_SOL_SOCKET,
-    LINUX_SO_ACCEPTCONN, LINUX_SO_TYPE, SLOT_NETWORK_SERVICE, TCP_FLAG_ACK, TCP_FLAG_FIN,
+    LINUX_SO_ACCEPTCONN, LINUX_SO_ERROR, LINUX_SO_TYPE, SLOT_NETWORK_SERVICE, TCP_FLAG_ACK, TCP_FLAG_FIN,
 };
 
 pub(super) fn ensure_network(runtime: &mut Runtime) -> Result<(), i32> {
@@ -259,14 +259,23 @@ pub(super) fn sys_shutdown(runtime: &mut Runtime, pid: Word, fd: Word) -> Result
     if file.kind != LinuxFileKind::SocketTcp || file.posix_fd == 0 {
         return Err(ENOTCONN);
     }
-    net::net_service_tcp_send_on_connection(
+    use crate::state::tcp_receive::StreamState;
+    if runtime.tcp_receive.state(file.posix_fd) != StreamState::Open {
+        return Ok(0);
+    }
+    if !runtime.tcp_receive.set_state(file.posix_fd, StreamState::Open) {
+        return Err(super::ENOMEM);
+    }
+    let result = net::net_service_tcp_send_on_connection(
         runtime.network_port,
         file.posix_fd,
         0,
         0,
         TCP_FLAG_FIN | TCP_FLAG_ACK,
     )
-    .map_err(map_network_error)?;
+    .map_err(map_network_error);
+    super::tcp_status::sent(runtime, file.posix_fd, result)?;
+    runtime.tcp_receive.set_state(file.posix_fd, StreamState::WriteShut);
     Ok(0)
 }
 
@@ -336,7 +345,12 @@ pub(super) fn sys_getsockopt(
         return Err(EFAULT);
     }
     let requested = read_guest_u32(runtime, pid, value_len)? as usize;
-    let result = if level == LINUX_SOL_SOCKET && option == LINUX_SO_TYPE {
+    let reset = level == LINUX_SOL_SOCKET && option == LINUX_SO_ERROR
+        && file.kind == LinuxFileKind::SocketTcp
+        && super::tcp_status::pending(runtime, file.posix_fd)?;
+    let result = if reset {
+        super::ECONNRESET as Word
+    } else if level == LINUX_SOL_SOCKET && option == LINUX_SO_TYPE {
         match file.kind {
             LinuxFileKind::SocketUdp => LINUX_SOCK_DGRAM,
             LinuxFileKind::SocketIcmp | LinuxFileKind::SocketNetlink => LINUX_SOCK_RAW,
@@ -350,7 +364,10 @@ pub(super) fn sys_getsockopt(
     };
     let bytes = (result as u32).to_ne_bytes();
     copyout_owned(runtime, pid, value, &bytes[..requested.min(bytes.len())])?;
-    write_guest_u32(runtime, pid, value_len, bytes.len() as u32)?;
+    write_guest_u32(runtime, pid, value_len, requested.min(bytes.len()) as u32)?;
+    if reset {
+        super::tcp_status::consume(runtime, file.posix_fd)?;
+    }
     Ok(0)
 }
 

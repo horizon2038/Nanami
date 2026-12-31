@@ -14,14 +14,12 @@ pub(super) const MSG_TRUNC: Word = 0x20;
 pub(super) const MSG_DONTWAIT: Word = 0x40;
 pub(super) const MSG_NOSIGNAL: Word = 0x4000;
 pub(super) const MSG_CMSG_CLOEXEC: Word = 0x4000_0000;
-pub(super) const ECONNRESET: i32 = 104;
 pub(super) const ECONNREFUSED: i32 = 111;
 pub(super) const EISCONN: i32 = 106;
 pub(super) const EPROTOTYPE: i32 = 91;
 const ENOPROTOOPT: i32 = 92;
 const SO_REUSEADDR: Word = 2;
 const SO_TYPE: Word = 3;
-const SO_ERROR: Word = 4;
 const SO_SNDBUF: Word = 7;
 const SO_RCVBUF: Word = 8;
 const SO_PASSCRED: Word = 16;
@@ -614,7 +612,7 @@ fn option(
                 Kind::Datagram => 2,
                 Kind::SeqPacket => 5,
             },
-            SO_ERROR => {
+            LINUX_SO_ERROR => {
                 let pending = &mut runtime.unix_sockets.get_mut(id).ok_or(EBADF)?.reset_pending;
                 if core::mem::take(pending) {
                     report_disconnect(runtime, pid, id, args[0], SYS_GETSOCKOPT, ECONNRESET);

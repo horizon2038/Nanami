@@ -38,13 +38,29 @@ pub(super) fn socket_readiness(
         LinuxFileKind::SocketIcmp => (net::NET_READINESS_ICMP, file.local_port as Word),
         _ => return Err(EBADF),
     };
+    use crate::state::tcp_receive::StreamState;
+    let tcp = file.kind == LinuxFileKind::SocketTcp;
+    if tcp && runtime.tcp_receive.state(id) == StreamState::Closed {
+        // SO_ERROR or a failed read/write consumed the reset. EOF and
+        // hangup remain observable, including through dup/fork aliases.
+        return Ok(LINUX_POLLIN | LINUX_POLLRDNORM | LINUX_POLLOUT | LINUX_POLLWRNORM
+            | LINUX_POLLHUP | LINUX_POLLRDHUP);
+    }
     let mut ready = match net::net_service_readiness(runtime.network_port, kind, id) {
         Ok(ready) => ready,
         Err(RequestError::Status(net::NET_SERVICE_RESPONSE_WOULD_BLOCK)) => 0,
         Err(error) => return Err(map_network_error(error)),
     };
-    if file.kind == LinuxFileKind::SocketTcp && runtime.tcp_receive.readable(id) {
-        ready |= net::NET_READY_READ;
+    if tcp {
+        if runtime.tcp_receive.readable(id) {
+            ready |= net::NET_READY_READ;
+        }
+        if ready & net::NET_READY_HANGUP != 0 {
+            ready |= net::NET_READY_READ_CLOSED;
+            if runtime.tcp_receive.state(id) == StreamState::WriteShut {
+                ready &= !net::NET_READY_ERROR;
+            }
+        }
     }
     Ok((if ready & net::NET_READY_READ != 0 {
         LINUX_POLLIN | LINUX_POLLRDNORM

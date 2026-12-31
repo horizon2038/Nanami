@@ -19,6 +19,9 @@ pub(super) fn receive(
         return Err(ENOTCONN);
     }
     if !runtime.tcp_receive.readable(id) {
+        if runtime.tcp_receive.state(id) == crate::state::tcp_receive::StreamState::Closed {
+            return Ok(0);
+        }
         let capacity = runtime
             .network_shm_size
             .saturating_sub(NETWORK_PAYLOAD_OFFSET);
@@ -41,7 +44,11 @@ pub(super) fn receive(
         )
         .map_err(map_network_error)?;
         if received == 0 {
-            return if connection == id { Ok(0) } else { Err(EAGAIN) };
+            return match connection {
+                0 => super::tcp_status::empty(runtime, id),
+                other if other == id => Ok(0),
+                _ => Err(EIO),
+            };
         }
         if received > max_len || connection != id {
             return Err(EIO);

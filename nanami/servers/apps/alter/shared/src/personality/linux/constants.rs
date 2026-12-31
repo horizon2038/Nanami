@@ -64,6 +64,7 @@ pub(super) const EDESTADDRREQ: i32 = 89;
 pub(super) const EMSGSIZE: i32 = 90;
 
 pub(super) const EPROTONOSUPPORT: i32 = 93;
+pub(super) const ECONNRESET: i32 = 104;
 
 pub(super) const ESOCKTNOSUPPORT: i32 = 94;
 
@@ -247,6 +248,7 @@ pub(super) const LINUX_RT_SCOPE_HOST: u8 = 254;
 pub(super) const LINUX_SOL_SOCKET: Word = 1;
 
 pub(super) const LINUX_SO_TYPE: Word = 3;
+pub(super) const LINUX_SO_ERROR: Word = 4;
 
 pub(super) const LINUX_SO_ACCEPTCONN: Word = 30;
 

@@ -243,6 +243,14 @@ fn ensure_standard_terminal_fd(_: &mut Runtime, _: Word, _: Word) {}
 fn map_request_error(error: i32) -> i32 {
     error
 }
+mod tcp_status {
+    use super::*;
+
+    pub fn sent(_: &mut Runtime, _: Word, result: Result<Word, i32>) -> Result<Word, i32> {
+        result
+    }
+}
+
 fn map_network_error(error: i32) -> i32 {
     error
 }

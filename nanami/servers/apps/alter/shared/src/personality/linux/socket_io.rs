@@ -105,7 +105,7 @@ pub(super) fn socket_send_payload(
             if file.posix_fd == 0 {
                 return Err(ENOTCONN);
             }
-            super::tcp_write::send(len, runtime.network_shm_size, |offset, chunk| {
+            let result = super::tcp_write::send(len, runtime.network_shm_size, |offset, chunk| {
                 load(runtime, offset, chunk)?;
                 net::net_service_tcp_send_on_connection(
                     runtime.network_port,
@@ -115,7 +115,8 @@ pub(super) fn socket_send_payload(
                     TCP_FLAG_ACK | TCP_FLAG_PSH,
                 )
                 .map_err(map_network_error)
-            })
+            });
+            super::tcp_status::sent(runtime, file.posix_fd, result)
         }
         LinuxFileKind::SocketIcmp => {
             if len < LINUX_ICMP_HEADER_LEN || len > ICMP_SOCKET_PAYLOAD_MAX {

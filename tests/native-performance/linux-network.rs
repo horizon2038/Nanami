@@ -8,6 +8,7 @@ type Word = usize;
 mod tcp_receive;
 mod vfs { pub use nanami_uapi::vfs::*; }
 mod state {
+    pub(crate) use crate::tcp_receive;
     pub const LINUX_FD_MAX: usize = 64;
 }
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/constants.rs"]
@@ -97,14 +98,19 @@ mod readiness_tests {
             local_port: 49152, peer_ip: 0x0a000202, peer_port: 443 };
         assert!(runtime.tcp_receive.prepare(77, 16));
         assert!(runtime.tcp_receive.fill(77, b"buffered"));
-        let native = net::NET_READY_WRITE | net::NET_READY_HANGUP | net::NET_READY_ERROR
-            | net::NET_READY_READ_CLOSED;
+        let native = net::NET_READY_WRITE | net::NET_READY_HANGUP | net::NET_READY_ERROR;
         net::READY.with(|value| *value.borrow_mut() = Ok(native));
         let expected = LINUX_POLLIN | LINUX_POLLRDNORM | LINUX_POLLOUT | LINUX_POLLWRNORM
             | LINUX_POLLHUP | LINUX_POLLERR | LINUX_POLLRDHUP;
         assert_eq!(production::socket_readiness(&mut runtime, 1, 3, file), Ok(expected));
         net::READY.with(|value| *value.borrow_mut() = Err(RequestError::Transport));
         assert_eq!(production::socket_readiness(&mut runtime, 1, 3, file), Err(ENETDOWN));
+
+        // After SO_ERROR or receive has delivered ECONNRESET, poll still
+        // reports EOF and hangup without reporting a second pending error.
+        assert!(runtime.tcp_receive.set_state(77, tcp_receive::StreamState::Closed));
+        assert_eq!(production::socket_readiness(&mut runtime, 2, 4, file),
+                   Ok(expected & !LINUX_POLLERR));
     }
 }
 

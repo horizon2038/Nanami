@@ -3436,6 +3436,24 @@ keeps the old registration alive. Closing the last duplicate must remove
 the watch. Run with duplication before and after connect, preserving the
 individual close-on-exec flags. Require exit status zero and `EPOLL-TCP-PASS`.
 
+## TCP resets on a nonblocking socket
+
+Build `epoll-tcp-reset.c` with the same flags and run the following from
+the repository root on the host. The listener accepts two connections
+on loopback and resets each after receiving the test byte.
+
+```sh
+python3 tests/network/tcp-reset.py 18087
+```
+
+Run `./epoll-tcp-reset 10.0.2.2 18087` in the QEMU user-network guest,
+or use `127.0.0.1` in a separate Linux host run. Require exit status zero
+and `EPOLL-TCP-RESET-PASS`. A reset wakes epoll with error and read
+shutdown. Either a read or `SO_ERROR` on the duplicate consumes the
+error for both descriptors. Further reads see EOF and the hangup remains
+observable. Returning `EAGAIN` after a terminal error can leave an
+event loop repeatedly removing and rearming the same watch.
+
 ## Growing a shared file mapping
 
 Build with `cc -std=c11 -O2 -static -Wall -Wextra -Werror -o shared-file-growth shared-file-growth.c`.

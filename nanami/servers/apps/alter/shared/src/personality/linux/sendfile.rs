@@ -142,14 +142,15 @@ fn transfer(
         }
         LinuxFileKind::SocketTcp => {
             copy_bytes(source, runtime.network_shm, bytes);
-            net::net_service_tcp_send_on_connection(
+            let result = net::net_service_tcp_send_on_connection(
                 runtime.network_port,
                 output.posix_fd,
                 0,
                 bytes,
                 TCP_FLAG_ACK | TCP_FLAG_PSH,
             )
-            .map_err(map_network_error)?
+            .map_err(map_network_error);
+            tcp_status::sent(runtime, output.posix_fd, result)?
         }
         LinuxFileKind::PipeWrite => {
             let pipe = runtime.pipe_mut(output.posix_fd).ok_or(EBADF)?;

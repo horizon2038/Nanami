@@ -26,6 +26,8 @@ unsafe impl std::alloc::GlobalAlloc for Allocator {
 #[global_allocator]
 static ALLOCATOR: Allocator = Allocator;
 const EAGAIN: i32 = 11;
+const ECONNRESET: i32 = 104;
+const EPIPE: i32 = 32;
 const ENOMEM: i32 = 12;
 const EIO: i32 = 5;
 const ENOTCONN: i32 = 107;
@@ -68,6 +70,14 @@ mod net {
     use super::*;
     use std::cell::RefCell;
     use std::collections::VecDeque;
+    pub use nanami_uapi::net::*;
+    thread_local! {
+        pub static READY: RefCell<Result<Word, i32>> = const { RefCell::new(Ok(0)) };
+    }
+    pub fn net_service_readiness(_: Word, kind: Word, id: Word) -> Result<Word, i32> {
+        assert_eq!((kind, id), (NET_READINESS_TCP, 77));
+        READY.with(|value| *value.borrow())
+    }
     thread_local! {
         pub static REPLIES: RefCell<VecDeque<Result<(Vec<u8>, Word), i32>>> = const { RefCell::new(VecDeque::new()) };
         pub static CALLS: RefCell<Vec<(Word, Word)>> = const { RefCell::new(Vec::new()) };
@@ -93,6 +103,8 @@ mod net {
         Ok((bytes.len(), connection))
     }
 }
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/tcp_status.rs"]
+mod tcp_status;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/tcp_read.rs"]
 mod production;
 
@@ -304,4 +316,76 @@ fn even_a_large_peek_needs_retained_storage_before_native_receive() {
     );
     assert_eq!(receive(&mut runtime, 2, 77, 64), b"hello");
     net::CALLS.with(|calls| assert_eq!(*calls.borrow(), [(77, tcp_receive::READ_AHEAD_BYTES)]));
+}
+
+fn retired() {
+    net::READY.with(|value| {
+        *value.borrow_mut() = Ok(net::NET_READY_READ | net::NET_READY_WRITE
+            | net::NET_READY_HANGUP | net::NET_READY_ERROR)
+    });
+}
+
+#[test]
+fn reset_after_buffered_bytes_is_reported_once_across_readers() {
+    let (_memory, mut r) = runtime();
+    reply(b"abc".to_vec(), 77);
+    assert_eq!(receive(&mut r, 1, 77, 1), b"a");
+    retired();
+    assert_eq!(receive(&mut r, 2, 77, 16), b"bc");
+    // The native receive queue has already dropped the reset stream.
+    // This empty result is also used when a live connection has no data.
+    reply(Vec::new(), 0);
+    assert_eq!(
+        production::receive(&mut r, 1, file(77), 4096, 0, 0, false, |_, _| unreachable!()),
+        Err(ECONNRESET)
+    );
+    assert!(receive(&mut r, 2, 77, 17408).is_empty());
+    r.tcp_receive.release(77);
+    reply(b"new".to_vec(), 77);
+    assert_eq!(receive(&mut r, 3, 77, 8), b"new");
+}
+
+#[test]
+fn reset_is_pending_until_reported_by_so_error_or_a_failed_send() {
+    let (_memory, mut r) = runtime();
+    reply(b"bytes".to_vec(), 77);
+    assert_eq!(receive(&mut r, 1, 77, 1), b"b");
+    retired();
+    assert_eq!(tcp_status::sent(&mut r, 77, Ok(64)), Ok(64));
+    assert_eq!(tcp_status::pending(&r, 77), Ok(true));
+    assert_eq!(tcp_status::pending(&r, 77), Ok(true));
+    tcp_status::consume(&mut r, 77).unwrap();
+    assert_eq!(tcp_status::pending(&r, 77), Ok(false));
+    assert_eq!(receive(&mut r, 2, 77, 8192), b"ytes");
+    assert!(receive(&mut r, 2, 77, 8192).is_empty());
+    assert_eq!(tcp_status::sent(&mut r, 77, Err(EAGAIN)), Err(EPIPE));
+    r.tcp_receive.release(77);
+    assert_eq!(tcp_status::sent(&mut r, 77, Err(EAGAIN)), Err(ECONNRESET));
+    assert_eq!(tcp_status::pending(&r, 77), Ok(false));
+}
+
+#[test]
+fn no_error_on_live_backpressure_or_completion_of_local_fin() {
+    let (_memory, mut r) = runtime();
+    net::READY.with(|value| *value.borrow_mut() = Ok(net::NET_READY_READ));
+    assert_eq!(tcp_status::sent(&mut r, 77, Err(EAGAIN)), Err(EAGAIN));
+    assert!(r.tcp_receive.set_state(77, tcp_receive::StreamState::WriteShut));
+    retired();
+    assert_eq!(tcp_status::pending(&r, 77), Ok(false));
+    reply(Vec::new(), 0);
+    assert!(receive(&mut r, 1, 77, 4096).is_empty());
+    assert!(receive(&mut r, 2, 77, 4096).is_empty());
+}
+
+#[test]
+fn failed_status_query_does_not_latch_a_disconnect() {
+    let (_memory, mut r) = runtime();
+    net::READY.with(|value| *value.borrow_mut() = Err(EIO));
+    reply(Vec::new(), 0);
+    assert_eq!(
+        production::receive(&mut r, 1, file(77), 65536, 0, 0, false, |_, _| unreachable!()),
+        Err(EIO)
+    );
+    reply(b"live".to_vec(), 77);
+    assert_eq!(receive(&mut r, 1, 77, 65536), b"live");
 }

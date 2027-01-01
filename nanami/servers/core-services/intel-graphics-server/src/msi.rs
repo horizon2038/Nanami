@@ -50,11 +50,13 @@ impl Message for Msi {
         Ok(true)
     }
 
-    fn wait(&mut self, timer: Word) -> Result<(), RequestError> {
+    fn wait(&mut self, timer: Word, active: &dyn Fn() -> bool) -> Result<(), RequestError> {
+        // Eight 250 ms intervals at most. Even a genuine long-running
+        // shader must deliver MI_USER_INTERRUPT before retirement.
         self.receiver
             .as_mut()
             .ok_or(RequestError::Protocol)?
-            .wait_message(timer)
+            .wait_message_while(timer, 7, active)
     }
 
     fn disable(&mut self) -> Result<(), RequestError> {

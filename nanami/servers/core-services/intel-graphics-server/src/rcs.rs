@@ -35,7 +35,7 @@ const USER_INTERRUPT: u32 = 1;
 pub trait Message {
     /// False only when direct MSI is unavailable and no route was changed.
     fn enable(&mut self) -> Result<bool, RequestError>;
-    fn wait(&mut self, timer: Word) -> Result<(), RequestError>;
+    fn wait(&mut self, timer: Word, active: &dyn Fn() -> bool) -> Result<(), RequestError>;
     fn disable(&mut self) -> Result<(), RequestError>;
 }
 
@@ -260,7 +260,7 @@ impl<R: Registers> exec::Engine for RenderEngine<'_, '_, R> {
         };
         let watch = self.counters.watch(regs);
         let (retirement, delivery, restored) = match self.message.as_deref_mut() {
-            None => (queue.submit(regs, commands.words(false), posted), Ok(()), true),
+            None => (queue.submit(regs, commands.words(false), |_| posted()), Ok(()), true),
             Some(message) => {
                 let sources = match Sources::arm(regs) {
                     Ok(sources) => sources,
@@ -271,10 +271,10 @@ impl<R: Registers> exec::Engine for RenderEngine<'_, '_, R> {
                     }
                 };
                 let mut delivery = Err(RequestError::Transport);
-                let retired = queue.submit(regs, commands.words(true), || {
+                let retired = queue.submit(regs, commands.words(true), |active| {
                     posted();
-                    delivery = message.wait(timer);
-                    if delivery.is_ok() { PollStart::Interrupt } else { PollStart::Submission }
+                    delivery = message.wait(timer, active);
+                    if delivery.is_ok() { PollStart::Interrupt } else { PollStart::MissedInterrupt }
                 });
                 let source = sources.disarm(regs, retired.is_ok());
                 // A batch that never reached MI_USER_INTERRUPT also

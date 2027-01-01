@@ -1270,6 +1270,38 @@ fn message_receiver_requires_the_granted_badge_and_bounds_a_missing_message() {
 }
 
 #[test]
+fn long_message_wait_requires_both_active_hardware_and_a_real_irq() {
+    for (busy, deliver, deadline) in [(false, false, 250), (true, true, 500), (true, false, 2000)] {
+        reset();
+        let mut queue = queue();
+        let mut receiver = message::Receiver::<26, 27>::new().unwrap();
+        model(|m| {
+            let available = m.local(m.address(40), 32);
+            unsafe { store16(available, 0) };
+            m.fault = Fault::Stuck;
+        });
+        let result = receiver.wait_message_while(24, 7, || {
+            model(|m| {
+                if deliver {
+                    assert_eq!(m.clock, 250);
+                    m.interrupt_badges.push_back(1 << 32);
+                }
+            });
+            busy
+        });
+        assert_eq!(result, if deliver { Ok(()) } else { Err(RequestError::Transport) });
+        model(|m| {
+            assert_eq!(m.alarm, deadline);
+            assert_eq!(m.acks, if deliver { 2 } else { 1 });
+            if !deliver {
+                assert_eq!(m.clock, deadline);
+            }
+        });
+        queue.reset().unwrap();
+    }
+}
+
+#[test]
 fn venus_feature_dependencies_preserve_2d_when_incomplete() {
     const REQUIRED: u32 = 1 | (1 << 3) | (1 << 4);
     for (features, aperture, supported) in [

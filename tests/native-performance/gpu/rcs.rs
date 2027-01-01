@@ -6,6 +6,7 @@ use super::*;
 enum Fault {
     None,
     NoFence,
+    LongShader,
     NoContextSave,
     InvalidCompletion,
     SetupReadback(Word, u32),
@@ -368,6 +369,12 @@ impl Registers for Render {
         if let Fault::SetupReadback(register, value) = self.fault {
             if register == offset {
                 return value;
+            }
+        }
+        if self.fault == Fault::LongShader && offset == 0x209c && !self.port.is_empty() {
+            let model = self.hardware.0.borrow();
+            if model.poll_delay != 0 && model.regs[&offset] & (1 << 8) == 0 {
+                return 0;
             }
         }
         if offset == 0x23a0 && !self.port.is_empty() {
@@ -933,7 +940,8 @@ impl rcs::Message for Delivery {
             _ => Ok(true),
         }
     }
-    fn wait(&mut self, _: Word) -> Result<(), RequestError> {
+    fn wait(&mut self, _: Word, active: &dyn Fn() -> bool) -> Result<(), RequestError> {
+        assert!(!active());
         self.actions.push("wait");
         if self.fault == Fault::NoMessage
             || (self.fault == Fault::Runtime(Incident::Msi) && self.actions.len() == 9)
@@ -966,11 +974,54 @@ fn rcs_local_retirement_clock_excludes_unmeasured_jobs_and_counts_late_context_s
 }
 
 #[test]
+fn polling_only_extends_for_the_active_fault_free_render_descriptor() {
+    use nanami_uapi::gpu::{renderer::QueueStall, venus::QUEUE_STALL};
+    for (polls, id, fault, error, timeout) in [
+        (450, 1, 0, 0, None),
+        (500, 1, 0, 0, None), // CSB advances during the second active check
+        (450, 2, 0, 0, Some(200)),
+        (450, 1, 1, 0, Some(200)),
+        (450, 1, 0, 4, Some(200)),
+        (3000, 1, 0, 0, Some(2000)),
+    ] {
+        let (mut hw, owner, topology) = Render::setup(Fault::LongShader);
+        hw.hardware.0.borrow_mut().local_clock = true;
+        let queue = rcs::prepare(&mut hw, 8192, 0, &topology, &owner).unwrap();
+        let before = hw.hardware.0.borrow().sleeps;
+        {
+            let mut model = hw.hardware.0.borrow_mut();
+            model.regs.extend([(0x2238, id), (0x4094, fault), (0x20b0, error)]);
+            model.poll_delay = polls;
+        }
+        let counters = rcs::Counters::default();
+        let result = rcs::with_device(&mut hw, queue, 0, rcs::Probe::Poll, 2 * PAGE, &counters, |_| Ok(()));
+        let stall = counters.query([QUEUE_STALL, 0, 0, 0]).and_then(|(a, b)| QueueStall::decode(a, b));
+        assert_eq!(stall.map(|s| s.sleeps), timeout);
+        if timeout.is_some() {
+            assert_eq!(result, Err(RequestError::Transport));
+            assert_eq!(counters.activity.get().completed, 0);
+        } else {
+            result.unwrap();
+            assert!(hw.hardware.0.borrow().sleeps - before > 300);
+            assert_eq!(counters.activity.get().completed, 7);
+        }
+    }
+}
+
+#[test]
 fn msi_wait_time_counts_as_latency_but_does_not_consume_the_context_save_poll_budget() {
     struct Interrupt;
     impl rcs::Message for Interrupt {
         fn enable(&mut self) -> Result<bool, RequestError> { Ok(true) }
-        fn wait(&mut self, _: Word) -> Result<(), RequestError> {
+        fn wait(&mut self, _: Word, active: &dyn Fn() -> bool) -> Result<(), RequestError> {
+            if active() {
+                MODEL.with(|model| {
+                    let mut model = model.borrow_mut();
+                    model.clock_ns += 300_000_000;
+                    model.poll_delay = 0;
+                });
+                assert!(!active());
+            }
             MODEL.with(|model| model.borrow_mut().clock_ns += 350_000);
             Ok(())
         }
@@ -980,12 +1031,14 @@ fn msi_wait_time_counts_as_latency_but_does_not_consume_the_context_save_poll_bu
     // MI_USER_INTERRUPT can arrive before the context save reaches the CSB.
     // Model a batch longer than the poll budget, followed by either a short
     // or a long save. Only the first of the seven jobs delays its CSB entry.
-    for (polls, delayed) in [(0, 0), (12, 0), (160, 1)] {
-        let (mut hw, owner, topology) = Render::setup(Fault::None);
+    for (polls, delayed) in [(0, 0), (12, 0), (160, 1), (450, 0)] {
+        let long = polls == 450;
+        let (mut hw, owner, topology) = Render::setup(if long { Fault::LongShader } else { Fault::None });
         hw.hardware.0.borrow_mut().local_clock = true;
         let queue = rcs::prepare(&mut hw, 8192, 0, &topology, &owner).unwrap();
         let before = hw.hardware.0.borrow().sleeps;
         hw.hardware.0.borrow_mut().poll_delay = polls;
+        hw.hardware.0.borrow_mut().regs.insert(0x2238, 1);
         let counters = rcs::Counters::default();
         let mut irq = Interrupt;
         let mode = rcs::Probe::Interrupt(&mut irq);
@@ -994,6 +1047,7 @@ fn msi_wait_time_counts_as_latency_but_does_not_consume_the_context_save_poll_bu
         assert_eq!(counters.activity.get().interrupts, 7);
         assert_eq!((timing.samples, timing.delayed), (7, delayed), "polls={polls}");
         assert!(timing.total_ns >= 7 * 350_000);
+        assert_eq!(timing.total_ns >= 300_000_000, long);
         assert_eq!(hw.hardware.0.borrow().sleeps > before, delayed != 0);
     }
 }

@@ -193,7 +193,7 @@ impl Engine {
         words[end..end + 4].copy_from_slice(&commands::flush(fence, self.queue.next_id(), false));
         let count = (end + 4 + 1) & !1;
         let mut posted = false;
-        let result = self.queue.submit(regs, &words[..count], || {
+        let result = self.queue.submit(regs, &words[..count], |_| {
             posted = true;
             crate::execlist::PollStart::Submission
         });

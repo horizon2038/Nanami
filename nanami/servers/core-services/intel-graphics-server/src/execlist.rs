@@ -17,11 +17,13 @@ const COMPLETION_SPIN_POLLS: usize = 32;
 const COMPLETION_CLOCK_POLLS: usize = 512;
 const COMPLETION_SPIN_NS: Word = 100_000;
 const COMPLETION_SLEEP_POLLS: usize = 200;
+const RENDER_SLEEP_POLLS: usize = 2000;
 
 /// Event from which to budget the short retirement poll.
 pub enum PollStart {
     Submission,
     Interrupt,
+    MissedInterrupt,
 }
 
 const IDLE: u32 = 1 << 9;
@@ -307,6 +309,18 @@ impl Queue {
         self.context_id != 0 && regs.read(self.kind.base() + 0x238) == self.context_id
     }
 
+    /// A long shader can run past the normal completion deadline. Only
+    /// extend for the descriptor we posted, on a running, fault-free RCS.
+    /// This check can never retire work or authorize releasing a mapping.
+    fn rendering(&self, regs: &impl Registers) -> bool {
+        self.kind == Streamer::Render
+            && self.active(regs)
+            && regs.read(0x209c) & (STOP_RING | IDLE) == 0
+            && regs.read(0x4094) & 1 == 0
+            && regs.read(0x20b0) == 0
+            && regs.read(0x20b8) == 0
+    }
+
     pub fn next_id(&self) -> u32 {
         // The context-complete event retires each prior ID before reuse.
         self.context_id % 0xfffff + 1
@@ -455,7 +469,7 @@ impl Queue {
         &mut self,
         regs: &mut impl Registers,
         words: &[u32],
-        after_post: impl FnOnce() -> PollStart,
+        after_post: impl FnOnce(&dyn Fn() -> bool) -> PollStart,
     ) -> Result<Option<RetirementTime>, RequestError> {
         let count = words.len();
         if count == 0 || count % 2 != 0 || count >= PAGE / 4 {
@@ -489,6 +503,8 @@ impl Queue {
             COMPLETION_SPIN_POLLS
         };
         let mut sleeps = 0;
+        let mut sleep_limit = COMPLETION_SLEEP_POLLS;
+        let mut final_poll = false;
         // ELSP consumes descriptor 1 first, then descriptor 0, high DWORD first.
         for value in [0, 0, (descriptor >> 32) as u32, descriptor as u32] {
             regs.write(base + 0x230, value);
@@ -498,7 +514,8 @@ impl Queue {
         // The interrupt can precede the CSB save. Time blocked on MSI
         // counts toward latency, but uses none of the MMIO poll budget.
         // Only sample again if the first retirement check actually misses.
-        let mut after_interrupt = matches!(after_post(), PollStart::Interrupt);
+        let event = after_post(&|| self.rendering(regs));
+        let mut after_interrupt = matches!(event, PollStart::Interrupt);
         let mut completed = false;
         let (reason, pointer) = loop {
             let pointer = regs.read(base + 0x3a0);
@@ -555,8 +572,23 @@ impl Queue {
                 continue;
             }
             spins = 0;
-            if sleeps == COMPLETION_SLEEP_POLLS {
-                break (StallReason::Timeout, pointer);
+            // In MSI mode the interrupt wait already covered execution.
+            // Keep the short deadline for context save, a missed IRQ, BLT
+            // and any engine that no longer owns this descriptor.
+            if sleeps == sleep_limit {
+                if final_poll {
+                    break (StallReason::Timeout, pointer);
+                }
+                if sleep_limit < RENDER_SLEEP_POLLS && !completed
+                    && matches!(event, PollStart::Submission) && self.rendering(regs)
+                {
+                    sleep_limit += COMPLETION_SLEEP_POLLS;
+                } else {
+                    // The CSB can advance between the poll above and the
+                    // active descriptor check. Read it once more before reset.
+                    final_poll = true;
+                    continue;
+                }
             }
             if nanami_client::timer::timer_service_sleep_milliseconds(self.timer, 1).is_err() {
                 break (StallReason::TimerFailed, pointer);

@@ -241,6 +241,87 @@ for (const sample of [undefined, {presentedFrames:10, presentationTime:1},
                         "const VIDEO = " + json.dumps(youtube.VIDEO) + ";\n" + scripts + scenario],
                        check=True, timeout=10)
 
+    def test_summary_uses_all_wall_time_and_separate_output_windows(self):
+        a = dict(total=1800, dropped=0, seconds=30,
+                 display=dict(windowMs=30100, kmsCommits=1740, latched=1680))
+        b = dict(total=1800, dropped=300, seconds=36,
+                 display=dict(windowMs=36100, kmsCommits=1500, latched=1320))
+        with mock.patch("builtins.print") as output:
+            youtube.summarize([a, b], launch=3, min_fps=50, min_latched_fps=45)
+            report = json.loads(output.call_args.args[0])
+            self.assertEqual(report["launch"], 3)
+            self.assertEqual(report["summary"], dict(
+                replays=2, total=3600, dropped=300, seconds=66, nonDroppedFps=50,
+                display=dict(windowMs=66200, kmsCommitsPerSecond=48.94, latchedPerSecond=45.32)))
+            # Check the unrounded rates. Neither KMS nor the display refresh
+            # rate can substitute for confirmed physical latches.
+            for limit, latch, message in [(50.001, 45, "nonDroppedFps"), (50, 46, "latchedPerSecond")]:
+                with self.assertRaisesRegex(RuntimeError, message):
+                    youtube.summarize([a, b], 3, limit, latch)
+            del b["display"]["latched"]
+            with self.assertRaisesRegex(RuntimeError, "unavailable"):
+                youtube.summarize([a, b], 3, 50, 1)
+            del a["display"]
+            youtube.summarize([a, b], 3, 50, None)
+            self.assertNotIn("display", json.loads(output.call_args.args[0])["summary"])
+
+    def test_video_requires_stable_hardware_when_checking_a_target(self):
+        good = dict(gpuPids=[2], compositor="enabled", vulkan="enabled_on",
+                    renderer="ANGLE (Intel, Vulkan (Virtio-GPU Venus))")
+        youtube.check_gpu(good, good)
+        for change in [dict(gpuPids=[]), dict(gpuPids=[5]), dict(vulkan="disabled_off"),
+                       dict(renderer="ANGLE (Vulkan, SwiftShader Device)"), dict(renderer=None),
+                       dict(compositor="disabled_software"), dict(renderer="llvmpipe")]:
+            bad = dict(good, **change)
+            for pair in [(good, bad), (bad, good)]:
+                with self.subTest(change=change), self.assertRaises(RuntimeError):
+                    youtube.check_gpu(*pair)
+
+    def test_local_document_uses_only_the_resolved_video_uri(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            video = Path(folder) / """test "#?<'&.webm"""
+            video.touch()
+            page = youtube.local_document(folder, video)
+            self.assertEqual(page.parent, Path(folder))
+            self.assertEqual(page.read_text().count("<video"), 1)
+            self.assertIn('src="' + video.resolve().as_uri() + '"', page.read_text())
+            self.assertNotIn("https:", page.read_text())
+            with self.assertRaisesRegex(RuntimeError, "video"):
+                youtube.local_document(folder, Path(folder))
+
+    @unittest.skipUnless(shutil.which("node"), "use Node to exercise the local player")
+    def test_local_video_waits_for_real_fullscreen_and_warmup(self):
+        scripts = "const prepare = () => {\n" + youtube.LOCAL_PLAYER + youtube.LOCAL_PREPARE + "}\n"
+        scenario = """
+const assert = require('node:assert/strict');
+let requests = 0, starts = 0;
+const video = {src:'file:///clip.webm', currentSrc:'file:///clip.webm', paused:true,
+    readyState:3, videoWidth:1920, videoHeight:1080, clientWidth:1920, clientHeight:1080,
+    playbackRate:1, ended:false, duration:30,
+    requestFullscreen() { requests++; return Promise.resolve(); },
+    play() { starts++; this.paused=false; return Promise.resolve(); }};
+const document = {querySelector:() => video, fullscreenElement:null, hidden:false};
+(async () => {
+    assert.match(await prepare(), /fullscreen/);
+    assert.equal(requests, 1);
+    assert.equal(starts, 0);
+    document.fullscreenElement = video;
+    assert.equal(await prepare(), 'warmup');
+    assert.equal(starts, 1);
+    assert.equal(await prepare(), 'warmup');
+    video.ended = true;
+    assert.equal(await prepare(), 'ready');
+    document.hidden = true;
+    assert.notEqual(await prepare(), 'ready');
+    document.hidden = false;
+    video.videoWidth = 1280;
+    assert.notEqual(await prepare(), 'ready');
+})();
+"""
+        subprocess.run(["node", "--unhandled-rejections=strict", "-e",
+                        scripts + scenario], check=True)
+
     def test_clocksource_is_optional_on_older_images(self):
         with mock.patch("builtins.open", mock.mock_open(read_data=b"hpet\n")):
             self.assertEqual(youtube.clocksource(), "hpet")
@@ -352,7 +433,8 @@ for (const sample of [undefined, {presentedFrames:10, presentationTime:1},
                 {"targetInfos": [{"type": "page", "url": "about:blank", "targetId": "page"}]},
                 {"sessionId": "tab"}, {}, {},
             ]
-            browser.gpu.return_value = dict(gpuPids=[191], compositor="enabled", vulkan="enabled_on")
+            browser.gpu.return_value = dict(gpuPids=[191], compositor="enabled", vulkan="enabled_on",
+                                            renderer="ANGLE (Vulkan, Venus)")
             browser.evaluate.side_effect = ["", "Nanami-WebGL-Passed", "Pixels OK"]
             youtube.run_browser("profile", 3, 0)
             self.assertEqual(browser.call.call_args_list[-1], mock.call(
@@ -362,7 +444,8 @@ for (const sample of [undefined, {presentedFrames:10, presentationTime:1},
             self.assertEqual(browser.evaluate.call_count, 3)
 
     def test_webgl_failure_reports_gpu_loss_and_fallback(self):
-        before = dict(gpuPids=[191], compositor="enabled", vulkan="enabled_on")
+        before = dict(gpuPids=[191], compositor="enabled", vulkan="enabled_on",
+                      renderer="ANGLE (Vulkan, Venus)")
         for title, changes, message in [
                 ("Passed", {"gpuPids": [192]}, "GPU process"),
                 ("Passed", {"gpuPids": []}, "GPU process"),
@@ -376,6 +459,34 @@ for (const sample of [undefined, {presentedFrames:10, presentationTime:1},
             with self.subTest(message=message), mock.patch.object(youtube.time, "sleep"), \
                  mock.patch("builtins.print"), self.assertRaisesRegex(RuntimeError, message):
                 youtube.check_webgl(browser, 1, before)
+
+    def test_local_replay_uses_the_same_counters_and_fails_a_missed_target(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as profile, mock.patch.object(youtube, "chromium") as launched, \
+                mock.patch.object(youtube.time, "sleep"), mock.patch.object(youtube, "display_card"), \
+                mock.patch.object(youtube, "display_sample", return_value=None), \
+                mock.patch("builtins.print") as output:
+            video = Path(profile) / "clip.webm"
+            video.touch()
+            browser = launched.return_value.__enter__.return_value
+            browser.call.side_effect = [
+                {"product": "Chromium"},
+                {"targetInfos": [{"type": "page", "url": "about:blank", "targetId": "page"}]},
+                {"sessionId": "tab"}, {}, {}, {},
+            ]
+            browser.players = {}
+            browser.gpu.return_value = dict(gpuPids=[191], compositor="enabled", vulkan="enabled_on",
+                                            renderer="ANGLE (Vulkan, Venus)")
+            browser.evaluate.side_effect = [
+                "ready", dict(error=None, duration=30, total=1800, dropped=300,
+                              seconds=30.0001, callbacks=1010)]
+            with self.assertRaisesRegex(RuntimeError, "nonDroppedFps"):
+                youtube.run_browser(profile, 2, 1, local_video=video, min_fps=50)
+            self.assertEqual(browser.call.call_args_list[-1], mock.call(
+                "Page.navigate", {"url": (Path(profile) / "replay.html").as_uri()}, timeout=60))
+            self.assertEqual(browser.evaluate.call_args_list, [
+                mock.call(youtube.LOCAL_PREPARE), mock.call(youtube.REPLAY, timeout=120)])
+            self.assertEqual(json.loads(output.call_args.args[0])["summary"]["nonDroppedFps"], 50)
 
     def test_only_expected_session_media_properties_appear(self):
         browser = youtube.Browser(12, 13)

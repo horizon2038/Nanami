@@ -373,14 +373,32 @@ Chromium の起動を切り分けるには、通信なしで次の検査を実�
 nanami-youtube-check --webgl-only --launches 3
 ```
 
-動画再生の測定は次のコマンドで行う。
+動画の平均 50 fps と、表示面が毎秒平均 50 回切り替わることを検査する。
 
 ```sh
-nanami-youtube-check --replays 3
+nanami-youtube-check --replays 3 --min-fps 50 --min-latched-fps 50
 ```
 
 通信できる環境で、同意画面が出たら操作する。Chromium が番号付きの動画を
 一度再生してから、全画面・等速で 3 回測定する。測定中はウィンドウを覆わない。
+
+`summary` は起動ごとに 3 回分のフレーム数と再生時間をそれぞれ合計して
+平均を求める。`--min-fps` は `nonDroppedFps`、`--min-latched-fps` は
+`display.latchedPerSecond` の丸める前の値で判定する。後者は画面全体の
+切り替え回数で、1 回でも物理カウンターが取得できないと検査に失敗する。
+どちらの指定でも、GPU プロセスの再起動、Vulkan や GPU 合成の無効化、
+既知のソフトウェアレンダラーへの切り替えを検出すると失敗する。
+
+通信の影響を切り分けるには、1920×1080、60 fps、30 秒、1800 フレームの
+ローカル動画も同じ方法で測定できる。以下はテスト用の無音の VP9 動画を作り、
+物理カウンターがない環境でもブラウザ側の平均を確認する例。
+
+```sh
+ffmpeg -f lavfi -i testsrc2=size=1920x1080:rate=60:duration=30 \
+  -f lavfi -i anullsrc=r=48000:cl=stereo:d=30 \
+  -c:v libvpx-vp9 -b:v 6M -deadline realtime -cpu-used 7 -c:a libopus /tmp/clip.webm
+nanami-youtube-check --local-video /tmp/clip.webm --replays 3 --min-fps 50
+```
 
 Xorg の DRI3 経路を比較する場合は、同じ端末で次の 2 コマンドも実行する。
 最初の検査は全画面の切り替えと通常描画への復帰を繰り返す。次の検査は

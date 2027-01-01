@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -IS
-"""Check Chromium with local WebGL tests or a visible 1080p60 YouTube replay."""
+"""Check Chromium with WebGL or a visible 1080p60 YouTube or local replay."""
 import argparse
 import array
 import contextlib
@@ -7,6 +7,7 @@ import errno
 import fcntl
 import json
 import os
+from pathlib import Path
 import select
 import signal
 import sys
@@ -94,6 +95,7 @@ class Browser:
         self.seq = 0
         self.session = None
         self.players = {}
+        self.player = PLAYER
 
     def call(self, method, params=None, timeout=30):
         self.seq += 1
@@ -136,7 +138,7 @@ class Browser:
 
     def evaluate(self, script, timeout=15):
         reply = self.call("Runtime.evaluate", {
-            "expression": "(()=>{" + PLAYER + script + "})()",
+            "expression": "(()=>{" + self.player + script + "})()",
             "userGesture": True, "awaitPromise": True, "returnByValue": True,
         }, timeout=timeout)
         if "exceptionDetails" in reply:
@@ -157,17 +159,37 @@ class Browser:
         return sample
 
 
-PLAYER = """
-const p = document.getElementById('movie_player');
-const v = p?.querySelector('video.html5-main-video');
-const clip = () => p?.getVideoData?.()?.video_id === '%s' && !p.classList.contains('ad-showing');
+VIDEO_STATE = """
 const hd = () => v.videoWidth === 1920 && v.videoHeight === 1080;
 const full = () => document.fullscreenElement && !document.hidden &&
     v.clientWidth === 1920 && v.clientHeight === 1080;
 const layout = () => v ? `video=${v.videoWidth}x${v.videoHeight} ` +
     `box=${v.clientWidth}x${v.clientHeight} fullscreen=${!!document.fullscreenElement} ` +
     `hidden=${document.hidden} rate=${v.playbackRate}` : 'no video';
-""" % VIDEO
+"""
+
+PLAYER = """
+const p = document.getElementById('movie_player');
+const v = p?.querySelector('video.html5-main-video');
+const clip = () => p?.getVideoData?.()?.video_id === '%s' && !p.classList.contains('ad-showing');
+""" % VIDEO + VIDEO_STATE
+
+LOCAL_PLAYER = """
+const v = document.querySelector('video');
+const p = {playVideo: () => v.play()};
+const clip = () => !!v && v.src === v.currentSrc;
+""" + VIDEO_STATE
+
+LOCAL_PREPARE = """
+if (v?.error) return 'video error ' + v.error.code;
+if (!clip() || !v.readyState) return 'loading';
+if (!hd()) return 'expected 1080p, ' + layout();
+if (!document.fullscreenElement) return v.requestFullscreen().then(() => 'fullscreen');
+if (!full()) return 'waiting for fullscreen ' + layout();
+if (v.ended) return 'ready';
+if (v.paused) return v.play().then(() => 'warmup');
+return 'warmup';
+"""
 
 # Operate the ordinary player controls. Leave ads, consent and login to the user.
 PREPARE = """
@@ -313,7 +335,7 @@ return new Promise(resolve => {
         }, {signal:listeners.signal});
     }
     v.requestVideoFrameCallback(frame);
-    p.playVideo();
+    p.playVideo()?.catch?.(() => finish('playback failed'));
 });
 """
 
@@ -375,7 +397,7 @@ def display_counts(start, end):
     t1, kms1, pipe1, flips1, *render1 = end
     if t1 <= t0 or kms1 < kms0:
         return None
-    result = dict(windowMs=round((t1 - t0) / 1e6, 1), kmsCommits=kms1 - kms0)
+    result = dict(windowMs=(t1 - t0) / 1e6, kmsCommits=kms1 - kms0)
     if render0 and render1:
         delta = render1[0] - render0[0]
         if 0 <= delta <= result["kmsCommits"]:
@@ -389,6 +411,60 @@ def display_counts(start, end):
         if 0 < refreshes < 2**31 and adjacent <= latches <= refreshes + 1:
             result.update(pipeRefreshes=refreshes, latched=latches, consecutive=adjacent)
     return result
+
+
+def check_gpu(before, after):
+    if not before["gpuPids"] or before["gpuPids"] != after["gpuPids"]:
+        raise RuntimeError("Chromium GPU process missing or restarted")
+    for sample in (before, after):
+        for feature in ("compositor", "vulkan"):
+            if not (sample[feature] or "").startswith("enabled"):
+                raise RuntimeError(f"Chromium {feature} disabled")
+        renderer = (sample["renderer"] or "").lower()
+        if not renderer or any(s in renderer for s in ("swiftshader", "llvmpipe", "lavapipe", "softpipe")):
+            raise RuntimeError("no hardware renderer reported by Chromium")
+
+
+def summarize(reports, launch, min_fps=None, min_latched_fps=None):
+    # Sum durations before dividing. A long stall must carry its full
+    # weight, even if the following replays are smooth.
+    seconds = sum(r["seconds"] for r in reports)
+    total = sum(r["total"] for r in reports)
+    dropped = sum(r["dropped"] for r in reports)
+    fps = (total - dropped) / seconds
+    result = dict(replays=len(reports), total=total, dropped=dropped,
+                  seconds=round(seconds, 3), nonDroppedFps=round(fps, 2))
+    latched = None
+    displays = [r.get("display") for r in reports]
+    if all(d and d["windowMs"] > 0 for d in displays):
+        window = sum(d["windowMs"] for d in displays)
+        display = dict(windowMs=round(window, 1))
+        for key in ("kmsCommits", "renderBufferCommits", "latched"):
+            if all(key in d for d in displays):
+                rate = sum(d[key] for d in displays) * 1000 / window
+                display[key + "PerSecond"] = round(rate, 2)
+                if key == "latched":
+                    latched = rate
+        result["display"] = display
+    print(json.dumps(dict(launch=launch, summary=result)), flush=True)
+    if min_fps is not None and fps < min_fps:
+        raise RuntimeError(f"nonDroppedFps below {min_fps:g}")
+    if min_latched_fps is not None:
+        if latched is None:
+            raise RuntimeError("physical latch count unavailable for one or more replays")
+        if latched < min_latched_fps:
+            raise RuntimeError(f"latchedPerSecond below {min_latched_fps:g}")
+
+
+def local_document(profile, video):
+    if not video.is_file():
+        raise RuntimeError("expected a local video file")
+    page = Path(profile).resolve() / "replay.html"
+    page.write_text(
+        '<!doctype html><style>body{background:black;margin:0;cursor:none}'
+        'video{display:block;width:100vw;height:100vh}</style>'
+        f'<video preload="auto" src="{video.resolve().as_uri()}"></video>')
+    return page
 
 
 def check_webgl(browser, launch, before):
@@ -406,16 +482,12 @@ def check_webgl(browser, launch, before):
     details = browser.evaluate("return document.body.innerText.slice(0, 1200);")
     print(json.dumps(dict(launch=launch, webgl=title, details=details)), flush=True)
     after = browser.gpu(launch, "after")
-    if not before["gpuPids"] or before["gpuPids"] != after["gpuPids"]:
-        raise RuntimeError("Chromium GPU process missing or restarted")
+    check_gpu(before, after)
     if title != "Nanami-WebGL-Passed":
         raise RuntimeError("WebGL pixel checks failed")
-    for feature in ("compositor", "vulkan"):
-        if not (after[feature] or "").startswith("enabled"):
-            raise RuntimeError(f"Chromium {feature} disabled")
 
 
-def run_browser(profile, launch, replays):
+def run_browser(profile, launch, replays, *, local_video=None, min_fps=None, min_latched_fps=None):
     start = time.monotonic()
     with chromium(profile, launch) as browser:
         product = browser.call("Browser.getVersion", timeout=60)["product"]
@@ -433,12 +505,23 @@ def run_browser(profile, launch, replays):
         if not replays:
             return check_webgl(browser, launch, before)
         browser.call("Media.enable")
-        browser.call("Page.navigate", {"url": "https://www.youtube.com/watch?v=" + VIDEO}, timeout=60)
+        if local_video is None:
+            url, prepare = "https://www.youtube.com/watch?v=" + VIDEO, PREPARE
+        else:
+            browser.player = LOCAL_PLAYER
+            url, prepare = local_document(profile, local_video).as_uri(), LOCAL_PREPARE
+        opened = browser.call("Page.navigate", {"url": url}, timeout=60)
+        if opened.get("errorText"):
+            raise RuntimeError(f"cannot open video ({opened['errorText']})")
         deadline = time.monotonic() + 180
         last = None
         while time.monotonic() < deadline:
             time.sleep(1)
-            state = browser.evaluate(PREPARE)
+            state = browser.evaluate(prepare)
+            if not isinstance(state, str):
+                raise RuntimeError("missing player state")
+            if local_video is not None and state.startswith(("video error", "expected 1080p")):
+                raise RuntimeError(state)
             if state == "ready":
                 break
             if state == "unexpected end":
@@ -448,6 +531,7 @@ def run_browser(profile, launch, replays):
                 last = state
         else:
             raise RuntimeError(f"no full HD replay available ({last})")
+        reports = []
         for i in range(replays):
             with display_card() as card:
                 start_sample = display_sample(card)
@@ -457,21 +541,25 @@ def run_browser(profile, launch, replays):
             if counts is not None:
                 report["display"] = counts
             del report["error"]
-            report["seconds"] = round(report["seconds"], 3)
-            report["launch"] = launch
-            report["replay"] = i + 1
-            print(json.dumps(report), flush=True)
+            reports.append(report)
+            row = dict(report, seconds=round(report["seconds"], 3), launch=launch, replay=i + 1)
+            if counts is not None:
+                row["display"] = dict(counts, windowMs=round(counts["windowMs"], 1))
+            print(json.dumps(row), flush=True)
         print(json.dumps(dict(players=list(browser.players.values()), launch=launch)), flush=True)
-        browser.gpu(launch, "after")
+        after = browser.gpu(launch, "after")
+        if min_fps is not None or min_latched_fps is not None:
+            check_gpu(before, after)
+        summarize(reports, launch, min_fps, min_latched_fps)
 
 
-def run(replays, launches=1):
+def run(replays, launches=1, **options):
     # Share only this invocation's disposable profile. Wait for the previous
     # process to exit before Chromium can forward a command to another window.
     with tempfile.TemporaryDirectory(prefix="nanami-youtube-") as profile:
         for launch in range(1, launches + 1):
             try:
-                run_browser(profile, launch, replays)
+                run_browser(profile, launch, replays, **options)
             except (OSError, RuntimeError) as error:
                 raise RuntimeError(f"launch {launch} of {launches} failed ({error})") from error
 
@@ -484,12 +572,25 @@ if __name__ == "__main__":
                       help="check local WebGL 1 and 2 pixels and GPU process stability offline")
     parser.add_argument("--launches", type=int, default=1,
                         help="run Chromium repeatedly with the same temporary profile")
+    parser.add_argument("--local-video", type=Path, metavar="PATH",
+                        help="use a local 30-second 1800-frame 1080p60 video instead of YouTube")
+    parser.add_argument("--min-fps", type=float,
+                        help="require GPU compositing, Vulkan and this average non-dropped rate per launch")
+    parser.add_argument("--min-latched-fps", type=float,
+                        help="require GPU rendering and this physical display latch rate per launch")
     args = parser.parse_args()
+    if not args.replays and any(x is not None for x in (
+            args.local_video, args.min_fps, args.min_latched_fps)):
+        parser.error("--webgl-only cannot be combined with video options")
+    for rate in (args.min_fps, args.min_latched_fps):
+        if rate is not None and not 0 < rate <= 60:
+            parser.error("minimum rates must be greater than 0 and at most 60")
     if args.launches < 1:
         parser.error("--launches must be positive")
     if os.getuid() == 0:
         parser.error("use the ordinary desktop account")
     try:
-        run(args.replays, args.launches)
+        run(args.replays, args.launches, local_video=args.local_video,
+            min_fps=args.min_fps, min_latched_fps=args.min_latched_fps)
     except (OSError, RuntimeError) as failure:
         sys.exit(str(failure))

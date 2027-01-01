@@ -213,7 +213,7 @@ def configuration(desktop=False, graphics=False, private_icd=False, user=False):
         "process": {
             "terminal": False, "user": {"uid": uid, "gid": uid},
             "args": ["/bin/sh", "/init", "--desktop" if desktop else "--console"],
-            "env": ["PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/nanami:/opt/nanami/bin",
+            "env": ["PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/nanami:/opt/nanami/bin:/usr/local/games:/usr/games",
                     f"HOME={home}", f"USER={account}", f"LOGNAME={account}", "TERM=nanami-256color", "LANG=C.UTF-8"],
             "cwd": "/",
         },
@@ -653,6 +653,8 @@ def assemble(archive, output, shared_linux=None, graphics=False, venus_build=Non
             if not entry.is_file():
                 continue
             relative = entry.relative_to(HERE / "profile")
+            if relative.as_posix() == "etc/xdg/alsoft.conf" and relative.as_posix() in entries:
+                continue
             if relative.as_posix() == XFDESKTOP_PROFILE and not needs_wallpaper_default(entries):
                 continue
             if relative.as_posix() == ZINK_GLX_PROFILE:

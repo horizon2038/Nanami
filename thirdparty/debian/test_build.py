@@ -175,6 +175,24 @@ class DebianBuild(unittest.TestCase):
                 self.assertEqual(image.extractfile(webgl).read(),
                                  (build.REPO / "tests/alter-linux/browser-webgl.html").read_bytes())
 
+    def test_openal_defaults_match_native_pcm_and_preserve_local_settings(self):
+        name = "etc/xdg/alsoft.conf"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "base.tar"
+            for i, custom in enumerate((None, b"[ALSA Default]\nperiods = 6\n")):
+                archive(base, [] if custom is None else [(name, custom, None)])
+                result = build.assemble(base, root / str(i))
+                with tarfile.open(result / "overlay.tar") as image:
+                    path = "debian/rootfs/" + name
+                    if custom is None:
+                        text = image.extractfile(path).read().decode()
+                        self.assertIn("[ALSA Default]", text)
+                        self.assertIn("periods = 5", text)
+                        self.assertIn("sample-type = int16", text)
+                    else:
+                        self.assertEqual(image.extractfile(path).read(), custom)
+
     def test_user_profiles_get_private_directories_and_no_host_ownership(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -197,6 +215,10 @@ class DebianBuild(unittest.TestCase):
                     self.assertNotIn("--no-sandbox", str(config))
                     admin = json.loads(image.extractfile(name + "/config.json").read())
                     self.assertEqual(admin, build.configuration(desktop))
+                    for guest in (admin["process"], process):
+                        path = next(s for s in guest["env"] if s.startswith("PATH="))
+                        self.assertIn("/usr/games", path.split(":"))
+                        self.assertIn(f"export {path}\n", read("init").decode())
                 self.assertIn(b"nanami:!:1000:1000:Nanami:/home/nanami:/bin/bash\n", read("etc/passwd"))
                 self.assertIn(b"nanami:!:1000:\n", read("etc/group"))
                 self.assertRegex(read("etc/machine-id"), b"^[0-9a-f]{32}\\n$")

@@ -1,7 +1,7 @@
 #!/bin/sh
 # A userspace session, not Linux PID 1: systemd/udev do not own Nanami's devices.
 set -eu
-export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/nanami:/opt/nanami/bin
+export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/nanami:/opt/nanami/bin:/usr/local/games:/usr/games
 export LANG=C.UTF-8
 if [ "${2:-}" = "--user" ]; then
     # The OCI process already has this identity when the shell starts.

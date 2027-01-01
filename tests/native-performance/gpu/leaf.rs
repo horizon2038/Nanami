@@ -572,6 +572,46 @@ fn mixed_edits_match_an_independent_page_map_across_leaf_boundaries() {
 }
 
 #[test]
+fn sparse_edits_check_the_whole_span_after_inserting_and_recycling_leaves() {
+    let hw = reset();
+    let mut vm = PageTables::for_render(8, Gen9(CoffeeLake)).unwrap();
+    let (physical, local) = request_dma(3 * REGION).unwrap();
+    let far = (1 << 39) + BASE;
+    let end = BASE + 2 * REGION;
+    {
+        let mut edit = vm.edit();
+        edit.map(far, physical, PAGE).unwrap();
+        edit.map(end, physical + PAGE, PAGE).unwrap();
+        edit.map(BASE, physical + 2 * PAGE, PAGE).unwrap();
+        // The middle leaf doesn't exist. An overlap in the last leaf
+        // must still reject the entire request before mapping its prefix.
+        assert!(edit.map(BASE + PAGE, physical, 2 * REGION).is_err());
+        edit.map(BASE + PAGE, physical, PAGE).unwrap();
+        edit.unmap(BASE, 2 * REGION);
+        edit.map(far + REGION, physical + 3 * PAGE, PAGE).unwrap();
+        // Populating the far leaf can recycle BASE and shift both
+        // remaining indices. Now insert both missing leaves below them.
+        edit.map(BASE, physical, 2 * REGION).unwrap();
+        assert!(edit.map(far, physical, PAGE).is_err());
+        assert!(edit.map(end, physical, PAGE).is_err());
+    }
+    check(&hw, &vm, BASE, 2 * PAGES, Some(local));
+    check(&hw, &vm, end, 1, Some(local + PAGE));
+    check(&hw, &vm, far, 1, Some(local));
+    check(&hw, &vm, far + REGION, 1, Some(local + 3 * PAGE));
+    {
+        let mut edit = vm.edit();
+        edit.unmap(far + REGION, PAGE);
+        edit.unmap(BASE + REGION, 2 * REGION);
+        edit.unmap(far, PAGE);
+        edit.unmap(0, BASE + REGION);
+    }
+    assert!(vm.vacant());
+    check(&hw, &vm, BASE, 2 * PAGES + 1, None);
+    check(&hw, &vm, far, PAGES + 1, None);
+}
+
+#[test]
 fn neighboring_render_links_flush_each_parent_line_once_per_edit() {
     // Three entries before the 1 GiB boundary and eight after it.
     // Exercise the ascending bind and reverse retirement orders used

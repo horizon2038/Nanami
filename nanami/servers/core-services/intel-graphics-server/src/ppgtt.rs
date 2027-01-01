@@ -196,13 +196,27 @@ impl Level {
         Ok(&mut self.bound[index])
     }
 
-    fn within(&mut self, start: Word, end: Word) -> &mut [Table] {
+    fn within(&mut self, start: Word, end: Word, holes: &mut usize) -> &mut [Table] {
         let low = start / LEAF_SIZE;
         let high = (end - 1) / LEAF_SIZE;
-        let first = self.bound.partition_point(|t| t.region < low);
+        // Adjacent populated regions share the same number of holes
+        // below them, in both bind and retirement order. Revalidate the
+        // estimate on every lookup, including after insertion or recycling.
+        let guess = low.saturating_sub(*holes);
+        let first = if self.bound.get(guess).is_some_and(|t| t.region == low) {
+            guess
+        } else {
+            let index = self.bound.partition_point(|t| t.region < low);
+            *holes = low - index;
+            index
+        };
         let tail = &mut self.bound[first..];
-        let count = if low == high {
-            usize::from(tail.first().is_some_and(|t| t.region == low))
+        // Only a complete interval of unique sorted regions can reach
+        // the last requested region at this exact index.
+        let count = if tail.get(high - low).is_some_and(|t| t.region == high) {
+            high - low + 1
+        } else if low == high {
+            0
         } else {
             tail.partition_point(|t| t.region <= high)
         };
@@ -416,6 +430,7 @@ impl PageTables {
             tables: self,
             dirty: false,
             changes: leaf::Changes::default(),
+            holes: 0,
         }
     }
 }
@@ -428,6 +443,8 @@ pub struct Edit<'a> {
     tables: &'a mut PageTables,
     dirty: bool,
     changes: leaf::Changes,
+    // Estimated count of absent regions below the next leaf.
+    holes: usize,
 }
 
 impl Drop for Edit<'_> {
@@ -460,8 +477,13 @@ impl Edit<'_> {
         // Validate the whole range before consuming DMA memory. A failure
         // during allocation can leave reusable empty branches, never a
         // partially bound object.
-        let bound = self.tables.leaves.within(gpu, end);
+        let bound = self.tables.leaves.within(gpu, end, &mut self.holes);
         for leaf in bound.iter() {
+            // Detached render leaves have no live translations.
+            if matches!(leaf.image, leaf::Image::Detached(..)) {
+                debug_assert!(leaf.slots.iter().all(|&s| s == 0));
+                continue;
+            }
             let (base, count, _) = leaf.span(gpu, end);
             if leaf
                 .masks(base, count)
@@ -481,7 +503,7 @@ impl Edit<'_> {
             // Population may recycle a directory page.
             self.changes.flush_link();
             self.tables.populate(gpu, end, first, last)?;
-            self.tables.leaves.within(gpu, end)
+            self.tables.leaves.within(gpu, end, &mut self.holes)
         };
 
         // A single writeback per consecutive span, including unaligned
@@ -505,7 +527,7 @@ impl Edit<'_> {
         let Some(end) = PageTables::end(gpu, bytes) else {
             return;
         };
-        for leaf in self.tables.leaves.within(gpu, end) {
+        for leaf in self.tables.leaves.within(gpu, end, &mut self.holes) {
             let (base, count, _) = leaf.span(gpu, end);
             leaf.remove(base, count, &mut self.changes);
             self.dirty = true;

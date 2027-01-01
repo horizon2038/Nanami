@@ -17,6 +17,9 @@ pub fn handle_request(request: ServiceRequest, compositor: &mut Compositor) -> (
         nanami_client::gfx::honoka::HONOKA_REQUEST_IMAGE_SESSION
         | nanami_client::gfx::honoka::HONOKA_REQUEST_ATTACH_IMAGE
         | nanami_client::gfx::honoka::HONOKA_REQUEST_ATTACH_IMAGE_STREAM
+        | nanami_client::gfx::honoka::HONOKA_REQUEST_OPEN_SCANOUT_STREAM
+        | nanami_client::gfx::honoka::HONOKA_REQUEST_MAP_SCANOUT_IMAGE
+        | nanami_client::gfx::honoka::HONOKA_REQUEST_SCANOUT_SNAPSHOT
         | nanami_client::gfx::honoka::HONOKA_REQUEST_IMAGE_DAMAGE_PAGE
         | nanami_client::gfx::honoka::HONOKA_REQUEST_ABORT_IMAGES
         | nanami_client::gfx::honoka::HONOKA_REQUEST_COMMIT_IMAGE_LIST

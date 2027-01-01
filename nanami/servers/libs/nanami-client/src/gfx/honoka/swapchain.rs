@@ -217,17 +217,7 @@ impl<'a> ImageSwapchain<'a> {
             let Some(dst) = exchange.damage(back, i + 1) else {
                 continue;
             };
-            if rects.len() > dst.rects.len() {
-                return Err(RequestError::InvalidArgument);
-            }
-            for (word, r) in dst.rects.iter().zip(rects.iter()) {
-                word.store(
-                    r.packed(self.target.layout)
-                        .ok_or(RequestError::InvalidArgument)?,
-                    Ordering::Relaxed,
-                );
-            }
-            dst.count.store(rects.len(), Ordering::Relaxed);
+            store_damage(dst, rects, self.target.layout)?;
         }
         self.uncertain = true;
         let (next, wake) = exchange.publish(back).ok_or(RequestError::Protocol)?;

@@ -18,8 +18,8 @@ pub(crate) struct Surfaces {
 }
 
 struct Surface {
-    stream: honoka::ImageSwapchain<'static>,
-    stale: [repair::Damage; honoka::mailbox::SLOTS],
+    stream: honoka::ImageStream,
+    stale: [repair::Damage; honoka::scanout::SLOTS],
     missed_wake: bool,
     wakes: Word,
     repairs: Word,
@@ -90,7 +90,7 @@ pub(super) fn ensure(
     let surface = match images.windows.entry(id) {
         alloc::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
         alloc::collections::btree_map::Entry::Vacant(entry) => {
-            let stream = honoka::ImageSwapchain::open_stream(
+            let stream = honoka::ImageStream::open(
                 display,
                 session.honoka_port,
                 session.window_id,
@@ -109,19 +109,23 @@ pub(super) fn ensure(
         }
     };
     let index = surface.stream.writable_index().map_err(map_request_error)?;
-    let (back, front) = surface.stream.buffers().map_err(map_request_error)?;
+    let full = overwrite.clone().any(|r| r == [0, 0, session.width, session.height]);
+    if !full && surface.stream.needs_repair().map_err(map_request_error)? {
+        surface.stale[index].full(session.width, session.height);
+    }
+    let (back, front) = surface.stream.buffers(full).map_err(map_request_error)?;
     if let Some(front) = front {
         // A failed source read after a partial write must not leak a
         // half-rendered image into a subsequent sparse update.
         let bytes = unsafe {
-            surface.stale[index].repair(front.address(), back.address(), session.width, overwrite)
+            surface.stale[index].repair(front, back, session.width, overwrite)
         };
         if option_env!("NANAMI_KMS_PROFILE") == Some("1") {
             surface.repairs = surface.repairs.saturating_add(bytes);
         }
     }
     surface.stale[index].full(session.width, session.height);
-    Ok(back.address())
+    Ok(back)
 }
 
 pub(super) fn damage(

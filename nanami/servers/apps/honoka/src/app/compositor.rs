@@ -338,12 +338,16 @@ impl Compositor {
     pub fn poll_scanout(&mut self) {
         if let Err(error) = self.framebuffer.poll_scanout() {
             nanami_runtime::println!("[honoka] display latch failed: {}", error);
+        } else {
+            self.resume_scanout_stream();
         }
     }
 
     pub fn retire_scanout(&mut self) {
         if let Err(error) = self.framebuffer.retire_scanout() {
             nanami_runtime::println!("[honoka] display latch failed: {}", error);
+        } else {
+            self.resume_scanout_stream();
         }
     }
 
@@ -370,6 +374,16 @@ impl Compositor {
             return false;
         }
 
+        if self.present_scanout_stream() {
+            self.dirty_count = 0;
+            return false;
+        }
+        self.prepare_stream_composition();
+        if self.framebuffer.displaying_stream() {
+            // Both private desktop targets predate the external primary.
+            self.dirty_rects[0] = self.screen_rect();
+            self.dirty_count = 1;
+        }
         let mut count = self.dirty_count;
         self.dirty_count = 0;
 
@@ -515,7 +529,12 @@ impl Compositor {
         if self.clock_text != next {
             self.clock_text = next;
             self.clock_len = CLOCK_TEXT_BYTES;
-            self.mark_dirty(self.clock_rect());
+            // Retain the time for the next exposure. A hidden one-second
+            // tick must not retire a fullscreen primary just to redraw it.
+            let rect = self.clock_rect();
+            if self.opaque_cover(rect).is_none() {
+                self.mark_dirty(rect);
+            }
         }
     }
 
@@ -1365,21 +1384,25 @@ impl Compositor {
         }
 
         if matches!(self.cursor_plane, CursorPlane::Composited) && intersects(self.cursor_rect(), dirty) {
-            if let Some(image) = self.cursors.current() {
-                image.draw(&self.framebuffer, self.cursor_x, self.cursor_y, dirty);
-                return;
-            }
-            self.framebuffer.draw_cursor(
-                self.cursor_x,
-                self.cursor_y,
-                theme.cursor,
-                theme.cursor_shadow,
-                dirty,
+            self.paint_cursor(&self.framebuffer, dirty);
+        }
+    }
+
+    fn paint_cursor(&self, fb: &Framebuffer, dirty: Rect) {
+        if let Some(image) = self.cursors.current() {
+            image.draw(fb, self.cursor_x, self.cursor_y, dirty);
+        } else {
+            fb.draw_cursor(
+                self.cursor_x, self.cursor_y, self.theme.cursor, self.theme.cursor_shadow, dirty,
             );
         }
     }
 
     fn first_visible_window_for_dirty(&self, dirty: Rect) -> usize {
+        self.opaque_cover(dirty).unwrap_or(0)
+    }
+
+    fn opaque_cover(&self, dirty: Rect) -> Option<usize> {
         let mut i = MAX_WINDOWS;
         while i != 0 {
             i -= 1;
@@ -1389,10 +1412,10 @@ impl Compositor {
                 && window.opacity == nanami_client::gfx::honoka::HONOKA_WINDOW_OPACITY_OPAQUE
                 && contains_rect_fully(window.content_rect(), dirty)
             {
-                return i;
+                return Some(i);
             }
         }
-        0
+        None
     }
 
     fn mark_dirty(&mut self, rect: Rect) {

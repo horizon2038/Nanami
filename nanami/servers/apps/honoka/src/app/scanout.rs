@@ -1,6 +1,7 @@
 //! Keep the latched and queued planes immutable. A producer that outruns
 //! the display can compose one complete frame in a separate spare.
 use super::{gpu, Framebuffer, Rect};
+use alloc::rc::Rc;
 use core::sync::atomic::{fence, Ordering};
 use nanami_runtime::{RequestError, Word};
 
@@ -12,12 +13,32 @@ pub(super) struct Front {
     count: usize,
     queued: bool,
     pending: Option<gpu::display::QueuedScanout>,
+    // The two desktop render targets stay private even when a window
+    // replaces the primary. Keep these references through close/teardown.
+    displayed: Option<Rc<StreamPlane>>,
+    queued_stream: Option<Rc<StreamPlane>>,
     extra: Extra,
 }
 
 struct Plane {
     surface: gpu::Surface,
     image: gpu::display::Image,
+}
+
+pub(crate) struct StreamPlane(Option<Plane>);
+
+impl StreamPlane {
+    pub(crate) fn surface(&self) -> &gpu::Surface {
+        &self.0.as_ref().unwrap().surface
+    }
+}
+
+impl Drop for StreamPlane {
+    fn drop(&mut self) {
+        if let Some(plane) = self.0.take() {
+            plane.release();
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -71,6 +92,8 @@ impl Front {
             point: 0,
             queued: false,
             pending: None,
+            displayed: None,
+            queued_stream: None,
             extra: Extra::Cold,
             damage: [gpu::Rect::default(); gpu::display::MAX_DAMAGE],
             count: 0,
@@ -120,6 +143,50 @@ impl Front {
 }
 
 impl Framebuffer {
+    pub(crate) fn stream_plane(
+        &self, width: Word, height: Word,
+    ) -> Result<Rc<StreamPlane>, RequestError> {
+        let front = self.direct.as_ref().ok_or(RequestError::Unsupported)?;
+        let surface = &front.surface;
+        let layout = surface.layout;
+        if !self.healthy() || !front.queued || front.point == 0 || front.pending.is_some()
+            || (width, height) != (layout.width, layout.height) || layout.stride != width * 4
+        {
+            return Err(RequestError::Unsupported);
+        }
+        let plane = Plane::new(surface.port, layout, surface.accelerated)?;
+        Ok(Rc::new(StreamPlane(Some(plane))))
+    }
+
+    pub(crate) fn displaying_stream(&self) -> bool {
+        self.direct.as_ref().is_some_and(|front| front.displayed.is_some())
+    }
+
+    /// Take a reference before the first possibly posted command. A lost
+    /// reply must never allow the producer to reuse either display plane.
+    pub(crate) fn present_stream(&mut self, plane: &Rc<StreamPlane>) -> Result<bool, RequestError> {
+        if !self.healthy() || self.drawing_ahead() {
+            return Ok(false);
+        }
+        let front = self.direct.as_mut().ok_or(RequestError::Protocol)?;
+        if front.pending.is_some() || !front.queued {
+            return Ok(false);
+        }
+        if front.displayed.as_ref().is_some_and(|p| Rc::ptr_eq(p, plane)) {
+            return Ok(true);
+        }
+        front.queued_stream = Some(plane.clone());
+        fence(Ordering::Release);
+        // Repairs can cover more pixels than the damage relative to the
+        // last publication. Empty writes requests a full cache writeback.
+        match plane.0.as_ref().unwrap().image.queue_scanout(&[]) {
+            Ok(flip) if flip.delay_us() != 0 => front.pending = Some(flip),
+            Ok(flip) => self.poll_flip(flip)?,
+            Err(error) => self.finish_scanout(Err(error))?,
+        }
+        Ok(true)
+    }
+
     pub(crate) fn supports_queued_scanout(&self) -> bool {
         self.direct.as_ref().is_some_and(|front| {
             front.image.features & gpu::display::QUEUED_SCANOUT != 0
@@ -145,6 +212,7 @@ impl Framebuffer {
     pub(crate) fn can_render_ahead(&self, rects: &[Rect]) -> bool {
         self.direct.as_ref().is_some_and(|front| {
             front.pending.is_some()
+                && front.queued_stream.is_none() && front.displayed.is_none()
                 && matches!(front.extra, Extra::Cold | Extra::Allocated(_, Stage::Idle))
                 && self.full_repaint(rects)
                 && self.healthy()
@@ -357,6 +425,14 @@ impl Framebuffer {
             }
         };
         fence(Ordering::Acquire);
+        if let Some(plane) = front.queued_stream.take() {
+            front.displayed = Some(plane);
+            front.point = result.presented;
+            return Ok(());
+        }
+        // The first composited repaint after a stream covers the entire
+        // screen. Only its successful latch releases the external plane.
+        front.displayed = None;
         if let Extra::Allocated(plane, stage) = &mut front.extra {
             if *stage != Stage::Idle {
                 // Release the previous front to the spare slot. The
@@ -409,7 +485,7 @@ impl Framebuffer {
         use gpu::display::{mode, ATOMIC_COMMIT, MODESET};
         let image = self.image.as_ref().ok_or(RequestError::Unsupported)?;
         let port = self.gpu.as_ref().ok_or(RequestError::Unsupported)?.port;
-        if !self.writable() || self.scanout_delay_us().is_some() || refresh == 0
+        if !self.writable() || self.scanout_delay_us().is_some() || self.displaying_stream() || refresh == 0
             || image.features & (MODESET | ATOMIC_COMMIT) != (MODESET | ATOMIC_COMMIT)
             || self.direct.as_ref().is_none_or(|front| front.point == 0)
         {

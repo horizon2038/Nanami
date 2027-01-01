@@ -9,7 +9,8 @@ use nanami_client::{
         HONOKA_REQUEST_ABORT_IMAGES, HONOKA_REQUEST_ATTACH_IMAGE,
         HONOKA_REQUEST_ATTACH_IMAGE_STREAM, HONOKA_REQUEST_COMMIT_IMAGE,
         HONOKA_REQUEST_COMMIT_IMAGE_LIST, HONOKA_REQUEST_IMAGE_DAMAGE_PAGE,
-        HONOKA_REQUEST_IMAGE_SESSION,
+        HONOKA_REQUEST_IMAGE_SESSION, HONOKA_REQUEST_OPEN_SCANOUT_STREAM,
+        HONOKA_REQUEST_MAP_SCANOUT_IMAGE,
     },
     gpu::{
         self,
@@ -19,6 +20,9 @@ use nanami_client::{
 };
 use nanami_runtime::{RequestError, Word};
 
+#[path = "stream.rs"]
+mod stream;
+
 type Reply = Result<(Word, Word), RequestError>;
 const INVALID: RequestError = RequestError::InvalidArgument;
 
@@ -26,6 +30,7 @@ const INVALID: RequestError = RequestError::InvalidArgument;
 pub(super) struct Surfaces {
     session: Option<Session>,
     windows: BTreeMap<Word, Swapchain>,
+    stream: Option<stream::Stream>,
 }
 
 struct Slot {
@@ -58,6 +63,9 @@ struct Swapchain {
 
 impl Surfaces {
     pub(super) fn remove(&mut self, id: Word) {
+        if self.stream.as_ref().is_some_and(|s| s.id == id) {
+            self.stream = None;
+        }
         let Some(surface) = self.windows.remove(&id) else {
             return;
         };
@@ -193,6 +201,10 @@ impl Compositor {
     /// stream. The old front becomes writable exactly at the exchange.
     pub(super) fn acquire_stream(&mut self, index: usize) {
         let window = self.windows[index];
+        if self.images.stream.as_ref().is_some_and(|s| s.id == window.id) {
+            self.acquire_scanout(index);
+            return;
+        }
         let Some(s) = self.images.windows.get_mut(&window.id) else {
             return;
         };
@@ -230,7 +242,12 @@ impl Compositor {
             return;
         }
         let content = window.content_rect();
-        let list = channel.damage(new, old).unwrap();
+        self.stream_damage(content, layout, channel.damage(new, old).unwrap(), first);
+    }
+
+    fn stream_damage(
+        &mut self, content: Rect, layout: gpu::Layout, list: &mailbox::Damage, first: bool,
+    ) {
         let count = list.count.load(Ordering::Relaxed);
         if first || count == 0 || count > HONOKA_IMAGE_DAMAGE_LIMIT {
             self.mark_dirty(content);
@@ -261,7 +278,15 @@ impl Compositor {
             return Err(INVALID);
         }
         let content = window.content_rect();
+        if self.images.stream.as_ref().is_some_and(|s| s.id == id) {
+            return self.scanout_request(index, owner, code, [a, b, c]);
+        }
         match code {
+            HONOKA_REQUEST_OPEN_SCANOUT_STREAM if c == 0
+                && matches!(window.surface, Surface::Detached) && (a, b) == window.surface_extent() =>
+            {
+                self.open_scanout(index, owner, a, b)
+            }
             HONOKA_REQUEST_IMAGE_SESSION if c == 0 => {
                 if (a, b) != (0, 0) && (a, b) != window.surface_extent() {
                     return Err(INVALID);

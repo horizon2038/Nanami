@@ -7,6 +7,9 @@ use core::sync::atomic::{fence, AtomicUsize, Ordering};
 #[path = "swapchain.rs"]
 mod swapchain;
 pub use swapchain::ImageSwapchain;
+#[path = "scanout.rs"]
+mod streams;
+pub use streams::ImageStream;
 
 pub struct ImageTarget {
     port: Word,
@@ -21,6 +24,19 @@ pub struct ImageCommit {
     pub sequence: Word,
     /// Only this slot may be reused. The new front is still on display.
     pub released: Option<Word>,
+}
+
+fn store_damage(
+    dst: &mailbox::Damage, rects: &[gpu::Rect], layout: gpu::Layout,
+) -> Result<(), RequestError> {
+    if rects.len() > dst.rects.len() {
+        return Err(RequestError::InvalidArgument);
+    }
+    for (word, r) in dst.rects.iter().zip(rects) {
+        word.store(r.packed(layout).ok_or(RequestError::InvalidArgument)?, Ordering::Relaxed);
+    }
+    dst.count.store(rects.len(), Ordering::Relaxed);
+    Ok(())
 }
 
 fn request(

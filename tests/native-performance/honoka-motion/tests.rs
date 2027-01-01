@@ -1845,6 +1845,8 @@ fn damage_dedup_matches_original_queue_with_translucent_windows_and_scanout_mode
 
 #[path = "images.rs"]
 mod images;
+#[path = "stream.rs"]
+mod stream;
 
 #[test]
 fn missed_flip_keeps_the_planes_immutable_until_the_compositor_rechecks_the_latch() {

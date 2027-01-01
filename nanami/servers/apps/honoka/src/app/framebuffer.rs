@@ -10,6 +10,7 @@ mod cursor;
 pub(crate) use cursor::{CursorImage, CursorPlane};
 #[path = "scanout.rs"]
 mod scanout;
+pub(crate) use scanout::StreamPlane;
 #[path = "damage.rs"]
 mod damage;
 pub(crate) use damage::{compact_present_damage, intersect_rect, union_rect};

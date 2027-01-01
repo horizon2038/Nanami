@@ -80,6 +80,19 @@ pub const HONOKA_CURSOR_BYTES: Word = HONOKA_CURSOR_SIDE * HONOKA_CURSOR_SIDE * 
 #[path = "honoka_mailbox.rs"]
 pub mod mailbox;
 
+/// Owner-only, optional packed XRGB stream. Honoka allocates fresh scanout
+/// planes and retains the display lease. OPEN(window, width, height) returns
+/// the mapped control area and byte count. It includes one clean frame
+/// following the exchange page for software cursors. MAP(window, zero-based slot)
+/// returns that plane's mapping and length, once, in ascending slot order.
+pub const HONOKA_REQUEST_OPEN_SCANOUT_STREAM: Word = 0x701e;
+pub const HONOKA_REQUEST_MAP_SCANOUT_IMAGE: Word = 0x701f;
+/// Before a sparse repair reads a full frame with a software cursor,
+/// request a cursor-free copy of that (window, slot, sequence).
+pub const HONOKA_REQUEST_SCANOUT_SNAPSHOT: Word = 0x7020;
+#[path = "honoka_scanout.rs"]
+pub mod scanout;
+
 /// Accepted once from the compositor child spawned by this Honoka instance.
 pub const HONOKA_REQUEST_ATTACH_COMPOSITOR: Word = 0x7016;
 

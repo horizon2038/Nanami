@@ -48,6 +48,35 @@ fn intel_graphics_short_spawn_name_preserves_resolved_archive_policy() {
         ProcessPolicies::parse(include_str!("../../nanami/servers/boot-list"), 4).unwrap();
     assert_eq!(policies.for_image(entry.name).priority(None).unwrap(), 24);
     assert!(!policies.for_image(entry.name).platform_information);
+    let limit = |image| {
+        policies
+            .for_image(image)
+            .heap_limit(0x1000_0000, 0x7000_0000)
+            .unwrap()
+    };
+    assert_eq!(limit(entry.name), 0x9000_0000);
+    assert_eq!(limit("intel-graphics-server"), 0x7000_0000);
+    assert_eq!(limit("./bin/virtio-gpu-server"), 0x7000_0000);
+    assert_eq!(limit("./bin/alter-linux"), 0x7000_0000);
+}
+
+#[test]
+fn heap_span_is_relative_to_the_first_free_address_and_checked() {
+    let rules = ProcessPolicies::parse("@process ./bin/sample heap-mib=320", 1).unwrap();
+    let policy = rules.for_image("/bin/sample");
+    assert_eq!(
+        policy.heap_limit(0x1800_0000, 0x7000_0000).unwrap(),
+        0x2c00_0000
+    );
+    assert!(policy.heap_limit(usize::MAX - (320 << 20) + 1, 0).is_err());
+    assert_eq!(
+        ProcessPolicy::default()
+            .heap_limit(0x1800_0000, 0x7000_0000)
+            .unwrap(),
+        0x7000_0000
+    );
+    assert_eq!(policy.priority(None).unwrap(), 4);
+    assert!(!policy.platform_information && !policy.service_admin);
 }
 
 #[test]
@@ -373,6 +402,10 @@ fn malformed_duplicate_or_unenforceable_policy_is_rejected() {
         "@process ./image placement=32",
         "@process ./image placement=+1",
         "@process ./image placement=1 placement=2",
+        "@process ./image heap-mib=0",
+        "@process ./image heap-mib=2049",
+        "@process ./image heap-mib=-1",
+        "@process ./image heap-mib=1 heap-mib=2",
         "@process ./image affinity=999999999999999999999",
         "@process ./image platform=2",
         "@process ./image platform=1 platform=0",

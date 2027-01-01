@@ -1,6 +1,7 @@
 # Alpha embedded boot list.
 # Component format: <label> <priority> <initramfs-path>
-# Trusted images: @process <path> [priority=N] [affinity=N] [placement=N] [platform=0|1]
+# Trusted images: @process <path> [priority=N] [affinity=N] [placement=N]
+# Optional fields also include heap-mib=N, platform=0|1 and services=0|1.
 # Labels do not grant authority. Platform metadata access is explicitly assigned.
 # Preferred CPU for a priority class: @placement <priority> <cpu>.
 # Exact @process affinity wins; absent CPUs retain ordinary round-robin.
@@ -18,7 +19,9 @@
 @process ./bin/driver-manager priority=30 platform=1
 @process ./bin/pci-server priority=31 platform=1
 @process ./bin/fb-server priority=24
-@process ./bin/intel-graphics-server priority=24
+# Allow the renderer to use its frame slots for large texture sets.
+# Extending the virtual range does not allocate physical RAM.
+@process ./bin/intel-graphics-server priority=24 heap-mib=2048
 @process ./bin/virtio-gpu-server priority=24
 @process ./bin/ps2-server priority=28
 # Keep synchronous RX batches and TX calls local to network-service.

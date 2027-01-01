@@ -322,6 +322,7 @@ impl Alpha {
         // Keep these zero words inside the mapped stack even when argc == 0.
         let initial_stack_pointer = stack_top - 32;
         let heap_base = align_up(image_end.max(USER_ANONYMOUS_MAP_BASE), PAGE_SIZE);
+        let heap_limit = spawn_try!(policy.heap_limit(heap_base, USER_HEAP_LIMIT));
         let omit_image_holes = raw_fault_process && !auto_resume && preinstall_image_permissions
             && elf.initial_permissions_complete(PAGE_SIZE,
                 stack_base..stack_top);
@@ -557,7 +558,7 @@ impl Alpha {
             affinity,
             total_frames,
             heap_base,
-            USER_HEAP_LIMIT,
+            heap_limit,
         ));
         if resolver_port != child_os_port {
             spawn_try!(self.processes.root_types_mut(pid)).ipc(PROCESS_SLOT_FAULT_RESOLVER);

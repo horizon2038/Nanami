@@ -25,6 +25,12 @@ fn render_budget_respects_free_ram_and_server_capacity_without_rounding_up() {
     let pool = render_budget(1_569_775_616, 7_761_780_736).unwrap();
     assert_eq!(pool, 1_167_122_432);
     assert_eq!((pool / 4 * 3) & !(PAGE - 1), 875_339_776);
+    // The larger boot range still shares the frame directory with
+    // the program, stack, display and already mapped driver objects.
+    assert_eq!(render_budget(2048 << 20, 8 << 30), Ok(1664 << 20));
+    let expanded = render_budget((2048 - 128) << 20, 7_761_780_736).unwrap();
+    assert_eq!((expanded / 4 * 3) & !(PAGE - 1), 1152 << 20);
+    assert_eq!(render_budget(2048 << 20, 4 << 30), Ok(1 << 30));
     assert_eq!(render_budget(1536 << 20, 8 << 30), Ok(1152 << 20));
     assert_eq!(render_budget(1 << 30, 4 << 30), Ok(640 << 20));
     assert_eq!(render_budget(768 << 20, 4 << 30), Ok(384 << 20));

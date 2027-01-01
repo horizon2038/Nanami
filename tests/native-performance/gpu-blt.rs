@@ -1117,9 +1117,9 @@ fn render_ppgtt_covers_the_resident_heap_and_bounds_sparse_binds() {
     let hardware = reset();
     let mut tables = ppgtt::PageTables::for_render(8, Platform::Broadwell).unwrap();
     let (physical, local) = request_dma(PAGE).unwrap();
-    // Cover the full 1152 MiB pool plus room for split mappings
+    // Cover the full 1664 MiB pool plus room for split mappings
     // without committing the equivalent amount of host memory.
-    const LEAVES: Word = 768;
+    const LEAVES: Word = 1024;
     let beyond = LEAVES << 21;
     for slot in 0..LEAVES {
         tables.map(slot << 21, physical, PAGE).unwrap();

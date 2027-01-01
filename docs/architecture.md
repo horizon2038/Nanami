@@ -588,6 +588,14 @@ duplicate image rules, unknown options, and out-of-topology affinity fail closed
 Malformed startup entries are reported, not silently ignored. Alpha's component
 entries do not accept argv; rootfs system/session manifests retain argv support.
 
+An optional `heap-mib=N` sets the span of the native heap in MiB, starting
+at the first available page after the image or at 0x10000000, whichever
+is higher. The parser accepts 1 through 2048. This reserves no frames.
+The address limit and the remaining slots in the process frame directory
+both constrain new mappings. The x86_64 boot list uses this option for
+the Intel graphics server. Unconfigured images and caller-supplied ELF
+buffers keep the existing 0x70000000 heap ceiling.
+
 The x86_64 boot list sets two priority-class placement preferences.
 
 ```text

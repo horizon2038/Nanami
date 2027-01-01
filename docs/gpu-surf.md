@@ -71,14 +71,17 @@ themselves guarantee space for a Zink request. The physical host
 also reported a failed 1,920,000-byte Zink heap 5 allocation with
 synchronous allocation enabled. The old direct driver assigned 128 MiB
 to the entire resident pool. ANV exposed half as a 64 MiB Vulkan heap.
-At startup the renderer queries the remaining heap and frame capacity.
+The x86_64 boot policy gives the Intel server a 2048 MiB virtual heap
+span. At startup the renderer queries the smaller of its remaining
+virtual range and the space backed by unused frame slots. The image,
+stack and existing mappings have already consumed some of those slots.
 It leaves 384 MiB for the server, including up to 128 MiB for display
 buffers. Below 768 MiB of remaining capacity it keeps the equal split.
 The pool is also capped at one quarter of free RAM and rounded down
 to an even number of pages. The driver allocates on demand and keeps
-free grants for reuse. The 768 render page-table leaves can cover
-1.5 GiB of dense mappings, including room for split binds above the
-1152 MiB maximum pool on the current server heap. Sparse layouts may
+free grants for reuse. The 1024 render page-table leaves can cover
+2 GiB of dense mappings, including room for split binds above the
+1664 MiB upper bound on the pool. Sparse layouts may
 still exhaust the leaf quota. The memory snapshot at startup cannot
 guarantee that every later allocation will succeed.
 
@@ -94,9 +97,12 @@ usage at the point of failure.
 
 The private ANV adapter exposes three quarters of the capped pool,
 rounded down to a page. The previous equal split gave 588,660,736
-bytes. With 1,569,775,616 bytes of remaining server capacity and
-7,761,780,736 bytes of free RAM from that trace, the pool is now
-1,167,122,432 bytes and the ANV heap is 875,339,776 bytes.
+bytes. Applying the current budget calculation to the old snapshot
+of 1,569,775,616 bytes of remaining capacity and 7,761,780,736 bytes
+of free RAM gives a pool of 1,167,122,432 bytes and an ANV heap of
+875,339,776 bytes. With the larger virtual range, a server with
+1920 MiB of remaining capacity and the same free RAM can instead
+assign 1536 MiB to the pool and expose a 1152 MiB ANV heap.
 The rest provides room for internal buffers. All contexts and driver
 allocations still draw from the same pool. The HasVK heap policy is
 unchanged. On both drivers, `Vulkan heap full` reports the aligned

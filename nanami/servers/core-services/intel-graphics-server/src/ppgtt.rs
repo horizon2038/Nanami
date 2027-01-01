@@ -18,10 +18,10 @@ const VA_SIZE: Word = 1 << 48;
 // Unmapping a private DMA extent defers physical reclamation in Alpha.
 // Bound the high-water mark and reuse empty tables for repeated binds.
 const MAX_TABLES: usize = 256;
-// Each leaf covers 2 MiB. Allow 1.5 GiB of virtual coverage for
-// up to 1152 MiB of resident buffers, including split binds.
+// Each leaf covers 2 MiB. Allow 2 GiB of virtual coverage for
+// up to 1664 MiB of resident buffers, including split binds.
 // Upper levels and the independent blitter keep their original quotas.
-const MAX_RENDER_LEAVES: usize = 768;
+const MAX_RENDER_LEAVES: usize = 1024;
 const PAT_WB_LLC: u64 = 3 | (1 << 2);
 
 /// The blitter and renderer share the GT-wide private page attribute

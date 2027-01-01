@@ -8,6 +8,7 @@ pub(super) struct ProcessPolicy {
     pub affinity: Option<Word>,
     // Select a placement rule independently of the PCB priority.
     placement: Option<u8>,
+    heap_mib: Option<u16>,
     pub platform_information: bool,
     pub service_admin: bool,
 }
@@ -48,6 +49,19 @@ impl<'a> ComponentSpec<'a> {
 }
 
 impl ProcessPolicy {
+    pub(super) const MAX_HEAP_MIB: Word = 2048;
+
+    // This is only an address range. The frame directory and available
+    // physical memory bound each grant independently.
+    pub fn heap_limit(self, start: Word, default: Word) -> Result<Word, CapabilityError> {
+        match self.heap_mib {
+            Some(mib) => start
+                .checked_add(Word::from(mib) << 20)
+                .ok_or(CapabilityError::InvalidArgument),
+            None => Ok(default),
+        }
+    }
+
     pub fn placement_class(self, priority: Word) -> Word {
         self.placement.map(Word::from).unwrap_or(priority)
     }
@@ -149,6 +163,11 @@ impl<'a> ProcessPolicies<'a> {
                     }
                     "placement" if policy.placement.is_none() && value <= 31 => {
                         policy.placement = Some(value as u8);
+                    }
+                    "heap-mib" if policy.heap_mib.is_none()
+                        && (1..=ProcessPolicy::MAX_HEAP_MIB).contains(&value) =>
+                    {
+                        policy.heap_mib = Some(value as u16);
                     }
                     "platform" if !platform_seen && value <= 1 => {
                         platform_seen = true;

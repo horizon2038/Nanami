@@ -1,11 +1,10 @@
-//! Shared-constructor leaves only. Fresh timer RPCs deliberately work through
-//! an immutable Runtime borrow; this is opt-in diagnostics, never CPU time.
-//! Count mode and inactive scopes issue no clock requests.
+//! Shared constructors hold an immutable Runtime borrow. Timed measurements
+//! use the dispatch clock. Count mode and inactive scopes issue no clock requests.
 use super::{scope_controller::nanoseconds, state::Runtime, syscall_scope::Sample};
 pub(crate) use super::scope_controller::SharedPhase;
 
 fn stamp(runtime: &Runtime) -> Option<u64> {
-    nanami_client::timer::timer_service_monotonic_ticks(runtime.timer_port).ok()
+    runtime.clock_reader.sample_shared(runtime.timer_port).ok()
         .and_then(|(ticks, rate)| nanoseconds(ticks as u64, rate as u64))
 }
 

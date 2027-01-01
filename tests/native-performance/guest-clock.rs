@@ -84,6 +84,9 @@ mod timer {
         F.with_borrow_mut(|f| f.alarms.push(deadline));
         Ok(())
     }
+    pub fn timer_service_monotonic_ticks(port: Word) -> Result<(Word, Word), RequestError> {
+        MonotonicReader.sample(port)
+    }
     pub struct HpetSource;
     pub struct MonotonicReader;
     impl MonotonicReader {
@@ -183,6 +186,32 @@ fn one_conversion_survives_exec_and_serves_queries_and_deadlines() {
     assert!(reader.sample(999).is_err());
     F.with_borrow_mut(|f| f.ns = 0);
     assert_eq!(reader.sample(PORT), Err(RequestError::Protocol));
+}
+
+#[test]
+fn shared_constructor_stamps_stay_inside_the_guest_time_window() {
+    let mut reader = GuestClock::new();
+    assert_eq!(reader.sample_shared(PORT).unwrap().1, NS);
+    reader.sample(PORT).unwrap();
+    let _ = reader.vdso_clock(PORT).unwrap();
+    assert_eq!(reader.uses_tsc(), !opted_out());
+
+    // If the native clock drifts ahead, a timer RPC here would put the
+    // shared-memory phase outside its enclosing dispatch interval.
+    F.with_borrow_mut(|f| f.offset += 19_000_000);
+    let start = reader.sample(PORT).unwrap().0;
+    let (shared, hz) = reader.sample_shared(PORT).unwrap();
+    let end = reader.sample(PORT).unwrap().0;
+    assert_eq!(hz, NS);
+    assert!((start..=end).contains(&shared));
+
+    if reader.uses_tsc() {
+        let reads = F.with_borrow(|f| f.hpet_reads);
+        assert!(reader.sample_shared(999).is_err());
+        F.with_borrow_mut(|f| f.ns = 0);
+        assert!(reader.sample_shared(PORT).is_err());
+        assert_eq!(F.with_borrow(|f| f.hpet_reads), reads);
+    }
 }
 
 #[test]

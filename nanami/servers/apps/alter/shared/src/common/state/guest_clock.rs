@@ -90,8 +90,17 @@ impl GuestClock {
     }
 
     pub fn sample(&mut self, port: Word) -> Result<(Word, Word), RequestError> {
-        let Some((provider, clock)) = self.tsc else {
+        if self.tsc.is_none() {
             return self.native.sample(port);
+        }
+        self.sample_shared(port)
+    }
+
+    /// Shared-memory constructors can only borrow the clock immutably. Use
+    /// the selected runtime epoch even if the native timer has since drifted.
+    pub fn sample_shared(&self, port: Word) -> Result<(Word, Word), RequestError> {
+        let Some((provider, clock)) = self.tsc else {
+            return nanami_client::timer::timer_service_monotonic_ticks(port);
         };
         if port != provider {
             return Err(RequestError::InvalidArgument);

@@ -39,7 +39,7 @@ struct Stream {
     avail_min: Word,
     trigger: (Word, Word),
     samples: Vec<u8>,
-    // Local time before the last successful read-only SYNC_PTR sample.
+    // Lower time bound of the last observed hardware position.
     sync_sample: Option<(Word, Word)>,
 }
 
@@ -134,7 +134,6 @@ impl Stream {
     fn sync_position(&mut self, r: &mut Runtime, flags: u32, timestamps: bool) -> Result<(), i32> {
         let cacheable = flags == (2 | 4)
             && !timestamps
-            && !self.config.mmap
             && self.state == RUNNING
             && self.stop >= self.config.buffer
             && self.delay() >= self.config.period;
@@ -213,16 +212,23 @@ impl Stream {
 
     // For mmap, libasound explicitly starts playback after advancing
     // appl_ptr. Unlike writei, committing samples must not auto-start it.
-    fn commit(&mut self, r: &Runtime, appl: Word) -> Result<(), i32> {
+    fn commit(&mut self, r: &Runtime, appl: Word, hwsync: bool) -> Result<(), i32> {
         if !self.config.mmap {
             return Err(EINVAL);
+        }
+        // The head can advance while the mixer fills the ring. If the
+        // commit already fits, WRITE supplies both progress and underrun
+        // status. An explicit HWSYNC or early stop still needs POSITION.
+        let mut count = ring::committed(self.written, appl, self.boundary, self.available());
+        if hwsync || self.state != RUNNING || self.stop < self.config.buffer || count.is_none() {
+            self.refresh()?;
+            count = ring::committed(self.written, appl, self.boundary, self.available());
         }
         self.check()?;
         if self.state == DRAINING {
             return Err(EBADFD);
         }
-        let count =
-            ring::committed(self.written, appl, self.boundary, self.available()).ok_or(EINVAL)?;
+        let count = count.ok_or(EINVAL)?;
         let id = r.audio.ring.ok_or(EBADFD)?;
         let width = self.config.format.frame_bytes();
         let bytes = count * width;
@@ -238,6 +244,7 @@ impl Stream {
                 |index| memfd::page(r, id, index),
             )?;
         }
+        let sample = self.sample_time(r);
         if self.submit(count)? != count {
             // SYNC_PTR cannot report a short commit. Require PREPARE
             // before libasound may overwrite the partially consumed ring.
@@ -245,6 +252,7 @@ impl Stream {
             self.output.stop().map_err(error)?;
             return Err(EPIPE);
         }
+        self.sync_sample = sample;
         Ok(())
     }
 
@@ -430,11 +438,12 @@ impl Pcm {
         let avail = word(&data, 80);
         data[4..].fill(0);
         if let Some(s) = &mut self.stream {
-            s.sync_position(r, flags, self.timestamps)?;
             // SYNC_PTR_APPL and AVAIL_MIN mean "read from the driver".
             if flags & 2 == 0 && appl != s.written % s.boundary {
-                s.commit(r, appl)?;
+                s.commit(r, appl, flags & 1 != 0)?;
                 r.readiness_changes |= crate::state::readiness::READY_OBJECT;
+            } else {
+                s.sync_position(r, flags, self.timestamps)?;
             }
             if flags & 4 == 0 && avail != 0 {
                 s.avail_min = avail;

@@ -111,8 +111,11 @@ mod control {
 }
 mod memfd {
     use super::*;
-    pub(super) fn page(_: &Runtime, _: Word, _: Word) -> Result<Word, i32> {
-        unreachable!()
+    pub(super) fn page(_: &Runtime, id: Word, index: Word) -> Result<Word, i32> {
+        static RING: [u8; 8192 * 4] = [0x55; 8192 * 4];
+        assert_eq!(id, 1);
+        let start = index * LINUX_PAGE_SIZE;
+        Ok(RING[start..start + LINUX_PAGE_SIZE].as_ptr() as Word)
     }
     pub(super) fn collect(_: &mut Runtime, _: Word) {
         unreachable!()
@@ -150,7 +153,7 @@ fn sync(r: &mut Runtime, p: &mut pcm::Pcm, flags: u32) -> Word {
     ioctl(r, p, 0xc088_4123);
     word(r, 16)
 }
-fn setup(period: u32) -> (Runtime, pcm::Pcm) {
+fn setup_stream(period: u32, mapped: bool) -> (Runtime, pcm::Pcm) {
     let mut r = Runtime {
         audio: Card {
             device: OnceCell::from(Device {
@@ -166,16 +169,92 @@ fn setup(period: u32) -> (Runtime, pcm::Pcm) {
         readiness_changes: 0,
     };
     let mut p = pcm::Pcm::new(1, 0);
-    params::put(&mut r.data, 4, 8);
+    params::put(&mut r.data, 4, if mapped { 1 } else { 8 });
     fix(&mut r.data, 13, period);
     fix(&mut r.data, 15, 4);
     ioctl(&mut r, &mut p, 0xc260_4111);
     ioctl(&mut r, &mut p, 0x4140);
+    (r, p)
+}
+
+fn setup(period: u32) -> (Runtime, pcm::Pcm) {
+    let (mut r, mut p) = setup_stream(period, false);
     assert_eq!(
         p.write_bytes(&mut r, 1, 1, period as Word * 8),
         Ok(period as Word * 8)
     );
     (r, p)
+}
+
+fn commit(r: &mut Runtime, p: &mut pcm::Pcm, appl: Word) -> Result<Word, i32> {
+    params::put(&mut r.data, 0, 4);
+    r.data[72..80].copy_from_slice(&appl.to_le_bytes());
+    p.ioctl(r, 1, 0xc088_4123, 0).map(|_| word(r, 16))
+}
+
+fn mapped() -> (Runtime, pcm::Pcm) {
+    let (mut r, mut p) = setup_stream(960, true);
+    r.audio.ring = Some(1);
+    assert_eq!(commit(&mut r, &mut p, 1920), Ok(0));
+    assert_eq!(params::get(&r.data, 8), 2);
+    ioctl(&mut r, &mut p, 0x4142);
+    (r, p)
+}
+
+#[test]
+fn mapped_commits_return_the_write_head_and_refresh_only_for_more_space() {
+    let (mut r, mut p) = mapped();
+    audio::HEAD.set((100, audio::PLAYING));
+    assert_eq!(commit(&mut r, &mut p, 2880), Ok(100));
+    assert_eq!(word(&r, 72), 2880);
+    assert_eq!(audio::QUERIES.get(), 0);
+    // A read-only query can reuse that sample. HWSYNC still queries the driver.
+    audio::HEAD.set((200, audio::PLAYING));
+    assert_eq!(sync(&mut r, &mut p, 6), 100);
+    assert_eq!(sync(&mut r, &mut p, 7), 200);
+    assert_eq!(audio::QUERIES.get(), 1);
+    // Crossing the end of the ring needs space not yet known to be free.
+    audio::HEAD.set((960, audio::PLAYING));
+    assert_eq!(commit(&mut r, &mut p, 4800), Ok(960));
+    assert_eq!(audio::QUERIES.get(), 2);
+    assert_eq!(commit(&mut r, &mut p, 4801), Err(EINVAL));
+    assert_eq!(audio::QUERIES.get(), 3);
+}
+
+#[test]
+fn explicit_sync_and_early_stop_validate_the_head_before_a_mapped_write() {
+    let (mut r, mut p) = mapped();
+    audio::HEAD.set((100, audio::PLAYING));
+    params::put(&mut r.data, 72, 2400);
+    assert_eq!(sync(&mut r, &mut p, 5), 100);
+    assert_eq!(audio::QUERIES.get(), 1);
+
+    r.data.fill(0);
+    params::put(&mut r.data, 4, 1);
+    params::put(&mut r.data, 16, 960);
+    params::put(&mut r.data, 40, 2400);
+    ioctl(&mut r, &mut p, 0xc088_4113);
+    audio::HEAD.set((960, audio::PLAYING));
+    assert_eq!(commit(&mut r, &mut p, 2880), Err(EPIPE));
+    assert_eq!(audio::QUERIES.get(), 2);
+    assert_eq!(sync(&mut r, &mut p, 6), 960);
+    assert_eq!(params::get(&r.data, 8), 4);
+    assert_eq!(word(&r, 72), 2400);
+}
+
+#[test]
+fn mapped_write_still_reports_underrun_and_restarts_after_prepare() {
+    let (mut r, mut p) = mapped();
+    audio::HEAD.set((1920, audio::XRUN));
+    assert_eq!(commit(&mut r, &mut p, 2880), Err(EPIPE));
+    assert_eq!(sync(&mut r, &mut p, 6), 1920);
+    assert_eq!(params::get(&r.data, 8), 4);
+    assert_eq!(word(&r, 72), 1920);
+    ioctl(&mut r, &mut p, 0x4140);
+    assert_eq!(commit(&mut r, &mut p, 960), Ok(0));
+    ioctl(&mut r, &mut p, 0x4142);
+    audio::HEAD.set((4, audio::PLAYING));
+    assert_eq!(sync(&mut r, &mut p, 6), 4);
 }
 
 #[test]

@@ -139,18 +139,20 @@ It commits only the newly written frames, including a wrap in the ring.
 Reopening a stream gets fresh pages even when the former owner retains a
 mapping. Blocking writes, polls and drains use Alter's readiness timer.
 
-For ordinary interleaved writes, an ALSA client can read both pointers
-several times between writes. With timestamps disabled and at least one
-period queued, a read-only [`SYNC_PTR` without `HWSYNC`](https://github.com/torvalds/linux/blob/v6.12/sound/core/pcm_native.c#L2847-L2907)
+For interleaved writes and mapped playback, libasound can read both
+pointers several times between commits. With timestamps disabled and at
+least one period queued, a read-only [`SYNC_PTR` without `HWSYNC`](https://github.com/torvalds/linux/blob/v6.12/sound/core/pcm_native.c#L2847-L2907)
 can use the last observed hardware position for less than one period,
 capped at 2 ms. The adapter never extrapolates progress from elapsed time.
-Explicit syncs, delay queries, status, polls and mapped commits still
-query the provider during playback. A write that already fits gets the
-new position in the write reply. Read-only pointer queries can reuse
-that observation or one from a delay query or explicit sync. Age runs
-from the last clock reading before the service call to a fresh reading
-at the pointer query. An old bound shortens the reuse interval. An
-early stop threshold requires a position check before the write.
+Explicit syncs, delay queries, status and polls still query the provider
+during playback. A write or mapped commit that already fits gets the new
+position in the write reply. The provider checks for underrun before
+accepting samples. If the known space is too small, the client requests
+a hardware sync or the stop threshold is below the buffer size, Alter
+checks the position before writing. Read-only queries can reuse the
+observation from a write, delay query or explicit sync. Age runs from
+the last clock reading before the service call to a fresh reading at the
+pointer query. An old bound shortens the reuse interval.
 
 The x86 [boot list](../nanami/servers/boot-list) gives the Intel HD
 Audio driver the same CPU preference as Alter. This keeps synchronous

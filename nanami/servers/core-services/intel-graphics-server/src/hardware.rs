@@ -379,10 +379,13 @@ impl Scanout {
     }
 
     pub fn profile_request(&mut self, operation: Word) -> Result<(Word, Word), RequestError> {
-        if operation == nanami_client::gfx::DISPLAY_PROFILE_FLIP_SAMPLE {
-            return self.profile.sample(self.vblank_counter()?);
+        match operation {
+            nanami_client::gfx::DISPLAY_PROFILE_FLIP_SAMPLE =>
+                self.profile.sample(self.vblank_counter()?),
+            nanami_client::gfx::DISPLAY_SCANOUT_SAMPLE =>
+                self.profile.scanout_sample(self.vblank_counter()?),
+            _ => self.profile.request(self.timer, operation),
         }
-        self.profile.request(self.timer, operation)
     }
 
     pub fn copy_current(&self, destination: Word) -> Result<(), RequestError> {

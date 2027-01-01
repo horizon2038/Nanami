@@ -2274,15 +2274,16 @@ series. The profile is removed when the command finishes.
   Compare with `NANAMI_X11_DRI3=false nanami-youtube-check` on an
   otherwise idle desktop. Older counter layouts omit the subset.
   Sessions without an image stream omit `display`.
-* Start `nanami-info display --profile start` before launching Debian on
-  Intel to include physical display counters in each replay. `pipeRefreshes`
+* On Intel, the replay samples physical display counters without
+  enabling driver timing. `pipeRefreshes`
   counts refreshes even when the same front stays visible. `latched`
   counts observed primary flips on distinct refreshes. `consecutive`
   counts those one refresh after the preceding observed flip. All three
   cover the entire monitor, including desktop updates. A mode change or
-  a profile restart invalidates this part of a sample. Stop profiling with
-  `nanami-info display --profile stop` after leaving Debian.
-  Honoka also reports how many full frames started and finished
+  a profile restart invalidates this part of a sample. To collect stage
+  timings as well, run `nanami-info display --profile start` before
+  launching Debian and `nanami-info display --profile stop` after leaving it.
+  During profiling Honoka also reports how many full frames started and finished
   composition while the preceding flip was pending. This is an
   aggregate for the entire profile. A frame can start before the
   acknowledgement and finish after it. Compare these counts with

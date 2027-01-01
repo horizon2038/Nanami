@@ -366,11 +366,12 @@ Xfwm と Nanami のデスクトップ全体の合成には CPU の処理が残�
 `out/debian-video/nanami-debian.img` で起動し、Nanami のシェルで
 `nanami-info display --monitor` を実行する。1920×1080、60 Hz の画面を使い、
 `measured refresh` が表示されればその実測値も記録する。比較用に最初の
-`--gpu` の出力を残す。
+`--gpu` の出力を残す。転送や表示待ちにかかる時間も調べる場合は、Debian を
+起動する前に `nanami-info display --profile start` を実行する。通常の
+再生速度と画面の切り替え回数は、プロファイルを開始せずに計測できる。
 
 ```text
 nanami-info display --gpu
-nanami-info display --profile start
 negoto run -b /alter/linux/debian-desktop-user --resolution 1920x1080 desktop
 ```
 
@@ -452,7 +453,7 @@ nanami-youtube-check --launches 3 --replays 1
   切り替えたときは、Vulkan 描画中でも 0 になり得る。デコード方式と
   物理画面への表示回数は別途確認する。
   `display.windowMs` は再生コマンドの送受信を含む計測時間。
-  対応する Intel ドライバーでプロファイルが有効なら、同じ区間の画面更新回数
+  対応する Intel ドライバーでは、同じ区間の画面更新回数
   `pipeRefreshes`、表示面の切り替えを確認した回数 `latched`、そのうち
   直前の切り替えから 1 更新後だった回数 `consecutive` も表示する。
   画面全体が対象なので、動画以外の描画も含む。同じ画像が続く間も
@@ -461,11 +462,11 @@ nanami-youtube-check --launches 3 --replays 1
 - 起動ごとに結果が大きく変わる場合は `clocksource` も比較する。
   `tsc`、`hpet`、`timer-server` で時刻の取得経路が変わる。
 
-終了後に Xfce からログアウトし、Nanami のシェルで計測を止める。
+終了後に Xfce からログアウトし、Nanami のシェルで `nanami-info display --gpu`
+を再実行する。プロファイルを開始した場合は次のコマンドで計測を止める。
 
 ```text
 nanami-info display --profile stop
-nanami-info display --gpu
 ```
 
 Intel の `Latch intervals` は表示面の切り替えを確認した間隔を示す。

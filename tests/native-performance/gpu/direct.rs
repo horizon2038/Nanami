@@ -281,6 +281,56 @@ fn profile_samples_bind_observed_latches_to_a_live_pipe_and_one_run() {
 }
 
 #[test]
+fn scanout_samples_work_without_timing_and_preserve_a_stopped_profile() {
+    reset();
+    let mut display = scanout();
+    display.mode.refresh_millihz = 60_000;
+    display.render_service = true;
+    let a = plane(&mut display, 101, 1);
+    let b = plane(&mut display, 102, 2);
+    let sample = DISPLAY_SCANOUT_SAMPLE;
+    let latch = |display: &mut hardware::Scanout, buffer: Buffer, frame| {
+        display.queue_scanout_us(buffer, &[]).unwrap();
+        MODEL.with_borrow_mut(|m| {
+            m.mmio[FRAME / 4] = frame;
+            m.mmio[LIVE / 4] = m.mmio[SURFACE / 4];
+        });
+        display.wait_scanout(buffer).unwrap();
+        display.profile_request(sample).unwrap()
+    };
+
+    let (first, count) = display.profile_request(sample).unwrap();
+    let run = first >> 32;
+    assert_ne!(run, 0);
+    assert_eq!(count, 0);
+    assert_eq!(latch(&mut display, a, u32::MAX).1, 1);
+    assert_eq!(latch(&mut display, b, 0), (run << 32, 1 << 32 | 2));
+    assert_eq!(latch(&mut display, a, 0), (run << 32, 1 << 32 | 2));
+    MODEL.with_borrow_mut(|m| m.mmio[FRAME / 4] = 9);
+    assert_eq!(display.profile_request(sample), Ok((run << 32 | 9, 1 << 32 | 2)));
+    assert!(display.profile_request(DISPLAY_PROFILE_FLIP_SAMPLE).is_err());
+    assert_eq!(display.profile_request(DISPLAY_PROFILE_FLIP_INTERVALS), Ok((0, 0)));
+    latch(&mut display, b, 10);
+    let reset = latch(&mut display, a, 3).0 >> 32;
+    assert_ne!(reset, run);
+
+    display.profile_request(DISPLAY_PROFILE_START).unwrap();
+    let timed = latch(&mut display, b, 4).0 >> 32;
+    assert_ne!(timed, reset);
+    let active = latch(&mut display, a, 6);
+    assert_eq!(display.profile_request(DISPLAY_PROFILE_FLIP_SAMPLE), Ok(active));
+    assert_eq!(active, (timed << 32 | 6, 2));
+    display.profile_request(DISPLAY_PROFILE_STOP).unwrap();
+    let next = display.profile_request(sample).unwrap().0 >> 32;
+    assert_ne!(next, timed);
+    latch(&mut display, b, 7);
+    assert_eq!(latch(&mut display, a, 8), (next << 32 | 8, 1 << 32 | 2));
+    assert_eq!(display.profile_request(DISPLAY_PROFILE_FLIP_INTERVALS), Ok((1, 0)));
+    assert_eq!(display.profile_request(DISPLAY_PROFILE_FLIP_SPAN), Ok((2, 2)));
+    assert!(display.profile_request(DISPLAY_PROFILE_FLIP_SAMPLE).is_err());
+}
+
+#[test]
 fn flip_intervals_count_latches_across_wrap_and_freeze_after_stop() {
     reset();
     let mut display = scanout();

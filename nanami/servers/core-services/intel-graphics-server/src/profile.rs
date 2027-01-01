@@ -19,13 +19,17 @@ struct Cadence {
 }
 
 impl Cadence {
-    fn observe(&mut self, frame: u32) {
+    fn observe(&mut self, frame: u32, sequence: &mut u32) {
         let Some(last) = self.previous.replace(frame) else { return; };
         // Read the same 32-bit pipe counter used by the vblank query.
         // A repeated sample or backwards discontinuity cannot establish
         // a positive interval. An ordinary wrap still advances it.
         let delta = frame.wrapping_sub(last);
-        if delta == 0 || delta > i32::MAX as u32 {
+        if delta > i32::MAX as u32 {
+            *sequence = sequence.wrapping_add(1).max(1);
+            return;
+        }
+        if delta == 0 {
             return;
         }
         self.intervals = self.intervals.saturating_add(1);
@@ -35,11 +39,21 @@ impl Cadence {
         self.total = self.total.saturating_add(delta as Word);
         self.longest = self.longest.max(delta as Word);
     }
+
+    fn sample(&self, frame: u32, sequence: u32) -> (Word, Word) {
+        let latches = self.intervals.wrapping_add(Word::from(self.previous.is_some()));
+        (
+            ((sequence as Word) << 32) | frame as Word,
+            (self.adjacent << 32) | (latches as u32 as Word),
+        )
+    }
 }
 
 #[derive(Default)]
 pub struct Profile {
     cadence: Cadence,
+    // Created only on demand, separate from a frozen timing run.
+    live: Option<Cadence>,
     sequence: u32,
     enabled: bool,
     failed: bool,
@@ -51,15 +65,18 @@ pub struct Profile {
 impl Profile {
     pub fn observe_latch(&mut self, frame: u32) {
         if self.enabled && !self.failed {
-            if self.cadence.previous.is_some_and(|last| frame.wrapping_sub(last) > i32::MAX as u32) {
-                self.break_sequence();
-            }
-            self.cadence.observe(frame);
+            self.cadence.observe(frame, &mut self.sequence);
+        } else if let Some(live) = &mut self.live {
+            live.observe(frame, &mut self.sequence);
         }
     }
 
     pub fn break_sequence(&mut self) {
-        self.cadence.previous = None;
+        if self.enabled {
+            self.cadence.previous = None;
+        } else {
+            self.live = None;
+        }
         self.sequence = self.sequence.wrapping_add(1).max(1);
     }
 
@@ -69,12 +86,20 @@ impl Profile {
         if !self.enabled || self.failed {
             return Err(RequestError::Unsupported);
         }
-        let c = &self.cadence;
-        let latches = c.intervals.wrapping_add(Word::from(c.previous.is_some()));
-        Ok((
-            ((self.sequence as Word) << 32) | frame as Word,
-            (c.adjacent << 32) | (latches as u32 as Word),
-        ))
+        Ok(self.cadence.sample(frame, self.sequence))
+    }
+
+    // The flip path already reads the frame register to acknowledge
+    // scanout. Count those observations without enabling timer reads.
+    pub fn scanout_sample(&mut self, frame: u32) -> Result<(Word, Word), RequestError> {
+        if self.enabled {
+            return self.sample(frame);
+        }
+        if self.live.is_none() {
+            self.sequence = self.sequence.wrapping_add(1).max(1);
+        }
+        let live = self.live.get_or_insert_with(Cadence::default);
+        Ok(live.sample(frame, self.sequence))
     }
 
     pub fn request(&mut self, timer: Word, operation: Word) -> Result<(Word, Word), RequestError> {

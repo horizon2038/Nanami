@@ -402,8 +402,8 @@ def display_counts(start, end):
         delta = render1[0] - render0[0]
         if 0 <= delta <= result["kmsCommits"]:
             result["renderBufferCommits"] = delta
-    # Counters cover the whole physical display while the native profile
-    # is active. A restart or modeset invalidates only the pipe sample.
+    # Counters cover the whole physical display. A profiling boundary
+    # or modeset invalidates only the pipe sample.
     if pipe0 >> 32 and pipe0 >> 32 == pipe1 >> 32:
         refreshes = (pipe1 - pipe0) & 0xffffffff
         latches = (flips1 - flips0) & 0xffffffff

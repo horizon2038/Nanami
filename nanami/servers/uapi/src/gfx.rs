@@ -37,6 +37,8 @@ pub const DISPLAY_PROFILE_FLIP_SPAN: Word = 6;
 /// low half first: (pipe frame, nonzero sequence), (latches, adjacent).
 /// Never compare samples across a sequence change.
 pub const DISPLAY_PROFILE_FLIP_SAMPLE: Word = 7;
+/// Same packing as FLIP_SAMPLE. Observe scanout without enabling stage timing.
+pub const DISPLAY_SCANOUT_SAMPLE: Word = 8;
 
 /// The selected display supports versioned, fixed-mode image transactions.
 pub const DISPLAY_CAP_TRANSACTIONS: Word = 1 << 7;

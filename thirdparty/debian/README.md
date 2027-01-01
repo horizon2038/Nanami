@@ -245,41 +245,6 @@ Start `negoto run -b /alter/linux/debian-user d` in Nanami, then run
 48 kHz S16_LE stereo playback stream. See [PCM playback](../../docs/audio.md)
 for QEMU host backends, recording to a WAV file and guest tests.
 
-### SuperTuxKart in Xfce
-
-In a graphics desktop terminal as `nanami`, install the Debian package once.
-The desktop includes `/usr/games` in `PATH`. For an older disk, use
-`/usr/games/supertuxkart` directly after updating Nanami.
-
-```sh
-sudo apt update
-sudo apt install supertuxkart
-supertuxkart
-```
-
-Check the OpenGL renderer in the terminal, start a race with effects
-enabled, then quit and launch the game again. For a repeatable graphics
-load, run the following command twice. The built-in profiler can mute
-sound and counts frames drawn by the game, including frames that never
-reach the display.
-
-```sh
-supertuxkart -R --track=lighthouse --numkarts=8 --screensize=1920x1080 --fullscreen --profile-time=30
-```
-
-OpenAL Soft uses signed 16-bit samples and five periods for the default
-ALSA device. At 48 kHz with 960 frames per period this buffers 100 ms
-of sound instead of 60 ms. The additional headroom can increase sound
-latency. To tune it, set `periods` under `[ALSA Default]` in
-`~/.config/alsoft.conf`. The profile leaves existing system settings in
-`/etc/xdg/alsoft.conf` intact. On an older disk, the same settings can
-be added to the user file without rebuilding Debian.
-
-If the game exits and Zink can no longer enumerate a device, record
-`nanami-info display --gpu` from the native shell and the serial log
-around the **first** failure. See the
-[physical GPU checks](../../docs/gpu-bare-metal.md).
-
 ### Browsers in Xfce
 
 To include Chromium, Surf, GStreamer video plugins, the tools for Surf's

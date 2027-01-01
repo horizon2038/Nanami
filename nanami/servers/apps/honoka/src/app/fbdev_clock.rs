@@ -1,7 +1,7 @@
 //! One Honoka alarm covers the panel clock, visible legacy framebuffer polls
 //! and direct scanout completion. An early wake is only
 //! a hint. No timer can release a buffer on behalf of the display.
-use nanami_client::timer::{timer_service_monotonic_ticks, timer_service_set_alarm_ticks};
+use nanami_client::timer::{timer_service_set_alarm_ticks, MonotonicReader};
 use nanami_runtime::{RequestError, Word};
 
 use crate::constants::SLOT_NOTIFICATION;
@@ -10,6 +10,7 @@ const FBDEV_HZ: u128 = 60;
 
 pub struct Clock {
     port: Word,
+    reader: MonotonicReader,
     hz: Word,
     wall_due: Word,
     frame_due: Option<Word>,
@@ -19,12 +20,14 @@ pub struct Clock {
 
 impl Clock {
     pub fn start(port: Word) -> Result<Self, RequestError> {
-        let (now, hz) = timer_service_monotonic_ticks(port)?;
+        let mut reader = MonotonicReader::new();
+        let (now, hz) = reader.sample(port)?;
         if hz == 0 {
             return Err(RequestError::Protocol);
         }
         let mut clock = Self {
             port,
+            reader,
             hz,
             wall_due: now.saturating_add(hz),
             frame_due: None,
@@ -36,7 +39,7 @@ impl Clock {
     }
 
     fn now(&mut self) -> Result<Word, RequestError> {
-        match timer_service_monotonic_ticks(self.port) {
+        match self.reader.sample(self.port) {
             Ok((now, _)) => Ok(now),
             Err(error) => {
                 self.armed = None;
@@ -88,9 +91,14 @@ impl Clock {
         }
         let scanout = self.scanout_due.is_some_and(|deadline| deadline <= now);
         if scanout {
+            // Polling the plane can submit the next prepared frame or
+            // request a short retry. The event loop calls update() before
+            // blocking, so avoid installing a panel alarm only to replace
+            // it with that new deadline a moment later.
             self.scanout_due = None;
+        } else {
+            self.arm()?;
         }
-        self.arm()?;
         Ok((panel, frame, scanout))
     }
 

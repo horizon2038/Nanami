@@ -14,6 +14,7 @@ mod constants {
 }
 
 thread_local! {
+    static SAMPLES: Cell<Word> = const { Cell::new(0) };
     static FAIL_ARM: Cell<bool> = const { Cell::new(false) };
     static TICKS: Cell<Word> = const { Cell::new(0) };
     static HZ: Cell<Word> = const { Cell::new(1000) };
@@ -23,8 +24,16 @@ thread_local! {
 mod timer {
     use super::*;
 
-    pub(super) fn timer_service_monotonic_ticks(_: Word) -> Result<(Word, Word), RequestError> {
-        Ok((TICKS.get(), HZ.get()))
+    pub(super) struct MonotonicReader;
+    impl MonotonicReader {
+        pub fn new() -> Self {
+            Self
+        }
+
+        pub fn sample(&mut self, _: Word) -> Result<(Word, Word), RequestError> {
+            SAMPLES.set(SAMPLES.get() + 1);
+            Ok((TICKS.get(), HZ.get()))
+        }
     }
 
     pub(super) fn timer_service_set_alarm_ticks(
@@ -73,6 +82,26 @@ fn missed_frames_are_coalesced_and_panel_deadline_is_preserved() {
     ALARMS.with_borrow(|alarms| {
         assert_eq!(alarms, &[Some(1000), Some(17), Some(100), Some(1017)])
     });
+}
+
+#[test]
+fn consecutive_scanouts_need_only_one_alarm_each_until_the_stream_goes_idle() {
+    TICKS.set(0);
+    SAMPLES.set(0);
+    ALARMS.with_borrow_mut(Vec::clear);
+    let mut clock = fbdev_clock::Clock::start(1).unwrap();
+    for n in 1..=4 {
+        clock.update(false, Some(16_000)).unwrap();
+        // Intervening input must not sample the clock or postpone the flip.
+        clock.update(false, Some(16_000)).unwrap();
+        TICKS.set(n * 16);
+        assert_eq!(clock.timer_event(false).unwrap(), (false, false, true));
+    }
+    clock.update(false, None).unwrap();
+    ALARMS.with_borrow(|a| assert_eq!(
+        a, &[Some(1000), Some(16), Some(32), Some(48), Some(64), Some(1000)]
+    ));
+    assert_eq!(SAMPLES.get(), 9);
 }
 
 #[test]
@@ -129,7 +158,24 @@ fn failed_scanout_alarm_can_be_retired_synchronously_without_reusing_a_stale_dea
     assert_eq!(clock.timer_event(false).unwrap(), (false, false, false));
     TICKS.set(13);
     assert_eq!(clock.timer_event(false).unwrap(), (false, false, true));
+    clock.update(false, None).unwrap();
     ALARMS.with_borrow(|alarms| assert_eq!(alarms, &[Some(1000), Some(13), Some(1000)]));
+}
+
+#[test]
+fn alarm_failure_after_poll_leaves_the_flip_for_synchronous_retirement() {
+    TICKS.set(0);
+    ALARMS.with_borrow_mut(Vec::clear);
+    let mut clock = fbdev_clock::Clock::start(1).unwrap();
+    clock.update(false, Some(12_000)).unwrap();
+    TICKS.set(12);
+    FAIL_ARM.set(true);
+    assert_eq!(clock.timer_event(false).unwrap(), (false, false, true));
+    assert!(clock.update(false, Some(1_000)).is_err());
+    clock.update(false, None).unwrap();
+    TICKS.set(13);
+    assert_eq!(clock.timer_event(false).unwrap(), (false, false, false));
+    ALARMS.with_borrow(|a| assert_eq!(a, &[Some(1000), Some(12), Some(1000)]));
 }
 
 #[test]

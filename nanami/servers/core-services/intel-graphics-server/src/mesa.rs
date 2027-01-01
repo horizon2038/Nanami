@@ -104,6 +104,10 @@ impl<E: Engine> Resident<E> {
         }
     }
 
+    pub(super) fn engine(&mut self) -> &mut E {
+        &mut self.context.engine
+    }
+
     pub fn buffer_memory(&self) -> Option<nanami_uapi::gpu::renderer::BufferMemory> {
         self.context.buffer_memory()
     }

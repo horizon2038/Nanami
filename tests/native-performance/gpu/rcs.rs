@@ -438,6 +438,12 @@ impl Registers for Render {
                     model.regs.insert(offset, value);
                 }
             }
+            0xa008 if !self.broadwell => {
+                model.writes.push((offset, value));
+                if model.dropped_setup_write != Some(offset) {
+                    model.regs.insert(offset, value);
+                }
+            }
             0x44308 => {
                 assert_eq!(model.regs[&0x44200], 0);
                 assert_eq!(value, 1);
@@ -591,6 +597,127 @@ fn render_frequency_sample_requires_good_caps_and_retirement() {
         assert_eq!(result, expected.map(QueueFrequency::encode));
         assert_eq!(result.and_then(|(a, b)| QueueFrequency::decode(a, b)), expected);
     }
+}
+
+#[test]
+fn coffee_lake_requests_stay_in_the_fused_range_and_park_after_the_last_completion() {
+    use nanami_uapi::{
+        gpu::renderer::{Activity, QueueFault},
+        intel_graphics::{Generation, Platform},
+    };
+    const CAPS: u32 = 6 << 16 | 15 << 8 | 22;
+    const REQUEST: Word = 0xa008;
+    const FIRMWARE: u32 = 21 << 23;
+    const RATED: u32 = 66 << 23;
+    let (mut hw, owner, topology) = Render::setup(Fault::None);
+    let raw = hw.hardware.0.clone();
+    raw.borrow_mut().local_clock = true;
+    let queue = rcs::prepare(&mut hw, 8192, 0, &topology, &owner).unwrap();
+    let stats = rcs::Counters::default();
+    rcs::with_device(&mut hw, queue, 0, rcs::Probe::Poll, 2 * PAGE, &stats, |vm| {
+        let engine = vm.engine();
+        let set = |caps, request| {
+            raw.borrow_mut().regs.extend([(0x145998, caps), (REQUEST, request)]);
+        };
+        let current = || raw.borrow().regs[&REQUEST];
+        let issued = || raw.borrow().writes.iter().filter(|(r, _)| *r == REQUEST).count();
+        let submit = |ms: Word, count| {
+            raw.borrow_mut().clock_ns = ms * 1_000_000;
+            stats.activity.set(Activity {
+                completed: count, submitted: count, ..Activity::default()
+            });
+        };
+        for (caps, initial) in [
+            (0, 0), (u32::MAX, 0), (22 << 16 | 6, 0), (6 << 16 | 25 << 8 | 22, 0),
+            (6 << 16 | 15 << 8 | 86, 0), (CAPS, u32::MAX), (CAPS, 1),
+            (CAPS, 17 << 23), (CAPS, RATED), (CAPS, 70 << 23),
+        ] {
+            set(caps, initial);
+            assert!(engine.demand(topology.platform).is_none());
+            assert_eq!(current(), initial);
+        }
+        set(CAPS, FIRMWARE);
+        for platform in [Platform::Broadwell, Platform::Gen9(Generation::KabyLake)] {
+            assert!(engine.demand(platform).is_none());
+        }
+        assert_eq!(issued(), 0);
+        raw.borrow_mut().local_clock = false;
+        assert!(engine.demand(topology.platform).is_none());
+        raw.borrow_mut().local_clock = true;
+        // Even an already validated request may have changed by the first burst.
+        let mut demand = engine.demand(topology.platform);
+        let saved = stats.activity.get();
+        submit(1, saved.completed + 2);
+        set(CAPS, 0);
+        engine.update_demand(&mut demand, |_| Ok(()));
+        assert!(demand.is_none());
+        assert_eq!(issued(), 0);
+        set(CAPS, FIRMWARE);
+        stats.activity.set(saved);
+        let mut demand = engine.demand(topology.platform);
+        assert!(demand.is_some());
+        let never = |_| panic!("unexpected alarm");
+        // Isolated jobs and unrelated display events leave the request alone.
+        for (t, count) in [(1, 7), (3, 8), (57, 9), (58, 9)] {
+            submit(t, count);
+            engine.update_demand(&mut demand, never);
+        }
+        assert_eq!(issued(), 0);
+        submit(73, 10);
+        engine.update_demand(&mut demand, |alarm| {
+            assert_eq!(current(), FIRMWARE);
+            assert_eq!(alarm, 113_001_000);
+            Ok(())
+        });
+        assert_eq!(current(), RATED);
+        for (ms, count) in [(75, 10), (97, 25), (111, 26)] {
+            submit(ms, count);
+            engine.update_demand(&mut demand, never);
+        }
+        submit(113, 26);
+        engine.update_demand(&mut demand, |alarm| {
+            assert_eq!(alarm, 151_001_000);
+            Ok(())
+        });
+        assert_eq!(issued(), 1);
+        submit(151, 26);
+        engine.update_demand(&mut demand, never);
+        assert_eq!(current(), FIRMWARE);
+        assert_eq!(issued(), 2);
+        // Do not raise the request if we have no way to wake up at idle.
+        submit(240, 30);
+        engine.update_demand(&mut demand, |_| Err(RequestError::Transport));
+        assert_eq!(current(), FIRMWARE);
+        assert!(demand.is_none());
+        for failure in 0..6 {
+            set(CAPS, 0);
+            submit(300, 32);
+            let mut demand = engine.demand(topology.platform);
+            submit(330, 34);
+            engine.update_demand(&mut demand, |_| Ok(()));
+            assert_eq!(current(), RATED);
+            submit(380, 35);
+            match failure {
+                0 => stats.activity.set(Activity { fault: QueueFault::EngineReset, ..stats.activity.get() }),
+                1 => raw.borrow_mut().local_clock = false,
+                2 => set(CAPS, FIRMWARE), // ownership changed, leave the new request alone
+                3 => submit(380, 36), // failure to renew
+                4 => raw.borrow_mut().dropped_setup_write = Some(REQUEST),
+                _ => {
+                    engine.stop_demand(demand);
+                    assert_eq!(current(), 0);
+                    continue;
+                }
+            }
+            engine.update_demand(&mut demand, |_| Err(RequestError::Transport));
+            assert!(demand.is_none());
+            let expected = match failure { 2 => FIRMWARE, 4 => RATED, _ => 0 };
+            assert_eq!(current(), expected);
+            raw.borrow_mut().local_clock = true;
+            raw.borrow_mut().dropped_setup_write = None;
+        }
+        Ok(())
+    }).unwrap();
 }
 
 #[test]

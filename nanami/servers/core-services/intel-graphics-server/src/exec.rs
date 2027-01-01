@@ -137,7 +137,7 @@ impl Drop for DriverPin {
 
 pub struct Context<E> {
     id: u32,
-    engine: E,
+    pub(super) engine: E,
     // Field order matters. Drop this before any quarantined handles.
     pool: Rc<BufferPool>,
     pub(super) handles: Handles,

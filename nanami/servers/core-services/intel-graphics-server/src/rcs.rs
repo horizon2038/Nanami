@@ -1,6 +1,8 @@
 //! Broadwell and Gen9 render command streamer. Only a trusted, in-process producer
 //! may follow the MI readback test on the private queue.
 extern crate alloc;
+#[path = "rcs/demand.rs"]
+mod demand;
 #[path = "rcs/frequency.rs"]
 mod frequency;
 #[path = "rcs/recovery.rs"]

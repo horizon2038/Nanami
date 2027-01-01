@@ -635,7 +635,7 @@ impl Queue {
         }
         Err(RequestError::Transport)
     }
-    fn completion_time(&mut self) -> Option<Word> {
+    pub(super) fn completion_time(&mut self) -> Option<Word> {
         self.completion_clock.as_mut()?.local_nanoseconds()
     }
 }

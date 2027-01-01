@@ -3,8 +3,8 @@
 use super::Registers;
 use nanami_uapi::gpu::renderer::QueueFrequency;
 
-const RP_STATE_CAP: usize = 0x145998;
-const RPNSWREQ: usize = 0xa008;
+pub(super) const RP_STATE_CAP: usize = 0x145998;
+pub(super) const RPNSWREQ: usize = 0xa008;
 const RPSTAT1: usize = 0xa01c;
 
 #[derive(Clone, Copy, Default)]

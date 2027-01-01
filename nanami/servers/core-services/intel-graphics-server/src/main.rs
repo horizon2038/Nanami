@@ -221,15 +221,24 @@ fn status(error: RequestError) -> Word {
     }
 }
 
+enum RenderEvent {
+    Request(Word, [Word; 4]),
+    Ring,
+    BeforeWait,
+}
+
 fn serve(
     mut display: Option<&mut Scanout>,
-    mut venus: impl FnMut(Option<(Word, [Word; 4])>) -> Result<(Word, Word), RequestError>,
+    mut venus: impl FnMut(RenderEvent) -> Result<(Word, Word), RequestError>,
 ) -> Result<(), RequestError> {
     let port = nanami_runtime::ipc::process_slot_descriptor(SERVICE_SLOT);
     let mut shared = Shared::default();
     let mut gpu_service = nanami_gpu::Service::default();
     let mut reply = None;
     loop {
+        // A display operation can consume a coalesced timer notification.
+        // Check the idle deadline before blocking, including after a request.
+        let _ = venus(RenderEvent::BeforeWait);
         let event = if let Some((status, a, b)) = reply.take() {
             nanami_runtime::ipc::service_reply_receive_event(port, status, a, b)?
         } else {
@@ -237,7 +246,10 @@ fn serve(
         };
         if let ServiceEvent::Request(message) = event {
             let result = if message.code == nanami_client::gpu::venus::REQUEST {
-                venus(Some((message.identifier, [message.arg0, message.arg1, message.arg2, message.arg3])))
+                venus(RenderEvent::Request(
+                    message.identifier,
+                    [message.arg0, message.arg1, message.arg2, message.arg3],
+                ))
             } else if let Some(display) = display.as_deref_mut() {
                 if nanami_gpu::Service::handles(message.code) {
                 gpu_service.request(
@@ -263,7 +275,7 @@ fn serve(
             if identifier & nanami_client::gpu::venus::render::RING_EVENT != 0 {
                 // No caller awaits an IPC reply. Device failure still takes
                 // the normal renderer recovery and pending-fence path.
-                let _ = venus(None);
+                let _ = venus(RenderEvent::Ring);
             }
         }
     }
@@ -370,7 +382,9 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         }
     }
     if let Err(error) = serve(display.as_mut(), |request| {
-        let (owner, args) = request.ok_or(RequestError::Unsupported)?;
+        let RenderEvent::Request(owner, args) = request else {
+            return Err(RequestError::Unsupported);
+        };
         if owner != 0 && args == [nanami_client::gpu::venus::STATUS, 0, 0, 0] {
             Ok(diagnostic.encode())
         } else if owner != 0 && args == [nanami_client::gpu::venus::STARTUP_FAILURE, 0, 0, 0]

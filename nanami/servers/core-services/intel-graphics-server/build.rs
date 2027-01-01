@@ -10,6 +10,7 @@ fn main() {
     ) {
         println!("cargo:rustc-cfg=nanami_intel_mesa");
         println!("cargo:rerun-if-env-changed=NANAMI_INTEL_RCS_PROBE");
+        println!("cargo:rerun-if-env-changed=NANAMI_INTEL_RPS");
         if cfg!(feature = "graphics") && std::env::var_os("NANAMI_INTEL_RCS_PROBE").is_none() {
             println!("cargo:rustc-env=NANAMI_INTEL_RCS_PROBE=auto");
         }

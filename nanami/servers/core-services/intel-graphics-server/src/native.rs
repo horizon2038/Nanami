@@ -3,6 +3,7 @@
 use crate::{
     hardware::{RenderQueue, Scanout},
     rcs::{self, Probe},
+    RenderEvent,
 };
 use nanami_client::{gpu::{renderer::{StartupFailure, State, Status}, venus}, pci::Address};
 use nanami_runtime::RequestError;
@@ -72,8 +73,23 @@ pub fn run(
                 screen.render_service = true;
             }
             server.enable_ring_notifications();
+            let mut demand = if option_env!("NANAMI_INTEL_RPS") == Some("0") {
+                None
+            } else {
+                device.vm.engine().demand(topology.platform)
+            };
             if let Err(error) = crate::serve(display, |request| {
-                let reply = if let Some((owner, args)) = request {
+                if matches!(request, RenderEvent::BeforeWait) {
+                    device.vm.engine().update_demand(&mut demand, |deadline| {
+                        nanami_client::timer::timer_service_set_alarm_ticks(
+                            crate::linked::timer(),
+                            nanami_runtime::PROCESS_SLOT_NOTIFICATION,
+                            Some(deadline),
+                        )
+                    });
+                    return Ok((0, 0));
+                }
+                let reply = if let RenderEvent::Request(owner, args) = request {
                     if owner != 0 {
                         if let Some(reply) = counters.query(args) {
                             return Ok(reply);
@@ -113,6 +129,7 @@ pub fn run(
             }) {
                 nanami_runtime::println!("[intel-graphics] service failed: {}", error);
             }
+            device.vm.engine().stop_demand(demand);
             crate::retain_scanout()
         },
     )

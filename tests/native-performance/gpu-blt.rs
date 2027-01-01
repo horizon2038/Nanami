@@ -1117,18 +1117,20 @@ fn render_ppgtt_covers_the_resident_heap_and_bounds_sparse_binds() {
     let hardware = reset();
     let mut tables = ppgtt::PageTables::for_render(8, Platform::Broadwell).unwrap();
     let (physical, local) = request_dma(PAGE).unwrap();
-    // Populate the first page of each 2 MiB region without allocating
-    // a GiB of host memory for this page-table test.
-    for slot in 0..512 {
+    // Cover the full 1152 MiB pool plus room for split mappings
+    // without committing the equivalent amount of host memory.
+    const LEAVES: Word = 768;
+    let beyond = LEAVES << 21;
+    for slot in 0..LEAVES {
         tables.map(slot << 21, physical, PAGE).unwrap();
     }
     let allocated = hardware.0.borrow().memory.len();
-    assert_eq!(tables.map(1 << 30, physical, PAGE), Err(RequestError::Unsupported));
+    assert_eq!(tables.map(beyond, physical, PAGE), Err(RequestError::Unsupported));
     assert_eq!(hardware.0.borrow().memory.len(), allocated);
-    assert_eq!(hardware.0.borrow().ppgtt(tables.root(), 511 << 21), local);
+    assert_eq!(hardware.0.borrow().ppgtt(tables.root(), beyond - (1 << 21)), local);
     tables.unmap(0, PAGE);
-    tables.map(1 << 30, physical, PAGE).unwrap();
-    assert_eq!(hardware.0.borrow().ppgtt(tables.root(), 1 << 30), local);
+    tables.map(beyond, physical, PAGE).unwrap();
+    assert_eq!(hardware.0.borrow().ppgtt(tables.root(), beyond), local);
 }
 
 #[test]

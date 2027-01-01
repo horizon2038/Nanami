@@ -15,13 +15,14 @@ pub mod abi;
 #[path = "mesa/system.rs"]
 pub mod system;
 
-/// Grants stay mapped for reuse until the device exits. Leave at least
-/// half the remaining server heap for Mesa, translation tables and CPU
-/// mappings, and three quarters of free RAM for other services. The
-/// private ANV heap uses up to three quarters of this pool, rounded
-/// down to a page. Driver allocations still share the same hard limit.
+/// Grants stay mapped for reuse until the device exits. Reserve 128 MiB
+/// for display buffers and 256 MiB for Mesa, page tables and CPU mappings.
+/// On smaller heaps retain the equal split. The shared pool includes the
+/// driver's internal allocations and never exceeds a quarter of free RAM.
 pub fn render_budget(heap_bytes: Word, free_bytes: Word) -> Result<Word, RequestError> {
-    let available = (heap_bytes / 2).min(free_bytes / 4);
+    const SERVER_RESERVE: Word = (128 + 256) << 20;
+    let pool = (heap_bytes / 2).max(heap_bytes.saturating_sub(SERVER_RESERVE));
+    let available = pool.min(free_bytes / 4);
     let bytes = available - available % (2 * PAGE_BYTES);
     if bytes == 0 {
         return Err(RequestError::Unsupported);

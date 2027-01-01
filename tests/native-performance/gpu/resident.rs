@@ -20,7 +20,15 @@ fn resident<F: FnMut(Word, Word) -> Retirement>(pages: Word, inspect: F) -> Resi
 #[test]
 fn render_budget_respects_free_ram_and_server_capacity_without_rounding_up() {
     use crate::mesa::render_budget;
-    assert_eq!(render_budget(1 << 30, 4 << 30), Ok(512 << 20));
+    // Coffee Lake desktop at boot. The private ANV heap rounds 3/4
+    // of the resident pool down to a page.
+    let pool = render_budget(1_569_775_616, 7_761_780_736).unwrap();
+    assert_eq!(pool, 1_167_122_432);
+    assert_eq!((pool / 4 * 3) & !(PAGE - 1), 875_339_776);
+    assert_eq!(render_budget(1536 << 20, 8 << 30), Ok(1152 << 20));
+    assert_eq!(render_budget(1 << 30, 4 << 30), Ok(640 << 20));
+    assert_eq!(render_budget(768 << 20, 4 << 30), Ok(384 << 20));
+    assert_eq!(render_budget(512 << 20, 4 << 30), Ok(256 << 20));
     assert_eq!(render_budget(1 << 30, 512 << 20), Ok(128 << 20));
     assert_eq!(render_budget(1 << 30, 256 << 20), Ok(64 << 20));
     assert_eq!(render_budget(8 * PAGE - 1, usize::MAX), Ok(2 * PAGE));

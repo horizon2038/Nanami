@@ -588,7 +588,8 @@ with (logs / "qemu.log").open("w") as diagnostics, validation as overrides:
                 if not capacity:
                     raise RuntimeError("Missing render memory limits")
                 budget, heap, free = map(int, capacity.groups())
-                if budget != min(heap // 2, free // 4) // 8192 * 8192:
+                pool = max(heap // 2, heap - (384 << 20))
+                if budget != min(pool, free // 4) // 8192 * 8192:
                     raise RuntimeError("Unexpected production render memory budget")
                 if args.debian:
                     budget = min(budget, 128 << 20)

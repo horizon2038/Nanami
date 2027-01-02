@@ -3,7 +3,8 @@
 pub enum FaultRoute {
     #[default]
     Central,
-    Counting(u8),
+    Counting { count: u8, needs_page: bool },
+    Cooling(u8),
     Local,
     Disabled,
 }
@@ -69,15 +70,30 @@ impl Reservation {
 impl FaultRoute {
     // Routing changes cost more than a single call. Do not install a receiver
     // on an isolated query or alternate between resolvers for mixed traffic.
-    pub fn observe(&mut self, local: bool) -> bool {
+    pub fn observe(&mut self, local: bool, page: bool) -> bool {
         *self = match (*self, local) {
             (Self::Disabled | Self::Local, _) => return false,
+            (Self::Cooling(0 | 1), _) => Self::Central,
+            (Self::Cooling(n), _) => Self::Cooling(n - 1),
             (_, false) => Self::Central,
-            (Self::Central, true) => Self::Counting(1),
-            (Self::Counting(7), true) => return true,
-            (Self::Counting(count), true) => Self::Counting(count + 1),
+            (Self::Central, true) => Self::Counting { count: 1, needs_page: page },
+            (Self::Counting { count, needs_page }, true) => {
+                // The installation can prove only the current call's page.
+                // After a mixed run, prefer its next memory access. Fall back
+                // to a scalar installation after eight straight scalar calls.
+                if count >= 7 && (page || !needs_page || count >= 14) {
+                    return true;
+                }
+                Self::Counting { count: count + 1, needs_page: needs_page || page }
+            }
         };
         false
+    }
+
+    pub fn handed_back(replies: usize) -> Self {
+        // A workload spanning incompatible pages can immediately miss again.
+        // Use the count only to delay retries, never to authorize a reply.
+        if replies < 4 { Self::Cooling(64) } else { Self::Central }
     }
 }
 

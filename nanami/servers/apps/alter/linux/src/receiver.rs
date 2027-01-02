@@ -72,6 +72,10 @@ impl local::UserMemory for Guest {
         unsafe { (address as *const Word).read_volatile() }
     }
 
+    fn load_u32(&mut self, address: Word) -> u32 {
+        unsafe { (address as *const u32).read_volatile() }
+    }
+
     fn store_byte(&mut self, address: Word, value: u8) {
         unsafe { (address as *mut u8).write_volatile(value); }
     }

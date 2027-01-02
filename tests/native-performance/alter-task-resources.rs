@@ -669,15 +669,15 @@ fn shared_table_grows_at_the_requested_limit_and_reuses_the_lowest_hole() {
 #[test]
 fn fault_peer_waits_for_a_local_run_and_never_rearms_a_disabled_receiver() {
     let mut route = FaultRoute::Central;
-    for _ in 0..7 { assert!(!route.observe(true)); }
-    assert!(!route.observe(false));
-    for _ in 0..7 { assert!(!route.observe(true)); }
-    assert!(route.observe(true));
+    for _ in 0..7 { assert!(!route.observe(true, false)); }
+    assert!(!route.observe(false, false));
+    for _ in 0..7 { assert!(!route.observe(true, false)); }
+    assert!(route.observe(true, false));
     for mut fixed in [FaultRoute::Disabled, FaultRoute::Local] {
         let original = fixed;
         for _ in 0..32 {
-            assert!(!fixed.observe(true));
-            assert!(!fixed.observe(false));
+            assert!(!fixed.observe(true, false));
+            assert!(!fixed.observe(false, false));
         }
         assert!(original == fixed);
     }
@@ -1259,4 +1259,24 @@ fn unsharing_fs_keeps_surviving_members_together_even_when_the_naming_task_leave
             assert_eq!(task.vm_group, 1);
         }
     }
+}
+
+#[test]
+fn fault_peer_prefers_a_verifiable_page_without_starving_scalar_calls() {
+    for first in [true, false] {
+        let mut route = FaultRoute::Central;
+        for i in 0..7 { assert!(!route.observe(true, (i % 2 == 0) == first)); }
+        if first { assert!(!route.observe(true, false)); }
+        assert!(route.observe(true, true));
+    }
+    let mut route = FaultRoute::Central;
+    for _ in 0..7 { assert!(!route.observe(true, true)); }
+    for _ in 0..7 { assert!(!route.observe(true, false)); }
+    assert!(route.observe(true, false));
+    let mut route = FaultRoute::handed_back(0);
+    for i in 0..64 { assert!(!route.observe(i % 2 == 0, false)); }
+    assert!(route == FaultRoute::Central);
+    for _ in 0..7 { assert!(!route.observe(true, false)); }
+    assert!(route.observe(true, true));
+    assert!(FaultRoute::handed_back(4096) == FaultRoute::Central);
 }

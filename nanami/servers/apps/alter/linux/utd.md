@@ -184,13 +184,20 @@ directly. A miss hands the unresolved fault back before changing any guest
 state. The controller detaches the receiver and resumes the original
 instruction. No completed I/O can be restarted this way.
 
-For short vectors the controller may also identify a single readable guest
-page. Admission requires a current, acknowledged private RAM view for this
+The controller samples eight eligible calls before installation. If the
+sample includes memory access but ends with a scalar call, it waits up to
+seven more calls for a page to verify. A handback with fewer than four
+local replies delays the next sample by 64 calls. These hints never
+authorize a page or determine a syscall result.
+
+For short vectors and private futex comparisons the controller may also
+identify a single readable guest page. Admission requires a current, acknowledged private RAM view for this
 VM and mapping generation. Alpha verifies a present readable translation in
 the installation request. A deferred or uncertain mapping leaves routing
 with the controller. The receiver reads aligned words at the original
 guest VA only while the sole VM user is stopped. It samples fresh iovec
-lengths on every fault and never follows a payload pointer. A mapping change
+lengths or the current futex word on every fault and never follows a
+payload pointer. A mapping change
 requires handback first. No controller alias, heap address or capability
 is passed to the receiver.
 
@@ -247,6 +254,7 @@ The AArch64 table includes placeholders for calls absent from its ABI.
 | Local | `getgroups` | Answer size probes and copy the current supplementary groups to one verified page. Hand back undersized buffers and invalid counts. |
 | Local | `sched_get_priority_min` `sched_get_priority_max` | Return the fixed bounds for a recognized policy. |
 | Local | `brk` | Only a query for an already established break. Allocation and changes require the VM owner. |
+| Local | `futex` | A sole VM user can wake an empty private queue or return EAGAIN after a fresh comparison for an untimed private wait. Matching values require central compare and park. |
 | Local | `fcntl` | F_GETFD on a captured private descriptor or F_GETFL for a selected exclusive regular file. |
 | Local | `lseek` | Only SEEK_CUR with zero displacement and an exclusive, library-owned position. |
 | Local | `fstat` | One captured private FD with fixed metadata. Live provider metadata, dynamic sizes and unverified output go to the controller. |
@@ -285,6 +293,6 @@ The AArch64 table includes placeholders for calls absent from its ABI.
 | Controller | `setuid` `setgid` `setreuid` `setregid` `setresuid` `setresgid` `setfsuid` `setfsgid` `setgroups` `capset` `setpgid` `setsid` `setrlimit` `seccomp` `arch_prctl` | Keep policy, privilege errors, target lookup and hardware context changes in one owner. |
 | Controller | `sched_setaffinity` | Check the target session and detach any active receiver. Alpha intersects the requested set with the allowed CPUs and moves the stopped task when necessary. |
 | Controller | `sched_setattr` | Validate the versioned record and apply policy changes after revocation. |
-| Controller | `sched_setparam` `sched_setscheduler` `setpriority` `futex` `rseq` `set_tid_address` `set_robust_list` | Scheduling, wait queues, task-lifetime pointers and unsupported operations retain controller semantics. |
+| Controller | `sched_setparam` `sched_setscheduler` `setpriority` `rseq` `set_tid_address` `set_robust_list` | Scheduling, wait queues, task-lifetime pointers and unsupported operations retain controller semantics. |
 | Controller | `kill` `tkill` `tgkill` `pidfd_send_signal` `rt_sigaction` `rt_sigpending` `rt_sigqueueinfo` `rt_tgsigqueueinfo` `rt_sigreturn` `rt_sigsuspend` `rt_sigtimedwait` `sigaltstack` `signalfd` `signalfd4` `pause` | Signal selection, masks, restart and saved frames depend on live task state. |
 | Controller | `alarm` `setitimer` `timer_create` `timer_delete` `timer_settime` `timerfd_create` `timerfd_settime` `nanosleep` `clock_nanosleep` | Arm, cancel and wake through the common timer and park protocol. |

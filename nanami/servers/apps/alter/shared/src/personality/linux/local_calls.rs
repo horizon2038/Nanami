@@ -15,6 +15,9 @@ pub use clock::{Clock, ClockCall};
 pub const ENTRY_BYTES: usize = 512;
 pub const IMAGE_OFFSET: usize = 7040;
 pub const UNKNOWN: Word = Word::MAX;
+pub const AGAIN: Word = (-11isize) as Word;
+const WAIT_PRIVATE: Word = 128;
+const WAKE_PRIVATE: Word = 129;
 const FD_COUNT: usize = 512;
 pub const PAGE: Word = 4096;
 pub const STAT_WORDS: usize = 18;
@@ -25,6 +28,10 @@ const WORD: usize = core::mem::size_of::<Word>();
 pub trait UserMemory {
     fn stamp(&mut self) -> Option<Word> { None }
     fn load(&mut self, address: Word) -> Word;
+    fn load_u32(&mut self, address: Word) -> u32 {
+        // The dispatcher checks 4-byte alignment and the whole page.
+        (self.load(address & !(WORD - 1)) >> ((address % WORD) * 8)) as u32
+    }
     fn store(&mut self, address: Word, value: Word);
     fn store_byte(&mut self, address: Word, value: u8);
 
@@ -113,6 +120,7 @@ pub enum Call {
     DescriptorFlags(Word),
     FileStatus(Word),
     FilePosition(Word),
+    FutexCompare(Word),
     Read(Word),
     Stat(Word),
     Uname,
@@ -134,6 +142,11 @@ impl Call {
     pub fn decode_for(pid: Word, number: Word, [a, b, c, d, e]: [Word; 5]) -> Option<Self> {
         let own = a == 0 || a == pid;
         match number {
+            // Only the private receiver reaches Rust. With one VM user a
+            // private wake cannot find a waiter, regardless of the count.
+            SYS_FUTEX if b == WAKE_PRIVATE && a & 3 == 0 => Some(Self::Constant(0)),
+            SYS_FUTEX if b == WAIT_PRIVATE && a & 3 == 0 && d == 0 =>
+                Some(Self::FutexCompare(byte_page(a, 4)?)),
             SYS_CLOCK_GETRES if (0..=9).contains(&(a as i32)) => Some(if b == 0 {
                 Self::Constant(0)
             } else { Self::Clock(ClockCall::Resolution) }),
@@ -225,7 +238,7 @@ impl Call {
                 let count = view.groups().len();
                 (size == 0 || count == 0).then_some(count)
             }
-            Self::Record(_) | Self::Clock(_) => None,
+            Self::Record(_) | Self::Clock(_) | Self::FutexCompare(_) => None,
             Self::Value(field) => Some(field.get(&view.settings())),
             Self::TaskId => Some(view.pid()),
             Self::Identity(nr) => view.identity(nr),
@@ -251,6 +264,7 @@ impl Call {
     /// user memory a second time to predict the result of a future call.
     pub fn admits(self, view: &impl View, result: Word) -> bool {
         match self {
+            Self::FutexCompare(_) => result == AGAIN,
             Self::Clock(query) => query.admits(&view.clock(), result),
             Self::Uname | Self::Priority | Self::Record(_) => result == 0,
             Self::Affinity => result == WORD && view.cpu_mask() != 0,
@@ -299,7 +313,7 @@ impl Call {
 
     pub fn input_page(self) -> Option<Word> {
         match self {
-            Self::ReadVector { page, .. } | Self::DiscardVector { page, .. } => Some(page),
+            Self::FutexCompare(page) | Self::ReadVector { page, .. } | Self::DiscardVector { page, .. } => Some(page),
             _ => None,
         }
     }
@@ -455,6 +469,12 @@ impl Snapshot {
     pub fn dispatch(&self, number: Word, args: [Word; 5], mut memory: impl UserMemory) -> Option<Word> {
         let call = Call::decode_for(self.pid, number, args)?;
         let args = [args[0], args[1], args[2]];
+        if let Call::FutexCompare(page) = call {
+            // Read the current value, never the one seen at installation.
+            // A match needs a serialized compare and park in the controller.
+            return (self.input_page == page && memory.load_u32(args[0]) != args[2] as u32)
+                .then_some(AGAIN);
+        }
         if let Call::Clock(query) = call {
             if query.writes() && query.page(args)? != self.output_page { return None; }
             return query.execute(&self.clock, args, &mut memory);

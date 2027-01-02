@@ -31,6 +31,7 @@ mod native {
     const _: () = assert!(CODE.len() <= local::IMAGE_OFFSET);
     const _: () =
         assert!(local::IMAGE_OFFSET + size_of::<local::Snapshot>() <= FAULT_RECEIVER_PRIVATE_IMAGE_BYTES);
+    const _: () = assert!(local::AGAIN == -(super::super::EAGAIN as isize) as Word);
     const _: () = assert!(local::GETFD == LINUX_F_GETFD && LINUX_FD_CLOEXEC == 1);
     const _: () = assert!(local::GETFL == LINUX_F_GETFL && local::SEEK_CUR == posix::POSIX_SEEK_CUR);
 
@@ -136,13 +137,19 @@ mod native {
         args: [Word; 6],
         result: isize,
     ) -> Result<(), ()> {
+        if matches!(process.fault_route, Route::Cooling(_)) {
+            let mut route = process.fault_route;
+            route.observe(false, false);
+            runtime.fault_routes[process.slot].set(route);
+            return Ok(());
+        }
         // No VM operation or guest pointer may enter the isolated path.
         // Avoid the full admission path on unrelated calls.
         if process.mode == nanami_uapi::alter::ExecutionMode::Isolated
             && (result < 0 || !(matches!(number, SYS_GETPID | SYS_GETTID | SYS_SCHED_YIELD)
                 || local::IDENTITIES.contains(&number)))
         {
-            if matches!(process.fault_route, Route::Counting(_)) {
+            if matches!(process.fault_route, Route::Counting { .. }) {
                 runtime.fault_routes[process.slot].set(Route::Central);
             }
             return Ok(());
@@ -172,11 +179,12 @@ mod native {
             return Ok(());
         }
         let Some(call) =
-            local::Call::decode_for(pid, number, [args[0], args[1], args[2], args[3], args[4]]).filter(|_| result >= 0)
+            local::Call::decode_for(pid, number, [args[0], args[1], args[2], args[3], args[4]])
+                .filter(|call| result >= 0 || matches!(call, local::Call::FutexCompare(_)))
         else {
             // The original lookup already supplied the route. Only a broken
             // run of eligible calls needs an update to the task record.
-            if matches!(route, Route::Counting(_)) {
+            if matches!(route, Route::Counting { .. }) {
                 runtime.fault_routes[slot].set(Route::Central);
             }
             return Ok(());
@@ -210,11 +218,12 @@ mod native {
         #[cfg(feature = "syscall-scope")]
         if matches {
             runtime.syscall_scope.receiver_sample(match route {
-                Route::Counting(n) => n + 1,
+                Route::Counting { count, .. } => count + 1,
                 _ => 1,
             });
         }
-        if !next.observe(matches) {
+        let page = !scalar && (call.writes_memory(result as Word) || call.input_page().is_some());
+        if !next.observe(matches, page) {
             if next != route { runtime.fault_routes[slot].set(next); }
             return Ok(());
         }
@@ -691,6 +700,8 @@ pub fn request(runtime: &mut Runtime, request: ServiceRequest) -> Option<ReplyAc
         || a9n_abi::arch::process_control_block::resume(pcb).is_err()
     {
         super::signals_runtime::terminate(runtime, pid, 11);
+    } else {
+        runtime.fault_routes[index].set(Route::handed_back(request.arg0));
     }
     if option_env!("NANAMI_UTD_DIAG") == Some("1") {
         nanami_runtime::println!(

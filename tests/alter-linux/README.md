@@ -664,7 +664,7 @@ Build the x86-64 fixtures from the repository root.
 
 ```sh
 mkdir -p out/utd
-for test in utd-queries utd-settings utd-clock utd-file posix-library posix-descriptors; do
+for test in utd-queries utd-settings utd-clock utd-file utd-futex posix-library posix-descriptors; do
     cc -O2 -pthread -static -no-pie -Wall -Wextra -Werror \
         "tests/alter-linux/$test.c" -o "out/utd/$test"
 done
@@ -682,6 +682,8 @@ the same disk. Require status zero and the corresponding `-PASS` line.
   realtime, clock resolution, CPU clocks and invalid arguments.
 - `utd-file` checks descriptor flags, status flags and zero-displacement
   seeks before and after dup, cross-process changes and final close.
+- `utd-futex` checks untimed private wait mismatches, a matching wait
+  interrupted by a signal, alignment, timeouts and a real pthread wake.
 - [`posix-library`](../native-performance/posix-io.md) checks file operations
   and advisory locks with the library linked into Alter.
 - `posix-descriptors` opens 4,096 regular files and duplicates each

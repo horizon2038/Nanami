@@ -642,3 +642,33 @@ fn only_the_selected_exclusive_description_serves_status_and_position_queries() 
     assert_eq!(call.resolve(&state), None);
     assert_eq!(cursor.resolve(&state), None);
 }
+
+#[test]
+fn private_futex_wait_rechecks_the_word_and_only_returns_again() {
+    let guest = Guest::default();
+    let mut state = local::Snapshot::capture(&guest);
+    let p = PAGE + local::PAGE - 4;
+    let args = [p, 128, 7, 0, 0];
+    let reject = |_| unreachable!("unexpected memory access");
+    let wait = local::Call::decode_for(42, SYS_FUTEX, args).unwrap();
+    assert_eq!(wait.input_page(), Some(PAGE));
+    assert!(wait.admits(&guest, local::AGAIN));
+    assert!(!wait.admits(&guest, 0));
+    assert!(!wait.admits(&guest, (-14isize) as Word));
+    assert_eq!(state.dispatch(SYS_FUTEX, args, reject), None);
+    state.authorize_input(PAGE);
+    assert_eq!(state.dispatch(SYS_FUTEX, args, |address| {
+        assert_eq!(address, p - 4);
+        8 << 32 | 7
+    }), Some(local::AGAIN));
+    assert_eq!(state.dispatch(SYS_FUTEX, args, |_| 7 << 32), None);
+    assert_eq!(state.execute(SYS_FUTEX, [p - 4, 128, 7], |_| 7), None);
+    assert_eq!(state.execute(SYS_FUTEX, [p, 129, 1], reject), Some(0));
+    for request in [
+        [p + 4, 128, 7, 0, 0], [p + 1, 128, 7, 0, 0], [p + 1, 129, 1, 0, 0],
+        [0, 128, 7, 0, 0], [p, 128, 7, PAGE, 0], [p, 128 | 256, 7, 0, 0],
+        [p, 0, 7, 0, 0], [p, 1, 1, 0, 0], [p, 137, 7, 0, 0], [p, 138, 1, 0, 0],
+    ] {
+        assert_eq!(state.dispatch(SYS_FUTEX, request, reject), None);
+    }
+}

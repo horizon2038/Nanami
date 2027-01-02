@@ -2,9 +2,8 @@
 //! operations reach VFS. The scratch buffer belongs to the same caller.
 use super::*;
 use io::ReadAt;
-use mapping::Page;
 use namespace::Open;
-use vfs::{PathCredentials, PathError};
+use vfs::{FilePage, PathCredentials, PathError};
 
 use filesystem::Stat;
 
@@ -432,7 +431,7 @@ pub fn posix_read_dir_biased(
 }
 
 pub fn posix_map_read_page(posix: &Posix, fd: Word, offset: Word) -> Result<Word, RequestError> {
-    mapping::map_page(&mut posix.state.borrow_mut(), fd, offset, 0, Page::Read)
+    mapping::map_page(&posix.state.borrow(), fd, offset, FilePage::Read)
 }
 
 pub fn posix_map_write_page(
@@ -441,15 +440,22 @@ pub fn posix_map_write_page(
     offset: Word,
     size: Word,
 ) -> Result<Word, RequestError> {
-    mapping::map_page(&mut posix.state.borrow_mut(), fd, offset, size, Page::Write)
+    mapping::map_page(
+        &posix.state.borrow(),
+        fd,
+        offset,
+        FilePage::Write {
+            observed_size: size,
+        },
+    )
 }
 
 pub fn posix_map_scratch_page(posix: &Posix, fd: Word, offset: Word) -> Result<Word, RequestError> {
-    mapping::map_page(&mut posix.state.borrow_mut(), fd, offset, 0, Page::Scratch)
+    mapping::map_page(&posix.state.borrow(), fd, offset, FilePage::Scratch)
 }
 
 pub fn posix_unmap_read_page(posix: &Posix, fd: Word, offset: Word) -> Result<(), RequestError> {
-    mapping::map_page(&mut posix.state.borrow_mut(), fd, offset, 0, Page::Unmap).map(drop)
+    mapping::map_page(&posix.state.borrow(), fd, offset, FilePage::Unmap).map(drop)
 }
 
 pub fn posix_ftruncate(posix: &Posix, fd: Word, length: Word) -> Result<(), RequestError> {

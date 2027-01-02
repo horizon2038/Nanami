@@ -11,6 +11,10 @@ mod state;
 mod path;
 #[path = "../../../nanami/servers/libs/nanami-posix/src/filesystem.rs"]
 mod filesystem;
+#[path = "../../../nanami/servers/libs/nanami-posix/src/mapping.rs"]
+mod mapping;
+#[path = "../../../nanami/servers/libs/nanami-posix/src/environment.rs"]
+mod environment;
 use state::*;
 #[path = "library_cursor.rs"]
 mod cursor_tests;
@@ -827,4 +831,70 @@ fn stat_and_fstat_of_virtual_devices_agree_without_vfs() {
         assert_eq!(filesystem::fstat(&r, fd, 0), Err(RequestError::Status(OS_RESPONSE_INVALID_DESCRIPTOR)));
     }
     BACKEND.with_borrow(|b| assert!(b.calls.is_empty()));
+}
+
+#[test]
+fn file_page_checks_rights_and_validates_the_vfs_address_before_exposure() {
+    use vfs::FilePage::*;
+    let mut r = runtime();
+    let map = |r: &Runtime, mode| mapping::map_page(r, 4, 4096, mode);
+    for mode in [Scratch, Write { observed_size: 4608 }] {
+        assert_eq!(map(&r, mode), Err(RequestError::Status(OS_RESPONSE_PERMISSION_DENIED)));
+    }
+    assert_eq!(mapping::map_page(&r, 7, 4096, Read), Err(RequestError::Status(OS_RESPONSE_INVALID_DESCRIPTOR)));
+    BACKEND.with_borrow(|b| assert!(b.calls.is_empty()));
+    r.open_files[0].status_flags = POSIX_O_WRITABLE;
+    for mode in [Read, Scratch, Write { observed_size: 4608 }] {
+        for malformed in [0, 1, 4097] {
+            BACKEND.with_borrow_mut(|b| b.result = Some(Ok(malformed)));
+            assert_eq!(map(&r, mode), Err(RequestError::Protocol));
+        }
+        BACKEND.with_borrow_mut(|b| b.result = Some(Ok(0x5000)));
+        assert_eq!(map(&r, mode), Ok(0x5000));
+        BACKEND.with_borrow_mut(|b| b.result = Some(Ok(0)));
+        assert_eq!(map(&r, Unmap), Ok(0));
+    }
+}
+
+#[test]
+fn statfs_returns_metadata_without_overwriting_the_callers_scratch() {
+    let mut r = runtime();
+    let mut stats = vfs::FilesystemStats { blocks: 123, files: 42, ..Default::default() };
+    r.vfs_shm = &mut stats as *mut _ as Word;
+    r.vfs_shm_size = core::mem::size_of_val(&stats);
+    let mut sentinel = [0xbb; 256];
+    r.session.shm_local = sentinel.as_mut_ptr() as Word;
+    r.session.shm_size = sentinel.len();
+    let observed = mapping::statfs(&r, 3).unwrap();
+    assert_eq!((observed.blocks, observed.files), (123, 42));
+    r.open_files[0].kind = FdKind::DevZero;
+    assert_eq!(mapping::statfs(&r, 4).unwrap().block_size, 4096);
+    assert_eq!(sentinel, [0xbb; 256]);
+}
+
+#[test]
+fn environment_is_local_to_the_context_and_checks_both_buffer_lengths() {
+    let mut r = runtime();
+    let mut scratch = [0xa5; 64];
+    scratch[..8].copy_from_slice(b"PATH/bin");
+    r.session.shm_local = scratch.as_mut_ptr() as Word;
+    r.session.shm_size = scratch.len();
+    environment::init_default_environment(&mut r.session);
+    let count = environment::env_count(&r);
+    environment::setenv(&mut r, 0, 4, 4, 4).unwrap();
+    assert_eq!(environment::env_count(&r), count);
+    for (offset, size) in [(Word::MAX, 4), (61, 4), (32, 3)] {
+        assert_eq!(environment::getenv(&mut r, 0, 4, offset, size),
+            Err(RequestError::Status(OS_RESPONSE_INVALID_ARGUMENT)));
+    }
+    assert!(scratch[8..].iter().all(|&v| v == 0xa5));
+    assert_eq!(environment::getenv(&mut r, 0, 4, 60, 4), Ok(4));
+    assert_eq!(&scratch[60..], b"/bin");
+    assert_eq!(environment::env_at(&mut r, 0, 16, 9), Ok((4, 4)));
+    assert_eq!(&scratch[16..25], b"PATH=/bin");
+    environment::unsetenv(&mut r, 0, 4).unwrap();
+    assert_eq!(environment::env_count(&r), count - 1);
+    assert_eq!(environment::getenv(&mut r, 0, 4, 60, 4),
+        Err(RequestError::Status(OS_RESPONSE_INVALID_DESCRIPTOR)));
+    BACKEND.with_borrow(|backend| assert!(backend.calls.is_empty()));
 }

@@ -1157,13 +1157,14 @@ page leaseや新しいnotificationは作らない。
 ライブラリは通常ファイルのFDと4096バイト境界のオフセットを受け取る。FDを
 VFS handleへ変換し、`VFS_REQUEST_MAP_READ_PAGE=0x9118` /
 `UNMAP_READ_PAGE=0x9119`へ転送する。VFS側のarg0=owned handle、arg1=offset、
-arg2=peer PIDである。ライブラリは自身のネイティブPIDをpeerに設定する。MAPの通常OK replyのdetail0はpeer側のpage VA、detail1=0。
+arg2は予約済みで0を渡す。VFSは認証済みの呼び出し元がhandleを所有していることを確認し、
+そのプロセスにページを共有する。MAPの通常OK replyのdetail0は呼び出し元のpage VA、detail1=0。
 
 VFSはinode/offsetごとに一つのNormal/WB RAM pageを保持し、Alphaの既存
 MAPPING_SHAREでpeerへaliasを作る。これはbulk-transfer bufferでもprivateな
 file snapshotでもない。通常WRITE/WRITE_DELEGATEDは該当pageの内容も更新する。
 peerは自身のaliasと下流aliasを削除してからUNMAPを呼び、最後のleaseでVFS側
-pageを解放する。leaseはowner/handle/peer/offsetで追跡し、callerはlease期間中
+pageを解放する。leaseはowner/handle/inode/offsetで追跡し、callerはlease期間中
 handleを保持する。Alterはhidden FDを保持し、fork/partial unmap/exec/exit時の
 alias管理に既存memfd機構を使用する。guestのwrite permissionは付与しない。
 peerであるmapper自身のaliasはAlphaの通常RAM共有でありR/Wである。read-onlyは

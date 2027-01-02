@@ -60,7 +60,7 @@ struct ClientSession {
 mod file_versions;
 struct Ext2Runtime {
     file_versions: file_versions::Versions,
-    handles: [FileHandle; 2],
+    handles: Vec<FileHandle>,
     mapped_pages: mapped_pages::Pages,
     frozen_by: Option<Word>,
     data: Vec<u8>,
@@ -141,12 +141,13 @@ fn read_file(
 fn runtime() -> Ext2Runtime {
     ALPHA.with(|alpha| *alpha.borrow_mut() = Alpha::default());
     Ext2Runtime {
-        handles: [FileHandle {
+        // Each native owner has two independent handles on the same inode.
+        handles: (0..4116 * 2).map(|slot| FileHandle {
             active: true,
-            owner_pid: 10,
+            owner_pid: slot / 2,
             inode: 7,
             mode: EXT2_S_IFREG,
-        }; 2],
+        }).collect(),
         mapped_pages: mapped_pages::Pages::new(),
         file_versions: file_versions::Versions::new(),
         frozen_by: None,
@@ -190,7 +191,7 @@ fn indexed_write_updates_preserve_every_alias_byte_and_large_range_fallback() {
 #[test]
 fn lease_lookup_at_capacity_and_permuted_removal_preserve_counts() {
     let mut r = runtime();
-    assert_eq!(r.mapped_pages.lease_record_bytes(), 40);
+    assert_eq!(r.mapped_pages.lease_record_bytes(), 32);
     for peer in 20..4116 {
         assert_eq!(mapped_pages::handle(request(0, peer, 0, false), &mut r).0, OS_RESPONSE_OK);
     }
@@ -327,17 +328,17 @@ fn last_page_release_does_not_scan_unrelated_leases() {
     ALPHA.with(|alpha| assert!(alpha.borrow().pages.is_empty()));
     runtime.mapped_pages.assert_consistent();
 }
-fn request(handle: Word, peer: Word, offset: Word, unmap: bool) -> ServiceRequest {
+fn request(fd: Word, owner: Word, offset: Word, unmap: bool) -> ServiceRequest {
     ServiceRequest {
-        identifier: 10,
+        identifier: owner,
         code: if unmap {
             vfs::VFS_REQUEST_UNMAP_READ_PAGE
         } else {
             vfs::VFS_REQUEST_MAP_READ_PAGE
         },
-        arg0: handle,
+        arg0: owner * 2 + fd,
         arg1: offset,
-        arg2: peer,
+        arg2: 0,
         arg3: 0,
     }
 }
@@ -402,7 +403,7 @@ fn partial_eof_is_zero_and_cross_page_updates_only_touch_intersections() {
 }
 
 #[test]
-fn leases_validate_owner_handle_peer_and_offset_before_allocation_or_release() {
+fn leases_validate_owner_handle_and_offset_before_allocation_or_release() {
     let mut runtime = runtime();
     for bad in [
         request(2, 20, 0, false),
@@ -413,6 +414,10 @@ fn leases_validate_owner_handle_peer_and_offset_before_allocation_or_release() {
         assert_ne!(mapped_pages::handle(bad, &mut runtime).0, OS_RESPONSE_OK);
     }
     let mut bad = request(0, 20, 0, false);
+    bad.arg2 = 99;
+    assert_ne!(mapped_pages::handle(bad, &mut runtime).0, OS_RESPONSE_OK);
+    ALPHA.with_borrow(|alpha| assert!(alpha.shares.is_empty()));
+    bad.arg2 = 0;
     bad.identifier = 99;
     assert_eq!(
         mapped_pages::handle(bad, &mut runtime).0,
@@ -423,7 +428,12 @@ fn leases_validate_owner_handle_peer_and_offset_before_allocation_or_release() {
         mapped_pages::handle(request(0, 20, 0, false), &mut runtime).0,
         OS_RESPONSE_OK
     );
+    ALPHA.with_borrow(|alpha| {
+        assert_eq!(alpha.shares.len(), 1);
+        assert_eq!(alpha.shares[0].0, 20);
+    });
     for bad in [
+        ServiceRequest { arg2: 20, ..request(0, 20, 0, true) },
         request(1, 20, 0, true),
         request(0, 21, 0, true),
         request(0, 20, 4096, true),

@@ -19,10 +19,10 @@ static LEASE_KEY_CHECKS: core::sync::atomic::AtomicUsize = core::sync::atomic::A
 #[cfg(test)]
 static UPDATE_PAGE_CHECKS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-fn lease_matches(lease: &Lease, owner: Word, handle: Word, peer: Word, inode: u32, offset: usize) -> bool {
+fn lease_matches(lease: &Lease, owner: Word, handle: Word, inode: u32, offset: usize) -> bool {
     #[cfg(test)]
     LEASE_KEY_CHECKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    lease.owner == owner && lease.handle == handle && lease.peer == peer
+    lease.owner == owner && lease.handle == handle
         && lease.inode == inode && lease.offset as usize == offset
 }
 
@@ -48,7 +48,6 @@ const _: () = assert!(core::mem::size_of::<Page>()
 struct Lease {
     owner: Word,
     handle: Word,
-    peer: Word,
     inode: u32,
     previous_in_bucket: u32,
     next_in_bucket: u32,
@@ -57,7 +56,7 @@ struct Lease {
 
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::size_of::<Lease>()
-    == core::mem::size_of::<(Word, Word, Word, u32, usize)>());
+    == core::mem::size_of::<(Word, Word, u32, u32, u32, u32)>());
 
 pub(super) struct Pages {
     pages: Vec<Page>,
@@ -108,7 +107,7 @@ impl Pages {
                 seen_leases[index] = true;
                 let lease = &self.leases[index];
                 assert_eq!(lease.previous_in_bucket, previous);
-                assert_eq!(Self::lease_bucket(lease.owner, lease.handle, lease.peer, lease.inode, lease.offset as usize), bucket);
+                assert_eq!(Self::lease_bucket(lease.owner, lease.handle, lease.inode, lease.offset as usize), bucket);
                 previous = link;
                 link = lease.next_in_bucket;
             }
@@ -148,18 +147,18 @@ impl Pages {
         }
     }
 
-    fn lease_bucket(owner: Word, handle: Word, peer: Word, inode: u32, offset: usize) -> usize {
+    fn lease_bucket(owner: Word, handle: Word, inode: u32, offset: usize) -> usize {
         let hash = owner.wrapping_mul(0x9e37_79b1) ^ handle.wrapping_mul(0x85eb_ca6b)
-            ^ peer.wrapping_mul(0xc2b2_ae35) ^ inode as usize ^ (offset / PAGE_BYTES);
+            ^ inode as usize ^ (offset / PAGE_BYTES);
         (hash ^ (hash >> 8) ^ (hash >> 16)) % LEASE_BUCKETS
     }
 
-    fn find_lease(&self, owner: Word, handle: Word, peer: Word, inode: u32, offset: usize) -> Option<usize> {
-        let mut link = self.lease_heads[Self::lease_bucket(owner, handle, peer, inode, offset)];
+    fn find_lease(&self, owner: Word, handle: Word, inode: u32, offset: usize) -> Option<usize> {
+        let mut link = self.lease_heads[Self::lease_bucket(owner, handle, inode, offset)];
         while link != 0 {
             let index = link as usize - 1;
             let lease = &self.leases[index];
-            if lease_matches(lease, owner, handle, peer, inode, offset) {
+            if lease_matches(lease, owner, handle, inode, offset) {
                 return Some(index);
             }
             link = lease.next_in_bucket;
@@ -168,7 +167,7 @@ impl Pages {
     }
 
     fn insert_lease(&mut self, mut lease: Lease) {
-        let bucket = Self::lease_bucket(lease.owner, lease.handle, lease.peer, lease.inode, lease.offset as usize);
+        let bucket = Self::lease_bucket(lease.owner, lease.handle, lease.inode, lease.offset as usize);
         let link = (self.leases.len() + 1) as u32;
         lease.previous_in_bucket = 0;
         lease.next_in_bucket = self.lease_heads[bucket];
@@ -181,7 +180,7 @@ impl Pages {
 
     fn remove_lease(&mut self, index: usize) {
         let lease = &self.leases[index];
-        let bucket = Self::lease_bucket(lease.owner, lease.handle, lease.peer, lease.inode, lease.offset as usize);
+        let bucket = Self::lease_bucket(lease.owner, lease.handle, lease.inode, lease.offset as usize);
         let (previous, next) = (lease.previous_in_bucket, lease.next_in_bucket);
         if previous == 0 {
             self.lease_heads[bucket] = next;
@@ -195,7 +194,7 @@ impl Pages {
         self.leases.swap_remove(index);
         if index != last {
             let moved = &self.leases[index];
-            let bucket = Self::lease_bucket(moved.owner, moved.handle, moved.peer, moved.inode, moved.offset as usize);
+            let bucket = Self::lease_bucket(moved.owner, moved.handle, moved.inode, moved.offset as usize);
             let (previous, next) = (moved.previous_in_bucket, moved.next_in_bucket);
             let link = (index + 1) as u32;
             if previous == 0 {
@@ -410,13 +409,13 @@ fn operate(request: ServiceRequest, runtime: &mut Ext2Runtime) -> Result<Word, R
             nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR,
         ))?;
     let offset = request.arg1;
-    if offset & (PAGE_BYTES - 1) != 0 || request.arg2 == 0 {
+    if offset & (PAGE_BYTES - 1) != 0 || request.arg2 != 0 || request.identifier == 0 {
         return Err(RequestError::InvalidArgument);
     }
     if request.code == nanami_client::vfs::VFS_REQUEST_UNMAP_READ_PAGE {
         let index = runtime
             .mapped_pages
-            .find_lease(request.identifier, request.arg0, request.arg2, file.inode, offset)
+            .find_lease(request.identifier, request.arg0, file.inode, offset)
             .ok_or(RequestError::InvalidArgument)?;
         let page = runtime
             .mapped_pages
@@ -514,7 +513,7 @@ fn operate(request: ServiceRequest, runtime: &mut Ext2Runtime) -> Result<Word, R
     };
     let address = runtime.mapped_pages.pages[page].address;
     let peer_address =
-        match nanami_runtime::request_mapping_share(request.arg2, address, PAGE_BYTES) {
+        match nanami_runtime::request_mapping_share(request.identifier, address, PAGE_BYTES) {
             Ok(peer) => peer,
             Err(error) => {
                 if runtime.mapped_pages.pages[page].lease_count == 0 {
@@ -532,7 +531,6 @@ fn operate(request: ServiceRequest, runtime: &mut Ext2Runtime) -> Result<Word, R
     runtime.mapped_pages.insert_lease(Lease {
         owner: request.identifier,
         handle: request.arg0,
-        peer: request.arg2,
         inode: file.inode,
         previous_in_bucket: 0,
         next_in_bucket: 0,
@@ -585,41 +583,40 @@ fn colliding_page_keys_keep_chains_valid_when_slots_move() {
 fn colliding_lease_keys_keep_both_links_valid_when_slots_move() {
     let mut pages = Pages::new();
     let mut covered = [false; LEASE_BUCKETS];
-    for peer in 1..=4096 {
-        covered[Pages::lease_bucket(10, 0, peer, 7, 0)] = true;
+    for handle in 1..=4096 {
+        covered[Pages::lease_bucket(10, handle, 7, 0)] = true;
     }
     assert!(covered.into_iter().all(|present| present));
     pages.pages.push(Page { inode: 7, offset: 0, address: 1, lease_count: 128, next_in_bucket: 0 });
     pages.rebuild_buckets();
     let mut keys = Vec::new();
     for index in 0..128 {
-        let (owner, handle) = (1 + index % 7, index % 11);
-        let mut peer = index * 65536 + 1;
-        while Pages::lease_bucket(owner, handle, peer, 7, 0) != 3 {
-            peer += 1;
-            assert!(peer < (index + 1) * 65536, "collision fixture must terminate");
+        let owner = 1 + index % 7;
+        let mut handle = index * 65536 + 1;
+        while Pages::lease_bucket(owner, handle, 7, 0) != 3 {
+            handle += 1;
+            assert!(handle < (index + 1) * 65536, "collision fixture must terminate");
         }
-        keys.push((owner, handle, peer));
-        pages.insert_lease(Lease { owner, handle, peer, inode: 7, offset: 0, previous_in_bucket: 0, next_in_bucket: 0 });
+        keys.push((owner, handle));
+        pages.insert_lease(Lease { owner, handle, inode: 7, offset: 0, previous_in_bucket: 0, next_in_bucket: 0 });
     }
     for step in 0..128 {
-        for &(owner, handle, peer) in &keys {
-            for (owner, handle, peer, inode, offset) in [
-                (owner, handle, peer, 7, 0),
-                (owner + 1, handle, peer, 7, 0),
-                (owner, handle + 1, peer, 7, 0),
-                (owner, handle, peer + 1, 7, 0),
-                (owner, handle, peer, 8, 0),
-                (owner, handle, peer, 7, PAGE_BYTES),
+        for &(owner, handle) in &keys {
+            for (owner, handle, inode, offset) in [
+                (owner, handle, 7, 0),
+                (owner + 1, handle, 7, 0),
+                (owner, handle + 1, 7, 0),
+                (owner, handle, 8, 0),
+                (owner, handle, 7, PAGE_BYTES),
             ] {
                 let expected = pages.leases.iter().position(|lease| lease.owner == owner
-                    && lease.handle == handle && lease.peer == peer && lease.inode == inode && lease.offset as usize == offset);
-                assert_eq!(pages.find_lease(owner, handle, peer, inode, offset), expected);
+                    && lease.handle == handle && lease.inode == inode && lease.offset as usize == offset);
+                assert_eq!(pages.find_lease(owner, handle, inode, offset), expected);
             }
         }
         pages.assert_consistent();
-        let (owner, handle, peer) = keys[step * 17 % 128];
-        let index = pages.find_lease(owner, handle, peer, 7, 0).unwrap();
+        let (owner, handle) = keys[step * 17 % 128];
+        let index = pages.find_lease(owner, handle, 7, 0).unwrap();
         pages.remove_lease(index);
         pages.pages[0].lease_count -= 1;
     }

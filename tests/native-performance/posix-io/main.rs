@@ -166,6 +166,19 @@ pub fn call_port(
     offset: Word,
     words: Word,
 ) -> Result<(Word, Word, Word), RequestError> {
+    if code == vfs::VFS_REQUEST_FSTATFS {
+        assert_eq!((fd, buffer, len, offset, words), (9, 0, 0, 0, 2));
+        return Ok((OS_RESPONSE_OK, 0, 0));
+    }
+    if matches!(code, vfs::VFS_REQUEST_MAP_READ_PAGE | vfs::VFS_REQUEST_UNMAP_READ_PAGE
+        | vfs::VFS_REQUEST_MAP_SCRATCH_PAGE | vfs::VFS_REQUEST_MAP_WRITE_PAGE)
+    {
+        let write = code == vfs::VFS_REQUEST_MAP_WRITE_PAGE;
+        assert_eq!((fd, buffer, len), (9, 4096, 0));
+        assert_eq!((offset, words), if write { (4608, 5) } else { (0, 4) });
+        let value = record(Call { code, handle: fd, offset: buffer, len: offset, delegate: 0, buffer: 0 })?;
+        return Ok((OS_RESPONSE_OK, value, 0));
+    }
     if code == vfs::VFS_REQUEST_FLOCK {
         assert_eq!((words, offset), (4, 0));
         return ext2::flock_wire(fd, buffer, len);

@@ -651,3 +651,36 @@ pub fn vfs_reclaim_read_cursor(
     if offset > isize::MAX as Word || reserved != 0 { return Err(RequestError::Protocol); }
     Ok(offset)
 }
+
+/// Populate FilesystemStats at offset zero of the calling session's control window.
+pub fn vfs_fstatfs(port: CapabilityDescriptor, handle: Word) -> Result<(), RequestError> {
+    let (status, _, _) = call_port(port, super::VFS_REQUEST_FSTATFS, handle, 0, 0, 0, 2)?;
+    if status != OS_RESPONSE_OK { return Err(RequestError::Status(status)); }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FilePage {
+    Read,
+    Unmap,
+    Scratch,
+    Write { observed_size: Word },
+}
+
+/// Page aliases are always returned to the authenticated handle owner.
+pub fn vfs_file_page(
+    port: CapabilityDescriptor, handle: Word, offset: Word, operation: FilePage,
+) -> Result<Word, RequestError> {
+    let (code, size, words) = match operation {
+        FilePage::Read => (super::VFS_REQUEST_MAP_READ_PAGE, 0, 4),
+        FilePage::Unmap => (super::VFS_REQUEST_UNMAP_READ_PAGE, 0, 4),
+        FilePage::Scratch => (super::VFS_REQUEST_MAP_SCRATCH_PAGE, 0, 4),
+        FilePage::Write { observed_size } => (super::VFS_REQUEST_MAP_WRITE_PAGE, observed_size, 5),
+    };
+    let (status, address, _) = call_port(port, code, handle, offset, 0, size, words)?;
+    if status != OS_RESPONSE_OK { return Err(RequestError::Status(status)); }
+    if operation != FilePage::Unmap && (address == 0 || address & 4095 != 0) {
+        return Err(RequestError::Protocol);
+    }
+    Ok(address)
+}

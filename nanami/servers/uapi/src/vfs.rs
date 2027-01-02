@@ -55,15 +55,15 @@ pub const VFS_REQUEST_FSETATTR_AS: Word = 0x913c;
 /// Descriptor and permission bits (0000..7777). Uses VFS path-error replies.
 pub const VFS_REQUEST_FCHMOD: Word = 0x9117;
 /// Read-only shared file page: arg0 owned handle, arg1 aligned file offset,
-/// arg2 peer PID. Returns a page-aligned alias in that peer. UNMAP releases
-/// its lease after the peer has removed its alias; the open handle stays live.
+/// arg2 reserved (zero). The authenticated owner receives the page-aligned
+/// alias. Remove it before UNMAP and hold the open handle until release.
 /// The trusted mapper must restrict downstream aliases to read-only access.
 pub const VFS_REQUEST_MAP_READ_PAGE: Word = 0x9118;
 pub const VFS_REQUEST_UNMAP_READ_PAGE: Word = 0x9119;
 /// Same lease and release protocol as MAP_READ_PAGE, but allows a writable
 /// alias of an unlinked regular file. The provider checks the live inode.
 pub const VFS_REQUEST_MAP_SCRATCH_PAGE: Word = 0x9137;
-/// Writable shared page for a regular file. Supply handle, offset, authenticated peer and observed inode size.
+/// Writable shared page for a regular file. Supply handle, offset, zero and observed inode size.
 /// The page must start below the observed size. A smaller current inode is rejected.
 /// Keep the same lease and last-release protocol as MAP_READ_PAGE.
 pub const VFS_REQUEST_MAP_WRITE_PAGE: Word = 0x9138;

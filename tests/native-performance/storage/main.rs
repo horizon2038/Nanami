@@ -55,6 +55,7 @@ struct Ext2GroupDescriptor {
     inode_table_block: u32,
 }
 struct Ext2Runtime {
+    metadata: metadata_revision::Publisher<2>,
     superblock: Ext2Superblock,
     groups: Vec<Ext2GroupDescriptor>,
     group_count: usize,
@@ -297,6 +298,8 @@ pub mod block {
 }
 #[path = "../../../nanami/servers/core-services/ext2-server/src/block_cache.rs"]
 mod block_cache;
+#[path = "../../../nanami/servers/core-services/ext2-server/src/metadata_revision.rs"]
+mod metadata_revision;
 #[path = "../../../nanami/servers/core-services/ext2-server/src/block_io.rs"]
 mod block_io;
 #[path = "../../../nanami/servers/core-services/ext2-server/src/bitmap_alloc.rs"]
@@ -456,6 +459,7 @@ fn runtime_with_window(mapping: Vec<u32>, window: usize, cache_budget: usize) ->
         }
     });
     Ext2Runtime {
+        metadata: metadata_revision::Publisher::new(),
         superblock: Ext2Superblock::default(),
         groups: Vec::new(),
         group_count: 0,

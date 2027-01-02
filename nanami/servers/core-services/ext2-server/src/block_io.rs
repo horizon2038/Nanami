@@ -338,6 +338,9 @@ pub(super) fn write_block(runtime: &mut Ext2Runtime, block: usize) -> Result<(),
 /// regular-file inode records may use this directly; generic metadata writes
 /// must keep write_block's conservative invalidation.
 pub(super) fn write_inode_table_block(runtime: &mut Ext2Runtime, block: usize) -> Result<(), RequestError> {
+    // Directory entries and regular inode records share this path.
+    // Retire stale lookups before publishing bytes or notifying watchers.
+    runtime.metadata.changing();
     cache_write(runtime, block, 1, block_cache::BlockKind::Metadata, None)
 }
 

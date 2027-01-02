@@ -37,6 +37,7 @@ mod file_io;
 use file_io::*;
 mod read_grants;
 mod sessions;
+mod metadata_revision;
 mod handle_slots;
 mod flock;
 mod read_channels;
@@ -289,6 +290,7 @@ struct Ext2Runtime {
     groups: Vec<Ext2GroupDescriptor>,
     group_count: usize,
     sessions: [ClientSession; MAX_SESSIONS],
+    metadata: metadata_revision::Publisher<MAX_SESSIONS>,
     delegated_sessions: [DelegatedSession; MAX_DELEGATED_SESSIONS],
     handles: alloc::vec::Vec<FileHandle>,
     handle_slots: handle_slots::Slots,
@@ -355,6 +357,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         groups: Vec::new(),
         group_count: 0,
         sessions: [ClientSession::EMPTY; MAX_SESSIONS],
+        metadata: metadata_revision::Publisher::new(),
         delegated_sessions: [DelegatedSession::EMPTY; MAX_DELEGATED_SESSIONS],
         handles: alloc::vec![FileHandle::EMPTY],
         handle_slots: handle_slots::Slots::new(),
@@ -434,6 +437,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
                 error,
             );
         }
+        runtime.metadata.begin_event();
         match event {
             ServiceEvent::Request(request) => {
                 let trace_before = nanami_runtime::diagnostics::stamp();
@@ -647,14 +651,24 @@ fn handle_control(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, 
     match request.arg0 {
         nanami_client::vfs::VFS_CONTROL_FEATURES =>
             (nanami_runtime::OS_RESPONSE_OK, nanami_client::vfs::VFS_FEATURE_APPEND
-                | nanami_client::vfs::VFS_FEATURE_READ_STREAM, 0),
+                | nanami_client::vfs::VFS_FEATURE_READ_STREAM
+                | nanami_client::vfs::VFS_FEATURE_METADATA_REVISION, 0),
         nanami_client::vfs::VFS_CONTROL_STORAGE_STATUS => writeback::handle_status(request, runtime),
-        nanami_client::vfs::VFS_CONTROL_ATTACH_SHARED_MEMORY => {
+        nanami_client::vfs::VFS_CONTROL_ATTACH_SHARED_MEMORY
+        | nanami_client::vfs::VFS_CONTROL_ATTACH_TRACKED_MEMORY => {
+            use nanami_client::vfs::{VFS_CONTROL_ATTACH_TRACKED_MEMORY, VFS_METADATA_PAGE};
+            let tracked = request.arg0 == VFS_CONTROL_ATTACH_TRACKED_MEMORY;
             let size = if request.arg1 == 0 {
                 nanami_client::vfs::VFS_DEFAULT_SHM_BYTES
             } else {
                 request.arg1
             };
+            let total = if tracked {
+                let Some(bytes) = size.checked_add(VFS_METADATA_PAGE)
+                    .filter(|_| size % VFS_METADATA_PAGE == 0)
+                else { return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0); };
+                bytes
+            } else { size };
             let Some(index) = sessions::select(
                 &runtime.sessions, request.identifier, |owner| {
                     // A pending transfer holds the direct window even if the
@@ -671,12 +685,24 @@ fn handle_control(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, 
                     return (status, 0, 0);
                 }
             }
-            let (local, peer) = match nanami_runtime::request_shared_memory(request.identifier, size) {
+            let (local, peer) = match nanami_runtime::request_shared_memory(request.identifier, total) {
                 Ok(mapping) => mapping,
                 Err(e) => return (map_request_error_to_status(e), 0, 0),
             };
+            if tracked && (local == 0 || local % VFS_METADATA_PAGE != 0
+                || local.checked_add(total).is_none() || peer == 0 || peer % VFS_METADATA_PAGE != 0
+                || peer.checked_add(total).is_none())
+            {
+                return (nanami_runtime::OS_RESPONSE_FATAL, 0, 0);
+            }
+            // The primary prefix alone is addressable by VFS operations.
+            // SAFETY: Alpha returned a page-aligned mapping of total bytes.
+            let old_tracked = unsafe {
+                runtime.metadata.replace(index, if tracked { local + size } else { 0 })
+            };
             if previous.active {
-                let _ = nanami_runtime::request_mapping_release(previous.shm_local, previous.shm_size);
+                let bytes = previous.shm_size + if old_tracked { VFS_METADATA_PAGE } else { 0 };
+                let _ = nanami_runtime::request_mapping_release(previous.shm_local, bytes);
             }
             runtime.sessions[index] = ClientSession {
                 active: true, pid: request.identifier, shm_local: local, shm_size: size,

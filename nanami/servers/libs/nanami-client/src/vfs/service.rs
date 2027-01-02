@@ -105,10 +105,32 @@ pub fn vfs_attach_shared_memory(
     service_port: CapabilityDescriptor,
     size_bytes: Word,
 ) -> Result<(Word, Word), RequestError> {
+    attach_memory(service_port, VFS_CONTROL_ATTACH_SHARED_MEMORY, size_bytes)
+}
+
+/// Only after negotiating VFS_FEATURE_METADATA_REVISION. The caller
+/// owns the control prefix and must leave the trailing page untouched.
+pub fn vfs_attach_tracked_memory(
+    service_port: CapabilityDescriptor, size_bytes: Word,
+) -> Result<(Word, Word), RequestError> {
+    let page = super::VFS_METADATA_PAGE;
+    if size_bytes == 0 || size_bytes % page != 0 || size_bytes.checked_add(page).is_none() {
+        return Err(RequestError::InvalidArgument);
+    }
+    let (base, size) = attach_memory(service_port, super::VFS_CONTROL_ATTACH_TRACKED_MEMORY, size_bytes)?;
+    if base == 0 || base % page != 0 || size != size_bytes || base.checked_add(size + page).is_none() {
+        return Err(RequestError::Protocol);
+    }
+    Ok((base, size))
+}
+
+fn attach_memory(
+    service_port: CapabilityDescriptor, operation: Word, size_bytes: Word,
+) -> Result<(Word, Word), RequestError> {
     let (status, local_vaddr, mapped_size) = call_port(
         service_port,
         VFS_REQUEST_CONTROL,
-        VFS_CONTROL_ATTACH_SHARED_MEMORY,
+        operation,
         size_bytes,
         0,
         0,

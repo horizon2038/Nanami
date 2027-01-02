@@ -379,3 +379,37 @@ fn file_fsync_keeps_allocation_dependencies_after_rewriting_the_block() {
     assert!(!runtime.block_cache.is_dirty());
     FAKE.with_borrow(|fake| assert_eq!(fake.events, [('W', 100, 2), ('F', 0, 0)]));
 }
+
+#[test]
+fn metadata_publication_is_per_event_and_retires_replaced_attachments() {
+    use core::sync::atomic::{AtomicUsize, Ordering::{Acquire, Release}};
+    let first = AtomicUsize::new(0);
+    let second = AtomicUsize::new(0);
+    let mut r = runtime(vec![]);
+    unsafe {
+        assert!(!r.metadata.replace(0, first.as_ptr() as usize));
+        assert!(!r.metadata.replace(1, second.as_ptr() as usize));
+    }
+    assert_eq!(first.load(Acquire), 1);
+    // A client can only corrupt its own sight of the revision.
+    first.store(usize::MAX, Release);
+    assert_eq!(second.load(Acquire), 1);
+    r.metadata.begin_event();
+    block_io::write_blocks(&mut r, 100, 1).unwrap();
+    assert_eq!(second.load(Acquire), 1);
+    block_io::write_inode_table_block(&mut r, 101).unwrap();
+    assert_eq!(first.load(Acquire), 2);
+    write_block(&mut r, 102).unwrap();
+    assert_eq!(second.load(Acquire), 2);
+    r.metadata.begin_event();
+    write_block(&mut r, 102).unwrap();
+    assert_eq!(first.load(Acquire), 3);
+    unsafe { assert!(r.metadata.replace(0, 0)); }
+    assert_eq!(first.load(Acquire), 0);
+    r.metadata.begin_event();
+    // A failed metadata attempt must invalidate too.
+    assert!(block_io::write_inode_table_block(&mut r, usize::MAX).is_err());
+    assert_eq!(second.load(Acquire), 4);
+    assert_eq!(first.load(Acquire), 0);
+    unsafe { assert!(r.metadata.replace(1, 0)); }
+}

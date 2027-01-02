@@ -501,6 +501,12 @@ pub const VFS_CONTROL_STORAGE_STATUS: Word = 3;
 pub const VFS_CONTROL_FEATURES: Word = 4;
 pub const VFS_FEATURE_APPEND: Word = 1;
 pub const VFS_FEATURE_READ_STREAM: Word = 1 << 1;
+/// The client can request an extra page following the primary window.
+/// Its first aligned word is a VFS-published metadata revision. Zero
+/// disables reuse. Both the request and reply size exclude the page.
+pub const VFS_FEATURE_METADATA_REVISION: Word = 1 << 2;
+pub const VFS_CONTROL_ATTACH_TRACKED_MEMORY: Word = 5;
+pub const VFS_METADATA_PAGE: Word = 4096;
 
 pub const VFS_STORAGE_FROZEN: Word = 1 << 0;
 pub const VFS_STORAGE_WRITEBACK_FAILED: Word = 1 << 1;

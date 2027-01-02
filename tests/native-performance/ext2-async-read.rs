@@ -93,6 +93,8 @@ struct Device {
     ready: bool,
     failed: bool,
     writeback: bool,
+    read_open_error: Option<RequestError>,
+    flush_opens: usize,
     write_bytes: usize,
     wrote: Vec<u8>,
     barriers: usize,
@@ -114,7 +116,8 @@ pub mod block {
 
     pub fn block_device_open_async_flush(port: Word, slot: Word) -> Result<(), RequestError> {
         assert_eq!((port, slot), (3, PROCESS_SLOT_NOTIFICATION));
-        DEVICE.with_borrow(|device| {
+        DEVICE.with_borrow_mut(|device| {
+            device.flush_opens += 1;
             if device.writeback { Ok(()) } else { Err(RequestError::Unsupported) }
         })
     }
@@ -129,7 +132,10 @@ pub mod block {
         bytes: Word,
         _: Word,
     ) -> Result<(Word, Word), RequestError> {
-        DEVICE.with_borrow(|device| Ok((device.window, bytes)))
+        DEVICE.with_borrow(|device| match device.read_open_error {
+            Some(error) => Err(error),
+            None => Ok((device.window, bytes)),
+        })
     }
 
     pub fn block_device_submit_read(
@@ -1511,6 +1517,39 @@ fn staged_fixture(blocks: usize) -> (Fixture, Box<[u8]>) {
     fixture.runtime.async_read = async_read::Reads::new();
     async_read::configure_device(&mut fixture.runtime, false);
     (fixture, window)
+}
+
+#[test]
+fn a_refused_async_read_channel_can_still_stage_periodic_usb_writes() {
+    for error in [
+        RequestError::Unsupported,
+        RequestError::Status(OS_RESPONSE_INVALID_ARGUMENT),
+        RequestError::Status(OS_RESPONSE_ILLEGAL_OPERATION),
+        RequestError::Transport,
+        RequestError::Protocol,
+    ] {
+        let mut f = mixed_periodic_fixture();
+        let mut window = vec![0u8; 3 * BLOCK];
+        DEVICE.with_borrow_mut(|d| {
+            d.staging = Some((window.as_mut_ptr() as Word, window.len()));
+            d.read_open_error = Some(error);
+        });
+        let rt = &mut f.runtime;
+        rt.async_read = async_read::Reads::new();
+        async_read::configure_device(rt, true);
+        if matches!(error, RequestError::Transport | RequestError::Protocol) {
+            DEVICE.with_borrow(|d| assert_eq!(d.flush_opens, 0));
+            continue;
+        }
+        assert_eq!(async_read::attach(rt, WORKER, 25).0, OS_RESPONSE_ILLEGAL_OPERATION);
+        async_read::periodic_writeback(rt).unwrap();
+        DEVICE.with_borrow(|d| {
+            assert_eq!(d.flush_opens, 1);
+            assert_eq!(d.staged, Some((30, 0)));
+        });
+        async_read::settle_background(rt).unwrap();
+        assert_eq!(rt.block_cache.dirty_blocks(), 0);
+    }
 }
 
 #[test]

@@ -193,7 +193,14 @@ pub(super) fn configure_device(runtime: &mut Ext2Runtime, transfers: bool) {
             }
         }
         Err(RequestError::Status(OS_RESPONSE_ILLEGAL_OPERATION | OS_RESPONSE_INVALID_ARGUMENT))
-        | Err(RequestError::Unsupported) => {}
+        | Err(RequestError::Unsupported) => {
+            // USB can accept a separate write window even when it has no
+            // asynchronous read channel. Only a clean refusal permits a
+            // second registration attempt.
+            if periodic_barriers() {
+                reads.background.open_flush(runtime.block_port, runtime.block_shm, size);
+            }
+        }
         result => {
             reads.failed = true;
             let error = result.err().unwrap_or(RequestError::Protocol);

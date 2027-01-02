@@ -85,15 +85,15 @@ impl Record {
             Self::Cpu => {
                 if a != 0 {
                     if settings.cpu == UNKNOWN { return None; }
-                    memory.store_bytes(a, &(settings.cpu as u32).to_ne_bytes());
+                    memory.store_array(a, &(settings.cpu as u32).to_ne_bytes());
                 }
-                if b != 0 { memory.store_bytes(b, &[0; 4]); }
+                if b != 0 { memory.store_array(b, &[0; 4]); }
             }
-            Self::Comm => memory.store_bytes(b, &settings.comm),
+            Self::Comm => memory.store_array(b, &settings.comm),
             Self::Mask => memory.store(c, settings.blocked),
             Self::Robust => {
-                memory.store_bytes(b, &settings.robust.to_ne_bytes());
-                memory.store_bytes(c, &24usize.to_ne_bytes());
+                memory.store_array(b, &settings.robust.to_ne_bytes());
+                memory.store_array(c, &24usize.to_ne_bytes());
             }
             Self::Limit | Self::Prlimit(_) => {
                 let (selector, address) = if let Self::Prlimit(addr) = self { (b, addr) } else { (a, b) };

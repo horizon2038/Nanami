@@ -11,7 +11,8 @@ unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS NANAMI_ALTER_PROFILE NANAMI_LINUX_UNSUPP
 args=(--manifest-path "$PWD/apps/alter/linux/Cargo.toml" --release --locked
     -Z build-std=core,alloc,compiler_builtins -Z build-std-features=compiler-builtins-mem)
 cargo rustc "${args[@]}" --bin utd-receiver --features receiver-image --target x86_64-unknown-none -- \
-    -C relocation-model=pic -C opt-level=z -C link-arg=--no-pie -C link-arg=--oformat=binary \
+    -C relocation-model=pic -C opt-level=z -C codegen-units=1 \
+    -C link-arg=--no-pie -C link-arg=--oformat=binary \
     -C "link-arg=-T$PWD/apps/alter/linux/src/receiver.ld"
 export NANAMI_UTD_IMAGE="$CARGO_TARGET_DIR/x86_64-unknown-none/release/utd-receiver"
 export CARGO_ENCODED_RUSTFLAGS="-C"$'\037'"link-arg=-T$PWD/targets/x86_64/linker/nanami_user.ld"

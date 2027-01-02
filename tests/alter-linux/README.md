@@ -681,7 +681,9 @@ the same disk. Require status zero and the corresponding `-PASS` line.
 - `utd-clock` calls the kernel ABI directly. It checks monotonic progress,
   realtime, clock resolution, CPU clocks and invalid arguments.
 - `utd-file` checks descriptor flags, status flags and zero-displacement
-  seeks before and after dup, cross-process changes and final close.
+  seeks before and after dup, cross-process changes and final close. It also
+  checks getcwd at a page boundary and observes chdir from a CLONE_FS
+  sibling with a separate address space.
 - `utd-futex` checks untimed private wait mismatches, a matching wait
   interrupted by a signal, alignment, timeouts and a real pthread wake.
 - `utd-readiness` varies poll interests, closes descriptors and checks both

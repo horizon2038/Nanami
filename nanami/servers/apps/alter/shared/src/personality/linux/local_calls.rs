@@ -25,6 +25,7 @@ const FD_COUNT: usize = 512;
 const FD_BYTES: usize = FD_COUNT / 2;
 pub const PAGE: Word = 4096;
 pub const STAT_WORDS: usize = 18;
+const RECORD_BYTES: usize = STAT_WORDS * WORD;
 const WORD: usize = core::mem::size_of::<Word>();
 
 /// Native implementations access bytes or aligned words only after validation.
@@ -38,6 +39,10 @@ pub trait UserMemory {
     }
     fn store(&mut self, address: Word, value: Word);
     fn store_byte(&mut self, address: Word, value: u8);
+
+    fn store_array<const N: usize>(&mut self, address: Word, bytes: &[u8; N]) {
+        self.store_bytes(address, bytes);
+    }
 
     fn zero(&mut self, address: Word, bytes: Word) {
         for offset in 0..bytes { self.store_byte(address + offset, 0); }
@@ -135,6 +140,7 @@ pub enum Call {
     TryReceive { fd: Word, page: Word },
     Read(Word),
     Stat(Word),
+    Cwd,
     Uname,
     ResIds(Word),
     Groups(Word),
@@ -224,6 +230,7 @@ impl Call {
             SYS_FCNTL if a < FD_COUNT && b == GETFD => Some(Self::DescriptorFlags(a)),
             SYS_FCNTL if b == GETFL => Some(Self::FileStatus(a)),
             SYS_LSEEK if b == 0 && c == SEEK_CUR => Some(Self::FilePosition(a)),
+            SYS_GETCWD if b != 0 => Some(Self::Cwd),
             SYS_UNAME => Some(Self::Uname),
             SYS_GETRESUID => Some(Self::ResIds(SYS_GETUID)),
             SYS_GETRESGID => Some(Self::ResIds(SYS_GETGID)),
@@ -252,7 +259,7 @@ impl Call {
     #[inline]
     pub fn resolve(self, view: &impl View) -> Option<Word> {
         match self {
-            Self::ReadVector { .. } | Self::DiscardVector { .. } | Self::Stat(_)
+            Self::ReadVector { .. } | Self::DiscardVector { .. } | Self::Stat(_) | Self::Cwd
             | Self::Uname | Self::ResIds(_) | Self::Priority | Self::Affinity => None,
             Self::Groups(size) => {
                 let count = view.groups().len();
@@ -293,6 +300,7 @@ impl Call {
             Self::Affinity => result == WORD && view.cpu_mask() != 0,
             Self::ResIds(number) => result == 0 && view.res_ids(number).is_some(),
             Self::Groups(size) => result == view.groups().len() && (size == 0 || size >= result),
+            Self::Cwd => (1..=RECORD_BYTES).contains(&result),
             Self::Stat(fd) => result == 0 && view.descriptor(fd).is_some(),
             Self::Read(fd) if result != 0 =>
                 view.descriptor(fd).is_some_and(|d| d.0 & Descriptor::ZERO != 0),
@@ -309,7 +317,7 @@ impl Call {
             Self::Clock(query) => query.writes(),
             Self::Groups(size) => size != 0 && result != 0,
             Self::Read(_) => result != 0,
-            Self::Poll | Self::Stat(_) | Self::Uname | Self::ResIds(_) | Self::Priority | Self::Affinity | Self::Record(_) => true,
+            Self::Poll | Self::Stat(_) | Self::Cwd | Self::Uname | Self::ResIds(_) | Self::Priority | Self::Affinity | Self::Record(_) => true,
             _ => false,
         }
     }
@@ -322,7 +330,8 @@ impl Call {
             Self::Clock(query) => query.page([a, b, c]),
             Self::Record(record) => record.page([a, b, c]),
             Self::Poll => byte_page(a, 8),
-            Self::Stat(_) => word_page(b, STAT_WORDS * WORD),
+            Self::Stat(_) => byte_page(b, RECORD_BYTES),
+            Self::Cwd if b >= result => byte_page(a, result),
             // A page-sized zero read can start at any byte. The controller
             // checks both pages when this crosses a boundary.
             Self::Read(_) if b >= PAGE && (1..=PAGE).contains(&result)
@@ -373,10 +382,12 @@ pub struct Snapshot {
     empty_epoll: Word,
     empty_socket: Word,
     stat_fd: Word,
-    stat: [Word; STAT_WORDS],
+    cwd_bytes: Word,
+    // A single selected result: either a fixed stat or a NUL-terminated cwd.
+    record: [u8; RECORD_BYTES],
     files: [u8; FD_BYTES],
 }
-const _: () = assert!(core::mem::size_of::<Snapshot>() == (22 + IDENTITIES.len() + STAT_WORDS) * WORD + core::mem::size_of::<Settings>() + 6 * WORD + FD_BYTES + 16 * 4);
+const _: () = assert!(core::mem::size_of::<Snapshot>() == (23 + IDENTITIES.len() + STAT_WORDS) * WORD + core::mem::size_of::<Settings>() + 6 * WORD + FD_BYTES + 16 * 4);
 
 // Parent and group changes revoke affected receivers before publication.
 pub const IDENTITIES: [Word; 6] = [
@@ -459,7 +470,8 @@ impl Snapshot {
             empty_epoll: UNKNOWN,
             empty_socket: UNKNOWN,
             stat_fd: UNKNOWN,
-            stat: [0; STAT_WORDS],
+            cwd_bytes: 0,
+            record: [0; RECORD_BYTES],
             files: core::array::from_fn(|index| {
                 let encode = |fd| view.descriptor(fd).map_or(Descriptor::CLOSED, |d| d.0);
                 encode(2 * index) | encode(2 * index + 1) << 4
@@ -507,9 +519,19 @@ impl Snapshot {
         self.empty_epoll = fd;
     }
 
-    pub fn set_stat(&mut self, fd: Word, encode: impl FnOnce(&mut [Word; STAT_WORDS])) {
-        encode(&mut self.stat);
+    pub fn set_stat(&mut self, fd: Word, encode: impl FnOnce(&mut [u8; RECORD_BYTES])) {
+        self.cwd_bytes = 0;
+        encode(&mut self.record);
         self.stat_fd = fd;
+    }
+
+    pub fn set_cwd(&mut self, path: &[u8]) -> bool {
+        if path.len() >= RECORD_BYTES { return false; }
+        self.stat_fd = UNKNOWN;
+        self.record[..path.len()].copy_from_slice(path);
+        self.record[path.len()] = 0;
+        self.cwd_bytes = path.len() + 1;
+        true
     }
 
     pub fn output_page_count(&self) -> Word { self.output_pages }
@@ -558,8 +580,13 @@ impl Snapshot {
             if query.writes() && query.page(args)? != self.output_page { return None; }
             return query.execute(&self.clock, args, &mut memory);
         }
-        // The third argument of getgroups is unused and may contain anything.
-        let count = if matches!(call, Call::Groups(_)) { self.group_count } else { args[2] };
+        // getgroups and getcwd have only two arguments. Use the captured
+        // output length, never the spare register.
+        let count = match call {
+            Call::Groups(_) => self.group_count,
+            Call::Cwd => self.cwd_bytes,
+            _ => args[2],
+        };
         if self.output_page != 0 && call.writes_memory(count) {
             return self.copyout(call, args, count, &mut memory);
         }
@@ -589,14 +616,16 @@ impl Snapshot {
                 }
                 let events = memory.load_u32(args[0] + 4) as u16;
                 let returned = (events | POLL_ALWAYS) & self.poll_mask as u16;
-                memory.store_bytes(args[0] + 6, &returned.to_ne_bytes());
+                memory.store_array(args[0] + 6, &returned.to_ne_bytes());
                 return Some(Word::from(returned != 0));
             }
             Call::Record(record) => return record.write(&self.settings, args, memory),
             Call::Stat(fd) if fd == self.stat_fd && self.descriptor(fd).is_some() => {
-                for (index, value) in self.stat.iter().enumerate() {
-                    memory.store(args[1] + index * WORD, *value);
-                }
+                memory.store_bytes(args[1], &self.record);
+            }
+            Call::Cwd => {
+                memory.store_bytes(args[0], self.record.get(..count)?);
+                return Some(count);
             }
             Call::Read(fd) => {
                 let flags = self.descriptor(fd)?.0;
@@ -606,8 +635,13 @@ impl Snapshot {
                 memory.zero(args[1], args[2]);
                 return Some(args[2]);
             }
-            Call::Uname => memory.store_bytes(args[0], &fixed_abi::UTS),
-            Call::Priority => memory.store_bytes(args[1], &fixed_abi::NORMAL_PRIORITY.to_ne_bytes()),
+            Call::Uname => {
+                memory.zero(args[0], fixed_abi::UTS.len());
+                for (i, field) in fixed_abi::UTS_FIELDS.iter().enumerate() {
+                    memory.store_array(args[0] + i * fixed_abi::UTS_WIDTH, field);
+                }
+            }
+            Call::Priority => memory.store_array(args[1], &fixed_abi::NORMAL_PRIORITY.to_ne_bytes()),
             Call::Affinity if self.cpu_mask != 0 => {
                 memory.store(args[2], self.cpu_mask);
                 return Some(WORD);
@@ -615,12 +649,12 @@ impl Snapshot {
             Call::ResIds(number) => {
                 let ids = self.res_ids(number)?;
                 for (address, id) in args.into_iter().zip(ids) {
-                    memory.store_bytes(address, &(id as u32).to_ne_bytes());
+                    memory.store_array(address, &(id as u32).to_ne_bytes());
                 }
             }
             Call::Groups(_) => {
                 for (index, group) in self.groups.get(..count)?.iter().enumerate() {
-                    memory.store_bytes(args[1] + index * 4, &group.to_ne_bytes());
+                    memory.store_array(args[1] + index * 4, &group.to_ne_bytes());
                 }
                 return Some(count);
             }

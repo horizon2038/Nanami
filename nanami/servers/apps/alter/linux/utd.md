@@ -277,6 +277,7 @@ The AArch64 table includes placeholders for calls absent from its ABI.
 | Local | `futex` | A sole VM user can wake an empty private queue or return EAGAIN after a fresh comparison for an untimed private wait. Matching values require central compare and park. |
 | Local | `fcntl` | F_GETFD on a captured private descriptor or F_GETFL for a selected exclusive regular file. |
 | Local | `lseek` | Only SEEK_CUR with zero displacement and an exclusive, library-owned position. |
+| Local | `getcwd` | Up to 143 bytes plus NUL from a private filesystem context. Check the current capacity and the entire output span on every call. |
 | Local | `fstat` | One captured private FD with fixed metadata. Live provider metadata, dynamic sizes and unverified output go to the controller. |
 | Local | `read` `write` | A read from /dev/zero may directly initialize a verified output range. EOF from /dev/null and discard writes to /dev/null or /dev/zero require no payload access. All other paths retain their normal ownership, offset and blocking semantics. |
 | Local | `getppid` `getpgrp` | Revoke affected receivers before adoption, setpgid or setsid changes these values. |
@@ -297,7 +298,7 @@ The AArch64 table includes placeholders for calls absent from its ABI.
 | Local | `readv` `writev` | Only EOF and discard devices with 1–16 aligned iovecs wholly inside the admitted page. All other transfers and invalid input return to the controller. |
 | Controller | `pread64` `pwrite64` `sendfile` `getdents64` | Keep I/O submission, partial transfers, shared file positions and append ordering together. |
 | Controller | `open` `openat` `creat` `close` `close_range` `dup` `dup2` `dup3` `pipe` `pipe2` `memfd_create` `pidfd_open` | Allocate or retire descriptions, observe shared descriptor tables and release locks. |
-| Controller | `stat` `lstat` `statx` `getxattr` `lgetxattr` `fgetxattr` `newfstatat` `statfs` `fstatfs` `access` `faccessat` `faccessat2` `getcwd` `readlink` `readlinkat` `name_to_handle_at` `open_by_handle_at` | Resolve identities and permissions under a live root. ABI encoding could move after a provider reply. |
+| Controller | `stat` `lstat` `statx` `getxattr` `lgetxattr` `fgetxattr` `newfstatat` `statfs` `fstatfs` `access` `faccessat` `faccessat2` `readlink` `readlinkat` `name_to_handle_at` `open_by_handle_at` | Resolve identities and permissions under a live root. ABI encoding could move after a provider reply. |
 | Controller | `setxattr` `lsetxattr` `fsetxattr` `listxattr` `llistxattr` `flistxattr` `removexattr` `lremovexattr` `fremovexattr` | Validate arguments and the path or descriptor before reporting the filesystem's extended attribute support. |
 | Controller | `mkdir` `mkdirat` `rmdir` `rename` `renameat` `renameat2` `symlink` `symlinkat` `link` `linkat` `unlink` `unlinkat` `mknod` `mknodat` `chdir` `fchdir` `umask` | Namespace mutations or shared filesystem context require ordered publication. |
 | Controller | `chroot` | Check the namespace capability and procfs owner before changing the root for the filesystem group. |

@@ -267,14 +267,14 @@ fn local_output_checks_the_current_span_before_storing_any_words() {
     let mut writes = vec![];
     let page = 0x30000;
     let addr = page + local::PAGE - 8 * STAT_WORDS;
-    state.set_stat(5, |words| *words = core::array::from_fn(|i| 100 + i));
+    state.set_stat(5, |bytes| *bytes = core::array::from_fn(|i| i as u8));
     state.authorize_input(page);
     assert_eq!(state.execute(SYS_FSTAT, [5, addr, 0], Output(&mut writes)), None);
     assert_eq!(state.authorize_call(local::Call::Stat(5), [5, addr, 0], 0), Some(page));
     assert_eq!(state.required_pages(), Some((page, true, 1)));
     for (nr, args) in [
         (SYS_FSTAT, [6, addr, 0]), (SYS_FSTAT, [5, addr + 8, 0]),
-        (SYS_FSTAT, [5, addr - 1, 0]), (SYS_FSTAT, [5, page - 8, 0]),
+        (SYS_FSTAT, [5, addr + 1, 0]), (SYS_FSTAT, [5, page - 8, 0]),
         (SYS_READ, [7, page, 16]), (SYS_READ, [6, page + 8, local::PAGE]),
         (SYS_READ, [6, page, Word::MAX]), (SYS_READ, [6, Word::MAX - 7, 8]),
         (SYS_READ, [6, page, local::PAGE + 1]), (SYS_READ, [6, page - 1, 7]),
@@ -282,9 +282,11 @@ fn local_output_checks_the_current_span_before_storing_any_words() {
         assert_eq!(state.execute(nr, args, Output(&mut writes)), None);
     }
     assert!(writes.is_empty());
-    assert_eq!(state.execute(SYS_FSTAT, [5, addr, 0], Output(&mut writes)), Some(0));
-    assert_eq!(writes, (0..STAT_WORDS).map(|i| (addr + i * 8, 100 + i)).collect::<Vec<_>>());
-    writes.clear();
+    for p in [addr, addr - 1] {
+        assert_eq!(state.execute(SYS_FSTAT, [5, p, 0], Output(&mut writes)), Some(0));
+        assert_eq!(writes, (0..8 * STAT_WORDS).map(|i| (p + i, i)).collect::<Vec<_>>());
+        writes.clear();
+    }
     assert_eq!(state.execute(SYS_READ, [6, page + 8, 16], Output(&mut writes)), Some(16));
     assert_eq!(writes, (8..24).map(|i| (page + i, 0)).collect::<Vec<_>>());
     writes.clear();
@@ -312,6 +314,31 @@ impl local::UserMemory for &mut Output {
         self.0[p - PAGE..p - PAGE + 8].copy_from_slice(&value.to_ne_bytes());
     }
     fn store_byte(&mut self, p: Word, value: u8) { self.0[p - PAGE] = value; }
+}
+
+#[test]
+fn local_cwd_checks_current_capacity_and_never_confuses_a_stat_record_with_a_path() {
+    let mut state = local::Snapshot::capture(&Guest::default());
+    let mut out = Output([0xa5; local::PAGE]);
+    let p = PAGE + local::PAGE - 5;
+    assert!(!state.set_cwd(&[b'/'; 144]));
+    assert!(state.set_cwd(b"/tmp"));
+    assert_eq!(state.execute(SYS_GETCWD, [p, 5, 0], &mut out), None);
+    assert_eq!(state.authorize_call(local::Call::Cwd, [p, 4, 0], 5), None);
+    assert_eq!(state.authorize_call(local::Call::Cwd, [p, 5, 0], 5), Some(PAGE));
+    for args in [[p, 4, 5], [p, 0, 5], [p + 1, 5, 0], [0, 5, 0], [PAGE - 1, 5, 0]] {
+        assert_eq!(state.execute(SYS_GETCWD, args, &mut out), None);
+    }
+    assert_eq!(state.execute(SYS_FSTAT, [5, PAGE, 0], &mut out), None);
+    assert!(out.0.iter().all(|&b| b == 0xa5));
+    assert_eq!(state.execute(SYS_GETCWD, [p, 4096, Word::MAX], &mut out), Some(5));
+    assert_eq!(&out.0[local::PAGE-6..], b"\xa5/tmp\0");
+    state.set_stat(5, |bytes| bytes.fill(0));
+    assert_eq!(state.execute(SYS_GETCWD, [p, 5, 5], &mut out), None);
+    assert!(state.set_cwd(&[b'/'; 143]));
+    assert_eq!(state.execute(SYS_GETCWD, [PAGE, 144, 0], &mut out), Some(144));
+    assert_eq!(out.0[143], 0);
+    assert_eq!(state.execute(SYS_FSTAT, [5, PAGE, 0], &mut out), None);
 }
 
 #[test]

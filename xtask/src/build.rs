@@ -109,6 +109,9 @@ fn build_receiver(
             "relocation-model=pic",
             "-C",
             "opt-level=z",
+            // Optimize the small dispatcher and its shared ABI helpers together.
+            "-C",
+            "codegen-units=1",
             "-C",
             // Keep PIC instructions, but omit ELF dynamic tables in the raw image.
             "link-arg=--no-pie",

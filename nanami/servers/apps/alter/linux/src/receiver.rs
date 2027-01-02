@@ -88,6 +88,12 @@ impl local::UserMemory for Guest {
         }
     }
 
+    // Small fixed records compile to integer moves, including unaligned
+    // fields. Leave variable or large copies to REP MOVSB.
+    fn store_array<const N: usize>(&mut self, address: Word, bytes: &[u8; N]) {
+        unsafe { (address as *mut [u8; N]).write_unaligned(*bytes); }
+    }
+
     fn store_bytes(&mut self, address: Word, bytes: &[u8]) {
         unsafe {
             core::arch::asm!("cld", "rep movsb",

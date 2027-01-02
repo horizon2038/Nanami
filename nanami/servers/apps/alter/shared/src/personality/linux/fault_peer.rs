@@ -274,14 +274,26 @@ mod native {
             state.set_empty_epoll(fd);
         }
         if call.writes_memory(result as Word) {
+            if let local::Call::Cwd = call {
+                // CLONE_FS is independent of the address space. A sibling
+                // can chdir while this VM has only one user.
+                if runtime.managed.iter().any(|other| other.pid != 0 && other.pid != pid
+                    && other.fs_group == task.fs_group)
+                    || result as Word != task.cwd_len + 1
+                    || !state.set_cwd(&task.cwd[..task.cwd_len])
+                {
+                    runtime.fault_routes[slot].set(Route::Cooling(64));
+                    return Ok(());
+                }
+            }
             if let local::Call::Stat(fd) = call {
                 let Some(stat) = files.get(fd).copied().and_then(metadata::fixed_descriptor_stat) else {
                     runtime.fault_routes[slot].set(Route::Central);
                     return Ok(());
                 };
-                state.set_stat(fd, |words| {
+                state.set_stat(fd, |bytes| {
                     // STAT_SIZE is checked above. Encode user ABI fields only.
-                    unsafe { stat.write(words.as_mut_ptr() as Word); }
+                    unsafe { stat.write(bytes.as_mut_ptr() as Word); }
                 });
             }
             let output = state.authorize_call(call, [args[0], args[1], args[2]], result as Word);

@@ -13,13 +13,14 @@ pub use clock::{Clock, ClockCall};
 // receiver.ld reserves a hole after the stackless entry. Scalar peers
 // need just the entry and thread state, private peers also get the Rust code.
 pub const ENTRY_BYTES: usize = 512;
-pub const IMAGE_OFFSET: usize = 7040;
+pub const IMAGE_OFFSET: usize = 7296;
 pub const UNKNOWN: Word = Word::MAX;
 pub const AGAIN: Word = (-11isize) as Word;
 pub const POLL_ALWAYS: u16 = 0x38; // POLLERR | POLLHUP | POLLNVAL
 const WAIT_PRIVATE: Word = 128;
 const WAKE_PRIVATE: Word = 129;
 const FD_COUNT: usize = 512;
+const FD_BYTES: usize = FD_COUNT / 2;
 pub const PAGE: Word = 4096;
 pub const STAT_WORDS: usize = 18;
 const WORD: usize = core::mem::size_of::<Word>();
@@ -66,28 +67,29 @@ const IOV_BYTES: Word = 2 * core::mem::size_of::<Word>();
 
 /// Only per-descriptor fields are stable across aliases. A separate
 /// selected description needs exclusive ownership for flags or position.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 #[repr(transparent)]
 pub struct Descriptor(u8);
 
 impl Descriptor {
-    const OPEN: u8 = 1;
-    const CLOEXEC: u8 = 2;
-    const EOF: u8 = 4;
-    const DISCARD: u8 = 8;
-    const ZERO: u8 = 16;
+    // Two descriptors per byte. EOF and ZERO are mutually exclusive,
+    // leaving 0xf for missing FDs (including external CLONE_FILES tables).
+    const CLOSED: u8 = 0xf;
+    const CLOEXEC: u8 = 1;
+    const EOF: u8 = 2;
+    const DISCARD: u8 = 4;
+    const ZERO: u8 = 8;
 
     pub fn new(cloexec: bool, eof: bool, discard: bool) -> Self {
         Self(
-            Self::OPEN
-                | u8::from(cloexec) * Self::CLOEXEC
+            u8::from(cloexec) * Self::CLOEXEC
                 | u8::from(eof) * Self::EOF
                 | u8::from(discard) * Self::DISCARD,
         )
     }
 
     pub fn with_zero_reads(mut self) -> Self {
-        self.0 |= Self::ZERO;
+        self.0 = (self.0 & !Self::EOF) | Self::ZERO;
         self
     }
 
@@ -363,9 +365,9 @@ pub struct Snapshot {
     empty_epoll: Word,
     stat_fd: Word,
     stat: [Word; STAT_WORDS],
-    files: [Descriptor; FD_COUNT],
+    files: [u8; FD_BYTES],
 }
-const _: () = assert!(core::mem::size_of::<Snapshot>() == (21 + IDENTITIES.len() + STAT_WORDS) * WORD + core::mem::size_of::<Settings>() + 6 * WORD + FD_COUNT + 16 * 4);
+const _: () = assert!(core::mem::size_of::<Snapshot>() == (21 + IDENTITIES.len() + STAT_WORDS) * WORD + core::mem::size_of::<Settings>() + 6 * WORD + FD_BYTES + 16 * 4);
 
 // Parent and group changes revoke affected receivers before publication.
 pub const IDENTITIES: [Word; 6] = [
@@ -448,7 +450,10 @@ impl Snapshot {
             empty_epoll: UNKNOWN,
             stat_fd: UNKNOWN,
             stat: [0; STAT_WORDS],
-            files: core::array::from_fn(|fd| view.descriptor(fd).unwrap_or_default()),
+            files: core::array::from_fn(|index| {
+                let encode = |fd| view.descriptor(fd).map_or(Descriptor::CLOSED, |d| d.0);
+                encode(2 * index) | encode(2 * index + 1) << 4
+            }),
         }
     }
 
@@ -638,9 +643,8 @@ impl View for Snapshot {
             .then_some((self.file_flags, (self.file_position != UNKNOWN).then_some(self.file_position)))
     }
     fn descriptor(&self, fd: Word) -> Option<Descriptor> {
-        self.files
-            .get(fd)
-            .copied()
-            .filter(|entry| entry.0 & Descriptor::OPEN != 0)
+        let pair = *self.files.get(fd / 2)?;
+        let bits = (pair >> ((fd & 1) * 4)) & 0xf;
+        (bits != Descriptor::CLOSED).then_some(Descriptor(bits))
     }
 }

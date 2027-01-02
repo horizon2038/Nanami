@@ -143,6 +143,7 @@ impl local::View for Guest {
             5 => Some(local::Descriptor::new(true, true, true)),
             6 => Some(local::Descriptor::new(false, false, true).with_zero_reads()),
             7 => Some(local::Descriptor::new(false, false, false)),
+            511 | 512 => Some(local::Descriptor::new(true, false, true).with_zero_reads()),
             _ => None,
         }
     }
@@ -179,6 +180,12 @@ fn live_and_embedded_views_agree_on_scalar_results_and_handback() {
         (SYS_SCHED_GET_PRIORITY_MIN, [10, 0, 0], None),
         (SYS_FCNTL, [5, 1, 0], Some(1)),
         (SYS_FCNTL, [7, 1, 0], Some(0)),
+        (SYS_FCNTL, [4, 1, 0], None),
+        (SYS_FCNTL, [6, 1, 0], Some(0)),
+        (SYS_FCNTL, [510, 1, 0], None),
+        (SYS_FCNTL, [511, 1, 0], Some(1)),
+        (SYS_FCNTL, [512, 1, 0], None),
+        (SYS_FCNTL, [Word::MAX, 1, 0], None),
         (SYS_FCNTL, [5, 2, 0], None),
         (SYS_FCNTL, [5, 3, 0], None),
         (SYS_READ, [5, 0, 0], Some(0)),

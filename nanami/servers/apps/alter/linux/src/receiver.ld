@@ -11,6 +11,6 @@ SECTIONS
     .rodata : { *(.rodata .rodata.*) }
     .unexpected : { *(.data .data.* .bss .bss.* .got .got.* .tdata* .tbss*) }
     ASSERT(SIZEOF(.unexpected) == 0, "UtD image needs runtime relocation or writable globals")
-    ASSERT(. <= 7040, "UtD code overlaps the supervisor snapshot")
+    ASSERT(. <= 7296, "UtD code overlaps the supervisor snapshot")
     /DISCARD/ : { *(.eh_frame* .comment .note*) }
 }

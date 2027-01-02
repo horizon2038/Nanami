@@ -73,9 +73,11 @@ pub(super) fn read_file_with_window(
     // Device geometry is fixed after mount; block/cache I/O cannot change it.
     let block_size = runtime.block_size;
     let block_capacity = runtime.block_shm_size as usize / block_size;
-    let large_stream = runtime.read_view != 0 && window > len
-        && window >= runtime.block_shm_size && runtime.block_shm_size >= 1024 * 1024
-        && !streaming;
+    // Small readers saturate their own window before the device limit.
+    // Overlap that smaller amount without increasing their read-ahead.
+    let large_stream = runtime.read_view != 0 && window > len && window >= MIN_OVERLAP
+        && window >= runtime.block_shm_size.min(len.saturating_mul(64))
+        && runtime.block_shm_size >= 1024 * 1024 && !streaming;
     // A multi-block cursor read may leave just the last block of a small
     // file for the next call. Include it before the sequential window grows.
     // Positioned reads have window == 0. Keep one-block probes demand-only.
@@ -151,7 +153,7 @@ pub(super) fn read_file_with_window(
         if let Some((prefix, count)) = filled {
             // The payload is now independent of the result window. Let
             // the provider overlap one next extent with cached consumption.
-            if large_stream && count * block_size >= 1024 * 1024 {
+            if large_stream && count * block_size >= MIN_OVERLAP {
                 prefetch_next(runtime, &inode, logical_block + prefix + count, window);
             }
         } else {
@@ -164,17 +166,19 @@ pub(super) fn read_file_with_window(
     Ok(copied)
 }
 
+const MIN_OVERLAP: usize = 256 * 1024;
+
 fn prefetch_next(runtime: &mut Ext2Runtime, inode: &Ext2Inode, logical: usize, window: usize) {
     let size = runtime.block_size;
     let remaining = (inode.size as usize).saturating_sub(logical * size);
     let entries = size / core::mem::size_of::<u32>();
-    if logical < EXT2_MAX_DIRECT_BLOCKS || remaining < 1024 * 1024 {
+    if logical < EXT2_MAX_DIRECT_BLOCKS || remaining < MIN_OVERLAP {
         return;
     }
     let leaf = entries - (logical - EXT2_MAX_DIRECT_BLOCKS) % entries;
     let limit = window.min(runtime.block_shm_size).min(runtime.block_cache.read_ahead_bytes());
     let count = (limit / size).min(leaf).min(remaining.div_ceil(size));
-    if count * size < 1024 * 1024 { return; }
+    if count * size < MIN_OVERLAP { return; }
     // Never issue a synchronous metadata request to speculate on data.
     let Ok(Ok((first, blocks))) = data_run::plan_read_data_run(runtime, inode, logical, count)
         else { return; };

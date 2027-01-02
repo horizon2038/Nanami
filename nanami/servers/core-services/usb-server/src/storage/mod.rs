@@ -35,29 +35,27 @@ enum Prefetch {
 }
 
 impl Prefetch {
-    /// A cursor may change its request size partway through a stream.
-    /// Serve smaller reads in place, retaining the unused tail.
-    fn consume(&mut self, lba: u64, bytes: Word) -> Option<Word> {
+    /// Offset and unused tail within a completed transfer.
+    fn locate(&self, lba: u64, bytes: Word) -> Option<(Word, Word)> {
         let Self::Ready {
             lba: first,
             bytes: len,
-        } = core::mem::take(self)
+        } = *self
         else {
             return None;
         };
-        let offset = lba.checked_sub(first)?.checked_mul(512)?;
-        let offset = Word::try_from(offset).ok()?;
-        let end = offset.checked_add(bytes)?;
-        if end > len {
-            return None;
+        let offset = Word::try_from(lba.checked_sub(first)?.checked_mul(512)?).ok()?;
+        Some((offset, len.checked_sub(offset.checked_add(bytes)?)?))
+    }
+
+    /// A cursor may change request size partway through a stream. Serve
+    /// smaller reads in place until the last subrange or an unrelated read.
+    fn consume(&mut self, lba: u64, bytes: Word) -> Option<Word> {
+        let found = self.locate(lba, bytes);
+        if found.is_none_or(|(_, tail)| tail == 0) {
+            *self = Self::Empty;
         }
-        if end < len {
-            *self = Self::Ready {
-                lba: first,
-                bytes: len,
-            };
-        }
-        Some(offset)
+        found.map(|(offset, _)| offset)
     }
 
     fn invalidate_write(&mut self, lba: u64, bytes: Word) {
@@ -347,7 +345,9 @@ impl Storage {
                 return Err(RequestError::InvalidArgument);
             }
             if request.code == BLOCK_DEVICE_REQUEST_PREFETCH_VIEW {
-                session.prefetch = Prefetch::Submitted { lba, bytes };
+                if session.prefetch.locate(lba, bytes).is_none() {
+                    session.prefetch = Prefetch::Submitted { lba, bytes };
+                }
                 return Ok((0, 0));
             }
             if let Some(offset) = session.prefetch.consume(lba, bytes) {

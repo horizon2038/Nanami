@@ -960,7 +960,7 @@ fn a_refused_hint_does_not_affect_demand_and_only_cold_contiguous_leaves_are_sug
     const FIRST: usize = EXT2_MAX_DIRECT_BLOCKS + LEAF;
     const NEXT: usize = FIRST + LEAF;
     const WINDOW: usize = LEAF * SIZE;
-    for case in ["stream", "dirty", "hole", "split", "eof", "small", "growing", "no-view"] {
+    for case in ["stream", "page", "dirty", "hole", "split", "eof", "small", "growing", "no-view"] {
         let mut r = runtime_with_window((100..100 + (NEXT + LEAF) as u32).collect(), WINDOW, WINDOW);
         r.block_size = SIZE;
         r.device_blocks_per_block = SIZE / BLOCK_SIZE;
@@ -983,11 +983,18 @@ fn a_refused_hint_does_not_affect_demand_and_only_cold_contiguous_leaves_are_sug
             _ => {}
         }
         let blocks = if case == "eof" { NEXT + 1 } else { NEXT + LEAF };
-        let hint = match case { "small" => 64 * 1024, "growing" => WINDOW / 2, _ => WINDOW };
-        first_read(&mut r, FIRST * SIZE, 64 * 1024, blocks * SIZE, hint);
+        let (chunk, hint) = match case {
+            "small" => (64 * 1024, 64 * 1024),
+            "growing" => (64 * 1024, WINDOW / 2),
+            "page" => (SIZE, 64 * SIZE),
+            _ => (64 * 1024, WINDOW),
+        };
+        first_read(&mut r, FIRST * SIZE, chunk, blocks * SIZE, hint);
         FAKE.with_borrow(|f| {
             if case == "stream" {
                 assert_eq!(f.hints, [((NEXT + 100) * 4, LEAF * 4)]);
+            } else if case == "page" {
+                assert_eq!(f.hints, [((FIRST + 100 + 64) * 4, 64 * 4)]);
             } else {
                 assert!(f.hints.is_empty(), "{case}");
             }

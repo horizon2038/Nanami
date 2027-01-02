@@ -899,12 +899,15 @@ cold extent directly from a separate USB receive buffer. A failed read
 publishes no data. The view never backs metadata scratch, writeback or an
 application mapping. A mapping failure leaves normal block I/O available.
 
-Once a cursor stream reaches the device window, ext2 can suggest one more
-contiguous extent from an already cached mapping. This lets USB read the
-next window while ext2 serves the previous one from cache. The driver
-checks for an overlapping write before reusing any part of the result.
-A failed hint publishes no bytes. A short stream, a positioned read or a
-missing pointer table cannot initiate this extra data transfer.
+After consecutive full reads, ext2 grows its read-ahead up to the smaller
+of 64 requests and the device window. At that point it can suggest one
+more contiguous extent of at least 256 KiB from an already cached mapping.
+This lets USB read the next window while ext2 serves the previous one from
+cache. Stopping early can leave one unused transfer. Smaller reads can use
+parts of a larger completed transfer without rereading the same sectors.
+Overlapping writes invalidate the result. A failed hint publishes no bytes.
+A first read, a positioned read or a missing pointer table cannot initiate
+this extra data transfer.
 
 Long sequential writes can submit one full data window while the next
 window is being filled. The driver holds an independent snapshot until

@@ -594,6 +594,14 @@ fn a_hint_serves_only_successful_contained_reads_until_its_tail_is_consumed() {
             arg1: 256,
             ..read
         };
+        // Advancing a smaller read-ahead window inside a large hit
+        // cannot replace it or issue another disk command.
+        let smaller = ipc::ServiceRequest {
+            code: hint.code,
+            ..part
+        };
+        assert_eq!(s.request(smaller, &mut c, &mut Input).0, OS_RESPONSE_OK);
+        assert_eq!(s.complete_prefetch(&mut c, &mut Input), 0);
         assert_eq!(
             s.request(part, &mut c, &mut Input),
             (OS_RESPONSE_OK, cap / 4, i * (cap / 4) + 1)

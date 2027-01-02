@@ -85,6 +85,12 @@ does not prevent local replies. Alter still checks deliverable task and
 group signals, stopped tasks and timer overruns on syscall return. Changing
 the mask or delivering a new unblocked signal goes through Alter.
 
+Build `tests/alter-linux/utd-settings.c` with the same flags to exercise
+the extended argument registers and checked guest outputs. Its child
+observes another task changing its nice value and reset-on-fork flag.
+The parent changes its name, signal mask, resource limits and policy.
+Both launch modes should print `UTD-SETTINGS-PASS`.
+
 ## Temporary placement for calls handled by Alter
 
 With the x86-64 `@fork-local` policy, a distributed fork or a worker
@@ -236,10 +242,15 @@ The AArch64 table includes placeholders for calls absent from its ABI.
 | Local | `getppid` `getpgrp` | Revoke affected receivers before adoption, setpgid or setsid changes these values. |
 | Local | `getpgid` `getsid` | In a private VM, accept zero or the calling task's own ID. Hand back queries about other processes. |
 | Local | `sched_yield` | The fault reply itself requeues the task. |
-| Controller | `getpriority` `getrusage` `sysinfo` | Consult live tasks and accounting state. |
-| Controller | `getcpu` `get_mempolicy` | Read the task's current placement or validate a live address. Check each supplied destination before copying out the CPU, node, policy or mask. |
+| Local | `getpriority` `sched_getscheduler` `sched_getattr` | Only self, with the normal policy and the current nice and reset flag. Revoke the route before a remote change. |
+| Local | `getcpu` | Use the placement reported by Alpha. Verify both optional outputs before writing. |
+| Local | `prctl` | Query dumpability, keep-caps, name, bounding set or no-new-privileges. All mutations return to Alter. |
+| Local | `getrlimit` `prlimit64` | Self queries only, with a null update pointer. |
+| Local | `rt_sigprocmask` `get_robust_list` | Read the current mask or the caller's robust list registration. Updates and other tasks require handback. |
+| Controller | `getrusage` `sysinfo` | Consult live tasks and accounting state. |
+| Controller | `get_mempolicy` | Validate a live address and the supplied destinations before copying out policy or mask. |
 | Local | `getresuid` `getresgid` `uname` `sched_getparam` `sched_getaffinity` | Check every destination in the admitted writable page before any store. IDs and the effective CPU mask must be cached. Scheduling queries are for self only. Affinity writes one word. |
-| Controller | `getrlimit` `capget` | Results need checked guest writes. Retain mapping, permission and COW checks even for fixed output. |
+| Controller | `capget` | Results need checked guest writes. Retain mapping, permission and COW checks even for fixed output. |
 | Controller | `time` `clock_gettime` `clock_getres` `gettimeofday` `getitimer` `timer_gettime` `timer_getoverrun` `timerfd_gettime` | Retain the existing vDSO and authoritative timer state. Syscall output may fault. |
 | Controller | `getrandom` | Advance the random stream only once and account for partial copyout. |
 | Local | `readv` `writev` | Only EOF and discard devices with 1–16 aligned iovecs wholly inside the admitted page. All other transfers and invalid input return to the controller. |
@@ -258,9 +269,9 @@ The AArch64 table includes placeholders for calls absent from its ABI.
 | Controller | `eventfd` `eventfd2` `inotify_init` `inotify_init1` `inotify_add_watch` `inotify_rm_watch` `io_uring_setup` `io_uring_register` `io_uring_enter` `ioctl` | Live device state, notifications, rings or descriptor registration require shared ownership. |
 | Controller | `mmap` `mprotect` `munmap` `mremap` `madvise` `mlock` `munlock` `mincore` `msync` `shmget` `shmctl` `shmat` `shmdt` | Detach before any VM observation or mutation. Alpha owns backing, page-table edits and publication. |
 | Controller | `clone` `clone3` `fork` `vfork` `execve` `exit` `exit_group` `wait4` `waitid` | Process identity, peer lifetimes, image replacement and reaping must remain serialized. |
-| Controller | `setuid` `setgid` `setreuid` `setregid` `setresuid` `setresgid` `setfsuid` `setfsgid` `setgroups` `capset` `setpgid` `setsid` `setrlimit` `prlimit64` `prctl` `seccomp` `arch_prctl` | Keep policy, privilege errors, target lookup and hardware context changes in one owner. |
+| Controller | `setuid` `setgid` `setreuid` `setregid` `setresuid` `setresgid` `setfsuid` `setfsgid` `setgroups` `capset` `setpgid` `setsid` `setrlimit` `seccomp` `arch_prctl` | Keep policy, privilege errors, target lookup and hardware context changes in one owner. |
 | Controller | `sched_setaffinity` | Check the target session and detach any active receiver. Alpha intersects the requested set with the allowed CPUs and moves the stopped task when necessary. |
-| Controller | `sched_getattr` `sched_setattr` `sched_getscheduler` | Resolve the target and handle the versioned structure, nice value and reset-on-fork state together. Even self queries can observe a changed reset flag. |
-| Controller | `sched_setparam` `sched_setscheduler` `setpriority` `futex` `rseq` `set_tid_address` `set_robust_list` `get_robust_list` | Scheduling, wait queues, task-lifetime pointers and unsupported operations retain controller semantics. |
-| Controller | `kill` `tkill` `tgkill` `pidfd_send_signal` `rt_sigaction` `rt_sigpending` `rt_sigprocmask` `rt_sigqueueinfo` `rt_tgsigqueueinfo` `rt_sigreturn` `rt_sigsuspend` `rt_sigtimedwait` `sigaltstack` `signalfd` `signalfd4` `pause` | Signal selection, masks, restart and saved frames depend on live task state. |
+| Controller | `sched_setattr` | Validate the versioned record and apply policy changes after revocation. |
+| Controller | `sched_setparam` `sched_setscheduler` `setpriority` `futex` `rseq` `set_tid_address` `set_robust_list` | Scheduling, wait queues, task-lifetime pointers and unsupported operations retain controller semantics. |
+| Controller | `kill` `tkill` `tgkill` `pidfd_send_signal` `rt_sigaction` `rt_sigpending` `rt_sigqueueinfo` `rt_tgsigqueueinfo` `rt_sigreturn` `rt_sigsuspend` `rt_sigtimedwait` `sigaltstack` `signalfd` `signalfd4` `pause` | Signal selection, masks, restart and saved frames depend on live task state. |
 | Controller | `alarm` `setitimer` `timer_create` `timer_delete` `timer_settime` `timerfd_create` `timerfd_settime` `nanosleep` `clock_nanosleep` | Arm, cancel and wake through the common timer and park protocol. |

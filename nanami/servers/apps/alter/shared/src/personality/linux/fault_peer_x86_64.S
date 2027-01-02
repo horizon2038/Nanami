@@ -53,6 +53,9 @@ _start:
     // Keep the original syscall number in r12 across the range check.
     cmp qword ptr [rip + .Lpeer_start + {private}], 1
     jne .Lpeer_return
+    // Seven header words plus saved registers through R10 (slot 9).
+    cmp edx, 34
+    jb .Lpeer_return
     lea rsp, [rip + .Lpeer_start + {stack}]
     lea rdi, [rip + .Lpeer_start + {state}]
     mov rsi, r12

@@ -48,6 +48,21 @@ mod native {
         fn session(&self) -> Word { self.task.job.session }
         fn program_break(&self) -> Word { self.task.program_break }
         fn cpu_mask(&self) -> Word { self.task.cpu_mask }
+        fn settings(&self) -> local::Settings {
+            let task = self.task;
+            local::Settings {
+                cpu: self.runtime.guest_cpu(task.pid).unwrap_or(local::UNKNOWN),
+                priority: (20 - task.job.nice) as Word,
+                policy: if task.reset_on_fork { fixed_abi::POLICY_RESET_ON_FORK as Word } else { 0 },
+                blocked: task.signals().map_or(0, |s| s.blocked as Word),
+                robust: self.runtime.tasks.get(task.pid).map_or(0, |t| t.robust_list),
+                dumpable: task.dumpable as Word,
+                keep_caps: task.keep_capabilities as Word,
+                no_new_privs: task.no_new_privs as Word,
+                comm: task.comm,
+                limits: fixed_abi::Limits { data: task.data_limit, core: task.core_limit, nofile: task.nofile },
+            }
+        }
         fn groups(&self) -> &[u32] {
             let root = &self.task.rootfs;
             &root.groups[..root.group_count as usize]
@@ -138,7 +153,7 @@ mod native {
             return Ok(());
         }
         let Some(call) =
-            local::Call::decode(number, [args[0], args[1], args[2]]).filter(|_| result >= 0)
+            local::Call::decode_for(pid, number, [args[0], args[1], args[2], args[3], args[4]]).filter(|_| result >= 0)
         else {
             // The original lookup already supplied the route. Only a broken
             // run of eligible calls needs an update to the task record.

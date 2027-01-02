@@ -54,11 +54,7 @@ pub(super) fn sys_getrlimit(
     pid: Word,
     context: LinuxSyscallContext,
 ) -> Result<Word, i32> {
-    const RLIMIT_DATA: Word = 2;
-    const RLIMIT_STACK: Word = 3;
-    const RLIMIT_CORE: Word = 4;
-    const RLIMIT_NOFILE: Word = 7;
-    const RLIMIT_COUNT: Word = 16;
+    use super::fixed_abi::Limits;
     let task = runtime.managed_process(pid).ok_or(ESRCH)?;
     let tgid = task.tgid;
     let guest_root = task.rootfs.root_len != 0 && task.rootfs.user_ids.serial == 0
@@ -78,30 +74,22 @@ pub(super) fn sys_getrlimit(
     } else {
         (context.args[0], 0, context.args[1])
     };
-    if resource >= RLIMIT_COUNT {
-        return Err(EINVAL);
-    }
-    let old = match resource {
-        RLIMIT_DATA => task.data_limit,
-        RLIMIT_STACK => [super::LINUX_STACK_BYTES; 2],
-        RLIMIT_CORE => task.core_limit,
-        RLIMIT_NOFILE => task.nofile,
-        _ => [Word::MAX; 2],
-    };
+    let old = Limits { data: task.data_limit, core: task.core_limit, nofile: task.nofile }
+        .get(resource).ok_or(EINVAL)?;
     if update != 0 {
         let new = super::read_guest_words::<2>(runtime, pid, update)?;
         if new[0] > new[1] { return Err(EINVAL); }
-        if matches!(resource, RLIMIT_NOFILE | RLIMIT_DATA | RLIMIT_CORE) {
+        if matches!(resource, Limits::NOFILE | Limits::DATA | Limits::CORE) {
             // Alter emits no guest core files. Keep the guest's requested
             // core limit across sudo and PAM without changing native limits.
-            if new[1] > old[1] && !(resource == RLIMIT_CORE && guest_root) {
+            if new[1] > old[1] && !(resource == Limits::CORE && guest_root) {
                 return Err(super::EPERM);
             }
             for peer in &mut runtime.managed {
                 if peer.pid != 0 && peer.tgid == tgid {
-                    if resource == RLIMIT_DATA {
+                    if resource == Limits::DATA {
                         peer.data_limit = new;
-                    } else if resource == RLIMIT_CORE {
+                    } else if resource == Limits::CORE {
                         peer.core_limit = new;
                     } else {
                         peer.nofile = new;

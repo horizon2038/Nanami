@@ -4,6 +4,7 @@ type Word = usize;
 const LINUX_PAGE_SIZE: Word = 4096;
 const SYS_SCHED_SETATTR: Word = 314;
 const SYS_SCHED_GETATTR: Word = 315;
+const EIO: i32 = 5;
 const E2BIG: i32 = 7;
 const EINVAL: i32 = 22;
 const ESRCH: i32 = 3;
@@ -20,8 +21,11 @@ struct LinuxSyscallContext { number: Word, args: [Word; 6] }
 struct Root { leader: Word }
 struct Job { nice: i32 }
 struct Process { pid: Word, rootfs: Root, exited: bool, reset_on_fork: bool, job: Job }
-struct Runtime { managed: Vec<Process>, posix_shm: Word }
+struct Runtime { managed: Vec<Process>, posix_shm: Word, fail_detach: Option<Word> }
 impl Runtime {
+    fn detach_local_receiver(&self, pid: Word) -> Result<(), ()> {
+        if self.fail_detach == Some(pid) { Err(()) } else { Ok(()) }
+    }
     fn managed_process_mut(&mut self, pid: Word) -> Option<&mut Process> {
         self.managed.iter_mut().find(|p| p.pid == pid)
     }
@@ -62,6 +66,7 @@ fn fixture(shm: &mut [u8; LINUX_PAGE_SIZE]) -> Runtime {
             pid, rootfs: Root { leader }, exited: pid == 8, reset_on_fork: false, job: Job { nice: 0 },
         }).collect(),
         posix_shm: shm.as_mut_ptr() as Word,
+        fail_detach: None,
     }
 }
 fn run(number: Word, mut args: [Word; 3], priority: &mut i32) -> Result<Word, i32> {
@@ -196,4 +201,22 @@ fn reset_on_fork_survives_the_normal_policy_fallback_and_cannot_be_cleared() {
     assert_eq!(call(SYS_SCHED_SETATTR, [0, addr, 0, 0, 0, 0]), Err(EPERM));
     assert_eq!(call(SYS_SCHED_GETATTR, [0, addr, 56, 0, 0, 0]), Ok(0));
     assert_eq!(&attr[..6], &[56, 0, 1, 0, 0, 0]);
+}
+
+#[test]
+fn failed_receiver_revocation_preserves_policy_and_nice_before_setattr() {
+    let mut shm = [0; LINUX_PAGE_SIZE];
+    let mut runtime = fixture(&mut shm);
+    runtime.fail_detach = Some(6);
+    let mut attr = [0u32; 14];
+    attr[0] = 56;
+    attr[2] = 1;
+    attr[4] = 10;
+    let addr = attr.as_ptr() as Word;
+    assert_eq!(production::dispatch(&mut runtime, 5, LinuxSyscallContext {
+        number: SYS_SCHED_SETATTR, args: [6, addr, 0, 0, 0, 0],
+    }), Err(EIO));
+    let target = runtime.managed_process(6).unwrap();
+    assert_eq!(target.job.nice, 0);
+    assert!(!target.reset_on_fork);
 }

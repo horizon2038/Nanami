@@ -51,11 +51,11 @@ core::arch::global_asm!(
     dispatch = sym dispatch,
 );
 
-// A9N invalid-call payload words 0..7 are the header. RDX, RDI and RSI
-// occupy saved-register slots 3, 4 and 5 in the read-only IPC frame.
+// After the seven-word fault header, RDI, RSI, RDX, R10 and R8 occupy
+// saved-register slots 4, 5, 3, 9 and 7 in the read-only IPC frame.
 extern "C" fn dispatch(state: &local::Snapshot, number: Word, frame: *const Word) -> Word {
     let argument = |slot: usize| unsafe { frame.add(7 + slot).read_volatile() };
-    state.execute(number, [argument(4), argument(5), argument(3)], Guest)
+    state.dispatch(number, [argument(4), argument(5), argument(3), argument(9), argument(7)], Guest)
         .unwrap_or(local::UNKNOWN)
 }
 

@@ -50,13 +50,16 @@ pub(super) fn dispatch(
 
 /// The caller has checked the target domain. No guest may raise its priority.
 pub(super) fn set_nice(runtime: &mut Runtime, pid: Word, nice: i32) -> Result<(), i32> {
-    let process = runtime.managed_process_mut(pid).ok_or(ESRCH)?;
+    let process = runtime.managed_process(pid).ok_or(ESRCH)?;
     if nice < process.job.nice {
         return Err(EPERM);
     }
     if nice == process.job.nice {
         return Ok(());
     }
+    // A different task can lower our priority while getpriority is local.
+    // Hand back before either the native policy or the visible value changes.
+    runtime.detach_local_receiver(pid).map_err(|_| EIO)?;
     let configuration = a9n_abi::capability_call::process_control_block::ConfigurationInfo::new(
         false, false, false, false, false, false, false, false, true, false, false,
     );

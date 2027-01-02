@@ -228,12 +228,14 @@ struct Guest {
     shared_files: bool,
     groups: Vec<u32>,
     ids: Option<[Word; 3]>,
+    settings: local::Settings,
 }
 
 impl local::View for Guest {
     fn pid(&self) -> Word { 42 }
     fn session(&self) -> Word { 15 }
     fn groups(&self) -> &[u32] { &self.groups }
+    fn settings(&self) -> local::Settings { self.settings }
     fn res_ids(&self, number: Word) -> Option<[Word; 3]> {
         Some(self.ids.unwrap_or([self.identity(number)?; 3]))
     }
@@ -283,7 +285,7 @@ fn live_and_embedded_views_agree_on_scalar_results_and_handback() {
         (SYS_SCHED_YIELD, [0; 3], Some(0)),
         (SYS_BRK, [0; 3], Some(0x40000)),
         (SYS_BRK, [0x40001, 0, 0], None),
-        (SYS_SCHED_GETSCHEDULER, [0; 3], None),
+        (SYS_SCHED_GETSCHEDULER, [0; 3], Some(0)),
         (SYS_SCHED_GETSCHEDULER, [2, 0, 0], None),
         (SYS_SCHED_GET_PRIORITY_MIN, [1, 0, 0], Some(1)),
         (SYS_SCHED_GET_PRIORITY_MAX, [2, 0, 0], Some(99)),
@@ -304,7 +306,7 @@ fn live_and_embedded_views_agree_on_scalar_results_and_handback() {
         (SYS_MUNMAP, [0; 3], None),
         (Word::MAX, [0; 3], None),
     ] {
-        let call = local::Call::decode(nr, args);
+        let call = local::Call::decode_for(42, nr, [args[0], args[1], args[2], 0, 0]);
         assert_eq!(call.and_then(|c| c.resolve(&live)), expected);
         assert_eq!(call.and_then(|c| c.resolve(&snapshot)), expected);
         assert_eq!(snapshot.execute(nr, args, |_| panic!("register call read guest memory")), expected);
@@ -583,4 +585,67 @@ fn saved_ids_support_temporary_and_permanent_privilege_drops() {
     let dropped = change([1000, 0, 0], &[42], true).unwrap();
     assert_eq!(dropped, [42; 3]);
     assert_eq!(change(dropped, &[0], false), Err(EPERM));
+}
+
+#[test]
+fn task_queries_read_the_live_argument_registers_and_never_apply_changes() {
+    use local::{Call, Settings};
+    let settings = Settings {
+        priority: 17, policy: 0x40000000, no_new_privs: 1, cpu: 3,
+        blocked: 0x0f, robust: 0x4000, comm: *b"utd-queries-test",
+        limits: fixed_abi::Limits { nofile: [33, 44], ..Default::default() },
+        ..Default::default()
+    };
+    let mut snapshot = local::Snapshot::capture(&Guest { settings, ..Guest::default() });
+    let mut out = Output([0xa5; local::PAGE]);
+    let args = [0, PAGE, PAGE + 4, 0, 0];
+    let cpu = Call::decode_for(42, SYS_GETCPU, args).unwrap();
+    assert_eq!(snapshot.dispatch(SYS_GETCPU, args, &mut out), None);
+    assert_eq!(snapshot.authorize_call(cpu, [PAGE, PAGE+4, 0], 0), Some(PAGE));
+    let end = PAGE + local::PAGE;
+    for (nr, args) in [
+        (SYS_GETCPU, [PAGE, end - 3, 0, 0, 0]),
+        (SYS_GET_ROBUST_LIST, [0, PAGE, end - 7, 0, 0]),
+        (SYS_GET_ROBUST_LIST, [3, PAGE, PAGE, 0, 0]),
+        (SYS_GETPRIORITY, [1, 0, 0, 0, 0]),
+        (SYS_GETPRIORITY, [0, 3, 0, 0, 0]),
+        (SYS_SCHED_GETSCHEDULER, [3, 0, 0, 0, 0]),
+        (SYS_SCHED_GETATTR, [0, PAGE, 56, 1, 0]),
+        (SYS_SCHED_GETATTR, [0, PAGE, 47, 0, 0]),
+        (SYS_SCHED_GETATTR, [42, PAGE, 4097, 0, 0]),
+        (SYS_RT_SIGPROCMASK, [0, PAGE, PAGE, 8, 0]),
+        (SYS_RT_SIGPROCMASK, [0, 0, PAGE, 4, 0]),
+        (SYS_PRLIMIT64, [0, 7, PAGE, PAGE, 0]),
+        (SYS_PRLIMIT64, [0, 7, 0, end - 8, 0]),
+        (SYS_PRLIMIT64, [7, 7, 0, PAGE, 0]),
+        (SYS_GETRLIMIT, [16, PAGE, 0, 0, 0]),
+        (SYS_PRCTL, [39, 0, 0, 0, 1]),
+        (SYS_PRCTL, [38, 1, 0, 0, 0]),
+        (SYS_PRCTL, [15, PAGE, 0, 0, 0]),
+        (SYS_PRCTL, [16, end - 15, 0, 0, 0]),
+    ] {
+        assert_eq!(snapshot.dispatch(nr, args, &mut out), None, "nr={nr}");
+    }
+    assert!(out.0.iter().all(|&v| v == 0xa5));
+    for (nr, args, value) in [
+        (SYS_GETPRIORITY, [0, 42, 0, 0, 0], 17),
+        (SYS_SCHED_GETSCHEDULER, [42, 0, 0, 0, 0], 0x40000000),
+        (SYS_PRCTL, [39, 0, 0, 0, 0], 1),
+        (SYS_GETCPU, [PAGE, PAGE+4, 0, 0, 0], 0),
+        (SYS_GET_ROBUST_LIST, [42, PAGE+8, PAGE+16, 0, 0], 0),
+        (SYS_RT_SIGPROCMASK, [0, 0, PAGE+24, 8, 0], 0),
+        (SYS_PRLIMIT64, [0, 7, 0, PAGE+32, 0], 0),
+        (SYS_GETRLIMIT, [7, PAGE+48, 0, 0, 0], 0),
+        (SYS_PRCTL, [16, PAGE+64, 0, 0, 0], 0),
+        (SYS_SCHED_GETATTR, [0, PAGE+80, 52, 0, 0], 0),
+    ] {
+        assert_eq!(snapshot.dispatch(nr, args, &mut out), Some(value), "nr={nr}");
+    }
+    let expected = [3usize, 0x4000, 24, 15, 33, 44, 33, 44];
+    for (index, word) in expected.iter().enumerate() {
+        assert_eq!(&out.0[index * 8..index * 8 + 8], &word.to_ne_bytes());
+    }
+    assert_eq!(&out.0[64..80], b"utd-queries-test");
+    assert_eq!(&out.0[80..132], &fixed_abi::sched_attr(52, true, 3)[..52]);
+    assert_eq!(out.0[132], 0xa5);
 }

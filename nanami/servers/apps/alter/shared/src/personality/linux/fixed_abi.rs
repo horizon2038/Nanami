@@ -30,3 +30,43 @@ pub static UTS: [u8; 65 * 6] = {
 
 /// The emulated scheduler reports the same normal policy to both dispatchers.
 pub const NORMAL_PRIORITY: i32 = 0;
+
+/// Per-thread snapshots are valid only while the thread is the sole VM user.
+/// prlimit64 may change these limits only from the same thread group.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Limits {
+    pub data: [usize; 2],
+    pub core: [usize; 2],
+    pub nofile: [usize; 2],
+}
+
+impl Limits {
+    pub const DATA: usize = 2;
+    pub const CORE: usize = 4;
+    pub const NOFILE: usize = 7;
+    pub const COUNT: usize = 16;
+
+    pub fn get(&self, resource: usize) -> Option<[usize; 2]> {
+        Some(match resource {
+            Self::DATA => self.data,
+            3 => [nanami_uapi::alter::LINUX_STACK_BYTES; 2],
+            Self::CORE => self.core,
+            Self::NOFILE => self.nofile,
+            Self::COUNT.. => return None,
+            _ => [usize::MAX; 2],
+        })
+    }
+}
+
+pub const POLICY_RESET_ON_FORK: u32 = 0x4000_0000;
+pub const SCHED_ATTR_MIN: usize = 48;
+pub const SCHED_ATTR_BYTES: usize = 56;
+
+pub fn sched_attr(size: usize, reset: bool, nice: i32) -> [u8; SCHED_ATTR_BYTES] {
+    let mut attr = [0; SCHED_ATTR_BYTES];
+    attr[..4].copy_from_slice(&(size as u32).to_ne_bytes());
+    attr[8..16].copy_from_slice(&(reset as u64).to_ne_bytes());
+    attr[16..20].copy_from_slice(&nice.to_ne_bytes());
+    attr
+}

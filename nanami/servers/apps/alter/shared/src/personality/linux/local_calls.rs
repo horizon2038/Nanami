@@ -3,6 +3,10 @@
 //! None means the original fault must still be pending when control returns.
 use super::*;
 
+#[path = "local_queries.rs"]
+mod queries;
+pub use queries::{Record, Settings, Value};
+
 // receiver.ld reserves a hole after the stackless entry. Scalar peers
 // need just the entry and thread state, private peers also get the Rust code.
 pub const ENTRY_BYTES: usize = 512;
@@ -84,6 +88,7 @@ pub trait View {
     fn session(&self) -> Word;
     fn descriptor(&self, fd: Word) -> Option<Descriptor>;
     fn groups(&self) -> &[u32];
+    fn settings(&self) -> Settings;
     fn res_ids(&self, number: Word) -> Option<[Word; 3]>;
 }
 
@@ -96,6 +101,8 @@ pub enum Call {
     ProgramBreak,
     Job { target: Word, session: bool },
     Constant(Word),
+    Value(Value),
+    Record(Record),
     DescriptorFlags(Word),
     Read(Word),
     Stat(Word),
@@ -112,6 +119,42 @@ pub enum Call {
 }
 
 impl Call {
+    /// The saved frame contains R10 and R8 as well as the first three
+    /// arguments. Never infer a query from a missing update pointer or flag.
+    #[inline]
+    pub fn decode_for(pid: Word, number: Word, [a, b, c, d, e]: [Word; 5]) -> Option<Self> {
+        let own = a == 0 || a == pid;
+        match number {
+            SYS_GETPRIORITY if a as u32 == 0 && (b as u32 == 0 || b as u32 as Word == pid) =>
+                Some(Self::Value(Value::Priority)),
+            SYS_SCHED_GETSCHEDULER if own => Some(Self::Value(Value::Policy)),
+            SYS_SCHED_GETATTR if own && d as u32 == 0
+                && (fixed_abi::SCHED_ATTR_MIN..=PAGE).contains(&(c as u32 as Word)) =>
+                Some(Self::Record(Record::Attr)),
+            SYS_SCHED_GETPARAM if own => Some(Self::Priority),
+            SYS_SCHED_GETAFFINITY if own && (WORD..=PAGE).contains(&b) && b % WORD == 0 => Some(Self::Affinity),
+            SYS_PRCTL => match a {
+                3 => Some(Self::Value(Value::Dumpable)),
+                7 => Some(Self::Value(Value::KeepCaps)),
+                16 => Some(Self::Record(Record::Comm)),
+                23 if b <= nanami_uapi::alter::LINUX_CAP_LAST_CAP => Some(Self::Constant(0)),
+                39 if b | c | d | e == 0 => Some(Self::Value(Value::NoNewPrivs)),
+                _ => None,
+            },
+            SYS_GETCPU if a | b == 0 => Some(Self::Constant(0)),
+            SYS_GETCPU => Some(Self::Record(Record::Cpu)),
+            SYS_GET_ROBUST_LIST if own => Some(Self::Record(Record::Robust)),
+            SYS_RT_SIGPROCMASK if b == 0 && d == WORD => Some(if c == 0 {
+                Self::Constant(0)
+            } else { Self::Record(Record::Mask) }),
+            SYS_GETRLIMIT if a < fixed_abi::Limits::COUNT => Some(Self::Record(Record::Limit)),
+            SYS_PRLIMIT64 if own && b < fixed_abi::Limits::COUNT && c == 0 => Some(if d == 0 {
+                Self::Constant(0)
+            } else { Self::Record(Record::Prlimit(d)) }),
+            _ => Self::decode(number, [a, b, c]),
+        }
+    }
+
     #[inline]
     pub fn decode(number: Word, [a, b, c]: [Word; 3]) -> Option<Self> {
         match number {
@@ -122,7 +165,6 @@ impl Call {
             SYS_SCHED_YIELD => Some(Self::Constant(0)),
             SYS_GETPGID | SYS_GETSID => Some(Self::Job { target: a, session: number == SYS_GETSID }),
             SYS_GETGROUPS if (a as i32) >= 0 => Some(Self::Groups(a as u32 as Word)),
-            // sched_getscheduler also reports the mutable per-task reset flag.
             SYS_SCHED_GET_PRIORITY_MAX | SYS_SCHED_GET_PRIORITY_MIN => {
                 priority_bound(a as i32, number == SYS_SCHED_GET_PRIORITY_MAX).map(Self::Constant)
             }
@@ -130,8 +172,6 @@ impl Call {
             SYS_UNAME => Some(Self::Uname),
             SYS_GETRESUID => Some(Self::ResIds(SYS_GETUID)),
             SYS_GETRESGID => Some(Self::ResIds(SYS_GETGID)),
-            SYS_SCHED_GETPARAM if a == 0 => Some(Self::Priority),
-            SYS_SCHED_GETAFFINITY if a == 0 && (WORD..=PAGE).contains(&b) => Some(Self::Affinity),
             SYS_FSTAT if a < FD_COUNT => Some(Self::Stat(a)),
             SYS_READV | SYS_WRITEV if a < FD_COUNT && (1..=IOV_MAX).contains(&c) => {
                 let page = word_page(b, c * IOV_BYTES)?;
@@ -163,6 +203,8 @@ impl Call {
                 let count = view.groups().len();
                 (size == 0 || count == 0).then_some(count)
             }
+            Self::Record(_) => None,
+            Self::Value(field) => Some(field.get(&view.settings())),
             Self::TaskId => Some(view.pid()),
             Self::Identity(nr) => view.identity(nr),
             Self::Job { target, session } => {
@@ -185,7 +227,7 @@ impl Call {
     /// user memory a second time to predict the result of a future call.
     pub fn admits(self, view: &impl View, result: Word) -> bool {
         match self {
-            Self::Uname | Self::Priority => result == 0,
+            Self::Uname | Self::Priority | Self::Record(_) => result == 0,
             Self::Affinity => result == WORD && view.cpu_mask() != 0,
             Self::ResIds(number) => result == 0 && view.res_ids(number).is_some(),
             Self::Groups(size) => result == view.groups().len() && (size == 0 || size >= result),
@@ -204,7 +246,7 @@ impl Call {
         match self {
             Self::Groups(size) => size != 0 && result != 0,
             Self::Read(_) => result != 0,
-            Self::Stat(_) | Self::Uname | Self::ResIds(_) | Self::Priority | Self::Affinity => true,
+            Self::Stat(_) | Self::Uname | Self::ResIds(_) | Self::Priority | Self::Affinity | Self::Record(_) => true,
             _ => false,
         }
     }
@@ -214,6 +256,7 @@ impl Call {
     fn output_page(self, [a, b, c]: [Word; 3], result: Word) -> Option<Word> {
         match self {
             Self::Groups(size) if size >= result && result <= 16 => byte_page(b, result * 4),
+            Self::Record(record) => record.page([a, b, c]),
             Self::Stat(_) => word_page(b, STAT_WORDS * WORD),
             Self::Read(_) => word_page(b, result),
             Self::Uname => byte_page(a, fixed_abi::UTS.len()),
@@ -245,6 +288,7 @@ pub struct Snapshot {
     cpu_mask: Word,
     ids: [Word; IDENTITIES.len()],
     res_ids: [[Word; 3]; 2],
+    settings: Settings,
     group_count: Word,
     groups: [u32; 16],
     // Guest VA only. This is never an alias in the controller's address space.
@@ -254,7 +298,7 @@ pub struct Snapshot {
     stat: [Word; STAT_WORDS],
     files: [Descriptor; FD_COUNT],
 }
-const _: () = assert!(core::mem::size_of::<Snapshot>() == (14 + IDENTITIES.len() + STAT_WORDS) * WORD + FD_COUNT + 16 * 4);
+const _: () = assert!(core::mem::size_of::<Snapshot>() == (14 + IDENTITIES.len() + STAT_WORDS) * WORD + core::mem::size_of::<Settings>() + FD_COUNT + 16 * 4);
 
 // Parent and group changes revoke affected receivers before publication.
 pub const IDENTITIES: [Word; 6] = [
@@ -320,6 +364,7 @@ impl Snapshot {
             cpu_mask: view.cpu_mask(),
             ids: IDENTITIES.map(|nr| view.identity(nr).unwrap_or(UNKNOWN)),
             res_ids: [SYS_GETUID, SYS_GETGID].map(|nr| view.res_ids(nr).unwrap_or([UNKNOWN; 3])),
+            settings: view.settings(),
             group_count: view.groups().len(),
             groups: core::array::from_fn(|i| view.groups().get(i).copied().unwrap_or(0)),
             input_page: 0,
@@ -353,9 +398,15 @@ impl Snapshot {
         else { None }
     }
 
+    #[cfg(test)]
+    pub fn execute(&self, number: Word, [a, b, c]: [Word; 3], memory: impl UserMemory) -> Option<Word> {
+        self.dispatch(number, [a, b, c, 0, 0], memory)
+    }
+
     #[inline]
-    pub fn execute(&self, number: Word, args: [Word; 3], mut memory: impl UserMemory) -> Option<Word> {
-        let call = Call::decode(number, args)?;
+    pub fn dispatch(&self, number: Word, args: [Word; 5], mut memory: impl UserMemory) -> Option<Word> {
+        let call = Call::decode_for(self.pid, number, args)?;
+        let args = [args[0], args[1], args[2]];
         // Only reads and getgroups have a variable-length output. The
         // third argument of getgroups is unused and may contain anything.
         let count = if matches!(call, Call::Groups(_)) { self.group_count } else { args[2] };
@@ -380,6 +431,7 @@ impl Snapshot {
     fn copyout(&self, call: Call, args: [Word; 3], count: Word, memory: &mut impl UserMemory) -> Option<Word> {
         if call.output_page(args, count)? != self.output_page { return None; }
         match call {
+            Call::Record(record) => return record.write(&self.settings, args, memory),
             Call::Stat(fd) if fd == self.stat_fd && self.descriptor(fd).is_some() => {
                 for (index, value) in self.stat.iter().enumerate() {
                     memory.store(args[1] + index * WORD, *value);
@@ -444,6 +496,7 @@ impl View for Snapshot {
         let index = IDENTITIES.iter().position(|&nr| nr == number)?;
         self.ids.get(index).copied().filter(|&v| v != UNKNOWN)
     }
+    fn settings(&self) -> Settings { self.settings }
     fn groups(&self) -> &[u32] {
         self.groups.get(..self.group_count).unwrap_or_default()
     }

@@ -6,10 +6,8 @@ use super::*;
 mod bounds;
 pub(super) use bounds::priority_bound;
 
-const ATTR_V0: Word = 48;
-const ATTR_V1: Word = 56;
+use fixed_abi::{POLICY_RESET_ON_FORK, SCHED_ATTR_MIN as ATTR_V0, SCHED_ATTR_BYTES as ATTR_V1};
 const RESET_ON_FORK: Word = 0x01;
-const POLICY_RESET_ON_FORK: u32 = 0x40000000;
 const KEEP_POLICY: Word = 0x08;
 const KEEP_PARAMS: Word = 0x10;
 const UTIL_CLAMP: Word = 0x60;
@@ -54,10 +52,7 @@ pub(super) fn dispatch(
             let size = bytes.min(ATTR_V1);
             let process = runtime.managed_process(pid).ok_or(ESRCH)?;
             // SCHED_OTHER, no deadline or utilization clamps.
-            let mut attr = [0; ATTR_V1];
-            attr[..4].copy_from_slice(&(size as u32).to_ne_bytes());
-            attr[8..16].copy_from_slice(&(process.reset_on_fork as u64).to_ne_bytes());
-            attr[16..20].copy_from_slice(&process.job.nice.to_ne_bytes());
+            let attr = fixed_abi::sched_attr(size, process.reset_on_fork, process.job.nice);
             copyout_owned(runtime, caller, args[1], &attr[..size])?;
             Ok(0)
         }
@@ -136,6 +131,9 @@ fn apply(
     let reset = if flags & KEEP_POLICY != 0 { previous } else { flags & RESET_ON_FORK != 0 };
     if previous && !reset {
         return Err(EPERM);
+    }
+    if reset != previous {
+        runtime.detach_local_receiver(pid).map_err(|_| EIO)?;
     }
     if let Some(nice) = nice {
         priority::set_nice(runtime, pid, nice)?;

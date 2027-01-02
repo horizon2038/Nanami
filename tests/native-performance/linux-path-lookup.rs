@@ -1010,6 +1010,26 @@ fn readonly_status_flags_are_forwarded_to_the_descriptor_owner() {
 }
 
 #[test]
+fn a_directory_probe_on_a_known_regular_file_never_reopens_the_path() {
+    for extra in [0, 0o10000000 /* O_PATH */] {
+        let mut runtime = Runtime::new();
+        PROVIDER.with(|p| {
+            let mut p = p.borrow_mut();
+            p.opened = VFS_PATH_OPEN_NONE;
+            p.metadata.file_type = VFS_FILE_TYPE_REGULAR;
+        });
+        assert_eq!(opening::sys_openat(&mut runtime, 1, 3, c"value".as_ptr() as Word,
+            LINUX_O_DIRECTORY | extra, 0), Err(ENOTDIR));
+        assert!(runtime.allocated.is_empty());
+        PROVIDER.with(|p| {
+            let p = p.borrow();
+            assert_eq!(p.requests.len(), 1);
+            assert_eq!(p.legacy_opens, 0);
+        });
+    }
+}
+
+#[test]
 fn a_non_root_open_cannot_retry_as_the_proxy_user() {
     for (kind, extra, error) in [
         (VFS_FILE_TYPE_REGULAR, LINUX_O_NONBLOCK, EMFILE),

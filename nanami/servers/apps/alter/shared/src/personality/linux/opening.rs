@@ -20,6 +20,8 @@ fn open_current_path(
     linux_flags: Word,
     mode: Word,
 ) -> Result<Word, i32> {
+    use nanami_client::vfs::{VFS_FILE_TYPE_DIRECTORY, VFS_FILE_TYPE_REGULAR, VFS_FILE_TYPE_UNKNOWN};
+
     if linux_flags & (super::LINUX_O_ACCMODE | LINUX_O_CREAT | LINUX_O_TRUNC) != 0
         && runtime
             .managed_process(pid)
@@ -31,6 +33,13 @@ fn open_current_path(
     if let Some(fd) = io_stage!(runtime, OpenVirtual, open_virtual_path(runtime, pid, len, linux_flags))? {
         return Ok(fd);
     }
+    // A directory probe can resolve a non-directory without acquiring an FD.
+    // Retrying via the legacy open loses the distinction between ENOTDIR and ENOENT.
+    if linux_flags & LINUX_O_DIRECTORY != 0
+        && !matches!(kind, VFS_FILE_TYPE_UNKNOWN | VFS_FILE_TYPE_DIRECTORY)
+    {
+        return Err(ENOTDIR);
+    }
     if linux_flags & LINUX_O_DIRECTORY == 0
         && linux_flags & (LINUX_O_ACCMODE | LINUX_O_CREAT | LINUX_O_TRUNC) != 0
     {
@@ -41,11 +50,7 @@ fn open_current_path(
     // An unsupported rooted operation, missing leaf or exhausted proxy
     // must not reopen the canonical path under the session owner's identity.
     if runtime.managed_process(pid).ok_or(ESRCH)?.rootfs.credentials != Default::default() {
-        use nanami_client::vfs::*;
         if kind != VFS_FILE_TYPE_UNKNOWN {
-            if linux_flags & LINUX_O_DIRECTORY != 0 && kind != VFS_FILE_TYPE_DIRECTORY {
-                return Err(ENOTDIR);
-            }
             if linux_flags & (LINUX_O_ACCMODE | LINUX_O_TRUNC) != 0 {
                 return Err(EISDIR);
             }

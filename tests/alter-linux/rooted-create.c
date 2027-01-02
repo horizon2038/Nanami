@@ -52,6 +52,10 @@ int main(void) {
     CHECK(input >= 0 && fstat(input, &st) == 0);
     CHECK(st.st_uid == euid && st.st_gid == egid && (st.st_mode & 07777) == 0640);
     CHECK(write(input, "x", 1) == -1 && errno == EBADF && close(input) == 0);
+    /* cp probes an existing destination as a directory before overwriting it. */
+    CHECK(openat(profile, "input", O_PATH | O_DIRECTORY) == -1 && errno == ENOTDIR);
+    CHECK(openat(profile, "input", O_RDONLY | O_DIRECTORY) == -1 && errno == ENOTDIR);
+    CHECK(openat(profile, "absent", O_PATH | O_DIRECTORY) == -1 && errno == ENOENT);
     input = openat(profile, "input", O_WRONLY);
     CHECK(input >= 0 && write(input, "yes", 3) == 3 && fchmod(input, 0400) == 0 && close(input) == 0);
     if (euid != 0) {

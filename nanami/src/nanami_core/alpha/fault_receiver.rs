@@ -15,6 +15,9 @@ const STACK: usize = 29;
 // Three single-use page tables in the task's private management root.
 // The receiver's capability root holds only its two identified endpoints.
 const TABLE_FIRST: usize = 30;
+const CODE_TAIL: usize = TABLE_FIRST + 3;
+const PRIVATE_LAYOUT: [(usize, Word); 4] = [(CODE, 5), (CODE_TAIL, 5), (BUFFER, 1), (STACK, 3)];
+const _: () = assert!(nanami_uapi::os::FAULT_RECEIVER_PRIVATE_WINDOW_BYTES == PRIVATE_LAYOUT.len() * PAGE_SIZE);
 const LAYOUT: [(usize, Word); 3] = [(CODE, 5), (BUFFER, 1), (STACK, 3)];
 const WINDOW: Word = nanami_uapi::os::FAULT_RECEIVER_WINDOW_BYTES;
 const _: () = assert!(WINDOW == LAYOUT.len() * PAGE_SIZE);
@@ -27,8 +30,8 @@ fn slot(task: &ProcessEntry, index: usize) -> Word {
 pub(super) enum Receiver {
     Unavailable,
     Quarantined,
-    Idle,
-    Running { base: Word, pages: usize, pager: Word, isolated: bool },
+    Idle { tail: bool },
+    Running { base: Word, pages: usize, pager: Word, isolated: bool, tail: bool },
 }
 
 fn route(task: &ProcessEntry, port: usize) -> Result<(), CapabilityError> {
@@ -137,16 +140,19 @@ impl Alpha {
         let scalar = isolated || request.code == nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_SCALAR;
         // Keep the IPC buffer private to A9N. A running VM sibling must
         // never be able to modify a receiver's stack or inspect its frame.
-        let layout = if scalar { &LAYOUT[..1] } else { &LAYOUT[..] };
+        use nanami_uapi::os::{FAULT_RECEIVER_EXTENDED, FAULT_RECEIVER_NO_FPU, FAULT_RECEIVER_PRIVATE_IMAGE_BYTES};
+        let extended = request.arg1 & FAULT_RECEIVER_EXTENDED != 0;
+        let layout = if scalar { &LAYOUT[..1] } else if extended { &PRIVATE_LAYOUT[..] } else { &LAYOUT[..] };
         let bytes = layout.len() * PAGE_SIZE;
         let check_page = request.code == nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_PAGE;
-        use nanami_uapi::os::FAULT_RECEIVER_NO_FPU;
         let use_fpu = request.arg1 & FAULT_RECEIVER_NO_FPU == 0;
-        let base = request.arg1 & !FAULT_RECEIVER_NO_FPU;
+        let base = request.arg1 & !(FAULT_RECEIVER_NO_FPU | FAULT_RECEIVER_EXTENDED);
         let source = request.arg2;
         let direct = request.code == nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_VM;
-        let len = if check_page || direct { PAGE_SIZE } else { request.arg3 };
-        if (scalar && len != PAGE_SIZE)
+        let image_size = if extended { FAULT_RECEIVER_PRIVATE_IMAGE_BYTES } else { PAGE_SIZE };
+        let len = if check_page || direct { image_size } else { request.arg3 };
+        if (extended && (scalar || len != image_size))
+            || (scalar && len != PAGE_SIZE)
             || (isolated && (base != nanami_uapi::os::ISOLATED_RECEIVER_ADDRESS || use_fpu))
         {
             return Err(CapabilityError::InvalidArgument);
@@ -160,7 +166,7 @@ impl Alpha {
             || base > (1usize << 47) - bytes
             || base % PAGE_SIZE != 0
             || source == 0
-            || !(1..=PAGE_SIZE).contains(&len)
+            || !(1..=image_size).contains(&len)
             || source.checked_add(len).is_none()
         {
             return Err(CapabilityError::InvalidArgument);
@@ -242,7 +248,7 @@ impl Alpha {
         } else { 0 };
         #[cfg(feature = "alpha-entry")]
         let endpoint = if direct {
-            if self.receivers.iter().any(|(id, state)| *id == pid && !matches!(state, Receiver::Idle)) {
+            if self.receivers.iter().any(|(id, state)| *id == pid && !matches!(state, Receiver::Idle { .. })) {
                 return Ok(0);
             }
             let Some(endpoint) = self.receiver_pager(&task, pager)? else { return Ok(0); };
@@ -250,13 +256,13 @@ impl Alpha {
         } else { None };
         let index = self.receivers.iter().position(|(id, _)| *id == pid);
         let first = index.is_none();
-        let index = match index {
+        let (index, mut tail) = match index {
             Some(i) => match self.receivers[i].1 {
                 Receiver::Running { .. } | Receiver::Quarantined => {
                     return Err(CapabilityError::IllegalOperation);
                 }
                 Receiver::Unavailable => return Ok(0),
-                Receiver::Idle => i,
+                Receiver::Idle { tail } => (i, tail),
             },
             None => {
                 // Partially allocated slots stay owned by this arena until reap.
@@ -264,17 +270,32 @@ impl Alpha {
                 if self.create_receiver(&task).is_err() {
                     return Ok(0);
                 }
-                self.receivers.len() - 1
+                (self.receivers.len() - 1, false)
             }
         };
+        // Allocate the extra frame on the first extended arm only. Scalar
+        // peers never pay for it, including in a large thread group.
+        if extended && !tail {
+            let arena = self.process_arena_for_root(task.root_node)?;
+            self.receivers[index].1 = Receiver::Unavailable;
+            if arch::generic::convert(arena, CapabilityType::Frame, 12, 1, task.root_node, CODE_TAIL).is_err() {
+                return Ok(0);
+            }
+            tail = true;
+            if !first { self.receivers[index].1 = Receiver::Idle { tail }; }
+        }
+        // Use a single page of scratch. The copy window can change on any
+        // source access, so map the destination only after staging each page.
         let mut payload = [0u8; PAGE_SIZE];
-        self.copy_process_memory_into(task.reaper_pid, source, &mut payload[..len])?;
-        // Reinitialise all three frames before publication. No stale stack or
-        // IPC contents cross a handback, even when the PCB itself is reused.
-        for (cap, _) in LAYOUT {
+        for &(cap, _) in if extended { &PRIVATE_LAYOUT[..] } else { &LAYOUT[..] } {
+            if cap == CODE || cap == CODE_TAIL {
+                let offset = if cap == CODE { 0 } else { PAGE_SIZE };
+                self.copy_process_memory_into(task.reaper_pid, source + offset,
+                    &mut payload[..(len - offset).min(PAGE_SIZE)])?;
+            }
             let target = self.map_process_copy_frame(pid, slot(&task, cap), None)? as *mut u8;
             unsafe {
-                if cap == CODE {
+                if cap == CODE || cap == CODE_TAIL {
                     ptr::copy_nonoverlapping(payload.as_ptr(), target, PAGE_SIZE);
                 } else {
                     ptr::write_bytes(target, 0, PAGE_SIZE);
@@ -320,7 +341,7 @@ impl Alpha {
             arch::address_space::map(receiver_space, slot(&task, cap), base + offset * PAGE_SIZE, attr)?;
         }
         // From here on failure requires a stop or tear-down, never a retry.
-        self.receivers[index].1 = Receiver::Running { base, pages: layout.len(), pager, isolated };
+        self.receivers[index].1 = Receiver::Running { base, pages: layout.len(), pager, isolated, tail };
         // Reapply affinity and FPU permission on every arm. A reused PCB can
         // run a different image. A failed configure must not route or start.
         let config = ConfigurationInfo::new(
@@ -352,7 +373,7 @@ impl Alpha {
         let Some((_, state)) = self.receivers.iter_mut().find(|(id, _)| *id == task.pid) else {
             return Ok(());
         };
-        let Receiver::Running { base, pages, pager, isolated } = *state else {
+        let Receiver::Running { base, pages, pager, isolated, tail } = *state else {
             return Ok(());
         };
         let pcb = slot(task, PCB);
@@ -377,13 +398,14 @@ impl Alpha {
             false,
         )?;
         let receiver_space = if isolated { slot(task, IDLE_SPACE) } else { task.address_space };
-        for (offset, &(cap, _)) in LAYOUT[..pages].iter().enumerate().rev() {
+        let layout = if pages == PRIVATE_LAYOUT.len() { &PRIVATE_LAYOUT[..] } else { &LAYOUT[..pages] };
+        for (offset, &(cap, _)) in layout.iter().enumerate().rev() {
             arch::address_space::unmap(receiver_space, slot(task, cap), base + offset * PAGE_SIZE)?;
         }
         if pager != 0 {
             arch::node::remove(slot(task, ROOT), 3)?;
         }
-        *state = Receiver::Idle;
+        *state = Receiver::Idle { tail };
         Ok(())
     }
 }

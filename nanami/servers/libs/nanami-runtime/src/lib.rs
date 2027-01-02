@@ -1199,24 +1199,40 @@ pub enum FaultReceiverState {
     Occupied,
 }
 
+// The flag is derived from a checked source length. A caller must not be
+// able to make Alpha read a second page past a shorter Rust slice.
+fn private_receiver_base(base: Word, len: usize) -> Result<Word, RequestError> {
+    if base & !(FAULT_RECEIVER_EXTENDED | FAULT_RECEIVER_NO_FPU) == 0
+        || base & FAULT_RECEIVER_EXTENDED != 0
+    {
+        return Err(RequestError::InvalidArgument);
+    }
+    match len {
+        FAULT_RECEIVER_IMAGE_BYTES => Ok(base),
+        FAULT_RECEIVER_PRIVATE_IMAGE_BYTES => Ok(base | FAULT_RECEIVER_EXTENDED),
+        _ => Err(RequestError::InvalidArgument),
+    }
+}
+
 /// Install a fault peer while the supervised task is blocked in its resolver.
 /// None stops the task and its peer, leaving the task suspended.
 pub fn request_process_fault_receiver(pid: Word, receiver: Option<(Word, &[u8])>)
     -> Result<FaultReceiverState, RequestError>
 {
     let (base, source, len) = match receiver {
-        Some((base, bytes)) if base != 0 && !bytes.is_empty() && bytes.len() <= nanami_uapi::os::FAULT_RECEIVER_IMAGE_BYTES =>
-            (base, bytes.as_ptr() as Word, bytes.len()),
+        Some((base, bytes)) if !bytes.is_empty() =>
+            (private_receiver_base(base, bytes.len().max(FAULT_RECEIVER_IMAGE_BYTES))?,
+             bytes.as_ptr() as Word, bytes.len()),
         Some(_) => return Err(RequestError::InvalidArgument),
         None => (0, 0, 0),
     };
     fault_receiver_request(nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER, pid, base, source, len)
 }
 
-pub fn request_private_vm_receiver(
-    pid: Word, base: Word, image: &[u8; FAULT_RECEIVER_IMAGE_BYTES], page: Word,
+pub fn request_private_vm_receiver<const N: usize>(
+    pid: Word, base: Word, image: &[u8; N], page: Word,
 ) -> Result<FaultReceiverState, RequestError> {
-    fault_receiver_request(OS_REQUEST_PROCESS_FAULT_RECEIVER_VM, pid, base,
+    fault_receiver_request(OS_REQUEST_PROCESS_FAULT_RECEIVER_VM, pid, private_receiver_base(base, N)?,
         image.as_ptr() as Word, page)
 }
 
@@ -1242,15 +1258,15 @@ pub fn request_isolated_receiver(
 
 /// Validate a resident target page in the same transaction as installation.
 /// The supervisor must keep this VM exclusive until the receiver is detached.
-pub fn request_process_fault_receiver_with_page(
-    pid: Word, base: Word, image: &[u8; nanami_uapi::os::FAULT_RECEIVER_IMAGE_BYTES],
+pub fn request_process_fault_receiver_with_page<const N: usize>(
+    pid: Word, base: Word, image: &[u8; N],
     page: Word, writable: bool,
 ) -> Result<FaultReceiverState, RequestError> {
     if pid == 0 || base == 0 || page == 0 || page % 4096 != 0 {
         return Err(RequestError::InvalidArgument);
     }
     fault_receiver_request(nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_PAGE,
-        pid, base, image.as_ptr() as Word,
+        pid, private_receiver_base(base, N)?, image.as_ptr() as Word,
         page | if writable { nanami_uapi::os::FAULT_RECEIVER_WRITABLE } else { 0 })
 }
 
@@ -1262,7 +1278,7 @@ fn fault_receiver_request(code: Word, pid: Word, base: Word, source: Word, arg3:
         // Older Alpha rejects an unknown request before installing a peer.
         // Never retry the installation without the page check.
         (nanami_uapi::os::OS_RESPONSE_INVALID_ARGUMENT, 0)
-            if matches!(code, nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_PAGE
+            if base & FAULT_RECEIVER_EXTENDED != 0 || matches!(code, nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_PAGE
                 | nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_ISOLATED
                 | nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_SCALAR) =>
             Ok(FaultReceiverState::Inactive),

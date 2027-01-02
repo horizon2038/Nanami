@@ -276,6 +276,12 @@ pub const OS_MEMORY_PAGES_VERSION: Word = 1;
 /// use the same translations for the image (RX), fault context (R) and stack (RW).
 pub const FAULT_RECEIVER_IMAGE_BYTES: Word = 4096;
 pub const FAULT_RECEIVER_WINDOW_BYTES: Word = 3 * FAULT_RECEIVER_IMAGE_BYTES;
+/// Private VMs can request a second RX frame before the IPC and stack pages.
+/// Set this bit in arg1 only with a complete two-page image. A previous Alpha
+/// rejects the non-canonical base before publishing any mapping.
+pub const FAULT_RECEIVER_EXTENDED: Word = 1 << (Word::BITS - 2);
+pub const FAULT_RECEIVER_PRIVATE_IMAGE_BYTES: Word = 2 * FAULT_RECEIVER_IMAGE_BYTES;
+pub const FAULT_RECEIVER_PRIVATE_WINDOW_BYTES: Word = 4 * FAULT_RECEIVER_IMAGE_BYTES;
 /// Optional high bit of the installation base (arg1) for all receiver types.
 /// The supervisor guarantees that the receiver image never uses FPU or SIMD.
 /// A stop request must still pass three zero words.

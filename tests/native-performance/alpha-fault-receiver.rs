@@ -66,6 +66,7 @@ struct Alpha {
     receivers: Vec<(Word, production::Receiver)>,
     memory: Memory,
     frame: Box<[u8; PAGE_SIZE]>,
+    tail: Box<[u8; PAGE_SIZE]>,
     ipc: Box<[u8; PAGE_SIZE]>,
     stack: Box<[u8; PAGE_SIZE]>,
 }
@@ -79,9 +80,9 @@ impl Alpha {
     fn process_arena_for_root(&self, root: Word) -> Result<Word, CapabilityError> {
         Ok(root)
     }
-    fn copy_process_memory_into(&self, pid: Word, _: Word, out: &mut [u8]) -> ResultCode {
+    fn copy_process_memory_into(&self, pid: Word, source: Word, out: &mut [u8]) -> ResultCode {
         assert_eq!(pid, 9);
-        out.fill(0x55);
+        out.fill(if source == 0x4000 { 0x66 } else { 0x55 });
         Ok(())
     }
     fn map_process_copy_frame(
@@ -93,6 +94,7 @@ impl Alpha {
         assert_eq!(pid, 1);
         let page = match frame {
             f if f == slot(26) => &mut self.frame,
+            f if f == slot(33) => &mut self.tail,
             f if f == slot(25) => &mut self.ipc,
             f if f == slot(29) => &mut self.stack,
             _ => panic!("unexpected frame"),
@@ -223,6 +225,7 @@ fn setup() -> (Alpha, OsRequestEvent) {
             ipc: Box::new([0xaa; PAGE_SIZE]),
             stack: Box::new([0xbb; PAGE_SIZE]),
             frame: Box::new([0xff; PAGE_SIZE]),
+            tail: Box::new([0xff; PAGE_SIZE]),
         },
         OsRequestEvent {
             code: nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER,
@@ -654,4 +657,127 @@ fn cow_receiver_requires_existing_shared_backing_and_an_exclusive_vm() {
     req.arg3 = (1 << 32) | VM_RECEIVER_COW;
     assert_eq!(a.handle_fault_receiver(req), Ok(0));
     assert!(calls().is_empty());
+}
+
+#[test]
+fn private_receiver_maps_two_rx_pages_only_when_requested_and_reuses_the_tail() {
+    use nanami_uapi::os::*;
+    let (mut a, req) = setup();
+    let wide = OsRequestEvent {
+        arg1: req.arg1 | FAULT_RECEIVER_EXTENDED | FAULT_RECEIVER_NO_FPU,
+        arg3: FAULT_RECEIVER_PRIVATE_IMAGE_BYTES,
+        ..req
+    };
+    for (arm, allocate) in [(req, false), (wide, true), (req, false), (wide, false)] {
+        assert_eq!(a.handle_fault_receiver(arm), Ok(1));
+        let events = calls();
+        assert_eq!(events.contains(&Call::Create(33)), allocate);
+        assert!(a.ipc.iter().chain(a.stack.iter()).all(|b| *b == 0));
+        let extended = arm.arg3 == FAULT_RECEIVER_PRIVATE_IMAGE_BYTES;
+        if extended {
+            assert_eq!(&a.frame[..], &[0x55; PAGE_SIZE]);
+            assert_eq!(&a.tail[..], &[0x66; PAGE_SIZE]);
+            assert!(events.contains(&Call::Map(102, slot(33), 0x9000)));
+            assert!(events.contains(&Call::Map(102, slot(25), 0xa000)));
+            assert!(events.contains(&Call::Map(102, slot(29), 0xb000)));
+        } else {
+            assert!(!events.contains(&Call::Map(102, slot(33), 0x9000)));
+            assert!(events.contains(&Call::Map(102, slot(25), 0x9000)));
+        }
+        assert_eq!(a.handle_fault_receiver(stop(req)), Ok(0));
+        let unmaps: Vec<_> = calls().into_iter().filter_map(|event| match event {
+            Call::Unmap(102, addr) => Some(addr),
+            _ => None,
+        }).collect();
+        let start = if extended { 0 } else { 1 };
+        assert_eq!(unmaps, [0xb000, 0xa000, 0x9000, 0x8000][start..]);
+        a.tail.fill(0xee);
+    }
+}
+
+#[test]
+fn private_receiver_extension_checks_the_entire_reservation_before_creating_slots() {
+    use nanami_uapi::os::*;
+    let (mut a, req) = setup();
+    let wide = OsRequestEvent {
+        arg1: req.arg1 | FAULT_RECEIVER_EXTENDED,
+        arg3: FAULT_RECEIVER_PRIVATE_IMAGE_BYTES,
+        ..req
+    };
+    for invalid in [
+        OsRequestEvent { arg3: PAGE_SIZE, ..wide },
+        OsRequestEvent { arg3: wide.arg3 - 1, ..wide },
+        OsRequestEvent { arg2: Word::MAX - PAGE_SIZE, ..wide },
+        OsRequestEvent { arg1: ((1 << 47) - 3 * PAGE_SIZE) | FAULT_RECEIVER_EXTENDED, ..wide },
+        OsRequestEvent { code: OS_REQUEST_PROCESS_FAULT_RECEIVER_SCALAR, ..wide },
+        OsRequestEvent { code: OS_REQUEST_PROCESS_FAULT_RECEIVER_SCALAR, arg3: PAGE_SIZE, ..wide },
+        OsRequestEvent { code: OS_REQUEST_PROCESS_FAULT_RECEIVER_ISOLATED,
+            arg1: ISOLATED_RECEIVER_ADDRESS | FAULT_RECEIVER_EXTENDED | FAULT_RECEIVER_NO_FPU,..wide },
+    ] {
+        assert_eq!(a.handle_fault_receiver(invalid), Err(CapabilityError::InvalidArgument));
+    }
+    a.processes.vm_space_mut(1).unwrap().record_frame(req.arg1 + 3 * PAGE_SIZE, 19).unwrap();
+    assert_eq!(a.handle_fault_receiver(wide), Ok(FAULT_RECEIVER_OCCUPIED));
+    assert!(calls().is_empty());
+}
+
+#[test]
+fn extension_allocation_or_mapping_failure_never_starts_a_partial_image() {
+    use nanami_uapi::os::*;
+    for allocation in [true, false] {
+        let (mut a, req) = setup();
+        let wide = OsRequestEvent {
+            arg1: req.arg1 | FAULT_RECEIVER_EXTENDED,
+            arg3: FAULT_RECEIVER_PRIVATE_IMAGE_BYTES,
+            ..req
+        };
+        FAIL.with(|f| *f.borrow_mut() = Some(if allocation {
+            Call::Create(33)
+        } else {
+            Call::Map(102, slot(33), 0x9000)
+        }));
+        if allocation {
+            assert_eq!(a.handle_fault_receiver(wide), Ok(0));
+            assert_eq!(a.handle_fault_receiver(wide), Ok(0));
+        } else {
+            assert_eq!(a.handle_fault_receiver(wide), Err(CapabilityError::Fatal));
+            assert_eq!(a.handle_fault_receiver(wide), Err(CapabilityError::IllegalOperation));
+        }
+        assert!(!calls().iter().any(|event| matches!(event, Call::Start(_))));
+    }
+}
+
+#[test]
+fn extended_receiver_keeps_the_checked_page_and_pager_arguments_distinct_from_image_size() {
+    use nanami_uapi::os::*;
+    for code in [OS_REQUEST_PROCESS_FAULT_RECEIVER_PAGE, OS_REQUEST_PROCESS_FAULT_RECEIVER_VM] {
+        let (mut a, req) = setup();
+        let page = 0x18000;
+        let arm = OsRequestEvent {
+            code,
+            arg1: req.arg1 | FAULT_RECEIVER_EXTENDED | FAULT_RECEIVER_NO_FPU,
+            arg3: if code == OS_REQUEST_PROCESS_FAULT_RECEIVER_PAGE {
+                page | FAULT_RECEIVER_WRITABLE
+            } else {
+                page
+            },
+            ..req
+        };
+        if code == OS_REQUEST_PROCESS_FAULT_RECEIVER_PAGE {
+            let vm = a.processes.vm_space_mut(1).unwrap();
+            vm.record_frame(page, 17).unwrap();
+            vm.set_permissions(page, 1);
+            assert_eq!(a.handle_fault_receiver(arm), Ok(0));
+            assert!(calls().is_empty());
+            a.processes.vm_space_mut(1).unwrap().set_permissions(page, 3);
+        } else {
+            let overlap = OsRequestEvent { arg3: req.arg1 + 3 * PAGE_SIZE, ..arm };
+            assert_eq!(a.handle_fault_receiver(overlap), Err(CapabilityError::InvalidArgument));
+            assert!(calls().is_empty());
+        }
+        assert_eq!(a.handle_fault_receiver(arm), Ok(1));
+        assert_eq!(&a.tail[..], &[0x66; PAGE_SIZE]);
+        assert_eq!(a.handle_fault_receiver(stop(req)), Ok(0));
+        assert!(calls().contains(&Call::Unmap(102, req.arg1 + 3 * PAGE_SIZE)));
+    }
 }

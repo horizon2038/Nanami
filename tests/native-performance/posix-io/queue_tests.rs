@@ -120,7 +120,7 @@ impl Fixture {
 
     fn reuse_fd(&self) {
         let mut r = self.posix.state.borrow_mut();
-        assert_eq!(fd::close(&mut r, 3).0, OS_RESPONSE_OK);
+        assert!(fd::close(&mut r, 3).is_ok());
         assert_eq!(fd::dup2(&mut r, 5, 3).0, OS_RESPONSE_OK);
         assert_eq!(r.session.fds[3].open_file, 1);
         assert_eq!(io::seek(&mut r, 3, 0, POSIX_SEEK_CUR), (OS_RESPONSE_OK, 123, 0));

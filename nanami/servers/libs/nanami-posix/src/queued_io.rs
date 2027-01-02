@@ -2,7 +2,7 @@
 //! guest scheduler submits work and consumes completions on the same thread.
 use super::*;
 use core::sync::atomic::Ordering::{Acquire, Relaxed};
-use fd::release_open_file;
+use fd::release_pin;
 
 #[derive(Default)]
 pub(crate) struct Queue {
@@ -271,6 +271,7 @@ impl Queue {
             return false;
         };
         file.ref_count = pin;
+        file.pins += 1;
         if position.is_some() {
             file.cursor_busy = true;
         }
@@ -310,14 +311,14 @@ impl Queue {
                 if position.is_some() {
                     runtime.open_files[open].cursor_busy = false;
                 }
-                release_open_file(runtime, open);
+                release_pin(runtime, open);
                 return false;
             }
             Err(RequestError::Status(status)) => {
                 if position.is_some() {
                     runtime.open_files[open].cursor_busy = false;
                 }
-                release_open_file(runtime, open);
+                release_pin(runtime, open);
                 self.publish(sequence, status, 0);
             }
             Err(error) => self.poison(sequence, error),
@@ -407,7 +408,7 @@ impl Queue {
             if read.position.is_some() {
                 runtime.open_files[read.open].cursor_busy = false;
             }
-            release_open_file(runtime, read.open);
+            release_pin(runtime, read.open);
         }
         if option_env!("NANAMI_POSIX_FILE_READ_TRACE") == Some("1") {
             nanami_runtime::println!(
@@ -444,7 +445,7 @@ impl Queue {
         let reservation = self.consumption.take().unwrap();
         runtime.open_files[reservation.open].offset = offset;
         runtime.open_files[reservation.open].cursor_busy = false;
-        release_open_file(runtime, reservation.open);
+        release_pin(runtime, reservation.open);
         Ok(())
     }
 }

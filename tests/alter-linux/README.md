@@ -664,7 +664,7 @@ Build the x86-64 fixtures from the repository root.
 
 ```sh
 mkdir -p out/utd
-for test in utd-queries utd-settings utd-clock posix-library; do
+for test in utd-queries utd-settings utd-clock posix-library posix-descriptors; do
     cc -O2 -pthread -static -no-pie -Wall -Wextra -Werror \
         "tests/alter-linux/$test.c" -o "out/utd/$test"
 done
@@ -682,6 +682,9 @@ the same disk. Require status zero and the corresponding `-PASS` line.
   realtime, clock resolution, CPU clocks and invalid arguments.
 - [`posix-library`](../native-performance/posix-io.md) checks file operations
   and advisory locks with the library linked into Alter.
+- `posix-descriptors` opens 4,096 regular files and duplicates each
+  descriptor. It checks the lowest free FD, OFD locks across aliases and
+  the lifetime of an unlinked file. Use a hard file limit above 8,224.
 
 For a separate diagnostic run, build Alter with `NANAMI_UTD_DIAG=1` and
 look for `[alter.utd.peer]` local reply counts on serial. Handbacks caused

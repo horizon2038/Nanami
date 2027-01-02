@@ -119,7 +119,10 @@ pub(crate) struct OpenFile {
     pub(crate) offset: Word,
     pub(crate) status_flags: Word,
     pub(crate) vfs_handle: Word,
-    pub(crate) ref_count: Word,
+    // At most MAX_FDS descriptor references plus the bounded I/O and
+    // inheritance pins. Pins keep storage live after the last descriptor.
+    pub(crate) ref_count: u32,
+    pub(crate) pins: u32,
     pub(crate) lock: u8,
     pub(crate) cursor_busy: bool,
 }
@@ -133,6 +136,7 @@ impl OpenFile {
         status_flags: 0,
         vfs_handle: 0,
         ref_count: 0,
+        pins: 0,
         lock: 0,
         cursor_busy: false,
     };

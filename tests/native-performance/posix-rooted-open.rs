@@ -171,10 +171,10 @@ fn negotiated_cursor_fds_keep_one_open_description_across_dup_and_close() {
     assert_eq!(status, OS_RESPONSE_OK);
     assert_eq!(f.runtime.session.fds[duplicate].open_file, open);
     assert_eq!(f.runtime.open_files[open].ref_count, 2);
-    assert_eq!(fd::close(&mut f.runtime, original).0, OS_RESPONSE_OK);
+    assert!(fd::close(&mut f.runtime, original).is_ok());
     assert!(f.runtime.open_files[open].vfs_cursor);
     BACKEND.with(|b| assert!(b.borrow().closed.is_empty()));
-    assert_eq!(fd::close(&mut f.runtime, duplicate).0, OS_RESPONSE_OK);
+    assert!(fd::close(&mut f.runtime, duplicate).is_ok());
     BACKEND.with(|b| assert_eq!(b.borrow().closed, [7]));
     // A later legacy allocation in the same slot must not inherit the flag.
     assert_eq!(f.handle().0, OS_RESPONSE_OK);
@@ -395,7 +395,7 @@ fn descriptor_and_open_file_growth_preserves_aliases_and_reuses_freed_slots() {
     assert_eq!(runtime.session.fds[65535].open_file, original);
     assert_eq!(runtime.open_files[original].ref_count, 2);
     assert_eq!(fd::dup2(runtime, 1102, MAX_FDS).0, OS_RESPONSE_INVALID_ARGUMENT);
-    assert_eq!(fd::close(runtime, 17).0, OS_RESPONSE_OK);
+    assert!(fd::close(runtime, 17).is_ok());
     assert_eq!(fd::alloc_open_file_and_fd(runtime, FdKind::DevNull, 0, 0).1, 17);
     fd::release_session_fds(runtime);
     assert!(runtime.open_files.iter().all(|file| !file.active));

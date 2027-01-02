@@ -297,8 +297,20 @@ pub fn posix_dup2(posix: &Posix, old_fd: Word, new_fd: Word) -> Result<Word, Req
     value(fd::dup2(&mut posix.state.borrow_mut(), old_fd, new_fd))
 }
 
+/// Identity shared by all aliases in this context. Valid until the last
+/// descriptor is closed. The caller must retire its state before reuse.
+pub fn posix_description(posix: &Posix, fd: Word) -> Result<Word, RequestError> {
+    fd::description(&posix.state.borrow(), fd)
+}
+
+/// Close and report an identity only on its last descriptor. Personalities
+/// can release description-owned state without shadowing dup and close.
+pub fn posix_close_description(posix: &Posix, fd: Word) -> Result<Option<Word>, RequestError> {
+    fd::close(&mut posix.state.borrow_mut(), fd)
+}
+
 pub fn posix_close(posix: &Posix, fd: Word) -> Result<(), RequestError> {
-    done(fd::close(&mut posix.state.borrow_mut(), fd))
+    posix_close_description(posix, fd).map(|_| ())
 }
 
 pub fn posix_fcntl_getfd(posix: &Posix, fd: Word) -> Result<Word, RequestError> {

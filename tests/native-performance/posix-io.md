@@ -10,6 +10,13 @@ offset and status flags. Close-on-exec belongs to the individual descriptor.
 Table lookups, duplication, most seeks and non-final closes are local calls.
 There is no POSIX endpoint, message queue or service process.
 
+An OFD byte-range lock in Linux uses the library's open description index
+until the last descriptor closes. The library reports this event even if
+a temporary read pin still keeps the storage alive. The 4,096-record
+limit applies to record locks independently of descriptor numbers.
+A whole-file `flock` uses the VFS handle so independent native clients
+contend on the same inode.
+
 Only the controller has access to the library. A private UtD receiver can
 answer selected queries from its immutable snapshot. It hands calls requiring
 the live descriptor table or mutable file state back to Alter.
@@ -61,3 +68,12 @@ It times 1,024 dup/close pairs, 1,024 seeks, 512 fstats, 512 positioned
 reads and 256 open/close pairs per trial. Compare medians on the same guest
 with tracing off. The measurements include Linux syscall dispatch and any
 required VFS work.
+
+To isolate the allocator's scaling, run the host benchmark below. It
+opens local null devices with preflight, then duplicates the first
+description as many times as there are opens.
+
+```sh
+cargo test --release --manifest-path tests/native-performance/Cargo.toml \
+    --test posix-io descriptor_scaling -- --ignored --nocapture
+```

@@ -100,46 +100,13 @@ struct Pending {
 pub struct Table {
     held: Vec<Record>,
     waiting: Vec<Pending>,
-    // Index by the controller's POSIX session FD, not a guest FD. Zero means
-    // untracked. Ordinary opens need no allocation. Track from the first dup
-    // (possibly before the first lock), including queued rights and mmap pins.
-    descriptions: Vec<Word>,
-    next_description: Word,
 }
 
 impl Table {
-    fn slot(&mut self, fd: Word) -> Result<(), i32> {
-        if fd >= LIMIT { return Err(ENOLCK); }
-        if fd >= self.descriptions.len() {
-            self.descriptions.try_reserve(fd + 1 - self.descriptions.len()).map_err(|_| ENOLCK)?;
-            self.descriptions.resize(fd + 1, 0);
-        }
-        Ok(())
-    }
-
-    pub fn description(&mut self, fd: Word) -> Result<Word, i32> {
-        self.slot(fd)?;
-        if self.descriptions[fd] == 0 {
-            self.next_description = self.next_description.checked_add(1).ok_or(ENOLCK)?;
-            self.descriptions[fd] = self.next_description;
-        }
-        Ok(self.descriptions[fd])
-    }
-
-    pub fn duplicate(&mut self, old: Word, new: Word) -> Result<(), i32> {
-        self.slot(new)?;
-        let id = self.description(old)?;
-        self.descriptions[new] = id;
-        Ok(())
-    }
-
-    /// Called only after POSIX has actually released a reference. Closing a
-    /// different open on the same inode never releases an OFD lock.
-    pub fn dropped(&mut self, fd: Word) -> bool {
-        let Some(slot) = self.descriptions.get_mut(fd) else { return false };
-        let id = core::mem::take(slot);
-        if id == 0 || self.descriptions.contains(&id) { return false; }
-        self.release_owner(Owner::Description(id))
+    /// The POSIX context retires this identity at the final descriptor
+    /// close. No duplicate FD map or descriptor-number limit is needed.
+    pub fn dropped(&mut self, description: Word) -> bool {
+        self.release_owner(Owner::Description(description))
     }
 
     pub fn conflict(&self, request: Record) -> Option<Record> {

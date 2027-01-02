@@ -67,7 +67,7 @@ fn dup_descriptors_share_the_cursor_across_distinct_output_buffers() {
     assert_eq!(&other[1..4], &data[12..15]);
     assert_eq!(&direct[..5], &data[7..12]);
     assert_eq!(io::seek(&mut r, 3, 0, POSIX_SEEK_CUR), (OS_RESPONSE_OK, 15, 0));
-    assert_eq!(fd::close(&mut r, 3).0, OS_RESPONSE_OK);
+    assert!(fd::close(&mut r, 3).is_ok());
     assert_eq!(r.open_files[0].ref_count, 1);
     assert_eq!(io::read(&mut r, 4, 1, 3, io::ReadAt::Cursor, false).1, 3);
     assert_eq!(&other[1..4], &data[15..18]);

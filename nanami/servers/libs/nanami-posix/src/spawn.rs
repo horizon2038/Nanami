@@ -185,6 +185,7 @@ impl Child<'_> {
                     vfs::vfs_lend_read_cursor(s.vfs_port, file.vfs_handle, self.pid, file.offset)?;
                 self.loans.push((index, token));
                 s.open_files[index].ref_count += 1;
+                s.open_files[index].pins += 1;
                 s.open_files[index].vfs_cursor = true;
                 token
             };
@@ -210,7 +211,7 @@ impl Child<'_> {
                 // Never guess the new position after a lost reply.
                 Err(error) => result = Err(error),
             }
-            fd::release_open_file(&mut runtime, index);
+            fd::release_pin(&mut runtime, index);
         }
         result
     }

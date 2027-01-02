@@ -103,7 +103,8 @@ pub(super) fn fcntl(
         user.len,
     )?;
     let request = if ofd {
-        request.for_description(runtime.record_locks.description(file.posix_fd)?)
+        let id = posix::posix_description(&runtime.posix, file.posix_fd).map_err(map_request_error)?;
+        request.for_description(id)
     } else {
         request
     };

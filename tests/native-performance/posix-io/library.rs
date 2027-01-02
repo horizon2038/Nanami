@@ -84,19 +84,13 @@ fn flock_releases_only_on_final_close_and_wakes_the_event_loop() {
         flock(&mut runtime, 3, POSIX_FLOCK_EXCLUSIVE),
         Ok(true)
     );
-    assert_eq!(
-        fd::close(&mut runtime, 3).0,
-        OS_RESPONSE_OK
-    );
+    assert!(fd::close(&mut runtime, 3).is_ok());
     assert_eq!(
         flock(&mut runtime, 5, POSIX_FLOCK_EXCLUSIVE),
         Ok(false)
     );
     assert!(!runtime.locks_changed);
-    assert_eq!(
-        fd::close(&mut runtime, 4).0,
-        OS_RESPONSE_OK
-    );
+    assert!(fd::close(&mut runtime, 4).is_ok());
     assert!(runtime.locks_changed);
     assert_eq!(
         flock(&mut runtime, 5, POSIX_FLOCK_EXCLUSIVE),
@@ -328,6 +322,7 @@ fn runtime() -> Runtime {
         status_flags: 0,
         vfs_handle: 9,
         ref_count: 2,
+        pins: 0,
         lock: 0,
     };
     runtime
@@ -489,8 +484,7 @@ fn backend_dup_uses_low_numbers_without_losing_io_or_early_releasing_the_descrip
         BACKEND.with(|backend| backend.borrow_mut().result = Some(Ok(3)));
         assert_eq!(io::read(&mut runtime, target, 0, 20, io::ReadAt::Offset(77), true),
             (OS_RESPONSE_OK, 3, 0));
-        assert_eq!(fd::close(&mut runtime, target).0,
-            OS_RESPONSE_OK);
+        assert!(fd::close(&mut runtime, target).is_ok());
     }
     assert_eq!(runtime.open_files[0].ref_count, original_refs);
     assert!(runtime.open_files[0].active && runtime.session.fds[3].active);
@@ -802,7 +796,7 @@ fn slot_hints_preserve_lowest_free_numbers_across_sparse_dup_and_close() {
                 live[target] = true;
             }
             _ if target != 3 && live[target] => {
-                assert_eq!(fd::close(&mut r, target).0, OS_RESPONSE_OK);
+                assert!(fd::close(&mut r, target).is_ok());
                 live[target] = false;
             }
             _ => {}
@@ -812,4 +806,26 @@ fn slot_hints_preserve_lowest_free_numbers_across_sparse_dup_and_close() {
     assert_eq!(fd::alloc_open_file_and_fd(&mut r, FdKind::DevNull, 0, 0), (OS_RESPONSE_OK, 3, 0));
     assert_eq!(r.session.fds[3].open_file, 0);
     assert_eq!(fd::dup(&mut r, 3), (OS_RESPONSE_OK, 0, 0));
+}
+
+#[test]
+fn last_alias_retires_the_id_even_while_a_read_keeps_storage_pinned() {
+    let mut r = runtime();
+    let id = fd::description(&r, 3).unwrap();
+    assert_eq!(id, 0);
+    assert_eq!(fd::dup2(&mut r, 4, 65536).1, 65536);
+    assert_eq!(fd::description(&r, 65536), Ok(id));
+    r.open_files[id].ref_count += 1;
+    r.open_files[id].pins += 1;
+    assert_eq!(fd::close(&mut r, 3), Ok(None));
+    assert_eq!(fd::close(&mut r, 4), Ok(None));
+    assert_eq!(fd::close(&mut r, 65536), Ok(Some(id)));
+    assert!(r.open_files[id].active);
+    assert!(fd::close(&mut r, 65536).is_err());
+    assert_eq!(fd::alloc_open_file_and_fd(&mut r, FdKind::DevNull, 0, 0).1, 3);
+    assert_ne!(fd::description(&r, 3).unwrap(), id);
+    fd::release_pin(&mut r, id);
+    assert!(!r.open_files[id].active);
+    assert_eq!(fd::alloc_open_file_and_fd(&mut r, FdKind::DevNull, 0, 0).1, 4);
+    assert_eq!(fd::description(&r, 4), Ok(id));
 }

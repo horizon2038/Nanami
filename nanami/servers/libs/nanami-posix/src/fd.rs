@@ -1,5 +1,5 @@
 use super::constants::*;
-use nanami_runtime::Word;
+use nanami_runtime::{RequestError, Word};
 
 use super::state::*;
 
@@ -61,22 +61,22 @@ pub(crate) fn release_session_fds(runtime: &mut Runtime) {
     }
 }
 
-pub(crate) fn close(runtime: &mut Runtime, fd: Word) -> (Word, Word, Word) {
-    if !runtime
-        .session
-        .fds
-        .get(fd)
-        .is_some_and(|entry| entry.active)
-    {
-        return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
-    }
-    let open_index = runtime.session.fds[fd].open_file;
+pub(crate) fn description(runtime: &Runtime, fd: Word) -> Result<Word, RequestError> {
+    runtime.session.fds.get(fd).filter(|entry| entry.active)
+        .map(|entry| entry.open_file)
+        .ok_or(RequestError::Status(nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR))
+}
+
+pub(crate) fn close(runtime: &mut Runtime, fd: Word) -> Result<Option<Word>, RequestError> {
+    let open_index = description(runtime, fd)?;
+    let file = &runtime.open_files[open_index];
+    let last = file.ref_count == file.pins + 1;
     runtime.session.fds[fd] = FileDescriptor::EMPTY;
     if fd >= 3 {
         runtime.session.first_free = runtime.session.first_free.min(fd);
     }
     release_open_file(runtime, open_index);
-    (nanami_runtime::OS_RESPONSE_OK, 0, 0)
+    Ok(last.then_some(open_index))
 }
 
 pub(crate) fn dup(runtime: &mut Runtime, old_fd: Word) -> (Word, Word, Word) {
@@ -148,6 +148,7 @@ fn alloc_open_file(runtime: &mut Runtime, kind: FdKind, vfs_handle: Word) -> Opt
         status_flags: 0,
         vfs_handle,
         ref_count: 1,
+        pins: 0,
         lock: 0,
         cursor_busy: false,
     };
@@ -234,7 +235,12 @@ fn duplicate_fd(runtime: &mut Runtime, old_fd: usize, new_fd: Option<usize>) -> 
     (nanami_runtime::OS_RESPONSE_OK, target_fd as Word, 0)
 }
 
-pub(super) fn release_open_file(runtime: &mut Runtime, open_index: usize) {
+pub(super) fn release_pin(runtime: &mut Runtime, index: usize) {
+    runtime.open_files[index].pins -= 1;
+    release_open_file(runtime, index);
+}
+
+fn release_open_file(runtime: &mut Runtime, open_index: usize) {
     if open_index >= runtime.open_files.len() || !runtime.open_files[open_index].active {
         return;
     }

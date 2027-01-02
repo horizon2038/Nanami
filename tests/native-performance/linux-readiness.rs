@@ -174,6 +174,9 @@ pub mod posix {
             Err(super::RequestError::Transport)
         }
     }
+    pub fn posix_close_description(ctx: &Posix, fd: usize) -> Result<Option<usize>, super::RequestError> {
+        posix_close(ctx, fd).map(|_| Some(fd))
+    }
     pub fn posix_close(_: &Posix, fd: usize) -> Result<(), super::RequestError> {
         let fail = super::MEMFD_CLEANUP_TRACE.with(|trace| {
             let mut trace = trace.borrow_mut();

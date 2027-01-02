@@ -180,12 +180,22 @@ mod native {
             runtime.fault_routes[process.slot].set(route);
             return Ok(());
         }
-        // No VM operation or guest pointer may enter the isolated path.
-        // Avoid the full admission path on unrelated calls.
-        if process.mode == nanami_uapi::alter::ExecutionMode::Isolated
-            && (result < 0 || !(matches!(number, SYS_GETPID | SYS_GETTID | SYS_SCHED_YIELD)
-                || local::IDENTITIES.contains(&number)))
-        {
+        // Isolated receivers only see registers. In UtD only an empty
+        // nonblocking receive or I/O on a virtual file can match. Skip
+        // argument decoding and VM membership checks for other I/O.
+        let possible = if process.mode == nanami_uapi::alter::ExecutionMode::Isolated {
+            result >= 0 && (matches!(number, SYS_GETPID | SYS_GETTID | SYS_SCHED_YIELD)
+                || local::IDENTITIES.contains(&number))
+        } else {
+            match number {
+                SYS_RECVMSG | SYS_RECVFROM => result as Word == local::AGAIN,
+                SYS_READ | SYS_READV | SYS_WRITE | SYS_WRITEV => result >= 0
+                    && runtime.managed[process.slot].files.get(args[0])
+                        .is_some_and(|file| file.kind == LinuxFileKind::VirtualFile),
+                _ => true,
+            }
+        };
+        if !possible {
             if matches!(process.fault_route, Route::Counting { .. }) {
                 runtime.fault_routes[process.slot].set(Route::Central);
             }
@@ -265,9 +275,23 @@ mod native {
             if next != route { runtime.fault_routes[slot].set(next); }
             return Ok(());
         }
-        // The sample mutates the controller. Borrow a fresh view only
-        // when admission reaches the installation threshold.
-        #[cfg(feature = "syscall-scope")]
+        install_admitted(runtime, process, number, &args, result, call, scalar)
+    }
+
+    // Keep the snapshots and their stack space off the ordinary return path.
+    // The sampling hook can mutate the controller, so take a fresh view here.
+    #[inline(never)]
+    fn install_admitted(
+        runtime: &mut Runtime,
+        process: &crate::state::FaultProcess,
+        number: Word,
+        args: &[Word; 6],
+        result: isize,
+        call: local::Call,
+        scalar: bool,
+    ) -> Result<(), ()> {
+        let (pid, slot) = (process.pid, process.slot);
+        let task = &runtime.managed[slot];
         let current = current_view(runtime, slot);
         if scalar {
             let state = local::ThreadSnapshot::capture(task.tgid, &current);

@@ -37,9 +37,14 @@ def read_tests(source):
             offset += size
 
         pages = min(info.st_size // PAGE, 80000)
+        # Keep the prime stride coprime to the page count. Otherwise a
+        # source with e.g. 19562 pages would alternate between two pages.
+        stride = 9781
+        if pages % stride == 0:
+            pages -= 1
         start = monotonic()
         for i in range(512):
-            os.lseek(fd, (i * 9781 % pages) * PAGE, os.SEEK_SET)
+            os.lseek(fd, (i * stride % pages) * PAGE, os.SEEK_SET)
             if len(os.read(fd, PAGE)) != PAGE:
                 raise OSError("short random read")
         report("512 scattered 4 KiB reads", start, 512 * PAGE)

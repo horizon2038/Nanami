@@ -305,6 +305,7 @@ fn runtime() -> Runtime {
         vfs_shm_size: 0,
         session: Box::new(Session::EMPTY),
         open_files: vec![OpenFile::EMPTY; 4],
+        first_open: 0,
         locks_changed: false,
     };
     let session = &mut runtime.session;
@@ -739,4 +740,76 @@ fn native_open_separates_vfs_creation_bits_from_shared_status_flags() {
         assert_eq!(call.len, vfs::VFS_OPEN_WRITABLE | vfs::VFS_OPEN_CREATE | vfs::VFS_OPEN_TRUNCATE);
         assert_eq!(call.offset, mode);
     });
+}
+
+/// Many live descriptions model opening a large browser profile. Measure
+/// only local table work, without VFS or disk latency.
+#[test]
+#[ignore = "manual descriptor table scaling"]
+fn descriptor_scaling() {
+    use std::time::Instant;
+    for n in [1024, 4096, 16384] {
+        let mut r = runtime();
+        r.open_files.clear();
+        r.session.fds.clear();
+        let start = Instant::now();
+        for index in 0..n {
+            assert!(fd::can_allocate_open_file_and_fd(&mut r));
+            let (status, number, _) = fd::alloc_open_file_and_fd(&mut r, FdKind::DevNull, 0, 0);
+            assert_eq!((status, number), (OS_RESPONSE_OK, index + 3));
+        }
+        let open = start.elapsed();
+        let start = Instant::now();
+        for index in 0..n {
+            let (status, number, _) = fd::dup(&mut r, 3);
+            assert_eq!(status, OS_RESPONSE_OK);
+            assert_eq!(number, if index < 3 { index } else { n + index });
+        }
+        let dup = start.elapsed();
+        std::hint::black_box(&r);
+        println!("descriptors={n} open_ns={} dup_ns={}", open.as_nanos(), dup.as_nanos());
+    }
+}
+
+#[test]
+fn slot_hints_preserve_lowest_free_numbers_across_sparse_dup_and_close() {
+    let mut r = runtime();
+    let mut live = vec![false; 8192];
+    live[3] = true;
+    live[4] = true;
+    let mut seed = 97u32;
+    for round in 0..12000 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let target = (seed >> 16) as usize % live.len();
+        match seed & 7 {
+            0 | 5 => {
+                assert!(fd::can_allocate_open_file_and_fd(&mut r));
+                if round % 5 == 0 { continue; } // A failed open after preflight.
+                let free = (3..live.len()).find(|&i| !live[i]).unwrap();
+                let expected = r.open_files.iter().position(|f| !f.active).unwrap_or(r.open_files.len());
+                assert_eq!(fd::alloc_open_file_and_fd(&mut r, FdKind::DevNull, 0, 0),
+                           (OS_RESPONSE_OK, free, 0));
+                assert_eq!(r.session.fds[free].open_file, expected);
+                live[free] = true;
+            }
+            1 => {
+                let free = live.iter().position(|&active| !active).unwrap();
+                assert_eq!(fd::dup(&mut r, 3), (OS_RESPONSE_OK, free, 0));
+                live[free] = true;
+            }
+            2 | 3 => {
+                assert_eq!(fd::dup2(&mut r, 3, target), (OS_RESPONSE_OK, target, 0));
+                live[target] = true;
+            }
+            _ if target != 3 && live[target] => {
+                assert_eq!(fd::close(&mut r, target).0, OS_RESPONSE_OK);
+                live[target] = false;
+            }
+            _ => {}
+        }
+    }
+    fd::release_session_fds(&mut r);
+    assert_eq!(fd::alloc_open_file_and_fd(&mut r, FdKind::DevNull, 0, 0), (OS_RESPONSE_OK, 3, 0));
+    assert_eq!(r.session.fds[3].open_file, 0);
+    assert_eq!(fd::dup(&mut r, 3), (OS_RESPONSE_OK, 0, 0));
 }

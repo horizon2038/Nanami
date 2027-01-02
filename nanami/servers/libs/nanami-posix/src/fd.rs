@@ -4,10 +4,15 @@ use nanami_runtime::Word;
 use super::state::*;
 
 fn vacant_open_file(runtime: &mut Runtime) -> Option<usize> {
-    if let Some(index) = runtime.open_files.iter().position(|file| !file.active) {
+    // A preflight may be followed by an error. Keep the candidate available
+    // until alloc_open_file actually publishes it.
+    let index = (runtime.first_open..runtime.open_files.len())
+        .find(|&i| !runtime.open_files[i].active)
+        .unwrap_or(runtime.open_files.len());
+    runtime.first_open = index;
+    if index < runtime.open_files.len() {
         return Some(index);
     }
-    let index = runtime.open_files.len();
     if index == MAX_OPEN_FILES {
         return None;
     }
@@ -46,6 +51,7 @@ pub(crate) fn alloc_open_file_and_fd(
 }
 
 pub(crate) fn release_session_fds(runtime: &mut Runtime) {
+    runtime.session.first_free = 3;
     for fd in 0..runtime.session.fds.len() {
         if runtime.session.fds[fd].active {
             let index = runtime.session.fds[fd].open_file;
@@ -66,6 +72,9 @@ pub(crate) fn close(runtime: &mut Runtime, fd: Word) -> (Word, Word, Word) {
     }
     let open_index = runtime.session.fds[fd].open_file;
     runtime.session.fds[fd] = FileDescriptor::EMPTY;
+    if fd >= 3 {
+        runtime.session.first_free = runtime.session.first_free.min(fd);
+    }
     release_open_file(runtime, open_index);
     (nanami_runtime::OS_RESPONSE_OK, 0, 0)
 }
@@ -95,14 +104,14 @@ pub(crate) fn fcntl(
     match command {
         POSIX_F_GETFD => (
             nanami_runtime::OS_RESPONSE_OK,
-            runtime.session.fds[fd].flags,
+            Word::from(runtime.session.fds[fd].flags),
             0,
         ),
         POSIX_F_SETFD => {
             if (value & !POSIX_FD_CLOEXEC) != 0 {
                 return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
             }
-            runtime.session.fds[fd].flags = value & POSIX_FD_CLOEXEC;
+            runtime.session.fds[fd].flags = (value & POSIX_FD_CLOEXEC) as u8;
             (nanami_runtime::OS_RESPONSE_OK, 0, 0)
         }
         POSIX_F_GETFL | POSIX_F_SETFL => {
@@ -130,6 +139,7 @@ pub(crate) fn fcntl(
 
 fn alloc_open_file(runtime: &mut Runtime, kind: FdKind, vfs_handle: Word) -> Option<usize> {
     let i = vacant_open_file(runtime)?;
+    runtime.first_open = i + 1;
     runtime.open_files[i] = OpenFile {
         active: true,
         vfs_cursor: false,
@@ -148,6 +158,7 @@ fn alloc_fd(session: &mut Session, open_file: usize) -> (Word, Word, Word) {
     let Some(fd) = lowest_free_fd(session, 3) else {
         return (nanami_runtime::OS_RESPONSE_FATAL, 0, 0);
     };
+    session.first_free = fd + 1;
     session.fds[fd] = FileDescriptor {
         active: true,
         open_file,
@@ -157,10 +168,17 @@ fn alloc_fd(session: &mut Session, open_file: usize) -> (Word, Word, Word) {
 }
 
 fn lowest_free_fd(session: &mut Session, first: usize) -> Option<usize> {
-    if let Some(fd) = (first..session.fds.len()).find(|&fd| !session.fds[fd].active) {
-        return Some(fd);
+    // Normal opens reserve standard descriptors. Dup must still return the
+    // lowest vacant number, including holes in a native child's table.
+    for fd in first..3 {
+        if !session.fds.get(fd).is_some_and(|entry| entry.active) {
+            return session.ensure_fds(fd + 1).then_some(fd);
+        }
     }
-    let fd = first.max(session.fds.len());
+    let fd = (session.first_free..session.fds.len())
+        .find(|&fd| !session.fds[fd].active)
+        .unwrap_or(session.fds.len().max(3));
+    session.first_free = fd;
     session.ensure_fds(fd + 1).then_some(fd)
 }
 
@@ -205,6 +223,9 @@ fn duplicate_fd(runtime: &mut Runtime, old_fd: usize, new_fd: Option<usize>) -> 
 
     runtime.open_files[open_index].ref_count =
         runtime.open_files[open_index].ref_count.saturating_add(1);
+    if target_fd == runtime.session.first_free {
+        runtime.session.first_free += 1;
+    }
     runtime.session.fds[target_fd] = FileDescriptor {
         active: true,
         open_file: open_index,
@@ -226,6 +247,7 @@ pub(super) fn release_open_file(runtime: &mut Runtime, open_index: usize) {
         let _ = nanami_client::vfs::vfs_close(runtime.vfs_port, entry.vfs_handle);
     }
     runtime.open_files[open_index] = OpenFile::EMPTY;
+    runtime.first_open = runtime.first_open.min(open_index);
     if entry.lock != 0 {
         super::flock::notify(runtime);
     }

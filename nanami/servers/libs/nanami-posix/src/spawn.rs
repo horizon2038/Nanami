@@ -140,7 +140,7 @@ fn parse(value: Option<&str>) -> Result<Word, RequestError> {
 }
 
 fn inheritable(fd: &FileDescriptor) -> bool {
-    fd.active && fd.flags & POSIX_FD_CLOEXEC == 0
+    fd.active && Word::from(fd.flags) & POSIX_FD_CLOEXEC == 0
 }
 
 fn load_image(posix: &Posix, fd: Word) -> Result<Vec<u8>, RequestError> {

@@ -33,6 +33,8 @@ pub(crate) struct Session {
     pub(crate) cwd_len: usize,
     pub(crate) env: [EnvironmentVariable; MAX_ENV_VARS],
     pub(crate) fds: alloc::vec::Vec<FileDescriptor>,
+    /// Slots in 3..first_free are occupied. Dup also checks 0..3.
+    pub(crate) first_free: usize,
 }
 
 impl Session {
@@ -70,6 +72,7 @@ impl Session {
         cwd_len: 0,
         env: [EnvironmentVariable::EMPTY; MAX_ENV_VARS],
         fds: alloc::vec::Vec::new(),
+        first_free: 3,
     };
 }
 
@@ -96,7 +99,7 @@ impl EnvironmentVariable {
 pub(crate) struct FileDescriptor {
     pub(crate) active: bool,
     pub(crate) open_file: usize,
-    pub(crate) flags: Word,
+    pub(crate) flags: u8,
 }
 
 impl FileDescriptor {
@@ -154,5 +157,6 @@ pub(crate) struct Runtime {
     pub(crate) vfs_shm_size: Word,
     pub(crate) session: alloc::boxed::Box<Session>,
     pub(crate) open_files: alloc::vec::Vec<OpenFile>,
+    pub(crate) first_open: usize,
     pub(crate) locks_changed: bool,
 }

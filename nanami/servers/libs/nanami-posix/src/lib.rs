@@ -102,6 +102,7 @@ impl Posix {
                 vfs_shm_size: bytes,
                 session,
                 open_files: Vec::new(),
+                first_open: 0,
                 locks_changed: false,
             }),
             _scratch: scratch,

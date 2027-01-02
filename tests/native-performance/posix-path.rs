@@ -70,6 +70,7 @@ fn overlong_and_invalid_inputs_do_not_escape_the_forwarding_buffers() {
         vfs_shm_size: memory.len(),
         session: Box::new(state::Session::EMPTY),
         open_files: Vec::new(),
+        first_open: 0,
         locks_changed: false,
     };
     let first = vec![b'a'; state::PATH_MAX];
@@ -106,6 +107,7 @@ fn local_scratch_bounds_are_checked_before_reading_a_path() {
         vfs_shm_size: 0,
         session: Box::new(session),
         open_files: Vec::new(),
+        first_open: 0,
         locks_changed: false,
     };
     let (output, len) = path::resolve_client_path(&runtime, 8, ALSA.len()).unwrap();

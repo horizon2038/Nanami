@@ -27,6 +27,52 @@ struct Session {
 }
 
 impl Session {
+    fn negotiate(
+        pid: Word,
+        root: &Root,
+        controller: &mut Controller,
+        input: &mut Input,
+    ) -> Result<(Word, Word, Word), RequestError> {
+        let sectors = root.partition.sector_count;
+        let limit = controller.prepare_root_io(root.disk, sectors);
+        let mut mapping = None;
+        for bytes in mass_storage::root_windows(sectors).filter(|&n| n <= limit) {
+            // Reuse the first successful allocation for any smaller probe.
+            let (local, peer) = match mapping {
+                Some(pair) => pair,
+                None => {
+                    let Ok(pair) = nanami_runtime::request_shared_memory(pid, bytes) else {
+                        continue;
+                    };
+                    mapping = Some(pair);
+                    pair
+                }
+            };
+            let (cdb, len) =
+                mass_storage::read_write(root.partition.first_lba, (bytes / 512) as u32, false)
+                    .map_err(|_| RequestError::InvalidArgument)?;
+            let data = unsafe { core::slice::from_raw_parts_mut(local as *mut u8, bytes) };
+            let read = scsi::execute(controller, root.disk, &cdb[..len], data, true, input);
+            data.fill(0);
+            if !controller.disk_present(root.disk) || matches!(read, Err(RequestError::Transport)) {
+                return Err(RequestError::Transport);
+            }
+            match read {
+                Ok(n) if n == bytes => return Ok((local, peer, bytes)),
+                // Only a short READ or a clean unsupported-command sense
+                // can negotiate down. Never retry uncertain writes.
+                Ok(_) | Err(RequestError::Unsupported) => continue,
+                Err(_) => break,
+            }
+        }
+        let bytes = BLOCK_DEVICE_DEFAULT_SHM_BYTES;
+        let (local, peer) = match mapping {
+            Some(pair) => pair,
+            None => nanami_runtime::request_shared_memory(pid, bytes)?,
+        };
+        Ok((local, peer, bytes))
+    }
+
     fn attach(
         request: ServiceRequest,
         root: &Root,
@@ -37,37 +83,12 @@ impl Session {
         if pid == 0 || request.arg1 > BLOCK_DEVICE_DEFAULT_SHM_BYTES {
             return Err(RequestError::InvalidArgument);
         }
-        let mut bytes = if request.arg1 != 0 {
-            request.arg1
-        } else if root.partition.sector_count >= (mass_storage::MAX_DATA_BYTES / 512) as u64 {
-            controller.prepare_root_io(root.disk)
+        let (local, peer, bytes) = if request.arg1 == 0 {
+            Self::negotiate(pid, root, controller, input)?
         } else {
-            BLOCK_DEVICE_DEFAULT_SHM_BYTES
+            let (local, peer) = nanami_runtime::request_shared_memory(pid, request.arg1)?;
+            (local, peer, request.arg1)
         };
-        let (local, peer) = match nanami_runtime::request_shared_memory(pid, bytes) {
-            Err(_) if bytes > BLOCK_DEVICE_DEFAULT_SHM_BYTES => {
-                bytes = BLOCK_DEVICE_DEFAULT_SHM_BYTES;
-                nanami_runtime::request_shared_memory(pid, bytes)?
-            }
-            result => result?,
-        };
-        if bytes > BLOCK_DEVICE_DEFAULT_SHM_BYTES {
-            // Validate the command length with an in-partition READ before
-            // allowing large writes. A clean rejection/short read can use
-            // the original limit. A failed transport cannot be reused.
-            let (cdb, len) =
-                mass_storage::read_write(root.partition.first_lba, (bytes / 512) as u32, false)
-                    .map_err(|_| RequestError::InvalidArgument)?;
-            let data = unsafe { core::slice::from_raw_parts_mut(local as *mut u8, bytes) };
-            let read = scsi::execute(controller, root.disk, &cdb[..len], data, true, input);
-            data.fill(0);
-            if !matches!(read, Ok(n) if n == bytes) {
-                if !controller.disk_present(root.disk) {
-                    return Err(RequestError::Transport);
-                }
-                bytes = BLOCK_DEVICE_DEFAULT_SHM_BYTES;
-            }
-        }
         nanami_runtime::println!("[usb-server] root I/O window bytes={}", bytes);
         Ok(Self {
             pid,
@@ -143,7 +164,7 @@ impl Storage {
                     if request.arg0 == BLOCK_DEVICE_CONTROL_OPEN_ASYNC_FLUSH {
                         session.writeback.open(request)
                     } else {
-                        session.writeback.open_window(request)
+                        session.writeback.open_window(request, session.bytes)
                     }
                 }
                 BLOCK_DEVICE_CONTROL_ATTACH_SHARED_MEMORY => {

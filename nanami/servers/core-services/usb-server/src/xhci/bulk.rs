@@ -155,6 +155,7 @@ impl Controller {
         }
         // One extra TRB covers a DMA allocation starting inside a 64-KiB region.
         const TRBS: usize = crate::usb::mass_storage::MAX_DATA_BYTES / bulk_td::BOUNDARY + 1;
+        const _: () = assert!(TRBS < ring::ENTRIES - 1);
         let mut trbs = [Trb::default(); TRBS];
         let td = bulk_td::prepare(&mut trbs, buffer.physical, len, endpoint.packet as usize)
             .ok_or(RequestError::InvalidArgument)?;

@@ -13,6 +13,8 @@ pub struct Controller {
     pub failed: bool,
     pub large: bool,
     pub short_read: bool,
+    pub maximum_read: Option<usize>,
+    pub read_probes: Vec<usize>,
     pub reject_read: bool,
     pub fail_read: bool,
     pub fail_write: bool,
@@ -61,7 +63,7 @@ impl Controller {
             Ok(self.disks.clone())
         }
     }
-    pub fn prepare_root_io(&mut self, _: Disk) -> usize {
+    pub fn prepare_root_io(&mut self, _: Disk, _: u64) -> usize {
         if self.large {
             super::mass_storage::MAX_DATA_BYTES
         } else {
@@ -137,7 +139,7 @@ impl Controller {
             }
             0x00 | 0x12 => data.fill(0), // Ready, direct-access block device.
             0x25 => {
-                data[..4].copy_from_slice(&4095u32.to_be_bytes());
+                data[..4].copy_from_slice(&16383u32.to_be_bytes());
                 data[4..].copy_from_slice(&512u32.to_be_bytes());
             }
             0x28 | 0x2a => {
@@ -145,13 +147,15 @@ impl Controller {
                 if lba >= 34 {
                     let sectors = u16::from_be_bytes(cdb[7..9].try_into().unwrap());
                     assert_eq!(sectors as usize * 512, data.len());
-                    assert!(lba + u32::from(sectors) <= 4001);
+                    assert!(lba + u32::from(sectors) <= 16001);
                     if input {
+                        self.read_probes.push(data.len());
                         if self.fail_read {
                             self.failed = true;
                             return Err(RequestError::Transport);
                         }
-                        if self.reject_read {
+                        if self.reject_read || self.maximum_read.is_some_and(|max| data.len() > max)
+                        {
                             self.sense = fixed_sense(5, 0x24, 0);
                             return Ok((false, 0));
                         }
@@ -195,10 +199,10 @@ fn gpt() -> ([u8; 512], [u8; 512]) {
     let mut entries = [0; 512];
     entries[..16].copy_from_slice(&nanami_gpt::NANAMI_ROOT_TYPE_GUID);
     entries[32..40].copy_from_slice(&34u64.to_le_bytes());
-    entries[40..48].copy_from_slice(&4000u64.to_le_bytes());
+    entries[40..48].copy_from_slice(&16000u64.to_le_bytes());
     let mut header = [0; 512];
     header[..8].copy_from_slice(b"EFI PART");
-    for (offset, value) in [(24, 1u64), (32, 4095), (40, 34), (48, 4062), (72, 2)] {
+    for (offset, value) in [(24, 1u64), (32, 16383), (40, 34), (48, 16350), (72, 2)] {
         header[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
     }
     for (offset, value) in [

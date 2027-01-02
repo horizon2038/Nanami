@@ -324,6 +324,20 @@ fn scsi_lba_endianness_and_32_bit_boundary() {
 }
 
 #[test]
+fn only_probe_sizes_that_fit_the_partition() {
+    const MIB: usize = 1 << 20;
+    let sizes = |sectors| wire::root_windows(sectors).collect::<Vec<_>>();
+    assert!(sizes(2047).is_empty());
+    assert_eq!(sizes(2048), [MIB]);
+    assert_eq!(sizes(8191), [2 * MIB, MIB]);
+    assert_eq!(sizes(8192), [4 * MIB, 2 * MIB, MIB]);
+    assert_eq!(sizes(u64::MAX), sizes(8192));
+    let (cdb, len) = wire::read_write(34, 8192, true).unwrap();
+    assert_eq!(len, 10);
+    assert_eq!(&cdb[7..9], &[0x20, 0]);
+}
+
+#[test]
 fn block_requests_cannot_escape_root_or_overflow_dma() {
     assert_eq!(wire::block_range(4096, 100, 0, 16), Some((4096, 16384)));
     assert_eq!(wire::block_range(4096, 128, 0, 64), Some((4096, 65536)));
@@ -341,10 +355,13 @@ fn block_requests_cannot_escape_root_or_overflow_dma() {
     assert_eq!(wire::block_range(u64::MAX, 100, 1, 1), None);
     let max = wire::MAX_DATA_BYTES / 1024;
     assert_eq!(
-        wire::block_range(4096, 4096, 0, max),
+        wire::block_range(4096, 2 * max as u64, 0, max),
         Some((4096, wire::MAX_DATA_BYTES))
     );
-    assert_eq!(wire::block_range(4096, 4096, 0, max + 1), None);
+    assert_eq!(
+        wire::block_range(4096, 2 * max as u64 + 2, 0, max + 1),
+        None
+    );
     assert_eq!(wire::block_range(u64::MAX, 100, 0, 1), None);
 }
 

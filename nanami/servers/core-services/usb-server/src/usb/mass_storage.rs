@@ -2,8 +2,17 @@
 
 // A single normal xHCI TRB can cover this when its buffer is 64-KiB aligned.
 pub const DATA_BYTES: usize = 0x10000;
-// Negotiated only for the selected SuperSpeed root.
-pub const MAX_DATA_BYTES: usize = 1024 * 1024;
+// One indirect leaf on the 4 KiB root filesystem. Keep the larger buffers
+// exclusive to the selected SuperSpeed disk and within one xHCI ring.
+pub const MAX_DATA_BYTES: usize = 4 * 1024 * 1024;
+
+/// Candidates for an in-partition probe, in descending order. A controller,
+/// the two allocators and the medium can each impose a smaller limit.
+pub fn root_windows(sectors: u64) -> impl Iterator<Item = usize> {
+    [MAX_DATA_BYTES, 2 * 1024 * 1024, 1024 * 1024]
+        .into_iter()
+        .filter(move |&bytes| sectors >= (bytes / 512) as u64)
+}
 
 pub const REQUEST_SENSE: u8 = 0x03;
 pub const MODE_SENSE_6: u8 = 0x1a;

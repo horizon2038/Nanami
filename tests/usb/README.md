@@ -28,10 +28,11 @@ caches and filesystem work. The cached-read sample measures each
 can hit cache. Use a reboot with a persistent test disk to check durability.
 
 Look for `xHCI MSI enabled` or `xHCI MSI-X enabled` in the serial log,
-`root I/O window bytes=1048576` on a negotiated SuperSpeed root, and
-`asynchronous FLUSH enabled writeback-window=2097152` on ext2. A 65536-byte
-window remains valid on USB 2, older controllers or a cleanly rejected
-large read. Unknown write-cache state still requires a real FLUSH.
+and check the negotiated `root I/O window bytes` and ext2
+`asynchronous FLUSH enabled writeback-window`. Both can reach 4194304
+on SuperSpeed. The writeback area can fall back independently to 2097152.
+A 65536-byte I/O window remains valid on USB 2, older controllers and
+disks that reject larger reads. Unknown write-cache state still requires a real FLUSH.
 
 ## Run
 
@@ -873,10 +874,12 @@ The polling-only regression setup below covers the software fallback separately.
 ### USB root transfers and IRQ selection
 
 The default session on a SuperSpeed root attached to an xHCI 1.0 or newer
-controller first probes a 1 MiB READ inside the selected partition.
-It uses a separate DMA allocation for that disk. Chained TRBs split each
-transfer at 64 KiB boundaries. An allocation failure, short read or clean
-refusal retains the smaller limit. A transport failure still disables the
+controller tries an in-partition READ up to 4 MiB before enabling larger
+writes. Allocation failure, a short read or a clean refusal allows a smaller
+probe at 2 MiB and then 1 MiB. Each probe must fit the root partition.
+The driver keeps the original 64 KiB limit if none succeeds. Only that disk
+gets a larger DMA allocation. Chained TRBs split each command at 64 KiB
+boundaries. A transport failure still disables the
 disk, and a failed write is never retried. Explicitly sized sessions keep
 their requested size.
 

@@ -56,6 +56,7 @@ thread_local! {
     static LOSE_WAKE: std::cell::Cell<bool> = std::cell::Cell::new(false);
     static SHM: RefCell<Vec<u8>> = RefCell::default();
     static STAGED: RefCell<Vec<u8>> = RefCell::default();
+    static SHM_LIMIT: std::cell::Cell<usize> = std::cell::Cell::new(usize::MAX);
     static FAIL_LARGE: std::cell::Cell<bool> = std::cell::Cell::new(false);
 }
 pub fn request_notification_port_copy(
@@ -77,10 +78,12 @@ pub fn request_notification_port_copy(
 }
 pub fn request_shared_memory(pid: Word, bytes: Word) -> Result<(Word, Word), RequestError> {
     assert_eq!(pid, 3);
-    if bytes > block::BLOCK_DEVICE_DEFAULT_SHM_BYTES && FAIL_LARGE.get() {
+    if bytes > SHM_LIMIT.get()
+        || (bytes > block::BLOCK_DEVICE_DEFAULT_SHM_BYTES && FAIL_LARGE.get())
+    {
         return Err(RequestError::Transport);
     }
-    if bytes > mass_storage::MAX_DATA_BYTES {
+    if SHM.with_borrow(|mem| !mem.is_empty()) {
         return STAGED.with_borrow_mut(|mem| {
             assert!(mem.is_empty());
             mem.resize(bytes, 0);

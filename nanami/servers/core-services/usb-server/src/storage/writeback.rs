@@ -6,7 +6,7 @@ use nanami_runtime::ipc;
 // USB reserves 20..26 for the service, input, time and discovery. IRQs
 // start at 32. Only the owner of the root block session can bind this slot.
 const SLOT_WRITEBACK_NOTIFY: Word = 27;
-const WINDOW_BYTES: usize = 2 * 1024 * 1024;
+const DEFAULT_WINDOW_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 enum Command {
@@ -30,7 +30,7 @@ enum State {
 #[derive(Default)]
 pub(super) struct Channel {
     slot: Option<Word>,
-    window: Option<(Word, Word)>,
+    window: Option<(Word, Word, Word)>,
     ticket: Word,
     state: State,
 }
@@ -66,6 +66,7 @@ impl Channel {
     pub(super) fn open_window(
         &mut self,
         request: ServiceRequest,
+        transfer_bytes: Word,
     ) -> Result<(Word, Word), RequestError> {
         if self.slot.is_none()
             || !matches!(self.state, State::Idle)
@@ -73,16 +74,25 @@ impl Channel {
         {
             return Err(RequestError::InvalidArgument);
         }
-        let (_, peer) = match self.window {
+        let (_, peer, bytes) = match self.window {
             Some(window) => window,
             None => {
-                let window =
-                    nanami_runtime::request_shared_memory(request.identifier, WINDOW_BYTES)?;
+                // Keep one full command in the staging area when possible.
+                // The client already splits runs to the smaller of both windows.
+                let allocate = |n| {
+                    nanami_runtime::request_shared_memory(request.identifier, n)
+                        .map(|(local, peer)| (local, peer, n))
+                };
+                let window = if transfer_bytes > DEFAULT_WINDOW_BYTES {
+                    allocate(transfer_bytes).or_else(|_| allocate(DEFAULT_WINDOW_BYTES))?
+                } else {
+                    allocate(DEFAULT_WINDOW_BYTES)?
+                };
                 self.window = Some(window);
                 window
             }
         };
-        Ok((peer, WINDOW_BYTES))
+        Ok((peer, bytes))
     }
 
     pub(super) fn submit_flush(
@@ -105,11 +115,8 @@ impl Channel {
         bytes: Word,
         offset: Word,
     ) -> Result<(Word, Word), RequestError> {
-        let (local, _) = self.window.ok_or(RequestError::InvalidArgument)?;
-        if offset
-            .checked_add(bytes)
-            .is_none_or(|end| end > WINDOW_BYTES)
-        {
+        let (local, _, capacity) = self.window.ok_or(RequestError::InvalidArgument)?;
+        if offset.checked_add(bytes).is_none_or(|end| end > capacity) {
             return Err(RequestError::InvalidArgument);
         }
         self.submit(State::Submitted(Command::Write {

@@ -2,7 +2,7 @@ use super::{bulk_td::*, page, ring::*};
 
 #[test]
 fn full_window_respects_dma_boundaries_and_packet_remainders() {
-    let mut trbs = [Trb::default(); 17];
+    let mut trbs = [Trb::default(); 65];
     for start in [0x10000, 0x11000, 0x1ffff, 0x1_0000_0010] {
         for bytes in [
             1,
@@ -16,6 +16,8 @@ fn full_window_respects_dma_boundaries_and_packet_remainders() {
             65537,
             77824,
             1024 * 1024,
+            2 * 1024 * 1024,
+            4 * 1024 * 1024,
         ] {
             let td = prepare(&mut trbs, start, bytes, 1024).unwrap();
             let mut done = 0;
@@ -75,6 +77,29 @@ fn short_event_counts_only_the_prefix_before_its_trb_and_its_actual_bytes() {
     assert_eq!(transferred(td, 2, event(1, 1)), None);
     assert_eq!(transferred(td, 2, event(6, 0)), None);
     assert_eq!(transferred(td, 3, event(13, 0)), None);
+}
+
+#[test]
+fn unaligned_four_mib_requests_resolve_every_trb_across_ring_turns() {
+    let mut mem = page();
+    let base = 0x8000;
+    let mut ring = unsafe { Producer::new(base, mem.0.as_mut_ptr() as usize) };
+    let mut trbs = [Trb::default(); 65];
+    let td = prepare(&mut trbs, 0x11000, 4 << 20, 1024).unwrap();
+    assert_eq!(td.len(), 65);
+    let mut slot = 0;
+    for _ in 0..64 {
+        let last = ring.submit(td).unwrap();
+        for i in 0..td.len() {
+            let ptr = base + 16 * slot as u64;
+            assert_eq!(ring.pending_index(ptr), Some(i));
+            assert_eq!(mem.0[slot].parameter, td[i].parameter);
+            assert_eq!(last == ptr, i == td.len() - 1);
+            slot = (slot + 1) % (ENTRIES - 1);
+        }
+        assert_eq!(ring.pending_index(base + 16 * slot as u64), None);
+        ring.complete();
+    }
 }
 
 #[test]

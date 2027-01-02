@@ -5,6 +5,8 @@ use xhci::Controller;
 
 fn setup() -> (Storage, [Controller; 1]) {
     MANAGER.with(|manager| *manager.borrow_mut() = Manager::default());
+    SHM.with_borrow_mut(Vec::clear);
+    STAGED.with_borrow_mut(Vec::clear);
     (Storage::new(25, false), [Controller::default()])
 }
 fn assert_manager(reports: &[usize], registrations: usize) {
@@ -368,6 +370,7 @@ fn superspeed_checks_one_read_before_large_io_and_retains_window_bounds() {
     });
     let bytes = mass_storage::MAX_DATA_BYTES;
     let blocks = bytes / 1024;
+    assert_eq!(controllers[0].read_probes, [bytes]);
     assert_eq!(
         attach_window(&mut storage, &mut controllers, 0),
         (OS_RESPONSE_OK, 0x20000000, bytes)
@@ -423,6 +426,41 @@ fn short_or_rejected_read_and_allocation_failure_limit_future_writes() {
             OS_RESPONSE_INVALID_ARGUMENT
         );
         assert!(controllers[0].opcodes.is_empty());
+    }
+}
+
+#[test]
+fn a_smaller_proven_window_survives_a_larger_refusal_or_mapping_limit() {
+    const MIB: usize = 1 << 20;
+    for limit in [MIB, 2 * MIB] {
+        for mapping_limited in [true, false] {
+            if mapping_limited {
+                SHM_LIMIT.set(limit);
+            }
+            let (mut s, mut c) = mounted(Controller {
+                large: true,
+                maximum_read: Some(limit),
+                ..Default::default()
+            });
+            SHM_LIMIT.set(usize::MAX);
+            assert_eq!(
+                attach_window(&mut s, &mut c, 0),
+                (OS_RESPONSE_OK, 0x20000000, limit)
+            );
+            let expected: Vec<_> = mass_storage::root_windows(u64::MAX)
+                .filter(|&n| n >= limit && (!mapping_limited || n == limit))
+                .collect();
+            assert_eq!(c[0].read_probes, expected);
+            SHM.with_borrow(|mem| assert!(mem.iter().all(|&b| b == 0)));
+            assert_eq!(
+                root_io(&mut s, &mut c, true, limit / 1024 + 1, 0).0,
+                OS_RESPONSE_INVALID_ARGUMENT
+            );
+            assert!(c[0].opcodes.is_empty());
+            assert_eq!(root_io(&mut s, &mut c, false, limit / 1024, 0).1, limit);
+            assert_eq!(root_io(&mut s, &mut c, true, limit / 1024, 0).1, limit);
+            assert_eq!(c[0].opcodes, [0x28, 0x2a]);
+        }
     }
 }
 
@@ -644,6 +682,45 @@ fn write_at(offset: Word) -> ipc::ServiceRequest {
 }
 
 #[test]
+fn large_writeback_maps_independently_and_uses_the_smaller_negotiated_size() {
+    for capacity in [2 << 20, 4 << 20] {
+        let (mut s, mut c) = mounted(Controller {
+            large: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            s.request(register(21), &mut c, &mut Input).0,
+            OS_RESPONSE_OK
+        );
+        SHM_LIMIT.set(capacity);
+        assert_eq!(
+            s.request(open_writes(), &mut c, &mut Input),
+            (OS_RESPONSE_OK, 0x30000000, capacity)
+        );
+        SHM_LIMIT.set(usize::MAX);
+        STAGED.with_borrow_mut(|staged| staged.fill(0xab));
+        let full = ipc::ServiceRequest {
+            arg1: capacity / 1024,
+            ..write_at(0)
+        };
+        let overflow = ipc::ServiceRequest { arg2: 1, ..full };
+        assert_eq!(
+            s.request(overflow, &mut c, &mut Input).0,
+            OS_RESPONSE_INVALID_ARGUMENT
+        );
+        let (ok, ticket, ready) = s.request(full, &mut c, &mut Input);
+        assert_eq!((ok, ready), (OS_RESPONSE_OK, 0));
+        assert_eq!(s.complete_writeback(&mut c, &mut Input), capacity);
+        assert_eq!(
+            s.request(collect(ticket), &mut c, &mut Input),
+            (OS_RESPONSE_OK, capacity, 0)
+        );
+        assert_eq!(c[0].opcodes, [0x2a]);
+        SHM.with_borrow(|mem| assert!(mem.iter().all(|&b| b == 0)));
+    }
+}
+
+#[test]
 fn periodic_writes_validate_both_windows_and_share_one_ticket_with_flush() {
     let (mut s, mut c) = mounted(Controller::default());
     assert_ne!(
@@ -679,7 +756,7 @@ fn periodic_writes_validate_both_windows_and_share_one_ticket_with_flush() {
             ..write_at(0)
         },
         ipc::ServiceRequest {
-            arg0: 1982,
+            arg0: 7982,
             ..write_at(0)
         },
         ipc::ServiceRequest {

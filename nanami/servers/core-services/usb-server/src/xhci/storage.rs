@@ -84,7 +84,7 @@ impl Controller {
     /// Grow only the selected root's private staging area. In particular,
     /// on a controller timeout no DMA can race a filesystem reusing its
     /// shared window. Older controllers and USB2 keep the single-TRB buffer.
-    pub fn prepare_root_io(&mut self, disk: Disk) -> usize {
+    pub fn prepare_root_io(&mut self, disk: Disk, sectors: u64) -> usize {
         if !self.xhci_1 {
             return mass_storage::DATA_BYTES;
         }
@@ -98,8 +98,11 @@ impl Controller {
         };
         let storage = device.storage.as_mut().unwrap();
         if storage.data.bytes == mass_storage::DATA_BYTES {
-            if let Ok(dma) = Dma::allocate(mass_storage::MAX_DATA_BYTES, self.address64) {
-                storage.data = dma;
+            for bytes in mass_storage::root_windows(sectors) {
+                if let Ok(dma) = Dma::allocate(bytes, self.address64) {
+                    storage.data = dma;
+                    break;
+                }
             }
         }
         storage.data.bytes

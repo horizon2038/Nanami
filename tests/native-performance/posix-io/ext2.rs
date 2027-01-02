@@ -587,3 +587,22 @@ fn backend_error_is_returned_without_successful_size_update() {
     assert_eq!(runtime.handles[0].size, 0);
     assert!(runtime.written.is_empty());
 }
+
+#[path = "../../../nanami/servers/core-services/ext2-server/src/sessions.rs"]
+mod sessions;
+
+#[test]
+fn primary_vfs_slots_only_probe_on_exhaustion_and_only_reuse_confirmed_dead_owners() {
+    let live = |pid| ClientSession { active: true, pid, shm_local: pid * 4096, shm_size: 4096 };
+    let mut entries = [live(1), live(2), live(3)];
+    entries[0].active = false;
+    for (pid, slot) in [(0, None), (2, Some(1)), (4, Some(0))] {
+        assert_eq!(sessions::select(&entries, pid, |_| panic!("unexpected IPC")), slot);
+    }
+    entries[0].active = true;
+    assert_eq!(sessions::select(&entries, 4, |_| Ok(true)), None);
+    assert_eq!(sessions::select(&entries, 4, |_| Err(RequestError::Transport)), None);
+    assert_eq!(sessions::select(&entries, 4, |pid| match pid {
+        1 => Err(RequestError::Transport), 2 => Ok(true), _ => Ok(false),
+    }), Some(2));
+}

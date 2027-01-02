@@ -202,10 +202,13 @@ pub(crate) fn handle_close(
     request: ServiceRequest,
     runtime: &mut Ext2Runtime,
 ) -> (Word, Word, Word) {
-    let handle = request.arg0 as usize;
+    close(runtime, request.identifier, request.arg0)
+}
+
+pub(super) fn close(runtime: &mut Ext2Runtime, owner: Word, handle: usize) -> (Word, Word, Word) {
     if handle < runtime.handles.len()
         && runtime.handles[handle].active
-        && runtime.handles[handle].owner_pid == request.identifier
+        && runtime.handles[handle].owner_pid == owner
     {
         let file = runtime.handles[handle];
         super::watch::closed(runtime, handle);

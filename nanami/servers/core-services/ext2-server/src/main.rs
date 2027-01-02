@@ -36,6 +36,7 @@ use bitmap_alloc::alloc_bitmap_bit;
 mod file_io;
 use file_io::*;
 mod read_grants;
+mod sessions;
 mod read_channels;
 mod directory;
 use directory::{parse_directory_entry, read_directory};
@@ -616,21 +617,30 @@ fn handle_control(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, 
             } else {
                 request.arg1
             };
-            match nanami_runtime::request_shared_memory(request.identifier, size) {
-                Ok((local, peer)) => match session_for_pid(runtime, request.identifier) {
-                    Some(index) => {
-                        runtime.sessions[index] = ClientSession {
-                            active: true,
-                            pid: request.identifier,
-                            shm_local: local,
-                            shm_size: size,
-                        };
-                        (nanami_runtime::OS_RESPONSE_OK, peer, size)
+            let Some(index) = sessions::select(
+                &runtime.sessions, request.identifier, nanami_runtime::request_process_alive,
+            ) else {
+                return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+            };
+            let previous = runtime.sessions[index];
+            let (local, peer) = match nanami_runtime::request_shared_memory(request.identifier, size) {
+                Ok(mapping) => mapping,
+                Err(e) => return (map_request_error_to_status(e), 0, 0),
+            };
+            if previous.active {
+                if previous.pid != request.identifier {
+                    for handle in 0..runtime.handles.len() {
+                        if runtime.handles[handle].active && runtime.handles[handle].owner_pid == previous.pid {
+                            let _ = file_io::close(runtime, previous.pid, handle);
+                        }
                     }
-                    None => (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0),
-                },
-                Err(e) => (map_request_error_to_status(e), 0, 0),
+                }
+                let _ = nanami_runtime::request_mapping_release(previous.shm_local, previous.shm_size);
             }
+            runtime.sessions[index] = ClientSession {
+                active: true, pid: request.identifier, shm_local: local, shm_size: size,
+            };
+            (nanami_runtime::OS_RESPONSE_OK, peer, size)
         }
         nanami_client::vfs::VFS_CONTROL_ATTACH_DELEGATED_SHARED_MEMORY => {
             if request.arg1 == 0 || find_session(runtime, request.identifier).is_none() {
@@ -1550,21 +1560,6 @@ fn rename_node(
         unsafe { core::slice::from_raw_parts(new_name, new_name_len) });
     runtime.watches.emit(inode_no, nanami_client::vfs::watch::MOVE_SELF | is_dir, 0, &[]);
     Ok(())
-}
-
-fn session_for_pid(runtime: &mut Ext2Runtime, pid: Word) -> Option<usize> {
-    let mut free = None;
-    let mut i = 0usize;
-    while i < runtime.sessions.len() {
-        if runtime.sessions[i].active && runtime.sessions[i].pid == pid {
-            return Some(i);
-        }
-        if !runtime.sessions[i].active && free.is_none() {
-            free = Some(i);
-        }
-        i += 1;
-    }
-    free
 }
 
 fn find_delegated_session(runtime: &Ext2Runtime, owner_pid: Word, peer_pid: Word) -> Option<usize> {

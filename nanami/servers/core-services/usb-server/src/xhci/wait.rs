@@ -48,7 +48,9 @@ impl Controller {
         self.wait_completion_traced(milliseconds, input, handle, recover_timeout, None)
     }
 
-    pub(super) fn wait_completion_target<T>(
+    /// Called only inside scsi(). Reap every TD in order, but let scsi()
+    /// finish the interrupt handshake once for the whole BOT command.
+    pub(super) fn wait_bulk_completion<T>(
         &mut self,
         milliseconds: Word,
         input: &mut Input,
@@ -65,6 +67,32 @@ impl Controller {
             },
             Some(target),
         )
+    }
+
+    pub(super) fn finish_completions(&mut self, input: &mut Input) -> Result<(), RequestError> {
+        if self.running {
+            // A polled completion may arrive before the IRQ notification.
+            // Clear IP, then drain queued HID/port events before clearing
+            // EHB and unmasking. Never leave rearming to a later input event.
+            self.events.begin(self.op, self.interrupter);
+            for _ in 0..ring::ENTRIES {
+                let Some(event) = self.event() else { break };
+                self.dispatch(event, input);
+                if !self.running {
+                    break;
+                }
+            }
+        }
+        self.events.finish(self.interrupter);
+        if !self.running {
+            return Err(RequestError::Transport);
+        }
+        if self.interrupts_enabled {
+            if let Some(irq) = self.irq {
+                ipc::interrupt_ack(irq)?;
+            }
+        }
+        Ok(())
     }
 
     fn wait_completion_traced<T>(
@@ -84,7 +112,7 @@ impl Controller {
         if profile {
             self.wait_profile.transfers += 1;
         }
-        let mut poll = CompletionPoll::new(unsafe { read(self.runtime, MFINDEX) });
+        let mut poll = None;
         let mut wait = CompletionWait::new(
             self.clock,
             self.timer,
@@ -96,7 +124,6 @@ impl Controller {
         let mut completed = false;
         let mut slow = false;
         let mut woke = false;
-        self.events.begin(self.op, self.interrupter);
         let result = (|| {
             loop {
                 let mut events = 0;
@@ -132,8 +159,20 @@ impl Controller {
                     recovered = true;
                     return Err(RequestError::Transport);
                 }
-                if poll.keep_polling(unsafe { read(self.runtime, MFINDEX) }) {
-                    core::hint::spin_loop();
+                // Check coherent event memory before the first MMIO read.
+                // Amortize subsequent MFINDEX reads over a bounded number
+                // of Cycle checks. Still stop on frame expiry or a stuck HC.
+                let mf = unsafe { read(self.runtime, MFINDEX) };
+                if poll
+                    .get_or_insert_with(|| CompletionPoll::new(mf))
+                    .keep_polling(mf)
+                {
+                    for _ in 0..16 {
+                        core::hint::spin_loop();
+                        if self.events.ready() {
+                            break;
+                        }
+                    }
                     continue;
                 }
                 if diagnostic && stalled.is_none() {
@@ -205,28 +244,10 @@ impl Controller {
                     self.fail(input); // No completion: hardware still owns the TD.
                     return Err(error);
                 }
-                self.events.begin(self.op, self.interrupter);
             }
         })();
-        if self.running {
-            // A fast completion can arrive AFTER the initial IP acknowledgement.
-            // Finish the device handshake too, not just the kernel mask. Drain
-            // already queued HID/port events so clearing IP cannot strand them.
-            self.events.begin(self.op, self.interrupter);
-            for _ in 0..ring::ENTRIES {
-                let Some(event) = self.event() else { break };
-                self.dispatch(event, input);
-                if !self.running {
-                    break;
-                }
-            }
-        }
-        self.events.finish(self.interrupter);
-        // A fast completion may consume the event before the IRQ notification
-        // reaches the main loop. Do not leave the source masked until unrelated
-        // input or a maintenance tick happens to rearm it.
-        let ack = if self.running && self.interrupts_enabled {
-            self.irq.map_or(Ok(()), ipc::interrupt_ack)
+        let ack = if target.is_none() {
+            self.finish_completions(input)
         } else {
             Ok(())
         };

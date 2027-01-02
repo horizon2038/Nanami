@@ -242,6 +242,87 @@ fn receive(c: &mut Controller, input: &mut Input) -> Result<u64, RequestError> {
     c.wait_completion(1000, input, |_, _, event| Ok(Some(event.parameter)))
 }
 
+fn bulk_stage(
+    c: &mut Controller,
+    input: &mut Input,
+    phase: &'static str,
+) -> Result<u64, RequestError> {
+    let target = wait_trace::Target {
+        phase,
+        slot: 1,
+        dci: 2,
+        td: 123,
+        bytes: 31,
+        context: 0,
+    };
+    c.wait_bulk_completion(1000, input, target, |_, _, event| Ok(Some(event.parameter)))
+}
+
+#[test]
+fn polled_bot_stages_share_one_rearm_including_trailing_hid() {
+    let (mut page, mut c, mut input) = fixture();
+    for (i, phase) in ["cbw", "data", "csw"].into_iter().enumerate() {
+        page[i] = completion();
+        assert_eq!(bulk_stage(&mut c, &mut input, phase), Ok(123));
+        STATE.with_borrow(|s| {
+            assert!(s.writes.is_empty());
+            assert_eq!((s.acks, s.waits, s.clocks), (0, 0, 0));
+        });
+    }
+    let hid = Trb {
+        parameter: 777,
+        ..completion()
+    };
+    page[3] = hid;
+    c.finish_completions(&mut input).unwrap();
+    assert_eq!(c.dispatched, [hid]);
+    STATE.with_borrow(|s| {
+        assert_eq!(s.iman, 2);
+        assert_eq!(s.erdp, PHYSICAL + 4 * 16);
+        assert_eq!(s.acks, 1);
+        assert_eq!(s.writes.iter().filter(|(reg, _)| *reg == 0x18).count(), 1);
+    });
+}
+
+#[test]
+fn slow_bot_payload_rearms_before_sleep_after_a_polled_header() {
+    let (mut page, mut c, mut input) = fixture();
+    page[0] = completion();
+    assert_eq!(bulk_stage(&mut c, &mut input, "cbw"), Ok(123));
+    STATE.with_borrow_mut(|s| {
+        s.memory += 16;
+        s.actions.push_back((1, Some(completion())));
+    });
+    assert_eq!(bulk_stage(&mut c, &mut input, "data"), Ok(123));
+    STATE.with_borrow(|s| {
+        assert_eq!((s.acks, s.waits), (1, 1));
+        assert_eq!(s.alarms, [Some(1000), None]);
+    });
+    page[2] = completion();
+    assert_eq!(bulk_stage(&mut c, &mut input, "csw"), Ok(123));
+    c.finish_completions(&mut input).unwrap();
+    STATE.with_borrow(|s| {
+        assert_eq!(s.acks, 2);
+        assert_eq!(s.iman, 2);
+        assert_eq!(s.erdp, PHYSICAL + 3 * 16);
+    });
+}
+
+#[test]
+fn long_drain_returns_ring_space_before_wrap_without_unmasking() {
+    let (mut page, mut c, _) = fixture();
+    page.fill(completion());
+    for _ in 0..ring::ENTRIES / 2 {
+        assert!(c.event().is_some());
+    }
+    STATE.with_borrow(|s| {
+        assert!(s.erdp & !15 > PHYSICAL);
+        assert!(s.erdp & !15 < c.events.dequeue());
+        assert_ne!(s.erdp & 8, 0);
+        assert!(s.writes.len() < ring::ENTRIES / 2);
+    });
+}
+
 #[test]
 fn erdp_never_acknowledges_an_unexamined_entry() {
     let (mut page, mut c, _) = fixture();

@@ -100,7 +100,11 @@ impl Controller {
         let result = if data.len() > storage.data.bytes {
             Err(RequestError::InvalidArgument)
         } else {
-            self.bot(disk, &mut device, &mut storage, cdb, data, receive, input)
+            let result = self.bot(disk, &mut device, &mut storage, cdb, data, receive, input);
+            // Also close the interrupt handshake on short transfers, failed
+            // status checks and reset recovery, before releasing the slot.
+            let rearmed = self.finish_completions(input);
+            result.and_then(|value| rearmed.map(|()| value))
         };
         if result.is_err() {
             storage.failed = true;
@@ -183,6 +187,13 @@ impl Controller {
                         }
                         Err(error) => return Err(error),
                     };
+                if receive {
+                    // Reusing Bulk IN immediately can publish the CSW TRB
+                    // while an emulated HC is still in the data completion
+                    // callback. Serialize with the HC before changing Cycle:
+                    // the HC can fetch the next TRB even before its doorbell.
+                    unsafe { read(self.op, USBSTS) };
+                }
             }
             let csw_len = match self.bulk(
                 disk.slot,

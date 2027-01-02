@@ -8,7 +8,7 @@ use core::sync::atomic::{fence, Ordering};
 pub(super) struct Events {
     ring: Consumer,
     processed: u64,
-    published: u64,
+    batch: usize,
 }
 
 impl Events {
@@ -16,7 +16,7 @@ impl Events {
         Self {
             ring: unsafe { Consumer::new(physical, virtual_address) },
             processed: physical,
-            published: physical,
+            batch: 0,
         }
     }
 
@@ -34,10 +34,16 @@ impl Events {
         // A Cycle mismatch permits publishing the empty position as well.
         self.processed = self.ring.next_physical();
         let event = self.ring.pop();
-        if self.processed != self.published {
-            fence(Ordering::SeqCst);
-            unsafe { write64(interrupter, 0x18, self.processed) };
-            self.published = self.processed;
+        // finish() publishes short drains together with EHB. Give the HC
+        // space during sustained input without a register write on every
+        // event (or every observation of an empty ring).
+        if event.is_some() {
+            self.batch += 1;
+            if self.batch == super::ring::ENTRIES / 8 {
+                fence(Ordering::SeqCst);
+                unsafe { write64(interrupter, 0x18, self.processed) };
+                self.batch = 0;
+            }
         }
         event
     }
@@ -62,6 +68,6 @@ impl Events {
             write64(interrupter, 0x18, self.processed | 8);
             let _ = read(interrupter, 0x18); // Complete before unmasking the IRQ.
         }
-        self.published = self.processed;
+        self.batch = 0;
     }
 }

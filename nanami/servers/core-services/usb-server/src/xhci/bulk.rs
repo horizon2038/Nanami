@@ -185,7 +185,7 @@ impl Controller {
             bytes: len,
             context,
         };
-        self.wait_completion_target(5000, input, target, |this, input, event| {
+        self.wait_bulk_completion(5000, input, target, |this, input, event| {
             if event.kind() == 32 && event.slot() == slot && event.endpoint() == endpoint.dci() {
                 if event.parameter & !15 != pointer {
                     this.fail(input);

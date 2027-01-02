@@ -27,9 +27,19 @@ the live descriptor table or mutable file state back to Alter.
   A delegated VFS window can carry data directly between Alter and ext2.
   Linux stages ordinary and vectored writes there when available. Without
   the delegated window, the library copies through the primary VFS window.
-- ext2 checks handle ownership, delegation and buffer ranges. A read grant
-  can place a shared read cursor at VFS. Seek and read operations on aliases
-  must use the same cursor. Positioned I/O leaves the offset unchanged.
+- ext2 checks handle ownership, delegation and buffer ranges. Alter keeps
+  the offset in its local open description by default. For comparison,
+  `NANAMI_READ_CURSOR=1` requests a VFS cursor when supported. Seek and
+  read operations on aliases share one position. Positioned I/O leaves
+  the offset unchanged.
+- With `VFS_FEATURE_READ_REVISION`, the library can keep up to 4 KiB
+  from a completed direct read. Reuse requires the same open description
+  or a matching inode from current attributes. The requested range must
+  fit completely and the second word of the trailer must still equal the
+  nonzero revision from that reply. The server revokes the revision before
+  changing file contents or publishing a writable mapping. Reads that
+  overlap a writable alias receive no revision. An ascending stream skips
+  repeated copies. Inherited descriptors and VFS cursors use the provider.
 - With a tracked control window, ext2 publishes a revision before any
   directory or inode change. The library compares it on every metadata
   hit and samples it before a miss. Zero disables reuse. The descriptor
@@ -62,7 +72,8 @@ the live descriptor table or mutable file state back to Alter.
 ```sh
 cargo test --release --manifest-path tests/native-performance/Cargo.toml \
     --test posix-io --test linux-queued-io --test ext2-async-read \
-    --test posix-rooted-open --test ext2-readonly-open
+    --test posix-rooted-open --test ext2-readonly-open \
+    --test ext2-file-versions --test ext2-mapped-pages
 ```
 
 The host fixtures exercise production library, Alter and ext2 code with
@@ -72,7 +83,9 @@ aliases, cursor leases, queue completion, cancellation and error recovery.
 
 For end-to-end testing, follow the
 [Debian guest instructions](../alter-linux/README.md#utd-local-syscall-queries).
-`posix-library.c` checks fork, blocking flock, descriptor flags, file
+`posix-reads.c` checks cross-handle and shared-page visibility, child
+writes and file replacement. `posix-library.c` checks fork, blocking
+flock, descriptor flags, file
 position, relative opens, rename, truncation, sync and reads after unlink.
 It times 1,024 dup/close pairs, 1,024 seeks, 512 fstats, 512 positioned
 reads, 256 read-write open/close pairs and 512 read-only open/fstat/close

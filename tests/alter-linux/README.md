@@ -664,7 +664,7 @@ Build the x86-64 fixtures from the repository root.
 
 ```sh
 mkdir -p out/utd
-for test in utd-queries utd-settings utd-clock utd-file utd-futex utd-readiness posix-library posix-descriptors; do
+for test in utd-queries utd-settings utd-clock utd-file utd-futex utd-readiness posix-library posix-descriptors posix-reads; do
     cc -O2 -pthread -static -no-pie -Wall -Wextra -Werror \
         "tests/alter-linux/$test.c" -o "out/utd/$test"
 done
@@ -693,6 +693,8 @@ the same disk. Require status zero and the corresponding `-PASS` line.
   arrival and shutdown.
 - [`posix-library`](../native-performance/posix-io.md) checks file operations,
   advisory locks and the replacement of a symlink by a child process.
+- `posix-reads` checks short reads across aliases, fork, same-size writes,
+  writes through shared mappings, truncate, unlink and file replacement.
 - `posix-descriptors` opens 4,096 regular files and duplicates each
   descriptor. It checks the lowest free FD, OFD locks across aliases and
   the lifetime of an unlinked file. Use a hard file limit above 8,224.

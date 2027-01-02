@@ -1289,8 +1289,8 @@ Alter keeps each guest's descriptor table, limits and ABI policy separate.
 
 Descriptor and open file tables grow on demand up to 131,072 entries each.
 An alias shares a file position and status flags. Most seeks, duplicate
-operations and closes of non-final aliases are local. A negotiated read
-cursor lives at VFS so that direct reads and seeks see the same position.
+operations and closes of non-final aliases are local. A native child or
+a caller that opts into a VFS cursor shares that position through VFS.
 The library talks directly to VFS for storage, page leases and metadata.
 The control window is distinct from local scratch and from the larger
 delegated data window. The controller owns the file queue, advances VFS
@@ -1300,7 +1300,10 @@ page after its control window. VFS publishes a new revision before an
 inode or directory mutation. The library can reuse a successful lookup
 or descriptor stat only at the revision sampled before the request.
 A read-only rooted open can return the same inode attributes as fstat.
-A content-version or executable check still goes to VFS. On client exit
+VFS can also return a separate revision for a short data read. The library
+keeps up to 4 KiB privately and checks the revision before each reuse.
+Writes, truncation and writable page sharing revoke it. A content-version
+or executable check still goes to VFS. On client exit
 VFS drains outstanding transfers and dirty page leases before recycling
 that client's windows and handles.
 See [file I/O tests](../tests/native-performance/posix-io.md).

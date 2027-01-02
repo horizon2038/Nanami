@@ -127,8 +127,14 @@ impl GuestClock {
             // A failed reference read may have invalidated its MMIO view.
             self.native.continuous_tick_hz(port)?;
         }
-        let data = self.tsc.map(|(_, c)| [c.cycles, c.nanos as u64, c.hz]);
-        Some((source, data))
+        Some((source, self.calibration(port)))
+    }
+
+    /// Both the vDSO and a private UtD receiver use the controller's
+    /// immutable conversion. Never start calibration during admission.
+    pub fn calibration(&self, port: Word) -> Option<[u64; 3]> {
+        let (provider, c) = self.tsc?;
+        (provider == port).then_some([c.cycles, c.nanos as u64, c.hz])
     }
 
     fn reference(&mut self, port: Word) -> Option<Reference> {

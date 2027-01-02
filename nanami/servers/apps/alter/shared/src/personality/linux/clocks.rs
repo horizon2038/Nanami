@@ -3,7 +3,7 @@ use super::{
     EmulationAction, LinuxSyscallContext, Runtime, Word, EFAULT, EINVAL, EIO, EOPNOTSUPP, ESRCH,
 };
 
-const LOCAL: bool = match option_env!("NANAMI_ALTER_LOCAL_CLOCK") {
+pub(super) const LOCAL: bool = match option_env!("NANAMI_ALTER_LOCAL_CLOCK") {
     Some(value) => value.len() == 1 && value.as_bytes()[0] == b'1',
     None => cfg!(target_arch = "x86_64"),
 };

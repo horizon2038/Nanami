@@ -64,6 +64,10 @@ extern "C" fn dispatch(state: &local::Snapshot, number: Word, frame: *const Word
 // alignment before using it. The sole VM user is stopped for this fault.
 struct Guest;
 impl local::UserMemory for Guest {
+    fn stamp(&mut self) -> Option<Word> {
+        nanami_runtime::diagnostics::local_stamp().map(|stamp| stamp as Word)
+    }
+
     fn load(&mut self, address: Word) -> Word {
         unsafe { (address as *const Word).read_volatile() }
     }

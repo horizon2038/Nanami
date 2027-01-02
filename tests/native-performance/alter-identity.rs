@@ -229,6 +229,7 @@ struct Guest {
     groups: Vec<u32>,
     ids: Option<[Word; 3]>,
     settings: local::Settings,
+    clock: local::Clock,
 }
 
 impl local::View for Guest {
@@ -236,6 +237,7 @@ impl local::View for Guest {
     fn session(&self) -> Word { 15 }
     fn groups(&self) -> &[u32] { &self.groups }
     fn settings(&self) -> local::Settings { self.settings }
+    fn clock(&self) -> local::Clock { self.clock }
     fn res_ids(&self, number: Word) -> Option<[Word; 3]> {
         Some(self.ids.unwrap_or([self.identity(number)?; 3]))
     }
@@ -591,7 +593,7 @@ fn saved_ids_support_temporary_and_permanent_privilege_drops() {
 fn task_queries_read_the_live_argument_registers_and_never_apply_changes() {
     use local::{Call, Settings};
     let settings = Settings {
-        priority: 17, policy: 0x40000000, no_new_privs: 1, cpu: 3,
+        priority: 17, policy: fixed_abi::POLICY_RESET_ON_FORK as Word, no_new_privs: 1, cpu: 3,
         blocked: 0x0f, robust: 0x4000, comm: *b"utd-queries-test",
         limits: fixed_abi::Limits { nofile: [33, 44], ..Default::default() },
         ..Default::default()
@@ -648,4 +650,82 @@ fn task_queries_read_the_live_argument_registers_and_never_apply_changes() {
     assert_eq!(&out.0[64..80], b"utd-queries-test");
     assert_eq!(&out.0[80..132], &fixed_abi::sched_attr(52, true, 3)[..52]);
     assert_eq!(out.0[132], 0xa5);
+}
+
+struct ClockMemory {
+    stamp: Option<Word>,
+    stores: Vec<(Word, Word)>,
+}
+
+impl local::UserMemory for &mut ClockMemory {
+    fn stamp(&mut self) -> Option<Word> { self.stamp }
+    fn load(&mut self, _: Word) -> Word { panic!("unexpected guest load") }
+    fn store_byte(&mut self, _: Word, _: u8) { panic!("unexpected byte store") }
+    fn store(&mut self, p: Word, value: Word) { self.stores.push((p, value)); }
+}
+
+fn clock_receiver(clock: local::Clock) -> local::Snapshot {
+    let mut state = local::Snapshot::capture(&Guest { clock, ..Guest::default() });
+    let call = local::Call::decode_for(42, SYS_CLOCK_GETTIME, [1, PAGE, 0, 0, 0]).unwrap();
+    assert_eq!(state.authorize_call(call, [1, PAGE, 0], 0), Some(PAGE));
+    state
+}
+
+#[test]
+fn raw_clock_queries_follow_the_controller_epoch_and_rounding() {
+    const NS: Word = 1_000_000_000;
+    for hz in [100_000_000, 2_399_998_231, 10_000_000_000] {
+        let clock = local::Clock {
+            calibration: [900, 1_000_333, hz], anchor: 7_655_555, epoch: 1_750_000_001, resolution_ns: 1,
+        };
+        let state = clock_receiver(clock);
+        for delta in [1, hz - 1, hz + 1, hz * 3600 - 1, hz * 86400 * 31 + hz / 3] {
+            let mut memory = ClockMemory { stamp: Some(900 + delta), stores: Vec::new() };
+            let mono = 1_000_333 + ((delta as u128 * NS as u128) / hz as u128) as Word;
+            let elapsed = mono.saturating_sub(clock.anchor);
+            let sec = clock.epoch + elapsed / NS;
+            for (nr, args, seconds, fraction) in [
+                (SYS_CLOCK_GETTIME, [1, PAGE, 0], mono / NS, mono % NS),
+                (SYS_CLOCK_GETTIME, [0, PAGE, 0], sec, elapsed % NS),
+                (SYS_GETTIMEOFDAY, [PAGE, 0, 0], sec, elapsed % NS / 1000),
+                (SYS_CLOCK_GETRES, [3, PAGE, 0], 0, 1),
+            ] {
+                assert_eq!(state.execute(nr, args, &mut memory), Some(0));
+                assert_eq!(memory.stores, [(PAGE, seconds), (PAGE+8, fraction)]);
+                memory.stores.clear();
+            }
+            assert_eq!(state.execute(SYS_TIME, [0; 3], &mut memory), Some(sec));
+            assert_eq!(state.execute(SYS_TIME, [PAGE, 0, 0], &mut memory), Some(sec));
+            assert_eq!(memory.stores, [(PAGE, sec)]);
+        }
+    }
+}
+
+#[test]
+fn clock_handbacks_leave_memory_untouched() {
+    let mut memory = ClockMemory { stamp: Some(600), stores: Vec::new() };
+    let clock = local::Clock {
+        calibration: [500, 1, 1_000_000_000], epoch: local::UNKNOWN, ..Default::default()
+    };
+    let state = clock_receiver(clock);
+    for (nr, args) in [
+        (SYS_CLOCK_GETTIME, [2, PAGE, 0]), (SYS_CLOCK_GETTIME, [3, PAGE, 0]),
+        (SYS_CLOCK_GETTIME, [Word::MAX - 1, PAGE, 0]), (SYS_CLOCK_GETRES, [Word::MAX, PAGE, 0]),
+        (SYS_CLOCK_GETTIME, [0, PAGE, 0]), (SYS_GETTIMEOFDAY, [PAGE, 0, 0]),
+        (SYS_TIME, [PAGE, 0, 0]), (SYS_CLOCK_GETRES, [0, PAGE, 0]),
+        (SYS_CLOCK_GETTIME, [1, PAGE + 1, 0]), (SYS_CLOCK_GETTIME, [1, PAGE + local::PAGE - 8, 0]),
+        (SYS_CLOCK_GETTIME, [1, PAGE + local::PAGE, 0]), (SYS_CLOCK_GETTIME, [1, 0, 0]),
+    ] {
+        assert_eq!(state.execute(nr, args, &mut memory), None);
+    }
+    for (stamp, calibration) in [
+        (None, clock.calibration), (Some(499), clock.calibration),
+        (Some(600), [0; 3]), (Some(600), [500, Word::MAX, 1_000_000_000]),
+        (Some(Word::MAX), [500, 0, 100_000_000]), (Some(600), [500, 0, 10_000_000_001]),
+    ] {
+        memory.stamp = stamp;
+        let state = clock_receiver(local::Clock { calibration, ..clock });
+        assert_eq!(state.execute(SYS_CLOCK_GETTIME, [1, PAGE, 0], &mut memory), None);
+    }
+    assert!(memory.stores.is_empty());
 }

@@ -91,6 +91,13 @@ observes another task changing its nice value and reset-on-fork flag.
 The parent changes its name, signal mask, resource limits and policy.
 Both launch modes should print `UTD-SETTINGS-PASS`.
 
+Build `tests/alter-linux/utd-clock.c` with the same flags. It uses raw
+syscalls to exercise the receiver even when libc uses the vDSO. It checks
+monotonic progress across handbacks, realtime and resolution records, CPU
+clocks and invalid arguments. Both modes should print `UTD-CLOCK-PASS`.
+The private receiver requires the vDSO's validated TSC conversion for
+clock samples. If unavailable, the controller continues to sample time.
+
 ## Temporary placement for calls handled by Alter
 
 With the x86-64 `@fork-local` policy, a distributed fork or a worker
@@ -251,7 +258,8 @@ The AArch64 table includes placeholders for calls absent from its ABI.
 | Controller | `get_mempolicy` | Validate a live address and the supplied destinations before copying out policy or mask. |
 | Local | `getresuid` `getresgid` `uname` `sched_getparam` `sched_getaffinity` | Check every destination in the admitted writable page before any store. IDs and the effective CPU mask must be cached. Scheduling queries are for self only. Affinity writes one word. |
 | Controller | `capget` | Results need checked guest writes. Retain mapping, permission and COW checks even for fixed output. |
-| Controller | `time` `clock_gettime` `clock_getres` `gettimeofday` `getitimer` `timer_gettime` `timer_getoverrun` `timerfd_gettime` | Retain the existing vDSO and authoritative timer state. Syscall output may fault. |
+| Local | `time` `clock_gettime` `clock_getres` `gettimeofday` | Use only the vDSO's calibrated TSC and the current realtime anchor. Report resolution for a continuous clock. CPU-time samples still require the controller. |
+| Controller | `getitimer` `timer_gettime` `timer_getoverrun` `timerfd_gettime` | Retain the existing vDSO and authoritative timer state. Syscall output may fault. |
 | Controller | `getrandom` | Advance the random stream only once and account for partial copyout. |
 | Local | `readv` `writev` | Only EOF and discard devices with 1–16 aligned iovecs wholly inside the admitted page. All other transfers and invalid input return to the controller. |
 | Controller | `pread64` `pwrite64` `sendfile` `lseek` `getdents64` | Keep I/O submission, partial transfers, shared file positions and append ordering together. |

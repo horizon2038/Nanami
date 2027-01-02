@@ -48,6 +48,18 @@ mod native {
         fn session(&self) -> Word { self.task.job.session }
         fn program_break(&self) -> Word { self.task.program_break }
         fn cpu_mask(&self) -> Word { self.task.cpu_mask }
+        fn clock(&self) -> local::Clock {
+            let reader = &self.runtime.clock_reader;
+            let port = self.runtime.timer_port;
+            let (epoch, anchor) = self.runtime.realtime_anchor.unwrap_or((local::UNKNOWN, 0));
+            let resolution_ns = reader.continuous_tick_hz(port)
+                .filter(|&hz| hz != 0 && super::super::clocks::LOCAL)
+                .map_or(0, |hz| 1_000_000_000usize.div_ceil(hz));
+            local::Clock {
+                calibration: reader.calibration(port).unwrap_or_default().map(|v| v as Word),
+                epoch, anchor, resolution_ns,
+            }
+        }
         fn settings(&self) -> local::Settings {
             let task = self.task;
             local::Settings {

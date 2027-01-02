@@ -6,11 +6,14 @@ use super::*;
 #[path = "local_queries.rs"]
 mod queries;
 pub use queries::{Record, Settings, Value};
+#[path = "local_clock.rs"]
+mod clock;
+pub use clock::{Clock, ClockCall};
 
 // receiver.ld reserves a hole after the stackless entry. Scalar peers
 // need just the entry and thread state, private peers also get the Rust code.
 pub const ENTRY_BYTES: usize = 512;
-pub const IMAGE_OFFSET: usize = 6656;
+pub const IMAGE_OFFSET: usize = 7040;
 pub const UNKNOWN: Word = Word::MAX;
 const FD_COUNT: usize = 512;
 pub const PAGE: Word = 4096;
@@ -20,6 +23,7 @@ const WORD: usize = core::mem::size_of::<Word>();
 /// Native implementations access bytes or aligned words only after validation.
 /// User pointers are integers and never become Rust references.
 pub trait UserMemory {
+    fn stamp(&mut self) -> Option<Word> { None }
     fn load(&mut self, address: Word) -> Word;
     fn store(&mut self, address: Word, value: Word);
     fn store_byte(&mut self, address: Word, value: u8);
@@ -89,6 +93,7 @@ pub trait View {
     fn descriptor(&self, fd: Word) -> Option<Descriptor>;
     fn groups(&self) -> &[u32];
     fn settings(&self) -> Settings;
+    fn clock(&self) -> Clock;
     fn res_ids(&self, number: Word) -> Option<[Word; 3]>;
 }
 
@@ -103,6 +108,7 @@ pub enum Call {
     Constant(Word),
     Value(Value),
     Record(Record),
+    Clock(ClockCall),
     DescriptorFlags(Word),
     Read(Word),
     Stat(Word),
@@ -125,6 +131,17 @@ impl Call {
     pub fn decode_for(pid: Word, number: Word, [a, b, c, d, e]: [Word; 5]) -> Option<Self> {
         let own = a == 0 || a == pid;
         match number {
+            SYS_CLOCK_GETRES if (0..=9).contains(&(a as i32)) => Some(if b == 0 {
+                Self::Constant(0)
+            } else { Self::Clock(ClockCall::Resolution) }),
+            SYS_CLOCK_GETTIME => match a as i32 {
+                0 | 5 | 8 => Some(Self::Clock(ClockCall::Realtime)),
+                1 | 4 | 6 | 7 | 9 => Some(Self::Clock(ClockCall::Monotonic)),
+                _ => None,
+            },
+            SYS_GETTIMEOFDAY if a == 0 => Some(Self::Constant(0)),
+            SYS_GETTIMEOFDAY => Some(Self::Clock(ClockCall::Timeval)),
+            SYS_TIME => Some(Self::Clock(ClockCall::Seconds { store: a != 0 })),
             SYS_GETPRIORITY if a as u32 == 0 && (b as u32 == 0 || b as u32 as Word == pid) =>
                 Some(Self::Value(Value::Priority)),
             SYS_SCHED_GETSCHEDULER if own => Some(Self::Value(Value::Policy)),
@@ -203,7 +220,7 @@ impl Call {
                 let count = view.groups().len();
                 (size == 0 || count == 0).then_some(count)
             }
-            Self::Record(_) => None,
+            Self::Record(_) | Self::Clock(_) => None,
             Self::Value(field) => Some(field.get(&view.settings())),
             Self::TaskId => Some(view.pid()),
             Self::Identity(nr) => view.identity(nr),
@@ -227,6 +244,7 @@ impl Call {
     /// user memory a second time to predict the result of a future call.
     pub fn admits(self, view: &impl View, result: Word) -> bool {
         match self {
+            Self::Clock(query) => query.admits(&view.clock(), result),
             Self::Uname | Self::Priority | Self::Record(_) => result == 0,
             Self::Affinity => result == WORD && view.cpu_mask() != 0,
             Self::ResIds(number) => result == 0 && view.res_ids(number).is_some(),
@@ -244,6 +262,7 @@ impl Call {
 
     pub fn writes_memory(self, result: Word) -> bool {
         match self {
+            Self::Clock(query) => query.writes(),
             Self::Groups(size) => size != 0 && result != 0,
             Self::Read(_) => result != 0,
             Self::Stat(_) | Self::Uname | Self::ResIds(_) | Self::Priority | Self::Affinity | Self::Record(_) => true,
@@ -256,6 +275,7 @@ impl Call {
     fn output_page(self, [a, b, c]: [Word; 3], result: Word) -> Option<Word> {
         match self {
             Self::Groups(size) if size >= result && result <= 16 => byte_page(b, result * 4),
+            Self::Clock(query) => query.page([a, b, c]),
             Self::Record(record) => record.page([a, b, c]),
             Self::Stat(_) => word_page(b, STAT_WORDS * WORD),
             Self::Read(_) => word_page(b, result),
@@ -289,6 +309,7 @@ pub struct Snapshot {
     ids: [Word; IDENTITIES.len()],
     res_ids: [[Word; 3]; 2],
     settings: Settings,
+    clock: Clock,
     group_count: Word,
     groups: [u32; 16],
     // Guest VA only. This is never an alias in the controller's address space.
@@ -298,7 +319,7 @@ pub struct Snapshot {
     stat: [Word; STAT_WORDS],
     files: [Descriptor; FD_COUNT],
 }
-const _: () = assert!(core::mem::size_of::<Snapshot>() == (14 + IDENTITIES.len() + STAT_WORDS) * WORD + core::mem::size_of::<Settings>() + FD_COUNT + 16 * 4);
+const _: () = assert!(core::mem::size_of::<Snapshot>() == (14 + IDENTITIES.len() + STAT_WORDS) * WORD + core::mem::size_of::<Settings>() + 6 * WORD + FD_COUNT + 16 * 4);
 
 // Parent and group changes revoke affected receivers before publication.
 pub const IDENTITIES: [Word; 6] = [
@@ -365,6 +386,7 @@ impl Snapshot {
             ids: IDENTITIES.map(|nr| view.identity(nr).unwrap_or(UNKNOWN)),
             res_ids: [SYS_GETUID, SYS_GETGID].map(|nr| view.res_ids(nr).unwrap_or([UNKNOWN; 3])),
             settings: view.settings(),
+            clock: view.clock(),
             group_count: view.groups().len(),
             groups: core::array::from_fn(|i| view.groups().get(i).copied().unwrap_or(0)),
             input_page: 0,
@@ -407,8 +429,11 @@ impl Snapshot {
     pub fn dispatch(&self, number: Word, args: [Word; 5], mut memory: impl UserMemory) -> Option<Word> {
         let call = Call::decode_for(self.pid, number, args)?;
         let args = [args[0], args[1], args[2]];
-        // Only reads and getgroups have a variable-length output. The
-        // third argument of getgroups is unused and may contain anything.
+        if let Call::Clock(query) = call {
+            if query.writes() && query.page(args)? != self.output_page { return None; }
+            return query.execute(&self.clock, args, &mut memory);
+        }
+        // The third argument of getgroups is unused and may contain anything.
         let count = if matches!(call, Call::Groups(_)) { self.group_count } else { args[2] };
         if self.output_page != 0 && call.writes_memory(count) {
             return self.copyout(call, args, count, &mut memory);
@@ -497,6 +522,7 @@ impl View for Snapshot {
         self.ids.get(index).copied().filter(|&v| v != UNKNOWN)
     }
     fn settings(&self) -> Settings { self.settings }
+    fn clock(&self) -> Clock { self.clock }
     fn groups(&self) -> &[u32] {
         self.groups.get(..self.group_count).unwrap_or_default()
     }

@@ -108,7 +108,7 @@ fn build_receiver(
             "-C",
             "relocation-model=pic",
             "-C",
-            "opt-level=s",
+            "opt-level=z",
             "-C",
             // Keep PIC instructions, but omit ELF dynamic tables in the raw image.
             "link-arg=--no-pie",

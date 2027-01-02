@@ -136,6 +136,8 @@ fn clocksource_reports_only_the_active_reader_without_a_clock_query() {
     let (_, tsc) = reader.vdso_clock(PORT).unwrap();
     assert_eq!(tsc.is_some(), !opted_out());
     let counts = F.with_borrow(|f| (f.queries, f.hpet_reads));
+    assert_eq!(reader.calibration(PORT), tsc);
+    assert_eq!(reader.calibration(PORT + 1), None);
     assert_eq!(reader.clocksource(), if opted_out() { "hpet" } else { "tsc" });
     F.with_borrow(|f| assert_eq!((f.queries, f.hpet_reads), counts));
 }

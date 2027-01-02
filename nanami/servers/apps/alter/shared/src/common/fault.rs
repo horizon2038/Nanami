@@ -197,8 +197,13 @@ pub fn handle_fault(runtime: &mut Runtime, fault: FaultEvent) -> FaultAction {
     match action {
         EmulationAction::Return(value) => {
             let mut hardware_context = fault.hardware_context;
+            // A blocked signal in another process must not divert every
+            // syscall from local admission. Keep the global pump for waking
+            // other tasks and the separate consume-wait path for parked calls.
             if process.personality == crate::state::OsPersonality::Linux && runtime.signals_pending
-                && !runtime.managed_process(pid).is_some_and(|p| p.mmap_waiting)
+                && runtime.managed_process(pid).is_none_or(|task| {
+                    !task.mmap_waiting && task.signals().is_some_and(|s| s.needs_syscall_return())
+                })
             {
                 return signal_return(
                     runtime,

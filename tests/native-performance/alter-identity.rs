@@ -230,6 +230,7 @@ struct Guest {
 
 impl local::View for Guest {
     fn pid(&self) -> Word { 42 }
+    fn session(&self) -> Word { 15 }
     fn cpu_mask(&self) -> Word { self.cpu_mask }
     fn program_break(&self) -> Word { 0x40000 }
     fn identity(&self, number: Word) -> Option<Word> {
@@ -256,7 +257,7 @@ impl local::View for Guest {
 fn live_and_embedded_views_agree_on_scalar_results_and_handback() {
     let live = Guest::default();
     let snapshot = local::Snapshot::capture(&live);
-    assert!(local::IMAGE_OFFSET + core::mem::size_of_val(&snapshot) <= 4096);
+    assert!(local::IMAGE_OFFSET + core::mem::size_of_val(&snapshot) <= nanami_uapi::os::FAULT_RECEIVER_PRIVATE_IMAGE_BYTES);
     for (nr, args, expected) in [
         (SYS_GETPID, [0; 3], Some(42)),
         (SYS_GETTID, [0; 3], Some(42)),
@@ -267,7 +268,13 @@ fn live_and_embedded_views_agree_on_scalar_results_and_handback() {
         (SYS_GETGROUPS, [0; 3], Some(0)),
         (SYS_GETPPID, [0; 3], Some(21)),
         (SYS_GETPGRP, [0; 3], Some(19)),
-        (SYS_GETPGID, [0; 3], None),
+        (SYS_GETPGID, [0; 3], Some(19)),
+        (SYS_GETPGID, [42, 0, 0], Some(19)),
+        (SYS_GETPGID, [41, 0, 0], None),
+        (SYS_GETSID, [0; 3], Some(15)),
+        (SYS_GETSID, [42, 0, 0], Some(15)),
+        (SYS_GETSID, [41, 0, 0], None),
+        (SYS_SCHED_YIELD, [0; 3], Some(0)),
         (SYS_BRK, [0; 3], Some(0x40000)),
         (SYS_BRK, [0x40001, 0, 0], None),
         (SYS_SCHED_GETSCHEDULER, [0; 3], None),
@@ -441,6 +448,7 @@ fn shared_receiver_distinguishes_group_from_thread_and_rejects_uncached_values()
     assert_eq!(ids.result(SYS_GETUID), Some(0));
     assert_eq!(ids.result(SYS_GETPPID), Some(21));
     assert_eq!(ids.result(SYS_GETPGRP), Some(19));
+    assert_eq!(ids.result(SYS_SCHED_YIELD), Some(0));
     assert_eq!(ids.result(SYS_GETEGID), Some(1337));
     for nr in [0, SYS_GETGID, SYS_GETEUID, SYS_GETUID+1, SYS_GETUID+3, SYS_GETUID+4,
                SYS_GETEGID+1, SYS_GETPGID, SYS_GETPGRP+1, SYS_BRK, SYS_WRITE, SYS_FCNTL, SYS_UNAME, Word::MAX] {

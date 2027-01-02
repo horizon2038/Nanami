@@ -22,14 +22,14 @@ mod native {
     };
     use super::*;
     use core::mem::size_of;
-    use nanami_uapi::os::FAULT_RECEIVER_IMAGE_BYTES;
+    use nanami_uapi::os::{FAULT_RECEIVER_IMAGE_BYTES, FAULT_RECEIVER_PRIVATE_IMAGE_BYTES};
 
     use crate::UTD_IMAGE as CODE;
     const _: () = assert!(super::super::LINUX_IOV_MAX == local::IOV_MAX);
     const _: () = assert!(STAT_SIZE == local::STAT_WORDS * size_of::<Word>());
     const _: () = assert!(CODE.len() <= local::IMAGE_OFFSET);
     const _: () =
-        assert!(local::IMAGE_OFFSET + size_of::<local::Snapshot>() <= FAULT_RECEIVER_IMAGE_BYTES);
+        assert!(local::IMAGE_OFFSET + size_of::<local::Snapshot>() <= FAULT_RECEIVER_PRIVATE_IMAGE_BYTES);
     const _: () = assert!(local::GETFD == LINUX_F_GETFD && LINUX_FD_CLOEXEC == 1);
 
     struct Current<'a> {
@@ -38,6 +38,7 @@ mod native {
         brk: Word,
         parent: Word,
         group: Word,
+        session: Word,
         cpu_mask: Word,
         credentials: nanami_client::vfs::PathCredentials,
         files: &'a [LinuxFile],
@@ -51,6 +52,7 @@ mod native {
             brk: task.program_break,
             parent: task.parent_pid,
             group: task.job.group,
+            session: task.job.session,
             cpu_mask: task.cpu_mask,
             credentials: task.rootfs.credentials,
             files: &task.files,
@@ -61,6 +63,7 @@ mod native {
         fn pid(&self) -> Word {
             self.pid
         }
+        fn session(&self) -> Word { self.session }
         fn program_break(&self) -> Word {
             self.brk
         }
@@ -108,7 +111,7 @@ mod native {
         // No VM operation or guest pointer may enter the isolated path.
         // Avoid the full admission path on unrelated calls.
         if process.mode == nanami_uapi::alter::ExecutionMode::Isolated
-            && (result < 0 || !(matches!(number, SYS_GETPID | SYS_GETTID)
+            && (result < 0 || !(matches!(number, SYS_GETPID | SYS_GETTID | SYS_SCHED_YIELD)
                 || local::IDENTITIES.contains(&number)))
         {
             if matches!(process.fault_route, Route::Counting(_)) {
@@ -135,7 +138,6 @@ mod native {
             || (profiling && (isolated || option_env!("NANAMI_SCOPE_UTD") != Some("1")))
             || option_env!("NANAMI_LINUX_EXIT_TRACE").is_some()
             || runtime.syscall_filters.active(pid)
-            || runtime.signals_pending
             || runtime.trace_ever_enabled
             || route == Route::Disabled
         {
@@ -153,7 +155,9 @@ mod native {
         };
         let task = &runtime.managed[slot];
         // A peer can still install namespace ID maps, changing visible IDs.
-        if task.pid != pid || task.trace_enabled
+        // The ordinary syscall return already diverted deliverable signals.
+        // A deferred mmap bypasses that check and cannot enter a receiver.
+        if task.pid != pid || task.trace_enabled || task.mmap_waiting
             || task.rootfs.user_ids.serial != 0
             // The local reply only encodes one pair of IDs and no groups.
             || task.rootfs.real_credentials != task.rootfs.credentials
@@ -173,6 +177,7 @@ mod native {
             match number {
                 SYS_GETPID => task.tgid == result as Word,
                 SYS_GETTID => pid == result as Word,
+                SYS_SCHED_YIELD => result == 0,
                 _ => local::IDENTITIES.contains(&number) && call.admits(&current, result as Word),
             }
         } else {
@@ -260,8 +265,8 @@ mod native {
     fn install_thread(runtime: &Runtime, slot: usize, state: local::ThreadSnapshot) -> Result<bool, ()> {
         let task = &runtime.managed[slot];
         let mut image = [0u8; FAULT_RECEIVER_IMAGE_BYTES];
-        image[..CODE.len()].copy_from_slice(CODE);
-        // The suffix contains only fully initialized words, no guest pointers.
+        image[..local::ENTRY_BYTES].copy_from_slice(&CODE[..local::ENTRY_BYTES]);
+        // This snapshot contains only fully initialized words, no guest pointers.
         unsafe {
             image.as_mut_ptr().add(local::THREAD_OFFSET)
                 .cast::<local::ThreadSnapshot>().write_unaligned(state);
@@ -284,7 +289,7 @@ mod native {
 
     #[inline(never)]
     fn install_snapshot(runtime: &Runtime, pid: Word, state: local::Snapshot) -> Result<bool, ()> {
-        let mut image = [0u8; FAULT_RECEIVER_IMAGE_BYTES];
+        let mut image = [0u8; FAULT_RECEIVER_PRIVATE_IMAGE_BYTES];
         let page = state.required_page();
         let mut thread = local::ThreadSnapshot::private(&state);
         // No unrelated output/input view or VM sibling can still be live.
@@ -534,11 +539,11 @@ fn receiver_base(base: Word) -> Word {
 /// external effect or signal frame first detaches the reservation.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 fn install(runtime: &Runtime, pid: Word,
-    code: &[u8; nanami_uapi::os::FAULT_RECEIVER_IMAGE_BYTES], access: Option<(Word, bool)>, admitted: Word,
+    code: &[u8; nanami_uapi::os::FAULT_RECEIVER_PRIVATE_IMAGE_BYTES], access: Option<(Word, bool)>, admitted: Word,
 ) -> Result<bool, ()> {
     use super::{address_gap, LINUX_PAGE_SIZE as PAGE};
     use nanami_runtime::FaultReceiverState;
-    use nanami_uapi::os::FAULT_RECEIVER_WINDOW_BYTES as WINDOW;
+    use nanami_uapi::os::FAULT_RECEIVER_PRIVATE_WINDOW_BYTES as WINDOW;
     let mappings = &runtime.managed_process(pid).ok_or(())?.mappings;
     for (mut start, limit) in [
         (PREFERRED, END),

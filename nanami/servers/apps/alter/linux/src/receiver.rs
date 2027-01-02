@@ -43,10 +43,11 @@ core::arch::global_asm!(
     private = const local::THREAD_OFFSET + core::mem::offset_of!(local::ThreadSnapshot, private_dispatch),
     getpid = const SYS_GETPID,
     gettid = const SYS_GETTID,
+    sched_yield = const SYS_SCHED_YIELD,
     first_id = const SYS_GETUID,
     last_id = const SYS_GETPGRP - SYS_GETUID,
-    buffer = const nanami_uapi::os::FAULT_RECEIVER_IMAGE_BYTES,
-    stack = const nanami_uapi::os::FAULT_RECEIVER_WINDOW_BYTES,
+    buffer = const nanami_uapi::os::FAULT_RECEIVER_PRIVATE_IMAGE_BYTES,
+    stack = const nanami_uapi::os::FAULT_RECEIVER_PRIVATE_WINDOW_BYTES,
     dispatch = sym dispatch,
 );
 

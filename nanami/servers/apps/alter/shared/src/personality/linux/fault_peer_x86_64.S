@@ -23,6 +23,12 @@ _start:
     je .Ltgid
     cmp r12, {gettid}
     je .Ltid
+    // A fault reply requeues the task at the tail, just like Alter.
+    cmp r12, {sched_yield}
+    jne .Lidentity
+    xor r9d, r9d
+    jmp .Lreply
+.Lidentity:
     lea rax, [r12 - {first_id}]
     cmp rax, {last_id}
     ja .Lother

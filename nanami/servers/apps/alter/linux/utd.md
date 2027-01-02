@@ -4,7 +4,7 @@ In UtD mode the guest and its receiver use the same page-table root.
 The isolated mode described in the [Alter overview](../README.md) can
 also serve repeated identity queries, using a separate address space
 with no guest mappings. Both modes start in the same assembly entry.
-The last 128 bytes of the RX page
+The first 512 bytes contain the stackless entry. The next 128 bytes
 are reserved for the thread snapshot. For a private VM the controller
 derives this snapshot from the values it already admitted for the Rust
 dispatcher. For a shared VM it records the calling thread's TID and TGID
@@ -22,6 +22,8 @@ group ID for getpgrp. Credential slots come from the POSIX session cache. An
 uninitialized slot or a syscall outside this set returns the pending
 fault to the controller before producing a result.
 
+Both entry paths can complete sched_yield with an ordinary fault reply,
+which requeues the thread at the tail of its CPU's ready queue.
 The shared path never enters the Rust dispatcher. It requires no stack,
 IPC buffer mapping or access to guest arguments. Alter selects a page
 by managed task slot below the vDSO and checks the guest reservations.
@@ -75,6 +77,13 @@ cases. A parent changes its child's process group, then exits. Its own
 parent is a subreaper. After adoption a worker restores the old group and
 creates a session. The child threads keep issuing identity calls while
 waiting for each change, using shared memory for synchronization.
+
+Build `tests/alter-linux/utd-queries.c` with the same flags to check
+getpgid, getsid and sched_yield, including handback for a different PID
+and signal delivery after unblocking. A signal queued for another task
+does not prevent local replies. Alter still checks deliverable task and
+group signals, stopped tasks and timer overruns on syscall return. Changing
+the mask or delivering a new unblocked signal goes through Alter.
 
 ## Temporary placement for calls handled by Alter
 
@@ -143,13 +152,14 @@ to check interleaved edits and the actual translation after release.
 
 ## Private address spaces
 
-During a local run the supervisor reserves three adjacent pages in a hole in that
-guest's VM. The first page contains the entry, a position-independent Rust image and a
-read-only value snapshot. The second page exposes this receiver's own A9N
-fault context read-only. The third is a non-executable stack. These addresses
-are temporary, per VM, and visible to the guest. The eight identity queries
-need only the RX page. For other numbers, the entry checks the private
-dispatch flag in the RX page before accessing the other two pages.
+During a local run the supervisor reserves four adjacent pages in a hole in
+the guest's VM. Two RX pages contain the entry, a position-independent Rust
+image and a read-only value snapshot. Alpha allocates the second frame only
+on the first extended installation and checks all four pages for conflicts.
+The third page exposes the receiver's A9N fault context read-only. The fourth
+is a non-executable stack. These addresses are temporary and visible to the
+guest. The entry checks the private dispatch flag in the first page before
+using the remaining pages.
 The receiver starts each Rust call with a fresh stack pointer and uses no guest-supplied pointer as a Rust
 reference. No writable state survives a reply as an input to the next call.
 
@@ -224,7 +234,9 @@ The AArch64 table includes placeholders for calls absent from its ABI.
 | Local | `fstat` | One captured private FD with fixed metadata. Live provider metadata, dynamic sizes and unverified output go to the controller. |
 | Local | `read` `write` | A read from /dev/zero may directly initialize a verified output range. EOF from /dev/null and discard writes to /dev/null or /dev/zero require no payload access. All other paths retain their normal ownership, offset and blocking semantics. |
 | Local | `getppid` `getpgrp` | Revoke affected receivers before adoption, setpgid or setsid changes these values. |
-| Controller | `getpgid` `getsid` `getpriority` `getrusage` `sysinfo` | Consult live tasks and accounting state. |
+| Local | `getpgid` `getsid` | In a private VM, accept zero or the calling task's own ID. Hand back queries about other processes. |
+| Local | `sched_yield` | The fault reply itself requeues the task. |
+| Controller | `getpriority` `getrusage` `sysinfo` | Consult live tasks and accounting state. |
 | Controller | `getcpu` `get_mempolicy` | Read the task's current placement or validate a live address. Check each supplied destination before copying out the CPU, node, policy or mask. |
 | Local | `getresuid` `getresgid` `uname` `sched_getparam` `sched_getaffinity` | Check every destination in the admitted writable page before any store. IDs and the effective CPU mask must be cached. Scheduling queries are for self only. Affinity writes one word. |
 | Controller | `getrlimit` `capget` | Results need checked guest writes. Retain mapping, permission and COW checks even for fixed output. |
@@ -249,6 +261,6 @@ The AArch64 table includes placeholders for calls absent from its ABI.
 | Controller | `setuid` `setgid` `setreuid` `setregid` `setresuid` `setresgid` `setfsuid` `setfsgid` `setgroups` `capset` `setpgid` `setsid` `setrlimit` `prlimit64` `prctl` `seccomp` `arch_prctl` | Keep policy, privilege errors, target lookup and hardware context changes in one owner. |
 | Controller | `sched_setaffinity` | Check the target session and detach any active receiver. Alpha intersects the requested set with the allowed CPUs and moves the stopped task when necessary. |
 | Controller | `sched_getattr` `sched_setattr` `sched_getscheduler` | Resolve the target and handle the versioned structure, nice value and reset-on-fork state together. Even self queries can observe a changed reset flag. |
-| Controller | `sched_setparam` `sched_setscheduler` `sched_yield` `setpriority` `futex` `rseq` `set_tid_address` `set_robust_list` `get_robust_list` | Scheduling, wait queues, task-lifetime pointers and unsupported operations retain controller semantics. |
+| Controller | `sched_setparam` `sched_setscheduler` `setpriority` `futex` `rseq` `set_tid_address` `set_robust_list` `get_robust_list` | Scheduling, wait queues, task-lifetime pointers and unsupported operations retain controller semantics. |
 | Controller | `kill` `tkill` `tgkill` `pidfd_send_signal` `rt_sigaction` `rt_sigpending` `rt_sigprocmask` `rt_sigqueueinfo` `rt_tgsigqueueinfo` `rt_sigreturn` `rt_sigsuspend` `rt_sigtimedwait` `sigaltstack` `signalfd` `signalfd4` `pause` | Signal selection, masks, restart and saved frames depend on live task state. |
 | Controller | `alarm` `setitimer` `timer_create` `timer_delete` `timer_settime` `timerfd_create` `timerfd_settime` `nanosleep` `clock_nanosleep` | Arm, cancel and wake through the common timer and park protocol. |

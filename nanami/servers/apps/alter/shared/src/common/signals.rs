@@ -323,6 +323,14 @@ impl Signals {
         self.pending.mask | self.group_pending.borrow().mask
     }
 
+    /// Match the ordinary (non-parked) delivery path. A blocked record stays
+    /// queued until a mask change, which always returns to the controller.
+    /// Pending timer overruns must be refreshed even for a masked signal.
+    pub fn needs_syscall_return(&self) -> bool {
+        self.stopped || self.pending_mask() & !self.blocked != 0
+            || self.posix_timers.borrow().has_pending()
+    }
+
     pub fn has_pending(&self) -> bool {
         !self.pending.is_empty() || !self.group_pending.borrow().is_empty()
     }

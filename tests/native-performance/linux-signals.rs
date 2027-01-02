@@ -474,3 +474,27 @@ fn arm_linux_layout_keeps_reserved_fp_records_empty_and_el0_state_safe() {
     frame::put(&mut bytes, abi::MCONTEXT_OFFSET + 8 + 31 * 8, 0x8001);
     assert!(!abi::restore(&bytes, &mut registers));
 }
+
+#[test]
+fn local_admission_uses_the_callers_delivery_mask_and_group() {
+    let mut caller = Signals::new();
+    let mut sibling = caller.clone_task(true, true);
+    let unrelated = caller.fork();
+    caller.blocked = bit(10) | bit(12);
+    assert!(caller.enqueue(Info::new(10, 0, 99)));
+    assert!(caller.has_pending());
+    assert!(!caller.needs_syscall_return());
+    assert!(!sibling.needs_syscall_return());
+    assert!(caller.enqueue_group(Info::new(12, 0, 42)));
+    assert!(!caller.needs_syscall_return());
+    assert!(!unrelated.needs_syscall_return());
+    assert!(sibling.needs_syscall_return());
+    assert_eq!(sibling.next().unwrap().signal(), 12);
+    assert!(!sibling.needs_syscall_return());
+    caller.blocked = 0;
+    assert!(caller.needs_syscall_return());
+    assert_eq!(caller.next().unwrap().signal(), 10);
+    assert!(!caller.needs_syscall_return());
+    caller.stopped = true;
+    assert!(caller.needs_syscall_return());
+}

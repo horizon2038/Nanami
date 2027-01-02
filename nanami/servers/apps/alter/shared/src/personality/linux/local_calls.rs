@@ -3,7 +3,10 @@
 //! None means the original fault must still be pending when control returns.
 use super::*;
 
-pub const IMAGE_OFFSET: usize = 3168;
+// receiver.ld reserves a hole after the stackless entry. Scalar peers
+// need just the entry and thread state, private peers also get the Rust code.
+pub const ENTRY_BYTES: usize = 512;
+pub const IMAGE_OFFSET: usize = 6656;
 pub const UNKNOWN: Word = Word::MAX;
 const FD_COUNT: usize = 512;
 pub const PAGE: Word = 4096;
@@ -78,6 +81,7 @@ pub trait View {
     fn cpu_mask(&self) -> Word;
     fn identity(&self, number: Word) -> Option<Word>;
     fn program_break(&self) -> Word;
+    fn session(&self) -> Word;
     fn descriptor(&self, fd: Word) -> Option<Descriptor>;
 }
 
@@ -88,6 +92,7 @@ pub enum Call {
     TaskId,
     Identity(Word),
     ProgramBreak,
+    Job { target: Word, session: bool },
     Constant(Word),
     DescriptorFlags(Word),
     Read(Word),
@@ -111,6 +116,8 @@ impl Call {
             SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID
             | SYS_GETPPID | SYS_GETPGRP => Some(Self::Identity(number)),
             SYS_BRK if a == 0 => Some(Self::ProgramBreak),
+            SYS_SCHED_YIELD => Some(Self::Constant(0)),
+            SYS_GETPGID | SYS_GETSID => Some(Self::Job { target: a, session: number == SYS_GETSID }),
             SYS_GETGROUPS if (a as i32) >= 0 => Some(Self::Constant(0)),
             // sched_getscheduler also reports the mutable per-task reset flag.
             SYS_SCHED_GET_PRIORITY_MAX | SYS_SCHED_GET_PRIORITY_MIN => {
@@ -151,6 +158,10 @@ impl Call {
             | Self::Uname | Self::ResIds(_) | Self::Priority | Self::Affinity => None,
             Self::TaskId => Some(view.pid()),
             Self::Identity(nr) => view.identity(nr),
+            Self::Job { target, session } => {
+                if target != 0 && target != view.pid() { return None; }
+                if session { Some(view.session()) } else { view.identity(SYS_GETPGRP) }
+            }
             Self::ProgramBreak => Some(view.program_break()).filter(|&addr| addr != 0),
             Self::Constant(value) => Some(value),
             Self::DescriptorFlags(fd) => Some(Word::from(
@@ -220,6 +231,7 @@ impl Call {
 pub struct Snapshot {
     pid: Word,
     brk: Word,
+    session: Word,
     cpu_mask: Word,
     ids: [Word; IDENTITIES.len()],
     // Guest VA only. This is never an alias in the controller's address space.
@@ -229,7 +241,7 @@ pub struct Snapshot {
     stat: [Word; STAT_WORDS],
     files: [Descriptor; FD_COUNT],
 }
-const _: () = assert!(core::mem::size_of::<Snapshot>() == (6 + IDENTITIES.len() + STAT_WORDS) * 8 + FD_COUNT);
+const _: () = assert!(core::mem::size_of::<Snapshot>() == (7 + IDENTITIES.len() + STAT_WORDS) * 8 + FD_COUNT);
 
 // Parent and group changes revoke affected receivers before publication.
 pub const IDENTITIES: [Word; 6] = [
@@ -240,7 +252,7 @@ pub const GETFD: Word = 1;
 /// All receivers have a register-only entry. Only the private image
 /// also has a validated IPC frame and stack for the Rust dispatcher.
 #[cfg(target_arch = "x86_64")]
-pub const THREAD_OFFSET: usize = 3968;
+pub const THREAD_OFFSET: usize = ENTRY_BYTES;
 
 #[cfg(target_arch = "x86_64")]
 #[repr(C)]
@@ -255,8 +267,8 @@ pub struct ThreadSnapshot {
 
 #[cfg(target_arch = "x86_64")]
 const _: () = {
-    assert!(IMAGE_OFFSET + core::mem::size_of::<Snapshot>() <= THREAD_OFFSET);
-    assert!(THREAD_OFFSET + core::mem::size_of::<ThreadSnapshot>() <= PAGE);
+    assert!(IMAGE_OFFSET + core::mem::size_of::<Snapshot>() <= 2 * PAGE);
+    assert!(THREAD_OFFSET + core::mem::size_of::<ThreadSnapshot>() <= 640);
 };
 
 #[cfg(target_arch = "x86_64")]
@@ -279,6 +291,7 @@ impl ThreadSnapshot {
         match number {
             SYS_GETPID => Some(self.tgid),
             SYS_GETTID => Some(self.tid),
+            SYS_SCHED_YIELD => Some(0),
             _ => self.identities.get(number.checked_sub(SYS_GETUID)?)
                 .copied().filter(|&value| value != UNKNOWN),
         }
@@ -290,6 +303,7 @@ impl Snapshot {
         Self {
             pid: view.pid(),
             brk: view.program_break(),
+            session: view.session(),
             cpu_mask: view.cpu_mask(),
             ids: IDENTITIES.map(|nr| view.identity(nr).unwrap_or(UNKNOWN)),
             input_page: 0,
@@ -395,6 +409,7 @@ impl View for Snapshot {
     fn cpu_mask(&self) -> Word {
         self.cpu_mask
     }
+    fn session(&self) -> Word { self.session }
     fn program_break(&self) -> Word {
         self.brk
     }

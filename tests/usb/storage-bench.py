@@ -19,22 +19,27 @@ def report(name, start, size=0):
     print(f"{name:<32} {seconds * 1000:9.2f} ms{rate}", flush=True)
 
 
-def read_tests(source):
+def sequential(fd, step, size):
+    start = monotonic()
+    for _ in range(size // step):
+        if len(os.read(fd, step)) != step:
+            raise OSError("short sequential read")
+    report(f"read {size // MIB} MiB in {step // 1024} KiB calls", start, size)
+
+
+def read_tests(source, stream_mib):
+    size = (stream_mib or 64) * MIB
     info = os.stat(source)
-    if not stat.S_ISREG(info.st_mode) or info.st_size < 64 * MIB:
-        raise ValueError("--source must be a regular file of at least 64 MiB")
+    if not stat.S_ISREG(info.st_mode) or info.st_size < size:
+        raise ValueError(f"--source must be a regular file of at least {size // MIB} MiB")
     fd = os.open(source, os.O_RDONLY)
     try:
-        offset = 0
-        for step, size in [(MIB, 64 * MIB), (PAGE, 12 * MIB)]:
-            if info.st_size < offset + size:
-                break
-            start = monotonic()
-            for _ in range(size // step):
-                if len(os.read(fd, step)) != step:
-                    raise OSError("short sequential read")
-            report(f"read {size // MIB} MiB in {step // 1024} KiB calls", start, size)
-            offset += size
+        if stream_mib:
+            sequential(fd, 64 * 1024, size)
+            os.lseek(fd, 0, os.SEEK_SET)
+        sequential(fd, MIB, size)
+        if info.st_size >= size + 12 * MIB:
+            sequential(fd, PAGE, 12 * MIB)
 
         pages = min(info.st_size // PAGE, 80000)
         # Keep the prime stride coprime to the page count. Otherwise a
@@ -62,18 +67,34 @@ def check(fd, data):
         raise OSError("readback mismatch")
 
 
-def stream(fd, step, size):
+def stream(fd, step, size, phase=None):
     buf = bytearray(DATA * (step // PAGE))
+
+    def stamp(index):
+        if phase is None:
+            buf[:8] = index.to_bytes(8, "little")
+            return
+        # Each page identifies both its file position and its generation.
+        first = index * (step // PAGE)
+        for page in range(step // PAGE):
+            tag = (first + page) * 2 + (phase == "overwrite")
+            at = page * PAGE
+            buf[at:at + 8] = tag.to_bytes(8, "little")
+
+    os.lseek(fd, 0, os.SEEK_SET)
     start = monotonic()
     for i in range(size // step):
-        buf[:8] = i.to_bytes(8, "little")
+        stamp(i)
         write(fd, buf)
     os.fsync(fd)
-    report(f"write + fsync ({step // 1024} KiB calls)", start, size)
+    report(f"{phase or 'write'} + fsync ({step // 1024} KiB calls)", start, size)
     os.lseek(fd, 0, os.SEEK_SET)
+    start = monotonic()
     for i in range(size // step):
-        buf[:8] = i.to_bytes(8, "little")
+        stamp(i)
         check(fd, buf)
+    if phase:
+        report(f"verify after {phase}", start, size)
 
 
 def hot_reads(fd):
@@ -97,7 +118,7 @@ def hot_reads(fd):
     os.fsync(fd)
 
 
-def write_tests(directory):
+def write_tests(directory, stream_mib):
     path = os.path.join(directory, f".nanami-io-{os.getpid()}")
     created = []
 
@@ -114,7 +135,11 @@ def write_tests(directory):
     os.mkdir(path, 0o700)
     try:
         with new_file("large") as fd:
-            stream(fd, MIB, 32 * MIB)
+            if stream_mib:
+                stream(fd, MIB, stream_mib * MIB, "create")
+                stream(fd, MIB, stream_mib * MIB, "overwrite")
+            else:
+                stream(fd, MIB, 32 * MIB)
         with new_file("small") as fd:
             stream(fd, PAGE, 8 * MIB)
 
@@ -145,15 +170,21 @@ def write_tests(directory):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source", help="existing regular file, opened read-only (>=64 MiB)")
-    parser.add_argument("--directory", help="enable the write tests here (allow 64 MiB free)")
+    parser.add_argument("--source", help="existing regular file, opened read-only (default >=64 MiB)")
+    parser.add_argument("--directory", help="enable temporary write tests here (default 64 MiB free)")
+    parser.add_argument("--stream-mib", type=int, metavar="N", help=(
+        "test N MiB with 64 KiB and 1 MiB reads, plus creation, overwrite and verification "
+        "when --directory is set (allow N + 32 MiB free)"
+    ))
     args = parser.parse_args()
     if not args.source and not args.directory:
         parser.error("provide --source, --directory, or both")
+    if args.stream_mib is not None and args.stream_mib <= 0:
+        parser.error("--stream-mib must be positive")
     if args.source:
-        read_tests(args.source)
+        read_tests(args.source, args.stream_mib)
     if args.directory:
-        write_tests(args.directory)
+        write_tests(args.directory, args.stream_mib)
 
 
 if __name__ == "__main__":

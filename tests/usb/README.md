@@ -20,6 +20,13 @@ the same filesystem with write permission for the current user.
 python3 storage-bench.py --source /usr/lib/chromium/chromium --directory .
 ```
 
+For sustained transfers, add `--stream-mib 256`. The source must then be
+at least 256 MiB. The script reads the same region with 64 KiB and 1 MiB
+calls. With `--directory` it also creates and overwrites a 256 MiB file,
+including `fsync` in each rate. It verifies every page after each pass and
+removes the temporary files. Allow 288 MiB free. These times include page
+tagging and verification reports include comparison time.
+
 Copy [storage-bench.py](storage-bench.py) into the guest before running it.
 Omit `--directory` to skip all writes. Compare runs after a fresh boot with
 the same source and USB port. The results include guest scheduling, file
@@ -898,6 +905,11 @@ next window while ext2 serves the previous one from cache. The driver
 checks for an overlapping write before reusing any part of the result.
 A failed hint publishes no bytes. A short stream, a positioned read or a
 missing pointer table cannot initiate this extra data transfer.
+
+Long sequential writes can submit one full data window while the next
+window is being filled. The driver holds an independent snapshot until
+completion. A later overwrite requires a new transfer. Data remains dirty
+until the data barrier completes, before publishing allocation metadata.
 
 Use `--usb-irq` to restrict QEMU's advertised message interrupts in the
 HID and storage smoke test. The default is `auto`. Check the serial log

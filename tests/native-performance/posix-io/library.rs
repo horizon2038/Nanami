@@ -197,17 +197,16 @@ fn allocation_checks_write_intent_keeps_dup_cursor_and_preserves_storage_errors(
 #[test]
 fn open_and_fcntl_keep_write_intent_without_allowing_setfl_to_grant_it() {
     let mut runtime = runtime();
-    let (status, descriptor, _) = fd::alloc_open_file_and_fd(
+    let descriptor = fd::alloc_open_file_and_fd(
         &mut runtime, FdKind::Regular, 9, POSIX_O_WRITABLE,
-    );
-    assert_eq!(status, OS_RESPONSE_OK);
+    ).unwrap();
     let index = runtime.session.fds[descriptor].open_file;
     assert_eq!(runtime.open_files[index].status_flags, POSIX_O_WRITABLE);
-    assert_eq!(fd::fcntl(&mut runtime, descriptor, POSIX_F_SETFL, POSIX_O_NONBLOCK).0, OS_RESPONSE_OK);
+    assert_eq!(fd::status_flags(&mut runtime, descriptor, Some(POSIX_O_NONBLOCK)), Ok(0));
     assert_eq!(runtime.open_files[index].status_flags, POSIX_O_WRITABLE | POSIX_O_NONBLOCK);
     runtime.open_files[index].status_flags = 0;
     let flags = POSIX_O_WRITABLE | POSIX_O_NONBLOCK;
-    assert_eq!(fd::fcntl(&mut runtime, descriptor, POSIX_F_SETFL, flags).0, OS_RESPONSE_OK);
+    assert_eq!(fd::status_flags(&mut runtime, descriptor, Some(flags)), Ok(0));
     assert_eq!(runtime.open_files[index].status_flags, POSIX_O_NONBLOCK);
 }
 
@@ -475,8 +474,7 @@ fn backend_dup_uses_low_numbers_without_losing_io_or_early_releasing_the_descrip
     let mut runtime = runtime();
     let original_refs = runtime.open_files[0].ref_count;
     for expected in 0..=2 {
-        let (status, duplicate, _) = fd::dup(&mut runtime, 3);
-        assert_eq!((status, duplicate), (OS_RESPONSE_OK, expected));
+        assert_eq!(fd::duplicate(&mut runtime, 3, None), Ok(expected));
         assert_eq!(runtime.session.fds[expected as usize].open_file, 0);
     }
     assert_eq!(runtime.open_files[0].ref_count, original_refs + 3);
@@ -495,8 +493,7 @@ fn duplicated_regular_files_at_standard_fd_numbers_keep_positioned_io_semantics(
     for target in 0..=2 {
         let mut runtime = runtime();
         BACKEND.with(|backend| backend.borrow_mut().result = Some(Ok(3)));
-        let (status, duplicate, _) = fd::dup2(&mut runtime, 3, target);
-        assert_eq!((status, duplicate), (OS_RESPONSE_OK, target));
+        assert_eq!(fd::duplicate(&mut runtime, 3, Some(target)), Ok(target));
         assert_eq!(io::read(&mut runtime, target, 0, 20, io::ReadAt::Offset(77), true),
             (OS_RESPONSE_OK, 3, 0));
         assert_eq!(io::write(&mut runtime, target, 0, 20, Some(77), true),
@@ -722,9 +719,8 @@ fn native_open_separates_vfs_creation_bits_from_shared_status_flags() {
     let status = POSIX_O_APPEND | POSIX_O_SYNC | POSIX_O_WRITABLE;
     let flags = status | POSIX_O_TRUNC | POSIX_O_CREAT;
     let mode = POSIX_MODE_PRESENT | 0o641;
-    let (result, fd, _) = filesystem::open(&mut r, 0, scratch.len(), flags, mode);
-    assert_eq!(result, OS_RESPONSE_OK);
-    assert_eq!(fd::fcntl(&mut r, fd, POSIX_F_GETFL, 0).1, status);
+    let fd = filesystem::open(&mut r, 0, scratch.len(), flags, mode).unwrap();
+    assert_eq!(fd::status_flags(&mut r, fd, None), Ok(status));
     assert_eq!(&window[..scratch.len()], &scratch);
     BACKEND.with_borrow(|b| {
         assert_eq!(b.calls.len(), 1);
@@ -749,14 +745,12 @@ fn descriptor_scaling() {
         let start = Instant::now();
         for index in 0..n {
             assert!(fd::can_allocate_open_file_and_fd(&mut r));
-            let (status, number, _) = fd::alloc_open_file_and_fd(&mut r, FdKind::DevNull, 0, 0);
-            assert_eq!((status, number), (OS_RESPONSE_OK, index + 3));
+            assert_eq!(fd::alloc_open_file_and_fd(&mut r, FdKind::DevNull, 0, 0), Ok(index + 3));
         }
         let open = start.elapsed();
         let start = Instant::now();
         for index in 0..n {
-            let (status, number, _) = fd::dup(&mut r, 3);
-            assert_eq!(status, OS_RESPONSE_OK);
+            let number = fd::duplicate(&mut r, 3, None).unwrap();
             assert_eq!(number, if index < 3 { index } else { n + index });
         }
         let dup = start.elapsed();
@@ -782,17 +776,17 @@ fn slot_hints_preserve_lowest_free_numbers_across_sparse_dup_and_close() {
                 let free = (3..live.len()).find(|&i| !live[i]).unwrap();
                 let expected = r.open_files.iter().position(|f| !f.active).unwrap_or(r.open_files.len());
                 assert_eq!(fd::alloc_open_file_and_fd(&mut r, FdKind::DevNull, 0, 0),
-                           (OS_RESPONSE_OK, free, 0));
+                           Ok(free));
                 assert_eq!(r.session.fds[free].open_file, expected);
                 live[free] = true;
             }
             1 => {
                 let free = live.iter().position(|&active| !active).unwrap();
-                assert_eq!(fd::dup(&mut r, 3), (OS_RESPONSE_OK, free, 0));
+                assert_eq!(fd::duplicate(&mut r, 3, None), Ok(free));
                 live[free] = true;
             }
             2 | 3 => {
-                assert_eq!(fd::dup2(&mut r, 3, target), (OS_RESPONSE_OK, target, 0));
+                assert_eq!(fd::duplicate(&mut r, 3, Some(target)), Ok(target));
                 live[target] = true;
             }
             _ if target != 3 && live[target] => {
@@ -803,9 +797,9 @@ fn slot_hints_preserve_lowest_free_numbers_across_sparse_dup_and_close() {
         }
     }
     fd::release_session_fds(&mut r);
-    assert_eq!(fd::alloc_open_file_and_fd(&mut r, FdKind::DevNull, 0, 0), (OS_RESPONSE_OK, 3, 0));
+    assert_eq!(fd::alloc_open_file_and_fd(&mut r, FdKind::DevNull, 0, 0), Ok(3));
     assert_eq!(r.session.fds[3].open_file, 0);
-    assert_eq!(fd::dup(&mut r, 3), (OS_RESPONSE_OK, 0, 0));
+    assert_eq!(fd::duplicate(&mut r, 3, None), Ok(0));
 }
 
 #[test]
@@ -813,7 +807,7 @@ fn last_alias_retires_the_id_even_while_a_read_keeps_storage_pinned() {
     let mut r = runtime();
     let id = fd::description(&r, 3).unwrap();
     assert_eq!(id, 0);
-    assert_eq!(fd::dup2(&mut r, 4, 65536).1, 65536);
+    assert_eq!(fd::duplicate(&mut r, 4, Some(65536)).unwrap(), 65536);
     assert_eq!(fd::description(&r, 65536), Ok(id));
     r.open_files[id].ref_count += 1;
     r.open_files[id].pins += 1;
@@ -822,11 +816,11 @@ fn last_alias_retires_the_id_even_while_a_read_keeps_storage_pinned() {
     assert_eq!(fd::close(&mut r, 65536), Ok(Some(id)));
     assert!(r.open_files[id].active);
     assert!(fd::close(&mut r, 65536).is_err());
-    assert_eq!(fd::alloc_open_file_and_fd(&mut r, FdKind::DevNull, 0, 0).1, 3);
+    assert_eq!(fd::alloc_open_file_and_fd(&mut r, FdKind::DevNull, 0, 0).unwrap(), 3);
     assert_ne!(fd::description(&r, 3).unwrap(), id);
     fd::release_pin(&mut r, id);
     assert!(!r.open_files[id].active);
-    assert_eq!(fd::alloc_open_file_and_fd(&mut r, FdKind::DevNull, 0, 0).1, 4);
+    assert_eq!(fd::alloc_open_file_and_fd(&mut r, FdKind::DevNull, 0, 0).unwrap(), 4);
     assert_eq!(fd::description(&r, 4), Ok(id));
 }
 
@@ -846,6 +840,44 @@ fn a_private_file_query_rejects_aliases_pins_and_external_positions() {
     r.open_files[0].pins += 1;
     assert_eq!(fd::private_file(&r, 3), None);
     fd::release_pin(&mut r, 0);
-    assert_eq!(fd::dup(&mut r, 3).1, 0);
+    assert_eq!(fd::duplicate(&mut r, 3, None).unwrap(), 0);
     assert_eq!(fd::private_file(&r, 3), None);
+}
+
+#[test]
+fn local_descriptor_flags_preserve_alias_boundaries_and_errors() {
+    let mut r = runtime();
+    fd::set_descriptor_flags(&mut r, 3, POSIX_FD_CLOEXEC).unwrap();
+    assert_eq!(fd::descriptor_flags(&r, 3), Ok(POSIX_FD_CLOEXEC));
+    assert_eq!(fd::descriptor_flags(&r, 4), Ok(0));
+    assert_eq!(fd::set_descriptor_flags(&mut r, 3, 2),
+        Err(RequestError::Status(OS_RESPONSE_INVALID_ARGUMENT)));
+    assert_eq!(fd::set_descriptor_flags(&mut r, Word::MAX, 2),
+        Err(RequestError::Status(OS_RESPONSE_INVALID_DESCRIPTOR)));
+    assert_eq!(fd::duplicate(&mut r, 3, Some(3)), Ok(3));
+    assert_eq!(fd::descriptor_flags(&r, 3), Ok(POSIX_FD_CLOEXEC));
+    assert_eq!(fd::duplicate(&mut r, 4, Some(3)), Ok(3));
+    assert_eq!(fd::descriptor_flags(&r, 3), Ok(0));
+    assert_eq!(fd::status_flags(&mut r, 4, Some(POSIX_O_APPEND)), Ok(0));
+    assert_eq!(fd::status_flags(&mut r, 3, None), Ok(POSIX_O_APPEND));
+    assert_eq!(fd::close(&mut r, 3), Ok(None));
+    assert_eq!(fd::status_flags(&mut r, 3, None),
+        Err(RequestError::Status(OS_RESPONSE_INVALID_DESCRIPTOR)));
+    BACKEND.with_borrow(|b| assert!(b.calls.is_empty()));
+}
+
+#[test]
+fn stat_and_fstat_of_virtual_devices_agree_without_vfs() {
+    let mut r = runtime();
+    for (mut path, minor) in [(*b"/dev/null", 3), (*b"/dev/zero", 5)] {
+        r.session.shm_local = path.as_mut_ptr() as Word;
+        r.session.shm_size = path.len();
+        let stat = (0, 0, POSIX_FILE_TYPE_CHAR_DEVICE, 1, minor);
+        assert_eq!(filesystem::stat(&mut r, 0, path.len(), 0), Ok(stat));
+        let fd = filesystem::open(&mut r, 0, path.len(), 0, 0).unwrap();
+        assert_eq!(filesystem::fstat(&r, fd, 0), Ok(stat));
+        fd::close(&mut r, fd).unwrap();
+        assert_eq!(filesystem::fstat(&r, fd, 0), Err(RequestError::Status(OS_RESPONSE_INVALID_DESCRIPTOR)));
+    }
+    BACKEND.with_borrow(|b| assert!(b.calls.is_empty()));
 }

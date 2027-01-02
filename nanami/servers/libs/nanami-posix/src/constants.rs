@@ -37,10 +37,6 @@ pub const POSIX_SEEK_SET: Word = 0;
 pub const POSIX_SEEK_CUR: Word = 1;
 pub const POSIX_SEEK_END: Word = 2;
 
-pub const POSIX_F_GETFD: Word = 1;
-pub const POSIX_F_SETFD: Word = 2;
-pub const POSIX_F_GETFL: Word = 3;
-pub const POSIX_F_SETFL: Word = 4;
 pub const POSIX_FD_CLOEXEC: Word = 1 << 0;
 
 pub const POSIX_PROCESS_ROOT_PID: Word = 1;
@@ -69,11 +65,6 @@ pub const POSIX_DEV_NULL_MAJOR: Word = 1;
 pub const POSIX_DEV_NULL_MINOR: Word = 3;
 pub const POSIX_DEV_ZERO_MAJOR: Word = 1;
 pub const POSIX_DEV_ZERO_MINOR: Word = 5;
-
-pub const POSIX_STAT_SIZE_MASK: Word = 0x0000_0000_ffff_ffff;
-pub const POSIX_STAT_MINOR_SHIFT: Word = 32;
-pub const POSIX_STAT_TYPE_SHIFT: Word = 48;
-pub const POSIX_STAT_MAJOR_SHIFT: Word = 56;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FileIoQueue {

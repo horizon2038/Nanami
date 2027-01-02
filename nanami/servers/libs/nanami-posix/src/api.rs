@@ -6,7 +6,7 @@ use mapping::Page;
 use namespace::Open;
 use vfs::{PathCredentials, PathError};
 
-type Stat = (Word, Word, Word, Word, Word);
+use filesystem::Stat;
 type Outcome = (Word, Word, Word);
 
 fn pair((status, a, b): Outcome) -> Result<(Word, Word), RequestError> {
@@ -25,17 +25,6 @@ fn done(result: Outcome) -> Result<(), RequestError> {
     pair(result).map(|_| ())
 }
 
-fn stat(result: Outcome) -> Result<Stat, RequestError> {
-    let (inode, metadata) = pair(result)?;
-    Ok((
-        inode,
-        metadata & POSIX_STAT_SIZE_MASK,
-        (metadata >> POSIX_STAT_TYPE_SHIFT) & 0xff,
-        (metadata >> POSIX_STAT_MAJOR_SHIFT) & 0xff,
-        (metadata >> POSIX_STAT_MINOR_SHIFT) & 0xffff,
-    ))
-}
-
 fn mapped_address(result: Outcome) -> Result<Word, RequestError> {
     let address = value(result)?;
     if address == 0 || address & (POSIX_PAGE_SIZE - 1) != 0 {
@@ -44,27 +33,12 @@ fn mapped_address(result: Outcome) -> Result<Word, RequestError> {
     Ok(address)
 }
 
-fn path((status, a, b): Outcome) -> Result<(Word, Word), PathError> {
-    if status == vfs::VFS_PATH_RESPONSE_ERROR {
-        return Err(PathError::Filesystem(a));
-    }
-    pair((status, a, b)).map_err(PathError::Transport)
-}
-
 pub fn posix_getcwd(posix: &Posix, out_offset: Word, max_len: Word) -> Result<Word, RequestError> {
-    value(filesystem::getcwd(
-        &mut posix.state.borrow_mut(),
-        out_offset,
-        max_len,
-    ))
+    filesystem::getcwd(&posix.state.borrow(), out_offset, max_len)
 }
 
 pub fn posix_chdir(posix: &Posix, path_offset: Word, path_len: Word) -> Result<(), RequestError> {
-    done(filesystem::chdir(
-        &mut posix.state.borrow_mut(),
-        path_offset,
-        path_len,
-    ))
+    filesystem::chdir(&mut posix.state.borrow_mut(), path_offset, path_len)
 }
 
 pub fn posix_open(
@@ -73,13 +47,13 @@ pub fn posix_open(
     path_len: Word,
     flags: Word,
 ) -> Result<Word, RequestError> {
-    value(filesystem::open(
+    filesystem::open(
         &mut posix.state.borrow_mut(),
         path_offset,
         path_len,
         flags,
         0,
-    ))
+    )
 }
 
 pub fn posix_open_mode(
@@ -89,22 +63,17 @@ pub fn posix_open_mode(
     flags: Word,
     mode: Word,
 ) -> Result<Word, RequestError> {
-    value(filesystem::open(
+    filesystem::open(
         &mut posix.state.borrow_mut(),
         path_offset,
         path_len,
         flags,
         mode,
-    ))
+    )
 }
 
 pub fn posix_mkdir(posix: &Posix, path_offset: Word, path_len: Word) -> Result<(), RequestError> {
-    done(filesystem::mkdir(
-        &mut posix.state.borrow_mut(),
-        path_offset,
-        path_len,
-        0,
-    ))
+    filesystem::mkdir(&mut posix.state.borrow_mut(), path_offset, path_len, 0)
 }
 
 pub fn posix_mkdir_mode(
@@ -113,28 +82,15 @@ pub fn posix_mkdir_mode(
     path_len: Word,
     mode: Word,
 ) -> Result<(), RequestError> {
-    done(filesystem::mkdir(
-        &mut posix.state.borrow_mut(),
-        path_offset,
-        path_len,
-        mode,
-    ))
+    filesystem::mkdir(&mut posix.state.borrow_mut(), path_offset, path_len, mode)
 }
 
 pub fn posix_rmdir(posix: &Posix, path_offset: Word, path_len: Word) -> Result<(), RequestError> {
-    done(filesystem::rmdir(
-        &mut posix.state.borrow_mut(),
-        path_offset,
-        path_len,
-    ))
+    filesystem::remove(&mut posix.state.borrow_mut(), path_offset, path_len, true)
 }
 
 pub fn posix_unlink(posix: &Posix, path_offset: Word, path_len: Word) -> Result<(), RequestError> {
-    done(filesystem::unlink(
-        &mut posix.state.borrow_mut(),
-        path_offset,
-        path_len,
-    ))
+    filesystem::remove(&mut posix.state.borrow_mut(), path_offset, path_len, false)
 }
 
 pub fn posix_rename(
@@ -144,13 +100,14 @@ pub fn posix_rename(
     new_path_offset: Word,
     new_path_len: Word,
 ) -> Result<(), RequestError> {
-    done(filesystem::rename(
+    filesystem::two_paths(
         &mut posix.state.borrow_mut(),
         old_path_offset,
         old_path_len,
         new_path_offset,
         new_path_len,
-    ))
+        vfs::vfs_rename,
+    )
 }
 
 pub fn posix_link(
@@ -160,13 +117,14 @@ pub fn posix_link(
     new_path_offset: Word,
     new_path_len: Word,
 ) -> Result<(), RequestError> {
-    done(filesystem::link(
+    filesystem::two_paths(
         &mut posix.state.borrow_mut(),
         old_path_offset,
         old_path_len,
         new_path_offset,
         new_path_len,
-    ))
+        vfs::vfs_link,
+    )
 }
 
 pub fn posix_create_socket_node(
@@ -174,12 +132,7 @@ pub fn posix_create_socket_node(
     offset: Word,
     len: Word,
 ) -> Result<(Word, Word), RequestError> {
-    pair(filesystem::create_socket_node(
-        &mut posix.state.borrow_mut(),
-        offset,
-        len,
-        0,
-    ))
+    filesystem::create_socket_node(&mut posix.state.borrow_mut(), offset, len, 0)
 }
 
 pub fn posix_create_socket_node_mode(
@@ -188,21 +141,11 @@ pub fn posix_create_socket_node_mode(
     len: Word,
     mode: Word,
 ) -> Result<(Word, Word), RequestError> {
-    pair(filesystem::create_socket_node(
-        &mut posix.state.borrow_mut(),
-        offset,
-        len,
-        mode,
-    ))
+    filesystem::create_socket_node(&mut posix.state.borrow_mut(), offset, len, mode)
 }
 
 pub fn posix_stat(posix: &Posix, path_offset: Word, path_len: Word) -> Result<Stat, RequestError> {
-    stat(filesystem::stat(
-        &mut posix.state.borrow_mut(),
-        path_offset,
-        path_len,
-        0,
-    ))
+    filesystem::stat(&mut posix.state.borrow_mut(), path_offset, path_len, 0)
 }
 
 pub fn posix_stat_flags(
@@ -211,20 +154,15 @@ pub fn posix_stat_flags(
     path_len: Word,
     flags: Word,
 ) -> Result<Stat, RequestError> {
-    stat(filesystem::stat(
-        &mut posix.state.borrow_mut(),
-        path_offset,
-        path_len,
-        flags,
-    ))
+    filesystem::stat(&mut posix.state.borrow_mut(), path_offset, path_len, flags)
 }
 
 pub fn posix_fstat(posix: &Posix, fd: Word) -> Result<Stat, RequestError> {
-    stat(filesystem::fstat(&mut posix.state.borrow_mut(), fd, 0))
+    filesystem::fstat(&posix.state.borrow(), fd, 0)
 }
 
 pub fn posix_fstat_flags(posix: &Posix, fd: Word, flags: Word) -> Result<Stat, RequestError> {
-    stat(filesystem::fstat(&mut posix.state.borrow_mut(), fd, flags))
+    filesystem::fstat(&posix.state.borrow(), fd, flags)
 }
 
 pub fn posix_getenv(
@@ -290,11 +228,11 @@ pub fn posix_env_at(
 }
 
 pub fn posix_dup(posix: &Posix, old_fd: Word) -> Result<Word, RequestError> {
-    value(fd::dup(&mut posix.state.borrow_mut(), old_fd))
+    fd::duplicate(&mut posix.state.borrow_mut(), old_fd, None)
 }
 
 pub fn posix_dup2(posix: &Posix, old_fd: Word, new_fd: Word) -> Result<Word, RequestError> {
-    value(fd::dup2(&mut posix.state.borrow_mut(), old_fd, new_fd))
+    fd::duplicate(&mut posix.state.borrow_mut(), old_fd, Some(new_fd))
 }
 
 /// Identity shared by all aliases in this context. Valid until the last
@@ -314,21 +252,11 @@ pub fn posix_close(posix: &Posix, fd: Word) -> Result<(), RequestError> {
 }
 
 pub fn posix_fcntl_getfd(posix: &Posix, fd: Word) -> Result<Word, RequestError> {
-    value(fd::fcntl(
-        &mut posix.state.borrow_mut(),
-        fd,
-        POSIX_F_GETFD,
-        0,
-    ))
+    fd::descriptor_flags(&posix.state.borrow(), fd)
 }
 
 pub fn posix_fcntl_setfd(posix: &Posix, fd: Word, flags: Word) -> Result<(), RequestError> {
-    done(fd::fcntl(
-        &mut posix.state.borrow_mut(),
-        fd,
-        POSIX_F_SETFD,
-        flags,
-    ))
+    fd::set_descriptor_flags(&mut posix.state.borrow_mut(), fd, flags)
 }
 
 /// Stable while the sole descriptor owner is stopped. A VFS cursor can
@@ -342,16 +270,7 @@ pub fn posix_fcntl_status_flags(
     fd: Word,
     flags: Option<Word>,
 ) -> Result<Word, RequestError> {
-    value(fd::fcntl(
-        &mut posix.state.borrow_mut(),
-        fd,
-        if flags.is_some() {
-            POSIX_F_SETFL
-        } else {
-            POSIX_F_GETFL
-        },
-        flags.unwrap_or(0),
-    ))
+    fd::status_flags(&mut posix.state.borrow_mut(), fd, flags)
 }
 
 pub fn posix_read(
@@ -648,44 +567,28 @@ pub fn posix_flock(posix: &Posix, fd: Word, op: Word, wake: bool) -> Result<bool
 }
 
 pub fn posix_path_request(posix: &Posix, descriptor: Word) -> Result<(Word, Word), PathError> {
-    path(namespace::rooted(
-        &mut posix.state.borrow_mut(),
-        descriptor,
-        Open::Query,
-    ))
+    namespace::rooted(&mut posix.state.borrow_mut(), descriptor, Open::Query)
 }
 
 pub fn posix_rooted_open_request(
     posix: &Posix,
     descriptor: Word,
 ) -> Result<(Word, Word), PathError> {
-    path(namespace::rooted(
-        &mut posix.state.borrow_mut(),
-        descriptor,
-        Open::File,
-    ))
+    namespace::rooted(&mut posix.state.borrow_mut(), descriptor, Open::File)
 }
 
 pub fn posix_rooted_open_granted_request(
     posix: &Posix,
     descriptor: Word,
 ) -> Result<(Word, Word), PathError> {
-    path(namespace::rooted(
-        &mut posix.state.borrow_mut(),
-        descriptor,
-        Open::Grant,
-    ))
+    namespace::rooted(&mut posix.state.borrow_mut(), descriptor, Open::Grant)
 }
 
 pub fn posix_rooted_open_cursor_granted_request(
     posix: &Posix,
     descriptor: Word,
 ) -> Result<(Word, Word), PathError> {
-    path(namespace::rooted(
-        &mut posix.state.borrow_mut(),
-        descriptor,
-        Open::Cursor,
-    ))
+    namespace::rooted(&mut posix.state.borrow_mut(), descriptor, Open::Cursor)
 }
 
 pub fn posix_fsetattr_as(
@@ -695,34 +598,31 @@ pub fn posix_fsetattr_as(
     value: Word,
     caller: PathCredentials,
 ) -> Result<(), PathError> {
-    path(namespace::setattr(
+    namespace::setattr(
         &mut posix.state.borrow_mut(),
         fd,
         operation,
         value,
         Some(caller),
-    ))
-    .map(|_| ())
+    )
 }
 
 pub fn posix_fchmod(posix: &Posix, fd: Word, mode: Word) -> Result<(), PathError> {
-    path(namespace::setattr(
+    namespace::setattr(
         &mut posix.state.borrow_mut(),
         fd,
         vfs::VFS_PATH_CHMOD,
         mode,
         None,
-    ))
-    .map(|_| ())
+    )
 }
 
 pub fn posix_fchown(posix: &Posix, fd: Word, owner: Word) -> Result<(), PathError> {
-    path(namespace::setattr(
+    namespace::setattr(
         &mut posix.state.borrow_mut(),
         fd,
         vfs::VFS_PATH_CHOWN,
         owner,
         None,
-    ))
-    .map(|_| ())
+    )
 }

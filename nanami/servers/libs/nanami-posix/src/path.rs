@@ -127,10 +127,3 @@ pub(crate) fn vfs_kind_to_posix(kind: Word) -> Word {
         _ => POSIX_FILE_TYPE_UNKNOWN,
     }
 }
-
-pub(crate) fn pack_stat(size: Word, kind: Word, major: Word, minor: Word) -> Word {
-    (size & POSIX_STAT_SIZE_MASK)
-        | ((kind & 0xff) << POSIX_STAT_TYPE_SHIFT)
-        | ((major & 0xff) << POSIX_STAT_MAJOR_SHIFT)
-        | ((minor & 0xffff) << POSIX_STAT_MINOR_SHIFT)
-}

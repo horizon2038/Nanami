@@ -4,11 +4,10 @@ extern crate alloc;
 extern crate self as nanami_client;
 extern crate self as nanami_runtime;
 type Word = usize;
-const OS_RESPONSE_OK: Word = 0;
 const OS_RESPONSE_INVALID_ARGUMENT: Word = 1;
 const OS_RESPONSE_INVALID_DESCRIPTOR: Word = 3;
 const OS_RESPONSE_FATAL: Word = 5;
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RequestError { Status(Word) }
 #[path = "../../nanami/servers/libs/nanami-posix/src/constants.rs"]
 mod constants;
@@ -16,6 +15,7 @@ use constants::*;
 mod vfs {
     pub use nanami_uapi::vfs::*;
     use super::*;
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum PathError { Filesystem(Word), Transport(RequestError) }
     pub fn vfs_path_request(_: Word, offset: Word) -> Result<(Word, Word), PathError> {
         BACKEND.with(|state| {
@@ -94,9 +94,6 @@ thread_local! {
 mod state;
 use state::*;
 mod flock { pub fn notify(_: &super::Runtime) {} }
-pub(crate) fn map_request_error_to_status(error: RequestError) -> Word {
-    match error { RequestError::Status(status) => status }
-}
 #[path = "../../nanami/servers/libs/nanami-posix/src/fd.rs"]
 mod fd;
 use fd::*;
@@ -105,7 +102,7 @@ mod namespace;
 
 struct Fixture { runtime: Box<Runtime>, client: Vec<u8>, backend: Vec<u8> }
 
-fn cursor_open(f: &mut Fixture) -> (Word, Word, Word) {
+fn cursor_open(f: &mut Fixture) -> Result<(Word, Word), PathError> {
     f.runtime.session.direct_vfs_delegate = 5;
     namespace::rooted(&mut f.runtime, 0, namespace::Open::Cursor)
 }
@@ -150,7 +147,7 @@ impl Fixture {
     fn set_request(&mut self, request: PathRequest) {
         unsafe { (self.client.as_mut_ptr() as *mut PathRequest).write_unaligned(request); }
     }
-    fn handle(&mut self) -> (Word, Word, Word) {
+    fn handle(&mut self) -> Result<(Word, Word), PathError> {
         namespace::rooted(&mut self.runtime, 0, namespace::Open::File)
     }
     fn descriptor(&self) -> Word {
@@ -162,13 +159,11 @@ impl Fixture {
 fn negotiated_cursor_fds_keep_one_open_description_across_dup_and_close() {
     let mut f = Fixture::new();
     BACKEND.with(|b| b.borrow_mut().grant = 71);
-    let result = cursor_open(&mut f);
-    assert_eq!(result.0, OS_RESPONSE_OK);
-    assert_eq!(result.2 & VFS_OPEN_GRANT_TYPE_MASK, VFS_FILE_TYPE_REGULAR | VFS_OPEN_CURSOR_TYPE_FLAG);
+    let result = cursor_open(&mut f).unwrap();
+    assert_eq!(result.1 & VFS_OPEN_GRANT_TYPE_MASK, VFS_FILE_TYPE_REGULAR | VFS_OPEN_CURSOR_TYPE_FLAG);
     let original = output_fd(&f); let open = f.runtime.session.fds[original].open_file;
     assert!(f.runtime.open_files[open].vfs_cursor);
-    let (status, duplicate, _) = fd::dup(&mut f.runtime, original);
-    assert_eq!(status, OS_RESPONSE_OK);
+    let duplicate = fd::duplicate(&mut f.runtime, original, None).unwrap();
     assert_eq!(f.runtime.session.fds[duplicate].open_file, open);
     assert_eq!(f.runtime.open_files[open].ref_count, 2);
     assert!(fd::close(&mut f.runtime, original).is_ok());
@@ -177,7 +172,7 @@ fn negotiated_cursor_fds_keep_one_open_description_across_dup_and_close() {
     assert!(fd::close(&mut f.runtime, duplicate).is_ok());
     BACKEND.with(|b| assert_eq!(b.borrow().closed, [7]));
     // A later legacy allocation in the same slot must not inherit the flag.
-    assert_eq!(f.handle().0, OS_RESPONSE_OK);
+    f.handle().unwrap();
     let reopened = output_fd(&f); let open = f.runtime.session.fds[reopened].open_file;
     assert!(!f.runtime.open_files[open].vfs_cursor);
 }
@@ -187,9 +182,9 @@ fn old_vfs_fallbacks_never_publish_cursor_authority_or_acquire_a_second_handle()
     for grants in [true, false] {
         let mut f = Fixture::new();
         BACKEND.with(|b| { let mut b = b.borrow_mut(); b.grant = if grants {71} else {0}; b.legacy_cursor = true; b.legacy_only = !grants; });
-        let result = cursor_open(&mut f); assert_eq!(result.0, OS_RESPONSE_OK);
-        assert_eq!(result.2 & VFS_OPEN_CURSOR_TYPE_FLAG, 0);
-        assert_eq!(result.2 >> VFS_OPEN_GRANT_TYPE_BITS, if grants {71} else {0});
+        let result = cursor_open(&mut f).unwrap();
+        assert_eq!(result.1 & VFS_OPEN_CURSOR_TYPE_FLAG, 0);
+        assert_eq!(result.1 >> VFS_OPEN_GRANT_TYPE_BITS, if grants {71} else {0});
         let fd = output_fd(&f); let open = f.runtime.session.fds[fd].open_file;
         assert!(!f.runtime.open_files[open].vfs_cursor);
         assert_eq!(f.runtime.open_files.iter().filter(|entry| entry.active).count(), 1);
@@ -202,7 +197,7 @@ fn malformed_cursor_capabilities_are_closed_before_posix_can_install_them() {
     for (grant, kind, descriptor) in [(0,VFS_FILE_TYPE_REGULAR,7), (71,VFS_FILE_TYPE_DIRECTORY,7), (71,VFS_FILE_TYPE_REGULAR,VFS_PATH_OPEN_NONE)] {
         let mut f = Fixture::new();
         BACKEND.with(|b| { let mut b = b.borrow_mut(); b.grant = grant; b.kind = kind; b.descriptor = descriptor; b.cursor_flag = Some(true); });
-        assert_eq!(cursor_open(&mut f).0, VFS_PATH_RESPONSE_ERROR);
+        assert!(matches!(cursor_open(&mut f), Err(PathError::Filesystem(_))));
         assert_eq!(f.runtime.open_files.iter().filter(|entry| entry.active).count(), 0);
         BACKEND.with(|b| assert_eq!(b.borrow().closed, if descriptor == VFS_PATH_OPEN_NONE { vec![] } else { vec![descriptor] }));
     }
@@ -212,7 +207,7 @@ fn malformed_cursor_capabilities_are_closed_before_posix_can_install_them() {
 fn uncertain_cursor_open_is_not_retried_through_an_older_entry() {
     let mut f = Fixture::new();
     BACKEND.with(|b| b.borrow_mut().cursor_error = Some(OS_RESPONSE_FATAL));
-    assert_eq!(cursor_open(&mut f), (OS_RESPONSE_FATAL, 0, 0));
+    assert_eq!(cursor_open(&mut f), Err(PathError::Transport(RequestError::Status(OS_RESPONSE_FATAL))));
     assert_eq!(f.runtime.open_files.iter().filter(|entry| entry.active).count(), 0);
     BACKEND.with(|b| { let b = b.borrow(); assert_eq!((b.cursor_calls,b.granted_calls,b.requests.len()),(1,0,0)); assert!(b.closed.is_empty()); });
 }
@@ -222,9 +217,8 @@ fn open_translates_backend_handle_into_the_callers_owned_fd_once() {
     for kind in [VFS_FILE_TYPE_REGULAR, VFS_FILE_TYPE_DIRECTORY] {
         let mut fixture = Fixture::new();
         BACKEND.with(|state| state.borrow_mut().kind = kind);
-        let result = fixture.handle();
-        assert_eq!(result.0, OS_RESPONSE_OK);
-        assert_eq!(result.2, kind);
+        let result = fixture.handle().unwrap();
+        assert_eq!(result.1, kind);
         assert_eq!(fixture.descriptor(), 3); // The real allocator reserves stdio.
         let file = fixture.runtime.open_files[fixture.runtime.session.fds[3].open_file];
         assert!(file.active);
@@ -241,9 +235,8 @@ fn open_translates_backend_handle_into_the_callers_owned_fd_once() {
 fn granted_open_preserves_fd_translation_and_binds_the_callers_own_delegate() {
     let mut f = Fixture::new(); f.runtime.session.direct_vfs_delegate = 3;
     BACKEND.with(|s| s.borrow_mut().grant=71);
-    let reply = namespace::rooted(&mut f.runtime, 0, namespace::Open::Grant);
-    assert_eq!(reply.0, OS_RESPONSE_OK);
-    assert_eq!(reply.2, VFS_FILE_TYPE_REGULAR | (71 << VFS_OPEN_GRANT_TYPE_BITS));
+    let reply = namespace::rooted(&mut f.runtime, 0, namespace::Open::Grant).unwrap();
+    assert_eq!(reply.1, VFS_FILE_TYPE_REGULAR | (71 << VFS_OPEN_GRANT_TYPE_BITS));
     assert_eq!(f.descriptor(), 3);
     BACKEND.with(|s| { let s=s.borrow(); assert_eq!(s.granted_calls,1);
         assert_eq!(s.requests[0].flags >> VFS_DELEGATE_ID_SHIFT,3); });
@@ -253,8 +246,7 @@ fn granted_open_preserves_fd_translation_and_binds_the_callers_own_delegate() {
 fn old_vfs_granted_open_rejection_falls_back_without_acquiring_twice() {
     let mut f = Fixture::new(); f.runtime.session.direct_vfs_delegate=3;
     BACKEND.with(|s| s.borrow_mut().legacy_only=true);
-    let reply=namespace::rooted(&mut f.runtime, 0, namespace::Open::Grant);
-    assert_eq!(reply.0,OS_RESPONSE_OK); assert_eq!(reply.2,VFS_FILE_TYPE_REGULAR);
+    let reply = namespace::rooted(&mut f.runtime, 0, namespace::Open::Grant).unwrap(); assert_eq!(reply.1,VFS_FILE_TYPE_REGULAR);
     BACKEND.with(|s| {let s=s.borrow();assert_eq!(s.granted_calls,1);assert_eq!(s.requests.len(),1);
         assert_eq!(s.requests[0].flags >> VFS_DELEGATE_ID_SHIFT,0);assert!(s.closed.is_empty());});
 }
@@ -263,7 +255,7 @@ fn old_vfs_granted_open_rejection_falls_back_without_acquiring_twice() {
 fn declined_open_preserves_path_without_allocating_or_closing() {
     let mut fixture = Fixture::new();
     BACKEND.with(|state| state.borrow_mut().descriptor = VFS_PATH_OPEN_NONE);
-    assert_eq!(fixture.handle().0, OS_RESPONSE_OK);
+    fixture.handle().unwrap();
     assert_eq!(fixture.descriptor(), VFS_PATH_OPEN_NONE);
     assert!(!fixture.runtime.open_files.iter().any(|file| file.active));
     BACKEND.with(|state| assert!(state.borrow().closed.is_empty()));
@@ -281,7 +273,7 @@ fn descriptor_exhaustion_resolves_without_acquiring_so_virtual_fallback_remains_
             // Ordinary opens reserve0..2 even when those slots are inactive.
             for descriptor in fixture.runtime.session.fds.iter_mut().skip(3) { descriptor.active = true; }
         }
-        assert_eq!(fixture.handle().0, OS_RESPONSE_OK);
+        fixture.handle().unwrap();
         assert_eq!(fixture.descriptor(), VFS_PATH_OPEN_NONE);
         assert_eq!(&fixture.client[1032..1041], b"/lib/file");
         BACKEND.with(|state| {
@@ -305,7 +297,7 @@ fn malformed_backend_replies_close_the_handle_before_returning_an_error() {
                 _ => state.kind = VFS_FILE_TYPE_SYMLINK,
             }
         });
-        assert_eq!(fixture.handle().0, VFS_PATH_RESPONSE_ERROR);
+        assert!(matches!(fixture.handle(), Err(PathError::Filesystem(_))));
         BACKEND.with(|state| assert_eq!(state.borrow().closed, [7]));
     }
 }
@@ -313,13 +305,13 @@ fn malformed_backend_replies_close_the_handle_before_returning_an_error() {
 #[test]
 fn offset_and_relative_directory_validation_precede_backend_access() {
     let mut fixture = Fixture::new();
-    assert_eq!(namespace::rooted(&mut fixture.runtime, Word::MAX, namespace::Open::File).0, VFS_PATH_RESPONSE_ERROR);
+    assert!(matches!(namespace::rooted(&mut fixture.runtime, Word::MAX, namespace::Open::File), Err(PathError::Filesystem(_))));
     let mut request = fixture.request(); request.directory = 3; fixture.set_request(request);
-    assert_eq!(fixture.handle().0, VFS_PATH_RESPONSE_ERROR);
+    assert!(matches!(fixture.handle(), Err(PathError::Filesystem(_))));
     BACKEND.with(|state| assert!(state.borrow().requests.is_empty()));
     fixture.runtime.session.fds[3] = FileDescriptor { active: true, open_file: 0, flags: 0 };
     fixture.runtime.open_files[0] = OpenFile { active: true, kind: FdKind::Directory, vfs_handle: 19, ..OpenFile::EMPTY };
-    assert_eq!(fixture.handle().0, OS_RESPONSE_OK);
+    fixture.handle().unwrap();
     BACKEND.with(|state| assert_eq!(state.borrow().requests[0].directory, 19));
 }
 
@@ -327,8 +319,7 @@ fn offset_and_relative_directory_validation_precede_backend_access() {
 fn query_rejects_open_before_acquiring_a_backend_handle() {
     let mut fixture = Fixture::new();
     let reply = namespace::rooted(&mut fixture.runtime, 0, namespace::Open::Query);
-    assert_eq!(reply.0, VFS_PATH_RESPONSE_ERROR);
-    assert_eq!(reply.1, VFS_PATH_ERROR_UNSUPPORTED);
+    assert_eq!(reply, Err(PathError::Filesystem(VFS_PATH_ERROR_UNSUPPORTED)));
     BACKEND.with(|state| assert!(state.borrow().requests.is_empty()));
 }
 
@@ -345,7 +336,7 @@ fn invalid_open_options_are_rejected_even_when_only_resolution_would_be_possible
                 _ => fixture.client[512..520].copy_from_slice(&VFS_OPEN_CREATE.to_le_bytes()),
             }
             fixture.set_request(request);
-            assert_eq!(fixture.handle().0, VFS_PATH_RESPONSE_ERROR);
+            assert!(matches!(fixture.handle(), Err(PathError::Filesystem(_))));
             BACKEND.with(|state| assert!(state.borrow().requests.is_empty()));
         }
     }
@@ -363,13 +354,13 @@ fn handle_name_only_translates_an_owned_fd_and_copies_a_bounded_path() {
     f.client[req.path_offset] = b'.';
     f.set_request(req);
     let call = |f: &mut Fixture| namespace::rooted(&mut f.runtime, 0, namespace::Open::Query);
-    assert_eq!(call(&mut f).0, VFS_PATH_RESPONSE_ERROR);
+    assert!(matches!(call(&mut f), Err(PathError::Filesystem(_))));
     f.runtime.session.fds[3] = FileDescriptor { active: true, open_file: 0, flags: 0 };
     f.runtime.open_files[0] = OpenFile { active: true, kind: FdKind::Regular, vfs_handle: 23, ..OpenFile::EMPTY };
     f.client[req.path_offset] = b'/';
-    assert_eq!(call(&mut f).0, VFS_PATH_RESPONSE_ERROR);
+    assert!(matches!(call(&mut f), Err(PathError::Filesystem(_))));
     f.client[req.path_offset] = b'.';
-    assert_eq!(call(&mut f).0, OS_RESPONSE_OK);
+    call(&mut f).unwrap();
     assert_eq!(&f.client[req.output_offset..req.output_offset+9], b"/lib/file");
     BACKEND.with_borrow_mut(|b| {
         assert_eq!(b.requests.len(), 1);
@@ -377,7 +368,7 @@ fn handle_name_only_translates_an_owned_fd_and_copies_a_bounded_path() {
         assert_eq!(b.requests[0].operation, VFS_PATH_HANDLE_NAME);
         b.reply_bytes = Some(req.output_bytes + 1);
     });
-    assert_eq!(call(&mut f).0, VFS_PATH_RESPONSE_ERROR);
+    assert!(matches!(call(&mut f), Err(PathError::Filesystem(_))));
 }
 
 #[test]
@@ -387,16 +378,16 @@ fn descriptor_and_open_file_growth_preserves_aliases_and_reuses_freed_slots() {
     for i in 0..1100 {
         assert_eq!(
             fd::alloc_open_file_and_fd(runtime, FdKind::DevNull, 0, 0),
-            (OS_RESPONSE_OK, i + 3, 0)
+            Ok(i + 3)
         );
     }
     let original = runtime.session.fds[1102].open_file;
-    assert_eq!(fd::dup2(runtime, 1102, 65535), (OS_RESPONSE_OK, 65535, 0));
+    assert_eq!(fd::duplicate(runtime, 1102, Some(65535)), Ok(65535));
     assert_eq!(runtime.session.fds[65535].open_file, original);
     assert_eq!(runtime.open_files[original].ref_count, 2);
-    assert_eq!(fd::dup2(runtime, 1102, MAX_FDS).0, OS_RESPONSE_INVALID_ARGUMENT);
+    assert_eq!(fd::duplicate(runtime, 1102, Some(MAX_FDS)), Err(RequestError::Status(OS_RESPONSE_INVALID_ARGUMENT)));
     assert!(fd::close(runtime, 17).is_ok());
-    assert_eq!(fd::alloc_open_file_and_fd(runtime, FdKind::DevNull, 0, 0).1, 17);
+    assert_eq!(fd::alloc_open_file_and_fd(runtime, FdKind::DevNull, 0, 0).unwrap(), 17);
     fd::release_session_fds(runtime);
     assert!(runtime.open_files.iter().all(|file| !file.active));
 }
@@ -413,7 +404,7 @@ fn rooted_open_never_delegates_more_than_the_session_can_use() {
         let requested = PathCredentials { uid: 70_002, gid: 70_003 };
         let offset = PathCredentials::offset(0, f.client.len()).unwrap();
         unsafe { (f.client.as_mut_ptr().add(offset) as *mut PathCredentials).write_unaligned(requested); }
-        assert_eq!(f.handle().0, OS_RESPONSE_OK);
+        f.handle().unwrap();
         BACKEND.with(|b| {
             let state = b.borrow();
             assert_ne!(state.requests[0].flags & VFS_PATH_WITH_CREDENTIALS, 0);
@@ -441,11 +432,11 @@ fn loader_descriptors_are_only_returned_to_a_supervisor_with_explicit_ids() {
         let offset = PathCredentials::offset(0, f.client.len()).unwrap();
         unsafe { (f.client.as_mut_ptr().add(offset) as *mut PathCredentials).write_unaligned(ids); }
         if !allowed {
-            assert_eq!(f.handle(), (VFS_PATH_RESPONSE_ERROR, VFS_PATH_ERROR_ACCESS, 0));
+            assert_eq!(f.handle(), Err(PathError::Filesystem(VFS_PATH_ERROR_ACCESS)));
             BACKEND.with(|b| assert!(b.borrow().requests.is_empty()));
             continue;
         }
-        assert_eq!(f.handle(), (OS_RESPONSE_OK, 3, VFS_FILE_TYPE_REGULAR));
+        assert_eq!(f.handle(), Ok((3, VFS_FILE_TYPE_REGULAR)));
         assert_eq!(f.runtime.open_files[f.runtime.session.fds[3].open_file].status_flags, 0);
         BACKEND.with(|b| {
             let state = b.borrow();
@@ -484,12 +475,12 @@ fn loader_receives_the_version_and_size_from_the_open_and_closes_invalid_results
         let response = f.handle();
         if valid {
             let stat = info.unwrap();
-            assert_eq!(response, (OS_RESPONSE_OK, 3, VFS_FILE_TYPE_REGULAR));
+            assert_eq!(response, Ok((3, VFS_FILE_TYPE_REGULAR)));
             let output = unsafe { f.client.as_ptr().add(req.output_offset).cast::<PathImageStat>().read_unaligned() };
             assert_eq!(output, stat);
             assert_eq!((f.client[1024], f.client[end]), (0xcd, 0xcd));
         } else {
-            assert_eq!(response, (VFS_PATH_RESPONSE_ERROR, VFS_PATH_ERROR_IO, 0));
+            assert_eq!(response, Err(PathError::Filesystem(VFS_PATH_ERROR_IO)));
             assert_eq!(&f.client[1024..=end], &[0xcd; 2 + size_of::<PathImageStat>()]);
             assert!(!f.runtime.session.fds[3].active);
             BACKEND.with_borrow(|b| assert_eq!(b.closed, [7]));
@@ -512,7 +503,7 @@ fn malformed_stat_output_is_rejected_before_any_file_is_opened() {
         f.set_request(req);
         let bits = PathCreate { writable: operation == VFS_PATH_OPEN_WRONLY, ..Default::default() }.encode();
         f.client[req.target_offset..req.target_offset + req.target_bytes].copy_from_slice(&bits.to_le_bytes());
-        assert_eq!(f.handle(), (VFS_PATH_RESPONSE_ERROR, VFS_PATH_ERROR_INVALID, 0));
+        assert_eq!(f.handle(), Err(PathError::Filesystem(VFS_PATH_ERROR_INVALID)));
         BACKEND.with_borrow(|b| assert!(b.requests.is_empty()));
     }
 }
@@ -526,7 +517,7 @@ fn readonly_status_stays_with_the_posix_description() {
         let status = POSIX_O_APPEND | POSIX_O_SYNC | POSIX_O_NONBLOCK;
         f.client[req.target_offset..req.target_offset + req.target_bytes]
             .copy_from_slice(&(status | dir).to_le_bytes());
-        assert_eq!(f.handle().0, OS_RESPONSE_OK);
+        f.handle().unwrap();
         let fd = output_fd(&f);
         let open = f.runtime.session.fds[fd].open_file;
         assert_eq!(f.runtime.open_files[open].status_flags, status);
@@ -555,12 +546,11 @@ fn socket_creation_preflights_pin_capacity_and_returns_the_inode() {
         BACKEND.with_borrow_mut(|b| b.kind = 71_234);
         let result = f.handle();
         if full || mode > 0o777 {
-            assert_eq!(result.0, VFS_PATH_RESPONSE_ERROR);
-            assert_eq!(result.1, if full { VFS_PATH_ERROR_FD_LIMIT } else { VFS_PATH_ERROR_INVALID });
+            assert_eq!(result, Err(PathError::Filesystem(if full { VFS_PATH_ERROR_FD_LIMIT } else { VFS_PATH_ERROR_INVALID })));
             BACKEND.with_borrow(|b| assert!(b.requests.is_empty()));
             continue;
         }
-        assert_eq!(result, (OS_RESPONSE_OK, 3, 71_234));
+        assert_eq!(result, Ok((3, 71_234)));
         let file = f.runtime.open_files[f.runtime.session.fds[3].open_file];
         assert_eq!(file.vfs_handle, 7);
         assert_eq!(file.status_flags, 0);
@@ -599,12 +589,11 @@ fn verify_mutable_open(operation: Word, flags: Word) {
         f.client[req.target_offset..req.target_offset + req.target_bytes].copy_from_slice(&bits.to_le_bytes());
         let result = f.handle();
         if full || bits != options.encode() {
-            assert_eq!(result.0, VFS_PATH_RESPONSE_ERROR);
-            assert_eq!(result.1, if full { VFS_PATH_ERROR_FD_LIMIT } else { VFS_PATH_ERROR_INVALID });
+            assert_eq!(result, Err(PathError::Filesystem(if full { VFS_PATH_ERROR_FD_LIMIT } else { VFS_PATH_ERROR_INVALID })));
             BACKEND.with(|b| assert!(b.borrow().requests.is_empty()));
             continue;
         }
-        assert_eq!(result, (OS_RESPONSE_OK, 3, VFS_FILE_TYPE_REGULAR));
+        assert_eq!(result, Ok((3, VFS_FILE_TYPE_REGULAR)));
         let file = f.runtime.open_files[f.runtime.session.fds[3].open_file];
         assert_eq!(file.vfs_handle, 7);
         let status = POSIX_O_APPEND | POSIX_O_NONBLOCK | POSIX_O_SYNC;
@@ -627,7 +616,7 @@ thread_local! {
 #[test]
 fn descriptor_attributes_use_owned_handle_and_effective_session_ids() {
     let mut f = Fixture::new();
-    assert_eq!(cursor_open(&mut f).0, OS_RESPONSE_OK);
+    cursor_open(&mut f).unwrap();
     let fd = output_fd(&f);
     let delegated = PathCredentials { uid: 70001, gid: 70002 };
     let session = PathCredentials { uid: 70003, gid: 70004 };
@@ -635,11 +624,11 @@ fn descriptor_attributes_use_owned_handle_and_effective_session_ids() {
         f.runtime.session.euid = uid as Word;
         f.runtime.session.egid = gid as Word;
         assert_eq!(namespace::setattr(&mut f.runtime, fd, VFS_PATH_CHMOD, 0o777, Some(delegated)),
-            (VFS_PATH_RESPONSE_ERROR,VFS_PATH_ERROR_PERMISSION,0));
+            Err(PathError::Filesystem(VFS_PATH_ERROR_PERMISSION)));
         assert_eq!(ATTR.with(|a| a.take()), Some((7,VFS_PATH_CHMOD,0o777,expected)));
     }
-    assert_eq!(namespace::setattr(&mut f.runtime, fd, VFS_PATH_CHOWN, 0, None).1, VFS_PATH_ERROR_PERMISSION);
+    assert_eq!(namespace::setattr(&mut f.runtime, fd, VFS_PATH_CHOWN, 0, None), Err(PathError::Filesystem(VFS_PATH_ERROR_PERMISSION)));
     assert_eq!(ATTR.with(|a| a.take()), Some((7,VFS_PATH_CHOWN,0,session)));
-    assert_eq!(namespace::setattr(&mut f.runtime, Word::MAX, VFS_PATH_CHOWN, 0, None).0, OS_RESPONSE_INVALID_DESCRIPTOR);
+    assert_eq!(namespace::setattr(&mut f.runtime, Word::MAX, VFS_PATH_CHOWN, 0, None), Err(PathError::Transport(RequestError::Status(OS_RESPONSE_INVALID_DESCRIPTOR))));
     assert!(ATTR.with(|a| a.take()).is_none());
 }

@@ -1,10 +1,7 @@
 //! Resolve namespace operations using owned VFS handles for directory FDs.
-use super::{
-    alloc_open_file_and_fd, can_allocate_open_file_and_fd, constants::*,
-    map_request_error_to_status, state::*,
-};
+use super::{alloc_open_file_and_fd, can_allocate_open_file_and_fd, constants::*, state::*};
 use nanami_client::vfs::*;
-use nanami_runtime::Word;
+use nanami_runtime::{RequestError, Word};
 
 const ROOT_OFFSET: Word = 128;
 const PATH_OFFSET: Word = ROOT_OFFSET + 4096;
@@ -46,8 +43,12 @@ pub(crate) enum Open {
     Cursor,
 }
 
-pub(crate) fn rooted(runtime: &mut Runtime, descriptor: Word, mode: Open) -> (Word, Word, Word) {
-    let invalid = (VFS_PATH_RESPONSE_ERROR, VFS_PATH_ERROR_INVALID, 0);
+pub(crate) fn rooted(
+    runtime: &mut Runtime,
+    descriptor: Word,
+    mode: Open,
+) -> Result<(Word, Word), PathError> {
+    let invalid = Err(PathError::Filesystem(VFS_PATH_ERROR_INVALID));
     let session = &runtime.session;
     if descriptor
         .checked_add(core::mem::size_of::<PathRequest>())
@@ -80,7 +81,7 @@ pub(crate) fn rooted(runtime: &mut Runtime, descriptor: Word, mode: Open) -> (Wo
     if original.operation == VFS_PATH_OPEN_EXECUTABLE
         && (session.euid != 0 || credentials.is_none())
     {
-        return (VFS_PATH_RESPONSE_ERROR, VFS_PATH_ERROR_ACCESS, 0);
+        return Err(PathError::Filesystem(VFS_PATH_ERROR_ACCESS));
     }
     let cursor_open = mode == Open::Cursor;
     let granted = cursor_open || mode == Open::Grant;
@@ -90,7 +91,7 @@ pub(crate) fn rooted(runtime: &mut Runtime, descriptor: Word, mode: Open) -> (Wo
         || (file_open && granted)
     {
         // Queries must never publish raw VFS handles.
-        return (VFS_PATH_RESPONSE_ERROR, VFS_PATH_ERROR_UNSUPPORTED, 0);
+        return Err(PathError::Filesystem(VFS_PATH_ERROR_UNSUPPORTED));
     }
     if !copy_input(
         runtime,
@@ -144,7 +145,7 @@ pub(crate) fn rooted(runtime: &mut Runtime, descriptor: Word, mode: Open) -> (Wo
             return invalid;
         };
         if file.kind != FdKind::Directory && !(handle_name && file.kind == FdKind::Regular) {
-            return (VFS_PATH_RESPONSE_ERROR, VFS_PATH_ERROR_NOT_DIRECTORY, 0);
+            return Err(PathError::Filesystem(VFS_PATH_ERROR_NOT_DIRECTORY));
         }
         file.vfs_handle
     };
@@ -179,7 +180,7 @@ pub(crate) fn rooted(runtime: &mut Runtime, descriptor: Word, mode: Open) -> (Wo
         // Unavailable descriptor space must not leave a new file behind.
         // This dispatch owns both tables until the provider replies.
         if !can_allocate_open_file_and_fd(runtime) {
-            return (VFS_PATH_RESPONSE_ERROR, VFS_PATH_ERROR_FD_LIMIT, 0);
+            return Err(PathError::Filesystem(VFS_PATH_ERROR_FD_LIMIT));
         }
         if image_stat {
             // A provider that omits the output must not leave a stale
@@ -315,15 +316,15 @@ pub(crate) fn rooted(runtime: &mut Runtime, descriptor: Word, mode: Open) -> (Wo
                 };
                 if !stat.valid() {
                     let _ = vfs_close(runtime.vfs_port, handle);
-                    return (VFS_PATH_RESPONSE_ERROR, VFS_PATH_ERROR_IO, 0);
+                    return Err(PathError::Filesystem(VFS_PATH_ERROR_IO));
                 }
                 unsafe {
                     core::ptr::write_unaligned(client_output as *mut PathImageStat, stat);
                 }
             }
-            let (status, fd, _) =
-                alloc_open_file_and_fd(runtime, FdKind::Regular, handle, file_status);
-            (status, fd, detail)
+            let fd = alloc_open_file_and_fd(runtime, FdKind::Regular, handle, file_status)
+                .map_err(PathError::Transport)?;
+            Ok((fd, detail))
         }
         Ok((mut detail0, wire_type)) => {
             let cursor = cursor_open && wire_type & VFS_OPEN_CURSOR_TYPE_FLAG != 0;
@@ -373,12 +374,9 @@ pub(crate) fn rooted(runtime: &mut Runtime, descriptor: Word, mode: Open) -> (Wo
                     } else {
                         FdKind::Regular
                     };
-                    let (status, fd, _) =
-                        alloc_open_file_and_fd(runtime, kind, opened.descriptor, file_status);
-                    if status != nanami_runtime::OS_RESPONSE_OK {
-                        // The allocator closes the VFS handle on either failure.
-                        return (status, 0, 0);
-                    }
+                    // The allocator closes the VFS handle on either failure.
+                    let fd = alloc_open_file_and_fd(runtime, kind, opened.descriptor, file_status)
+                        .map_err(PathError::Transport)?;
                     let open_index = runtime.session.fds[fd].open_file;
                     runtime.open_files[open_index].vfs_cursor = cursor;
                     fd
@@ -409,14 +407,9 @@ pub(crate) fn rooted(runtime: &mut Runtime, descriptor: Word, mode: Open) -> (Wo
                     );
                 }
             }
-            (
-                nanami_runtime::OS_RESPONSE_OK,
-                detail0,
-                if granted { wire_type } else { detail1 },
-            )
+            Ok((detail0, if granted { wire_type } else { detail1 }))
         }
-        Err(PathError::Filesystem(error)) => (VFS_PATH_RESPONSE_ERROR, error, 0),
-        Err(PathError::Transport(error)) => (map_request_error_to_status(error), 0, 0),
+        Err(error) => Err(error),
     }
 }
 
@@ -426,7 +419,7 @@ pub(crate) fn setattr(
     op: Word,
     value: Word,
     credentials: Option<PathCredentials>,
-) -> (Word, Word, Word) {
+) -> Result<(), PathError> {
     let Some(file) = runtime
         .session
         .fds
@@ -435,12 +428,16 @@ pub(crate) fn setattr(
         .and_then(|fd| runtime.open_files.get(fd.open_file))
         .filter(|file| file.active)
     else {
-        return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
+        return Err(PathError::Transport(RequestError::Status(
+            nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR,
+        )));
     };
     if !matches!(file.kind, FdKind::Regular | FdKind::Directory) {
-        return (VFS_PATH_RESPONSE_ERROR, VFS_PATH_ERROR_UNSUPPORTED, 0);
+        return Err(PathError::Filesystem(VFS_PATH_ERROR_UNSUPPORTED));
     }
-    let invalid = (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+    let invalid = Err(PathError::Transport(RequestError::Status(
+        nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT,
+    )));
     if !matches!(op, VFS_PATH_CHMOD | VFS_PATH_CHOWN) {
         return invalid;
     }
@@ -452,16 +449,11 @@ pub(crate) fn setattr(
         };
         caller = PathCredentials { uid, gid };
     }
-    let result = if credentials.is_some() || caller.uid != 0 {
+    if credentials.is_some() || caller.uid != 0 {
         vfs_fsetattr_as(runtime.vfs_port, file.vfs_handle, op, value, caller)
     } else if op == VFS_PATH_CHMOD {
         vfs_fchmod(runtime.vfs_port, file.vfs_handle, value)
     } else {
         vfs_fchown(runtime.vfs_port, file.vfs_handle, value)
-    };
-    match result {
-        Ok(()) => (nanami_runtime::OS_RESPONSE_OK, 0, 0),
-        Err(PathError::Filesystem(error)) => (VFS_PATH_RESPONSE_ERROR, error, 0),
-        Err(PathError::Transport(error)) => (map_request_error_to_status(error), 0, 0),
     }
 }

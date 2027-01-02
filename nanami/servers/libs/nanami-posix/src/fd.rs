@@ -30,24 +30,26 @@ pub(crate) fn alloc_open_file_and_fd(
     kind: FdKind,
     vfs_handle: Word,
     status_flags: Word,
-) -> (Word, Word, Word) {
+) -> Result<Word, RequestError> {
     let Some(open_index) = alloc_open_file(runtime, kind, vfs_handle) else {
         if matches!(kind, FdKind::Regular | FdKind::Directory) {
             let _ = nanami_client::vfs::vfs_close(runtime.vfs_port, vfs_handle);
         }
-        return (nanami_runtime::OS_RESPONSE_FATAL, 0, 0);
+        return Err(RequestError::Status(nanami_runtime::OS_RESPONSE_FATAL));
     };
     runtime.open_files[open_index].status_flags =
         status_flags & (POSIX_O_APPEND | POSIX_O_NONBLOCK | POSIX_O_SYNC | POSIX_O_WRITABLE);
-    match alloc_fd(&mut runtime.session, open_index) {
-        (nanami_runtime::OS_RESPONSE_OK, fd, detail) => {
-            (nanami_runtime::OS_RESPONSE_OK, fd, detail)
-        }
-        _ => {
-            release_open_file(runtime, open_index);
-            (nanami_runtime::OS_RESPONSE_FATAL, 0, 0)
-        }
-    }
+    let Some(fd) = lowest_free_fd(&mut runtime.session, 3) else {
+        release_open_file(runtime, open_index);
+        return Err(RequestError::Status(nanami_runtime::OS_RESPONSE_FATAL));
+    };
+    runtime.session.first_free = fd + 1;
+    runtime.session.fds[fd] = FileDescriptor {
+        active: true,
+        open_file: open_index,
+        flags: 0,
+    };
+    Ok(fd)
 }
 
 pub(crate) fn release_session_fds(runtime: &mut Runtime) {
@@ -62,15 +64,30 @@ pub(crate) fn release_session_fds(runtime: &mut Runtime) {
 }
 
 pub(crate) fn description(runtime: &Runtime, fd: Word) -> Result<Word, RequestError> {
-    runtime.session.fds.get(fd).filter(|entry| entry.active)
+    runtime
+        .session
+        .fds
+        .get(fd)
+        .filter(|entry| entry.active)
         .map(|entry| entry.open_file)
-        .ok_or(RequestError::Status(nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR))
+        .filter(|&index| {
+            runtime
+                .open_files
+                .get(index)
+                .is_some_and(|file| file.active)
+        })
+        .ok_or(RequestError::Status(
+            nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR,
+        ))
 }
 
 pub(crate) fn private_file(runtime: &Runtime, fd: Word) -> Option<(Word, Option<Word>)> {
     let file = runtime.open_files.get(description(runtime, fd).ok()?)?;
-    if !file.active || file.kind != FdKind::Regular || file.ref_count != 1
-        || file.pins != 0 || file.cursor_busy
+    if !file.active
+        || file.kind != FdKind::Regular
+        || file.ref_count != 1
+        || file.pins != 0
+        || file.cursor_busy
     {
         return None;
     }
@@ -89,61 +106,39 @@ pub(crate) fn close(runtime: &mut Runtime, fd: Word) -> Result<Option<Word>, Req
     Ok(last.then_some(open_index))
 }
 
-pub(crate) fn dup(runtime: &mut Runtime, old_fd: Word) -> (Word, Word, Word) {
-    duplicate_fd(runtime, old_fd, None)
+pub(crate) fn descriptor_flags(runtime: &Runtime, fd: Word) -> Result<Word, RequestError> {
+    description(runtime, fd)?;
+    Ok(Word::from(runtime.session.fds[fd].flags))
 }
 
-pub(crate) fn dup2(runtime: &mut Runtime, old_fd: Word, new_fd: Word) -> (Word, Word, Word) {
-    duplicate_fd(runtime, old_fd, Some(new_fd))
-}
-
-pub(crate) fn fcntl(
+pub(crate) fn set_descriptor_flags(
     runtime: &mut Runtime,
     fd: Word,
-    command: Word,
-    value: Word,
-) -> (Word, Word, Word) {
-    if !runtime
-        .session
-        .fds
-        .get(fd)
-        .is_some_and(|entry| entry.active)
-    {
-        return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
+    flags: Word,
+) -> Result<(), RequestError> {
+    description(runtime, fd)?;
+    if flags & !POSIX_FD_CLOEXEC != 0 {
+        return Err(RequestError::Status(
+            nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT,
+        ));
     }
-    match command {
-        POSIX_F_GETFD => (
-            nanami_runtime::OS_RESPONSE_OK,
-            Word::from(runtime.session.fds[fd].flags),
-            0,
-        ),
-        POSIX_F_SETFD => {
-            if (value & !POSIX_FD_CLOEXEC) != 0 {
-                return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
-            }
-            runtime.session.fds[fd].flags = (value & POSIX_FD_CLOEXEC) as u8;
-            (nanami_runtime::OS_RESPONSE_OK, 0, 0)
-        }
-        POSIX_F_GETFL | POSIX_F_SETFL => {
-            let open_index = runtime.session.fds[fd].open_file;
-            if open_index >= runtime.open_files.len() || !runtime.open_files[open_index].active {
-                return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
-            }
-            if command == POSIX_F_SETFL {
-                runtime.open_files[open_index].status_flags = (runtime.open_files[open_index]
-                    .status_flags
-                    & (POSIX_O_SYNC | POSIX_O_WRITABLE))
-                    | (value & (POSIX_O_APPEND | POSIX_O_NONBLOCK));
-                (nanami_runtime::OS_RESPONSE_OK, 0, 0)
-            } else {
-                (
-                    nanami_runtime::OS_RESPONSE_OK,
-                    runtime.open_files[open_index].status_flags,
-                    0,
-                )
-            }
-        }
-        _ => (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0),
+    runtime.session.fds[fd].flags = flags as u8;
+    Ok(())
+}
+
+pub(crate) fn status_flags(
+    runtime: &mut Runtime,
+    fd: Word,
+    set: Option<Word>,
+) -> Result<Word, RequestError> {
+    let index = description(runtime, fd)?;
+    let file = &mut runtime.open_files[index];
+    if let Some(flags) = set {
+        file.status_flags = (file.status_flags & (POSIX_O_SYNC | POSIX_O_WRITABLE))
+            | (flags & (POSIX_O_APPEND | POSIX_O_NONBLOCK));
+        Ok(0)
+    } else {
+        Ok(file.status_flags)
     }
 }
 
@@ -165,19 +160,6 @@ fn alloc_open_file(runtime: &mut Runtime, kind: FdKind, vfs_handle: Word) -> Opt
     Some(i)
 }
 
-fn alloc_fd(session: &mut Session, open_file: usize) -> (Word, Word, Word) {
-    let Some(fd) = lowest_free_fd(session, 3) else {
-        return (nanami_runtime::OS_RESPONSE_FATAL, 0, 0);
-    };
-    session.first_free = fd + 1;
-    session.fds[fd] = FileDescriptor {
-        active: true,
-        open_file,
-        flags: 0,
-    };
-    (nanami_runtime::OS_RESPONSE_OK, fd as Word, 0)
-}
-
 fn lowest_free_fd(session: &mut Session, first: usize) -> Option<usize> {
     // Normal opens reserve standard descriptors. Dup must still return the
     // lowest vacant number, including holes in a native child's table.
@@ -193,38 +175,32 @@ fn lowest_free_fd(session: &mut Session, first: usize) -> Option<usize> {
     session.ensure_fds(fd + 1).then_some(fd)
 }
 
-fn duplicate_fd(runtime: &mut Runtime, old_fd: usize, new_fd: Option<usize>) -> (Word, Word, Word) {
-    if !runtime
-        .session
-        .fds
-        .get(old_fd)
-        .is_some_and(|entry| entry.active)
-    {
-        return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
-    }
-    let open_index = runtime.session.fds[old_fd].open_file;
-    if open_index >= runtime.open_files.len() || !runtime.open_files[open_index].active {
-        return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
-    }
-
+pub(crate) fn duplicate(
+    runtime: &mut Runtime,
+    old_fd: Word,
+    new_fd: Option<Word>,
+) -> Result<Word, RequestError> {
+    let open_index = description(runtime, old_fd)?;
     let target_fd = match new_fd {
         Some(fd) => {
             if fd >= MAX_FDS {
-                return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+                return Err(RequestError::Status(
+                    nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT,
+                ));
             }
             if !runtime.session.ensure_fds(fd + 1) {
-                return (nanami_runtime::OS_RESPONSE_FATAL, 0, 0);
+                return Err(RequestError::Status(nanami_runtime::OS_RESPONSE_FATAL));
             }
             fd
         }
         None => match lowest_free_fd(&mut runtime.session, 0) {
             Some(fd) => fd,
-            None => return (nanami_runtime::OS_RESPONSE_FATAL, 0, 0),
+            None => return Err(RequestError::Status(nanami_runtime::OS_RESPONSE_FATAL)),
         },
     };
 
     if target_fd == old_fd {
-        return (nanami_runtime::OS_RESPONSE_OK, target_fd as Word, 0);
+        return Ok(target_fd);
     }
     if runtime.session.fds[target_fd].active {
         let old_target_open = runtime.session.fds[target_fd].open_file;
@@ -242,7 +218,7 @@ fn duplicate_fd(runtime: &mut Runtime, old_fd: usize, new_fd: Option<usize>) -> 
         open_file: open_index,
         flags: 0,
     };
-    (nanami_runtime::OS_RESPONSE_OK, target_fd as Word, 0)
+    Ok(target_fd)
 }
 
 pub(super) fn release_pin(runtime: &mut Runtime, index: usize) {

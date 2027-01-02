@@ -677,7 +677,8 @@ the same disk. Require status zero and the corresponding `-PASS` line.
 - `utd-queries` checks getpgid, getsid, sched_yield, cross-task lookups
   and delivery of a blocked signal after unmasking.
 - `utd-settings` changes task names, scheduling, limits and signal masks
-  between runs of read-only calls. It includes changes made by another task.
+  between runs of read-only calls. It includes changes made by another task,
+  signal action replacement, an enabled alternate stack and a running timer.
 - `utd-clock` calls the kernel ABI directly. It checks monotonic progress,
   realtime, clock resolution, CPU clocks and invalid arguments.
 - `utd-file` checks descriptor flags, status flags and zero-displacement

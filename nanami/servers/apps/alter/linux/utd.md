@@ -293,7 +293,8 @@ The AArch64 table includes placeholders for calls absent from its ABI.
 | Local | `getresuid` `getresgid` `uname` `sched_getparam` `sched_getaffinity` | Check every destination in the admitted writable page before any store. IDs and the effective CPU mask must be cached. Scheduling queries are for self only. Affinity writes one word. |
 | Controller | `capget` | Results need checked guest writes. Retain mapping, permission and COW checks even for fixed output. |
 | Local | `time` `clock_gettime` `clock_getres` `gettimeofday` | Use only the vDSO's calibrated TSC and the current realtime anchor. Report resolution for a continuous clock. CPU-time samples still require the controller. |
-| Controller | `getitimer` `timer_gettime` `timer_getoverrun` `timerfd_gettime` | Retain the existing vDSO and authoritative timer state. Syscall output may fault. |
+| Local | `rt_sigaction` `sigaltstack` `getitimer` | Query one unshared signal disposition, a disabled alternate stack or a stopped, zero-interval private ITIMER_REAL. Updates and live timers need the controller. |
+| Controller | `timer_gettime` `timer_getoverrun` `timerfd_gettime` | Retain the existing vDSO and authoritative timer state. Syscall output may fault. |
 | Controller | `getrandom` | Advance the random stream only once and account for partial copyout. |
 | Local | `readv` `writev` | Only EOF and discard devices with 1–16 aligned iovecs wholly inside the admitted page. All other transfers and invalid input return to the controller. |
 | Controller | `pread64` `pwrite64` `sendfile` `getdents64` | Keep I/O submission, partial transfers, shared file positions and append ordering together. |
@@ -317,5 +318,5 @@ The AArch64 table includes placeholders for calls absent from its ABI.
 | Controller | `sched_setaffinity` | Check the target session and detach any active receiver. Alpha intersects the requested set with the allowed CPUs and moves the stopped task when necessary. |
 | Controller | `sched_setattr` | Validate the versioned record and apply policy changes after revocation. |
 | Controller | `sched_setparam` `sched_setscheduler` `setpriority` `rseq` `set_tid_address` `set_robust_list` | Scheduling, wait queues, task-lifetime pointers and unsupported operations retain controller semantics. |
-| Controller | `kill` `tkill` `tgkill` `pidfd_send_signal` `rt_sigaction` `rt_sigpending` `rt_sigqueueinfo` `rt_tgsigqueueinfo` `rt_sigreturn` `rt_sigsuspend` `rt_sigtimedwait` `sigaltstack` `signalfd` `signalfd4` `pause` | Signal selection, masks, restart and saved frames depend on live task state. |
+| Controller | `kill` `tkill` `tgkill` `pidfd_send_signal` `rt_sigpending` `rt_sigqueueinfo` `rt_tgsigqueueinfo` `rt_sigreturn` `rt_sigsuspend` `rt_sigtimedwait` `signalfd` `signalfd4` `pause` | Signal selection, masks, restart and saved frames depend on live task state. |
 | Controller | `alarm` `setitimer` `timer_create` `timer_delete` `timer_settime` `timerfd_create` `timerfd_settime` `nanosleep` `clock_nanosleep` | Arm, cancel and wake through the common timer and park protocol. |

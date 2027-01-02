@@ -139,8 +139,7 @@ pub enum Call {
     EmptyEpoll(Word),
     TryReceive { fd: Word, page: Word },
     Read(Word),
-    Stat(Word),
-    Cwd,
+    Stored(Word),
     Uname,
     ResIds(Word),
     Groups(Word),
@@ -203,6 +202,10 @@ impl Call {
             SYS_GETCPU if a | b == 0 => Some(Self::Constant(0)),
             SYS_GETCPU => Some(Self::Record(Record::Cpu)),
             SYS_GET_ROBUST_LIST if own => Some(Self::Record(Record::Robust)),
+            SYS_RT_SIGACTION if (1..=64).contains(&a) && b == 0 && d == WORD => Some(if c == 0 {
+                Self::Constant(0)
+            } else { Self::Stored(number) }),
+            SYS_SIGALTSTACK | SYS_GETITIMER if a == 0 && b != 0 => Some(Self::Stored(number)),
             SYS_RT_SIGPROCMASK if b == 0 && d == WORD => Some(if c == 0 {
                 Self::Constant(0)
             } else { Self::Record(Record::Mask) }),
@@ -230,11 +233,11 @@ impl Call {
             SYS_FCNTL if a < FD_COUNT && b == GETFD => Some(Self::DescriptorFlags(a)),
             SYS_FCNTL if b == GETFL => Some(Self::FileStatus(a)),
             SYS_LSEEK if b == 0 && c == SEEK_CUR => Some(Self::FilePosition(a)),
-            SYS_GETCWD if b != 0 => Some(Self::Cwd),
+            SYS_GETCWD if b != 0 => Some(Self::Stored(number)),
             SYS_UNAME => Some(Self::Uname),
             SYS_GETRESUID => Some(Self::ResIds(SYS_GETUID)),
             SYS_GETRESGID => Some(Self::ResIds(SYS_GETGID)),
-            SYS_FSTAT if a < FD_COUNT => Some(Self::Stat(a)),
+            SYS_FSTAT if a < FD_COUNT => Some(Self::Stored(number)),
             SYS_READV | SYS_WRITEV if a < FD_COUNT && (1..=IOV_MAX).contains(&c) => {
                 let page = word_page(b, c * IOV_BYTES)?;
                 Some(if number == SYS_READV {
@@ -259,7 +262,7 @@ impl Call {
     #[inline]
     pub fn resolve(self, view: &impl View) -> Option<Word> {
         match self {
-            Self::ReadVector { .. } | Self::DiscardVector { .. } | Self::Stat(_) | Self::Cwd
+            Self::ReadVector { .. } | Self::DiscardVector { .. } | Self::Stored(_)
             | Self::Uname | Self::ResIds(_) | Self::Priority | Self::Affinity => None,
             Self::Groups(size) => {
                 let count = view.groups().len();
@@ -300,8 +303,8 @@ impl Call {
             Self::Affinity => result == WORD && view.cpu_mask() != 0,
             Self::ResIds(number) => result == 0 && view.res_ids(number).is_some(),
             Self::Groups(size) => result == view.groups().len() && (size == 0 || size >= result),
-            Self::Cwd => (1..=RECORD_BYTES).contains(&result),
-            Self::Stat(fd) => result == 0 && view.descriptor(fd).is_some(),
+            Self::Stored(SYS_GETCWD) => (1..=RECORD_BYTES).contains(&result),
+            Self::Stored(_) => result == 0,
             Self::Read(fd) if result != 0 =>
                 view.descriptor(fd).is_some_and(|d| d.0 & Descriptor::ZERO != 0),
             Self::ReadVector { fd, .. } =>
@@ -317,21 +320,26 @@ impl Call {
             Self::Clock(query) => query.writes(),
             Self::Groups(size) => size != 0 && result != 0,
             Self::Read(_) => result != 0,
-            Self::Poll | Self::Stat(_) | Self::Cwd | Self::Uname | Self::ResIds(_) | Self::Priority | Self::Affinity | Self::Record(_) => true,
+            Self::Poll | Self::Stored(_)
+            | Self::Uname | Self::ResIds(_) | Self::Priority | Self::Affinity | Self::Record(_) => true,
             _ => false,
         }
     }
 
     // Installation and every subsequent fault use the same proof. Check
     // every output (including aliases) before the first observable store.
-    fn output_page(self, [a, b, c]: [Word; 3], result: Word) -> Option<Word> {
+    fn output_page(self, state: &Snapshot, [a, b, c]: [Word; 3], result: Word) -> Option<Word> {
         match self {
             Self::Groups(size) if size >= result && result <= 16 => byte_page(b, result * 4),
             Self::Clock(query) => query.page([a, b, c]),
             Self::Record(record) => record.page([a, b, c]),
             Self::Poll => byte_page(a, 8),
-            Self::Stat(_) => byte_page(b, RECORD_BYTES),
-            Self::Cwd if b >= result => byte_page(a, result),
+            Self::Stored(nr) if nr == state.record_number => {
+                if nr == SYS_GETCWD {
+                    if b < state.record_bytes { return None; }
+                } else if a != state.record_key { return None; }
+                byte_page(record_address(nr, [a, b, c]), state.record_bytes)
+            }
             // A page-sized zero read can start at any byte. The controller
             // checks both pages when this crosses a boundary.
             Self::Read(_) if b >= PAGE && (1..=PAGE).contains(&result)
@@ -353,6 +361,14 @@ impl Call {
             Self::FutexCompare(page) | Self::ReadVector { page, .. } | Self::DiscardVector { page, .. } => Some(page),
             _ => None,
         }
+    }
+}
+
+fn record_address(number: Word, [a, b, c]: [Word; 3]) -> Word {
+    match number {
+        SYS_RT_SIGACTION => c,
+        SYS_GETCWD => a,
+        _ => b,
     }
 }
 
@@ -381,13 +397,14 @@ pub struct Snapshot {
     poll_mask: Word,
     empty_epoll: Word,
     empty_socket: Word,
-    stat_fd: Word,
-    cwd_bytes: Word,
-    // A single selected result: either a fixed stat or a NUL-terminated cwd.
+    // Select one immutable result by syscall and FD or signal number.
+    record_number: Word,
+    record_key: Word,
+    record_bytes: Word,
     record: [u8; RECORD_BYTES],
     files: [u8; FD_BYTES],
 }
-const _: () = assert!(core::mem::size_of::<Snapshot>() == (23 + IDENTITIES.len() + STAT_WORDS) * WORD + core::mem::size_of::<Settings>() + 6 * WORD + FD_BYTES + 16 * 4);
+const _: () = assert!(core::mem::size_of::<Snapshot>() == (24 + IDENTITIES.len() + STAT_WORDS) * WORD + core::mem::size_of::<Settings>() + 6 * WORD + FD_BYTES + 16 * 4);
 
 // Parent and group changes revoke affected receivers before publication.
 pub const IDENTITIES: [Word; 6] = [
@@ -469,8 +486,9 @@ impl Snapshot {
             poll_mask: 0,
             empty_epoll: UNKNOWN,
             empty_socket: UNKNOWN,
-            stat_fd: UNKNOWN,
-            cwd_bytes: 0,
+            record_number: UNKNOWN,
+            record_key: 0,
+            record_bytes: 0,
             record: [0; RECORD_BYTES],
             files: core::array::from_fn(|index| {
                 let encode = |fd| view.descriptor(fd).map_or(Descriptor::CLOSED, |d| d.0);
@@ -486,7 +504,7 @@ impl Snapshot {
     }
 
     pub fn authorize_call(&mut self, call: Call, args: [Word; 3], result: Word) -> Option<Word> {
-        let page = call.output_page(args, result)?;
+        let page = call.output_page(self, args, result)?;
         self.input_page = 0;
         self.output_page = page;
         self.output_pages = if matches!(call, Call::Read(_)) && args[1] % PAGE + result > PAGE {
@@ -520,18 +538,29 @@ impl Snapshot {
     }
 
     pub fn set_stat(&mut self, fd: Word, encode: impl FnOnce(&mut [u8; RECORD_BYTES])) {
-        self.cwd_bytes = 0;
         encode(&mut self.record);
-        self.stat_fd = fd;
+        self.record_number = SYS_FSTAT;
+        self.record_key = fd;
+        self.record_bytes = RECORD_BYTES;
     }
 
     pub fn set_cwd(&mut self, path: &[u8]) -> bool {
         if path.len() >= RECORD_BYTES { return false; }
-        self.stat_fd = UNKNOWN;
         self.record[..path.len()].copy_from_slice(path);
         self.record[path.len()] = 0;
-        self.cwd_bytes = path.len() + 1;
+        self.record_number = SYS_GETCWD;
+        self.record_key = 0;
+        self.record_bytes = path.len() + 1;
         true
+    }
+
+    pub fn set_signal(&mut self, nr: Word, subject: Word, words: [Word; 4]) {
+        for (dst, value) in self.record.chunks_exact_mut(WORD).zip(words) {
+            dst.copy_from_slice(&value.to_ne_bytes());
+        }
+        self.record_number = nr;
+        self.record_key = subject;
+        self.record_bytes = if nr == SYS_SIGALTSTACK { 3 * WORD } else { 4 * WORD };
     }
 
     pub fn output_page_count(&self) -> Word { self.output_pages }
@@ -580,13 +609,8 @@ impl Snapshot {
             if query.writes() && query.page(args)? != self.output_page { return None; }
             return query.execute(&self.clock, args, &mut memory);
         }
-        // getgroups and getcwd have only two arguments. Use the captured
-        // output length, never the spare register.
-        let count = match call {
-            Call::Groups(_) => self.group_count,
-            Call::Cwd => self.cwd_bytes,
-            _ => args[2],
-        };
+        // The third argument of getgroups is unused and may contain anything.
+        let count = if matches!(call, Call::Groups(_)) { self.group_count } else { args[2] };
         if self.output_page != 0 && call.writes_memory(count) {
             return self.copyout(call, args, count, &mut memory);
         }
@@ -606,7 +630,7 @@ impl Snapshot {
     // next syscall may supply a different FD, address and length.
     #[inline(never)]
     fn copyout(&self, call: Call, args: [Word; 3], count: Word, memory: &mut impl UserMemory) -> Option<Word> {
-        if call.output_page(args, count)? != self.output_page { return None; }
+        if call.output_page(self, args, count)? != self.output_page { return None; }
         match call {
             Call::Poll => {
                 // Re-read fd and events on every invocation. revents is the
@@ -620,12 +644,9 @@ impl Snapshot {
                 return Some(Word::from(returned != 0));
             }
             Call::Record(record) => return record.write(&self.settings, args, memory),
-            Call::Stat(fd) if fd == self.stat_fd && self.descriptor(fd).is_some() => {
-                memory.store_bytes(args[1], &self.record);
-            }
-            Call::Cwd => {
-                memory.store_bytes(args[0], self.record.get(..count)?);
-                return Some(count);
+            Call::Stored(nr) => {
+                memory.store_bytes(record_address(nr, args), self.record.get(..self.record_bytes)?);
+                return Some(if nr == SYS_GETCWD { self.record_bytes } else { 0 });
             }
             Call::Read(fd) => {
                 let flags = self.descriptor(fd)?.0;

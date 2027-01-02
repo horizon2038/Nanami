@@ -270,7 +270,7 @@ fn local_output_checks_the_current_span_before_storing_any_words() {
     state.set_stat(5, |bytes| *bytes = core::array::from_fn(|i| i as u8));
     state.authorize_input(page);
     assert_eq!(state.execute(SYS_FSTAT, [5, addr, 0], Output(&mut writes)), None);
-    assert_eq!(state.authorize_call(local::Call::Stat(5), [5, addr, 0], 0), Some(page));
+    assert_eq!(state.authorize_call(local::Call::Stored(SYS_FSTAT), [5, addr, 0], 0), Some(page));
     assert_eq!(state.required_pages(), Some((page, true, 1)));
     for (nr, args) in [
         (SYS_FSTAT, [6, addr, 0]), (SYS_FSTAT, [5, addr + 8, 0]),
@@ -317,6 +317,40 @@ impl local::UserMemory for &mut Output {
 }
 
 #[test]
+fn stored_signal_queries_check_target_update_pointer_and_output_range() {
+    let mut state = local::Snapshot::capture(&Guest::default());
+    let mut out = Output([0xa5; local::PAGE]);
+    let p = PAGE + local::PAGE - 32;
+    let query = [10, 0, p, 8, 0];
+    let words: [Word; 4] = [1, 2, 3, 4];
+    state.set_signal(SYS_RT_SIGACTION, 10, words);
+    let call = local::Call::decode_for(42, SYS_RT_SIGACTION, query).unwrap();
+    assert_eq!(state.authorize_call(call, [10, 0, p], 0), Some(PAGE));
+    for args in [[9, 0, p, 8, 0], [10, p, p, 8, 0], [10, 0, p, 7, 0],
+                 [10, 0, p + 1, 8, 0], [10, 0, PAGE - 8, 8, 0]] {
+        assert_eq!(state.dispatch(SYS_RT_SIGACTION, args, &mut out), None);
+    }
+    for nr in [SYS_GETITIMER, SYS_SIGALTSTACK] {
+        assert_eq!(state.execute(nr, [0, p, 0], &mut out), None);
+    }
+    assert_eq!(state.execute(SYS_GETCWD, [p, 128, 0], &mut out), None);
+    assert!(out.0.iter().all(|&b| b == 0xa5));
+    assert_eq!(state.dispatch(SYS_RT_SIGACTION, query, &mut out), Some(0));
+    assert_eq!(&out.0[p-PAGE..], words.map(Word::to_ne_bytes).as_flattened());
+    state.set_signal(SYS_SIGALTSTACK, 0, words);
+    out.0.fill(0xa5);
+    assert_eq!(state.execute(SYS_SIGALTSTACK, [p, p, 0], &mut out), None);
+    assert_eq!(state.dispatch(SYS_RT_SIGACTION, query, &mut out), None);
+    assert_eq!(state.execute(SYS_SIGALTSTACK, [0, p + 8, 0], &mut out), Some(0));
+    assert_eq!(&out.0[p-PAGE..p-PAGE+8], &[0xa5; 8]);
+    assert_eq!(&out.0[p-PAGE+8..], &words.map(Word::to_ne_bytes).as_flattened()[..24]);
+    state.set_signal(SYS_GETITIMER, 0, [0; 4]);
+    assert_eq!(state.execute(SYS_GETITIMER, [1, p, 0], &mut out), None);
+    assert_eq!(state.execute(SYS_GETITIMER, [0, p, 0], &mut out), Some(0));
+    assert_eq!(&out.0[p-PAGE..], &[0; 32]);
+}
+
+#[test]
 fn local_cwd_checks_current_capacity_and_never_confuses_a_stat_record_with_a_path() {
     let mut state = local::Snapshot::capture(&Guest::default());
     let mut out = Output([0xa5; local::PAGE]);
@@ -324,8 +358,8 @@ fn local_cwd_checks_current_capacity_and_never_confuses_a_stat_record_with_a_pat
     assert!(!state.set_cwd(&[b'/'; 144]));
     assert!(state.set_cwd(b"/tmp"));
     assert_eq!(state.execute(SYS_GETCWD, [p, 5, 0], &mut out), None);
-    assert_eq!(state.authorize_call(local::Call::Cwd, [p, 4, 0], 5), None);
-    assert_eq!(state.authorize_call(local::Call::Cwd, [p, 5, 0], 5), Some(PAGE));
+    assert_eq!(state.authorize_call(local::Call::Stored(SYS_GETCWD), [p, 4, 0], 5), None);
+    assert_eq!(state.authorize_call(local::Call::Stored(SYS_GETCWD), [p, 5, 0], 5), Some(PAGE));
     for args in [[p, 4, 5], [p, 0, 5], [p + 1, 5, 0], [0, 5, 0], [PAGE - 1, 5, 0]] {
         assert_eq!(state.execute(SYS_GETCWD, args, &mut out), None);
     }

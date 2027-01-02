@@ -12,6 +12,7 @@
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -87,8 +88,66 @@ static int remote_changes(void) {
     return 0;
 }
 
+static int signal_queries(void) {
+    static _Alignas(4096) struct {
+        unsigned long action[4];
+        struct itimerval timer;
+        stack_t stack;
+    } record;
+    static unsigned char alt[65536];
+    unsigned long ignore[4] = {(unsigned long)SIG_IGN, SA_RESTART, 0, 1ul << (SIGTERM - 1)};
+    unsigned long original[4], other[4];
+    CHECK(!syscall(SYS_rt_sigaction, SIGUSR2, NULL, other, 8));
+    CHECK(!syscall(SYS_rt_sigaction, SIGUSR1, ignore, original, 8));
+    stack_t stack = {.ss_sp = alt, .ss_size = sizeof alt};
+    struct itimerval armed = {.it_value.tv_sec = 30};
+    struct itimerval off = {0};
+    CHECK(!setitimer(ITIMER_REAL, &off, NULL));
+    for (int r = 0; r < 5; ++r) {
+        int64_t start = now();
+        for (int i = 0; i < 1024; ++i) {
+            memset(record.action, 0xa5, sizeof record.action);
+            CHECK(!syscall(SYS_rt_sigaction, SIGUSR1, NULL, record.action, 8));
+            CHECK(!memcmp(record.action, ignore, sizeof ignore));
+        }
+        for (int i = 0; i < 1024; ++i) {
+            memset(&record.stack, 0xa5, sizeof record.stack);
+            CHECK(!syscall(SYS_sigaltstack, NULL, &record.stack));
+            CHECK(record.stack.ss_flags == SS_DISABLE && !record.stack.ss_sp && !record.stack.ss_size);
+        }
+        for (int i = 0; i < 1024; ++i) {
+            memset(&record.timer, 0xa5, sizeof record.timer);
+            CHECK(!syscall(SYS_getitimer, ITIMER_REAL, &record.timer));
+            CHECK(!memcmp(&record.timer, &off, sizeof off));
+        }
+        printf("UTD-SIGNAL trial=%d calls=3072 ns=%lld\n", r, (long long)(now() - start));
+    }
+    CHECK(!syscall(SYS_rt_sigaction, SIGUSR2, NULL, record.action, 8));
+    CHECK(!memcmp(record.action, other, sizeof other));
+    CHECK(syscall(SYS_rt_sigaction, SIGUSR1, NULL, record.action, 7) < 0 && errno == EINVAL);
+    CHECK(!syscall(SYS_rt_sigaction, SIGUSR1, original, record.action, 8));
+    CHECK(!memcmp(record.action, ignore, sizeof ignore));
+    CHECK(!syscall(SYS_rt_sigaction, SIGUSR1, NULL, record.action, 8));
+    CHECK(!memcmp(record.action, original, sizeof original));
+    CHECK(!sigaltstack(&stack, NULL));
+    for (int i = 0; i < 64; ++i) {
+        CHECK(!sigaltstack(NULL, &record.stack));
+        CHECK(record.stack.ss_sp == alt && record.stack.ss_size == sizeof alt && !record.stack.ss_flags);
+    }
+    stack.ss_flags = SS_DISABLE;
+    CHECK(!sigaltstack(&stack, NULL));
+    CHECK(!setitimer(ITIMER_REAL, &armed, NULL));
+    for (int i = 0; i < 64; ++i) {
+        CHECK(!getitimer(ITIMER_REAL, &record.timer));
+        CHECK(record.timer.it_value.tv_sec > 0);
+    }
+    CHECK(!setitimer(ITIMER_REAL, &off, NULL));
+    return 0;
+}
+
 int main(void) {
     CHECK(!remote_changes());
+    CHECK(!signal_queries());
     struct records *p = mmap(NULL, 8192, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
     CHECK(p != MAP_FAILED);
     long pid = getpid();

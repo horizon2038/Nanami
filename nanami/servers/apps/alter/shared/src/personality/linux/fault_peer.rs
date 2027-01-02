@@ -133,6 +133,39 @@ mod native {
         }
     }
 
+    fn signal_record(
+        task: &crate::state::ManagedProcess, number: Word, subject: Word,
+    ) -> Option<[Word; 4]> {
+        use alloc::rc::Rc;
+        use crate::common::signals::AltStack;
+        let signals = task.signals();
+        match number {
+            SYS_RT_SIGACTION => {
+                let action = match signals {
+                    Some(s) if Rc::strong_count(&s.actions) == 1 => s.action(subject),
+                    Some(_) => return None,
+                    None => Default::default(),
+                };
+                Some([action.handler, action.flags, action.restorer, action.mask as Word])
+            }
+            SYS_SIGALTSTACK => {
+                // With a live stack SS_ONSTACK depends on the interrupted SP.
+                let stack = signals.map_or(AltStack::DISABLED, |s| s.altstack);
+                (stack == AltStack::DISABLED).then_some([stack.sp, stack.flags, stack.size, 0])
+            }
+            SYS_GETITIMER => {
+                if let Some(s) = signals {
+                    let timer = s.timer.get();
+                    if Rc::strong_count(&s.timer) != 1 || timer.deadline.is_some() || timer.interval != 0 {
+                        return None;
+                    }
+                }
+                Some([0; 4])
+            }
+            _ => None,
+        }
+    }
+
     #[inline]
     pub fn observe(
         runtime: &mut Runtime,
@@ -274,7 +307,14 @@ mod native {
             state.set_empty_epoll(fd);
         }
         if call.writes_memory(result as Word) {
-            if let local::Call::Cwd = call {
+            if let local::Call::Stored(nr @ (SYS_RT_SIGACTION | SYS_SIGALTSTACK | SYS_GETITIMER)) = call {
+                let Some(words) = signal_record(task, nr, args[0]) else {
+                    runtime.fault_routes[slot].set(Route::Cooling(64));
+                    return Ok(());
+                };
+                state.set_signal(nr, args[0], words);
+            }
+            if let local::Call::Stored(SYS_GETCWD) = call {
                 // CLONE_FS is independent of the address space. A sibling
                 // can chdir while this VM has only one user.
                 if runtime.managed.iter().any(|other| other.pid != 0 && other.pid != pid
@@ -286,7 +326,8 @@ mod native {
                     return Ok(());
                 }
             }
-            if let local::Call::Stat(fd) = call {
+            if let local::Call::Stored(SYS_FSTAT) = call {
+                let fd = args[0];
                 let Some(stat) = files.get(fd).copied().and_then(metadata::fixed_descriptor_stat) else {
                     runtime.fault_routes[slot].set(Route::Central);
                     return Ok(());

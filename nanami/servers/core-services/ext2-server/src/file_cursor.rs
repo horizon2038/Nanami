@@ -73,7 +73,7 @@ fn read_into(mut request: ServiceRequest, runtime: &mut Ext2Runtime, handle: usi
     }
     if stream {
         if bytes != 0 { file.stream_end = next as u32; }
-        (status, bytes, 0)
+        (status, bytes, detail)
     } else {
         file.cursor = Some(next);
         (status, bytes, next)

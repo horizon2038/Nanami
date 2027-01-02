@@ -313,3 +313,33 @@ fn lent_cursor_tracks_one_position_and_revocation_rejects_stale_tokens() {
     assert_eq!(read_grants::reclaim(reclaim(token), &mut r).0, OS_RESPONSE_INVALID_DESCRIPTOR);
     assert!(read_grants::resolve(&r, 16, next).is_some());
 }
+
+#[test]
+fn tracked_reads_offer_a_revision_only_for_stable_owner_data() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Acquire};
+    let revision = AtomicUsize::new(0);
+    let (mut r, _control, direct, _) = fixture();
+    r.handles[0].cursor = None;
+    unsafe { r.file_versions.replace_reader(0, 10, revision.as_ptr() as usize); }
+    let out = (1 << vfs::VFS_DELEGATE_ID_SHIFT) | 4;
+    let stream = ServiceRequest { code: vfs::VFS_REQUEST_READ_STREAM, ..owner(4, out) };
+    let read = ServiceRequest { code: vfs::VFS_REQUEST_READ_DELEGATED, ..stream };
+    let (status, n, ticket) = file_cursor::read_owned(stream, &mut r);
+    assert_eq!((status, n), (OS_RESPONSE_OK, 4));
+    assert_eq!(&direct[4..8], &[0, 1, 2, 3]);
+    assert_ne!(ticket, 0);
+    assert_eq!(revision.load(Acquire), ticket);
+    assert_eq!(file_io::handle_read_delegated(read, &mut r), (OS_RESPONSE_OK, 4, ticket));
+    r.file_versions.invalidate(7);
+    assert_eq!(revision.load(Acquire), 0);
+    r.mapped_pages.0 = true;
+    assert_eq!(file_cursor::read_owned(stream, &mut r), (OS_RESPONSE_OK, 4, 0));
+    assert_eq!(file_io::handle_read_delegated(read, &mut r), (OS_RESPONSE_OK, 4, 0));
+    r.mapped_pages.0 = false;
+    let renewed = file_io::handle_read_delegated(read, &mut r).2;
+    assert_ne!(renewed, ticket);
+    assert_ne!(renewed, 0);
+    unsafe { r.file_versions.replace_reader(0, 10, 0); }
+    assert_eq!(revision.load(Acquire), 0);
+    assert_eq!(file_cursor::read_owned(stream, &mut r), (OS_RESPONSE_OK, 4, 0));
+}

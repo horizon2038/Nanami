@@ -1,6 +1,27 @@
 //! Content identities survive unrelated reads, not filesystem mutations.
 //! Sparse inode blocks retain tokens without pinning file contents or handles.
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering::Release};
+
+// One short-read window per tracked session. Inode changes revoke the
+// window even when a same-size overwrite can skip inode writeback.
+#[derive(Default)]
+struct Reader {
+    owner: usize,
+    address: usize,
+    inode: u32,
+    revision: usize,
+}
+
+impl Reader {
+    fn publish(&mut self, inode: u32, revision: usize) {
+        self.inode = inode;
+        self.revision = revision;
+        // SAFETY: replace_reader installs only aligned words and retires
+        // them before the server releases the old mapping.
+        unsafe { AtomicUsize::from_ptr(self.address as *mut usize) }.store(revision, Release);
+    }
+}
 
 const BLOCK_BITS: u32 = 8;
 const BLOCK_ENTRIES: usize = 1 << BLOCK_BITS;
@@ -15,11 +36,50 @@ struct Block {
 pub(super) struct Versions {
     blocks: Vec<Block>,
     serial: u32,
+    readers: Vec<Reader>,
+    read_serial: usize,
 }
 
 impl Versions {
     pub(super) const fn new() -> Self {
-        Self { blocks: Vec::new(), serial: 0 }
+        Self { blocks: Vec::new(), serial: 0, readers: Vec::new(), read_serial: 0 }
+    }
+
+    /// Called with an existing session slot. Failure to grow the optional
+    /// table declines reuse without failing the attachment or any read.
+    ///
+    /// # Safety
+    /// A nonzero address is a distinct aligned word in the live trailer,
+    /// writable by VFS until the next replacement of this slot.
+    pub(super) unsafe fn replace_reader(&mut self, slot: usize, owner: usize, address: usize) {
+        if slot >= self.readers.len() {
+            if address == 0 { return; }
+            let Some(len) = slot.checked_add(1) else { return; };
+            if self.readers.try_reserve(len - self.readers.len()).is_err() { return; }
+            self.readers.resize_with(len, Reader::default);
+        }
+        let reader = &mut self.readers[slot];
+        if reader.address != 0 { reader.publish(0, 0); }
+        *reader = Reader::default();
+        if address != 0 {
+            reader.owner = owner;
+            reader.address = address;
+            reader.publish(0, 0);
+        }
+    }
+
+    pub(super) fn offer_read(&mut self, owner: usize, inode: u32) -> usize {
+        if owner == 0 || inode == 0 { return 0; }
+        let Some(reader) = self.readers.iter_mut().find(|r| r.owner == owner) else {
+            return 0;
+        };
+        if reader.inode != inode {
+            // Never reuse a revision, even after session or inode reuse.
+            let Some(next) = self.read_serial.checked_add(1) else { return 0; };
+            self.read_serial = next;
+            reader.publish(inode, next);
+        }
+        reader.revision
     }
 
     pub(super) fn get(&mut self, inode: u32) -> u32 {
@@ -59,7 +119,16 @@ impl Versions {
         version
     }
 
+    pub(super) fn revoke_reads(&mut self, inode: u32) {
+        for reader in &mut self.readers {
+            if reader.revision != 0 && reader.inode == inode {
+                reader.publish(0, 0);
+            }
+        }
+    }
+
     pub(super) fn invalidate(&mut self, inode: u32) {
+        self.revoke_reads(inode);
         let number = inode >> BLOCK_BITS;
         if let Ok(index) = self.blocks.binary_search_by_key(&number, |block| block.number) {
             self.blocks[index].versions[inode as usize & (BLOCK_ENTRIES - 1)] = 0;
@@ -71,6 +140,44 @@ impl Versions {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use core::sync::atomic::Ordering::Acquire;
+
+    #[test]
+    fn read_revisions_belong_to_one_live_window_and_never_wrap() {
+        let a = AtomicUsize::new(99);
+        let b = AtomicUsize::new(99);
+        let mut v = Versions::new();
+        assert_eq!(v.offer_read(12, 7), 0);
+        unsafe {
+            v.replace_reader(3, 12, a.as_ptr() as usize);
+            v.replace_reader(0, 14, b.as_ptr() as usize);
+        }
+        assert_eq!(a.load(Acquire), 0);
+        let first = v.offer_read(12, 7);
+        let second = v.offer_read(14, 8);
+        assert_ne!(first, 0);
+        assert_eq!(v.offer_read(12, 7), first);
+        v.invalidate(9);
+        assert_eq!(a.load(Acquire), first);
+        assert_eq!(b.load(Acquire), second);
+        a.store(second, Release); // VFS never trusts the shared word.
+        v.invalidate(7);
+        assert_eq!(a.load(Acquire), 0);
+        assert_eq!(b.load(Acquire), second);
+        assert_ne!(v.offer_read(12, 7), first);
+        assert_ne!(v.offer_read(14, 7), second);
+        v.invalidate(7);
+        assert_eq!((a.load(Acquire), b.load(Acquire)), (0, 0));
+        v.read_serial = usize::MAX - 1;
+        assert_eq!(v.offer_read(12, 7), usize::MAX);
+        assert_eq!(v.offer_read(12, 8), 0);
+        assert_eq!(v.offer_read(14, 7), 0);
+        unsafe { v.replace_reader(3, 0, 0); }
+        assert_eq!(a.load(Acquire), 0);
+        a.store(123, Release);
+        v.invalidate(7);
+        assert_eq!(a.load(Acquire), 123);
+    }
 
     #[test]
     fn unrelated_reads_do_not_change_a_live_files_content_identity() {

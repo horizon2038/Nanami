@@ -653,7 +653,8 @@ fn handle_control(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, 
             (nanami_runtime::OS_RESPONSE_OK, nanami_client::vfs::VFS_FEATURE_APPEND
                 | nanami_client::vfs::VFS_FEATURE_READ_STREAM
                 | nanami_client::vfs::VFS_FEATURE_METADATA_REVISION
-                | nanami_client::vfs::VFS_FEATURE_OPEN_STAT, 0),
+                | nanami_client::vfs::VFS_FEATURE_OPEN_STAT
+                | nanami_client::vfs::VFS_FEATURE_READ_REVISION, 0),
         nanami_client::vfs::VFS_CONTROL_STORAGE_STATUS => writeback::handle_status(request, runtime),
         nanami_client::vfs::VFS_CONTROL_ATTACH_SHARED_MEMORY
         | nanami_client::vfs::VFS_CONTROL_ATTACH_TRACKED_MEMORY => {
@@ -699,7 +700,10 @@ fn handle_control(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, 
             // The primary prefix alone is addressable by VFS operations.
             // SAFETY: Alpha returned a page-aligned mapping of total bytes.
             let old_tracked = unsafe {
-                runtime.metadata.replace(index, if tracked { local + size } else { 0 })
+                let trailer = if tracked { local + size } else { 0 };
+                runtime.file_versions.replace_reader(index, request.identifier,
+                    if tracked { trailer + core::mem::size_of::<Word>() } else { 0 });
+                runtime.metadata.replace(index, trailer)
             };
             if previous.active {
                 let bytes = previous.shm_size + if old_tracked { VFS_METADATA_PAGE } else { 0 };

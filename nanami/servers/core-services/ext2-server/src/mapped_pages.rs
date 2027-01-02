@@ -280,12 +280,15 @@ impl Pages {
 
     /// Overlay only the part of a successful, bounds-checked read that can
     /// have been changed through shared RAM. Never expose the EOF padding.
-    pub(super) unsafe fn overlay(&self, inode: u32, offset: usize, target: Word, bytes: usize) {
+    /// Return true if a writable alias can change any of these bytes.
+    pub(super) unsafe fn overlay(&self, inode: u32, offset: usize, target: Word, bytes: usize) -> bool {
+        let mut shared = false;
         for &(id, base) in &self.scratch {
             if id != inode { continue; }
             let first = base.max(offset);
             let stop = (base + PAGE_BYTES).min(offset + bytes);
             if first >= stop { continue; }
+            shared = true;
             let page = &self.pages[self.find_page(id, base).unwrap()];
             ptr::copy(
                 (page.address + (first - base)) as *const u8,
@@ -293,6 +296,7 @@ impl Pages {
                 stop - first,
             );
         }
+        shared
     }
 
     /// Called after each successful data write, including writes from native
@@ -530,6 +534,11 @@ fn operate(request: ServiceRequest, runtime: &mut Ext2Runtime) -> Result<Word, R
         runtime.mapped_pages.pages.len() - 1
     };
     let address = runtime.mapped_pages.pages[page].address;
+    if add_writer {
+        // The peer can reuse short reads without entering the dispatcher.
+        // Revoke those windows before sharing, even if the share fails.
+        runtime.file_versions.revoke_reads(file.inode);
+    }
     let peer_address =
         match nanami_runtime::request_mapping_share(request.identifier, address, PAGE_BYTES) {
             Ok(peer) => peer,
@@ -557,10 +566,8 @@ fn operate(request: ServiceRequest, runtime: &mut Ext2Runtime) -> Result<Word, R
     // Lease capacity was reserved before sharing. Publish the count only after
     // success; a failed final release leaves both the lease and count intact.
     if add_writer {
-        // This dispatch owns the pin through publication. While pinned,
-        // versioned_file_identity declines direct reads and ordinary reads
-        // overlay RAM. Retire the old token too, so a DMA completion after
-        // the last unmap cannot accept the pre-lease version.
+        // DMA identities are checked by this same dispatcher, so keep the
+        // old identity on failure. No new read identity while pinned.
         runtime.file_versions.invalidate(file.inode);
         runtime.mapped_pages.scratch.push((file.inode, offset));
     }

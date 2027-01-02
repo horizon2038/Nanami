@@ -620,6 +620,9 @@ fn named_writer_validates_current_size_and_keeps_the_inode_across_unlink() {
 #[test]
 fn writable_lease_retires_only_the_mapped_inode_version_even_after_final_unmap() {
     let mut r = runtime();
+    let revision = std::sync::atomic::AtomicUsize::new(0);
+    unsafe { r.file_versions.replace_reader(0, 10, revision.as_ptr() as usize); }
+    assert_ne!(r.file_versions.offer_read(10, 7), 0);
     let prior = r.file_versions.get(7);
     let other = r.file_versions.get(8);
     let mut req = request(0, 20, 0, false);
@@ -628,14 +631,21 @@ fn writable_lease_retires_only_the_mapped_inode_version_even_after_final_unmap()
     ALPHA.with(|alpha| alpha.borrow_mut().fail_share = true);
     assert_ne!(mapped_pages::handle(req, &mut r).0, OS_RESPONSE_OK);
     assert_eq!(r.file_versions.get(7), prior);
+    assert_eq!(revision.load(std::sync::atomic::Ordering::Acquire), 0);
+    assert_ne!(r.file_versions.offer_read(10, 7), 0);
     ALPHA.with(|alpha| alpha.borrow_mut().fail_share = false);
     let (status, address, _) = mapped_pages::handle(req, &mut r);
     assert_eq!(status, OS_RESPONSE_OK);
     assert!(r.mapped_pages.pins(7));
+    assert_eq!(revision.load(std::sync::atomic::Ordering::Acquire), 0);
     assert!(!r.mapped_pages.pins(8));
     unsafe { *(address as *mut u8) = 42; }
     let mut byte = 0u8;
-    unsafe { r.mapped_pages.overlay(7, 0, &mut byte as *mut u8 as Word, 1); }
+    unsafe {
+        assert!(r.mapped_pages.overlay(7, 0, &mut byte as *mut u8 as Word, 1));
+        assert!(!r.mapped_pages.overlay(8, 0, &mut byte as *mut u8 as Word, 1));
+        assert!(!r.mapped_pages.overlay(7, 4096, &mut byte as *mut u8 as Word, 1));
+    }
     assert_eq!(byte, 42);
     assert_eq!(mapped_pages::handle(request(0, 20, 0, true), &mut r).0, OS_RESPONSE_OK);
     assert!(!r.mapped_pages.pins(7));

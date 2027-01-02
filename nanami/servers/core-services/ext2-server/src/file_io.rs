@@ -164,11 +164,19 @@ pub(super) fn read_file_handle_window(
     ) {
         Ok(bytes) => {
             // read_file already checked the session window and clipped to EOF.
-            unsafe {
+            let shared = unsafe {
                 runtime.mapped_pages.overlay(file.inode, request.arg1,
-                    session.shm_local + out_offset, bytes);
-            }
-            (nanami_runtime::OS_RESPONSE_OK, bytes as Word, 0)
+                    session.shm_local + out_offset, bytes)
+            };
+            let revision = if !shared && bytes != 0
+                && request.arg2 <= nanami_client::vfs::VFS_REUSABLE_READ_BYTES
+                && matches!(request.code, nanami_client::vfs::VFS_REQUEST_READ_DELEGATED
+                    | nanami_client::vfs::VFS_REQUEST_READ_STREAM)
+                && request.identifier == file.owner_pid
+            {
+                runtime.file_versions.offer_read(request.identifier, file.inode)
+            } else { 0 };
+            (nanami_runtime::OS_RESPONSE_OK, bytes as Word, revision)
         }
         Err(status) => (status, 0, 0),
     }

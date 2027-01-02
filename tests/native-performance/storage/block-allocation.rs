@@ -42,6 +42,8 @@ fn alloc_block(runtime: &mut Ext2Runtime) -> Result<usize, RequestError> {
 #[path = "../../../nanami/servers/core-services/ext2-server/src/block_allocation.rs"]
 mod production;
 use production::*;
+#[path = "allocation-run.rs"]
+mod runs;
 
 fn mapped(inode: &Ext2Inode, logical: usize) -> u32 {
     let entry = |block: u32, index: usize| {

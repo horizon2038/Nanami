@@ -43,7 +43,21 @@ struct ClientSession {
 }
 #[path = "../../../nanami/servers/core-services/ext2-server/src/file_versions.rs"]
 mod file_versions;
+#[derive(Default)]
+struct Ext2Superblock {
+    first_data_block: u32,
+    blocks_per_group: u32,
+}
+struct Ext2GroupDescriptor {
+    block_count: u32,
+    block_bitmap_block: u32,
+    inode_bitmap_block: u32,
+    inode_table_block: u32,
+}
 struct Ext2Runtime {
+    superblock: Ext2Superblock,
+    groups: Vec<Ext2GroupDescriptor>,
+    group_count: usize,
     file_versions: file_versions::Versions,
     mapped_pages: MappedPages,
     block_port: Word,
@@ -373,6 +387,16 @@ fn get_data_block(
         .copied()
         .ok_or(RequestError::InvalidArgument)
 }
+// Flat mapping tests have no allocation bitmap. allocation-run.rs drives
+// the real indirect allocator with the production block cache and counters.
+mod allocation_run {
+    use super::*;
+    pub(super) fn extend(
+        _: &mut Ext2Runtime, _: &mut Ext2Inode, _: usize, _: usize, _: usize,
+        _: impl FnOnce(&mut Ext2Runtime, usize, usize) -> Result<(), RequestError>,
+    ) -> Result<usize, RequestError> { Ok(0) }
+}
+
 fn ensure_data_block_with(
     runtime: &mut Ext2Runtime,
     _inode: &mut Ext2Inode,
@@ -432,6 +456,9 @@ fn runtime_with_window(mapping: Vec<u32>, window: usize, cache_budget: usize) ->
         }
     });
     Ext2Runtime {
+        superblock: Ext2Superblock::default(),
+        groups: Vec::new(),
+        group_count: 0,
         file_versions: file_versions::Versions::new(),
         mapped_pages: MappedPages::default(),
         block_port: 1,

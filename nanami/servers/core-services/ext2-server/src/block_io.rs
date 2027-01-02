@@ -366,11 +366,19 @@ pub(super) fn overwrite_file_blocks(
 pub(super) fn initialize_file_block(
     runtime: &mut Ext2Runtime, block: usize, inode: u32, logical: usize,
 ) -> Result<(), RequestError> {
-    reserve_write(runtime, block, 1)?;
+    initialize_file_blocks(runtime, block, 1, inode, logical)
+}
+
+pub(super) fn initialize_file_blocks(
+    runtime: &mut Ext2Runtime, block: usize, count: usize, inode: u32, logical: usize,
+) -> Result<(), RequestError> {
+    reserve_write(runtime, block, count)?;
     let source = unsafe {
-        core::slice::from_raw_parts(runtime.block_shm as *const u8, runtime.block_size)
+        core::slice::from_raw_parts(runtime.block_shm as *const u8, count * runtime.block_size)
     };
-    runtime.block_cache.store_initialized(block, inode, logical, source);
+    for (i, bytes) in source.chunks_exact(runtime.block_size).enumerate() {
+        runtime.block_cache.store_initialized(block + i, inode, logical + i, bytes);
+    }
     Ok(())
 }
 

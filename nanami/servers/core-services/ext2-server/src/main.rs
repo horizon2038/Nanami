@@ -23,6 +23,7 @@ use block_io::*;
 
 mod async_read;
 mod block_allocation;
+mod allocation_run;
 mod fallocate;
 use block_allocation::*;
 mod bitmap_search;

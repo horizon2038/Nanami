@@ -589,6 +589,13 @@ impl BlockCache {
         self.index.range(block..).next().map_or(limit, |(&next, _)| (next - block).min(limit))
     }
 
+    pub(super) fn dirty_metadata(&mut self, block: usize) -> bool {
+        self.lookup(block).is_some_and(|slot| {
+            let entry = &self.entries[slot];
+            entry.dirty == Some(BlockKind::Metadata) && !entry.background && !entry.submitted
+        })
+    }
+
     pub(super) fn contains(&self, block: usize) -> bool {
         self.index.contains_key(&block)
     }

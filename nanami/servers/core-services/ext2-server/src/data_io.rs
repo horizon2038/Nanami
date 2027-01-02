@@ -277,7 +277,7 @@ pub(super) fn write_file(
         let (existing, run_blocks) = get_data_run(runtime, inode, logical_block, max_blocks)
             .map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;
         if existing == 0 {
-            ensure_data_block_with(runtime, inode, logical_block, |runtime, block| {
+            let physical = ensure_data_block_with(runtime, inode, logical_block, |runtime, block| {
                 // Initialize new blocks with their payload in one cached write.
                 // Partial writes must still zero all previously unallocated bytes.
                 unsafe {
@@ -293,6 +293,21 @@ pub(super) fn write_file(
                 block_io::initialize_file_block(runtime, block, inode_no, logical_block)
             })
             .map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;
+            if max_blocks > 2 {
+                let extra = allocation_run::extend(runtime, inode, logical_block,
+                    physical as usize, max_blocks - 1, |runtime, first, count| {
+                        unsafe {
+                            ptr::copy_nonoverlapping(
+                                (session.shm_local + input_offset + copied + block_size) as *const u8,
+                                runtime.block_shm as *mut u8,
+                                count * block_size,
+                            );
+                        }
+                        block_io::initialize_file_blocks(runtime, first, count, inode_no, logical_block + 1)
+                    })
+                    .map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;
+                n += extra * block_size;
+            }
             inode_dirty = true;
             unsafe {
                 runtime.mapped_pages.update(

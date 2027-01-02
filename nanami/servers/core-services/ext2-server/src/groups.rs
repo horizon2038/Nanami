@@ -47,6 +47,10 @@ pub(super) fn read_groups(
     Ok(groups)
 }
 
+pub(super) fn descriptor_block(runtime: &Ext2Runtime, group: usize) -> usize {
+    runtime.superblock.first_data_block as usize + 1 + group * DESCRIPTOR_BYTES / runtime.block_size
+}
+
 pub(super) fn adjust_free_count(
     runtime: &mut Ext2Runtime,
     group: usize,
@@ -66,7 +70,7 @@ pub(super) fn adjust_free_count(
     write_block(runtime, EXT2_SUPERBLOCK_OFFSET / runtime.block_size)?;
 
     let offset = group * DESCRIPTOR_BYTES + group_offset;
-    let gd_block = runtime.superblock.first_data_block as usize + 1 + offset / runtime.block_size;
+    let gd_block = descriptor_block(runtime, group);
     read_block(runtime, gd_block)?;
     let group_addr = runtime.block_shm + offset % runtime.block_size;
     w16_mem(group_addr, add_signed_u16(r16(group_addr), delta));

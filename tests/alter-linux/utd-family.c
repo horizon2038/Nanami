@@ -2,7 +2,6 @@
  * Poll only through the local calls, even after seeing the parent's store. */
 #define _GNU_SOURCE
 #include <pthread.h>
-#include <sched.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -12,6 +11,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "utd-wait.h"
 
 enum { THREADS = 4 };
 static struct control {
@@ -77,12 +77,11 @@ static void run_child(void) {
 }
 
 static void wait_ready(int count) {
-    for (int i = 0; i < 100000; ++i) {
-        if (atomic_load(&ctl->failed)) _exit(50);
-        if (atomic_load(&ctl->ready) == count) return;
-        if (sched_yield()) fail(51);
-    }
-    fail(52);
+    /* Only the parent waits on the clock. Child workers keep polling
+     * identity calls without a controller barrier. */
+    int error = utd_wait_for(&ctl->ready, count, &ctl->failed);
+    if (error == ECANCELED) _exit(50);
+    if (error) fail(error == ETIMEDOUT ? 52 : 51);
 }
 
 static void run_middle(void) {

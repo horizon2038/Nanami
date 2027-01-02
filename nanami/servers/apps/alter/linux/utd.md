@@ -53,8 +53,10 @@ the VM in its own process group. The peers check distinct getppid and
 getpgrp results. The owner reaps both children and exercises the parent's private
 receiver again. Run with no argument for normal scheduling, then with
 `owner-first` and `peer-first` to control which task first issues a run
-of identity calls. Both orders must work even when a new fork reuses
-resources released by the previous peer.
+of identity calls. The waiting task sleeps with a monotonic deadline
+because a run of sched_yield can itself activate a receiver. Both orders
+must work even when a new fork reuses resources released by the previous
+peer.
 
 ## Changes to parent, process group and session
 

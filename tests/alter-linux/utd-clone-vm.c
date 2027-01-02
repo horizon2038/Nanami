@@ -10,6 +10,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "utd-wait.h"
 
 enum { STACK = 128 * 1024, ROUNDS = 4 };
 static atomic_int ready, done, owner_warm;
@@ -22,17 +23,9 @@ static int match(long pid, long ppid, long pgrp) {
            syscall(SYS_getppid) == ppid && syscall(SYS_getpgrp) == pgrp;
 }
 
-/* Keep the waiting task out of the identity path until the other task
- * has installed the first receiver in this VM. */
-static int await_warmup(atomic_int *flag) {
-    for (int i = 0; i < 100000 && !atomic_load(flag); ++i)
-        if (sched_yield()) return 0;
-    return atomic_load(flag) != 0;
-}
-
 static int peer(void *unused) {
     (void)unused;
-    if (order == OWNER_FIRST && !await_warmup(&owner_warm)) return 45;
+    if (order == OWNER_FIRST && utd_wait_for(&owner_warm, 1, NULL)) return 45;
     long id = syscall(SYS_gettid);
     if (id <= 0 || id == original) return 41;
     /* Same VM, different parent and process group. The owner's receiver
@@ -61,7 +54,7 @@ static int one(void *stack) {
             if (!match(original, parent, group)) return 32;
         atomic_store(&owner_warm, 1);
     }
-    if (order == PEER_FIRST && !await_warmup(&ready)) return 39;
+    if (order == PEER_FIRST && utd_wait_for(&ready, 0, NULL)) return 39;
     for (int i = 0; i < 1000000 && !atomic_load(&ready); ++i)
         if (!match(original, parent, group)) return 32;
     if (atomic_load(&ready) != sibling || page[0] != 73) return 33;

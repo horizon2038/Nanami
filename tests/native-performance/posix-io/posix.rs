@@ -7,11 +7,15 @@ pub use constants::*;
 
 pub struct Posix {
     pub port: Word,
+    pub tracked: bool,
     pub lookups: std::cell::Cell<usize>,
 }
 
 impl Posix {
-    pub fn new() -> Self { Self { port: 22, lookups: Default::default() } }
+    pub fn new() -> Self { Self { port: 22, tracked: false, lookups: Default::default() } }
+    pub fn reusable_read(&self, _: Word, bytes: Word) -> bool {
+        self.tracked && bytes <= super::vfs::VFS_REUSABLE_READ_BYTES
+    }
     pub fn vfs_endpoint(&self) -> (Word, Word) {
         self.lookups.set(self.lookups.get() + 1);
         (self.port, 1)

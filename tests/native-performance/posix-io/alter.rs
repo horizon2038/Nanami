@@ -272,3 +272,16 @@ fn failed_large_positioned_read_falls_back_with_bounded_length_and_same_offset()
         }
     }
 }
+
+#[test]
+fn only_short_local_positioned_reads_use_the_reusable_library_window() {
+    let mut r = runtime();
+    r.posix.tracked = true;
+    r.file_reader = file_reader::Reader::new(3, 71, 22);
+    assert_eq!(r.pread_posix(3, 0, 4096, 7).unwrap().0, 4096);
+    assert_eq!(r.pread_posix(3, 0, 4097, 7).unwrap().0, 4097);
+    r.file_reader = r.file_reader.with_cursor(true);
+    assert_eq!(r.pread_posix(3, 0, 4096, 7).unwrap().0, 4096);
+    BACKEND.with_borrow(|b| assert_eq!(b.calls.iter().map(|c| c.code).collect::<Vec<_>>(),
+        [posix::PREAD_DIRECT, vfs::VFS_REQUEST_READ_GRANTED, vfs::VFS_REQUEST_READ_GRANTED]));
+}

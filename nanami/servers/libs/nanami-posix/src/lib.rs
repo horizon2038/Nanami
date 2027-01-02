@@ -22,6 +22,7 @@ mod namespace;
 mod path;
 mod process;
 mod queued_io;
+mod read_window;
 mod spawn;
 mod state;
 mod sync;
@@ -115,6 +116,7 @@ impl Posix {
                 vfs_provider_pid: provider,
                 vfs_features: features,
                 metadata: Default::default(),
+                read_window: Default::default(),
                 vfs_shm: address,
                 vfs_shm_size: bytes,
                 session,
@@ -137,6 +139,12 @@ impl Posix {
         (s.vfs_port, s.vfs_provider_pid)
     }
 
+    /// Use the open description directly for short transfers, even when
+    /// a separate grant exists for asynchronous or large positioned reads.
+    pub fn reusable_read(&self, output: Word, bytes: Word) -> bool {
+        self.state.borrow().read_window.accepts(output, bytes)
+    }
+
     pub fn attach_direct_io(&self, bytes: Word) -> Result<(Word, Word), RequestError> {
         let mut s = self.state.borrow_mut();
         if s.session.direct_vfs_delegate != 0 || bytes == 0 {
@@ -149,6 +157,12 @@ impl Posix {
         }
         s.session.direct_vfs_delegate = delegate;
         s.session.direct_io_size = len;
+        if s.vfs_features & vfs::VFS_FEATURE_READ_REVISION != 0 {
+            if let Some(word) = s.metadata.read_word() {
+                // SAFETY: both mappings belong to this native session.
+                unsafe { s.read_window.attach(word, base, len); }
+            }
+        }
         Ok((base, len))
     }
 

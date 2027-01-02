@@ -238,6 +238,7 @@ fn release_open_file(runtime: &mut Runtime, open_index: usize) {
     if matches!(entry.kind, FdKind::Regular | FdKind::Directory) {
         let _ = nanami_client::vfs::vfs_close(runtime.vfs_port, entry.vfs_handle);
     }
+    runtime.read_window.forget(open_index);
     runtime.metadata.forget(open_index);
     runtime.open_files[open_index] = OpenFile::EMPTY;
     runtime.first_open = runtime.first_open.min(open_index);

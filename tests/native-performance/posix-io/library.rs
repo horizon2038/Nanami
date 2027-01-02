@@ -9,6 +9,8 @@ struct Posix {
 mod state;
 #[path = "../../../nanami/servers/libs/nanami-posix/src/metadata.rs"]
 mod metadata;
+#[path = "../../../nanami/servers/libs/nanami-posix/src/read_window.rs"]
+mod read_window;
 #[path = "../../../nanami/servers/libs/nanami-posix/src/path.rs"]
 mod path;
 #[path = "../../../nanami/servers/libs/nanami-posix/src/filesystem.rs"]
@@ -291,6 +293,7 @@ fn runtime() -> Runtime {
         vfs_provider_pid: 42,
         vfs_features: vfs::VFS_FEATURE_APPEND,
         metadata: Default::default(),
+        read_window: Default::default(),
         vfs_shm: 0,
         vfs_shm_size: 0,
         session: Box::new(Session::EMPTY),

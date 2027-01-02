@@ -137,9 +137,13 @@ impl Runtime {
                 .filter(|end| *end <= self.posix_direct_shm_size)
                 .is_some()
         {
-            let result = self.file_reader.pread(fd, out, len, offset)
-                .and_then(Result::ok).map(Ok).unwrap_or_else(||
-                    crate::posix::posix_pread_direct(&self.posix, fd, out, len, offset));
+            let granted = if self.posix.reusable_read(out, len) && !self.file_reader.cursor_for(fd) {
+                None
+            } else {
+                self.file_reader.pread(fd, out, len, offset).and_then(Result::ok)
+            };
+            let result = granted.map(Ok).unwrap_or_else(||
+                crate::posix::posix_pread_direct(&self.posix, fd, out, len, offset));
             if let Ok(bytes) = result {
                 return Ok((bytes, self.posix_direct_shm + out));
             }

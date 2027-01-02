@@ -40,6 +40,15 @@ impl Metadata {
         unsafe { AtomicUsize::from_ptr(self.address as *mut Word) }.load(Acquire)
     }
 
+    pub(super) fn read_word(&self) -> Option<Word> {
+        (self.address != 0).then(|| self.address + core::mem::size_of::<Word>())
+    }
+
+    pub(super) fn inode(&self, description: usize) -> Option<u32> {
+        let (_, attrs) = self.get(self.revision(), description, super::constants::STAT_ATTRIBUTES)?;
+        (attrs.inode != 0).then_some(attrs.inode)
+    }
+
     fn slot(&self, description: usize) -> &Cell<Option<Entry>> {
         &self.descriptions[description % self.descriptions.len()]
     }

@@ -109,6 +109,9 @@ pub(crate) fn read(
                     nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT,
                 ));
             }
+            let stream = !positioned
+                && runtime.vfs_features & nanami_client::vfs::VFS_FEATURE_READ_STREAM != 0;
+            let mut revision = 0;
             let read = if entry.kind == FdKind::Inherited {
                 if positioned {
                     nanami_client::vfs::vfs_pread_granted(
@@ -138,9 +141,18 @@ pub(crate) fn read(
                     },
                     if direct { out_offset } else { VFS_IO_OFFSET },
                 )
-            } else if !positioned
-                && runtime.vfs_features & nanami_client::vfs::VFS_FEATURE_READ_STREAM != 0
-            {
+            } else if direct && !entry.vfs_cursor && runtime.read_window.accepts(out_offset, chunk) {
+                if runtime.read_window.copy(&runtime.metadata, open_index, file_offset, out_offset, chunk) {
+                    Ok(chunk)
+                } else {
+                    let (bytes, stamp) = nanami_client::vfs::vfs_read_with_revision(
+                        runtime.vfs_port, entry.vfs_handle, file_offset, chunk,
+                        runtime.session.direct_vfs_delegate, out_offset, stream,
+                    )?;
+                    revision = stamp;
+                    Ok(bytes)
+                }
+            } else if stream {
                 nanami_client::vfs::vfs_read_stream(
                     runtime.vfs_port,
                     entry.vfs_handle,
@@ -184,6 +196,10 @@ pub(crate) fn read(
                         bytes as usize,
                     );
                 }
+            }
+            if revision != 0 {
+                runtime.read_window.remember(&runtime.metadata, open_index, file_offset,
+                    out_offset, bytes, revision);
             }
             if !positioned && !entry.vfs_cursor {
                 runtime.open_files[open_index].offset = file_offset.saturating_add(bytes);

@@ -785,9 +785,11 @@ impl Runtime {
             internal_shm_size: 0,
             posix,
             file_reader: super::file_reader::Reader::EMPTY,
+            // A local description already shares its position across dup
+            // and fork. Only request a VFS cursor when explicitly selected.
             rooted_grants: match option_env!("NANAMI_READ_CURSOR") {
-                Some(value) if matches!(value.as_bytes(), [b'0']) => 1,
-                _ => 2,
+                Some("1") => 2,
+                _ => 1,
             },
             vfs_watch_queue: 0,
             posix_scratch,

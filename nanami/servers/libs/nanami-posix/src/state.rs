@@ -167,4 +167,5 @@ pub(crate) struct Runtime {
     pub(crate) first_open: usize,
     pub(crate) locks_changed: bool,
     pub(super) metadata: super::metadata::Metadata,
+    pub(super) read_window: super::read_window::ReadWindow,
 }

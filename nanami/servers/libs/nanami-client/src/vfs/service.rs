@@ -248,26 +248,22 @@ pub fn vfs_read_delegated(
     delegate_id: Word,
     out_offset: Word,
 ) -> Result<Word, RequestError> {
-    if delegate_id == 0
-        || delegate_id > VFS_DELEGATE_VALUE_MASK
-        || out_offset > VFS_DELEGATE_VALUE_MASK
-    {
+    vfs_read_with_revision(
+        service_port, handle, file_offset, len, delegate_id, out_offset, false,
+    ).map(|r| r.0)
+}
+
+/// A nonzero revision is useful only with VFS_FEATURE_READ_REVISION and
+/// the caller's own tracked attachment. The ordinary result is unchanged.
+pub fn vfs_read_with_revision(
+    port: CapabilityDescriptor, handle: Word, offset: Word, bytes: Word,
+    delegate: Word, output: Word, stream: bool,
+) -> Result<(Word, Word), RequestError> {
+    if delegate == 0 {
         return Err(RequestError::InvalidArgument);
     }
-    let destination = (delegate_id << VFS_DELEGATE_ID_SHIFT) | out_offset;
-    let (status, bytes, _) = call_port(
-        service_port,
-        VFS_REQUEST_READ_DELEGATED,
-        handle,
-        file_offset,
-        len,
-        destination,
-        5,
-    )?;
-    if status != OS_RESPONSE_OK {
-        return Err(RequestError::Status(status));
-    }
-    Ok(bytes)
+    let code = if stream { super::VFS_REQUEST_READ_STREAM } else { VFS_REQUEST_READ_DELEGATED };
+    owner_read(port, code, handle, offset, bytes, delegate, output)
 }
 
 pub fn vfs_write(
@@ -570,34 +566,34 @@ pub fn vfs_read_versioned_granted(port: CapabilityDescriptor, grant: Word, ident
 pub fn vfs_read_stream(
     port: CapabilityDescriptor, handle: Word, offset: Word, bytes: Word, delegate: Word, output: Word,
 ) -> Result<Word, RequestError> {
-    owner_read(port, super::VFS_REQUEST_READ_STREAM, handle, offset, bytes, delegate, output)
+    owner_read(port, super::VFS_REQUEST_READ_STREAM, handle, offset, bytes, delegate, output).map(|r| r.0)
 }
 
 pub fn vfs_read_cursor(port: CapabilityDescriptor, handle: Word, bytes: Word, delegate: Word, output: Word) -> Result<Word, RequestError> {
-    owner_read(port, VFS_REQUEST_READ_CURSOR, handle, 0, bytes, delegate, output)
+    owner_read(port, VFS_REQUEST_READ_CURSOR, handle, 0, bytes, delegate, output).map(|r| r.0)
 }
 
 fn owner_read(
     port: CapabilityDescriptor, code: Word, handle: Word, offset: Word, bytes: Word, delegate: Word, output: Word,
-) -> Result<Word, RequestError> {
+) -> Result<(Word, Word), RequestError> {
     if delegate > VFS_DELEGATE_VALUE_MASK || output > VFS_DELEGATE_VALUE_MASK {
         return Err(RequestError::InvalidArgument);
     }
     let destination = (delegate << VFS_DELEGATE_ID_SHIFT) | output;
-    cursor_read(port, code, handle, offset, bytes, destination)
+    read_reply(port, code, handle, offset, bytes, destination)
 }
 
 pub fn vfs_read_cursor_granted(port: CapabilityDescriptor, grant: Word, bytes: Word, output: Word) -> Result<Word, RequestError> {
-    cursor_read(port, VFS_REQUEST_READ_CURSOR_GRANTED, grant, 0, bytes, output)
+    read_reply(port, VFS_REQUEST_READ_CURSOR_GRANTED, grant, 0, bytes, output).map(|r| r.0)
 }
 
-fn cursor_read(
+fn read_reply(
     port: CapabilityDescriptor, code: Word, handle: Word, offset: Word, bytes: Word, output: Word,
-) -> Result<Word, RequestError> {
-    let (status, read, _) = call_port(port, code, handle, offset, bytes, output, 5)?;
+) -> Result<(Word, Word), RequestError> {
+    let (status, read, revision) = call_port(port, code, handle, offset, bytes, output, 5)?;
     if status != OS_RESPONSE_OK { return Err(RequestError::Status(status)); }
     if read > bytes { return Err(RequestError::Protocol); }
-    Ok(read)
+    Ok((read, revision))
 }
 
 pub fn vfs_seek_cursor(port: CapabilityDescriptor, handle: Word, offset: Word, whence: Word) -> Result<Word, RequestError> {

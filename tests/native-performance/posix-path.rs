@@ -16,6 +16,8 @@ mod path;
 mod state;
 #[path = "../../nanami/servers/libs/nanami-posix/src/metadata.rs"]
 mod metadata;
+#[path = "../../nanami/servers/libs/nanami-posix/src/read_window.rs"]
+mod read_window;
 
 const ALSA: &str = "/alter/linux/debian/rootfs/usr/share/alsa/ucm2/MediaTek/mt8183/mt8183_mt6358_ts3a227_max98357/mt8183_mt6358_ts3a227_max98357.conf";
 
@@ -66,6 +68,7 @@ fn overlong_and_invalid_inputs_do_not_escape_the_forwarding_buffers() {
     let mut memory = vec![0xcc; state::VFS_SHM_BYTES];
     let runtime = state::Runtime {
         metadata: Default::default(),
+        read_window: Default::default(),
         vfs_port: 0,
         vfs_provider_pid: 0,
         vfs_features: 0,
@@ -104,6 +107,7 @@ fn local_scratch_bounds_are_checked_before_reading_a_path() {
     session.cwd_len = 1;
     let runtime = state::Runtime {
         metadata: Default::default(),
+        read_window: Default::default(),
         vfs_port: 0,
         vfs_provider_pid: 0,
         vfs_features: 0,

@@ -110,6 +110,8 @@ thread_local! {
 mod state;
 #[path = "../../nanami/servers/libs/nanami-posix/src/metadata.rs"]
 mod metadata;
+#[path = "../../nanami/servers/libs/nanami-posix/src/read_window.rs"]
+mod read_window;
 #[path = "../../nanami/servers/libs/nanami-posix/src/path.rs"]
 mod path;
 use state::*;
@@ -143,6 +145,7 @@ impl Fixture {
         let mut runtime = Box::new(Runtime {
             vfs_features: 0,
             metadata: Default::default(),
+            read_window: Default::default(),
             vfs_port: 1, vfs_provider_pid: 42, vfs_shm: backend.as_mut_ptr() as Word, vfs_shm_size: backend.len(),
             session: Box::new(Session::EMPTY), open_files: vec![OpenFile::EMPTY; 4],
             first_open: 0,

@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -20,6 +21,35 @@ static long long now(void) {
     struct timespec t;
     if (clock_gettime(CLOCK_MONOTONIC, &t)) abort();
     return t.tv_sec * 1000000000LL + t.tv_nsec;
+}
+
+static int check_events(int notify, const char *from, const char *to) {
+    union { struct inotify_event align; char data[4096]; } buffer;
+    uint32_t moved_from = 0, moved_to = 0;
+    int writes = 0, reads = 0;
+    for (;;) {
+        ssize_t n = read(notify, buffer.data, sizeof buffer.data);
+        if (n < 0 && errno == EAGAIN) break;
+        CHECK(n > 0);
+        for (size_t i = 0; i < (size_t)n;) {
+            const struct inotify_event *event = (void *)(buffer.data + i);
+            CHECK((size_t)n - i >= sizeof *event);
+            i += sizeof *event + event->len;
+            CHECK(i <= (size_t)n && event->len > 0);
+            CHECK(memchr(event->name, 0, event->len));
+            if (!strcmp(event->name, from)) {
+                CHECK(event->mask == IN_MOVED_FROM);
+                moved_from = event->cookie;
+            }
+            if (!strcmp(event->name, to)) {
+                if (event->mask & IN_MOVED_TO) moved_to = event->cookie;
+                if (event->mask & IN_CLOSE_WRITE) ++writes;
+                if (event->mask & IN_CLOSE_NOWRITE) ++reads;
+            }
+        }
+    }
+    CHECK(moved_from && moved_from == moved_to && writes == 1 && reads == 1);
+    return 0;
 }
 
 enum { COUNT = 4096 };
@@ -89,6 +119,11 @@ int main(void) {
     int source = open(other_path, O_CREAT | O_EXCL | O_RDWR, 0600);
     CHECK(old >= 0 && source >= 0);
     CHECK(write(old, "old", 3) == 3 && write(source, "new", 3) == 3);
+    // The watch arrives after both opens. Names must follow the move and
+    // IN_EXCL_UNLINK suppresses the close of the replaced description.
+    int notify = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+    CHECK(notify >= 0);
+    CHECK(inotify_add_watch(notify, ".", IN_CLOSE | IN_MOVE | IN_ONLYDIR | IN_EXCL_UNLINK) >= 0);
     CHECK(!rename(other_path, path));
     CHECK(!fstat(old, &st) && st.st_nlink == 0);
     CHECK(pread(old, data, 3, 0) == 3 && !memcmp(data, "old", 3));
@@ -96,6 +131,8 @@ int main(void) {
     other = open(path, O_RDONLY);
     CHECK(other >= 0 && read(other, data, 3) == 3 && !memcmp(data, "new", 3));
     CHECK(!close(source) && !close(other) && !unlink(path));
+    CHECK(!check_events(notify, other_path, path));
+    CHECK(!close(notify));
     puts("POSIX-DESCRIPTORS-PASS");
     return 0;
 }

@@ -2031,6 +2031,7 @@ fn vacant_handle(runtime: &mut Ext2Runtime) -> Option<usize> {
     if index == MAX_HANDLES { return None; }
     runtime.handles.try_reserve(1).ok()?;
     runtime.directory_cursors.ensure_slot(index)?;
+    runtime.watches.reserve_handle(index)?;
     runtime.handles.push(FileHandle::EMPTY);
     Some(index)
 }

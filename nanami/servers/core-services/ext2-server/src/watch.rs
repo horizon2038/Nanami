@@ -17,7 +17,6 @@ struct Watch {
     mask: u32,
 }
 struct Location {
-    handle: usize,
     parent: u32,
     name: Vec<u8>,
     writable: bool,
@@ -26,14 +25,17 @@ struct Location {
 pub(super) struct State {
     streams: Vec<Stream>,
     watches: Vec<Watch>,
-    locations: Vec<Location>,
+    // Indexed by the VFS handle. Some opens (e.g. a bound socket) have
+    // no name. Keep location tracking live even without current watches,
+    // since procfs and watches installed after open also use these names.
+    locations: Vec<Option<Location>>,
     serial: u32,
 }
 impl State {
     /// The specific directory entry used to open this handle follows
     /// rename. Never switch a deleted entry to an unrelated hard link.
     pub(super) fn linked_name(&self, handle: usize) -> Option<(u32, Vec<u8>)> {
-        let entry = self.locations.iter().find(|entry| entry.handle == handle)?;
+        let entry = self.locations.get(handle)?.as_ref()?;
         if entry.unlinked || entry.parent == 0 || entry.name.is_empty() {
             return None;
         }
@@ -47,6 +49,12 @@ impl State {
             locations: Vec::new(),
             serial: 0,
         }
+    }
+    pub(super) fn reserve_handle(&mut self, handle: usize) -> Option<()> {
+        if handle >= self.locations.len() {
+            self.locations.try_reserve(handle + 1 - self.locations.len()).ok()?;
+        }
+        Some(())
     }
     fn send(&self, pid: Word, event: Event) {
         if let Some(stream) = self.streams.iter().find(|stream| stream.pid == pid) {
@@ -102,7 +110,7 @@ impl State {
         self.serial
     }
     pub(super) fn unlink(&mut self, parent: u32, name: &[u8]) {
-        for location in &mut self.locations {
+        for location in self.locations.iter_mut().flatten() {
             if location.parent == parent && location.name == name {
                 location.unlinked = true;
             }
@@ -110,7 +118,7 @@ impl State {
     }
     pub(super) fn moved(&mut self, parent: u32, name: &[u8], target: u32, new_name: &[u8]) {
         self.unlink(target, new_name);
-        for location in &mut self.locations {
+        for location in self.locations.iter_mut().flatten() {
             if !location.unlinked && location.parent == parent && location.name == name {
                 location.parent = target;
                 location.name.clear();
@@ -246,12 +254,12 @@ pub(super) fn opened(
     name: &[u8],
     writable: bool,
 ) {
-    runtime
-        .watches
-        .locations
-        .retain(|location| location.handle != handle);
-    runtime.watches.locations.push(Location {
-        handle,
+    let locations = &mut runtime.watches.locations;
+    if locations.len() <= handle {
+        // vacant_handle reserved capacity before creating or truncating.
+        locations.resize_with(handle + 1, || None);
+    }
+    locations[handle] = Some(Location {
         parent,
         name: name.to_vec(),
         writable,
@@ -272,39 +280,31 @@ pub(super) fn file_event(runtime: &mut Ext2Runtime, handle: usize, mask: u32) {
             0
         };
     runtime.watches.emit(file.inode, mask, 0, &[]);
-    if let Some(index) = runtime
-        .watches
-        .locations
-        .iter()
-        .position(|location| location.handle == handle)
-    {
-        let location = &runtime.watches.locations[index];
-        let (parent, name, unlinked) = (location.parent, location.name.clone(), location.unlinked);
+    // Temporarily detach the name while emit mutates the watch list.
+    // An event never opens or closes another handle.
+    if let Some(location) = runtime.watches.locations.get_mut(handle).and_then(Option::take) {
         runtime.watches.emit(
-            parent,
-            mask | if unlinked { EXCL_UNLINK } else { 0 },
+            location.parent,
+            mask | if location.unlinked { EXCL_UNLINK } else { 0 },
             0,
-            &name,
+            &location.name,
         );
+        runtime.watches.locations[handle] = Some(location);
     }
 }
 
 pub(super) fn closed(runtime: &mut Ext2Runtime, handle: usize) {
-    let writable = runtime
-        .watches
-        .locations
-        .iter()
-        .find(|location| location.handle == handle)
-        .is_some_and(|location| location.writable);
-    file_event(
-        runtime,
-        handle,
-        if writable { CLOSE_WRITE } else { CLOSE_READ },
-    );
-    runtime
-        .watches
-        .locations
-        .retain(|location| location.handle != handle);
+    let writable = runtime.watches.locations.get(handle)
+        .and_then(Option::as_ref).is_some_and(|location| location.writable);
+    file_event(runtime, handle, if writable { CLOSE_WRITE } else { CLOSE_READ });
+    let locations = &mut runtime.watches.locations;
+    if let Some(entry) = locations.get_mut(handle) {
+        *entry = None;
+        // A transient high handle need not slow down later rename and unlink.
+        while locations.last().is_some_and(Option::is_none) {
+            locations.pop();
+        }
+    }
 }
 
 pub(super) fn opened_path(

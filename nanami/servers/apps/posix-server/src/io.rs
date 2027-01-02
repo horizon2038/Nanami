@@ -117,6 +117,12 @@ pub(crate) fn handle_read_with_mode(
                     if direct { runtime.sessions[index].direct_vfs_delegate } else { 0 },
                     if direct { out_offset } else { VFS_IO_OFFSET },
                 )
+            } else if !positioned && runtime.vfs_features & nanami_client::vfs::VFS_FEATURE_READ_STREAM != 0 {
+                nanami_client::vfs::vfs_read_stream(
+                    runtime.vfs_port, entry.vfs_handle, file_offset, chunk,
+                    if direct { runtime.sessions[index].direct_vfs_delegate } else { 0 },
+                    if direct { out_offset } else { VFS_IO_OFFSET },
+                )
             } else if direct {
                 nanami_client::vfs::vfs_read_delegated(
                     runtime.vfs_port,

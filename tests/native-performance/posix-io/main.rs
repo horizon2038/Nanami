@@ -116,7 +116,7 @@ fn record(call: Call) -> Result<Word, RequestError> {
             | posix::POSIX_REQUEST_READ | posix::POSIX_REQUEST_READ_DIRECT);
         let cursor_seek = matches!(call.code, vfs::VFS_REQUEST_SEEK_CURSOR | vfs::VFS_REQUEST_SEEK_CURSOR_GRANTED
             | posix::POSIX_REQUEST_SEEK);
-        if cursor_read || matches!(call.code, vfs::VFS_REQUEST_READ_GRANTED | vfs::VFS_REQUEST_READ | vfs::VFS_REQUEST_READ_DELEGATED
+        if cursor_read || matches!(call.code, vfs::VFS_REQUEST_READ_GRANTED | vfs::VFS_REQUEST_READ | vfs::VFS_REQUEST_READ_DELEGATED | vfs::VFS_REQUEST_READ_STREAM
             | posix::POSIX_REQUEST_PREAD_DIRECT | posix::POSIX_REQUEST_PREAD) {
             let position = if cursor_read { backend.cursor_position } else { call.offset };
             if let Some(scripted) = backend.read_results.pop_front() {
@@ -126,7 +126,7 @@ fn record(call: Call) -> Result<Word, RequestError> {
             }
             if let (Ok(bytes), Some(payload)) = (result, &backend.read_payload) {
                 if bytes <= call.len && position.checked_add(bytes).is_some_and(|end| end <= payload.bytes.len()) {
-                    let output = if matches!(call.code,vfs::VFS_REQUEST_READ_CURSOR|vfs::VFS_REQUEST_READ)
+                    let output = if matches!(call.code,vfs::VFS_REQUEST_READ_CURSOR|vfs::VFS_REQUEST_READ|vfs::VFS_REQUEST_READ_STREAM)
                         && call.delegate == 0 && backend.vfs_control_target != 0 {
                         backend.vfs_control_target
                     } else if matches!(call.code, posix::POSIX_REQUEST_PREAD | posix::POSIX_REQUEST_READ) { payload.control }
@@ -207,6 +207,7 @@ pub fn call_port(
             | posix::POSIX_REQUEST_PWRITE_DIRECT
             | vfs::VFS_REQUEST_READ_GRANTED
             | vfs::VFS_REQUEST_READ_VERSIONED_GRANTED
+            | vfs::VFS_REQUEST_READ_STREAM
             | vfs::VFS_REQUEST_READ_CURSOR
             | vfs::VFS_REQUEST_READ_CURSOR_GRANTED
     );
@@ -239,14 +240,14 @@ pub fn call_port(
         code,
         handle: fd,
         buffer: if matches!(code, vfs::VFS_REQUEST_READ_GRANTED | vfs::VFS_REQUEST_READ_CURSOR_GRANTED) { offset }
-            else if code == vfs::VFS_REQUEST_READ_CURSOR { offset & vfs::VFS_DELEGATE_VALUE_MASK }
+            else if matches!(code, vfs::VFS_REQUEST_READ_CURSOR | vfs::VFS_REQUEST_READ_STREAM) { offset & vfs::VFS_DELEGATE_VALUE_MASK }
             else if matches!(code, vfs::VFS_REQUEST_READ_VERSIONED_GRANTED | vfs::VFS_REQUEST_SEEK_CURSOR | vfs::VFS_REQUEST_SEEK_CURSOR_GRANTED) { 0 }
             else { buffer },
         len,
         offset: if matches!(code, vfs::VFS_REQUEST_READ_GRANTED | vfs::VFS_REQUEST_READ_VERSIONED_GRANTED
-            | vfs::VFS_REQUEST_READ_CURSOR | vfs::VFS_REQUEST_READ_CURSOR_GRANTED
+            | vfs::VFS_REQUEST_READ_CURSOR | vfs::VFS_REQUEST_READ_CURSOR_GRANTED | vfs::VFS_REQUEST_READ_STREAM
             | vfs::VFS_REQUEST_SEEK_CURSOR | vfs::VFS_REQUEST_SEEK_CURSOR_GRANTED) { buffer } else { offset },
-        delegate: if code == vfs::VFS_REQUEST_READ_CURSOR { offset >> vfs::VFS_DELEGATE_ID_SHIFT } else { 0 },
+        delegate: if matches!(code, vfs::VFS_REQUEST_READ_CURSOR | vfs::VFS_REQUEST_READ_STREAM) { offset >> vfs::VFS_DELEGATE_ID_SHIFT } else { 0 },
     })
     .map(|bytes| (bytes, 0));
     if code == vfs::VFS_REQUEST_FSTAT_GRANTED {

@@ -42,6 +42,7 @@ struct FileHandle {
     read_grant: read_grants::Grant,
     cursor: Option<Word>,
     sequential_reads: u8,
+    stream_end: u32,
 }
 impl FileHandle {
     const EMPTY: Self = Self {
@@ -52,7 +53,7 @@ impl FileHandle {
         size: 0,
         mode: 0,
         read_grant: read_grants::Grant::EMPTY,
-        cursor: None, sequential_reads: 0,
+        cursor: None, sequential_reads: 0, stream_end: 0,
     };
 }
 struct Inode {
@@ -239,7 +240,7 @@ fn runtime(input: &[u8]) -> Ext2Runtime {
     let mut handles = [FileHandle::EMPTY; MAX_HANDLES];
     handles[0] = FileHandle {
         active: true, close_pending: false, owner_pid: 10, inode: 7, size: 0,
-        mode: EXT2_S_IFREG, read_grant: read_grants::Grant::EMPTY, cursor: None, sequential_reads: 0,
+        mode: EXT2_S_IFREG, read_grant: read_grants::Grant::EMPTY, cursor: None, sequential_reads: 0, stream_end: 0,
     };
     Ext2Runtime {
         read_channels: read_channels::Channels::new(),

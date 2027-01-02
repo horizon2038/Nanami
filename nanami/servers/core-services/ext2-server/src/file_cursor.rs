@@ -33,34 +33,51 @@ fn read_into(mut request: ServiceRequest, runtime: &mut Ext2Runtime, handle: usi
     session: ClientSession, output: Word,
 ) -> (Word, Word, Word) {
     let file = runtime.handles[handle];
-    let Some(position) = file.cursor.filter(|_| file.mode & EXT2_S_IFMT == EXT2_S_IFREG) else {
+    let stream = request.code == nanami_client::vfs::VFS_REQUEST_READ_STREAM;
+    if file.mode & EXT2_S_IFMT != EXT2_S_IFREG {
         return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
-    };
+    }
     if output.checked_add(request.arg2).is_none_or(|end| end > session.shm_size) {
         return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
     }
-    if request.arg1 != 0 { return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0); }
-    request.arg1 = position;
+    // Only POSIX can supply the offset of a writable description.
+    // Never use a prediction as the position, even after dup or seek.
+    let sequential = match (file.cursor, stream) {
+        (Some(position), false) => {
+            if request.arg1 != 0 { return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0); }
+            request.arg1 = position;
+            file.sequential_reads
+        }
+        (None, true) if request.arg1 == file.stream_end as Word => file.sequential_reads,
+        (None, true) => 0,
+        _ => return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0),
+    };
     // This is one shared open description. Positioned reads never train it.
     // Grow only on consecutive full reads. One-block clients ramp up
     // gradually, while a long stream can fill a large block-device window.
     // data_io clips the hint to the device, cache, file and current leaf.
-    let window = request.arg2.saturating_mul(1 << file.sequential_reads.min(6)).min(4 * 1024 * 1024);
+    let window = request.arg2.saturating_mul(1 << sequential.min(6)).min(4 * 1024 * 1024);
     let (status, bytes, detail) = super::file_io::read_file_handle_window(
         request, runtime, session, output, file, window,
     );
     if status != nanami_runtime::OS_RESPONSE_OK { return (status, bytes, detail); }
     if bytes > request.arg2 { return (nanami_runtime::OS_RESPONSE_FATAL, 0, 0); }
-    let next = position.saturating_add(bytes);
+    let next = request.arg1.saturating_add(bytes);
     // Ext2 dispatches no other request during this read. Commit after success,
     // before replying; a lost reply must never be mistaken for no mutation.
-    runtime.handles[handle].cursor = Some(next);
+    let file = &mut runtime.handles[handle];
     if request.arg2 != 0 {
-        runtime.handles[handle].sequential_reads = if bytes == request.arg2 {
-            file.sequential_reads.saturating_add(1).min(6)
+        file.sequential_reads = if bytes == request.arg2 {
+            sequential.saturating_add(1).min(6)
         } else { 0 };
     }
-    (status, bytes, next)
+    if stream {
+        if bytes != 0 { file.stream_end = next as u32; }
+        (status, bytes, 0)
+    } else {
+        file.cursor = Some(next);
+        (status, bytes, next)
+    }
 }
 
 pub(super) fn seek_owned(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, Word, Word) {

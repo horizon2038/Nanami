@@ -531,20 +531,34 @@ pub fn vfs_read_versioned_granted(port: CapabilityDescriptor, grant: Word, ident
     Ok((read, verified))
 }
 
+pub fn vfs_read_stream(
+    port: CapabilityDescriptor, handle: Word, offset: Word, bytes: Word, delegate: Word, output: Word,
+) -> Result<Word, RequestError> {
+    owner_read(port, super::VFS_REQUEST_READ_STREAM, handle, offset, bytes, delegate, output)
+}
+
 pub fn vfs_read_cursor(port: CapabilityDescriptor, handle: Word, bytes: Word, delegate: Word, output: Word) -> Result<Word, RequestError> {
+    owner_read(port, VFS_REQUEST_READ_CURSOR, handle, 0, bytes, delegate, output)
+}
+
+fn owner_read(
+    port: CapabilityDescriptor, code: Word, handle: Word, offset: Word, bytes: Word, delegate: Word, output: Word,
+) -> Result<Word, RequestError> {
     if delegate > VFS_DELEGATE_VALUE_MASK || output > VFS_DELEGATE_VALUE_MASK {
         return Err(RequestError::InvalidArgument);
     }
     let destination = (delegate << VFS_DELEGATE_ID_SHIFT) | output;
-    cursor_read(port, VFS_REQUEST_READ_CURSOR, handle, bytes, destination)
+    cursor_read(port, code, handle, offset, bytes, destination)
 }
 
 pub fn vfs_read_cursor_granted(port: CapabilityDescriptor, grant: Word, bytes: Word, output: Word) -> Result<Word, RequestError> {
-    cursor_read(port, VFS_REQUEST_READ_CURSOR_GRANTED, grant, bytes, output)
+    cursor_read(port, VFS_REQUEST_READ_CURSOR_GRANTED, grant, 0, bytes, output)
 }
 
-fn cursor_read(port: CapabilityDescriptor, code: Word, handle: Word, bytes: Word, output: Word) -> Result<Word, RequestError> {
-    let (status, read, _) = call_port(port, code, handle, 0, bytes, output, 5)?;
+fn cursor_read(
+    port: CapabilityDescriptor, code: Word, handle: Word, offset: Word, bytes: Word, output: Word,
+) -> Result<Word, RequestError> {
+    let (status, read, _) = call_port(port, code, handle, offset, bytes, output, 5)?;
     if status != OS_RESPONSE_OK { return Err(RequestError::Status(status)); }
     if read > bytes { return Err(RequestError::Protocol); }
     Ok(read)

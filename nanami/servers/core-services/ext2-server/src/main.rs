@@ -168,6 +168,8 @@ struct FileHandle {
     /// Present only for a negotiated cursor open; never a per-client mirror.
     cursor: Option<Word>,
     sequential_reads: u8,
+    /// Prediction for explicit-offset streams. POSIX owns the actual position.
+    stream_end: u32,
 }
 
 impl FileHandle {
@@ -180,7 +182,7 @@ impl FileHandle {
         size: 0,
         mode: 0,
         read_grant: read_grants::Grant::EMPTY,
-        cursor: None, sequential_reads: 0,
+        cursor: None, sequential_reads: 0, stream_end: 0,
     };
 }
 
@@ -461,6 +463,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
                             request.code,
                             nanami_client::vfs::VFS_REQUEST_READ
                                 | nanami_client::vfs::VFS_REQUEST_READ_DELEGATED
+                                | nanami_client::vfs::VFS_REQUEST_READ_STREAM
                                 | nanami_client::vfs::VFS_REQUEST_READ_VERSIONED
                         ) {
                             pending.1
@@ -553,7 +556,8 @@ fn handle_request(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, 
     match request.code {
         nanami_client::vfs::VFS_REQUEST_PATH | nanami_client::vfs::VFS_REQUEST_OPEN_ROOTED_GRANTED
             | nanami_client::vfs::VFS_REQUEST_OPEN_ROOTED_CURSOR_GRANTED => namespace::handle(request, runtime),
-        nanami_client::vfs::VFS_REQUEST_READ_CURSOR => file_cursor::read_owned(request, runtime),
+        nanami_client::vfs::VFS_REQUEST_READ_CURSOR
+        | nanami_client::vfs::VFS_REQUEST_READ_STREAM => file_cursor::read_owned(request, runtime),
         nanami_client::vfs::VFS_REQUEST_READ_CURSOR_GRANTED => file_cursor::read_granted(request, runtime),
         nanami_client::vfs::VFS_REQUEST_SEEK_CURSOR => file_cursor::seek_owned(request, runtime),
         nanami_client::vfs::VFS_REQUEST_SEEK_CURSOR_GRANTED => file_cursor::seek_granted(request, runtime),
@@ -600,7 +604,8 @@ fn handle_request(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, 
 fn handle_control(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, Word, Word) {
     match request.arg0 {
         nanami_client::vfs::VFS_CONTROL_FEATURES =>
-            (nanami_runtime::OS_RESPONSE_OK, nanami_client::vfs::VFS_FEATURE_APPEND, 0),
+            (nanami_runtime::OS_RESPONSE_OK, nanami_client::vfs::VFS_FEATURE_APPEND
+                | nanami_client::vfs::VFS_FEATURE_READ_STREAM, 0),
         nanami_client::vfs::VFS_CONTROL_STORAGE_STATUS => writeback::handle_status(request, runtime),
         nanami_client::vfs::VFS_CONTROL_ATTACH_SHARED_MEMORY => {
             let size = if request.arg1 == 0 {
@@ -2001,7 +2006,7 @@ fn alloc_handle(
         size: inode.size,
         mode: inode.mode,
         read_grant: read_grants::Grant::EMPTY,
-        cursor: None, sequential_reads: 0,
+        cursor: None, sequential_reads: 0, stream_end: 0,
     };
     Some(i)
 }

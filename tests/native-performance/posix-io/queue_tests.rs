@@ -236,6 +236,25 @@ fn close_and_reuse_during_short_read_commits_only_the_consumed_prefix_on_the_old
 }
 
 #[test]
+fn stream_decline_after_fd_reuse_never_uses_the_replacement_handle() {
+    let mut f = Fixture::new();
+    f.runtime.vfs_features |= vfs::VFS_FEATURE_READ_STREAM;
+    f.submit(1, POSIX_REQUEST_READ, 3);
+    f.reuse_fd();
+    f.finish(TICKET, vfs::VFS_RESPONSE_FILE_READ_DECLINED, 0);
+    assert_eq!(f.result(), (1, OS_RESPONSE_OK, 32));
+    f.consume(1, 17);
+    BACKEND.with_borrow(|backend| {
+        assert_eq!(backend.calls.len(), 1);
+        let call = &backend.calls[0];
+        assert_eq!((call.code, call.handle, call.offset, call.delegate, call.buffer),
+            (vfs::VFS_REQUEST_READ_STREAM, HANDLE, 123, 5, SUFFIX));
+    });
+    assert_eq!(f.runtime.open_files[0].offset, 140);
+    assert_eq!(f.runtime.open_files[1].offset, 123);
+}
+
+#[test]
 fn explicit_decline_after_fd_reuse_reads_the_pinned_handle_once() {
     let mut f = Fixture::new();
     f.submit(1, POSIX_REQUEST_READ, 3);

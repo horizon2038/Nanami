@@ -27,6 +27,40 @@ fn seek(token: Word, offset: Word, whence: Word) -> ServiceRequest {
 }
 
 #[test]
+fn owner_supplied_positions_train_only_contiguous_full_reads_without_moving_a_cursor() {
+    let (mut r, control, direct, _token) = fixture();
+    let stream = |offset, output| ServiceRequest {
+        code: vfs::VFS_REQUEST_READ_STREAM, arg1: offset, ..owner(4, output)
+    };
+    assert_eq!(file_cursor::read_owned(stream(0, 0), &mut r).0, OS_RESPONSE_ILLEGAL_OPERATION);
+    r.handles[0].cursor = None;
+    let mut wrong_owner = stream(0, 0);
+    wrong_owner.identifier = 11;
+    assert_eq!(file_cursor::read_owned(wrong_owner, &mut r).0, OS_RESPONSE_INVALID_DESCRIPTOR);
+    assert_eq!(file_cursor::read_owned(stream(3, 0), &mut r), (OS_RESPONSE_OK, 4, 0));
+    assert_eq!(&control[..4], &[3, 4, 5, 6]);
+    assert_eq!(r.last_read_window, 4);
+    let delegate = (1 << vfs::VFS_DELEGATE_ID_SHIFT) | 10;
+    assert_eq!(file_cursor::read_owned(stream(7, delegate), &mut r), (OS_RESPONSE_OK, 4, 0));
+    assert_eq!(&direct[10..14], &[7, 8, 9, 10]);
+    assert_eq!(r.last_read_window, 8);
+    assert_eq!(file_cursor::read_owned(stream(11, 126), &mut r).0, OS_RESPONSE_INVALID_ARGUMENT);
+    r.error = Some(OS_RESPONSE_FATAL);
+    assert_eq!(file_cursor::read_owned(stream(11, 0), &mut r).0, OS_RESPONSE_FATAL);
+    r.error = None;
+    assert_eq!(r.handles[0].stream_end, 11);
+    assert_eq!(r.handles[0].cursor, None);
+    assert_eq!(file_io::handle_read(owner(4, 0), &mut r).0, OS_RESPONSE_OK);
+    assert_eq!(r.last_read_window, 0);
+    assert_eq!(file_cursor::read_owned(stream(11, 0), &mut r).1, 4);
+    assert_eq!(r.last_read_window, 16);
+    assert_eq!(file_cursor::read_owned(stream(38, 0), &mut r).1, 2);
+    assert_eq!(r.last_read_window, 4);
+    assert_eq!(r.handles[0].sequential_reads, 0);
+    assert_eq!(r.handles[0].cursor, None);
+}
+
+#[test]
 fn owner_control_peer_and_owner_delegated_reads_share_one_position_and_exact_buffers() {
     let (mut r, control, direct, token) = fixture();
     assert_eq!(file_cursor::read_owned(owner(3, 4), &mut r), (OS_RESPONSE_OK, 3, 3));

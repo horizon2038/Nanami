@@ -360,7 +360,10 @@ impl Endpoint {
             Err(RequestError::Status(vfs::VFS_RESPONSE_FILE_READ_DECLINED)) => {
                 // The ticket consumed no bytes. Use the pinned description
                 // because the descriptor number may already name another file.
-                vfs::vfs_read_delegated(
+                let fetch = if read.position.is_some() && runtime.vfs_features & vfs::VFS_FEATURE_READ_STREAM != 0 {
+                    vfs::vfs_read_stream
+                } else { vfs::vfs_read_delegated };
+                fetch(
                     runtime.vfs_port,
                     runtime.open_files[read.open].vfs_handle,
                     read.position.unwrap_or(read.offset),

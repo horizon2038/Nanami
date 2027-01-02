@@ -25,6 +25,10 @@ pub const VFS_REQUEST_WRITE_DELEGATED: Word = 0x9110;
 /// filesystem chooses EOF and replies with the count and new end offset.
 pub const VFS_REQUEST_APPEND: Word = 0x913d;
 pub const VFS_REQUEST_APPEND_DELEGATED: Word = 0x913e;
+/// Ordinary read when the caller manages the shared open position. Args
+/// are owned handle, explicit offset, length and READ_CURSOR destination.
+/// May train read-ahead but never advances a VFS cursor. Pread uses READ.
+pub const VFS_REQUEST_READ_STREAM: Word = 0x913f;
 pub const VFS_REQUEST_FSYNC: Word = 0x9111;
 pub const VFS_REQUEST_SYNC: Word = 0x9112;
 pub const VFS_REQUEST_FTRUNCATE: Word = 0x9113;
@@ -484,6 +488,7 @@ pub const VFS_CONTROL_STORAGE_STATUS: Word = 3;
 /// Read-only query. The first reply word after status contains optional operations.
 pub const VFS_CONTROL_FEATURES: Word = 4;
 pub const VFS_FEATURE_APPEND: Word = 1;
+pub const VFS_FEATURE_READ_STREAM: Word = 1 << 1;
 
 pub const VFS_STORAGE_FROZEN: Word = 1 << 0;
 pub const VFS_STORAGE_WRITEBACK_FAILED: Word = 1 << 1;

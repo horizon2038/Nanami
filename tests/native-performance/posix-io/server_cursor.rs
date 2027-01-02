@@ -1,6 +1,27 @@
 //! Actual POSIX read/seek/dup/close/truncate with the provider cursor mocked.
 use super::*;
 
+#[test]
+fn negotiated_read_stream_keeps_one_posix_position_and_leaves_pread_unchanged() {
+    let (mut r, control, direct, _window, data) = setup();
+    r.open_files[0].vfs_cursor = false;
+    r.vfs_features |= vfs::VFS_FEATURE_READ_STREAM;
+    assert_eq!(io::handle_read(&mut r, request(POSIX_REQUEST_READ, 3, 4, 3)), (OS_RESPONSE_OK, 3, 0));
+    assert_eq!(&control[4..7], &data[123..126]);
+    assert_eq!(io::handle_read_direct(&mut r, request(POSIX_REQUEST_READ_DIRECT, 4, 10, 6)), (OS_RESPONSE_OK, 6, 0));
+    assert_eq!(&direct[10..16], &data[126..132]);
+    let positioned = request(POSIX_REQUEST_PREAD_DIRECT, 3, 3, 4);
+    assert_eq!(io::handle_read_direct(&mut r, positioned), (OS_RESPONSE_OK, 4, 0));
+    assert_eq!(&direct[3..7], &data[77..81]);
+    assert_eq!(r.open_files[0].offset, 132);
+    BACKEND.with_borrow(|b| {
+        assert_eq!(b.cursor_position, 7);
+        assert_eq!(b.calls.iter().map(|c| c.code).collect::<Vec<_>>(), [
+            vfs::VFS_REQUEST_READ_STREAM, vfs::VFS_REQUEST_READ_STREAM, vfs::VFS_REQUEST_READ_DELEGATED,
+        ]);
+    });
+}
+
 fn setup() -> (Runtime, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
     let mut r = runtime();
     let mut control = vec![0xa5; 65536];

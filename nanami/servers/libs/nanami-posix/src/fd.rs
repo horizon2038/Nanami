@@ -67,6 +67,16 @@ pub(crate) fn description(runtime: &Runtime, fd: Word) -> Result<Word, RequestEr
         .ok_or(RequestError::Status(nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR))
 }
 
+pub(crate) fn private_file(runtime: &Runtime, fd: Word) -> Option<(Word, Option<Word>)> {
+    let file = runtime.open_files.get(description(runtime, fd).ok()?)?;
+    if !file.active || file.kind != FdKind::Regular || file.ref_count != 1
+        || file.pins != 0 || file.cursor_busy
+    {
+        return None;
+    }
+    Some((file.status_flags, (!file.vfs_cursor).then_some(file.offset)))
+}
+
 pub(crate) fn close(runtime: &mut Runtime, fd: Word) -> Result<Option<Word>, RequestError> {
     let open_index = description(runtime, fd)?;
     let file = &runtime.open_files[open_index];

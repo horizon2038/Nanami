@@ -18,7 +18,8 @@ mod file_burst;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod native {
     use super::super::{
-        identity, metadata, private_memory, LinuxFile, LinuxFileKind, VirtualNode, STAT_SIZE, LINUX_FD_CLOEXEC, LINUX_F_GETFD,
+        descriptors, identity, metadata, posix, private_memory, LinuxFile, LinuxFileKind, VirtualNode,
+        STAT_SIZE, LINUX_FD_CLOEXEC, LINUX_F_GETFD, LINUX_F_GETFL,
     };
     use super::*;
     use core::mem::size_of;
@@ -31,6 +32,7 @@ mod native {
     const _: () =
         assert!(local::IMAGE_OFFSET + size_of::<local::Snapshot>() <= FAULT_RECEIVER_PRIVATE_IMAGE_BYTES);
     const _: () = assert!(local::GETFD == LINUX_F_GETFD && LINUX_FD_CLOEXEC == 1);
+    const _: () = assert!(local::GETFL == LINUX_F_GETFL && local::SEEK_CUR == posix::POSIX_SEEK_CUR);
 
     struct Current<'a> {
         runtime: &'a Runtime,
@@ -100,6 +102,11 @@ mod native {
             let field = identity::GETTERS.iter().find(|(nr, _)| *nr == number)?.1;
             identity::local(root.credentials, field)
                 .or_else(|| Some(identity::read(self.runtime, field)))
+        }
+        fn private_file(&self, fd: Word) -> Option<(Word, Option<Word>)> {
+            let file = self.files.get(fd).filter(|f| f.kind == LinuxFileKind::Posix)?;
+            let (flags, position) = posix::posix_private_file(&self.runtime.posix, file.posix_fd)?;
+            Some((descriptors::regular_status(file.resource, flags), position))
         }
         fn descriptor(&self, fd: Word) -> Option<local::Descriptor> {
             let file = *self.files.get(fd).filter(|file| file.is_open())?;
@@ -231,7 +238,9 @@ mod native {
         } else {
             current.files
         };
-        let mut state = local::Snapshot::capture(&Current { files, ..current });
+        let private = Current { files, ..current };
+        let mut state = local::Snapshot::capture(&private);
+        state.select_file(call, &private);
         if !call.admits(&state, result as Word) {
             runtime.fault_routes[slot].set(Route::Central);
             return Ok(());

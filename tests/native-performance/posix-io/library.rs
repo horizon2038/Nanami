@@ -829,3 +829,23 @@ fn last_alias_retires_the_id_even_while_a_read_keeps_storage_pinned() {
     assert_eq!(fd::alloc_open_file_and_fd(&mut r, FdKind::DevNull, 0, 0).1, 4);
     assert_eq!(fd::description(&r, 4), Ok(id));
 }
+
+#[test]
+fn a_private_file_query_rejects_aliases_pins_and_external_positions() {
+    let mut r = runtime();
+    assert_eq!(fd::private_file(&r, 3), None);
+    assert_eq!(fd::close(&mut r, 4), Ok(None));
+    assert_eq!(fd::private_file(&r, 3), Some((0, Some(123))));
+    assert_eq!(fd::private_file(&r, 4), None);
+    r.open_files[0].vfs_cursor = true;
+    assert_eq!(fd::private_file(&r, 3), Some((0, None)));
+    r.open_files[0].cursor_busy = true;
+    assert_eq!(fd::private_file(&r, 3), None);
+    r.open_files[0].cursor_busy = false;
+    r.open_files[0].ref_count += 1;
+    r.open_files[0].pins += 1;
+    assert_eq!(fd::private_file(&r, 3), None);
+    fd::release_pin(&mut r, 0);
+    assert_eq!(fd::dup(&mut r, 3).1, 0);
+    assert_eq!(fd::private_file(&r, 3), None);
+}

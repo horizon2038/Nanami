@@ -129,6 +129,14 @@ impl local::View for Guest {
             _ => None,
         }
     }
+    fn private_file(&self, fd: Word) -> Option<(Word, Option<Word>)> {
+        if self.shared_files { return None; }
+        match fd {
+            7 => Some((0x802, Some(131))),
+            513 => Some((0, None)),
+            _ => None,
+        }
+    }
     fn descriptor(&self, fd: Word) -> Option<local::Descriptor> {
         if self.shared_files { return None; }
         match fd {
@@ -603,4 +611,34 @@ fn clock_handbacks_leave_memory_untouched() {
         assert_eq!(state.execute(SYS_CLOCK_GETTIME, [1, PAGE, 0], &mut memory), None);
     }
     assert!(memory.stores.is_empty());
+}
+
+#[test]
+fn only_the_selected_exclusive_description_serves_status_and_position_queries() {
+    let guest = Guest::default();
+    let mut state = local::Snapshot::capture(&guest);
+    let call = local::Call::decode(SYS_FCNTL, [7, local::GETFL, 0]).unwrap();
+    assert_eq!(call.resolve(&guest), Some(0x802));
+    assert_eq!(call.resolve(&state), None);
+    state.select_file(call, &guest);
+    assert_eq!(call.resolve(&state), Some(0x802));
+    for (number, args, expected) in [
+        (SYS_LSEEK, [7, 0, 1], Some(131)),
+        (SYS_LSEEK, [7, 1, 1], None),
+        (SYS_LSEEK, [7, 0, 0], None),
+        (SYS_LSEEK, [8, 0, 1], None),
+        (SYS_FCNTL, [7, 4, 0], None),
+        (SYS_FCNTL, [513, 3, 0], None),
+        (SYS_FCNTL, [Word::MAX, 3, 0], None),
+    ] {
+        assert_eq!(state.execute(number, args, |_| unreachable!()), expected);
+    }
+    let cursor = local::Call::decode(SYS_FCNTL, [513, local::GETFL, 0]).unwrap();
+    state.select_file(cursor, &guest);
+    assert_eq!(cursor.resolve(&state), Some(0));
+    assert_eq!(state.execute(SYS_LSEEK, [513, 0, 1], |_| unreachable!()), None);
+    assert_eq!(call.resolve(&state), None);
+    state.select_file(call, &Guest { shared_files: true, ..Guest::default() });
+    assert_eq!(call.resolve(&state), None);
+    assert_eq!(cursor.resolve(&state), None);
 }

@@ -52,8 +52,8 @@ fn byte_page(address: Word, bytes: Word) -> Option<Word> {
 pub const IOV_MAX: Word = 16;
 const IOV_BYTES: Word = 2 * core::mem::size_of::<Word>();
 
-/// Only fields private to the task's descriptor table are stable. Never cache
-/// the offset, O_NONBLOCK, a lock or readiness from an open file description.
+/// Only per-descriptor fields are stable across aliases. A separate
+/// selected description needs exclusive ownership for flags or position.
 #[derive(Clone, Copy, Default)]
 #[repr(transparent)]
 pub struct Descriptor(u8);
@@ -91,6 +91,7 @@ pub trait View {
     fn program_break(&self) -> Word;
     fn session(&self) -> Word;
     fn descriptor(&self, fd: Word) -> Option<Descriptor>;
+    fn private_file(&self, fd: Word) -> Option<(Word, Option<Word>)>;
     fn groups(&self) -> &[u32];
     fn settings(&self) -> Settings;
     fn clock(&self) -> Clock;
@@ -110,6 +111,8 @@ pub enum Call {
     Record(Record),
     Clock(ClockCall),
     DescriptorFlags(Word),
+    FileStatus(Word),
+    FilePosition(Word),
     Read(Word),
     Stat(Word),
     Uname,
@@ -186,6 +189,8 @@ impl Call {
                 priority_bound(a as i32, number == SYS_SCHED_GET_PRIORITY_MAX).map(Self::Constant)
             }
             SYS_FCNTL if a < FD_COUNT && b == GETFD => Some(Self::DescriptorFlags(a)),
+            SYS_FCNTL if b == GETFL => Some(Self::FileStatus(a)),
+            SYS_LSEEK if b == 0 && c == SEEK_CUR => Some(Self::FilePosition(a)),
             SYS_UNAME => Some(Self::Uname),
             SYS_GETRESUID => Some(Self::ResIds(SYS_GETUID)),
             SYS_GETRESGID => Some(Self::ResIds(SYS_GETGID)),
@@ -230,6 +235,8 @@ impl Call {
             }
             Self::ProgramBreak => Some(view.program_break()).filter(|&addr| addr != 0),
             Self::Constant(value) => Some(value),
+            Self::FileStatus(fd) => Some(view.private_file(fd)?.0),
+            Self::FilePosition(fd) => view.private_file(fd)?.1,
             Self::DescriptorFlags(fd) => Some(Word::from(
                 view.descriptor(fd)?.0 & Descriptor::CLOEXEC != 0,
             )),
@@ -315,17 +322,22 @@ pub struct Snapshot {
     // Guest VA only. This is never an alias in the controller's address space.
     input_page: Word,
     output_page: Word,
+    private_fd: Word,
+    file_flags: Word,
+    file_position: Word,
     stat_fd: Word,
     stat: [Word; STAT_WORDS],
     files: [Descriptor; FD_COUNT],
 }
-const _: () = assert!(core::mem::size_of::<Snapshot>() == (14 + IDENTITIES.len() + STAT_WORDS) * WORD + core::mem::size_of::<Settings>() + 6 * WORD + FD_COUNT + 16 * 4);
+const _: () = assert!(core::mem::size_of::<Snapshot>() == (17 + IDENTITIES.len() + STAT_WORDS) * WORD + core::mem::size_of::<Settings>() + 6 * WORD + FD_COUNT + 16 * 4);
 
 // Parent and group changes revoke affected receivers before publication.
 pub const IDENTITIES: [Word; 6] = [
     SYS_GETUID, SYS_GETEUID, SYS_GETGID, SYS_GETEGID, SYS_GETPPID, SYS_GETPGRP,
 ];
 pub const GETFD: Word = 1;
+pub const GETFL: Word = 3;
+pub const SEEK_CUR: Word = 1;
 
 /// All receivers have a register-only entry. Only the private image
 /// also has a validated IPC frame and stack for the Rust dispatcher.
@@ -391,6 +403,9 @@ impl Snapshot {
             groups: core::array::from_fn(|i| view.groups().get(i).copied().unwrap_or(0)),
             input_page: 0,
             output_page: 0,
+            private_fd: UNKNOWN,
+            file_flags: 0,
+            file_position: UNKNOWN,
             stat_fd: UNKNOWN,
             stat: [0; STAT_WORDS],
             files: core::array::from_fn(|fd| view.descriptor(fd).unwrap_or_default()),
@@ -407,6 +422,17 @@ impl Snapshot {
         self.input_page = 0;
         self.output_page = page;
         Some(page)
+    }
+
+    pub fn select_file(&mut self, call: Call, view: &impl View) {
+        self.private_fd = UNKNOWN;
+        if let Call::FileStatus(fd) | Call::FilePosition(fd) | Call::DescriptorFlags(fd) = call {
+            if let Some((flags, position)) = view.private_file(fd) {
+                self.private_fd = fd;
+                self.file_flags = flags;
+                self.file_position = position.unwrap_or(UNKNOWN);
+            }
+        }
     }
 
     pub fn set_stat(&mut self, fd: Word, encode: impl FnOnce(&mut [Word; STAT_WORDS])) {
@@ -529,6 +555,10 @@ impl View for Snapshot {
     fn res_ids(&self, number: Word) -> Option<[Word; 3]> {
         let ids = self.res_ids[usize::from(number == SYS_GETGID)];
         (ids[0] != UNKNOWN).then_some(ids)
+    }
+    fn private_file(&self, fd: Word) -> Option<(Word, Option<Word>)> {
+        (fd != UNKNOWN && fd == self.private_fd)
+            .then_some((self.file_flags, (self.file_position != UNKNOWN).then_some(self.file_position)))
     }
     fn descriptor(&self, fd: Word) -> Option<Descriptor> {
         self.files

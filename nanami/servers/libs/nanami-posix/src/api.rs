@@ -331,6 +331,12 @@ pub fn posix_fcntl_setfd(posix: &Posix, fd: Word, flags: Word) -> Result<(), Req
     ))
 }
 
+/// Stable while the sole descriptor owner is stopped. A VFS cursor can
+/// still supply status flags, but only a local cursor supplies a position.
+pub fn posix_private_file(posix: &Posix, fd: Word) -> Option<(Word, Option<Word>)> {
+    fd::private_file(&posix.state.borrow(), fd)
+}
+
 pub fn posix_fcntl_status_flags(
     posix: &Posix,
     fd: Word,

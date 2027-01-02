@@ -201,8 +201,12 @@ aligned words for bulk output and byte stores for potentially unaligned
 records. A miss has no side effects. The output page belongs to the guest
 and cannot overlap the receiver.
 The controller uses the same native stat encoder for ordinary delivery
-and for the one immutable descriptor in the image. Regular file metadata
-and file positions remain with their owners.
+and for the one immutable descriptor in the image. For a regular file
+the POSIX library can also prove exclusive ownership of a description.
+The snapshot may then include one FD's status flags and, if held locally,
+its current position. A shared file table, dup, fork, queued operation
+or inherited reference prevents capture. Changing a flag, transferring
+bytes or moving the cursor requires handback first.
 
 ## Guest memory in controller calls
 
@@ -243,7 +247,8 @@ The AArch64 table includes placeholders for calls absent from its ABI.
 | Local | `getgroups` | Answer size probes and copy the current supplementary groups to one verified page. Hand back undersized buffers and invalid counts. |
 | Local | `sched_get_priority_min` `sched_get_priority_max` | Return the fixed bounds for a recognized policy. |
 | Local | `brk` | Only a query for an already established break. Allocation and changes require the VM owner. |
-| Local | `fcntl` | Only F_GETFD on a captured private descriptor. Open-description flags and locks remain live. |
+| Local | `fcntl` | F_GETFD on a captured private descriptor or F_GETFL for a selected exclusive regular file. |
+| Local | `lseek` | Only SEEK_CUR with zero displacement and an exclusive, library-owned position. |
 | Local | `fstat` | One captured private FD with fixed metadata. Live provider metadata, dynamic sizes and unverified output go to the controller. |
 | Local | `read` `write` | A read from /dev/zero may directly initialize a verified output range. EOF from /dev/null and discard writes to /dev/null or /dev/zero require no payload access. All other paths retain their normal ownership, offset and blocking semantics. |
 | Local | `getppid` `getpgrp` | Revoke affected receivers before adoption, setpgid or setsid changes these values. |
@@ -262,7 +267,7 @@ The AArch64 table includes placeholders for calls absent from its ABI.
 | Controller | `getitimer` `timer_gettime` `timer_getoverrun` `timerfd_gettime` | Retain the existing vDSO and authoritative timer state. Syscall output may fault. |
 | Controller | `getrandom` | Advance the random stream only once and account for partial copyout. |
 | Local | `readv` `writev` | Only EOF and discard devices with 1–16 aligned iovecs wholly inside the admitted page. All other transfers and invalid input return to the controller. |
-| Controller | `pread64` `pwrite64` `sendfile` `lseek` `getdents64` | Keep I/O submission, partial transfers, shared file positions and append ordering together. |
+| Controller | `pread64` `pwrite64` `sendfile` `getdents64` | Keep I/O submission, partial transfers, shared file positions and append ordering together. |
 | Controller | `open` `openat` `creat` `close` `close_range` `dup` `dup2` `dup3` `pipe` `pipe2` `memfd_create` `pidfd_open` | Allocate or retire descriptions, observe shared descriptor tables and release locks. |
 | Controller | `stat` `lstat` `statx` `getxattr` `lgetxattr` `fgetxattr` `newfstatat` `statfs` `fstatfs` `access` `faccessat` `faccessat2` `getcwd` `readlink` `readlinkat` `name_to_handle_at` `open_by_handle_at` | Resolve identities and permissions under a live root. ABI encoding could move after a provider reply. |
 | Controller | `setxattr` `lsetxattr` `fsetxattr` `listxattr` `llistxattr` `flistxattr` `removexattr` `lremovexattr` `fremovexattr` | Validate arguments and the path or descriptor before reporting the filesystem's extended attribute support. |

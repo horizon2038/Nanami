@@ -202,6 +202,14 @@ pub(super) fn sys_lseek(
     })
 }
 
+pub(super) fn regular_status(open_flags: Word, status: Word) -> Word {
+    let fixed = open_flags & !(LINUX_O_CREAT | LINUX_O_TRUNC | LINUX_O_CLOEXEC
+        | LINUX_O_APPEND | LINUX_O_NONBLOCK);
+    let append = if status & posix::POSIX_O_APPEND != 0 { LINUX_O_APPEND } else { 0 };
+    let nonblock = if status & posix::POSIX_O_NONBLOCK != 0 { LINUX_O_NONBLOCK } else { 0 };
+    fixed | append | nonblock
+}
+
 pub(super) fn sys_fcntl(
     runtime: &mut Runtime,
     pid: Word,
@@ -306,22 +314,7 @@ pub(super) fn sys_fcntl(
             }
             let flags = posix::posix_fcntl_status_flags(&runtime.posix, file.posix_fd, None)
                 .map_err(map_request_error)?;
-            Ok((file.resource
-                & !(LINUX_O_CREAT
-                    | LINUX_O_TRUNC
-                    | LINUX_O_CLOEXEC
-                    | LINUX_O_APPEND
-                    | LINUX_O_NONBLOCK))
-                | if flags & posix::POSIX_O_APPEND != 0 {
-                    LINUX_O_APPEND
-                } else {
-                    0
-                }
-                | if flags & posix::POSIX_O_NONBLOCK != 0 {
-                    LINUX_O_NONBLOCK
-                } else {
-                    0
-                })
+            Ok(regular_status(file.resource, flags))
         }
         LINUX_F_SETFL => {
             let mut file = runtime.linux_file(pid, fd).ok_or(EBADF)?;

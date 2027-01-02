@@ -83,6 +83,8 @@ pub trait View {
     fn program_break(&self) -> Word;
     fn session(&self) -> Word;
     fn descriptor(&self, fd: Word) -> Option<Descriptor>;
+    fn groups(&self) -> &[u32];
+    fn res_ids(&self, number: Word) -> Option<[Word; 3]>;
 }
 
 /// Decode register arguments before consulting task state. Most faults
@@ -99,6 +101,7 @@ pub enum Call {
     Stat(Word),
     Uname,
     ResIds(Word),
+    Groups(Word),
     Priority,
     Affinity,
     Discard(Word, Word),
@@ -118,7 +121,7 @@ impl Call {
             SYS_BRK if a == 0 => Some(Self::ProgramBreak),
             SYS_SCHED_YIELD => Some(Self::Constant(0)),
             SYS_GETPGID | SYS_GETSID => Some(Self::Job { target: a, session: number == SYS_GETSID }),
-            SYS_GETGROUPS if (a as i32) >= 0 => Some(Self::Constant(0)),
+            SYS_GETGROUPS if (a as i32) >= 0 => Some(Self::Groups(a as u32 as Word)),
             // sched_getscheduler also reports the mutable per-task reset flag.
             SYS_SCHED_GET_PRIORITY_MAX | SYS_SCHED_GET_PRIORITY_MIN => {
                 priority_bound(a as i32, number == SYS_SCHED_GET_PRIORITY_MAX).map(Self::Constant)
@@ -156,6 +159,10 @@ impl Call {
         match self {
             Self::ReadVector { .. } | Self::DiscardVector { .. } | Self::Stat(_)
             | Self::Uname | Self::ResIds(_) | Self::Priority | Self::Affinity => None,
+            Self::Groups(size) => {
+                let count = view.groups().len();
+                (size == 0 || count == 0).then_some(count)
+            }
             Self::TaskId => Some(view.pid()),
             Self::Identity(nr) => view.identity(nr),
             Self::Job { target, session } => {
@@ -180,7 +187,8 @@ impl Call {
         match self {
             Self::Uname | Self::Priority => result == 0,
             Self::Affinity => result == WORD && view.cpu_mask() != 0,
-            Self::ResIds(number) => result == 0 && view.identity(number).is_some(),
+            Self::ResIds(number) => result == 0 && view.res_ids(number).is_some(),
+            Self::Groups(size) => result == view.groups().len() && (size == 0 || size >= result),
             Self::Stat(fd) => result == 0 && view.descriptor(fd).is_some(),
             Self::Read(fd) if result != 0 =>
                 view.descriptor(fd).is_some_and(|d| d.0 & Descriptor::ZERO != 0),
@@ -194,6 +202,7 @@ impl Call {
 
     pub fn writes_memory(self, result: Word) -> bool {
         match self {
+            Self::Groups(size) => size != 0 && result != 0,
             Self::Read(_) => result != 0,
             Self::Stat(_) | Self::Uname | Self::ResIds(_) | Self::Priority | Self::Affinity => true,
             _ => false,
@@ -204,6 +213,7 @@ impl Call {
     // every output (including aliases) before the first observable store.
     fn output_page(self, [a, b, c]: [Word; 3], result: Word) -> Option<Word> {
         match self {
+            Self::Groups(size) if size >= result && result <= 16 => byte_page(b, result * 4),
             Self::Stat(_) => word_page(b, STAT_WORDS * WORD),
             Self::Read(_) => word_page(b, result),
             Self::Uname => byte_page(a, fixed_abi::UTS.len()),
@@ -234,6 +244,9 @@ pub struct Snapshot {
     session: Word,
     cpu_mask: Word,
     ids: [Word; IDENTITIES.len()],
+    res_ids: [[Word; 3]; 2],
+    group_count: Word,
+    groups: [u32; 16],
     // Guest VA only. This is never an alias in the controller's address space.
     input_page: Word,
     output_page: Word,
@@ -241,7 +254,7 @@ pub struct Snapshot {
     stat: [Word; STAT_WORDS],
     files: [Descriptor; FD_COUNT],
 }
-const _: () = assert!(core::mem::size_of::<Snapshot>() == (7 + IDENTITIES.len() + STAT_WORDS) * 8 + FD_COUNT);
+const _: () = assert!(core::mem::size_of::<Snapshot>() == (14 + IDENTITIES.len() + STAT_WORDS) * WORD + FD_COUNT + 16 * 4);
 
 // Parent and group changes revoke affected receivers before publication.
 pub const IDENTITIES: [Word; 6] = [
@@ -306,6 +319,9 @@ impl Snapshot {
             session: view.session(),
             cpu_mask: view.cpu_mask(),
             ids: IDENTITIES.map(|nr| view.identity(nr).unwrap_or(UNKNOWN)),
+            res_ids: [SYS_GETUID, SYS_GETGID].map(|nr| view.res_ids(nr).unwrap_or([UNKNOWN; 3])),
+            group_count: view.groups().len(),
+            groups: core::array::from_fn(|i| view.groups().get(i).copied().unwrap_or(0)),
             input_page: 0,
             output_page: 0,
             stat_fd: UNKNOWN,
@@ -340,8 +356,11 @@ impl Snapshot {
     #[inline]
     pub fn execute(&self, number: Word, args: [Word; 3], mut memory: impl UserMemory) -> Option<Word> {
         let call = Call::decode(number, args)?;
-        if self.output_page != 0 && call.writes_memory(args[2]) {
-            return self.copyout(call, args, &mut memory);
+        // Only reads and getgroups have a variable-length output. The
+        // third argument of getgroups is unused and may contain anything.
+        let count = if matches!(call, Call::Groups(_)) { self.group_count } else { args[2] };
+        if self.output_page != 0 && call.writes_memory(count) {
+            return self.copyout(call, args, count, &mut memory);
         }
         let (fd, page, write) = match call {
             Call::ReadVector { fd, page } => (fd, page, false),
@@ -358,8 +377,8 @@ impl Snapshot {
     // All rejection points precede the first store. In particular the
     // next syscall may supply a different FD, address and length.
     #[inline(never)]
-    fn copyout(&self, call: Call, args: [Word; 3], memory: &mut impl UserMemory) -> Option<Word> {
-        if call.output_page(args, args[2])? != self.output_page { return None; }
+    fn copyout(&self, call: Call, args: [Word; 3], count: Word, memory: &mut impl UserMemory) -> Option<Word> {
+        if call.output_page(args, count)? != self.output_page { return None; }
         match call {
             Call::Stat(fd) if fd == self.stat_fd && self.descriptor(fd).is_some() => {
                 for (index, value) in self.stat.iter().enumerate() {
@@ -379,8 +398,16 @@ impl Snapshot {
                 return Some(WORD);
             }
             Call::ResIds(number) => {
-                let value = (self.identity(number)? as u32).to_ne_bytes();
-                for &address in &args { memory.store_bytes(address, &value); }
+                let ids = self.res_ids(number)?;
+                for (address, id) in args.into_iter().zip(ids) {
+                    memory.store_bytes(address, &(id as u32).to_ne_bytes());
+                }
+            }
+            Call::Groups(_) => {
+                for (index, group) in self.groups.get(..count)?.iter().enumerate() {
+                    memory.store_bytes(args[1] + index * 4, &group.to_ne_bytes());
+                }
+                return Some(count);
             }
             _ => return call.resolve(self),
         }
@@ -416,6 +443,13 @@ impl View for Snapshot {
     fn identity(&self, number: Word) -> Option<Word> {
         let index = IDENTITIES.iter().position(|&nr| nr == number)?;
         self.ids.get(index).copied().filter(|&v| v != UNKNOWN)
+    }
+    fn groups(&self) -> &[u32] {
+        self.groups.get(..self.group_count).unwrap_or_default()
+    }
+    fn res_ids(&self, number: Word) -> Option<[Word; 3]> {
+        let ids = self.res_ids[usize::from(number == SYS_GETGID)];
+        (ids[0] != UNKNOWN).then_some(ids)
     }
     fn descriptor(&self, fd: Word) -> Option<Descriptor> {
         self.files

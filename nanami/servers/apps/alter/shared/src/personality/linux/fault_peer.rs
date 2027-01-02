@@ -34,50 +34,44 @@ mod native {
 
     struct Current<'a> {
         runtime: &'a Runtime,
-        pid: Word,
-        brk: Word,
-        parent: Word,
-        group: Word,
-        session: Word,
-        cpu_mask: Word,
-        credentials: nanami_client::vfs::PathCredentials,
+        task: &'a crate::state::ManagedProcess,
         files: &'a [LinuxFile],
     }
 
     fn current_view(runtime: &Runtime, slot: usize) -> Current<'_> {
         let task = &runtime.managed[slot];
-        Current {
-            runtime,
-            pid: task.pid,
-            brk: task.program_break,
-            parent: task.parent_pid,
-            group: task.job.group,
-            session: task.job.session,
-            cpu_mask: task.cpu_mask,
-            credentials: task.rootfs.credentials,
-            files: &task.files,
-        }
+        Current { runtime, task, files: &task.files }
     }
 
     impl local::View for Current<'_> {
-        fn pid(&self) -> Word {
-            self.pid
+        fn pid(&self) -> Word { self.task.pid }
+        fn session(&self) -> Word { self.task.job.session }
+        fn program_break(&self) -> Word { self.task.program_break }
+        fn cpu_mask(&self) -> Word { self.task.cpu_mask }
+        fn groups(&self) -> &[u32] {
+            let root = &self.task.rootfs;
+            &root.groups[..root.group_count as usize]
         }
-        fn session(&self) -> Word { self.session }
-        fn program_break(&self) -> Word {
-            self.brk
-        }
-        fn cpu_mask(&self) -> Word {
-            self.cpu_mask
+        fn res_ids(&self, number: Word) -> Option<[Word; 3]> {
+            let root = &self.task.rootfs;
+            if root.root_len == 0 { return Some([self.identity(number)?; 3]); }
+            Some([root.real_credentials, root.credentials, root.saved_credentials].map(|ids| {
+                if number == SYS_GETUID { ids.uid as Word } else { ids.gid as Word }
+            }))
         }
         fn identity(&self, number: Word) -> Option<Word> {
+            let root = &self.task.rootfs;
             match number {
-                SYS_GETPPID => return Some(self.parent.max(1)),
-                SYS_GETPGRP => return Some(self.group),
+                SYS_GETPPID => return Some(self.task.parent_pid.max(1)),
+                SYS_GETPGRP => return Some(self.task.job.group),
+                SYS_GETUID if root.root_len != 0 => return Some(root.real_credentials.uid as Word),
+                SYS_GETEUID if root.root_len != 0 => return Some(root.credentials.uid as Word),
+                SYS_GETGID if root.root_len != 0 => return Some(root.real_credentials.gid as Word),
+                SYS_GETEGID if root.root_len != 0 => return Some(root.credentials.gid as Word),
                 _ => {}
             }
             let field = identity::GETTERS.iter().find(|(nr, _)| *nr == number)?.1;
-            identity::local(self.credentials, field)
+            identity::local(root.credentials, field)
                 .or_else(|| self.runtime.identity_cache.cached(self.runtime.posix_port, field))
         }
         fn descriptor(&self, fd: Word) -> Option<local::Descriptor> {
@@ -159,10 +153,6 @@ mod native {
         // A deferred mmap bypasses that check and cannot enter a receiver.
         if task.pid != pid || task.trace_enabled || task.mmap_waiting
             || task.rootfs.user_ids.serial != 0
-            // The local reply only encodes one pair of IDs and no groups.
-            || task.rootfs.real_credentials != task.rootfs.credentials
-            || task.rootfs.saved_credentials != task.rootfs.credentials
-            || task.rootfs.group_count != 0
             || task.rootfs.pid_namespace.init != 0
             || task.diagnostics_enabled
             || task.exited

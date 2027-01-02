@@ -18,7 +18,7 @@ The program reads the syscall number from the fault registers. Its
 snapshot stores the Linux thread group ID for getpid and the native task
 ID for gettid. These can differ even when both threads use the same VM.
 The snapshot also contains the parent ID for getppid and the process
-group ID for getpgrp. Credential slots come from the POSIX session cache. An
+group ID for getpgrp. Credential slots come from the rooted task or its POSIX session. An
 uninitialized slot or a syscall outside this set returns the pending
 fault to the controller before producing a result.
 
@@ -226,8 +226,8 @@ The AArch64 table includes placeholders for calls absent from its ABI.
 | Placement | Calls | Constraint or next useful split |
 |---|---|---|
 | Local | `getpid` `gettid` | A shared VM uses per-thread snapshots of both IDs. A sole leader uses its own PID for both. |
-| Local | `getuid` `getgid` `geteuid` `getegid` | Snapshot only values already confirmed by the same immutable POSIX session. Cold fields return to Alter. |
-| Local | `getgroups` | Valid counts return zero supplementary groups. Invalid counts take the normal error path. |
+| Local | `getuid` `getgid` `geteuid` `getegid` | Capture rooted real and effective IDs separately, including zero. Use cached POSIX values only for unrooted tasks. |
+| Local | `getgroups` | Answer size probes and copy the current supplementary groups to one verified page. Hand back undersized buffers and invalid counts. |
 | Local | `sched_get_priority_min` `sched_get_priority_max` | Return the fixed bounds for a recognized policy. |
 | Local | `brk` | Only a query for an already established break. Allocation and changes require the VM owner. |
 | Local | `fcntl` | Only F_GETFD on a captured private descriptor. Open-description flags and locks remain live. |

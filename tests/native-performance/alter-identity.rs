@@ -226,11 +226,17 @@ impl<F: FnMut(Word) -> Word> local::UserMemory for F {
 struct Guest {
     cpu_mask: Word,
     shared_files: bool,
+    groups: Vec<u32>,
+    ids: Option<[Word; 3]>,
 }
 
 impl local::View for Guest {
     fn pid(&self) -> Word { 42 }
     fn session(&self) -> Word { 15 }
+    fn groups(&self) -> &[u32] { &self.groups }
+    fn res_ids(&self, number: Word) -> Option<[Word; 3]> {
+        Some(self.ids.unwrap_or([self.identity(number)?; 3]))
+    }
     fn cpu_mask(&self) -> Word { self.cpu_mask }
     fn program_break(&self) -> Word { 0x40000 }
     fn identity(&self, number: Word) -> Option<Word> {
@@ -387,17 +393,43 @@ fn local_output_checks_the_current_span_before_storing_any_words() {
     assert_eq!(writes, vec![(page + 8, 0), (page + 16, 0)]);
 }
 
+const PAGE: Word = 0x90000;
+struct Output([u8; local::PAGE]);
+impl local::UserMemory for &mut Output {
+    fn load(&mut self, _: Word) -> Word { panic!("unexpected guest load") }
+    fn store(&mut self, p: Word, value: Word) {
+        self.0[p - PAGE..p - PAGE + 8].copy_from_slice(&value.to_ne_bytes());
+    }
+    fn store_byte(&mut self, p: Word, value: u8) { self.0[p - PAGE] = value; }
+}
+
+#[test]
+fn distinct_real_effective_saved_ids_and_groups_use_only_the_proved_page() {
+    let mut state = local::Snapshot::capture(&Guest {
+        groups: vec![7, 10, 2500], ids: Some([1000, 0, 3000]), ..Guest::default()
+    });
+    let mut out = Output([0xa5; local::PAGE]);
+    let args = [3, PAGE + 1, 0];
+    let groups = local::Call::decode(SYS_GETGROUPS, args).unwrap();
+    assert!(groups.admits(&state, 3));
+    assert!(!groups.admits(&state, 0));
+    assert_eq!(state.execute(SYS_GETGROUPS, [0, Word::MAX, 0], &mut out), Some(3));
+    assert_eq!(state.execute(SYS_GETGROUPS, args, &mut out), None);
+    assert_eq!(state.authorize_call(groups, args, 3), Some(PAGE));
+    for invalid in [[2, PAGE, 0], [3, PAGE+local::PAGE-11, 0], [3, 0, 0], [Word::MAX, PAGE, 0]] {
+        assert_eq!(state.execute(SYS_GETGROUPS, invalid, &mut out), None);
+    }
+    assert!(out.0.iter().all(|&v| v == 0xa5));
+    for extra in [0, Word::MAX] {
+        assert_eq!(state.execute(SYS_GETGROUPS, [24, PAGE + 1, extra], &mut out), Some(3));
+    }
+    assert_eq!(&out.0[..14], &[0xa5, 7,0,0,0, 10,0,0,0, 196,9,0,0, 0xa5]);
+    assert_eq!(state.execute(SYS_GETRESUID, [PAGE + 1, PAGE + 5, PAGE + 9], &mut out), Some(0));
+    assert_eq!(&out.0[..14], &[0xa5, 232,3,0,0, 0,0,0,0, 184,11,0,0, 0xa5]);
+}
+
 #[test]
 fn receiver_proves_all_output_addresses_before_writing_fixed_records() {
-    const PAGE: Word = 0x90000;
-    struct Output([u8; local::PAGE]);
-    impl local::UserMemory for &mut Output {
-        fn load(&mut self, _: Word) -> Word { panic!("unexpected guest load") }
-        fn store(&mut self, p: Word, value: Word) {
-            self.0[p - PAGE..p - PAGE + 8].copy_from_slice(&value.to_ne_bytes());
-        }
-        fn store_byte(&mut self, p: Word, value: u8) { self.0[p - PAGE] = value; }
-    }
     let mut state = local::Snapshot::capture(&Guest { cpu_mask: 0b1011, ..Guest::default() });
     let mut out = Output([0xa5; local::PAGE]);
     let start = PAGE + 1;

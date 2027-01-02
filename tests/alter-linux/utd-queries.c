@@ -2,6 +2,7 @@
  * Build once with gcc -O2 -static -no-pie. Use the same binary in both modes. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <grp.h>
 #include <stdint.h>
 #include <signal.h>
 #include <stdio.h>
@@ -29,6 +30,36 @@ static int check(long pid, long group, long session) {
         CHECK(syscall(SYS_sched_yield) == 0);
         CHECK(syscall(SYS_getpgrp) == group);
     }
+    return 0;
+}
+
+static int credentials(void) {
+    /* Only change credentials in a throwaway child started as guest root. */
+    static struct {
+        uid_t user[3];
+        gid_t group[3], extra[4];
+    } __attribute__((aligned(4096))) result;
+    const gid_t extra[] = { 42, 101, 2048 };
+    if (geteuid() != 0) return 0;
+    CHECK(!setgroups(3, extra));
+    CHECK(!setresgid(203, 204, 205));
+    CHECK(!setresuid(301, 302, 303));
+    for (int i = 0; i < 256; i++) {
+        result.extra[3] = 9000;
+        CHECK(syscall(SYS_getuid) == 301 && syscall(SYS_geteuid) == 302);
+        CHECK(syscall(SYS_getgid) == 203 && syscall(SYS_getegid) == 204);
+        CHECK(syscall(SYS_getgroups, 0, NULL) == 3);
+        CHECK(syscall(SYS_getgroups, 4, result.extra) == 3);
+        CHECK(!getresuid(result.user, result.user + 1, result.user + 2));
+        CHECK(!getresgid(result.group, result.group + 1, result.group + 2));
+        for (int n = 0; n < 3; n++) {
+            CHECK(result.extra[n] == extra[n]);
+            CHECK(result.user[n] == (uid_t)(301 + n));
+            CHECK(result.group[n] == (gid_t)(203 + n));
+        }
+        CHECK(result.extra[3] == 9000);
+    }
+    CHECK(syscall(SYS_getgroups, 2, result.extra) == -1 && errno == EINVAL);
     return 0;
 }
 
@@ -75,7 +106,7 @@ int main(void) {
         CHECK(syscall(SYS_getpgid, pid) == group);
         CHECK(!check(self, self, session));
         CHECK(syscall(SYS_getsid, pid) == session);
-        _exit(0);
+        _exit(credentials());
     }
     int status;
     CHECK(waitpid(child, &status, 0) == child && status == 0);

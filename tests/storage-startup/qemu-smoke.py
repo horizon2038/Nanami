@@ -14,6 +14,8 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--image", type=Path, required=True)
 parser.add_argument("--fault", choices=("none", "write", "flush"), default="none")
 parser.add_argument("--before", action="store_true")
+parser.add_argument("--accel", choices=("tcg", "kvm"), default="tcg")
+parser.add_argument("--periodic", action="store_true", help="require the fault before explicit sync")
 parser.add_argument("--desktop", action="store_true", help="also exercise Tiny Core stale X lock/restart")
 parser.add_argument("--logs", type=Path, required=True)
 parser.add_argument("--probe", type=Path, help="Install this native probe only into the disposable disk")
@@ -21,6 +23,8 @@ parser.add_argument("--write-cache", choices=("on", "off"), default="on")
 args = parser.parse_args()
 assert args.image.is_file() and not args.image.is_symlink()
 assert not args.before or args.fault != "none"
+assert not args.periodic or (args.fault != "none" and not args.before)
+assert args.fault != "flush" or args.write_cache == "on"
 assert not args.desktop or args.fault == "none"
 repo = Path(__file__).resolve().parents[2]
 firmware = repo / "spencer/a9nloader-rs/tools"
@@ -72,7 +76,8 @@ with tempfile.TemporaryDirectory(prefix="nanami-storage-startup-",
         backing = f"blkdebug:{configuration}:{disk}"
     serial = logs / "serial.log"
     qmp_path = work / "qmp.sock"
-    command = ["qemu-system-x86_64", "-machine", "hpet=on,i8042=off", "-cpu", "max",
+    command = ["qemu-system-x86_64", "-machine", "hpet=on,i8042=off",
+        "-accel", args.accel, "-cpu", "host" if args.accel == "kvm" else "max",
         "-smp", "4", "-m", "4G", "-display", "none", "-serial", f"file:{serial}",
         "-qmp", f"unix:{qmp_path},server=on,wait=off",
         "-fw_cfg", "name=opt/ovmf/X-PciMmio64Mb,string=0",
@@ -136,7 +141,7 @@ with tempfile.TemporaryDirectory(prefix="nanami-storage-startup-",
 
             qmp("qmp_capabilities")
             wait_for(lambda text: "[              honoka] online" in text
-                     and "font init end" in text
+                     and ("input-ready" in text or "font init end" in text)
                      and "usb-server] input attached" in text)
             if not args.before:
                 cache = "enabled" if args.write_cache == "on" else "disabled"
@@ -145,12 +150,20 @@ with tempfile.TemporaryDirectory(prefix="nanami-storage-startup-",
             mode = ""
             if args.before:
                 mode = " --before"
+            elif args.periodic:
+                mode = " --periodic"
             elif args.fault != "none":
                 mode = " --fault"
             type_text("storage-startup-probe" + mode + "\n")
             marker = "STORAGE-BEFORE-PASS" if args.before else "STORAGE-STARTUP-PASS"
             text = wait_for(lambda text: marker in text)
-            print(next(line for line in text.splitlines() if marker in line), flush=True)
+            passed = next(line for line in text.splitlines() if marker in line)
+            if args.periodic:
+                assert "STORAGE-PERIODIC-PASS cached=512" in text
+                operation = 1 if args.fault == "write" else 2
+                assert f"operation={operation} " in passed, passed
+                print("PASS periodic fault latched before sync and dirty bytes readable", flush=True)
+            print(passed, flush=True)
             time.sleep(1)
             if not args.before:
                 type_text("nanami-info storage\n")

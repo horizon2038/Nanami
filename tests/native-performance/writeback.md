@@ -3,11 +3,13 @@
 ## Periodic device barriers
 
 Periodic FLUSH commands use the device completion port by default. The
-block session owner registers a notification slot without allocating a DMA
-window. Set `NANAMI_EXT2_ASYNC_BARRIERS=0` to disable the periodic path or
-`NANAMI_AHCI_ASYNC_WRITEBACK=0` to disable it on the device. Unsupported
-providers use synchronous writeback. Experimental transfers on an additional
-window still need the explicit asynchronous read and writeback options.
+block session owner registers a notification slot. USB also offers a separate
+2 MiB shared window for periodic writes. The driver copies each extent into
+private DMA memory and serializes the command with all other disk access.
+A provider with only FLUSH support accepts synchronous writes followed by an
+asynchronous barrier. A provider without either feature uses synchronous
+writeback. Set `NANAMI_EXT2_ASYNC_BARRIERS=0` to disable periodic submission
+or `NANAMI_AHCI_ASYNC_WRITEBACK=0` to disable it on AHCI.
 
 The ext2 server submits coalesced writes. It returns to dispatch with dirty
 rows pinned while the device makes them durable. In a mixed batch, the data
@@ -23,7 +25,16 @@ stay dirty for the next batch without waiting for the first fence. Stores can re
 entries while the last fence is pending. Each replacement drops its old
 selection so the earlier completion cannot clean new bytes.
 
-Explicit sync, freeze, pressure and range submission drain pending barriers.
+For a batch larger than the USB write window, ext2 pins the unsent suffix
+in cache. It copies the next extent after collecting the preceding ticket.
+A conflicting store preserves the original bytes once, up to the smaller of
+the staging capacity and 1 MiB for this pass. Exhaustion forces a drain
+before the store. Under pressure the cache may grow within its existing
+reserve without relocating a pinned block. The watchdog probes for a lost
+notification after a full interval without progress. This avoids a second
+blocking call to a busy provider while completions are arriving normally.
+
+Explicit sync, freeze, reserve exhaustion and range submission drain pending barriers.
 A failed write or fence latches an error with its data or metadata stage.
 Cache misses that require the same device can still wait.
 
@@ -458,6 +469,20 @@ python3 tests/storage-startup/qemu-smoke.py --image <test-image> \
   --fault write --logs out/storage-startup-write
 python3 tests/storage-startup/qemu-smoke.py --image <test-image> \
   --fault flush --logs out/storage-startup-flush
+```
+
+For the periodic path, pass the guest executable via `--probe` so the
+runner installs it on the disposable copy. The guest checks the failure
+before calling sync and reads back the 512 dirty bytes. The runner checks
+the reported operation against the injected fault. Add `--accel kvm` on
+Linux hosts with KVM access.
+
+```sh
+for fault in write flush
+do
+  python3 tests/storage-startup/qemu-smoke.py --image "$IMAGE" --probe "$PROBE" \
+    --fault "$fault" --periodic --logs "out/storage-periodic-$fault"
+done
 ```
 
 The runner clones the input regular file and boots USB BOT with four CPUs.

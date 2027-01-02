@@ -25,9 +25,10 @@ fn main() -> nanami_runtime::NanamiResult {
     let port = ipc::process_slot_descriptor(SLOT_VFS);
     let (shared, bytes) = vfs::vfs_attach_shared_memory(port, 0x4000)?;
     assert!(shared != 0 && bytes >= 0x1000);
-    let fault = nanami_runtime::process_arg(1) == Some(b"--fault")
-        || nanami_runtime::process_arg(1) == Some(b"--before");
-    let before = nanami_runtime::process_arg(1) == Some(b"--before");
+    let mode = nanami_runtime::process_arg(1);
+    let before = mode == Some(b"--before");
+    let periodic = mode == Some(b"--periodic");
+    let fault = before || periodic || mode == Some(b"--fault");
 
     let first = b"/storage-probe-a";
     let second = b"/storage-probe-b";
@@ -46,6 +47,29 @@ fn main() -> nanami_runtime::NanamiResult {
         }
         assert_eq!(vfs::vfs_write(port, file, 0, 512, 512)?, 512);
         vfs::vfs_close(port, file)?;
+        if periodic {
+            // Observe the background failure before an explicit sync can
+            // initiate a write of its own.
+            registry::connect_timer_service(26)?;
+            let timer = ipc::process_slot_descriptor(26);
+            let mut failed = false;
+            for _ in 0..100 {
+                nanami_client::timer::timer_service_sleep_milliseconds(timer, 100)?;
+                vfs::vfs_storage_status(port)?;
+                let report = unsafe { (shared as *const vfs::StorageStatus).read_unaligned() };
+                if report.flags & vfs::VFS_STORAGE_WRITEBACK_FAILED != 0 {
+                    failed = true;
+                    break;
+                }
+            }
+            assert!(failed, "periodic writeback error missing before sync");
+            let file = vfs::vfs_open(port, 0, path(shared, b"/storage-probe-data"))?;
+            assert_eq!(vfs::vfs_read(port, file, 0, 512, 512)?, 512);
+            let cached = unsafe { core::slice::from_raw_parts((shared + 512) as *const u8, 512) };
+            assert!(cached.iter().all(|byte| *byte == 0x5a));
+            vfs::vfs_close(port, file)?;
+            nanami_runtime::println!("STORAGE-PERIODIC-PASS cached=512");
+        }
         assert!(
             vfs::vfs_sync(port).is_err(),
             "injected I/O failure was not observed"

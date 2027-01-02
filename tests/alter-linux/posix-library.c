@@ -55,6 +55,41 @@ static int lock_test(int dir, int fd) {
     return 0;
 }
 
+static int metadata_test(const char *path, int dir, int fd) {
+    char link[128];
+    int bytes = snprintf(link, sizeof link, "%s/alias", path);
+    CHECK(bytes > 0 && (size_t)bytes < sizeof link);
+    CHECK(symlinkat("body", dir, "alias") == 0);
+    struct stat before, st;
+    CHECK(fstat(fd, &before) == 0);
+    for (int i = 0; i < 16; ++i) {
+        CHECK(stat(link, &st) == 0 && st.st_ino == before.st_ino && st.st_size == 4096);
+    }
+    CHECK(lstat(link, &st) == 0 && S_ISLNK(st.st_mode));
+    CHECK(stat(link, &st) == 0 && st.st_ino == before.st_ino);
+
+    // Replace the symlink, change the inode reached by the old target
+    // and leave the parent's open description intact.
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        int next = openat(dir, "next", O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (next < 0 || write(next, "new", 3) != 3 || close(next)
+            || fchmod(fd, 0640) || symlinkat("next", dir, "pending")
+            || renameat(dir, "pending", dir, "alias")) _exit(8);
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+    CHECK(stat(link, &st) == 0 && st.st_ino != before.st_ino && st.st_size == 3);
+    CHECK(fstat(fd, &st) == 0 && st.st_ino == before.st_ino && (st.st_mode & 0777) == 0640);
+    CHECK(unlinkat(dir, "next", 0) == 0);
+    CHECK(stat(link, &st) < 0 && errno == ENOENT);
+    CHECK(lstat(link, &st) == 0 && S_ISLNK(st.st_mode));
+    CHECK(unlinkat(dir, "alias", 0) == 0);
+    return 0;
+}
+
 int main(void) {
     char path[] = "posix-test-XXXXXX";
     CHECK(mkdtemp(path) != NULL);
@@ -105,6 +140,7 @@ int main(void) {
                trial, (long long)(copies - start), (long long)(seeks - copies),
                (long long)(stats - seeks), (long long)(reads - stats), (long long)(opens - reads));
     }
+    CHECK(metadata_test(path, dir, fd) == 0);
     CHECK(renameat(dir, "body", dir, "renamed") == 0);
     CHECK(ftruncate(fd, 11) == 0);
     CHECK(fdatasync(fd) == 0);

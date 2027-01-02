@@ -635,3 +635,91 @@ fn descriptor_attributes_use_owned_handle_and_effective_session_ids() {
     assert_eq!(namespace::setattr(&mut f.runtime, Word::MAX, VFS_PATH_CHOWN, 0, None), Err(PathError::Transport(RequestError::Status(OS_RESPONSE_INVALID_DESCRIPTOR))));
     assert!(ATTR.with(|a| a.take()).is_none());
 }
+
+#[test]
+fn metadata_resolves_require_exact_root_identity_flags_name_and_revision() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Release};
+    let revision = AtomicUsize::new(11);
+    let mut f = Fixture::new();
+    unsafe { f.runtime.metadata.track(revision.as_ptr() as Word); }
+    let mut request = f.request();
+    request.operation = VFS_PATH_RESOLVE;
+    request.target_bytes = 0;
+    request.flags = VFS_PATH_WITH_METADATA | VFS_PATH_WITH_ATTRIBUTES | VFS_PATH_FOLLOW_FINAL;
+    f.set_request(request);
+    let prefix = std::mem::size_of::<PathStat>();
+    let mut reply = vec![0u8; prefix];
+    reply[0] = 9;
+    reply.extend_from_slice(b"/lib/file");
+    BACKEND.with_borrow_mut(|b| b.path = reply.clone());
+    let call = |f: &mut Fixture| namespace::rooted(&mut f.runtime, 0, namespace::Open::Query);
+    let count = || BACKEND.with_borrow(|b| b.requests.len());
+    let expected = Ok((reply.len(), VFS_FILE_TYPE_REGULAR));
+    assert_eq!(call(&mut f), expected);
+    f.client[1024..1024 + reply.len()].fill(0xa5);
+    assert_eq!(call(&mut f), expected);
+    assert_eq!(&f.client[1024..1024 + reply.len()], &reply);
+    assert_eq!(count(), 1);
+    f.client[128..133].copy_from_slice(b"/home");
+    assert_eq!(call(&mut f), expected);
+    f.runtime.session.euid = 1000;
+    assert_eq!(call(&mut f), expected);
+    f.runtime.session.egid = 1010;
+    assert_eq!(call(&mut f), expected);
+    assert_eq!(call(&mut f), expected);
+    assert_eq!(count(), 4);
+    request.flags &= !VFS_PATH_FOLLOW_FINAL;
+    f.set_request(request);
+    assert_eq!(call(&mut f), expected);
+    // Change a byte by 8 so the placement hint stays the same.
+    f.client[256] += 8;
+    assert_eq!(call(&mut f), expected);
+    assert_eq!(count(), 6);
+    revision.store(12, Release);
+    BACKEND.with_borrow_mut(|b| b.path[0] = 10);
+    assert_eq!(call(&mut f), expected);
+    assert_eq!(f.client[1024], 10);
+    assert_eq!(count(), 7);
+    request.output_bytes = reply.len() - 1;
+    f.set_request(request);
+    assert_eq!(call(&mut f), Err(PathError::Filesystem(VFS_PATH_ERROR_INVALID)));
+    assert_eq!(count(), 8);
+    // A cached reply cannot bypass input bounds or a smaller private window.
+    request.path_bytes = 4097;
+    f.set_request(request);
+    assert_eq!(call(&mut f), Err(PathError::Filesystem(VFS_PATH_ERROR_INVALID)));
+    assert_eq!(count(), 8);
+}
+
+#[test]
+fn directory_descriptors_missing_files_and_offline_tracking_always_revalidate() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Release};
+    let revision = AtomicUsize::new(0);
+    let mut f = Fixture::new();
+    unsafe { f.runtime.metadata.track(revision.as_ptr() as Word); }
+    let dir = fd::alloc_open_file_and_fd(&mut f.runtime, FdKind::Directory, 7, 0).unwrap();
+    let mut request = f.request();
+    request.operation = VFS_PATH_RESOLVE;
+    request.target_bytes = 0;
+    request.flags = VFS_PATH_WITH_METADATA | VFS_PATH_ALLOW_MISSING;
+    f.set_request(request);
+    BACKEND.with_borrow_mut(|b| {
+        b.path = vec![0; std::mem::size_of::<PathMetadata>()];
+        b.path.extend_from_slice(b"/file");
+    });
+    let twice = |f: &mut Fixture| {
+        for _ in 0..2 {
+            namespace::rooted(&mut f.runtime, 0, namespace::Open::Query).unwrap();
+        }
+    };
+    twice(&mut f);
+    revision.store(3, Release);
+    request.directory = dir;
+    f.set_request(request);
+    twice(&mut f);
+    request.directory = VFS_PATH_DIRECTORY_ROOT;
+    f.set_request(request);
+    BACKEND.with_borrow_mut(|b| b.kind = 0);
+    twice(&mut f);
+    BACKEND.with_borrow(|b| assert_eq!(b.requests.len(), 6));
+}

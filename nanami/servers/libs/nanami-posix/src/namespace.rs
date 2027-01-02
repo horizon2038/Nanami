@@ -248,7 +248,7 @@ pub(crate) fn rooted(
             );
         }
         if resolve_only {
-            // Preserve virtual/fallback opens even when this proxy cannot own
+            // Preserve virtual/fallback opens even when the table cannot hold
             // another FD. No VFS handle may be acquired on this route.
             request.operation = VFS_PATH_RESOLVE;
             request.output_offset += open_prefix;
@@ -263,6 +263,28 @@ pub(crate) fn rooted(
             core::ptr::write_unaligned((runtime.vfs_shm + offset) as *mut PathCredentials, ids);
         }
         request.flags |= VFS_PATH_WITH_CREDENTIALS;
+    }
+    let lookup = if original.operation == VFS_PATH_RESOLVE
+        && directory == VFS_PATH_DIRECTORY_ROOT && original.target_bytes == 0
+        && request.flags & VFS_PATH_WITH_METADATA != 0
+    {
+        // copy_input checked these ranges. Use the caller's scratch, which
+        // stays private across the VFS call until we copy out the result.
+        let revision = runtime.metadata.revision();
+        (revision != 0).then(|| {
+            let input = |offset, len| unsafe {
+                core::slice::from_raw_parts((runtime.session.shm_local + offset) as *const u8, len)
+            };
+            super::metadata::Lookup {
+                revision, credentials, flags: request.flags, capacity: request.output_bytes,
+                root: input(original.root_offset, original.root_bytes),
+                path: input(original.path_offset, original.path_bytes),
+            }
+        })
+    } else { None };
+    if let Some((kind, bytes)) = lookup.and_then(|key| runtime.metadata.resolved(key)) {
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), client_output as *mut u8, bytes.len()); }
+        return Ok((bytes.len(), kind));
     }
     unsafe {
         core::ptr::write_unaligned(runtime.vfs_shm as *mut PathRequest, request);
@@ -398,6 +420,12 @@ pub(crate) fn rooted(
             ) {
                 if detail0 > request.output_bytes {
                     return invalid;
+                }
+                if let Some(key) = lookup {
+                    let bytes = unsafe {
+                        core::slice::from_raw_parts((runtime.vfs_shm + OUTPUT_OFFSET) as *const u8, detail0)
+                    };
+                    runtime.metadata.remember(key, detail1, bytes);
                 }
                 unsafe {
                     core::ptr::copy_nonoverlapping(

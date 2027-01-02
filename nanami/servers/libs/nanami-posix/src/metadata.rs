@@ -2,9 +2,12 @@
 //! before changing an inode or a directory. A miss is tagged with the value
 //! sampled *before* the RPC, never a newer value observed after its reply.
 use super::state::Stat;
+use alloc::vec::Vec;
 use core::cell::Cell;
 use core::sync::atomic::{AtomicUsize, Ordering::Acquire};
-use nanami_client::vfs::StatAttributes;
+use nanami_client::vfs::{
+    PathCredentials, PathMetadata, PathStat, StatAttributes, VFS_PATH_WITH_ATTRIBUTES,
+};
 use nanami_runtime::Word;
 
 #[derive(Clone, Copy)]
@@ -19,6 +22,7 @@ struct Entry {
 pub(super) struct Metadata {
     address: Word,
     descriptions: [Cell<Option<Entry>>; 16],
+    paths: [PathEntry; 8],
 }
 
 impl Metadata {
@@ -61,5 +65,77 @@ impl Metadata {
         if revision != 0 {
             self.slot(description).set(Some(Entry { revision, description, flags, value }));
         }
+    }
+}
+
+// Only root-relative RESOLVE with metadata, never an open, a mutation,
+// a delegated handle, or a lookup relative to a recyclable directory FD.
+#[derive(Clone, Copy)]
+pub(super) struct Lookup<'a> {
+    pub revision: Word,
+    pub credentials: Option<PathCredentials>,
+    pub flags: Word,
+    pub root: &'a [u8],
+    pub path: &'a [u8],
+    pub capacity: usize,
+}
+
+#[derive(Default)]
+struct PathEntry {
+    revision: Word,
+    credentials: Option<PathCredentials>,
+    flags: Word,
+    root_len: usize,
+    path_len: usize,
+    kind: Word,
+    bytes: Vec<u8>,
+}
+
+impl Metadata {
+    fn path_slot(&self, path: &[u8]) -> usize {
+        // Only a placement hint. Root, complete name, identity and flags
+        // are all compared before replaying either metadata or path bytes.
+        path.iter().fold(0usize, |h, &b| h.wrapping_mul(31).wrapping_add(b as usize))
+            % self.paths.len()
+    }
+
+    pub(super) fn resolved(&self, key: Lookup<'_>) -> Option<(Word, &[u8])> {
+        let entry = &self.paths[self.path_slot(key.path)];
+        if key.revision == 0 || entry.revision != key.revision || entry.flags != key.flags
+            || entry.credentials != key.credentials || entry.root_len != key.root.len()
+            || entry.path_len != key.path.len()
+        {
+            return None;
+        }
+        let (root, rest) = entry.bytes.split_at(entry.root_len);
+        let (path, result) = rest.split_at(entry.path_len);
+        (root == key.root && path == key.path && result.len() <= key.capacity)
+            .then_some((entry.kind, result))
+    }
+
+    pub(super) fn remember(&mut self, key: Lookup<'_>, kind: Word, output: &[u8]) {
+        let prefix = if key.flags & VFS_PATH_WITH_ATTRIBUTES != 0 {
+            core::mem::size_of::<PathStat>()
+        } else { core::mem::size_of::<PathMetadata>() };
+        // Missing final components and oversized names remain uncached.
+        let len = key.root.len() + key.path.len() + output.len();
+        if kind == 0 || key.revision == 0 || len > 2048 || output.get(prefix) != Some(&b'/') {
+            return;
+        }
+        let index = self.path_slot(key.path);
+        let entry = &mut self.paths[index];
+        let mut bytes = core::mem::take(&mut entry.bytes);
+        bytes.clear();
+        if bytes.try_reserve_exact(len).is_err() {
+            entry.revision = 0;
+            return;
+        }
+        bytes.extend_from_slice(key.root);
+        bytes.extend_from_slice(key.path);
+        bytes.extend_from_slice(output);
+        *entry = PathEntry {
+            revision: key.revision, credentials: key.credentials, flags: key.flags,
+            root_len: key.root.len(), path_len: key.path.len(), kind, bytes,
+        };
     }
 }

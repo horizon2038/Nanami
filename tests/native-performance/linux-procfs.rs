@@ -1,5 +1,8 @@
 //! Production procfs lookup, enumeration and Linux text formats; only IPC is mocked.
 #![allow(dead_code)]
+#[allow(dead_code)]
+#[path = "../../nanami/servers/libs/nanami-posix/src/constants.rs"]
+mod posix_constants;
 extern crate self as nanami_runtime;
 extern crate self as nanami_client;
 #[path = "../../nanami/servers/uapi/src/vfs.rs"]
@@ -45,7 +48,7 @@ mod x86_cpu_info;
 mod posix {
     pub const POSIX_FILE_TYPE_DIRECTORY: usize = 2;
     pub const POSIX_FILE_TYPE_REGULAR: usize = 1;
-    pub const POSIX_FILE_TYPE_SYMLINK: usize = nanami_uapi::posix::POSIX_FILE_TYPE_SYMLINK;
+    pub const POSIX_FILE_TYPE_SYMLINK: usize = crate::posix_constants::POSIX_FILE_TYPE_SYMLINK;
     pub const POSIX_SEEK_CUR: usize = 1;
 }
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/fdinfo.rs"]

@@ -5,9 +5,8 @@ extern crate self as nanami_client;
 extern crate self as nanami_runtime;
 type Word = usize;
 const OS_RESPONSE_OK: Word = 0;
-mod constants {
-    pub use nanami_uapi::posix::*;
-}
+#[path = "../../nanami/servers/libs/nanami-posix/src/constants.rs"]
+mod constants;
 mod vfs {
     pub use nanami_uapi::vfs::*;
 }

@@ -122,6 +122,21 @@ class UpdateDisk(unittest.TestCase):
         self.assertFalse(self.journal.exists())
 
 
+    def test_retired_service_removed_only_by_full_update(self):
+        update.debugfs(self.fs, 'write payload /bin/posix-server\n', self.output)
+        self.patch(b"changed")
+        self.assertEqual(update.debugfs(self.fs, "cat /bin/posix-server"), self.marker)
+        files = {"/bin/alter-linux": (0o100755, b"changed")}
+        with mock.patch.object(update, "compile_native", side_effect=lambda *_: files.copy()), \
+                mock.patch.object(update, "efi_changes", return_value={}):
+            build.main(self.options[:-2])
+            self.assertNotIn("posix-server", update.entries(self.fs, "/bin"))
+            self.assertEqual(update.debugfs(self.fs, "cat /bin/negoto"), self.marker)
+            self.assertEqual(update.debugfs(self.fs, "cat /alter/linux/keep"), self.marker)
+            with mock.patch.object(update, "root_changes", side_effect=AssertionError):
+                build.main(self.options[:-2])
+        self.assertFalse(self.journal.exists())
+
     def test_failed_write_restores_original_disk_and_checksum(self):
         old = self.digest()
         save = update.gpt.write_at

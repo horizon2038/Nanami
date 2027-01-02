@@ -5,7 +5,7 @@ edition = "2021"
 
 [dependencies]
 nanami-runtime = { path = "../../libs/nanami-runtime" }
-nanami-client = { path = "../../libs/nanami-client" }
+nanami-posix = { path = "../../libs/nanami-posix" }
 
 [profile.dev]
 panic = "abort"

@@ -80,9 +80,8 @@ mod ipc {
         })
     }
 }
-mod posix {
-    include!("../../nanami/servers/libs/nanami-posix/src/constants.rs");
-}
+#[path = "../../nanami/servers/libs/nanami-posix/src/constants.rs"]
+mod posix;
 mod state {
     pub enum OsPersonality {
         Linux,

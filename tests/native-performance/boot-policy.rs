@@ -126,7 +126,7 @@ fn placement_is_a_scheduling_preference_not_image_or_service_authority() {
     .unwrap();
     for image in [
         "rootfs-memory.elf",
-        "posix-service",
+        "terminal-service",
         "alter-linux",
         "unfamiliar",
     ] {

@@ -86,6 +86,11 @@ def differences(fs, files):
             info = existing.get(Path(path).name)
             if info and not stat.S_ISREG(info[0]):
                 raise ValueError(f"refusing to replace a non-regular file: {path}")
+            # A missing payload removes only an explicitly retired native binary.
+            if data is None:
+                if info:
+                    changed[path] = (mode, None, True)
+                continue
             if info == (mode, 0, 0, len(data)) and debugfs(fs, f"cat {path}") == data:
                 continue
             changed[path] = (mode, data, bool(info))
@@ -134,10 +139,12 @@ def root_changes(image, offset, size, changed, work):
     before = sparse_blocks(stage)
     commands = []
     for i, (path, (mode, data, exists)) in enumerate(changed.items()):
-        source = f"payload-{i}"
-        (work / source).write_bytes(data)
         if exists:
             commands.append(f"rm {path}")
+        if data is None:
+            continue
+        source = f"payload-{i}"
+        (work / source).write_bytes(data)
         commands.extend([f"write {source} {path}", f"set_inode_field {path} mode 0{mode:o}",
                          f"set_inode_field {path} uid 0", f"set_inode_field {path} gid 0"])
     debugfs(stage, "\n".join(commands) + "\n", work)
@@ -148,8 +155,9 @@ def root_changes(image, offset, size, changed, work):
     dirty = {i for i in before.keys() | after.keys() if before.get(i) != after.get(i)}
     # Include even all-zero data or indirect blocks that were holes in the
     # metadata copy. The corresponding real blocks may contain old file data.
-    for path in changed:
-        dirty.update(int(n) * BLOCK for n in debugfs(stage, f"blocks {path}").split())
+    for path, (_, data, _) in changed.items():
+        if data is not None:
+            dirty.update(int(n) * BLOCK for n in debugfs(stage, f"blocks {path}").split())
     if any(i < 0 or i + BLOCK > size for i in dirty):
         raise ValueError("update would exceed the ext2 partition")
     return {offset + i: after.get(i, ZERO) for i in dirty}
@@ -366,6 +374,10 @@ def update_disk(output, apps, checksum, environment):
         with tempfile.TemporaryDirectory(prefix=".update-", dir=output) as tmp:
             work = Path(tmp)
             files = compile_native(work, apps, manifest, environment)
+            # Retire the standalone service alongside its obsolete boot entry.
+            # A targeted build must leave the rest of an older system bootable.
+            if not apps:
+                files.setdefault("/bin/posix-server", (0o100755, None))
             changed = differences(fs, files)
             plan = {} if apps else efi_changes(disk, layout, work / "boot.img")
             boot_blocks = len(plan)

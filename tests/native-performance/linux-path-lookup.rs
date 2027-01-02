@@ -1,5 +1,8 @@
 //! Production rooted lookup, wire decoding and RPC counts; transport is mocked.
 #![allow(dead_code)]
+#[allow(dead_code)]
+#[path = "../../nanami/servers/libs/nanami-posix/src/constants.rs"]
+mod posix_constants;
 #[cfg(feature = "syscall-scope")]
 extern crate alloc;
 #[cfg(feature = "syscall-scope")]
@@ -80,7 +83,7 @@ enum RequestError { Status(Word) }
 const LINUX_CWD_MAX: usize = 4096;
 const LINUX_AT_FDCWD: Word = (-100i32) as Word;
 mod posix {
-    pub use nanami_uapi::posix::*;
+    pub use crate::posix_constants::*;
     pub use super::vfs::{posix_rooted_open_request, posix_rooted_open_granted_request, posix_rooted_open_cursor_granted_request, posix_path_request};
     pub fn posix_stat(_: &usize, _: usize, _: usize) -> Result<(usize, usize, usize, usize, usize), super::RequestError> {
         super::PROVIDER.with(|provider| {

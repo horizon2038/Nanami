@@ -10,7 +10,8 @@ const OS_RESPONSE_INVALID_DESCRIPTOR: Word = 3;
 const OS_RESPONSE_FATAL: Word = 5;
 #[derive(Clone, Copy)]
 enum RequestError { Status(Word) }
-mod constants { pub use nanami_uapi::posix::*; }
+#[path = "../../nanami/servers/libs/nanami-posix/src/constants.rs"]
+mod constants;
 use constants::*;
 mod vfs {
     pub use nanami_uapi::vfs::*;

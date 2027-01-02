@@ -65,7 +65,7 @@ def check_placement_bundles(arms):
             esp = bundle.get('file_sha256',{})
             if (set(esp)!={'kernel','alpha','ext2-server','disk.img'}
                     or not esp['disk.img'] or not meta.get('image_sha256')
-                    or set(binaries)!={'kernel','alpha','ext2-server','alter-linux','alter','posix-server','negoto'}
+                    or set(binaries)!={'kernel','alpha','ext2-server','alter-linux','alter','negoto'}
                     or any(not value or value!=esp.get(name,bundle['components'].get('/bin/'+name))
                            for name,value in binaries.items())
                     or binaries!=runs[0]['metadata']['binaries']):

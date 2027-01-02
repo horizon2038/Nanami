@@ -13,7 +13,6 @@ mod gpu_wait;
 pub mod input;
 pub mod net;
 pub mod pci;
-pub mod posix;
 pub mod power;
 pub mod registry;
 pub mod rtc;

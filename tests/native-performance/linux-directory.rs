@@ -1,5 +1,8 @@
 //! Production Linux directory packing and mount selection; only IPC is mocked.
 #![allow(dead_code)]
+#[allow(dead_code)]
+#[path = "../../nanami/servers/libs/nanami-posix/src/constants.rs"]
+mod posix_constants;
 extern crate self as nanami_runtime;
 use std::cell::RefCell;
 pub type Word = usize;
@@ -142,7 +145,7 @@ thread_local! {
 }
 mod posix {
     use super::*;
-    pub use nanami_uapi::posix::*;
+    pub use crate::posix_constants::*;
     pub fn posix_seek(_: &Word, _: Word, offset: Word, whence: Word) -> Result<Word, RequestError> {
         BACKEND.with(|backend| {
             let mut backend = backend.borrow_mut();

@@ -141,6 +141,8 @@ impl OpenFile {
 pub(crate) enum FdKind {
     Empty,
     Regular,
+    /// A peer-owned VFS cursor. The handle field holds a read grant.
+    Inherited,
     Directory,
     DevNull,
     DevZero,

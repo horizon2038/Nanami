@@ -2,7 +2,7 @@ use core::ptr;
 
 use nanami_runtime::Word;
 
-use crate::state::{EnvironmentVariable, Runtime, Session, ENV_NAME_MAX, ENV_VALUE_MAX};
+use super::state::{EnvironmentVariable, Runtime, Session, ENV_NAME_MAX, ENV_VALUE_MAX};
 
 pub(crate) fn init_default_environment(session: &mut Session) {
     let _ = set_session_env(

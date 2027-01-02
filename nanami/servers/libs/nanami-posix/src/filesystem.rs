@@ -66,24 +66,24 @@ pub(crate) fn open(
         return alloc_open_file_and_fd(runtime, kind, 0, flags);
     }
     write_vfs_path(runtime, VFS_PATH_OFFSET, &path[..len]);
-    let mut flags = 0;
+    let mut vfs_flags = 0;
     if flags & POSIX_O_WRITABLE != 0 {
-        flags |= nanami_client::vfs::VFS_OPEN_WRITABLE;
+        vfs_flags |= nanami_client::vfs::VFS_OPEN_WRITABLE;
     }
     if (flags & POSIX_O_CREAT) != 0 {
-        flags |= nanami_client::vfs::VFS_OPEN_CREATE;
+        vfs_flags |= nanami_client::vfs::VFS_OPEN_CREATE;
     }
     if (flags & POSIX_O_TRUNC) != 0 {
-        flags |= nanami_client::vfs::VFS_OPEN_TRUNCATE;
+        vfs_flags |= nanami_client::vfs::VFS_OPEN_TRUNCATE;
     }
     if (flags & POSIX_O_DIRECTORY) != 0 {
-        flags |= nanami_client::vfs::VFS_OPEN_DIRECTORY;
+        vfs_flags |= nanami_client::vfs::VFS_OPEN_DIRECTORY;
     }
     match nanami_client::vfs::vfs_open_compound_mode(
         runtime.vfs_port,
         VFS_PATH_OFFSET as Word,
         len as Word,
-        flags,
+        vfs_flags,
         mode,
     ) {
         Ok((vfs_handle, _, _, kind)) => {
@@ -341,7 +341,7 @@ pub(crate) fn fstat(runtime: &mut Runtime, fd: Word, flags: Word) -> (Word, Word
                 POSIX_DEV_ZERO_MINOR,
             ),
         ),
-        FdKind::Regular | FdKind::Directory => {
+        FdKind::Regular | FdKind::Directory | FdKind::Inherited => {
             let extended = flags & POSIX_STAT_INCLUDE_ATTRIBUTES != 0;
             let bytes = core::mem::size_of::<nanami_client::vfs::StatAttributes>();
             if extended {
@@ -351,7 +351,12 @@ pub(crate) fn fstat(runtime: &mut Runtime, fd: Word, flags: Word) -> (Word, Word
                 // An older VFS may ignore the flag. Never forward a stale reply.
                 unsafe { ptr::write_bytes(runtime.vfs_shm as *mut u8, 0, bytes) };
             }
-            match nanami_client::vfs::vfs_fstat_flags(runtime.vfs_port, entry.vfs_handle, flags) {
+            let query = if entry.kind == FdKind::Inherited {
+                nanami_client::vfs::vfs_fstat_granted
+            } else {
+                nanami_client::vfs::vfs_fstat_flags
+            };
+            match query(runtime.vfs_port, entry.vfs_handle, flags) {
                 Ok((inode, size, kind)) => {
                     if extended {
                         unsafe {

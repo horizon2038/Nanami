@@ -1,5 +1,8 @@
 //! Production x86-64/AArch64 stat writers and architecture-independent statx.
 #![allow(dead_code)]
+#[allow(dead_code)]
+#[path = "../../nanami/servers/libs/nanami-posix/src/constants.rs"]
+mod posix_constants;
 extern crate self as nanami_runtime;
 pub type Word = usize;
 const LINUX_STATX_SIZE: usize = 256;
@@ -91,7 +94,7 @@ fn synthetic_nodes_keep_their_default_without_fabricating_disk_link_counts() {
         (42, 0o020666, 1)
     );
     assert_eq!(
-        nanami_uapi::posix::POSIX_STAT_INCLUDE_LINKS,
+        crate::posix_constants::POSIX_STAT_INCLUDE_LINKS,
         nanami_uapi::vfs::VFS_STAT_INCLUDE_LINKS
     );
 }

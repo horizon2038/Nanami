@@ -22,7 +22,6 @@ pub mod negoto;
 pub mod net;
 pub mod os;
 pub mod pci;
-pub mod posix;
 pub mod power;
 pub mod registry;
 pub mod rtc;

@@ -68,6 +68,7 @@ dependencies = [
 name = "nanami-posix"
 version = "0.1.0"
 dependencies = [
+ "a9n_abi",
  "nanami-client",
  "nanami-runtime",
  "nanami-uapi",

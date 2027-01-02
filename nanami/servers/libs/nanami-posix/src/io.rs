@@ -105,7 +105,10 @@ pub(crate) fn read(
             }
             (nanami_runtime::OS_RESPONSE_OK, len as Word, 0)
         }
-        FdKind::Regular => {
+        FdKind::Regular | FdKind::Inherited => {
+            if direct && entry.kind == FdKind::Inherited {
+                return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
+            }
             let chunk = if direct {
                 len
             } else {
@@ -114,7 +117,24 @@ pub(crate) fn read(
             if chunk == 0 {
                 return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
             }
-            let read = if entry.vfs_cursor && !positioned {
+            let read = if entry.kind == FdKind::Inherited {
+                if positioned {
+                    nanami_client::vfs::vfs_pread_granted(
+                        runtime.vfs_port,
+                        entry.vfs_handle,
+                        file_offset,
+                        chunk,
+                        VFS_IO_OFFSET,
+                    )
+                } else {
+                    nanami_client::vfs::vfs_read_cursor_granted(
+                        runtime.vfs_port,
+                        entry.vfs_handle,
+                        chunk,
+                        VFS_IO_OFFSET,
+                    )
+                }
+            } else if entry.vfs_cursor && !positioned {
                 nanami_client::vfs::vfs_read_cursor(
                     runtime.vfs_port,
                     entry.vfs_handle,
@@ -433,15 +453,12 @@ pub(crate) fn seek(
         return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
     }
     if entry.vfs_cursor {
-        if entry.kind != FdKind::Regular {
-            return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
-        }
-        return match nanami_client::vfs::vfs_seek_cursor(
-            runtime.vfs_port,
-            entry.vfs_handle,
-            offset,
-            whence,
-        ) {
+        let seek = match entry.kind {
+            FdKind::Regular => nanami_client::vfs::vfs_seek_cursor,
+            FdKind::Inherited => nanami_client::vfs::vfs_seek_cursor_granted,
+            _ => return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0),
+        };
+        return match seek(runtime.vfs_port, entry.vfs_handle, offset, whence) {
             Ok(position) => (nanami_runtime::OS_RESPONSE_OK, position, 0),
             Err(error) => (map_request_error_to_status(error), 0, 0),
         };
@@ -457,7 +474,9 @@ pub(crate) fn seek(
                 }
             }
             FdKind::DevNull | FdKind::DevZero => 0,
-            FdKind::Empty => return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0),
+            FdKind::Empty | FdKind::Inherited => {
+                return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0)
+            }
         },
         _ => return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0),
     };

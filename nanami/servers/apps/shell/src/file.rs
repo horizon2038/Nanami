@@ -19,6 +19,7 @@ pub struct FileShell {
     cwd_len: usize,
     connected: bool,
     vfs_port: Word,
+    provider: Word,
     shm: Word,
     shm_size: Word,
     columns: usize,
@@ -69,6 +70,7 @@ impl FileShell {
             cwd_len: 1,
             connected: false,
             vfs_port: 0,
+            provider: 0,
             shm: 0,
             shm_size: 0,
             columns: crate::DEFAULT_COLUMNS,
@@ -86,11 +88,12 @@ impl FileShell {
         line
     }
 
-    pub fn invalidate_vfs_session(&mut self) {
-        self.connected = false;
-        self.vfs_port = 0;
-        self.shm = 0;
-        self.shm_size = 0;
+    /// VFS keeps a single control window for each native process.
+    pub fn attachment(&mut self) -> Option<(Word, Word, Word, Word)> {
+        if !self.ensure_connected(&mut CommandOutput::new()) {
+            return None;
+        }
+        Some((self.vfs_port, self.provider, self.shm, self.shm_size))
     }
 
     pub fn execute(&mut self, command: &[u8]) -> Option<CommandOutput> {
@@ -122,10 +125,15 @@ impl FileShell {
         if self.connected {
             return true;
         }
-        if let Err(error) = nanami_client::registry::connect_vfs_service(SLOT_VFS_SERVICE) {
-            out.push_line(format_error_line(b"vfs: service unavailable ", error));
-            return false;
-        }
+        self.provider = match nanami_client::registry::connect_service_with_pid(
+            nanami_client::registry::VFS_SERVICE, SLOT_VFS_SERVICE,
+        ) {
+            Ok(pid) => pid,
+            Err(error) => {
+                out.push_line(format_error_line(b"vfs: service unavailable ", error));
+                return false;
+            }
+        };
         self.vfs_port = nanami_runtime::ipc::process_slot_descriptor(SLOT_VFS_SERVICE);
         match nanami_client::vfs::vfs_attach_shared_memory(self.vfs_port, VFS_SHM_BYTES) {
             Ok((shm, shm_size)) => {

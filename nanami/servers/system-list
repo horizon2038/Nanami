@@ -4,7 +4,6 @@
 #
 # System Manager reads this after vfs-service is online.
 terminal-service 21 /bin/terminal-service
-posix-service 21 /bin/posix-server
 alter-linux 21 /bin/alter-linux
 negoto-service 20 /bin/negoto serve
 alter-freebsd 21 /bin/alter-freebsd

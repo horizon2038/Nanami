@@ -20,7 +20,6 @@ pub const BLOCK_DEVICE: &str = "block-device";
 
 pub const VFS_SERVICE: &str = "vfs-service";
 
-pub const POSIX_SERVICE: &str = "posix-service";
 
 pub const TERMINAL_SERVICE: &str = "terminal-service";
 

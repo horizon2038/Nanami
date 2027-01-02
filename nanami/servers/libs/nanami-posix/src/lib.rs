@@ -21,6 +21,7 @@ mod namespace;
 mod path;
 mod process;
 mod queued_io;
+mod spawn;
 mod state;
 mod sync;
 mod truncate;
@@ -29,6 +30,7 @@ pub use api::*;
 pub use constants::*;
 pub use memory::*;
 pub use process::*;
+pub use spawn::Child;
 
 use fd::{alloc_open_file_and_fd, can_allocate_open_file_and_fd};
 use io::map_request_error_to_status;

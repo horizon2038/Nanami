@@ -37,8 +37,7 @@ class ImageModes(unittest.TestCase):
             session = root/'session'
             session.write_bytes(utd.SESSION)
             debug(f'write {session} /nanami/session-list')
-            for name in ('posix-server','alter'):
-                debug(f'write {program} /bin/{name}')
+            debug(f'write {program} /bin/alter')
             files = {g:program for g in (images.AGENT,'/bin/alter-linux','/bin/negoto')}
             with patch.multiple(images,OFFSET=0,SIZE=src.stat().st_size):
                 launch = dict(receiver=utd.embedded(program.read_bytes(),b'guest'))

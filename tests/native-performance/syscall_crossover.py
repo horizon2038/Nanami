@@ -141,7 +141,7 @@ def check(doc):
         raise ValueError('different kernel or inconsistent load records')
     if 'components' in doc:
         inputs = doc['components']['sha256']
-        stable = ('posix_server','negoto','alter','ext2_server')
+        stable = ('negoto','alter','ext2_server')
         if (doc['components']['owner'] != 'nanami-verified-crossover'
                 or set(matching) != {'alpha','kernel.elf','alter-linux',*stable}
                 or any(a['sha256'][name] != inputs['a-'+name] for name in stable)

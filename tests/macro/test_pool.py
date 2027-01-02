@@ -55,7 +55,7 @@ class Balanced(unittest.TestCase):
         doc = self.pair(number,arm)
         m = doc['metadata']
         del m['base_commit'],m['alter_build']
-        files = {k:k for k in ('kernel','alpha','ext2-server','alter-linux','alter','posix-server','negoto')}
+        files = {k:k for k in ('kernel','alpha','ext2-server','alter-linux','alter','negoto')}
         files[service] += str(arm)
         esp = {k:files[k] for k in ('kernel','alpha','ext2-server')}
         components = {'/bin/'+k:v for k,v in files.items() if k not in esp}

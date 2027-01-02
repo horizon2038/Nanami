@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 nanami-runtime = { path = "../../libs/nanami-runtime" }
 nanami-client = { path = "../../libs/nanami-client" }
+nanami-posix = { path = "../../libs/nanami-posix" }
 
 [dev-dependencies]
 fontdue = { version = "0.9.3", default-features = false, features = ["hashbrown"] }

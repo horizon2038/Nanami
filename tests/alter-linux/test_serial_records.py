@@ -8,7 +8,7 @@ from serial_records import (DISPLAY_BENCH, boot_record, display_ready, headless_
 class BootRecords(unittest.TestCase):
     terminal = "[terminal-service] service registered: terminal-service"
     registration = "[    terminal-service] service registered: terminal-service\n"
-    loading = "[      system-manager] loading posix-service path=/bin/posix-server\n"
+    loading = "[      system-manager] loading alter-linux path=/bin/alter-linux\n"
 
     def test_display_registration_during_shell_startup(self):
         shell = "[               shell] font init end heap-used=0x0 heap-rem=0x8fffe0 heap-total=0x8fffe0\n"
@@ -149,9 +149,9 @@ class BootRecords(unittest.TestCase):
         for end in range(len(self.registration)):
             self.assertFalse(boot_record(self.registration[:end], self.terminal))
         # A broad subsequence search could infer registration by joining
-        # the POSIX registration to the next service's loading line.
+        # the network registration to the next service's loading line.
         lines = ("[    terminal-service] bootstrap\n"
-                 "[        posix-server] service registered: posix-service\n"
+                 "[          net-server] service registered: network-service\n"
                  "[      system-manager] loading terminal-service path=/bin/terminal-service\n")
         self.assertTrue(serial_record(lines, self.terminal))
         self.assertFalse(boot_record(lines, self.terminal))

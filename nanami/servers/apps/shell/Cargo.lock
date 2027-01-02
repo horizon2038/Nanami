@@ -91,6 +91,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanami-posix"
+version = "0.1.0"
+dependencies = [
+ "a9n_abi",
+ "nanami-client",
+ "nanami-runtime",
+ "nanami-uapi",
+]
+
+[[package]]
 name = "nanami-runtime"
 version = "0.1.0"
 dependencies = [
@@ -128,6 +138,7 @@ version = "0.1.0"
 dependencies = [
  "fontdue",
  "nanami-client",
+ "nanami-posix",
  "nanami-runtime",
 ]
 

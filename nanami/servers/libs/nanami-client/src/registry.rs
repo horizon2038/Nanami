@@ -57,10 +57,6 @@ pub fn register_vfs_service() -> Result<(), RequestError> {
     register_service(VFS_SERVICE)
 }
 
-pub fn register_posix_service() -> Result<(), RequestError> {
-    register_service(POSIX_SERVICE)
-}
-
 pub fn register_terminal_service() -> Result<(), RequestError> {
     register_service(TERMINAL_SERVICE)
 }
@@ -95,10 +91,6 @@ pub fn connect_block_device(destination_slot: Word) -> Result<(), RequestError> 
 
 pub fn connect_vfs_service(destination_slot: Word) -> Result<(), RequestError> {
     connect_service(VFS_SERVICE, destination_slot)
-}
-
-pub fn connect_posix_service(destination_slot: Word) -> Result<(), RequestError> {
-    connect_service(POSIX_SERVICE, destination_slot)
 }
 
 pub fn connect_terminal_service(destination_slot: Word) -> Result<(), RequestError> {

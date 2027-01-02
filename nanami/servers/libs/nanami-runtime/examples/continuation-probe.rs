@@ -5,7 +5,7 @@
 #![no_main]
 #![feature(alloc_error_handler)]
 use nanami_runtime::*;
-use nanami_uapi::posix::*;
+use nanami_uapi::vfs::*;
 #[path = "../../../apps/alter/shared/src/common/continuation_worker.rs"]
 mod continuation_worker;
 
@@ -72,17 +72,17 @@ entry!(observer_start, observer);
 fn probe() -> NanamiResult {
     init();
     register_service_by_name(NAME, 20).expect("register continuation endpoint");
-    connect_service_by_name(nanami_uapi::registry::POSIX_SERVICE, 22).expect("connect POSIX");
-    let posix = ipc::process_slot_descriptor(22);
-    let (window, capacity) = rpc(posix, POSIX_REQUEST_CONTROL,
-        [POSIX_CONTROL_ATTACH_SHARED_MEMORY, BYTES, 0, 0], 3)?;
+    connect_service_by_name(nanami_uapi::registry::VFS_SERVICE, 22).expect("connect VFS");
+    let vfs = ipc::process_slot_descriptor(22);
+    let (window, capacity) = rpc(vfs, VFS_REQUEST_CONTROL,
+        [VFS_CONTROL_ATTACH_SHARED_MEMORY, BYTES, 0, 0], 3)?;
     let path = b"/bin/continuation-probe";
     unsafe { core::ptr::copy_nonoverlapping(path.as_ptr(), (window + 512) as *mut u8, path.len()); }
-    let (fd, _) = rpc(posix, POSIX_REQUEST_OPEN, [512, path.len(), 0, 0], 5)?;
-    let (_, metadata) = rpc(posix, POSIX_REQUEST_FSTAT, [fd, 0, 0, 0], 3)?;
-    let size = metadata & POSIX_STAT_SIZE_MASK;
+    let (fd, _) = rpc(vfs, VFS_REQUEST_OPEN, [512, path.len(), 0, 0], 3)?;
+    let (_, metadata) = rpc(vfs, VFS_REQUEST_FSTAT, [fd, 0, 0, 0], 3)?;
+    let size = metadata & VFS_STAT_SIZE_MASK;
     assert!(size >= 64 && size <= capacity);
-    let (read, _) = rpc(posix, POSIX_REQUEST_PREAD, [fd, 0, size, 0], 5)?;
+    let (read, _) = rpc(vfs, VFS_REQUEST_READ, [fd, 0, size, 0], 5)?;
     assert_eq!(read, size);
     unsafe {
         let header = core::slice::from_raw_parts(window as *const u8, 64);
@@ -91,7 +91,7 @@ fn probe() -> NanamiResult {
     let worker_pid = continuation_worker::spawn(NAME, HELLO, WORK)?;
     unsafe { core::ptr::write_unaligned((window + 24) as *mut u64, observer_start as *const () as u64); }
     let observer_pid = request_process_spawn_memory(window, size, 4)?;
-    rpc(posix, POSIX_REQUEST_CLOSE, [fd, 0, 0, 0], 2)?;
+    rpc(vfs, VFS_REQUEST_CLOSE, [fd, 0, 0, 0], 2)?;
     let input = request_memory_create(BYTES)?;
     let port = ipc::process_slot_descriptor(20);
     let mut response = None;

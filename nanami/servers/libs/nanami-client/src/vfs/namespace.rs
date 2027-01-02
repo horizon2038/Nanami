@@ -15,42 +15,6 @@ pub fn vfs_path_request(
     path_request(port, VFS_REQUEST_PATH, descriptor_offset)
 }
 
-pub fn posix_path_request(
-    port: CapabilityDescriptor,
-    descriptor_offset: Word,
-) -> Result<(Word, Word), PathError> {
-    path_request(
-        port,
-        crate::uapi::posix::POSIX_REQUEST_PATH,
-        descriptor_offset,
-    )
-}
-
-pub fn posix_rooted_open_request(
-    port: CapabilityDescriptor, descriptor_offset: Word,
-) -> Result<(Word, Word), PathError> {
-    match path_request(port, crate::uapi::posix::POSIX_REQUEST_OPEN_ROOTED, descriptor_offset) {
-        // Legacy POSIX dispatchers reject this unknown request before forwarding
-        // to VFS, hence no handle was acquired. Do not map other failures.
-        Err(PathError::Transport(RequestError::Status(crate::uapi::os::OS_RESPONSE_INVALID_ARGUMENT))) => {
-            Err(PathError::Filesystem(VFS_PATH_ERROR_UNSUPPORTED))
-        }
-        other => other,
-    }
-}
-
-pub fn posix_rooted_open_granted_request(
-    port: CapabilityDescriptor, descriptor_offset: Word,
-) -> Result<(Word, Word), PathError> {
-    granted_open(port, crate::uapi::posix::POSIX_REQUEST_OPEN_ROOTED_GRANTED, descriptor_offset)
-}
-
-pub fn posix_rooted_open_cursor_granted_request(
-    port: CapabilityDescriptor, descriptor_offset: Word,
-) -> Result<(Word, Word), PathError> {
-    granted_open(port, crate::uapi::posix::POSIX_REQUEST_OPEN_ROOTED_CURSOR_GRANTED, descriptor_offset)
-}
-
 pub fn vfs_rooted_open_cursor_granted_request(
     port: CapabilityDescriptor, descriptor_offset: Word,
 ) -> Result<(Word, Word), PathError> {
@@ -80,28 +44,12 @@ pub fn vfs_fsetattr_as(
     decode_reply(reply).map(|_| ())
 }
 
-pub fn posix_fsetattr_as(
-    port: CapabilityDescriptor, fd: Word, operation: Word, value: Word, caller: PathCredentials,
-) -> Result<(), PathError> {
-    let reply = call_port(port, crate::uapi::posix::POSIX_REQUEST_FSETATTR_AS,
-        fd, operation, value, caller.pack(), 5).map_err(PathError::Transport)?;
-    decode_reply(reply).map(|_| ())
-}
-
 pub fn vfs_fchmod(port: CapabilityDescriptor, handle: Word, mode: Word) -> Result<(), PathError> {
     set_attributes(port, VFS_REQUEST_FCHMOD, handle, mode)
 }
 
-pub fn posix_fchmod(port: CapabilityDescriptor, fd: Word, mode: Word) -> Result<(), PathError> {
-    set_attributes(port, crate::uapi::posix::POSIX_REQUEST_FCHMOD, fd, mode)
-}
-
 pub fn vfs_fchown(port: CapabilityDescriptor, handle: Word, owner: Word) -> Result<(), PathError> {
     set_attributes(port, VFS_REQUEST_FCHOWN, handle, owner)
-}
-
-pub fn posix_fchown(port: CapabilityDescriptor, fd: Word, owner: Word) -> Result<(), PathError> {
-    set_attributes(port, crate::uapi::posix::POSIX_REQUEST_FCHOWN, fd, owner)
 }
 
 fn set_attributes(port: CapabilityDescriptor, code: Word, fd: Word, value: Word) -> Result<(), PathError> {

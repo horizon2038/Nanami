@@ -16,6 +16,8 @@ pub use sync::{vfs_sync_range, vfs_file_sync_notify, vfs_file_sync_submit, vfs_f
 #[path = "../../../nanami/servers/libs/nanami-client/src/vfs/service.rs"]
 mod service;
 pub use service::{vfs_append, vfs_read_stream};
+pub use service::{vfs_create_node_mode, vfs_fstat_flags, vfs_link, vfs_mkdir_mode, vfs_open,
+    vfs_open_compound_mode, vfs_remove, vfs_rename, vfs_stat, vfs_stat_flags};
 pub use service::{vfs_close, vfs_file_read_collect, vfs_file_read_notify, vfs_file_read_submit};
 pub use service::{vfs_fstat_granted, vfs_pread_granted, vfs_read_versioned_granted};
 pub use service::{vfs_read_cursor, vfs_read_cursor_granted, vfs_seek_cursor, vfs_seek_cursor_granted};

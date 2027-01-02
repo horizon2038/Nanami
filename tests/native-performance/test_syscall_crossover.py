@@ -76,7 +76,7 @@ class Crossover(unittest.TestCase):
         doc['entry_and_load_ranges_match']['alter-linux'] = False
         for key, arm in doc['arms'].items():
             arm.update(base_commit='a',esp_sha256='esp',alpha_sha256='alpha')
-            for name in ('alpha','posix_server','negoto','alter','ext2_server'):
+            for name in ('alpha','negoto','alter','ext2_server'):
                 arm['loaded'][name] = dict(entry=1,loads=[name],sha256=name)
                 doc['entry_and_load_ranges_match'][name] = True
                 if name != 'alpha':

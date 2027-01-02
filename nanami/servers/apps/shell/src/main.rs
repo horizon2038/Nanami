@@ -6,6 +6,7 @@ extern crate alloc;
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 use nanami_runtime::{RequestError, Word};
+use nanami_posix as posix;
 
 mod editor;
 mod exec;
@@ -24,7 +25,7 @@ const SLOT_HONOKA_SERVICE: Word = 22;
 const SLOT_HONOKA_PRESENT_NOTIFICATION: Word = 23;
 const SLOT_NETWORK_SERVICE: Word = 24;
 const SLOT_VFS_SERVICE: Word = 25;
-const SLOT_POSIX_SERVICE: Word = 26;
+const SLOT_POSIX_TEST_CHILD: Word = 26;
 const SLOT_POSIX_TEST_TIMER_SERVICE: Word = 27;
 const SLOT_EXEC_SERVICE: Word = 31;
 const SLOT_SHELL_TIMER_SERVICE: Word = 30;
@@ -518,7 +519,6 @@ impl Shell {
             self.show_net_info();
         } else if bytes_eq(&self.editor.bytes[..self.editor.len], b"fstest") {
             self.run_fs_test();
-            self.files.invalidate_vfs_session();
         } else if bytes_eq(&self.editor.bytes[..self.editor.len], b"posixtest") {
             self.run_posix_test();
         } else if starts_with(&self.editor.bytes[..self.editor.len], b"nanami-control ") {
@@ -689,14 +689,9 @@ impl Shell {
 
     fn run_fs_test(&mut self) {
         self.push_line_bytes(b"fstest: connect vfs-service");
-        let _ = nanami_client::registry::connect_vfs_service(SLOT_VFS_SERVICE);
-        let vfs_port = nanami_runtime::ipc::process_slot_descriptor(SLOT_VFS_SERVICE);
-        let (shm, shm_size) = match nanami_client::vfs::vfs_attach_shared_memory(vfs_port, 0x4000) {
-            Ok(v) => v,
-            Err(_) => {
-                self.push_line_bytes(b"fstest: vfs-service unavailable");
-                return;
-            }
+        let Some((vfs_port, _, shm, shm_size)) = self.files.attachment() else {
+            self.push_line_bytes(b"fstest: vfs-service unavailable");
+            return;
         };
         if shm_size < 0x1000 {
             self.push_line_bytes(b"fstest: shm too small");
@@ -805,115 +800,84 @@ impl Shell {
     }
 
     fn run_posix_test(&mut self) {
-        self.push_line_bytes(b"posixtest: connect posix-service");
-        let _ = nanami_client::registry::connect_posix_service(SLOT_POSIX_SERVICE);
-        let posix_port = nanami_runtime::ipc::process_slot_descriptor(SLOT_POSIX_SERVICE);
-        let (shm, shm_size) =
-            match nanami_client::posix::posix_attach_shared_memory(posix_port, 0x4000) {
-                Ok(v) => v,
-                Err(_) => {
-                    self.push_line_bytes(b"posixtest: posix-service unavailable");
-                    return;
-                }
-            };
-        if shm_size < 0x1000 {
-            self.push_line_bytes(b"posixtest: shm too small");
+        let Some((port, provider, base, size)) = self.files.attachment() else {
+            self.push_line_bytes(b"posixtest: vfs-service unavailable");
             return;
-        }
-
-        match nanami_client::posix::posix_getpid(posix_port) {
-            Ok(pid) => {
-                let mut line = [0u8; COLS];
-                let pos = append_bytes(&mut line, 0, b"posix pid=");
-                let _ = append_decimal(&mut line, pos, pid);
-                self.push_line(line);
-            }
-            Err(_) => {
-                self.push_line_bytes(b"posixtest: getpid failed");
+        };
+        // SAFETY: the shell dispatches commands synchronously. FileShell keeps
+        // the attachment live and won't access it until this test returns.
+        let context = match unsafe { posix::Posix::from_vfs(port, provider, base, size, 0x4000) } {
+            Ok(context) => context,
+            Err(error) => {
+                self.push_posix_error(b"posixtest: initialization failed ", error);
                 return;
             }
-        }
+        };
+        let posix = &context;
+        let (shm, _) = posix.scratch();
+        let mut line = [0u8; COLS];
+        let pos = append_bytes(&mut line, 0, b"posix pid=");
+        let _ = append_decimal(&mut line, pos, posix::posix_getpid(posix));
+        self.push_line(line);
 
-        if !self.posix_process_memory_test(posix_port) {
+        if !self.posix_process_memory_test(posix) {
             return;
         }
-        if !self.posix_environment_test(posix_port, shm) {
+        if !self.posix_environment_test(posix, shm) {
             return;
         }
-        if !self.posix_process_lifecycle_test(posix_port) {
+        if !self.posix_spawn_test(posix, shm) {
             return;
         }
-        if !self.posix_spawn_test(posix_port, shm) {
+        if !self.posix_dev_zero_test(posix, shm) {
             return;
         }
-        if !self.posix_dev_zero_test(posix_port, shm) {
+        if !self.posix_dir_test(posix, shm) {
             return;
         }
-        if !self.posix_dir_test(posix_port, shm) {
+        if !self.posix_file_test(posix, shm) {
             return;
         }
-        if !self.posix_file_test(posix_port, shm) {
-            return;
-        }
-        if !self.posix_stat_test(posix_port, shm) {
+        if !self.posix_stat_test(posix, shm) {
             return;
         }
         self.push_line_bytes(b"posixtest: ok");
     }
 
-    fn posix_process_memory_test(&mut self, posix_port: Word) -> bool {
-        let ppid = match nanami_client::posix::posix_getppid(posix_port) {
-            Ok(ppid) => ppid,
-            Err(_) => {
-                self.push_line_bytes(b"posixtest: getppid failed");
-                return false;
-            }
-        };
-        if ppid != nanami_client::posix::POSIX_PROCESS_ROOT_PID {
-            self.push_line_bytes(b"posixtest: ppid mismatch");
+    fn posix_process_memory_test(&mut self, posix: &posix::Posix) -> bool {
+        let pid = posix::posix_getpid(posix);
+        if pid == 0 || posix::posix_get_native_pid(posix) != pid
+            || posix::posix_getppid(posix) != posix::POSIX_PROCESS_ROOT_PID
+        {
+            self.push_line_bytes(b"posixtest: process identity mismatch");
             return false;
         }
-        if nanami_client::posix::posix_get_native_pid(posix_port).is_err() {
-            self.push_line_bytes(b"posixtest: native pid failed");
-            return false;
-        }
-        if nanami_client::posix::posix_getuid(posix_port).ok()
-            != Some(nanami_client::posix::POSIX_ROOT_UID)
-            || nanami_client::posix::posix_geteuid(posix_port).ok()
-                != Some(nanami_client::posix::POSIX_ROOT_UID)
-            || nanami_client::posix::posix_getgid(posix_port).ok()
-                != Some(nanami_client::posix::POSIX_ROOT_GID)
-            || nanami_client::posix::posix_getegid(posix_port).ok()
-                != Some(nanami_client::posix::POSIX_ROOT_GID)
+        if posix::posix_getuid(posix) != posix::POSIX_ROOT_UID
+            || posix::posix_geteuid(posix) != posix::POSIX_ROOT_UID
+            || posix::posix_getgid(posix) != posix::POSIX_ROOT_GID
+            || posix::posix_getegid(posix) != posix::POSIX_ROOT_GID
         {
             self.push_line_bytes(b"posixtest: credential mismatch");
             return false;
         }
-        let pid = match nanami_client::posix::posix_getpid(posix_port) {
-            Ok(pid) => pid,
-            Err(_) => {
-                self.push_line_bytes(b"posixtest: getpid recheck failed");
-                return false;
-            }
-        };
-        if nanami_client::posix::posix_getpgid(posix_port, 0).ok() != Some(pid)
-            || nanami_client::posix::posix_getsid(posix_port, 0).ok()
-                != Some(nanami_client::posix::POSIX_PROCESS_ROOT_PID)
+        if posix::posix_getpgid(posix, 0).ok() != Some(pid)
+            || posix::posix_getsid(posix, 0).ok()
+                != Some(posix::POSIX_PROCESS_ROOT_PID)
         {
             self.push_line_bytes(b"posixtest: process group mismatch");
             return false;
         }
-        if nanami_client::posix::posix_setpgid(posix_port, 0, 0).is_err()
-            || nanami_client::posix::posix_getpgid(posix_port, 0).ok() != Some(pid)
+        if posix::posix_setpgid(posix, 0, 0).is_err()
+            || posix::posix_getpgid(posix, 0).ok() != Some(pid)
         {
             self.push_line_bytes(b"posixtest: setpgid failed");
             return false;
         }
-        if nanami_client::posix::posix_getpagesize() != 4096 {
+        if posix::posix_getpagesize() != 4096 {
             self.push_line_bytes(b"posixtest: pagesize mismatch");
             return false;
         }
-        let (base, mapped) = match nanami_client::posix::posix_mmap_anonymous(4096) {
+        let (base, mapped) = match posix::posix_mmap_anonymous(4096) {
             Ok(v) => v,
             Err(_) => {
                 self.push_line_bytes(b"posixtest: mmap anon failed");
@@ -931,10 +895,10 @@ impl Shell {
                 return false;
             }
         }
-        let (base2, mapped2) = match nanami_client::posix::posix_mmap(
+        let (base2, mapped2) = match posix::posix_mmap(
             4096,
-            nanami_client::posix::POSIX_PROT_READ | nanami_client::posix::POSIX_PROT_WRITE,
-            nanami_client::posix::POSIX_MAP_PRIVATE | nanami_client::posix::POSIX_MAP_ANONYMOUS,
+            posix::POSIX_PROT_READ | posix::POSIX_PROT_WRITE,
+            posix::POSIX_MAP_PRIVATE | posix::POSIX_MAP_ANONYMOUS,
         ) {
             Ok(v) => v,
             Err(_) => {
@@ -942,19 +906,19 @@ impl Shell {
                 return false;
             }
         };
-        if !is_unsupported(nanami_client::posix::posix_mprotect(
+        if !is_unsupported(posix::posix_mprotect(
             base,
             4096,
-            nanami_client::posix::POSIX_PROT_READ,
+            posix::POSIX_PROT_READ,
         )) {
             self.push_line_bytes(b"posixtest: mprotect should be unsupported");
             return false;
         }
-        if let Err(e) = nanami_client::posix::posix_munmap(base, 4096) {
+        if let Err(e) = posix::posix_munmap(base, 4096) {
             self.push_posix_error(b"posixtest: munmap failed ", e);
             return false;
         }
-        if let Err(e) = nanami_client::posix::posix_munmap(base2, mapped2) {
+        if let Err(e) = posix::posix_munmap(base2, mapped2) {
             self.push_posix_error(b"posixtest: munmap second failed ", e);
             return false;
         }
@@ -962,9 +926,9 @@ impl Shell {
         true
     }
 
-    fn posix_environment_test(&mut self, posix_port: Word, shm: Word) -> bool {
+    fn posix_environment_test(&mut self, posix: &posix::Posix, shm: Word) -> bool {
         write_shm_bytes(shm, 0, b"PATH");
-        match nanami_client::posix::posix_getenv(posix_port, 0, 4, 512, 64) {
+        match posix::posix_getenv(posix, 0, 4, 512, 64) {
             Ok(len) if len > 0 => {}
             _ => {
                 self.push_line_bytes(b"posixtest: getenv PATH failed");
@@ -974,11 +938,11 @@ impl Shell {
 
         write_shm_bytes(shm, 0, b"NANAMI_ENV");
         write_shm_bytes(shm, 128, b"working");
-        if nanami_client::posix::posix_setenv(posix_port, 0, 10, 128, 7).is_err() {
+        if posix::posix_setenv(posix, 0, 10, 128, 7).is_err() {
             self.push_line_bytes(b"posixtest: setenv failed");
             return false;
         }
-        match nanami_client::posix::posix_getenv(posix_port, 0, 10, 512, 32) {
+        match posix::posix_getenv(posix, 0, 10, 512, 32) {
             Ok(7) if shm_bytes_eq(shm, 512, b"working") => {}
             _ => {
                 self.push_line_bytes(b"posixtest: getenv mismatch");
@@ -986,7 +950,7 @@ impl Shell {
             }
         }
 
-        let count = match nanami_client::posix::posix_env_count(posix_port) {
+        let count = match posix::posix_env_count(posix) {
             Ok(count) if count >= 4 => count,
             _ => {
                 self.push_line_bytes(b"posixtest: env count failed");
@@ -996,7 +960,7 @@ impl Shell {
         let mut found = false;
         let mut index = 0;
         while index < count {
-            match nanami_client::posix::posix_env_at(posix_port, index, 768, 64) {
+            match posix::posix_env_at(posix, index, 768, 64) {
                 Ok((10, 7)) if shm_bytes_eq(shm, 768, b"NANAMI_ENV=working") => {
                     found = true;
                     break;
@@ -1015,12 +979,12 @@ impl Shell {
         }
 
         write_shm_bytes(shm, 0, b"NANAMI_ENV");
-        if nanami_client::posix::posix_unsetenv(posix_port, 0, 10).is_err() {
+        if posix::posix_unsetenv(posix, 0, 10).is_err() {
             self.push_line_bytes(b"posixtest: unsetenv failed");
             return false;
         }
         if !matches!(
-            nanami_client::posix::posix_getenv(posix_port, 0, 10, 512, 32),
+            posix::posix_getenv(posix, 0, 10, 512, 32),
             Err(nanami_runtime::RequestError::Status(
                 nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR
             ))
@@ -1032,180 +996,60 @@ impl Shell {
         true
     }
 
-    fn posix_process_lifecycle_test(&mut self, posix_port: Word) -> bool {
-        let self_pid = match nanami_client::posix::posix_getpid(posix_port) {
-            Ok(pid) => pid,
-            Err(_) => {
-                self.push_line_bytes(b"posixtest: getpid for kill failed");
-                return false;
-            }
-        };
-        if nanami_client::posix::posix_kill(posix_port, self_pid, 0).is_err() {
-            self.push_line_bytes(b"posixtest: kill probe failed");
-            return false;
-        }
-        let _ = nanami_client::posix::posix_fork(posix_port);
-        self.push_line_bytes(b"posixtest: lifecycle ok");
-        true
-    }
-
-    fn posix_spawn_test(&mut self, posix_port: Word, shm: Word) -> bool {
+    fn posix_spawn_test(&mut self, posix: &posix::Posix, shm: Word) -> bool {
         let path = b"/posix-inherit.txt";
+        let prefix = b"skip:";
         let body = b"POSIX inherited fd works";
         write_shm_bytes(shm, 0, path);
-        let _ = nanami_client::posix::posix_unlink(posix_port, 0, path.len() as Word);
-        let fd = match nanami_client::posix::posix_open(
-            posix_port,
-            0,
-            path.len() as Word,
-            nanami_client::posix::POSIX_O_CREAT | nanami_client::posix::POSIX_O_TRUNC,
-        ) {
-            Ok(fd) => fd,
-            Err(_) => {
-                self.push_line_bytes(b"posixtest: inherit file open failed");
-                return false;
+        let _ = posix::posix_unlink(posix, 0, path.len());
+        let result = (|| -> Result<(), RequestError> {
+            let fd = posix::posix_open(posix, 0, path.len(),
+                posix::POSIX_O_CREAT | posix::POSIX_O_TRUNC | posix::POSIX_O_WRITABLE)?;
+            write_shm_bytes(shm, 512, prefix);
+            write_shm_bytes(shm, 512 + prefix.len(), body);
+            let total = prefix.len() + body.len();
+            if posix::posix_write(posix, fd, 512, total)? != total {
+                return Err(RequestError::Protocol);
             }
-        };
-        if fd != 3 {
-            let _ = nanami_client::posix::posix_close(posix_port, fd);
-            self.push_line_bytes(b"posixtest: inherit fd was not 3");
+            posix::posix_close(posix, fd)?;
+            // The child receives this exact open description after unlink.
+            // Reopening the pathname in the child cannot satisfy this test.
+            let fd = posix::posix_open(posix, 0, path.len(), 0)?;
+            posix::posix_unlink(posix, 0, path.len())?;
+            if fd != 3 || posix::posix_seek(posix, fd, prefix.len(), posix::POSIX_SEEK_SET)? != prefix.len() {
+                return Err(RequestError::Protocol);
+            }
+            let cloexec = posix::posix_dup2(posix, fd, 4)?;
+            posix::posix_fcntl_setfd(posix, cloexec, posix::POSIX_FD_CLOEXEC)?;
+            let duplicate = posix::posix_dup(posix, cloexec)?;
+            if posix::posix_fcntl_getfd(posix, duplicate)? != 0
+                || posix::posix_fcntl_getfd(posix, cloexec)? != posix::POSIX_FD_CLOEXEC
+            {
+                return Err(RequestError::Protocol);
+            }
+            posix::posix_close(posix, duplicate)?;
+            let mut child = posix.spawn_readonly(b"/bin/posix-child", SLOT_POSIX_TEST_CHILD)?;
+            let _ = nanami_client::registry::connect_timer_service(SLOT_POSIX_TEST_TIMER_SERVICE);
+            let timer = nanami_runtime::ipc::process_slot_descriptor(SLOT_POSIX_TEST_TIMER_SERVICE);
+            for _ in 0..200 {
+                if let Some(status) = child.try_wait()? {
+                    if status != 0 || posix::posix_seek(posix, cloexec, 0, posix::POSIX_SEEK_CUR)? != total {
+                        return Err(RequestError::Protocol);
+                    }
+                    posix::posix_close(posix, cloexec)?;
+                    posix::posix_close(posix, fd)?;
+                    return Ok(());
+                }
+                let _ = nanami_client::timer::timer_service_sleep_blocking_server_milliseconds(timer, 10);
+            }
+            Err(RequestError::Transport)
+        })();
+        if let Err(error) = result {
+            self.push_posix_error(b"posixtest: spawn/inherit failed ", error);
             return false;
         }
-        write_shm_bytes(shm, 512, body);
-        if nanami_client::posix::posix_write(posix_port, fd, 512, body.len() as Word).is_err()
-            || nanami_client::posix::posix_seek(
-                posix_port,
-                fd,
-                0,
-                nanami_client::posix::POSIX_SEEK_SET,
-            )
-            .is_err()
-        {
-            let _ = nanami_client::posix::posix_close(posix_port, fd);
-            self.push_line_bytes(b"posixtest: inherit file setup failed");
-            return false;
-        }
-
-        let image = b"posix-child.elf";
-        write_shm_bytes(shm, 0, image);
-        let pid = match nanami_client::posix::posix_spawn(posix_port, 0, image.len() as Word) {
-            Ok(pid) => pid,
-            Err(e) => {
-                let _ = nanami_client::posix::posix_close(posix_port, fd);
-                self.push_posix_error(b"posixtest: spawn failed ", e);
-                return false;
-            }
-        };
-        if pid == 0 {
-            let _ = nanami_client::posix::posix_close(posix_port, fd);
-            self.push_line_bytes(b"posixtest: spawn invalid pid");
-            return false;
-        }
-        let status = match self.wait_posix_child(posix_port, pid) {
-            Some(status) => status,
-            None => {
-                let _ = nanami_client::posix::posix_close(posix_port, fd);
-                self.push_line_bytes(b"posixtest: child did not exit");
-                return false;
-            }
-        };
-        if status != 0 {
-            let _ = nanami_client::posix::posix_close(posix_port, fd);
-            self.push_line_bytes(b"posixtest: inherited fd child failed");
-            return false;
-        }
-
-        let cloexec_fd = match nanami_client::posix::posix_dup(posix_port, fd) {
-            Ok(fd) => fd,
-            Err(_) => {
-                write_shm_bytes(shm, 0, path);
-                let _ = nanami_client::posix::posix_unlink(posix_port, 0, path.len() as Word);
-                self.push_line_bytes(b"posixtest: cloexec dup failed");
-                return false;
-            }
-        };
-        if nanami_client::posix::posix_fcntl_setfd(
-            posix_port,
-            cloexec_fd,
-            nanami_client::posix::POSIX_FD_CLOEXEC,
-        )
-        .is_err()
-        {
-            let _ = nanami_client::posix::posix_close(posix_port, cloexec_fd);
-            let _ = nanami_client::posix::posix_close(posix_port, fd);
-            write_shm_bytes(shm, 0, path);
-            let _ = nanami_client::posix::posix_unlink(posix_port, 0, path.len() as Word);
-            self.push_line_bytes(b"posixtest: cloexec setfd failed");
-            return false;
-        }
-        match nanami_client::posix::posix_fcntl_getfd(posix_port, cloexec_fd) {
-            Ok(flags) if (flags & nanami_client::posix::POSIX_FD_CLOEXEC) != 0 => {}
-            _ => {
-                let _ = nanami_client::posix::posix_close(posix_port, cloexec_fd);
-                let _ = nanami_client::posix::posix_close(posix_port, fd);
-                write_shm_bytes(shm, 0, path);
-                let _ = nanami_client::posix::posix_unlink(posix_port, 0, path.len() as Word);
-                self.push_line_bytes(b"posixtest: cloexec flag mismatch");
-                return false;
-            }
-        }
-        let dup_fd = match nanami_client::posix::posix_dup(posix_port, cloexec_fd) {
-            Ok(dup_fd) => dup_fd,
-            Err(_) => {
-                let _ = nanami_client::posix::posix_close(posix_port, cloexec_fd);
-                let _ = nanami_client::posix::posix_close(posix_port, fd);
-                write_shm_bytes(shm, 0, path);
-                let _ = nanami_client::posix::posix_unlink(posix_port, 0, path.len() as Word);
-                self.push_line_bytes(b"posixtest: cloexec dup clear failed");
-                return false;
-            }
-        };
-        if nanami_client::posix::posix_fcntl_getfd(posix_port, dup_fd).ok() != Some(0) {
-            let _ = nanami_client::posix::posix_close(posix_port, dup_fd);
-            let _ = nanami_client::posix::posix_close(posix_port, cloexec_fd);
-            let _ = nanami_client::posix::posix_close(posix_port, fd);
-            write_shm_bytes(shm, 0, path);
-            let _ = nanami_client::posix::posix_unlink(posix_port, 0, path.len() as Word);
-            self.push_line_bytes(b"posixtest: dup inherited cloexec flag");
-            return false;
-        }
-        let _ = nanami_client::posix::posix_close(posix_port, dup_fd);
-        let _ = nanami_client::posix::posix_close(posix_port, cloexec_fd);
-        let _ = nanami_client::posix::posix_close(posix_port, fd);
-        write_shm_bytes(shm, 0, path);
-        let _ = nanami_client::posix::posix_unlink(posix_port, 0, path.len() as Word);
         self.push_line_bytes(b"posixtest: spawn/wait/fd inherit/fcntl ok");
         true
-    }
-
-    fn wait_posix_child(&mut self, posix_port: Word, pid: Word) -> Option<Word> {
-        let _ = nanami_client::registry::connect_timer_service(SLOT_POSIX_TEST_TIMER_SERVICE);
-        let timer_port =
-            nanami_runtime::ipc::process_slot_descriptor(SLOT_POSIX_TEST_TIMER_SERVICE);
-        let mut retry = 0usize;
-        while retry < 64 {
-            match nanami_client::posix::posix_waitpid(
-                posix_port,
-                pid,
-                nanami_client::posix::POSIX_WAIT_NOHANG,
-            ) {
-                Ok((0, _)) => {}
-                Ok((waited_pid, status)) if waited_pid == pid => {
-                    return Some(status);
-                }
-                Ok(_) => {
-                    return None;
-                }
-                Err(_) => {
-                    return None;
-                }
-            }
-            let _ = nanami_client::timer::timer_service_sleep_blocking_server_milliseconds(
-                timer_port, 10,
-            );
-            retry += 1;
-        }
-        None
     }
 
     fn push_posix_error(&mut self, prefix: &[u8], error: nanami_runtime::RequestError) {
@@ -1232,24 +1076,24 @@ impl Shell {
         self.push_line(line);
     }
 
-    fn posix_dev_zero_test(&mut self, posix_port: Word, shm: Word) -> bool {
+    fn posix_dev_zero_test(&mut self, posix: &posix::Posix, shm: Word) -> bool {
         write_shm_bytes(shm, 0, b"/dev/zero");
-        let fd = match nanami_client::posix::posix_open(posix_port, 0, 9, 0) {
+        let fd = match posix::posix_open(posix, 0, 9, 0) {
             Ok(fd) => fd,
             Err(_) => {
                 self.push_line_bytes(b"posixtest: open /dev/zero failed");
                 return false;
             }
         };
-        let bytes = match nanami_client::posix::posix_read(posix_port, fd, 512, 16) {
+        let bytes = match posix::posix_read(posix, fd, 512, 16) {
             Ok(bytes) => bytes,
             Err(_) => {
-                let _ = nanami_client::posix::posix_close(posix_port, fd);
+                let _ = posix::posix_close(posix, fd);
                 self.push_line_bytes(b"posixtest: read /dev/zero failed");
                 return false;
             }
         };
-        let _ = nanami_client::posix::posix_close(posix_port, fd);
+        let _ = posix::posix_close(posix, fd);
         if bytes != 16 || !shm_zeroes(shm, 512, 16) {
             self.push_line_bytes(b"posixtest: /dev/zero mismatch");
             return false;
@@ -1258,19 +1102,19 @@ impl Shell {
         true
     }
 
-    fn posix_dir_test(&mut self, posix_port: Word, shm: Word) -> bool {
+    fn posix_dir_test(&mut self, posix: &posix::Posix, shm: Word) -> bool {
         let path = b"/posixdir";
         write_shm_bytes(shm, 0, path);
-        let _ = nanami_client::posix::posix_rmdir(posix_port, 0, path.len() as Word);
-        if nanami_client::posix::posix_mkdir(posix_port, 0, path.len() as Word).is_err() {
+        let _ = posix::posix_rmdir(posix, 0, path.len() as Word);
+        if posix::posix_mkdir(posix, 0, path.len() as Word).is_err() {
             self.push_line_bytes(b"posixtest: mkdir failed");
             return false;
         }
-        if nanami_client::posix::posix_chdir(posix_port, 0, path.len() as Word).is_err() {
+        if posix::posix_chdir(posix, 0, path.len() as Word).is_err() {
             self.push_line_bytes(b"posixtest: chdir failed");
             return false;
         }
-        match nanami_client::posix::posix_getcwd(posix_port, 512, 64) {
+        match posix::posix_getcwd(posix, 512, 64) {
             Ok(len) if len == path.len() as Word && shm_bytes_eq(shm, 512, path) => {}
             _ => {
                 self.push_line_bytes(b"posixtest: getcwd mismatch");
@@ -1279,11 +1123,11 @@ impl Shell {
         }
 
         write_shm_bytes(shm, 0, b".");
-        let fd = match nanami_client::posix::posix_open(
-            posix_port,
+        let fd = match posix::posix_open(
+            posix,
             0,
             1,
-            nanami_client::posix::POSIX_O_DIRECTORY,
+            posix::POSIX_O_DIRECTORY,
         ) {
             Ok(fd) => fd,
             Err(_) => {
@@ -1291,20 +1135,20 @@ impl Shell {
                 return false;
             }
         };
-        if nanami_client::posix::posix_read_dir(posix_port, fd, 4, 768).is_err() {
-            let _ = nanami_client::posix::posix_close(posix_port, fd);
+        if posix::posix_read_dir(posix, fd, 4, 768).is_err() {
+            let _ = posix::posix_close(posix, fd);
             self.push_line_bytes(b"posixtest: readdir failed");
             return false;
         }
-        let _ = nanami_client::posix::posix_close(posix_port, fd);
+        let _ = posix::posix_close(posix, fd);
 
         write_shm_bytes(shm, 0, b"/");
-        if nanami_client::posix::posix_chdir(posix_port, 0, 1).is_err() {
+        if posix::posix_chdir(posix, 0, 1).is_err() {
             self.push_line_bytes(b"posixtest: chdir / failed");
             return false;
         }
         write_shm_bytes(shm, 0, path);
-        if nanami_client::posix::posix_rmdir(posix_port, 0, path.len() as Word).is_err() {
+        if posix::posix_rmdir(posix, 0, path.len() as Word).is_err() {
             self.push_line_bytes(b"posixtest: rmdir failed");
             return false;
         }
@@ -1312,22 +1156,22 @@ impl Shell {
         true
     }
 
-    fn posix_file_test(&mut self, posix_port: Word, shm: Word) -> bool {
+    fn posix_file_test(&mut self, posix: &posix::Posix, shm: Word) -> bool {
         let path = b"/posixtest.txt";
         let renamed = b"/posixtest-renamed.txt";
         let body = b"POSIX facade write path ok";
 
         write_shm_bytes(shm, 0, path);
-        let _ = nanami_client::posix::posix_unlink(posix_port, 0, path.len() as Word);
+        let _ = posix::posix_unlink(posix, 0, path.len() as Word);
         write_shm_bytes(shm, 0, renamed);
-        let _ = nanami_client::posix::posix_unlink(posix_port, 0, renamed.len() as Word);
+        let _ = posix::posix_unlink(posix, 0, renamed.len() as Word);
 
         write_shm_bytes(shm, 0, path);
-        let fd = match nanami_client::posix::posix_open(
-            posix_port,
+        let fd = match posix::posix_open(
+            posix,
             0,
             path.len() as Word,
-            nanami_client::posix::POSIX_O_CREAT | nanami_client::posix::POSIX_O_TRUNC,
+            posix::POSIX_O_CREAT | posix::POSIX_O_TRUNC,
         ) {
             Ok(fd) => fd,
             Err(_) => {
@@ -1336,94 +1180,94 @@ impl Shell {
             }
         };
         write_shm_bytes(shm, 512, body);
-        if nanami_client::posix::posix_write(posix_port, fd, 512, body.len() as Word).is_err() {
-            let _ = nanami_client::posix::posix_close(posix_port, fd);
+        if posix::posix_write(posix, fd, 512, body.len() as Word).is_err() {
+            let _ = posix::posix_close(posix, fd);
             self.push_line_bytes(b"posixtest: write failed");
             return false;
         }
-        match nanami_client::posix::posix_fstat(posix_port, fd) {
+        match posix::posix_fstat(posix, fd) {
             Ok((_, size, kind, _, _))
                 if size == body.len() as Word
-                    && kind == nanami_client::posix::POSIX_FILE_TYPE_REGULAR => {}
+                    && kind == posix::POSIX_FILE_TYPE_REGULAR => {}
             _ => {
-                let _ = nanami_client::posix::posix_close(posix_port, fd);
+                let _ = posix::posix_close(posix, fd);
                 self.push_line_bytes(b"posixtest: fstat mismatch");
                 return false;
             }
         }
-        if nanami_client::posix::posix_seek(posix_port, fd, 0, nanami_client::posix::POSIX_SEEK_SET)
+        if posix::posix_seek(posix, fd, 0, posix::POSIX_SEEK_SET)
             .is_err()
         {
-            let _ = nanami_client::posix::posix_close(posix_port, fd);
+            let _ = posix::posix_close(posix, fd);
             self.push_line_bytes(b"posixtest: seek failed");
             return false;
         }
-        if nanami_client::posix::posix_read(posix_port, fd, 768, body.len() as Word).is_err() {
-            let _ = nanami_client::posix::posix_close(posix_port, fd);
+        if posix::posix_read(posix, fd, 768, body.len() as Word).is_err() {
+            let _ = posix::posix_close(posix, fd);
             self.push_line_bytes(b"posixtest: read after seek failed");
             return false;
         }
         if !shm_bytes_eq(shm, 768, body) {
-            let _ = nanami_client::posix::posix_close(posix_port, fd);
+            let _ = posix::posix_close(posix, fd);
             self.push_line_bytes(b"posixtest: seek read mismatch");
             return false;
         }
-        if nanami_client::posix::posix_seek(posix_port, fd, 0, nanami_client::posix::POSIX_SEEK_SET)
+        if posix::posix_seek(posix, fd, 0, posix::POSIX_SEEK_SET)
             .is_err()
         {
-            let _ = nanami_client::posix::posix_close(posix_port, fd);
+            let _ = posix::posix_close(posix, fd);
             self.push_line_bytes(b"posixtest: dup seek failed");
             return false;
         }
-        let dup_fd = match nanami_client::posix::posix_dup(posix_port, fd) {
+        let dup_fd = match posix::posix_dup(posix, fd) {
             Ok(dup_fd) => dup_fd,
             Err(_) => {
-                let _ = nanami_client::posix::posix_close(posix_port, fd);
+                let _ = posix::posix_close(posix, fd);
                 self.push_line_bytes(b"posixtest: dup failed");
                 return false;
             }
         };
-        if nanami_client::posix::posix_dup2(posix_port, dup_fd, 7).ok() != Some(7) {
-            let _ = nanami_client::posix::posix_close(posix_port, dup_fd);
-            let _ = nanami_client::posix::posix_close(posix_port, fd);
+        if posix::posix_dup2(posix, dup_fd, 7).ok() != Some(7) {
+            let _ = posix::posix_close(posix, dup_fd);
+            let _ = posix::posix_close(posix, fd);
             self.push_line_bytes(b"posixtest: dup2 failed");
             return false;
         }
-        if nanami_client::posix::posix_read(posix_port, 7, 768, body.len() as Word).is_err()
+        if posix::posix_read(posix, 7, 768, body.len() as Word).is_err()
             || !shm_bytes_eq(shm, 768, body)
         {
-            let _ = nanami_client::posix::posix_close(posix_port, 7);
-            let _ = nanami_client::posix::posix_close(posix_port, dup_fd);
-            let _ = nanami_client::posix::posix_close(posix_port, fd);
+            let _ = posix::posix_close(posix, 7);
+            let _ = posix::posix_close(posix, dup_fd);
+            let _ = posix::posix_close(posix, fd);
             self.push_line_bytes(b"posixtest: dup2 read mismatch");
             return false;
         }
-        let eof = nanami_client::posix::posix_read(posix_port, fd, 768, 1).unwrap_or(1);
+        let eof = posix::posix_read(posix, fd, 768, 1).unwrap_or(1);
         if eof != 0 {
-            let _ = nanami_client::posix::posix_close(posix_port, 7);
-            let _ = nanami_client::posix::posix_close(posix_port, dup_fd);
-            let _ = nanami_client::posix::posix_close(posix_port, fd);
+            let _ = posix::posix_close(posix, 7);
+            let _ = posix::posix_close(posix, dup_fd);
+            let _ = posix::posix_close(posix, fd);
             self.push_line_bytes(b"posixtest: dup offset mismatch");
             return false;
         }
-        let _ = nanami_client::posix::posix_close(posix_port, 7);
-        let _ = nanami_client::posix::posix_close(posix_port, dup_fd);
-        let _ = nanami_client::posix::posix_close(posix_port, fd);
+        let _ = posix::posix_close(posix, 7);
+        let _ = posix::posix_close(posix, dup_fd);
+        let _ = posix::posix_close(posix, fd);
 
         write_shm_bytes(shm, 0, path);
-        let fd = match nanami_client::posix::posix_open(posix_port, 0, path.len() as Word, 0) {
+        let fd = match posix::posix_open(posix, 0, path.len() as Word, 0) {
             Ok(fd) => fd,
             Err(_) => {
                 self.push_line_bytes(b"posixtest: reopen failed");
                 return false;
             }
         };
-        if nanami_client::posix::posix_read(posix_port, fd, 768, body.len() as Word).is_err() {
-            let _ = nanami_client::posix::posix_close(posix_port, fd);
+        if posix::posix_read(posix, fd, 768, body.len() as Word).is_err() {
+            let _ = posix::posix_close(posix, fd);
             self.push_line_bytes(b"posixtest: readback failed");
             return false;
         }
-        let _ = nanami_client::posix::posix_close(posix_port, fd);
+        let _ = posix::posix_close(posix, fd);
         if !shm_bytes_eq(shm, 768, body) {
             self.push_line_bytes(b"posixtest: readback mismatch");
             return false;
@@ -1431,8 +1275,8 @@ impl Shell {
 
         write_shm_bytes(shm, 0, path);
         write_shm_bytes(shm, 256, renamed);
-        if nanami_client::posix::posix_rename(
-            posix_port,
+        if posix::posix_rename(
+            posix,
             0,
             path.len() as Word,
             256,
@@ -1444,7 +1288,7 @@ impl Shell {
             return false;
         }
         write_shm_bytes(shm, 0, renamed);
-        if nanami_client::posix::posix_unlink(posix_port, 0, renamed.len() as Word).is_err() {
+        if posix::posix_unlink(posix, 0, renamed.len() as Word).is_err() {
             self.push_line_bytes(b"posixtest: unlink failed");
             return false;
         }
@@ -1452,18 +1296,18 @@ impl Shell {
         true
     }
 
-    fn posix_stat_test(&mut self, posix_port: Word, shm: Word) -> bool {
+    fn posix_stat_test(&mut self, posix: &posix::Posix, shm: Word) -> bool {
         write_shm_bytes(shm, 0, b"/dev/null");
-        let (_, _, kind, major, minor) = match nanami_client::posix::posix_stat(posix_port, 0, 9) {
+        let (_, _, kind, major, minor) = match posix::posix_stat(posix, 0, 9) {
             Ok(v) => v,
             Err(_) => {
                 self.push_line_bytes(b"posixtest: stat /dev/null failed");
                 return false;
             }
         };
-        if kind != nanami_client::posix::POSIX_FILE_TYPE_CHAR_DEVICE
-            || major != nanami_client::posix::POSIX_DEV_NULL_MAJOR
-            || minor != nanami_client::posix::POSIX_DEV_NULL_MINOR
+        if kind != posix::POSIX_FILE_TYPE_CHAR_DEVICE
+            || major != posix::POSIX_DEV_NULL_MAJOR
+            || minor != posix::POSIX_DEV_NULL_MINOR
         {
             self.push_line_bytes(b"posixtest: device stat mismatch");
             return false;

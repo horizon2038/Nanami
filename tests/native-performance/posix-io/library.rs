@@ -8,6 +8,10 @@ struct Posix {
 }
 #[path = "../../../nanami/servers/libs/nanami-posix/src/state.rs"]
 mod state;
+#[path = "../../../nanami/servers/libs/nanami-posix/src/path.rs"]
+mod path;
+#[path = "../../../nanami/servers/libs/nanami-posix/src/filesystem.rs"]
+mod filesystem;
 use state::*;
 #[path = "library_cursor.rs"]
 mod cursor_tests;
@@ -697,4 +701,30 @@ fn oversized_storage_counts_never_reach_scratch_or_advance_the_position() {
         assert_eq!(io::write(&mut runtime, 3, 16, 16, None, direct).0, OS_RESPONSE_FATAL);
         assert_eq!(runtime.open_files[0].offset, 123);
     }
+}
+
+#[test]
+fn native_open_separates_vfs_creation_bits_from_shared_status_flags() {
+    let mut r = runtime();
+    let mut scratch = *b"/new-file";
+    let mut window = vec![0u8; VFS_SHM_BYTES];
+    r.session.shm_local = scratch.as_mut_ptr() as Word;
+    r.session.shm_size = scratch.len();
+    r.vfs_shm = window.as_mut_ptr() as Word;
+    r.vfs_shm_size = window.len();
+    let status = POSIX_O_APPEND | POSIX_O_SYNC | POSIX_O_WRITABLE;
+    let flags = status | POSIX_O_TRUNC | POSIX_O_CREAT;
+    let mode = POSIX_MODE_PRESENT | 0o641;
+    let (result, fd, _) = filesystem::open(&mut r, 0, scratch.len(), flags, mode);
+    assert_eq!(result, OS_RESPONSE_OK);
+    assert_eq!(fd::fcntl(&mut r, fd, POSIX_F_GETFL, 0).1, status);
+    assert_eq!(&window[..scratch.len()], &scratch);
+    BACKEND.with_borrow(|b| {
+        assert_eq!(b.calls.len(), 1);
+        let call = &b.calls[0];
+        assert_eq!(call.code, vfs::VFS_REQUEST_OPEN_COMPOUND);
+        assert_eq!(call.buffer, scratch.len());
+        assert_eq!(call.len, vfs::VFS_OPEN_WRITABLE | vfs::VFS_OPEN_CREATE | vfs::VFS_OPEN_TRUNCATE);
+        assert_eq!(call.offset, mode);
+    });
 }

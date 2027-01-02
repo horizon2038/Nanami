@@ -40,7 +40,7 @@ def signatures(meta,dirs):
         payload = meta['paired_payloads'][arm]
         check(directory/'esp',payload['esp'])
         result[arm] = {}
-        for name in ('kernel.elf','alpha','ext2_server','posix_server','negoto','alter','alter-linux'):
+        for name in ('kernel.elf','alpha','ext2_server','negoto','alter','alter-linux'):
             path = directory/name
             check(path,payload['files'][name])
             result[arm][name] = loaded_elf(path.read_bytes())

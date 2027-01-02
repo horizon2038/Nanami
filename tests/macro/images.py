@@ -159,7 +159,7 @@ def patch(base, dst, files, boot_images=None, ext2=None, place=False, *, alpha=N
                 raise ValueError('disk mismatch for '+guestpath)
         if launch is not None:
             launch.update(utd.launch(debug('cat /nanami/session-list')))
-        for name in ('alter-linux','negoto','posix-server','alter'):
+        for name in ('alter-linux','negoto','alter'):
             data = debug('cat /bin/'+name)
             if name == 'alter-linux' and launch and launch.get('receiver'):
                 utd.check_embedding(data,launch['receiver'])

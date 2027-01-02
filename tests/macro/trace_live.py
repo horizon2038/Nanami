@@ -31,7 +31,7 @@ def live(revision, boots, folder):
     files = verify_source(adapter,revision)
     payload,trials = adapter['release']()
     base = source.parent
-    for name in ('esp','posix_server','ext2_server','alter','negoto'):
+    for name in ('esp','ext2_server','alter','negoto'):
         (folder/name).symlink_to(base/name)
     start = now()
     ident = stamp(start)

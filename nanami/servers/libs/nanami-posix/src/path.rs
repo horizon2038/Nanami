@@ -3,7 +3,7 @@ use core::ptr;
 use super::constants::*;
 use nanami_runtime::Word;
 
-use crate::state::{FdKind, Runtime, PATH_MAX};
+use super::state::{FdKind, Runtime, PATH_MAX};
 
 pub(crate) fn resolve_client_path(
     runtime: &Runtime,

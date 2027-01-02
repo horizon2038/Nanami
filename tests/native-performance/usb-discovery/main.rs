@@ -27,18 +27,52 @@ pub mod input {
     pub struct Input;
 }
 pub mod ipc {
-    #[derive(Clone, Copy)]
+    pub fn process_slot_descriptor(slot: usize) -> usize {
+        slot
+    }
+    pub fn notification_notify(slot: usize) -> Result<(), super::RequestError> {
+        assert_eq!(slot, 27);
+        super::NOTIFIED.set(super::NOTIFIED.get() + 1);
+        if super::LOSE_WAKE.get() {
+            Err(super::RequestError::Transport)
+        } else {
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Copy, Default)]
     pub struct ServiceRequest {
         pub identifier: usize,
         pub code: usize,
         pub arg0: usize,
         pub arg1: usize,
         pub arg2: usize,
+        pub arg3: usize,
     }
 }
 thread_local! {
+    static COPIES: std::cell::Cell<usize> = std::cell::Cell::new(0);
+    static NOTIFIED: std::cell::Cell<usize> = std::cell::Cell::new(0);
+    static LOSE_WAKE: std::cell::Cell<bool> = std::cell::Cell::new(false);
     static SHM: RefCell<Vec<u8>> = RefCell::default();
     static FAIL_LARGE: std::cell::Cell<bool> = std::cell::Cell::new(false);
+}
+pub fn request_notification_port_copy(
+    pid: Word,
+    source: Word,
+    slot: Word,
+    badge: Word,
+) -> Result<(), RequestError> {
+    assert_eq!(
+        (pid, slot, badge),
+        (3, 27, block::BLOCK_DEVICE_READ_NOTIFICATION)
+    );
+    COPIES.set(COPIES.get() + 1);
+    if source == 21 {
+        Ok(())
+    } else {
+        Err(RequestError::Transport)
+    }
 }
 pub fn request_shared_memory(pid: Word, bytes: Word) -> Result<(Word, Word), RequestError> {
     assert_eq!(pid, 3);

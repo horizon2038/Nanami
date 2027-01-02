@@ -23,6 +23,7 @@ fn info(storage: &mut Storage, controllers: &mut [Controller]) -> Word {
                 arg0: block::BLOCK_DEVICE_CONTROL_GET_INFO,
                 arg1: 0,
                 arg2: 0,
+                arg3: 0,
             },
             controllers,
             &mut Input,
@@ -149,6 +150,7 @@ fn mounted(controller: Controller) -> (Storage, [Controller; 1]) {
                     arg0: block::BLOCK_DEVICE_CONTROL_ATTACH_SHARED_MEMORY,
                     arg1: 0,
                     arg2: 0,
+                    arg3: 0,
                 },
                 &mut controllers,
                 &mut Input
@@ -169,6 +171,7 @@ fn flush(storage: &mut Storage, controllers: &mut [Controller]) -> Word {
                 arg0: 0,
                 arg1: 0,
                 arg2: 0,
+                arg3: 0,
             },
             controllers,
             &mut Input,
@@ -325,6 +328,7 @@ fn attach_window(
             arg0: block::BLOCK_DEVICE_CONTROL_ATTACH_SHARED_MEMORY,
             arg1: bytes,
             arg2: 0,
+            arg3: 0,
         },
         controllers,
         &mut Input,
@@ -349,6 +353,7 @@ fn root_io(
             arg0: 0,
             arg1: blocks,
             arg2: offset,
+            arg3: 0,
         },
         controllers,
         &mut Input,
@@ -456,4 +461,161 @@ fn explicit_small_window_needs_no_extra_scsi_commands() {
         OS_RESPONSE_INVALID_ARGUMENT
     );
     assert!(controllers[0].opcodes.is_empty());
+}
+
+fn register(slot: Word) -> ipc::ServiceRequest {
+    ipc::ServiceRequest {
+        identifier: 3,
+        code: block::BLOCK_DEVICE_REQUEST_CONTROL,
+        arg0: block::BLOCK_DEVICE_CONTROL_OPEN_ASYNC_FLUSH,
+        arg1: slot,
+        ..Default::default()
+    }
+}
+fn submit() -> ipc::ServiceRequest {
+    ipc::ServiceRequest {
+        identifier: 3,
+        code: block::BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH,
+        ..Default::default()
+    }
+}
+fn collect(ticket: Word) -> ipc::ServiceRequest {
+    ipc::ServiceRequest {
+        identifier: 3,
+        code: block::BLOCK_DEVICE_REQUEST_COLLECT_WRITEBACK,
+        arg0: ticket,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn periodic_flush_is_bound_to_the_session_and_collected_exactly_once() {
+    let (mut s, mut c) = mounted(Controller::default());
+    assert_eq!(
+        s.request(submit(), &mut c, &mut Input).0,
+        OS_RESPONSE_INVALID_ARGUMENT
+    );
+    for request in [
+        ipc::ServiceRequest {
+            identifier: 4,
+            ..register(21)
+        },
+        ipc::ServiceRequest {
+            arg2: 1,
+            ..register(21)
+        },
+        register(0),
+    ] {
+        assert_ne!(s.request(request, &mut c, &mut Input).0, OS_RESPONSE_OK);
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            s.request(register(21), &mut c, &mut Input),
+            (OS_RESPONSE_OK, 0, 0)
+        );
+    }
+    assert_eq!(COPIES.get(), 1);
+    assert_ne!(
+        s.request(register(22), &mut c, &mut Input).0,
+        OS_RESPONSE_OK
+    );
+    for request in [
+        ipc::ServiceRequest {
+            identifier: 4,
+            ..submit()
+        },
+        ipc::ServiceRequest {
+            arg3: 1,
+            ..submit()
+        },
+    ] {
+        assert_ne!(s.request(request, &mut c, &mut Input).0, OS_RESPONSE_OK);
+    }
+    let (ok, ticket, ready) = s.request(submit(), &mut c, &mut Input);
+    assert_eq!((ok, ready), (OS_RESPONSE_OK, 0));
+    assert_ne!(ticket, 0);
+    assert_eq!(
+        s.request(collect(ticket), &mut c, &mut Input).0,
+        block::BLOCK_DEVICE_RESPONSE_PENDING
+    );
+    assert!(c[0].opcodes.is_empty());
+    s.complete_flush(&mut c, &mut Input);
+    s.complete_flush(&mut c, &mut Input);
+    assert_eq!(NOTIFIED.get(), 1);
+    assert_eq!(c[0].opcodes, [mass_storage::SYNCHRONIZE_CACHE_10]);
+    for request in [
+        submit(),
+        collect(ticket + 1),
+        ipc::ServiceRequest {
+            identifier: 4,
+            ..collect(ticket)
+        },
+        ipc::ServiceRequest {
+            arg1: 2,
+            ..collect(ticket)
+        },
+    ] {
+        assert_ne!(s.request(request, &mut c, &mut Input).0, OS_RESPONSE_OK);
+    }
+    let wait = ipc::ServiceRequest {
+        arg1: 1,
+        ..collect(ticket)
+    };
+    assert_eq!(s.request(wait, &mut c, &mut Input), (OS_RESPONSE_OK, 0, 0));
+    assert_ne!(s.request(wait, &mut c, &mut Input).0, OS_RESPONSE_OK);
+    assert_ne!(s.request(submit(), &mut c, &mut Input).1, ticket);
+}
+
+#[test]
+fn periodic_failures_survive_a_lost_wakeup_without_replay() {
+    LOSE_WAKE.set(true);
+    let (mut s, mut c) = mounted(Controller {
+        write_cache: Some(true),
+        flush_error: Some(RequestError::Status(47)),
+        ..Default::default()
+    });
+    assert_eq!(
+        s.request(register(21), &mut c, &mut Input).0,
+        OS_RESPONSE_OK
+    );
+    let (ok, ticket, _) = s.request(submit(), &mut c, &mut Input);
+    assert_eq!(ok, OS_RESPONSE_OK);
+    s.complete_flush(&mut c, &mut Input);
+    LOSE_WAKE.set(false);
+    assert_eq!(s.request(collect(ticket), &mut c, &mut Input), (47, 0, 0));
+    assert_eq!(
+        s.request(collect(ticket), &mut c, &mut Input).0,
+        OS_RESPONSE_INVALID_ARGUMENT
+    );
+    assert_eq!(NOTIFIED.get(), 1);
+    assert_eq!(c[0].opcodes, [mass_storage::SYNCHRONIZE_CACHE_10]);
+}
+
+#[test]
+fn failed_notification_copy_preserves_the_synchronous_path() {
+    let (mut s, mut c) = mounted(Controller::default());
+    for slot in [22, 21] {
+        assert_ne!(
+            s.request(register(slot), &mut c, &mut Input).0,
+            OS_RESPONSE_OK
+        );
+    }
+    assert_eq!(COPIES.get(), 1);
+    assert_ne!(s.request(submit(), &mut c, &mut Input).0, OS_RESPONSE_OK);
+    assert_eq!(flush(&mut s, &mut c), OS_RESPONSE_OK);
+    assert_eq!(c[0].opcodes, [mass_storage::SYNCHRONIZE_CACHE_10]);
+}
+
+#[test]
+fn write_through_root_needs_no_periodic_device_work() {
+    let (mut s, mut c) = mounted(Controller {
+        write_cache: Some(false),
+        ..Default::default()
+    });
+    assert_ne!(
+        s.request(register(21), &mut c, &mut Input).0,
+        OS_RESPONSE_OK
+    );
+    assert!(c[0].opcodes.is_empty());
+    assert_eq!(COPIES.get(), 0);
 }

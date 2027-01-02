@@ -86,6 +86,8 @@ pub fn serve(
                     nanami_client::block::BLOCK_DEVICE_REQUEST_READ
                         | nanami_client::block::BLOCK_DEVICE_REQUEST_WRITE
                 );
+                let submit_flush =
+                    request.code == nanami_client::block::BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH;
                 let before = sample_clock(controllers);
                 let reply = match request.code {
                     nanami_client::usb::USB_SERVICE_REQUEST_INFO => {
@@ -106,7 +108,15 @@ pub fn serve(
                         trace_service_max_ns = trace_service_max_ns.max(elapsed);
                     }
                 }
-                pending = Some(reply);
+                if submit_flush && reply.0 == nanami_runtime::OS_RESPONSE_OK {
+                    // Only the ticket is ready. No later disk request may
+                    // overtake this command, even if the reply is lost.
+                    let sent = nanami_runtime::ipc::service_reply(port, reply.0, reply.1, reply.2);
+                    storage.complete_flush(controllers, input);
+                    sent?;
+                } else {
+                    pending = Some(reply);
+                }
                 // Bulk I/O also dispatches HID completions. This notification
                 // is non-blocking; only service connection belongs to maintain.
                 input.flush();

@@ -1,4 +1,5 @@
 mod discovery;
+mod flush;
 mod probe;
 mod scsi;
 
@@ -22,6 +23,7 @@ struct Session {
     local: Word,
     peer: Word,
     bytes: Word,
+    flush: flush::Channel,
 }
 
 impl Session {
@@ -72,6 +74,7 @@ impl Session {
             local,
             peer,
             bytes,
+            flush: flush::Channel::default(),
         })
     }
 }
@@ -130,6 +133,14 @@ impl Storage {
                     BLOCK_DEVICE_BLOCK_SIZE,
                     (root.partition.sector_count / 2) as Word,
                 )),
+                BLOCK_DEVICE_CONTROL_OPEN_ASYNC_FLUSH if root.write_cache != Some(false) => {
+                    let session = self
+                        .session
+                        .as_mut()
+                        .filter(|s| s.pid == request.identifier)
+                        .ok_or(RequestError::InvalidArgument)?;
+                    session.flush.open(request)
+                }
                 BLOCK_DEVICE_CONTROL_ATTACH_SHARED_MEMORY => {
                     if let Some(session) = &self.session {
                         if session.pid != request.identifier
@@ -151,26 +162,16 @@ impl Storage {
         }
         let session = self
             .session
-            .as_ref()
+            .as_mut()
             .filter(|s| s.pid == request.identifier)
             .ok_or(RequestError::InvalidArgument)?;
-        if request.code == BLOCK_DEVICE_REQUEST_FLUSH {
-            if root.write_cache == Some(false) {
-                // With WCE=0, a successful WRITE is already write-through.
+        let write = match request.code {
+            BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH => return session.flush.submit(request),
+            BLOCK_DEVICE_REQUEST_COLLECT_WRITEBACK => return session.flush.collect(request),
+            BLOCK_DEVICE_REQUEST_FLUSH => {
+                flush::synchronize(root, controller, input)?;
                 return Ok((0, 0));
             }
-            // IMMED=0: the successful CSW is the durability boundary, not just
-            // acceptance of the command. Never replay an uncertain write/flush.
-            let mut cdb = [0; 10];
-            cdb[0] = mass_storage::SYNCHRONIZE_CACHE_10;
-            let bytes = scsi::execute(controller, root.disk, &cdb, &mut [], false, input)?;
-            return if bytes == 0 {
-                Ok((0, 0))
-            } else {
-                Err(RequestError::Protocol)
-            };
-        }
-        let write = match request.code {
             BLOCK_DEVICE_REQUEST_READ => false,
             BLOCK_DEVICE_REQUEST_WRITE => true,
             _ => return Err(RequestError::InvalidArgument),

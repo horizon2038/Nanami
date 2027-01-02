@@ -220,7 +220,7 @@ fn sequential_window_follows_the_shared_cursor_and_resets_on_position_change() {
 
 #[test]
 fn long_cursor_streams_use_large_hints_without_advancing_past_demand() {
-    for (chunk, maximum) in [(4096, 256 * 1024), (65536, 1024 * 1024)] {
+    for (chunk, maximum) in [(4096, 256 * 1024), (65536, 4 * 1024 * 1024)] {
         let (mut r, mut owner_buf, _direct, token) = fixture();
         owner_buf.resize(chunk, 0);
         let session = r.session.as_mut().unwrap();

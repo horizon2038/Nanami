@@ -116,20 +116,24 @@ pub(super) fn read_file_with_window(
             )
         };
         let start = physical_block as usize;
-        // Only extend an aligned, entirely cold request. A warm cursor keeps
-        // the ordinary lookup and never scans a larger indirect table.
-        let ahead = if window > len && copied == 0 && n == remaining && block_offset == 0
-            && n >= block_size && !streaming && file_size - file_offset > n
+        // The last cold run may start after an indirect block split the
+        // demand. Extend from that run, using its own EOF and leaf bounds.
+        let file_left = file_size - file_offset - copied;
+        let ahead = if window > len && n == remaining && block_offset == 0
+            && n >= block_size && !streaming && file_left > n
         {
-            let limit = window.min(runtime.block_cache.io_budget_bytes())
-                .min(runtime.block_shm_size).min(file_size - file_offset).div_ceil(block_size);
+            let limit = window.min(runtime.block_cache.read_ahead_bytes())
+                .min(runtime.block_shm_size).div_ceil(block_size);
             cursor_run(runtime, &inode, logical_block, start, run_blocks, limit.min(block_capacity))
-        } else { run_blocks };
-        let read = read_blocks_into(runtime, start, ahead, block_offset, output, streaming);
+        } else { None };
         // A speculative suffix must never turn a readable prefix into EIO.
-        if read.is_err() && ahead > run_blocks {
+        let prefetched = ahead.is_some_and(|(prefix, count)| {
+            block_io::read_cold_payload(runtime, start + prefix, count, 0, output, prefix).is_ok()
+        });
+        if !prefetched {
             read_blocks_into(runtime, start, run_blocks, block_offset, output, streaming)
-        } else { read }.map_err(map_request_error_to_status)?;
+                .map_err(map_request_error_to_status)?;
+        }
         copied += n;
         remaining -= n;
     }
@@ -139,23 +143,38 @@ pub(super) fn read_file_with_window(
 fn cursor_run(
     runtime: &mut Ext2Runtime, inode: &Ext2Inode, logical: usize, start: usize,
     demand: usize, limit: usize,
-) -> usize {
-    // Stay in the current direct array or indirect leaf. No speculative
-    // metadata lookup across a boundary or read past the first cached block.
+) -> Option<(usize, usize)> {
+    let end = start.checked_add(demand)?;
+    if end > runtime.block_count || runtime.block_cache.contains(end - 1) {
+        return None;
+    }
+    // A request spanning an indirect boundary can have the tail of the
+    // preceding leaf cached. Read from the first miss in the next leaf,
+    // so the warm prefix doesn't consume part of the device window.
+    let prefix = runtime.block_cache.read_gaps(start..end).next()?.start - start;
+    let logical = logical + prefix;
+    let start = start + prefix;
+    let demand = demand - prefix;
+    // Stay within the direct array or leaf already required by demand.
+    // No speculative metadata lookup or read past a cached block.
     let leaf_left = if logical < EXT2_MAX_DIRECT_BLOCKS {
         EXT2_MAX_DIRECT_BLOCKS - logical
     } else {
         let entries = runtime.block_size / core::mem::size_of::<u32>();
         entries - (logical - EXT2_MAX_DIRECT_BLOCKS) % entries
     };
-    let count = limit.min(leaf_left).min(runtime.block_count.saturating_sub(start));
-    if count <= demand { return demand; }
+    let file_blocks = (inode.size as usize).div_ceil(runtime.block_size);
+    let count = limit.min(leaf_left).min(file_blocks.saturating_sub(logical))
+        .min(runtime.block_count.saturating_sub(start));
+    if count <= demand { return None; }
     let cold = runtime.block_cache.cold_prefix(start, count);
-    if cold <= demand { return demand; }
-    match get_read_data_run(runtime, inode, logical, cold) {
-        Ok((base, blocks)) if base as usize == start && blocks > demand => blocks,
-        _ => demand,
-    }
+    if cold <= demand { return None; }
+    let (base, blocks) = get_read_data_run(runtime, inode, logical, cold).ok()?;
+    // Recheck residency after resolving the block map. A cold pointer
+    // table may have changed the cache, including on malformed images.
+    (base as usize == start && blocks > demand
+        && runtime.block_cache.cold_prefix(start, blocks) == blocks)
+        .then_some((prefix, blocks))
 }
 
 pub(super) fn write_file(
@@ -191,7 +210,9 @@ pub(super) fn write_file(
     // possible data mutation, not only after successful metadata writeback.
     runtime.file_versions.invalidate(inode_no);
     let block_size = runtime.block_size;
-    let block_capacity = runtime.block_shm_size as usize / block_size;
+    // Each overwrite must still fit in a minimal cache after a flush.
+    // Writeback coalesces adjacent cached blocks up to the full device limit.
+    let block_capacity = runtime.block_shm_size.min(runtime.block_cache.io_budget_bytes()) / block_size;
     while copied < len {
         let logical_block = (file_offset + copied) / block_size;
         let block_offset = (file_offset + copied) % block_size;

@@ -863,6 +863,69 @@ fn sequential_windows_respect_direct_indirect_device_and_eof_boundaries() {
 }
 
 #[test]
+fn a_warm_leaf_tail_leaves_the_whole_transfer_for_the_next_leaf() {
+    let window = 256 * BLOCK_SIZE;
+    for (size, count) in [(400 * BLOCK_SIZE, 256), (17 * BLOCK_SIZE + 1, 6)] {
+        let mut r = runtime_with_window((100..500).collect(), window, 64 * BLOCK_SIZE);
+        r.block_cache.reserve_short_reads(8 * 64 * BLOCK_SIZE, 0);
+        for block in 100..112 {
+            r.block_cache.store(block, &[0x44; BLOCK_SIZE], Some(block_cache::BlockKind::Data));
+        }
+        let len = 16 * BLOCK_SIZE;
+        let mut out = vec![0x33u8; len + 2];
+        let session = ClientSession { shm_local: out.as_mut_ptr() as Word, shm_size: out.len() };
+        let inode = Ext2Inode { size: size as u32 };
+        assert_eq!(read_file_with_window(&mut r, session, inode, 0, len, 1, window), Ok(len));
+        assert_eq!((out[0], out[len + 1]), (0x33, 0x33));
+        assert!(out[1..=12 * BLOCK_SIZE].iter().all(|&b| b == 0x44));
+        assert!(out[1 + 12 * BLOCK_SIZE..=len].iter().all(|&b| b == 0x77));
+        FAKE.with(|f| assert_eq!(f.borrow().reads, [(112, count)]));
+        assert!(r.block_cache.contains(112 + count - 1));
+        assert!(!r.block_cache.contains(112 + count));
+    }
+}
+
+#[test]
+fn a_failed_cursor_suffix_neither_publishes_the_warm_prefix_nor_loses_dirty_data() {
+    let mut r = runtime((100..150).collect());
+    for block in 100..112 {
+        r.block_cache.store(block, &[0x44; BLOCK_SIZE], Some(block_cache::BlockKind::Data));
+    }
+    FAKE.with(|f| f.borrow_mut().unreadable = Some(115));
+    let len = 16 * BLOCK_SIZE;
+    let mut out = vec![0x33u8; len];
+    let session = ClientSession { shm_local: out.as_mut_ptr() as Word, shm_size: out.len() };
+    let inode = Ext2Inode { size: (50 * BLOCK_SIZE) as u32 };
+    assert_eq!(read_file_with_window(&mut r, session, inode, 0, len, 0, 32 * BLOCK_SIZE), Err(OS_RESPONSE_FATAL));
+    assert!(out.iter().all(|&b| b == 0x33));
+    assert!(!r.block_cache.contains(112));
+    flush_blocks(&mut r).unwrap();
+    FAKE.with(|f| assert!(f.borrow().durable[100 * BLOCK_SIZE..112 * BLOCK_SIZE].iter().all(|&b| b == 0x44)));
+}
+
+#[test]
+fn a_window_larger_than_the_cache_does_not_require_extra_cache_for_writes() {
+    let window = 256 * BLOCK_SIZE;
+    for extra in [false, true] {
+        let mut r = runtime_with_window((100..356).collect(), window, 64 * BLOCK_SIZE);
+        if extra { r.block_cache.reserve_short_reads(8 * 64 * BLOCK_SIZE, 0); }
+        assert_eq!(r.block_cache.io_budget_bytes(), 64 * BLOCK_SIZE);
+        assert_eq!(r.block_cache.reserve_transfer(usize::MAX), window);
+        let mut inode = Ext2Inode { size: window as u32 };
+        let data: Vec<_> = (0..window).map(|n| (n / BLOCK_SIZE ^ n) as u8).collect();
+        assert_eq!(write(&mut r, &mut inode, 0, &data), Ok(window));
+        r.scratch.fill(0xa5);
+        flush_blocks(&mut r).unwrap();
+        assert!(r.scratch.iter().all(|&b| b == 0xa5));
+        FAKE.with(|f| {
+            let f = f.borrow();
+            assert_eq!(&f.durable[100 * BLOCK_SIZE..356 * BLOCK_SIZE], &data);
+            assert_eq!(f.writes.len(), if extra { 1 } else { 4 });
+        });
+    }
+}
+
+#[test]
 fn sequential_windows_stop_at_holes_discontinuities_and_resident_dirty_data() {
     let mut r = runtime(vec![99, 100, 101, 0, 105, 106, 112, 113, 114, 115]);
     r.block_cache.store(114, &[0x55; BLOCK_SIZE], Some(block_cache::BlockKind::Data));

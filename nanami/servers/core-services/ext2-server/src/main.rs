@@ -94,6 +94,9 @@ const EXT2_MAX_DIRECT_BLOCKS: usize = 12;
 const EXT2_SINGLE_INDIRECT_INDEX: usize = 12;
 const EXT2_DOUBLE_INDIRECT_INDEX: usize = 13;
 const EXT2_INODE_BLOCK_POINTERS: usize = 15;
+// Larger transfers are optional. They must not raise the mandatory cache
+// footprint, inode prefetch or the writeback growth increment.
+const EXT2_MAX_TRANSFER_BYTES: usize = 4 * 1024 * 1024;
 // Payload budget, independent of filesystem block size; allocated on the heap.
 const EXT2_BLOCK_CACHE_BUDGET: usize = 1024 * 1024;
 // Optional cache space shared by short reads and ordered writeback.
@@ -308,7 +311,8 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
     let (block_size, block_count) = nanami_client::block::block_device_info(block_port)
         .map_err(|e| log_error("[ext2-server] block info failed: ", e))?;
     if block_size < 512 || !block_size.is_power_of_two()
-        || block_size > block_shm_size || block_shm_size > EXT2_BLOCK_CACHE_BUDGET
+        || block_size > block_shm_size.min(EXT2_BLOCK_CACHE_BUDGET)
+        || block_shm_size > EXT2_MAX_TRANSFER_BYTES
     {
         return Err(log_error(
             "[ext2-server] invalid block geometry: ",
@@ -316,6 +320,10 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         ));
     }
 
+    // Mount using the baseline scratch budget. Grow the backup only once
+    // the filesystem block size and the remaining heap are known.
+    let offered = block_shm_size;
+    let block_shm_size = offered.min(EXT2_BLOCK_CACHE_BUDGET);
     let mut runtime = Ext2Runtime {
         read_channels: read_channels::Channels::new(),
         async_read: async_read::Reads::new(),
@@ -356,6 +364,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         watches: watch::State::new(),
     };
     mount_ext2(&mut runtime).map_err(|e| log_error("[ext2-server] mount failed: ", e))?;
+    runtime.block_shm_size = runtime.block_cache.reserve_transfer(offered);
     writeback::initialize(&mut runtime)
         .map_err(|e| log_error("[ext2-server] writeback init failed: ", e))?;
 

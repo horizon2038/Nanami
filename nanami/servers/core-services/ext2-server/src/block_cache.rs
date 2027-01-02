@@ -225,6 +225,31 @@ impl BlockCache {
     /// independently of how much extra space was available at mount.
     pub(super) fn io_budget_bytes(&self) -> usize { self.io_slots * self.block_size }
 
+    /// A writeback can interrupt a store while its payload lives in scratch.
+    /// Use a larger device window only if we can restore every touched byte.
+    /// Keep CLOCK geometry, streaming policy and dirty growth independent.
+    pub(super) fn reserve_transfer(&mut self, bytes: usize) -> usize {
+        let old = self.scratch_backup.len();
+        if bytes > old && self.scratch_backup.try_reserve_exact(bytes - old).is_ok() {
+            self.scratch_backup.resize(bytes, 0);
+        }
+        self.scratch_backup.len()
+    }
+
+    fn bulk_start(&self) -> usize {
+        // Extra read and writeback slots belong to the short ring. Let
+        // streaming reads use up to half the original cache while idle.
+        let extra = self.clean_slots + self.writeback_slots;
+        let base = self.entries.len() - extra;
+        let pressure = self.dirty_count.saturating_sub(self.writeback_slots);
+        extra + self.short_slots.min(base.div_ceil(2).max(pressure + self.io_slots))
+    }
+
+    /// Speculation should not immediately evict the beginning of its own run.
+    pub(super) fn read_ahead_bytes(&self) -> usize {
+        (self.entries.len() - self.bulk_start()) * self.block_size
+    }
+
     pub(super) fn payload_bytes(&self) -> usize { self.data.base.len() + self.data.extra_bytes() }
 
     pub(super) fn reserve_compact_blocks(&mut self, count: usize) -> usize {
@@ -564,7 +589,6 @@ impl BlockCache {
         self.index.range(block..).next().map_or(limit, |(&next, _)| (next - block).min(limit))
     }
 
-    #[cfg(test)]
     pub(super) fn contains(&self, block: usize) -> bool {
         self.index.contains_key(&block)
     }
@@ -978,18 +1002,7 @@ impl BlockCache {
                 assert!(dirty.is_none());
                 return None;
             }
-            // Let repeated bulk reads use up to half the cache while writes
-            // are idle. Growing pressure returns that space to short reads
-            // and writes. Only victim selection moves, never resident data.
-            // Charge dirty slots on both sides to keep new writes admissible.
-            // Retain the original bulk allowance, including its response to
-            // dirty pressure. The additional slots all extend the short ring.
-            let extra = self.clean_slots + self.writeback_slots;
-            let base = self.entries.len() - extra;
-            let pressure = self.dirty_count.saturating_sub(self.writeback_slots);
-            let split = extra + self.short_slots.min(
-                base.div_ceil(2).max(pressure + self.io_slots),
-            );
+            let split = self.bulk_start();
             let (hand, start, end) = if split == 0 {
                 (&mut self.hand, 0, self.entries.len())
             } else if bulk {

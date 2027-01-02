@@ -45,7 +45,7 @@ fn read_into(mut request: ServiceRequest, runtime: &mut Ext2Runtime, handle: usi
     // Grow only on consecutive full reads. One-block clients ramp up
     // gradually, while a long stream can fill a large block-device window.
     // data_io clips the hint to the device, cache, file and current leaf.
-    let window = request.arg2.saturating_mul(1 << file.sequential_reads.min(6)).min(1024 * 1024);
+    let window = request.arg2.saturating_mul(1 << file.sequential_reads.min(6)).min(4 * 1024 * 1024);
     let (status, bytes, detail) = super::file_io::read_file_handle_window(
         request, runtime, session, output, file, window,
     );

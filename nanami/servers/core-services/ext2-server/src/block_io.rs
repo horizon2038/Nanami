@@ -73,13 +73,33 @@ pub(super) fn read_blocks_into(
     } else {
         // A miss has no resident blocks in this run. Read once and fill
         // without repeating the residency scan.
-        read_blocks_uncached(runtime, block, count, 0)?;
-        let scratch = unsafe {
-            core::slice::from_raw_parts(runtime.block_shm as *const u8, count * runtime.block_size)
-        };
-        target.copy_from_slice(&scratch[offset..offset + target.len()]);
-        runtime.block_cache.store_read_misses(block, scratch);
+        read_cold_payload(runtime, block, count, offset, target, 0)?;
     }
+    Ok(())
+}
+
+/// The cold run starts at `block`. A cursor may also need the preceding
+/// cached prefix. It occupies no scratch space. Publish neither part until
+/// I/O succeeds, and copy the prefix before admission can evict its slots.
+pub(super) fn read_cold_payload(
+    runtime: &mut Ext2Runtime, block: usize, count: usize, offset: usize,
+    target: &mut [u8], prefix: usize,
+) -> Result<(), RequestError> {
+    validate_run(runtime, block, count)?;
+    let split = prefix.checked_mul(runtime.block_size)
+        .filter(|&n| n <= target.len()).ok_or(RequestError::InvalidArgument)?;
+    let (cached, cold) = target.split_at_mut(split);
+    let bytes = count * runtime.block_size;
+    if prefix > block || offset > bytes || cold.len() > bytes - offset {
+        return Err(RequestError::InvalidArgument);
+    }
+    read_blocks_uncached(runtime, block, count, 0)?;
+    if prefix != 0 && !runtime.block_cache.load_range(block - prefix, 0, cached) {
+        return Err(RequestError::Protocol);
+    }
+    let scratch = unsafe { core::slice::from_raw_parts(runtime.block_shm as *const u8, bytes) };
+    cold.copy_from_slice(&scratch[offset..offset + cold.len()]);
+    runtime.block_cache.store_read_misses(block, scratch);
     Ok(())
 }
 

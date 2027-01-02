@@ -395,7 +395,11 @@ fn runtime_with_window(mapping: Vec<u32>, window: usize, cache_budget: usize) ->
         block_size: BLOCK_SIZE,
         device_blocks_per_block: 1,
         block_count: 1024,
-        block_cache: block_cache::BlockCache::new(BLOCK_SIZE, cache_budget, window),
+        block_cache: {
+            let mut cache = block_cache::BlockCache::new(BLOCK_SIZE, cache_budget, window.min(cache_budget));
+            assert_eq!(cache.reserve_transfer(window), window);
+            cache
+        },
         writeback: writeback::Writeback::new(Some(SLOT_TIMER_SERVICE)),
         frozen_by: None,
         handles: [

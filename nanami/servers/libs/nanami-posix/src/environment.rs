@@ -1,6 +1,6 @@
 use core::ptr;
 
-use nanami_runtime::Word;
+use nanami_runtime::{RequestError, Word};
 
 use super::state::{EnvironmentVariable, Runtime, Session, ENV_NAME_MAX, ENV_VALUE_MAX};
 
@@ -21,21 +21,29 @@ pub(crate) fn getenv(
     key_len: Word,
     value_offset: Word,
     capacity: Word,
-) -> (Word, Word, Word) {
+) -> Result<Word, RequestError> {
     let Some((name, name_len)) = read_client_name(runtime, key_offset, key_len) else {
-        return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+        return Err(RequestError::Status(
+            nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT,
+        ));
     };
     let Some(env_index) = find_env_index(&runtime.session, &name[..name_len]) else {
-        return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
+        return Err(RequestError::Status(
+            nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR,
+        ));
     };
     let env = &runtime.session.env[env_index];
     if env.value_len > capacity {
-        return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+        return Err(RequestError::Status(
+            nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT,
+        ));
     }
     if !write_client_bytes(runtime, value_offset, &env.value[..env.value_len]) {
-        return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+        return Err(RequestError::Status(
+            nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT,
+        ));
     }
-    (nanami_runtime::OS_RESPONSE_OK, env.value_len as Word, 0)
+    Ok(env.value_len as Word)
 }
 
 pub(crate) fn setenv(
@@ -44,41 +52,44 @@ pub(crate) fn setenv(
     key_len: Word,
     value_offset: Word,
     value_len: Word,
-) -> (Word, Word, Word) {
+) -> Result<(), RequestError> {
     let Some((name, name_len)) = read_client_name(runtime, key_offset, key_len) else {
-        return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+        return Err(RequestError::Status(
+            nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT,
+        ));
     };
     let Some((value, value_len)) = read_client_value(runtime, value_offset, value_len) else {
-        return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+        return Err(RequestError::Status(
+            nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT,
+        ));
     };
-    match set_session_env(&mut runtime.session, &name[..name_len], &value[..value_len]) {
-        Ok(()) => (nanami_runtime::OS_RESPONSE_OK, 0, 0),
-        Err(()) => (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0),
-    }
+    set_session_env(&mut runtime.session, &name[..name_len], &value[..value_len])
+        .map_err(|_| RequestError::Status(nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT))
 }
 
 pub(crate) fn unsetenv(
     runtime: &mut Runtime,
     key_offset: Word,
     key_len: Word,
-) -> (Word, Word, Word) {
+) -> Result<(), RequestError> {
     let Some((name, name_len)) = read_client_name(runtime, key_offset, key_len) else {
-        return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+        return Err(RequestError::Status(
+            nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT,
+        ));
     };
     if let Some(env_index) = find_env_index(&runtime.session, &name[..name_len]) {
         runtime.session.env[env_index] = EnvironmentVariable::EMPTY;
     }
-    (nanami_runtime::OS_RESPONSE_OK, 0, 0)
+    Ok(())
 }
 
-pub(crate) fn env_count(runtime: &mut Runtime) -> (Word, Word, Word) {
-    let mut count = 0usize;
-    for env in runtime.session.env.iter() {
-        if env.active {
-            count += 1;
-        }
-    }
-    (nanami_runtime::OS_RESPONSE_OK, count as Word, 0)
+pub(crate) fn env_count(runtime: &Runtime) -> Word {
+    runtime
+        .session
+        .env
+        .iter()
+        .filter(|variable| variable.active)
+        .count()
 }
 
 pub(crate) fn env_at(
@@ -86,7 +97,7 @@ pub(crate) fn env_at(
     target: Word,
     out_offset: Word,
     max_len: Word,
-) -> (Word, Word, Word) {
+) -> Result<(Word, Word), RequestError> {
     let mut seen = 0usize;
     for env in runtime.session.env.iter() {
         if !env.active {
@@ -96,7 +107,9 @@ pub(crate) fn env_at(
             let needed = env.name_len + 1 + env.value_len;
             let session = &runtime.session;
             if needed > max_len || out_offset.saturating_add(needed) > session.shm_size as usize {
-                return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+                return Err(RequestError::Status(
+                    nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT,
+                ));
             }
             unsafe {
                 let dst = (session.shm_local as usize + out_offset) as *mut u8;
@@ -108,15 +121,13 @@ pub(crate) fn env_at(
                     env.value_len,
                 );
             }
-            return (
-                nanami_runtime::OS_RESPONSE_OK,
-                env.name_len as Word,
-                env.value_len as Word,
-            );
+            return Ok((env.name_len, env.value_len));
         }
         seen += 1;
     }
-    (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0)
+    Err(RequestError::Status(
+        nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR,
+    ))
 }
 
 fn read_client_name(

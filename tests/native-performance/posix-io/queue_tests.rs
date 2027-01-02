@@ -123,8 +123,8 @@ impl Fixture {
         assert!(fd::close(&mut r, 3).is_ok());
         assert_eq!(fd::duplicate(&mut r, 5, Some(3)), Ok(3));
         assert_eq!(r.session.fds[3].open_file, 1);
-        assert_eq!(io::seek(&mut r, 3, 0, POSIX_SEEK_CUR), (OS_RESPONSE_OK, 123, 0));
-        assert_eq!(io::seek(&mut r, 4, 0, POSIX_SEEK_CUR).0, OS_RESPONSE_ILLEGAL_OPERATION);
+        assert_eq!(io::seek(&mut r, 3, 0, POSIX_SEEK_CUR), Ok(123));
+        assert_eq!(io::seek(&mut r, 4, 0, POSIX_SEEK_CUR), Err(RequestError::Status(OS_RESPONSE_ILLEGAL_OPERATION)));
     }
 }
 

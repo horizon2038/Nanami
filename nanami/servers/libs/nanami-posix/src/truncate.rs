@@ -1,71 +1,46 @@
 use super::*;
 
 pub(crate) fn fallocate(
-    runtime: &mut Runtime,
+    runtime: &Runtime,
     fd: Word,
     offset: Word,
     len: Word,
     flags: Word,
-) -> (Word, Word, Word) {
-    let Some(file) = runtime
-        .session
-        .fds
-        .get(fd)
-        .filter(|fd| fd.active)
-        .and_then(|fd| runtime.open_files.get(fd.open_file))
-        .filter(|file| file.active)
-    else {
-        return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
-    };
+) -> Result<(), RequestError> {
+    let file = &runtime.open_files[fd::description(runtime, fd)?];
     if file.kind != FdKind::Regular {
-        return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+        return Err(RequestError::Status(
+            nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT,
+        ));
     }
     if file.vfs_cursor || file.status_flags & POSIX_O_WRITABLE == 0 {
-        return (nanami_runtime::OS_RESPONSE_PERMISSION_DENIED, 0, 0);
+        return Err(RequestError::Status(
+            nanami_runtime::OS_RESPONSE_PERMISSION_DENIED,
+        ));
     }
-    let result =
-        nanami_client::vfs::vfs_fallocate(runtime.vfs_port, file.vfs_handle, offset, len, flags)
-            .and_then(|()| {
-                if file.status_flags & POSIX_O_SYNC != 0 {
-                    nanami_client::vfs::vfs_fsync(runtime.vfs_port, file.vfs_handle)
-                } else {
-                    Ok(())
-                }
-            });
-    match result {
-        Ok(()) => (nanami_runtime::OS_RESPONSE_OK, 0, 0),
-        Err(error) => (map_request_error_to_status(error), 0, 0),
+    nanami_client::vfs::vfs_fallocate(runtime.vfs_port, file.vfs_handle, offset, len, flags)?;
+    if file.status_flags & POSIX_O_SYNC != 0 {
+        nanami_client::vfs::vfs_fsync(runtime.vfs_port, file.vfs_handle)?;
     }
+    Ok(())
 }
 
-pub(crate) fn ftruncate(runtime: &mut Runtime, fd: Word, size: Word) -> (Word, Word, Word) {
-    let Some(file) = runtime
-        .session
-        .fds
-        .get(fd)
-        .filter(|fd| fd.active)
-        .and_then(|fd| runtime.open_files.get(fd.open_file))
-        .filter(|file| file.active)
-    else {
-        return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
-    };
+pub(crate) fn ftruncate(runtime: &Runtime, fd: Word, size: Word) -> Result<(), RequestError> {
+    let file = &runtime.open_files[fd::description(runtime, fd)?];
     if file.kind != FdKind::Regular {
-        return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+        return Err(RequestError::Status(
+            nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT,
+        ));
     }
     if file.vfs_cursor {
-        return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
+        return Err(RequestError::Status(
+            nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION,
+        ));
     }
     // Truncation does not change the open-file-description offset (including dup).
-    let result = nanami_client::vfs::vfs_ftruncate(runtime.vfs_port, file.vfs_handle, size)
-        .and_then(|()| {
-            if file.status_flags & POSIX_O_SYNC != 0 {
-                nanami_client::vfs::vfs_fsync(runtime.vfs_port, file.vfs_handle)
-            } else {
-                Ok(())
-            }
-        });
-    match result {
-        Ok(()) => (nanami_runtime::OS_RESPONSE_OK, 0, 0),
-        Err(error) => (map_request_error_to_status(error), 0, 0),
+    nanami_client::vfs::vfs_ftruncate(runtime.vfs_port, file.vfs_handle, size)?;
+    if file.status_flags & POSIX_O_SYNC != 0 {
+        nanami_client::vfs::vfs_fsync(runtime.vfs_port, file.vfs_handle)?;
     }
+    Ok(())
 }

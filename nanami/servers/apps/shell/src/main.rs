@@ -950,13 +950,11 @@ impl Shell {
             }
         }
 
-        let count = match posix::posix_env_count(posix) {
-            Ok(count) if count >= 4 => count,
-            _ => {
-                self.push_line_bytes(b"posixtest: env count failed");
-                return false;
-            }
-        };
+        let count = posix::posix_env_count(posix);
+        if count < 4 {
+            self.push_line_bytes(b"posixtest: env count failed");
+            return false;
+        }
         let mut found = false;
         let mut index = 0;
         while index < count {

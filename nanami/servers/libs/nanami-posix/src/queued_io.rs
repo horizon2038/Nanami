@@ -137,10 +137,12 @@ impl Queue {
             return;
         }
         if self.async_sync {
-            let result = sync::sync_handle(runtime, fd).and_then(|handle| {
-                vfs::vfs_file_sync_submit(runtime.vfs_port, handle)
-                    .map_err(|error| self.sync_error(error))
-            });
+            let result = sync::sync_handle(runtime, fd)
+                .map_err(map_request_error_to_status)
+                .and_then(|handle| {
+                    vfs::vfs_file_sync_submit(runtime.vfs_port, handle)
+                        .map_err(|error| self.sync_error(error))
+                });
             match result {
                 Ok(0) => self.publish(ticket, nanami_runtime::OS_RESPONSE_OK, 0),
                 Ok(id) => self.pending_sync = Some((ticket, id)),
@@ -159,11 +161,11 @@ impl Queue {
             self.result = Some((ticket, FileResult::BatchDeclined));
             return;
         }
-        let (status, bytes, _) = if matches!(code, FileOp::Seek | FileOp::Sync) {
+        let result = if matches!(code, FileOp::Seek | FileOp::Sync) {
             if code == FileOp::Seek {
                 io::seek(runtime, fd, offset, len)
             } else {
-                sync::sync(runtime, Some(fd))
+                sync::sync(runtime, Some(fd)).map(|()| 0)
             }
         } else {
             if len == 0
@@ -175,7 +177,8 @@ impl Queue {
                 return;
             }
             match code {
-                FileOp::Read => io::read(runtime, fd, self.suffix, len, io::ReadAt::Cursor, true),
+                FileOp::Read => io::read(runtime, fd, self.suffix, len, io::ReadAt::Cursor, true)
+                    .map(|(bytes, _)| bytes),
                 FileOp::Pread => io::read(
                     runtime,
                     fd,
@@ -183,19 +186,26 @@ impl Queue {
                     len,
                     io::ReadAt::Offset(offset),
                     true,
-                ),
+                )
+                .map(|(bytes, _)| bytes),
                 FileOp::Write => io::write(runtime, fd, self.suffix, len, None, true),
                 FileOp::Pwrite => io::write(runtime, fd, self.suffix, len, Some(offset), true),
                 _ => unreachable!(),
             }
         };
-        if status == nanami_runtime::OS_RESPONSE_FATAL
-            && !matches!(code, FileOp::Sync | FileOp::Seek)
-        {
-            self.poison(ticket, RequestError::Status(status));
-            return;
+        match result {
+            Ok(bytes) => self.publish(ticket, nanami_runtime::OS_RESPONSE_OK, bytes),
+            Err(error) => {
+                let status = map_request_error_to_status(error);
+                if status == nanami_runtime::OS_RESPONSE_FATAL
+                    && !matches!(code, FileOp::Sync | FileOp::Seek)
+                {
+                    self.poison(ticket, error);
+                } else {
+                    self.publish(ticket, status, 0);
+                }
+            }
         }
-        self.publish(ticket, status, bytes);
     }
 
     fn sync_error(&mut self, error: RequestError) -> Word {
@@ -447,5 +457,15 @@ impl Queue {
         runtime.open_files[reservation.open].cursor_busy = false;
         release_pin(runtime, reservation.open);
         Ok(())
+    }
+}
+
+// FileResult carries provider status codes for both synchronous and async completions.
+fn map_request_error_to_status(error: RequestError) -> Word {
+    match error {
+        RequestError::InvalidArgument => nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT,
+        RequestError::Status(status) => status,
+        RequestError::Unsupported => nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION,
+        RequestError::Transport | RequestError::Protocol => nanami_runtime::OS_RESPONSE_FATAL,
     }
 }

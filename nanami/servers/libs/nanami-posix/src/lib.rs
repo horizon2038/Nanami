@@ -33,7 +33,6 @@ pub use process::*;
 pub use spawn::Child;
 
 use fd::{alloc_open_file_and_fd, can_allocate_open_file_and_fd};
-use io::map_request_error_to_status;
 use state::*;
 
 /// Owned by the caller's event loop. No process-wide handle or global table.

@@ -1,6 +1,5 @@
 use super::*;
 use posix::{constants, constants::*};
-use io::map_request_error_to_status;
 
 struct Posix {
     state: RefCell<Runtime>,
@@ -136,9 +135,7 @@ fn truncate_keeps_dup_offset_and_only_syncs_when_requested() {
         let mut runtime = runtime();
         runtime.open_files[0].status_flags = flags;
         assert_eq!(
-            truncate::ftruncate(&mut runtime, 4, 19).0,
-            OS_RESPONSE_OK
-        );
+            truncate::ftruncate(&mut runtime, 4, 19), Ok(()));
         assert_eq!(runtime.open_files[0].offset, 123);
         BACKEND.with(|backend| {
             let backend = backend.borrow();
@@ -154,22 +151,15 @@ fn truncate_keeps_dup_offset_and_only_syncs_when_requested() {
 fn truncate_rejects_invalid_fds_and_nonfiles_and_reports_backend_error() {
     let mut runtime = runtime();
     assert_eq!(
-        truncate::ftruncate(&mut runtime, usize::MAX, 19)
-        .0,
-        OS_RESPONSE_INVALID_DESCRIPTOR
-    );
+        truncate::ftruncate(&mut runtime, usize::MAX, 19), Err(RequestError::Status(OS_RESPONSE_INVALID_DESCRIPTOR)));
     runtime.open_files[0].kind = FdKind::Directory;
     assert_eq!(
-        truncate::ftruncate(&mut runtime, 3, 19).0,
-        OS_RESPONSE_INVALID_ARGUMENT
-    );
+        truncate::ftruncate(&mut runtime, 3, 19), Err(RequestError::Status(OS_RESPONSE_INVALID_ARGUMENT)));
     BACKEND.with(|backend| assert!(backend.borrow().calls.is_empty()));
     runtime.open_files[0].kind = FdKind::Regular;
     BACKEND.with(|backend| backend.borrow_mut().result = Some(Err(RequestError::Transport)));
     assert_eq!(
-        truncate::ftruncate(&mut runtime, 3, 19).0,
-        OS_RESPONSE_FATAL
-    );
+        truncate::ftruncate(&mut runtime, 3, 19), Err(RequestError::Transport));
     assert_eq!(runtime.open_files[0].offset, 123);
 }
 
@@ -177,10 +167,10 @@ fn truncate_rejects_invalid_fds_and_nonfiles_and_reports_backend_error() {
 fn allocation_checks_write_intent_keeps_dup_cursor_and_preserves_storage_errors() {
     let mut runtime = runtime();
     let flags = vfs::VFS_ALLOCATE_KEEP_SIZE;
-    assert_eq!(truncate::fallocate(&mut runtime, 4, 8192, 4096, flags).0, OS_RESPONSE_PERMISSION_DENIED);
+    assert_eq!(truncate::fallocate(&mut runtime, 4, 8192, 4096, flags), Err(RequestError::Status(OS_RESPONSE_PERMISSION_DENIED)));
     BACKEND.with(|backend| assert!(backend.borrow().calls.is_empty()));
     runtime.open_files[0].status_flags = POSIX_O_WRITABLE | POSIX_O_SYNC;
-    assert_eq!(truncate::fallocate(&mut runtime, 4, 8192, 4096, flags).0, OS_RESPONSE_OK);
+    assert_eq!(truncate::fallocate(&mut runtime, 4, 8192, 4096, flags), Ok(()));
     assert_eq!(runtime.open_files[0].offset, 123);
     BACKEND.with(|backend| {
         let backend = backend.borrow();
@@ -190,7 +180,7 @@ fn allocation_checks_write_intent_keeps_dup_cursor_and_preserves_storage_errors(
         assert_eq!(backend.calls[1].code, vfs::VFS_REQUEST_FSYNC);
     });
     BACKEND.with(|backend| backend.borrow_mut().result = Some(Err(RequestError::Status(vfs::VFS_RESPONSE_NO_SPACE))));
-    assert_eq!(truncate::fallocate(&mut runtime, 4, 8192, 4096, flags).0, vfs::VFS_RESPONSE_NO_SPACE);
+    assert_eq!(truncate::fallocate(&mut runtime, 4, 8192, 4096, flags), Err(RequestError::Status(vfs::VFS_RESPONSE_NO_SPACE)));
     assert_eq!(runtime.open_files[0].offset, 123);
 }
 
@@ -217,13 +207,13 @@ mod io;
 fn versioned_pread_forwards_the_identity_without_advancing_the_shared_offset() {
     let mut runtime = runtime();
     let identity = 3 << 32 | 7;
-    assert_eq!(io::read(&mut runtime, 3, 0, 1024, io::ReadAt::Version(identity), true), (OS_RESPONSE_OK, 1024, identity));
+    assert_eq!(io::read(&mut runtime, 3, 0, 1024, io::ReadAt::Version(identity), true), Ok((1024, identity)));
     assert_eq!(runtime.open_files[0].offset, 123);
     BACKEND.with(|backend| assert_eq!(backend.borrow().calls.as_slice(), &[Call {
         code: vfs::VFS_REQUEST_READ_VERSIONED, handle: 9, offset: identity,
         len: 1024, delegate: 5, buffer: 0,
     }]));
-    assert_eq!(io::read(&mut runtime, 3, 1, 1024, io::ReadAt::Version(identity), true), (OS_RESPONSE_INVALID_ARGUMENT, 0, 0));
+    assert_eq!(io::read(&mut runtime, 3, 1, 1024, io::ReadAt::Version(identity), true), Err(RequestError::Status(OS_RESPONSE_INVALID_ARGUMENT)));
     BACKEND.with(|backend| assert_eq!(backend.borrow().calls.len(), 1));
 }
 
@@ -244,7 +234,7 @@ fn directory_runtime(cursor: Word) -> (Runtime, Vec<u8>, Vec<u8>) {
 fn biased_readdir_translates_the_shared_open_description_without_seek_requests() {
     let (mut runtime, _source, output) = directory_runtime(6);
     BACKEND.with(|b| b.borrow_mut().dir_reply = Some(Ok((2, 5))));
-    assert_eq!(io::read_dir(&mut runtime, 3, 2, 0, 3), (OS_RESPONSE_OK, 2, 5));
+    assert_eq!(io::read_dir(&mut runtime, 3, 2, 0, 3), Ok((2, 5)));
     assert_eq!(runtime.open_files[0].offset, 8);
     let bytes = 2 * vfs::VFS_DIRECTORY_ENTRY_RECORD_BYTES;
     assert!(output[..bytes].iter().all(|byte| *byte == 0x31));
@@ -252,7 +242,7 @@ fn biased_readdir_translates_the_shared_open_description_without_seek_requests()
     BACKEND.with(|b| { let b = b.borrow(); assert_eq!(b.calls.len(), 1); assert_eq!(b.calls[0].offset, 3); });
     // dup shares exactly the same biased cursor.
     BACKEND.with(|b| b.borrow_mut().dir_reply = Some(Ok((0, 5))));
-    assert_eq!(io::read_dir(&mut runtime, 4, 2, 0, 3), (OS_RESPONSE_OK, 0, 5));
+    assert_eq!(io::read_dir(&mut runtime, 4, 2, 0, 3), Ok((0, 5)));
     BACKEND.with(|b| assert_eq!(b.borrow().calls[1].offset, 5));
     assert_eq!(runtime.open_files[0].offset, 8);
 }
@@ -260,7 +250,7 @@ fn biased_readdir_translates_the_shared_open_description_without_seek_requests()
 #[test]
 fn biased_readdir_rejects_a_cursor_before_the_bias() {
     let (mut runtime, _source, output) = directory_runtime(2);
-    assert_eq!(io::read_dir(&mut runtime, 3, 2, 0, 3), (OS_RESPONSE_INVALID_ARGUMENT, 0, 0));
+    assert_eq!(io::read_dir(&mut runtime, 3, 2, 0, 3), Err(RequestError::Status(OS_RESPONSE_INVALID_ARGUMENT)));
     assert_eq!(runtime.open_files[0].offset, 2);
     assert!(output.iter().all(|byte| *byte == 0xaa));
     BACKEND.with(|b| assert!(b.borrow().calls.is_empty()));
@@ -271,7 +261,7 @@ fn biased_readdir_rejects_oversized_and_overflowing_replies_before_copy_or_commi
     for reply in [(3, 9), (2, 1), (1, Word::MAX)] {
         let (mut runtime, _source, output) = directory_runtime(6);
         BACKEND.with(|b| b.borrow_mut().dir_reply = Some(Ok(reply)));
-        assert_eq!(io::read_dir(&mut runtime, 3, 2, 0, 3).0, if reply.1 == Word::MAX { OS_RESPONSE_INVALID_ARGUMENT } else { OS_RESPONSE_FATAL });
+        assert_eq!(io::read_dir(&mut runtime, 3, 2, 0, 3), Err(RequestError::Status(if reply.1 == Word::MAX { OS_RESPONSE_INVALID_ARGUMENT } else { OS_RESPONSE_FATAL })));
         assert_eq!(runtime.open_files[0].offset, 6);
         assert!(output.iter().all(|byte| *byte == 0xaa));
     }
@@ -281,10 +271,10 @@ fn biased_readdir_rejects_oversized_and_overflowing_replies_before_copy_or_commi
 fn biased_readdir_preserves_cursor_on_storage_failure_and_validates_the_descriptor() {
     let (mut runtime, _source, output) = directory_runtime(6);
     BACKEND.with(|b| b.borrow_mut().dir_reply = Some(Err(RequestError::Status(OS_RESPONSE_INVALID_ARGUMENT))));
-    assert_eq!(io::read_dir(&mut runtime, 3, 2, 0, 3), (OS_RESPONSE_INVALID_ARGUMENT, 0, 0));
+    assert_eq!(io::read_dir(&mut runtime, 3, 2, 0, 3), Err(RequestError::Status(OS_RESPONSE_INVALID_ARGUMENT)));
     assert_eq!(runtime.open_files[0].offset, 6);
     assert!(output.iter().all(|byte| *byte == 0xaa));
-    assert_eq!(io::read_dir(&mut runtime, 99, 2, 0, 3).0, OS_RESPONSE_INVALID_DESCRIPTOR);
+    assert_eq!(io::read_dir(&mut runtime, 99, 2, 0, 3), Err(RequestError::Status(OS_RESPONSE_INVALID_DESCRIPTOR)));
     BACKEND.with(|b| assert_eq!(b.borrow().calls.len(), 1));
 }
 
@@ -332,19 +322,13 @@ fn fsync_forwards_shared_file_handles_and_rejects_invalid_fds() {
     let mut runtime = runtime();
     for fd in [3, 4] {
         assert_eq!(
-            sync::sync(&mut runtime, Some(fd)).0,
-            OS_RESPONSE_OK
-        );
+            sync::sync(&mut runtime, Some(fd)), Ok(()));
     }
     assert_eq!(
-        sync::sync(&mut runtime, Some(usize::MAX)).0,
-        OS_RESPONSE_INVALID_DESCRIPTOR
-    );
+        sync::sync(&mut runtime, Some(usize::MAX)), Err(RequestError::Status(OS_RESPONSE_INVALID_DESCRIPTOR)));
     runtime.open_files[0].kind = FdKind::Directory;
     assert_eq!(
-        sync::sync(&mut runtime, Some(3)).0,
-        OS_RESPONSE_OK
-    );
+        sync::sync(&mut runtime, Some(3)), Ok(()));
     BACKEND.with(|backend| {
         let backend = backend.borrow();
         assert_eq!(backend.calls.len(), 3);
@@ -355,16 +339,14 @@ fn fsync_forwards_shared_file_handles_and_rejects_invalid_fds() {
     });
     BACKEND.with(|backend| backend.borrow_mut().result = Some(Err(RequestError::Transport)));
     assert_eq!(
-        sync::sync(&mut runtime, None).0,
-        OS_RESPONSE_FATAL
-    );
+        sync::sync(&mut runtime, None), Err(RequestError::Transport));
 }
 
 #[test]
 fn sync_range_forwards_aliases_and_preserves_the_shared_file_offset() {
     let mut runtime = runtime();
     for fd in [3, 4] {
-        assert_eq!(sync::sync_range(&mut runtime, fd, 17, 4095, vfs::SYNC_RANGE_FLAGS).0, OS_RESPONSE_OK);
+        assert_eq!(sync::sync_range(&mut runtime, fd, 17, 4095, vfs::SYNC_RANGE_FLAGS), Ok(()));
         assert_eq!(runtime.open_files[0].offset, 123);
     }
     BACKEND.with(|backend| {
@@ -381,24 +363,23 @@ fn sync_range_forwards_aliases_and_preserves_the_shared_file_offset() {
 fn sync_range_rejects_invalid_descriptors_and_directories() {
     let mut runtime = runtime();
     for fd in [0, usize::MAX] {
-        assert_eq!(sync::sync_range(&mut runtime, fd, 0, 0, 0).0, OS_RESPONSE_INVALID_DESCRIPTOR);
+        assert_eq!(sync::sync_range(&mut runtime, fd, 0, 0, 0), Err(RequestError::Status(OS_RESPONSE_INVALID_DESCRIPTOR)));
     }
     runtime.open_files[0].active = false;
-    assert_eq!(sync::sync_range(&mut runtime, 3, 0, 0, 0).0, OS_RESPONSE_INVALID_DESCRIPTOR);
+    assert_eq!(sync::sync_range(&mut runtime, 3, 0, 0, 0), Err(RequestError::Status(OS_RESPONSE_INVALID_DESCRIPTOR)));
     runtime.open_files[0].active = true;
     runtime.open_files[0].kind = FdKind::Directory;
-    assert_eq!(sync::sync_range(&mut runtime, 3, 0, 0, 0).0, OS_RESPONSE_INVALID_ARGUMENT);
+    assert_eq!(sync::sync_range(&mut runtime, 3, 0, 0, 0), Err(RequestError::Status(OS_RESPONSE_INVALID_ARGUMENT)));
     BACKEND.with(|backend| assert!(backend.borrow().calls.is_empty()));
 }
 
 #[test]
 fn sync_range_preserves_vfs_errors_without_moving_the_cursor() {
     let mut runtime = runtime();
-    for (error, expected) in [(RequestError::Transport, OS_RESPONSE_FATAL),
-        (RequestError::Status(vfs::VFS_RESPONSE_NO_SPACE), vfs::VFS_RESPONSE_NO_SPACE)]
+    for error in [RequestError::Transport, RequestError::Status(vfs::VFS_RESPONSE_NO_SPACE)]
     {
         BACKEND.with(|backend| backend.borrow_mut().result = Some(Err(error)));
-        assert_eq!(sync::sync_range(&mut runtime, 3, 0, 0, 0).0, expected);
+        assert_eq!(sync::sync_range(&mut runtime, 3, 0, 0, 0), Err(error));
         assert_eq!(runtime.open_files[0].offset, 123);
     }
 }
@@ -409,9 +390,7 @@ fn sync_write_waits_for_flush_on_normal_and_positioned_direct_paths() {
         let mut runtime = runtime();
         runtime.open_files[0].status_flags = POSIX_O_SYNC;
         assert_eq!(
-            io::write(&mut runtime, 3, 0, 100, position, true).0,
-            OS_RESPONSE_OK
-        );
+            io::write(&mut runtime, 3, 0, 100, position, true), Ok(100));
         BACKEND.with(|backend| {
             let backend = backend.borrow();
             assert_eq!(backend.calls.len(), 2);
@@ -425,9 +404,7 @@ fn sync_write_waits_for_flush_on_normal_and_positioned_direct_paths() {
 fn direct_write_uses_full_buffer_without_accessing_posix_scratch() {
     let mut runtime = runtime(); // Both intermediate pointers are deliberately null.
     assert_eq!(
-        io::write(&mut runtime, 3, 0, 65536, None, true),
-        (OS_RESPONSE_OK, 65536, 0)
-    );
+        io::write(&mut runtime, 3, 0, 65536, None, true), Ok(65536));
     assert_eq!(runtime.open_files[0].offset, 123 + 65536);
     BACKEND.with(|backend| {
         assert_eq!(
@@ -449,15 +426,13 @@ fn shared_offsets_positioned_offsets_and_short_writes_are_preserved() {
     let mut runtime = runtime();
     BACKEND.with(|backend| backend.borrow_mut().result = Some(Ok(3)));
     assert_eq!(
-        io::write(&mut runtime, 4, 11, 20, None, true),
-        (OS_RESPONSE_OK, 3, 0)
-    );
+        io::write(&mut runtime, 4, 11, 20, None, true), Ok(3));
     assert_eq!(runtime.open_files[0].offset, 126);
-    io::write(&mut runtime, 3, 2, 20, Some(77), true);
+    io::write(&mut runtime, 3, 2, 20, Some(77), true).unwrap();
     assert_eq!(runtime.open_files[0].offset, 126);
-    io::read(&mut runtime, 3, 0, 20, io::ReadAt::Cursor, true);
+    io::read(&mut runtime, 3, 0, 20, io::ReadAt::Cursor, true).unwrap();
     assert_eq!(runtime.open_files[0].offset, 129);
-    io::read(&mut runtime, 4, 0, 20, io::ReadAt::Offset(77), true);
+    io::read(&mut runtime, 4, 0, 20, io::ReadAt::Offset(77), true).unwrap();
     assert_eq!(runtime.open_files[0].offset, 129);
     BACKEND.with(|backend| {
         let backend = backend.borrow();
@@ -480,8 +455,7 @@ fn backend_dup_uses_low_numbers_without_losing_io_or_early_releasing_the_descrip
     assert_eq!(runtime.open_files[0].ref_count, original_refs + 3);
     for target in 0..=2 {
         BACKEND.with(|backend| backend.borrow_mut().result = Some(Ok(3)));
-        assert_eq!(io::read(&mut runtime, target, 0, 20, io::ReadAt::Offset(77), true),
-            (OS_RESPONSE_OK, 3, 0));
+        assert_eq!(io::read(&mut runtime, target, 0, 20, io::ReadAt::Offset(77), true), Ok((3, 0)));
         assert!(fd::close(&mut runtime, target).is_ok());
     }
     assert_eq!(runtime.open_files[0].ref_count, original_refs);
@@ -494,10 +468,8 @@ fn duplicated_regular_files_at_standard_fd_numbers_keep_positioned_io_semantics(
         let mut runtime = runtime();
         BACKEND.with(|backend| backend.borrow_mut().result = Some(Ok(3)));
         assert_eq!(fd::duplicate(&mut runtime, 3, Some(target)), Ok(target));
-        assert_eq!(io::read(&mut runtime, target, 0, 20, io::ReadAt::Offset(77), true),
-            (OS_RESPONSE_OK, 3, 0));
-        assert_eq!(io::write(&mut runtime, target, 0, 20, Some(77), true),
-            (OS_RESPONSE_OK, 3, 0));
+        assert_eq!(io::read(&mut runtime, target, 0, 20, io::ReadAt::Offset(77), true), Ok((3, 0)));
+        assert_eq!(io::write(&mut runtime, target, 0, 20, Some(77), true), Ok(3));
         assert_eq!(runtime.open_files[0].offset, 123);
         BACKEND.with(|backend| {
             let backend = backend.borrow();
@@ -513,8 +485,7 @@ fn provider_without_append_gets_stat_and_write_without_attempting_append() {
     runtime.vfs_features = 0;
     runtime.open_files[0].status_flags = POSIX_O_APPEND;
     BACKEND.with_borrow_mut(|b| b.size = 1000);
-    assert_eq!(io::write(&mut runtime, 3, 11, 20, None, true),
-        (OS_RESPONSE_OK, 20, 0));
+    assert_eq!(io::write(&mut runtime, 3, 11, 20, None, true), Ok(20));
     assert_eq!(runtime.open_files[0].offset, 1020);
     BACKEND.with_borrow(|b| {
         assert_eq!((b.stats, b.calls.len()), (1, 1));
@@ -528,11 +499,9 @@ fn append_uses_current_size_including_positioned_writes() {
     let mut runtime = runtime();
     runtime.open_files[0].status_flags = POSIX_O_APPEND;
     BACKEND.with(|backend| backend.borrow_mut().size = 1000);
-    assert_eq!(io::write(&mut runtime, 3, 11, 20, None, true),
-        (OS_RESPONSE_OK, 20, 0));
+    assert_eq!(io::write(&mut runtime, 3, 11, 20, None, true), Ok(20));
     assert_eq!(runtime.open_files[0].offset, 1020);
-    assert_eq!(io::write(&mut runtime, 4, 13, 20, Some(77), true),
-        (OS_RESPONSE_OK, 20, 0));
+    assert_eq!(io::write(&mut runtime, 4, 13, 20, Some(77), true), Ok(20));
     assert_eq!(runtime.open_files[0].offset, 1020);
     BACKEND.with(|backend| {
         let backend = backend.borrow();
@@ -555,8 +524,7 @@ fn copied_append_uses_actual_short_count_for_the_shared_position_and_flushes() {
     runtime.vfs_shm_size = scratch.len();
     runtime.open_files[0].status_flags = POSIX_O_APPEND | POSIX_O_SYNC;
     BACKEND.with_borrow_mut(|b| { b.size = 7; b.result = Some(Ok(5)); });
-    assert_eq!(io::write(&mut runtime, 3, 4, 18, None, false),
-        (OS_RESPONSE_OK, 5, 0));
+    assert_eq!(io::write(&mut runtime, 3, 4, 18, None, false), Ok(5));
     assert_eq!(&scratch[VFS_IO_OFFSET..], &input[4..16]);
     assert_eq!(runtime.open_files[0].offset, 12);
     BACKEND.with_borrow(|b| {
@@ -576,8 +544,7 @@ fn failed_append_does_not_replay_or_move_the_cursor() {
             if sync { b.sync_error = Some(RequestError::Transport); }
             else { b.result = Some(Err(RequestError::Transport)); }
         });
-        assert_eq!(io::write(&mut runtime, 4, 0, 20, None, true),
-            (OS_RESPONSE_FATAL, 0, 0));
+        assert_eq!(io::write(&mut runtime, 4, 0, 20, None, true), Err(RequestError::Transport));
         assert_eq!(runtime.open_files[0].offset, 123);
         BACKEND.with_borrow(|b| {
             assert_eq!((b.stats, b.calls.len()), (0, 1 + usize::from(sync)));
@@ -597,9 +564,7 @@ fn conventional_write_keeps_the_copy_path_and_capacity_limit() {
     runtime.vfs_shm = scratch.as_mut_ptr() as Word;
     runtime.vfs_shm_size = scratch.len();
     assert_eq!(
-        io::write(&mut runtime, 3, 4, 40, None, false),
-        (OS_RESPONSE_OK, 32, 0)
-    );
+        io::write(&mut runtime, 3, 4, 40, None, false), Ok(32));
     assert_eq!(&scratch[VFS_IO_OFFSET..], &input[4..36]);
     assert!(scratch[..VFS_IO_OFFSET].iter().all(|b| *b == 0xcc));
     BACKEND.with(|backend| assert_eq!(backend.borrow().calls[0].code, vfs::VFS_REQUEST_WRITE));
@@ -610,9 +575,7 @@ fn errors_do_not_advance_offset_or_retry_write() {
     let mut runtime = runtime();
     BACKEND.with(|backend| backend.borrow_mut().result = Some(Err(RequestError::Status(99))));
     assert_eq!(
-        io::write(&mut runtime, 3, 0, 20, None, true),
-        (99, 0, 0)
-    );
+        io::write(&mut runtime, 3, 0, 20, None, true), Err(RequestError::Status(99)));
     assert_eq!(runtime.open_files[0].offset, 123);
     BACKEND.with(|backend| assert_eq!(backend.borrow().calls.len(), 1));
 }
@@ -623,9 +586,7 @@ fn sync_write_returns_flush_failure_without_replaying_the_accepted_write() {
     runtime.open_files[0].status_flags = POSIX_O_SYNC;
     BACKEND.with(|backend| backend.borrow_mut().sync_error = Some(RequestError::Transport));
     assert_eq!(
-        io::write(&mut runtime, 3, 0, 20, None, true),
-        (OS_RESPONSE_FATAL, 0, 0)
-    );
+        io::write(&mut runtime, 3, 0, 20, None, true), Err(RequestError::Transport));
     assert_eq!(runtime.open_files[0].offset, 123);
     BACKEND.with(|backend| {
         let backend = backend.borrow();
@@ -646,9 +607,7 @@ fn conventional_sync_write_also_waits_for_the_barrier() {
     runtime.vfs_shm_size = scratch.len();
     runtime.open_files[0].status_flags = POSIX_O_SYNC;
     assert_eq!(
-        io::write(&mut runtime, 3, 0, 20, None, false).0,
-        OS_RESPONSE_OK
-    );
+        io::write(&mut runtime, 3, 0, 20, None, false), Ok(20));
     BACKEND.with(|backend| {
         let backend = backend.borrow();
         assert_eq!(backend.calls.len(), 2);
@@ -662,30 +621,18 @@ fn bad_ranges_descriptors_and_missing_delegates_never_reach_vfs() {
     let mut runtime = runtime();
     for (buffer, len) in [(65536, 1), (usize::MAX, 2)] {
         assert_eq!(
-            io::write(&mut runtime, 3, buffer, len, None, true)
-            .0,
-            OS_RESPONSE_INVALID_ARGUMENT
-        );
+            io::write(&mut runtime, 3, buffer, len, None, true), Err(RequestError::Status(OS_RESPONSE_INVALID_ARGUMENT)));
     }
     assert_eq!(
-        io::write(&mut runtime, MAX_FDS, 0, 1, None, true)
-        .0,
-        OS_RESPONSE_INVALID_DESCRIPTOR
-    );
+        io::write(&mut runtime, MAX_FDS, 0, 1, None, true), Err(RequestError::Status(OS_RESPONSE_INVALID_DESCRIPTOR)));
     assert_eq!(
-        io::write(&mut runtime, 1, 0, 1, None, true).0,
-        OS_RESPONSE_ILLEGAL_OPERATION
-    );
+        io::write(&mut runtime, 1, 0, 1, None, true), Err(RequestError::Status(OS_RESPONSE_ILLEGAL_OPERATION)));
     // Validate stdout's conventional buffer before constructing a raw slice.
     assert_eq!(
-        io::write(&mut runtime, 1, usize::MAX, 2, None, false).0,
-        OS_RESPONSE_INVALID_ARGUMENT
-    );
+        io::write(&mut runtime, 1, usize::MAX, 2, None, false), Err(RequestError::Status(OS_RESPONSE_INVALID_ARGUMENT)));
     runtime.session.direct_vfs_delegate = 0;
     assert_eq!(
-        io::write(&mut runtime, 3, 0, 1, None, true).0,
-        OS_RESPONSE_ILLEGAL_OPERATION
-    );
+        io::write(&mut runtime, 3, 0, 1, None, true), Err(RequestError::Status(OS_RESPONSE_ILLEGAL_OPERATION)));
     BACKEND.with(|backend| assert!(backend.borrow().calls.is_empty()));
 }
 
@@ -700,9 +647,9 @@ fn oversized_storage_counts_never_reach_scratch_or_advance_the_position() {
     runtime.vfs_shm_size = window.len();
     BACKEND.with_borrow_mut(|b| b.result = Some(Ok(17)));
     for direct in [false, true] {
-        assert_eq!(io::read(&mut runtime, 3, 16, 16, io::ReadAt::Cursor, direct).0, OS_RESPONSE_FATAL);
+        assert_eq!(io::read(&mut runtime, 3, 16, 16, io::ReadAt::Cursor, direct), Err(RequestError::Status(OS_RESPONSE_FATAL)));
         assert_eq!(scratch, [0xa5; 32]);
-        assert_eq!(io::write(&mut runtime, 3, 16, 16, None, direct).0, OS_RESPONSE_FATAL);
+        assert_eq!(io::write(&mut runtime, 3, 16, 16, None, direct), Err(RequestError::Status(OS_RESPONSE_FATAL)));
         assert_eq!(runtime.open_files[0].offset, 123);
     }
 }

@@ -18,70 +18,56 @@ pub(crate) fn read(
     len: Word,
     position: ReadAt,
     direct: bool,
-) -> (Word, Word, Word) {
+) -> Result<(Word, Word), RequestError> {
     // Only unallocated standard descriptors are legacy console placeholders.
     // dup/dup2 may bind 0..2 to ordinary open-file descriptions.
-    match fd {
-        0..=2
-            if runtime
-                .session
-                .fds
-                .get(fd)
-                .is_some_and(|entry| entry.active) => {}
-        0 => {
-            return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
+    let open_index = match super::fd::description(runtime, fd) {
+        Ok(index) => index,
+        Err(_) if fd < 3 => {
+            return Err(RequestError::Status(
+                nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION,
+            ))
         }
-        1 | 2 => {
-            return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
-        }
-        _ => {}
-    }
-
-    if !runtime
-        .session
-        .fds
-        .get(fd)
-        .is_some_and(|entry| entry.active)
-    {
-        return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
-    }
+        Err(error) => return Err(error),
+    };
     let output_size = if direct {
         if runtime.session.direct_vfs_delegate == 0 {
-            return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
+            return Err(RequestError::Status(
+                nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION,
+            ));
         }
         runtime.session.direct_io_size
     } else {
         runtime.session.shm_size
     };
     if out_offset.saturating_add(len) > output_size as usize {
-        return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
-    }
-    let open_index = runtime.session.fds[fd].open_file;
-    if open_index >= runtime.open_files.len() || !runtime.open_files[open_index].active {
-        return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
+        return Err(RequestError::Status(
+            nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT,
+        ));
     }
     let entry = &runtime.open_files[open_index];
     if let ReadAt::Version(version) = position {
         if !direct || out_offset != 0 || len == 0 || version >> 32 == 0 {
-            return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+            return Err(RequestError::Status(
+                nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT,
+            ));
         }
         if entry.kind != FdKind::Regular {
-            return (nanami_runtime::OS_RESPONSE_OK, 0, 0);
+            return Ok((0, 0));
         }
-        return match nanami_client::vfs::vfs_read_versioned(
+        return nanami_client::vfs::vfs_read_versioned(
             runtime.vfs_port,
             entry.vfs_handle,
             version,
             len as Word,
             runtime.session.direct_vfs_delegate,
-        ) {
-            Ok((bytes, identity)) => (nanami_runtime::OS_RESPONSE_OK, bytes, identity),
-            Err(error) => (map_request_error_to_status(error), 0, 0),
-        };
+        );
     }
     let positioned = matches!(position, ReadAt::Offset(_));
     if !positioned && entry.cursor_busy {
-        return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
+        return Err(RequestError::Status(
+            nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION,
+        ));
     }
     let file_offset = if let ReadAt::Offset(offset) = position {
         offset
@@ -91,10 +77,12 @@ pub(crate) fn read(
         entry.offset
     };
     match entry.kind {
-        FdKind::DevNull => (nanami_runtime::OS_RESPONSE_OK, 0, 0),
+        FdKind::DevNull => Ok((0, 0)),
         FdKind::DevZero => {
             if direct {
-                return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
+                return Err(RequestError::Status(
+                    nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION,
+                ));
             }
             unsafe {
                 ptr::write_bytes(
@@ -103,11 +91,13 @@ pub(crate) fn read(
                     len,
                 );
             }
-            (nanami_runtime::OS_RESPONSE_OK, len as Word, 0)
+            Ok((len as Word, 0))
         }
         FdKind::Regular | FdKind::Inherited => {
             if direct && entry.kind == FdKind::Inherited {
-                return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
+                return Err(RequestError::Status(
+                    nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION,
+                ));
             }
             let chunk = if direct {
                 len
@@ -115,7 +105,9 @@ pub(crate) fn read(
                 len.min(runtime.vfs_shm_size.saturating_sub(VFS_IO_OFFSET as Word) as usize)
             };
             if chunk == 0 {
-                return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+                return Err(RequestError::Status(
+                    nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT,
+                ));
             }
             let read = if entry.kind == FdKind::Inherited {
                 if positioned {
@@ -179,27 +171,28 @@ pub(crate) fn read(
                     VFS_IO_OFFSET as Word,
                 )
             };
-            match read {
-                Ok(bytes) if bytes > chunk => return (nanami_runtime::OS_RESPONSE_FATAL, 0, 0),
-                Ok(bytes) => {
-                    if !direct {
-                        unsafe {
-                            ptr::copy_nonoverlapping(
-                                (runtime.vfs_shm as usize + VFS_IO_OFFSET) as *const u8,
-                                (runtime.session.shm_local as usize + out_offset) as *mut u8,
-                                bytes as usize,
-                            );
-                        }
-                    }
-                    if !positioned && !entry.vfs_cursor {
-                        runtime.open_files[open_index].offset = file_offset.saturating_add(bytes);
-                    }
-                    (nanami_runtime::OS_RESPONSE_OK, bytes, 0)
-                }
-                Err(e) => (map_request_error_to_status(e), 0, 0),
+            let bytes = read?;
+            if bytes > chunk {
+                return Err(RequestError::Status(nanami_runtime::OS_RESPONSE_FATAL));
             }
+
+            if !direct {
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        (runtime.vfs_shm as usize + VFS_IO_OFFSET) as *const u8,
+                        (runtime.session.shm_local as usize + out_offset) as *mut u8,
+                        bytes as usize,
+                    );
+                }
+            }
+            if !positioned && !entry.vfs_cursor {
+                runtime.open_files[open_index].offset = file_offset.saturating_add(bytes);
+            }
+            Ok((bytes, 0))
         }
-        _ => (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0),
+        _ => Err(RequestError::Status(
+            nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION,
+        )),
     }
 }
 
@@ -210,11 +203,13 @@ pub(crate) fn write(
     len: Word,
     position: Option<Word>,
     direct: bool,
-) -> (Word, Word, Word) {
+) -> Result<Word, RequestError> {
     let session = &runtime.session;
     let input_size = if direct {
         if session.direct_vfs_delegate == 0 {
-            return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
+            return Err(RequestError::Status(
+                nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION,
+            ));
         }
         session.direct_io_size
     } else {
@@ -226,7 +221,9 @@ pub(crate) fn write(
         .filter(|end| *end <= input_size)
         .is_none()
     {
-        return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+        return Err(RequestError::Status(
+            nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT,
+        ));
     }
 
     match fd {
@@ -237,11 +234,15 @@ pub(crate) fn write(
                 .get(fd)
                 .is_some_and(|entry| entry.active) => {}
         0 => {
-            return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
+            return Err(RequestError::Status(
+                nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION,
+            ));
         }
         1 | 2 => {
             if direct {
-                return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
+                return Err(RequestError::Status(
+                    nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION,
+                ));
             }
             let input = unsafe {
                 core::slice::from_raw_parts(
@@ -250,38 +251,33 @@ pub(crate) fn write(
                 )
             };
             let Ok(s) = core::str::from_utf8(input) else {
-                return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+                return Err(RequestError::Status(
+                    nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT,
+                ));
             };
             nanami_runtime::print!("Guest stdout/err: {}", s);
-            return (nanami_runtime::OS_RESPONSE_OK, len as Word, 0);
+            return Ok(len as Word);
         }
         _ => {}
     }
 
-    if !runtime
-        .session
-        .fds
-        .get(fd)
-        .is_some_and(|entry| entry.active)
-    {
-        return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
-    }
-    let open_index = runtime.session.fds[fd].open_file;
-    if open_index >= runtime.open_files.len() || !runtime.open_files[open_index].active {
-        return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
-    }
+    let open_index = super::fd::description(runtime, fd)?;
     let entry = &runtime.open_files[open_index];
     if entry.vfs_cursor {
         // This new open operation creates a readonly description. Legacy
         // descriptors retain their existing write behavior.
-        return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
+        return Err(RequestError::Status(
+            nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION,
+        ));
     }
     let positioned = position.is_some();
     if !positioned && entry.cursor_busy {
-        return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
+        return Err(RequestError::Status(
+            nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION,
+        ));
     }
     match entry.kind {
-        FdKind::DevNull => (nanami_runtime::OS_RESPONSE_OK, len as Word, 0),
+        FdKind::DevNull => Ok(len as Word),
         FdKind::Regular => {
             let chunk = if direct {
                 len
@@ -289,7 +285,9 @@ pub(crate) fn write(
                 len.min(runtime.vfs_shm_size.saturating_sub(VFS_IO_OFFSET as Word) as usize)
             };
             if chunk == 0 {
-                return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+                return Err(RequestError::Status(
+                    nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT,
+                ));
             }
             let source = if direct {
                 input_offset
@@ -318,7 +316,7 @@ pub(crate) fn write(
                         // This route must be selected before sending a write.
                         match nanami_client::vfs::vfs_fstat(port, handle) {
                             Ok((_, size, _)) => size,
-                            Err(error) => return (map_request_error_to_status(error), 0, 0),
+                            Err(error) => return Err(error),
                         }
                     } else if let Some(offset) = position {
                         offset
@@ -333,27 +331,21 @@ pub(crate) fn write(
                     }
                     .map(|bytes| (bytes, offset.saturating_add(bytes)))
                 };
-            match write {
-                Ok((bytes, _)) if bytes > chunk => {
-                    return (nanami_runtime::OS_RESPONSE_FATAL, 0, 0)
-                }
-                Ok((bytes, end)) => {
-                    if entry.status_flags & POSIX_O_SYNC != 0 {
-                        if let Err(error) =
-                            nanami_client::vfs::vfs_fsync(runtime.vfs_port, entry.vfs_handle)
-                        {
-                            return (map_request_error_to_status(error), 0, 0);
-                        }
-                    }
-                    if !positioned {
-                        runtime.open_files[open_index].offset = end;
-                    }
-                    (nanami_runtime::OS_RESPONSE_OK, bytes, 0)
-                }
-                Err(e) => (map_request_error_to_status(e), 0, 0),
+            let (bytes, end) = write?;
+            if bytes > chunk {
+                return Err(RequestError::Status(nanami_runtime::OS_RESPONSE_FATAL));
             }
+            if entry.status_flags & POSIX_O_SYNC != 0 {
+                nanami_client::vfs::vfs_fsync(port, handle)?;
+            }
+            if !positioned {
+                runtime.open_files[open_index].offset = end;
+            }
+            Ok(bytes)
         }
-        _ => (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0),
+        _ => Err(RequestError::Status(
+            nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION,
+        )),
     }
 }
 
@@ -363,28 +355,23 @@ pub(crate) fn read_dir(
     max_entries: Word,
     out_offset: Word,
     bias: Word,
-) -> (Word, Word, Word) {
-    if !runtime
-        .session
-        .fds
-        .get(fd)
-        .is_some_and(|entry| entry.active)
-    {
-        return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
-    }
-    let open_index = runtime.session.fds[fd].open_file;
-    if open_index >= runtime.open_files.len() || !runtime.open_files[open_index].active {
-        return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
-    }
+) -> Result<(Word, Word), RequestError> {
+    let open_index = super::fd::description(runtime, fd)?;
     let entry = runtime.open_files[open_index];
     if entry.kind != FdKind::Directory {
-        return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
+        return Err(RequestError::Status(
+            nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION,
+        ));
     }
     let Some(start_index) = entry.offset.checked_sub(bias) else {
-        return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+        return Err(RequestError::Status(
+            nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT,
+        ));
     };
     if out_offset > runtime.session.shm_size as usize {
-        return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+        return Err(RequestError::Status(
+            nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT,
+        ));
     }
     let record_bytes = nanami_client::vfs::VFS_DIRECTORY_ENTRY_RECORD_BYTES;
     let client_capacity =
@@ -396,10 +383,12 @@ pub(crate) fn read_dir(
         .min(vfs_capacity) as Word;
     let bytes = (capped_entries as usize).saturating_mul(record_bytes);
     if out_offset.saturating_add(bytes) > runtime.session.shm_size as usize {
-        return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+        return Err(RequestError::Status(
+            nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT,
+        ));
     }
     if capped_entries == 0 {
-        return (nanami_runtime::OS_RESPONSE_OK, 0, start_index);
+        return Ok((0, start_index));
     }
     match nanami_client::vfs::vfs_read_dir(
         runtime.vfs_port,
@@ -410,10 +399,12 @@ pub(crate) fn read_dir(
     ) {
         Ok((entries, next_index)) => {
             if entries > capped_entries || next_index < entries {
-                return (nanami_runtime::OS_RESPONSE_FATAL, 0, 0);
+                return Err(RequestError::Status(nanami_runtime::OS_RESPONSE_FATAL));
             }
             let Some(next_offset) = next_index.checked_add(bias) else {
-                return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+                return Err(RequestError::Status(
+                    nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT,
+                ));
             };
             let copy_bytes = (entries as usize).saturating_mul(record_bytes);
             unsafe {
@@ -424,9 +415,9 @@ pub(crate) fn read_dir(
                 );
             }
             runtime.open_files[open_index].offset = next_offset;
-            (nanami_runtime::OS_RESPONSE_OK, entries, next_index)
+            Ok((entries, next_index))
         }
-        Err(e) => (map_request_error_to_status(e), 0, 0),
+        Err(e) => Err(e),
     }
 }
 
@@ -435,66 +426,54 @@ pub(crate) fn seek(
     fd: Word,
     offset: Word,
     whence: Word,
-) -> (Word, Word, Word) {
-    if !runtime
-        .session
-        .fds
-        .get(fd)
-        .is_some_and(|entry| entry.active)
-    {
-        return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
-    }
-    let open_index = runtime.session.fds[fd].open_file;
-    if open_index >= runtime.open_files.len() || !runtime.open_files[open_index].active {
-        return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
-    }
+) -> Result<Word, RequestError> {
+    let open_index = super::fd::description(runtime, fd)?;
     let entry = runtime.open_files[open_index];
     if entry.cursor_busy {
-        return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
+        return Err(RequestError::Status(
+            nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION,
+        ));
     }
     if entry.vfs_cursor {
         let seek = match entry.kind {
             FdKind::Regular => nanami_client::vfs::vfs_seek_cursor,
             FdKind::Inherited => nanami_client::vfs::vfs_seek_cursor_granted,
-            _ => return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0),
+            _ => {
+                return Err(RequestError::Status(
+                    nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT,
+                ))
+            }
         };
-        return match seek(runtime.vfs_port, entry.vfs_handle, offset, whence) {
-            Ok(position) => (nanami_runtime::OS_RESPONSE_OK, position, 0),
-            Err(error) => (map_request_error_to_status(error), 0, 0),
-        };
+        return seek(runtime.vfs_port, entry.vfs_handle, offset, whence);
     }
     let base = match whence {
         POSIX_SEEK_SET => 0,
         POSIX_SEEK_CUR => entry.offset,
         POSIX_SEEK_END => match entry.kind {
             FdKind::Regular | FdKind::Directory => {
-                match nanami_client::vfs::vfs_fstat(runtime.vfs_port, entry.vfs_handle) {
-                    Ok((_, size, _)) => size,
-                    Err(e) => return (map_request_error_to_status(e), 0, 0),
-                }
+                nanami_client::vfs::vfs_fstat(runtime.vfs_port, entry.vfs_handle)?.1
             }
             FdKind::DevNull | FdKind::DevZero => 0,
             FdKind::Empty | FdKind::Inherited => {
-                return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0)
+                return Err(RequestError::Status(
+                    nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR,
+                ))
             }
         },
-        _ => return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0),
+        _ => {
+            return Err(RequestError::Status(
+                nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT,
+            ))
+        }
     };
     let Some(new_offset) = base
         .checked_add_signed(offset as isize)
         .filter(|&next| next <= isize::MAX as Word)
     else {
-        return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+        return Err(RequestError::Status(
+            nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT,
+        ));
     };
     runtime.open_files[open_index].offset = new_offset;
-    (nanami_runtime::OS_RESPONSE_OK, new_offset, 0)
-}
-
-pub(crate) fn map_request_error_to_status(error: RequestError) -> Word {
-    match error {
-        RequestError::InvalidArgument => nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT,
-        RequestError::Status(status) => status,
-        RequestError::Unsupported => nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION,
-        RequestError::Transport | RequestError::Protocol => nanami_runtime::OS_RESPONSE_FATAL,
-    }
+    Ok(new_offset)
 }

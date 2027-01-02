@@ -7,31 +7,6 @@ use namespace::Open;
 use vfs::{PathCredentials, PathError};
 
 use filesystem::Stat;
-type Outcome = (Word, Word, Word);
-
-fn pair((status, a, b): Outcome) -> Result<(Word, Word), RequestError> {
-    if status == nanami_runtime::OS_RESPONSE_OK {
-        Ok((a, b))
-    } else {
-        Err(RequestError::Status(status))
-    }
-}
-
-fn value(result: Outcome) -> Result<Word, RequestError> {
-    pair(result).map(|(value, _)| value)
-}
-
-fn done(result: Outcome) -> Result<(), RequestError> {
-    pair(result).map(|_| ())
-}
-
-fn mapped_address(result: Outcome) -> Result<Word, RequestError> {
-    let address = value(result)?;
-    if address == 0 || address & (POSIX_PAGE_SIZE - 1) != 0 {
-        return Err(RequestError::Protocol);
-    }
-    Ok(address)
-}
 
 pub fn posix_getcwd(posix: &Posix, out_offset: Word, max_len: Word) -> Result<Word, RequestError> {
     filesystem::getcwd(&posix.state.borrow(), out_offset, max_len)
@@ -172,13 +147,13 @@ pub fn posix_getenv(
     out_offset: Word,
     max_len: Word,
 ) -> Result<Word, RequestError> {
-    value(environment::getenv(
+    environment::getenv(
         &mut posix.state.borrow_mut(),
         name_offset,
         name_len,
         out_offset,
         max_len,
-    ))
+    )
 }
 
 pub fn posix_setenv(
@@ -188,13 +163,13 @@ pub fn posix_setenv(
     value_offset: Word,
     value_len: Word,
 ) -> Result<(), RequestError> {
-    done(environment::setenv(
+    environment::setenv(
         &mut posix.state.borrow_mut(),
         name_offset,
         name_len,
         value_offset,
         value_len,
-    ))
+    )
 }
 
 pub fn posix_unsetenv(
@@ -202,15 +177,11 @@ pub fn posix_unsetenv(
     name_offset: Word,
     name_len: Word,
 ) -> Result<(), RequestError> {
-    done(environment::unsetenv(
-        &mut posix.state.borrow_mut(),
-        name_offset,
-        name_len,
-    ))
+    environment::unsetenv(&mut posix.state.borrow_mut(), name_offset, name_len)
 }
 
-pub fn posix_env_count(posix: &Posix) -> Result<Word, RequestError> {
-    value(environment::env_count(&mut posix.state.borrow_mut()))
+pub fn posix_env_count(posix: &Posix) -> Word {
+    environment::env_count(&posix.state.borrow())
 }
 
 pub fn posix_env_at(
@@ -219,12 +190,7 @@ pub fn posix_env_at(
     out_offset: Word,
     max_len: Word,
 ) -> Result<(Word, Word), RequestError> {
-    pair(environment::env_at(
-        &mut posix.state.borrow_mut(),
-        index,
-        out_offset,
-        max_len,
-    ))
+    environment::env_at(&mut posix.state.borrow_mut(), index, out_offset, max_len)
 }
 
 pub fn posix_dup(posix: &Posix, old_fd: Word) -> Result<Word, RequestError> {
@@ -279,14 +245,15 @@ pub fn posix_read(
     out_offset: Word,
     len: Word,
 ) -> Result<Word, RequestError> {
-    value(io::read(
+    io::read(
         &mut posix.state.borrow_mut(),
         fd,
         out_offset,
         len,
         ReadAt::Cursor,
         false,
-    ))
+    )
+    .map(|(bytes, _)| bytes)
 }
 
 pub fn posix_read_direct(
@@ -295,14 +262,15 @@ pub fn posix_read_direct(
     out_offset: Word,
     len: Word,
 ) -> Result<Word, RequestError> {
-    value(io::read(
+    io::read(
         &mut posix.state.borrow_mut(),
         fd,
         out_offset,
         len,
         ReadAt::Cursor,
         true,
-    ))
+    )
+    .map(|(bytes, _)| bytes)
 }
 
 pub fn posix_pread(
@@ -312,14 +280,15 @@ pub fn posix_pread(
     len: Word,
     offset: Word,
 ) -> Result<Word, RequestError> {
-    value(io::read(
+    io::read(
         &mut posix.state.borrow_mut(),
         fd,
         out,
         len,
         ReadAt::Offset(offset),
         false,
-    ))
+    )
+    .map(|(bytes, _)| bytes)
 }
 
 pub fn posix_pread_direct(
@@ -329,14 +298,15 @@ pub fn posix_pread_direct(
     len: Word,
     offset: Word,
 ) -> Result<Word, RequestError> {
-    value(io::read(
+    io::read(
         &mut posix.state.borrow_mut(),
         fd,
         out,
         len,
         ReadAt::Offset(offset),
         true,
-    ))
+    )
+    .map(|(bytes, _)| bytes)
 }
 
 pub fn posix_pread_versioned(
@@ -345,14 +315,14 @@ pub fn posix_pread_versioned(
     size: Word,
     identity: Word,
 ) -> Result<(Word, Word), RequestError> {
-    pair(io::read(
+    io::read(
         &mut posix.state.borrow_mut(),
         fd,
         0,
         size,
         ReadAt::Version(identity),
         true,
-    ))
+    )
 }
 
 pub fn posix_write(
@@ -361,14 +331,14 @@ pub fn posix_write(
     input_offset: Word,
     len: Word,
 ) -> Result<Word, RequestError> {
-    value(io::write(
+    io::write(
         &mut posix.state.borrow_mut(),
         fd,
         input_offset,
         len,
         None,
         false,
-    ))
+    )
 }
 
 pub fn posix_write_direct(
@@ -377,14 +347,14 @@ pub fn posix_write_direct(
     input_offset: Word,
     len: Word,
 ) -> Result<Word, RequestError> {
-    value(io::write(
+    io::write(
         &mut posix.state.borrow_mut(),
         fd,
         input_offset,
         len,
         None,
         true,
-    ))
+    )
 }
 
 pub fn posix_pwrite(
@@ -394,14 +364,14 @@ pub fn posix_pwrite(
     len: Word,
     offset: Word,
 ) -> Result<Word, RequestError> {
-    value(io::write(
+    io::write(
         &mut posix.state.borrow_mut(),
         fd,
         input,
         len,
         Some(offset),
         false,
-    ))
+    )
 }
 
 pub fn posix_pwrite_direct(
@@ -411,14 +381,14 @@ pub fn posix_pwrite_direct(
     len: Word,
     offset: Word,
 ) -> Result<Word, RequestError> {
-    value(io::write(
+    io::write(
         &mut posix.state.borrow_mut(),
         fd,
         input,
         len,
         Some(offset),
         true,
-    ))
+    )
 }
 
 pub fn posix_seek(
@@ -427,7 +397,7 @@ pub fn posix_seek(
     offset: Word,
     whence: Word,
 ) -> Result<Word, RequestError> {
-    value(io::seek(&mut posix.state.borrow_mut(), fd, offset, whence))
+    io::seek(&mut posix.state.borrow_mut(), fd, offset, whence)
 }
 
 pub fn posix_read_dir(
@@ -436,13 +406,13 @@ pub fn posix_read_dir(
     max_entries: Word,
     out_offset: Word,
 ) -> Result<(Word, Word), RequestError> {
-    pair(io::read_dir(
+    io::read_dir(
         &mut posix.state.borrow_mut(),
         fd,
         max_entries,
         out_offset,
         0,
-    ))
+    )
 }
 
 pub fn posix_read_dir_biased(
@@ -452,23 +422,17 @@ pub fn posix_read_dir_biased(
     out_offset: Word,
     bias: Word,
 ) -> Result<(Word, Word), RequestError> {
-    pair(io::read_dir(
+    io::read_dir(
         &mut posix.state.borrow_mut(),
         fd,
         max_entries,
         out_offset,
         bias,
-    ))
+    )
 }
 
 pub fn posix_map_read_page(posix: &Posix, fd: Word, offset: Word) -> Result<Word, RequestError> {
-    mapped_address(mapping::map_page(
-        &mut posix.state.borrow_mut(),
-        fd,
-        offset,
-        0,
-        Page::Read,
-    ))
+    mapping::map_page(&mut posix.state.borrow_mut(), fd, offset, 0, Page::Read)
 }
 
 pub fn posix_map_write_page(
@@ -477,41 +441,19 @@ pub fn posix_map_write_page(
     offset: Word,
     size: Word,
 ) -> Result<Word, RequestError> {
-    mapped_address(mapping::map_page(
-        &mut posix.state.borrow_mut(),
-        fd,
-        offset,
-        size,
-        Page::Write,
-    ))
+    mapping::map_page(&mut posix.state.borrow_mut(), fd, offset, size, Page::Write)
 }
 
 pub fn posix_map_scratch_page(posix: &Posix, fd: Word, offset: Word) -> Result<Word, RequestError> {
-    mapped_address(mapping::map_page(
-        &mut posix.state.borrow_mut(),
-        fd,
-        offset,
-        0,
-        Page::Scratch,
-    ))
+    mapping::map_page(&mut posix.state.borrow_mut(), fd, offset, 0, Page::Scratch)
 }
 
 pub fn posix_unmap_read_page(posix: &Posix, fd: Word, offset: Word) -> Result<(), RequestError> {
-    done(mapping::map_page(
-        &mut posix.state.borrow_mut(),
-        fd,
-        offset,
-        0,
-        Page::Unmap,
-    ))
+    mapping::map_page(&mut posix.state.borrow_mut(), fd, offset, 0, Page::Unmap).map(drop)
 }
 
 pub fn posix_ftruncate(posix: &Posix, fd: Word, length: Word) -> Result<(), RequestError> {
-    done(truncate::ftruncate(
-        &mut posix.state.borrow_mut(),
-        fd,
-        length,
-    ))
+    truncate::ftruncate(&posix.state.borrow(), fd, length)
 }
 
 pub fn posix_fallocate(
@@ -521,21 +463,15 @@ pub fn posix_fallocate(
     length: Word,
     flags: Word,
 ) -> Result<(), RequestError> {
-    done(truncate::fallocate(
-        &mut posix.state.borrow_mut(),
-        fd,
-        offset,
-        length,
-        flags,
-    ))
+    truncate::fallocate(&posix.state.borrow(), fd, offset, length, flags)
 }
 
 pub fn posix_fsync(posix: &Posix, fd: Word) -> Result<(), RequestError> {
-    done(sync::sync(&mut posix.state.borrow_mut(), Some(fd)))
+    sync::sync(&posix.state.borrow(), Some(fd))
 }
 
 pub fn posix_sync(posix: &Posix) -> Result<(), RequestError> {
-    done(sync::sync(&mut posix.state.borrow_mut(), None))
+    sync::sync(&posix.state.borrow(), None)
 }
 
 pub fn posix_sync_range(
@@ -545,19 +481,11 @@ pub fn posix_sync_range(
     bytes: Word,
     flags: Word,
 ) -> Result<(), RequestError> {
-    done(sync::sync_range(
-        &mut posix.state.borrow_mut(),
-        fd,
-        offset,
-        bytes,
-        flags,
-    ))
+    sync::sync_range(&posix.state.borrow(), fd, offset, bytes, flags)
 }
 
 pub fn posix_fstatfs(posix: &Posix, fd: Word) -> Result<vfs::FilesystemStats, RequestError> {
-    let mut s = posix.state.borrow_mut();
-    done(mapping::statfs(&mut s, fd))?;
-    Ok(unsafe { core::ptr::read_unaligned(s.session.shm_local as *const vfs::FilesystemStats) })
+    mapping::statfs(&posix.state.borrow(), fd)
 }
 
 /// On contention, a blocking caller checks local releases with

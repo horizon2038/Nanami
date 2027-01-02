@@ -12,7 +12,7 @@ pub(crate) mod cached;
 
 #[path = "async_read/background.rs"]
 mod background;
-pub(super) use background::{before_store, periodic_writeback, settle_background};
+pub(super) use background::{before_store, periodic_writeback, settle_background, stream_writeback};
 
 fn periodic_barriers() -> bool {
     cfg!(test) || option_env!("NANAMI_EXT2_ASYNC_BARRIERS") != Some("0")

@@ -21,7 +21,7 @@ fn plan(
     maximum: usize,
 ) -> Option<Run> {
     #[cfg(target_os = "none")]
-    if runtime.async_read.has_background_write() {
+    if runtime.async_read.metadata_busy() {
         return None;
     }
 

@@ -174,6 +174,8 @@ pub(super) struct BlockCache {
     hand: usize,
     bulk_hand: usize,
     dirty_count: usize,
+    // Hint only. Check every candidate again before submitting a write.
+    sequential_writes: core::ops::Range<usize>,
     write_generation: usize,
     // Collisions invalidate extra proofs. No generation may wrap to a live value.
     inode_generations: [u32; 64],
@@ -505,6 +507,7 @@ impl BlockCache {
             hand: 0,
             bulk_hand: 0,
             dirty_count: 0,
+            sequential_writes: 0..0,
             write_generation: 1,
             inode_generations: [1; 64],
             error: None,
@@ -1087,6 +1090,12 @@ impl BlockCache {
         } else {
             data_owner
         };
+        if dirty == Some(BlockKind::Data) {
+            if block != self.sequential_writes.end {
+                self.sequential_writes.start = block;
+            }
+            self.sequential_writes.end = block.saturating_add(1);
+        }
         if dirty.is_some() {
             self.dirty_count += usize::from(previous.dirty.is_none());
             self.advance_write_generation();
@@ -1161,6 +1170,40 @@ impl BlockCache {
         Ok(!self.is_dirty() || !self.entries.iter().any(|entry|
             entry.dirty.is_some() && entry.data_owner.is_none_or(|owner| owner == inode)
         ))
+    }
+
+    /// Start writing the oldest full window once a second one is dirty.
+    /// Leave short bursts buffered. A submitted row is still dirty until
+    /// the data barrier, and a store always clears its submission flag.
+    pub(super) fn stage_stream(
+        &mut self, staging: &mut StagedWrites, capacity: usize,
+    ) -> Option<(usize, usize)> {
+        let (window, _) = staging.prepare(0, self.block_size)?;
+        let count = window.len().min(capacity) / self.block_size;
+        if count == 0 || self.sequential_writes.len() < 2 * count {
+            return None;
+        }
+        let first = self.sequential_writes.start;
+        let end = first.checked_add(count)?;
+        self.sequential_writes.start = end;
+        let mut next = first;
+        for (&block, &slot) in self.index.range(first..end) {
+            let row = &self.entries[slot];
+            if block != next || row.dirty != Some(BlockKind::Data) || row.background || row.submitted {
+                return None;
+            }
+            let at = (block - first) * self.block_size;
+            window[at..at + self.block_size]
+                .copy_from_slice(self.data.slice(slot * self.block_size, self.block_size));
+            next += 1;
+        }
+        if next != end { return None; }
+        // These bytes are stable in the independent staging window. A
+        // failed submission or completion latches an error before reuse.
+        for (_, &slot) in self.index.range(first..end) {
+            self.entries[slot].submitted = true;
+        }
+        Some((first, count))
     }
 
     /// Select up to one window of existing, already allocated blocks. Each
@@ -1308,6 +1351,7 @@ impl BlockCache {
             entry.background = false;
         }
         self.dirty_count = 0;
+        self.sequential_writes = 0..0;
         Ok(())
     }
 
@@ -1438,6 +1482,7 @@ impl BlockCache {
     ) -> Result<Option<PeriodicFence>, RequestError> {
         self.check_writable()?;
         if first == BlockKind::Data {
+            self.sequential_writes = 0..0;
             self.retire_restored_metadata();
         }
         if !self.is_dirty() {

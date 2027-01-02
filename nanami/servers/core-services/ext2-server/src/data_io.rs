@@ -359,5 +359,9 @@ pub(super) fn write_file(
         write_inode_accounted(runtime, inode_no, *inode)
             .map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;
     }
+    #[cfg(target_os = "none")]
+    if runtime.block_shm_size >= 1024 * 1024 {
+        async_read::stream_writeback(runtime).map_err(map_request_error_to_status)?;
+    }
     Ok(copied)
 }

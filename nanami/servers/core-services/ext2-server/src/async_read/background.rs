@@ -13,6 +13,8 @@ struct Sync {
 #[derive(Clone, Copy)]
 enum Operation {
     Write { first: usize, count: usize },
+    // A single contiguous data command. No metadata selection or fence.
+    Stream { first: usize, count: usize, due: bool },
     Barrier,
     Periodic(PeriodicFence),
 }
@@ -159,11 +161,36 @@ pub(super) fn sync_request(
     (OS_RESPONSE_OK, ticket, 0)
 }
 
+/// Overlap a long sequential writer with one device command. A periodic
+/// or explicit flush still drains the command and owns both barriers.
+pub(crate) fn stream_writeback(runtime: &mut Ext2Runtime) -> Result<(), RequestError> {
+    let reads = &mut runtime.async_read;
+    if !reads.background.enabled || reads.failed || reads.background.active()
+        || reads.background.sync.is_some() || reads.active.is_some()
+        || reads.jobs.iter().flatten().any(|job| job.result.is_none())
+    {
+        return Ok(());
+    }
+    let Some(staged) = reads.background.staged.as_mut() else { return Ok(()); };
+    runtime.block_cache.check_writable()?;
+    let Some((first, count)) = runtime.block_cache.stage_stream(staged, runtime.block_shm_size)
+        else { return Ok(()); };
+    let mut reads = core::mem::replace(&mut runtime.async_read, Reads::new());
+    let result = reads.submit_background(runtime, Operation::Stream { first, count, due: false });
+    runtime.async_read = reads;
+    result
+}
+
 pub(crate) fn periodic_writeback(runtime: &mut Ext2Runtime) -> Result<(), RequestError> {
     if !runtime.async_read.background.enabled || runtime.async_read.failed {
         return flush_blocks(runtime);
     }
     if runtime.async_read.has_background_write() {
+        // A full-window write has no barrier of its own. Hand this timer
+        // tick to its completion so streaming cannot starve periodic sync.
+        if let Some((_, Operation::Stream { due, .. })) = &mut runtime.async_read.background.pending {
+            *due = true;
+        }
         // A "nonblocking" collect is still a synchronous IPC. In particular
         // USB cannot receive it while it is transferring the next extent.
         // Probe for a lost notification only after a full quiet interval.
@@ -265,6 +292,10 @@ fn wake() {
 }
 
 impl Reads {
+    pub(crate) fn metadata_busy(&self) -> bool {
+        self.background.pending.is_some_and(|(_, op)| !matches!(op, Operation::Stream { .. }))
+    }
+
     fn submit_periodic(
         &mut self,
         runtime: &mut Ext2Runtime,
@@ -290,6 +321,10 @@ impl Reads {
         operation: Operation,
     ) -> Result<(), RequestError> {
         let submitted = match operation {
+            Operation::Stream { first, count, .. } => {
+                let ratio = runtime.device_blocks_per_block;
+                block::block_device_submit_write_at(runtime.block_port, first * ratio, count * ratio, 0)
+            }
             Operation::Write { first, count } => {
                 let ratio = runtime.device_blocks_per_block;
                 block::block_device_submit_write(runtime.block_port, first * ratio, count * ratio)
@@ -350,7 +385,7 @@ impl Reads {
         let operation = loop {
             let Some((ticket, operation)) = self.background.pending else { return; };
             let expected = match operation {
-                Operation::Write { count, .. } => count * runtime.block_size,
+                Operation::Write { count, .. } | Operation::Stream { count, .. } => count * runtime.block_size,
                 Operation::Periodic(_) => self.background.staged.as_ref()
                     .and_then(|s| s.runs.front()).map_or(0, |run| run.count * runtime.block_size),
                 Operation::Barrier => 0,
@@ -396,6 +431,15 @@ impl Reads {
                     let _ = self.submit_background(runtime, operation);
                 }
             }
+            Operation::Stream { due, .. } => {
+                // A blocking drain has its own subsequent sync/pressure
+                // operation. A timer-driven completion can continue now.
+                if due && !wait {
+                    if let Err(error) = self.submit_periodic(runtime, BlockKind::Data) {
+                        log_request_error("[ext2-server] periodic writeback failed: ", error);
+                    }
+                }
+            }
             Operation::Barrier => runtime.block_cache.finish_background_write(true),
             Operation::Periodic(fence) => {
                 runtime.block_cache.finish_periodic(fence.kind);
@@ -419,7 +463,7 @@ impl Reads {
         // and keep dirty bytes available for readers and error reporting.
         self.failed = true;
         let (flush, block, blocks) = match operation {
-            Operation::Write { first, count } => (false, first, count),
+            Operation::Write { first, count } | Operation::Stream { first, count, .. } => (false, first, count),
             Operation::Periodic(_) => self.background.staged.as_ref()
                 .and_then(|s| s.runs.front())
                 .map_or((true, 0, 0), |run| (false, run.first, run.count)),

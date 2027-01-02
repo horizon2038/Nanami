@@ -1859,3 +1859,130 @@ fn staged_writes_coalesce_only_contiguous_blocks_up_to_the_transfer_limit() {
         assert_eq!(d.barriers, 1);
     });
 }
+
+fn stream_fixture() -> (Fixture, Box<[u8]>) {
+    let (mut f, window) = staged_fixture(2);
+    f.scratch = vec![0xb5; 2 * BLOCK].into_boxed_slice();
+    let rt = &mut f.runtime;
+    rt.block_shm = f.scratch.as_mut_ptr() as Word;
+    rt.block_shm_size = f.scratch.len();
+    rt.block_cache = block_cache::BlockCache::new(BLOCK, BLOCK * 16, rt.block_shm_size);
+    (f, window)
+}
+
+#[test]
+fn early_data_keeps_the_full_fence_and_redirty_does_not_reuse_the_old_version() {
+    use block_cache::BlockKind::{Data, Metadata};
+    for redirty in [false, true] {
+        let (mut f, window) = stream_fixture();
+        let rt = &mut f.runtime;
+        rt.block_cache.store(6, &[6; BLOCK], Some(Metadata));
+        for block in 12..16 {
+            rt.block_cache.store(block, &[block as u8; BLOCK], Some(Data));
+            async_read::stream_writeback(rt).unwrap();
+            assert_eq!(rt.async_read.has_background_write(), block == 15);
+        }
+        assert!(!rt.async_read.metadata_busy());
+        assert!(window[..BLOCK].iter().all(|&b| b == 12));
+        assert!(window[BLOCK..].iter().all(|&b| b == 13));
+        if redirty {
+            async_read::before_store(rt, 13, 1).unwrap();
+            rt.block_cache.store(13, &[0x73; BLOCK], Some(Data));
+        }
+        // Spurious completion and another foreground request cannot take
+        // ownership of the outstanding command's staging window.
+        async_read::completed(rt);
+        async_read::stream_writeback(rt).unwrap();
+        assert!(rt.async_read.has_background_write());
+        async_read::settle_background(rt).unwrap();
+        DEVICE.with_borrow(|d| {
+            assert_eq!(d.periodic_writes, [(12, 12), (13, 13)]);
+            assert_eq!((d.tickets, d.barriers), (1, 0));
+        });
+        assert_eq!(rt.block_cache.dirty_blocks(), 5);
+        async_read::periodic_writeback(rt).unwrap();
+        assert!(rt.async_read.metadata_busy());
+        async_read::settle_background(rt).unwrap();
+        assert_eq!(rt.block_cache.dirty_blocks(), 0);
+        assert!(f.scratch.iter().all(|&b| b == 0xb5));
+        DEVICE.with_borrow(|d| {
+            assert_eq!(d.barriers, 2);
+            let mut expected = vec![(12, 12), (13, 13)];
+            if redirty { expected.push((13, 0x73)); }
+            expected.extend([(14, 14), (15, 15), (6, 6)]);
+            assert_eq!(d.periodic_writes, expected);
+        });
+    }
+}
+
+#[test]
+fn failed_or_short_early_writes_latch_once_and_retain_the_dirty_rows() {
+    for fault in ["submit", "collect", "short"] {
+        let (mut f, _window) = stream_fixture();
+        let rt = &mut f.runtime;
+        for b in 12..16 {
+            rt.block_cache.store(b, &[b as u8; BLOCK], Some(block_cache::BlockKind::Data));
+        }
+        DEVICE.with_borrow_mut(|d| match fault {
+            "submit" => d.fail_write = Some(12),
+            "collect" => d.failed = true,
+            _ => d.short_write = true,
+        });
+        assert_eq!(async_read::stream_writeback(rt).is_err(), fault == "submit");
+        assert!(async_read::settle_background(rt).is_err());
+        assert!(rt.block_cache.check_writable().is_err());
+        assert_eq!(rt.block_cache.dirty_blocks(), 4);
+        let _ = async_read::stream_writeback(rt);
+        DEVICE.with_borrow(|d| {
+            assert_eq!(d.tickets, usize::from(fault != "submit"));
+            assert_eq!(d.barriers, 0);
+        });
+    }
+}
+
+#[test]
+fn avoid_early_submission_of_short_fragmented_or_repurposed_data() {
+    use block_cache::BlockKind::{Data, Metadata};
+    for blocks in [[11, 12, 24, 25], [11, 12, 13, 14]] {
+        let (mut f, _window) = stream_fixture();
+        let rt = &mut f.runtime;
+        for b in blocks {
+            rt.block_cache.store(b, &[b as u8; BLOCK], Some(Data));
+        }
+        rt.block_cache.store(12, &[99; BLOCK], Some(Metadata));
+        async_read::stream_writeback(rt).unwrap();
+        assert!(!rt.async_read.has_background_write());
+        async_read::periodic_writeback(rt).unwrap();
+        async_read::settle_background(rt).unwrap();
+        DEVICE.with_borrow(|d| {
+            assert_eq!(d.periodic_writes.len(), 4);
+            assert_eq!(d.periodic_writes.last(), Some(&(12, 99)));
+            assert_eq!(d.barriers, 2);
+        });
+    }
+}
+
+#[test]
+fn a_periodic_tick_during_an_early_transfer_still_fences_data_then_metadata() {
+    use block_cache::BlockKind::{Data, Metadata};
+    let (mut f, _window) = stream_fixture();
+    let rt = &mut f.runtime;
+    rt.block_cache.store(7, &[7; BLOCK], Some(Metadata));
+    for block in 12..16 {
+        rt.block_cache.store(block, &[block as u8; BLOCK], Some(Data));
+    }
+    async_read::stream_writeback(rt).unwrap();
+    async_read::periodic_writeback(rt).unwrap();
+    DEVICE.with_borrow_mut(|d| {
+        assert_eq!(d.staged, Some((12, 0)));
+        d.ready = true;
+    });
+    async_read::completed(rt);
+    assert!(rt.async_read.metadata_busy());
+    async_read::settle_background(rt).unwrap();
+    assert_eq!(rt.block_cache.dirty_blocks(), 0);
+    DEVICE.with_borrow(|d| {
+        assert_eq!(d.periodic_writes, [(12, 12), (13, 13), (14, 14), (15, 15), (7, 7)]);
+        assert_eq!(d.barriers, 2);
+    });
+}

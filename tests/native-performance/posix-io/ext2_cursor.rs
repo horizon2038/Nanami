@@ -207,7 +207,7 @@ fn sequential_window_follows_the_shared_cursor_and_resets_on_position_change() {
     assert_eq!(file_cursor::read_granted(peer(token, 2, 0), &mut r).0, OS_RESPONSE_INVALID_ARGUMENT);
     r.error = None;
     assert_eq!(r.handles[0].cursor, Some(4));
-    for expected in [8, 16, 32, 32] {
+    for expected in [8, 16, 32, 64, 128, 128] {
         assert_eq!(file_cursor::read_owned(owner(2, 0), &mut r).1, 2);
         assert_eq!(r.last_read_window, expected);
     }
@@ -216,4 +216,25 @@ fn sequential_window_follows_the_shared_cursor_and_resets_on_position_change() {
     assert_eq!(r.last_read_window, 2);
     assert_eq!(file_cursor::read_owned(owner(2, 0), &mut r).1, 1);
     assert_eq!(r.handles[0].sequential_reads, 0);
+}
+
+#[test]
+fn long_cursor_streams_use_large_hints_without_advancing_past_demand() {
+    for (chunk, maximum) in [(4096, 256 * 1024), (65536, 1024 * 1024)] {
+        let (mut r, mut owner_buf, _direct, token) = fixture();
+        owner_buf.resize(chunk, 0);
+        let session = r.session.as_mut().unwrap();
+        session.shm_local = owner_buf.as_mut_ptr() as Word;
+        session.shm_size = chunk;
+        r.snapshot_bytes = Some(vec![0x5a; chunk * 10]);
+        r.handles[0].size = (chunk * 10) as u32;
+        for index in 0..9 {
+            assert_eq!(file_cursor::read_owned(owner(chunk, 0), &mut r),
+                (OS_RESPONSE_OK, chunk, (index + 1) * chunk));
+            assert_eq!(r.last_read_window, (chunk << index).min(maximum));
+        }
+        assert_eq!(file_cursor::seek_granted(seek(token, 0, vfs::VFS_CURSOR_SEEK_SET), &mut r).1, 0);
+        assert_eq!(file_cursor::read_owned(owner(chunk, 0), &mut r).1, chunk);
+        assert_eq!(r.last_read_window, chunk);
+    }
 }

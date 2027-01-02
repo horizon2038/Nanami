@@ -42,8 +42,10 @@ fn read_into(mut request: ServiceRequest, runtime: &mut Ext2Runtime, handle: usi
     if request.arg1 != 0 { return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0); }
     request.arg1 = position;
     // This is one shared open description. Positioned reads never train it.
-    // Grow from two requests up to sixteen after consecutive full reads.
-    let window = request.arg2.saturating_mul(1 << file.sequential_reads.min(4)).min(128 * 1024);
+    // Grow only on consecutive full reads. One-block clients ramp up
+    // gradually, while a long stream can fill a large block-device window.
+    // data_io clips the hint to the device, cache, file and current leaf.
+    let window = request.arg2.saturating_mul(1 << file.sequential_reads.min(6)).min(1024 * 1024);
     let (status, bytes, detail) = super::file_io::read_file_handle_window(
         request, runtime, session, output, file, window,
     );
@@ -55,7 +57,7 @@ fn read_into(mut request: ServiceRequest, runtime: &mut Ext2Runtime, handle: usi
     runtime.handles[handle].cursor = Some(next);
     if request.arg2 != 0 {
         runtime.handles[handle].sequential_reads = if bytes == request.arg2 {
-            file.sequential_reads.saturating_add(1).min(4)
+            file.sequential_reads.saturating_add(1).min(6)
         } else { 0 };
     }
     (status, bytes, next)

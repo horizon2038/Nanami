@@ -21,6 +21,7 @@ pub(super) struct Writeback {
     enabled: bool,
     pending: Option<(Word, Operation)>,
     staged: Option<StagedWrites>,
+    progressed: bool,
     peer: Option<(Word, Word)>,
     sync: Option<Sync>,
 }
@@ -31,6 +32,7 @@ impl Writeback {
             enabled: false,
             pending: None,
             staged: None,
+            progressed: false,
             peer: None,
             sync: None,
         }
@@ -162,8 +164,13 @@ pub(crate) fn periodic_writeback(runtime: &mut Ext2Runtime) -> Result<(), Reques
         return flush_blocks(runtime);
     }
     if runtime.async_read.has_background_write() {
-        // A coalesced or lost interrupt must not strand an accepted job.
-        completed(runtime);
+        // A "nonblocking" collect is still a synchronous IPC. In particular
+        // USB cannot receive it while it is transferring the next extent.
+        // Probe for a lost notification only after a full quiet interval.
+        if !runtime.async_read.background.progressed {
+            completed(runtime);
+        }
+        runtime.async_read.background.progressed = false;
         return crate::writeback::after_request(runtime);
     }
     if runtime
@@ -200,6 +207,7 @@ pub(crate) fn periodic_writeback(runtime: &mut Ext2Runtime) -> Result<(), Reques
     };
     runtime.async_read = reads;
     if pending? {
+        runtime.async_read.background.progressed = false;
         // Keep one timer while dirty state remains, including while a device
         // fence is outstanding. The notification usually completes it first.
         crate::writeback::after_request(runtime)
@@ -218,6 +226,13 @@ pub(crate) fn before_store(
         Some((_, Operation::Periodic(PeriodicFence { follow: true, .. })))
     ) && !runtime.block_cache.preserve_pending_metadata(block, count) {
         drain(runtime, false)?;
+    }
+    // An oversized generation pins only its not-yet-staged suffix. Recheck
+    // after a data drain, which can select a new metadata suffix.
+    if runtime.async_read.background.staged.as_ref()
+        .is_some_and(|s| s.needs_original(block, count))
+    {
+        settle_background(runtime)?;
     }
     Ok(())
 }
@@ -253,7 +268,7 @@ impl Reads {
         first: BlockKind,
     ) -> Result<(), RequestError> {
         // The ordinary scratch also bounds each device command. A staged
-        // pass copies its entire selection before releasing the cache.
+        // pass pins any suffix that does not fit the independent window.
         let scratch = unsafe {
             core::slice::from_raw_parts_mut(runtime.block_shm as *mut u8, runtime.block_shm_size)
         };
@@ -276,15 +291,22 @@ impl Reads {
                 let ratio = runtime.device_blocks_per_block;
                 block::block_device_submit_write(runtime.block_port, first * ratio, count * ratio)
             }
-            Operation::Periodic(_) => match self.background.staged.as_ref().and_then(|s| s.runs.front()) {
-                Some(run) => {
-                    let ratio = runtime.device_blocks_per_block;
-                    block::block_device_submit_write_at(
-                        runtime.block_port, run.first * ratio, run.count * ratio, run.offset,
-                    )
+            Operation::Periodic(fence) => {
+                let front = match self.background.staged.as_mut() {
+                    Some(staged) => staged.front(&runtime.block_cache, fence.kind),
+                    None => Ok(None),
+                };
+                match front {
+                    Ok(Some((first, count, offset))) => {
+                        let ratio = runtime.device_blocks_per_block;
+                        block::block_device_submit_write_at(
+                            runtime.block_port, first * ratio, count * ratio, offset,
+                        )
+                    }
+                    Ok(None) => block::block_device_submit_flush(runtime.block_port),
+                    Err(error) => Err(error),
                 }
-                None => block::block_device_submit_flush(runtime.block_port),
-            },
+            }
             Operation::Barrier => block::block_device_submit_flush(runtime.block_port),
         };
         match submitted {
@@ -339,6 +361,7 @@ impl Reads {
                 self.fail_background(runtime, operation, collected.err().unwrap_or(RequestError::Protocol));
                 return;
             }
+            self.background.progressed = true;
             if !matches!(operation, Operation::Periodic(_))
                 || self.background.staged.as_mut().and_then(|s| s.runs.pop_front()).is_none()
             {

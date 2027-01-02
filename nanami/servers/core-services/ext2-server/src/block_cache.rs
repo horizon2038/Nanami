@@ -1332,17 +1332,17 @@ impl BlockCache {
         self.gather_kind(scratch, scratch.len() / self.block_size, kind, selected_only,
             |first, count, _| {
                 self.write_run(port, first, count, kind, device_blocks_per_block)?;
-                Ok(0) // Each ordinary WRITE releases the same scratch.
+                Ok(Some(0)) // Each ordinary WRITE releases the same scratch.
             })
     }
 
     /// Emit each contiguous extent in disk order. The sink returns the byte
-    /// offset for the next run, reusing scratch or appending to a snapshot.
+    /// offset for the next run, or None to keep its bytes pinned in cache.
     fn gather_kind(
         &self, output: &mut [u8], max_blocks: usize, kind: BlockKind, selected_only: bool,
-        mut emit: impl FnMut(usize, usize, usize) -> Result<usize, WritebackFailure>,
+        mut emit: impl FnMut(usize, usize, Option<usize>) -> Result<Option<usize>, WritebackFailure>,
     ) -> Result<bool, WritebackFailure> {
-        let mut offset = 0;
+        let mut offset = Some(0);
         let mut first = 0;
         let mut count = 0;
         let mut wrote = false;
@@ -1374,8 +1374,10 @@ impl BlockCache {
             if count == 0 {
                 first = block;
             }
-            let start = offset + count * self.block_size;
-            output[start..start + self.block_size].copy_from_slice(contents);
+            if let Some(offset) = offset {
+                let start = offset + count * self.block_size;
+                output[start..start + self.block_size].copy_from_slice(contents);
+            }
             count += 1;
         }
         if selected_only && saved.peek().is_some() {
@@ -1421,11 +1423,16 @@ impl BlockCache {
         let selected = if let Some((window, runs)) =
             staging.and_then(|w| w.prepare(self.dirty_count, self.block_size))
         {
-            let maximum = scratch.len() / self.block_size;
+            let capacity = window.len();
+            let fits = self.dirty_count <= capacity / self.block_size;
+            let maximum = scratch.len().min(capacity) / self.block_size;
             Self::select_pass(first, |kind| {
                 self.gather_kind(window, maximum, kind, continuation, |first, count, offset| {
                     runs.push_back(periodic_writes::Run { first, count, offset });
-                    Ok(offset + count * self.block_size)
+                    // For oversized snapshots, reserve enough room for
+                    // the next full command or defer the remaining runs.
+                    Ok(offset.map(|n| n + count * self.block_size)
+                        .filter(|&n| fits || n + maximum * self.block_size <= capacity))
                 })
             }).map_err(|failure| {
                 self.error = Some(failure);

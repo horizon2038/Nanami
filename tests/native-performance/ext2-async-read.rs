@@ -1558,20 +1558,112 @@ fn staged_commands_hold_the_snapshot_and_fence_before_metadata() {
 }
 
 #[test]
-fn oversized_pass_uses_ordered_writes_and_can_stage_its_metadata() {
+fn oversized_pass_reuses_the_window_only_after_each_fence() {
     let (mut f, _window) = staged_fixture(1);
     let rt = &mut f.runtime;
     async_read::periodic_writeback(rt).unwrap();
-    DEVICE.with_borrow_mut(|d| {
-        assert_eq!(d.periodic_writes, [(30, 0x31), (31, 0x32)]);
-        assert_eq!((d.pending, d.staged), (Some(1), None));
-        d.ready = true;
+    for (i, (command, written, barriers)) in [
+        (Some((30, 0)), 0, 0), (Some((31, 0)), 1, 0), (None, 2, 0),
+        (Some((15, 0)), 2, 1), (None, 3, 1),
+    ].into_iter().enumerate() {
+        DEVICE.with_borrow_mut(|d| {
+            assert_eq!((d.pending, d.staged), (Some(i + 1), command));
+            assert_eq!(d.periodic_writes.len(), written);
+            assert_eq!(d.barriers, barriers);
+            d.ready = true;
+        });
+        async_read::completed(rt);
+    }
+    assert_eq!(rt.block_cache.dirty_blocks(), 0);
+    DEVICE.with_borrow(|d| {
+        assert_eq!(d.periodic_writes, [(30, 0x31), (31, 0x32), (15, 0x16)]);
+        assert_eq!(d.barriers, 2);
     });
+}
+
+#[test]
+fn periodic_watchdog_only_polls_a_silent_queue() {
+    let (mut f, _window) = staged_fixture(1);
+    let rt = &mut f.runtime;
+    async_read::periodic_writeback(rt).unwrap();
+    DEVICE.with_borrow_mut(|d| d.ready = true);
     async_read::completed(rt);
-    DEVICE.with_borrow(|d| assert_eq!((d.barriers, d.staged), (1, Some((15, 0)))));
+    // The timer can fire together with a completion. Even if the next
+    // command is ready it should not be collected by the same wakeup.
+    DEVICE.with_borrow_mut(|d| d.ready = true);
+    async_read::periodic_writeback(rt).unwrap();
+    DEVICE.with_borrow(|d| assert_eq!(d.pending, Some(2)));
+    // No device notification arrived during the following interval.
+    async_read::periodic_writeback(rt).unwrap();
+    DEVICE.with_borrow(|d| assert_eq!(d.pending, Some(3)));
+    // Recover the next missed notification as well.
+    DEVICE.with_borrow_mut(|d| d.ready = true);
+    async_read::periodic_writeback(rt).unwrap();
+    DEVICE.with_borrow(|d| assert_eq!(d.pending, Some(4)));
     async_read::settle_background(rt).unwrap();
     assert_eq!(rt.block_cache.dirty_blocks(), 0);
-    DEVICE.with_borrow(|d| assert_eq!(d.barriers, 2));
+}
+
+#[test]
+fn only_a_conflict_with_a_deferred_row_drains_before_replacing_it() {
+    use block_cache::BlockKind::Data;
+    let (mut f, _window) = staged_fixture(1);
+    let rt = &mut f.runtime;
+    async_read::periodic_writeback(rt).unwrap();
+    // The active extent is already safe in the separate window.
+    async_read::before_store(rt, 30, 1).unwrap();
+    rt.block_cache.store(30, &[0xab; BLOCK], Some(Data));
+    async_read::before_store(rt, 32, 1).unwrap();
+    assert!(rt.async_read.has_background_write());
+    // A run straddling the first deferred block must settle it first.
+    async_read::before_store(rt, 30, 2).unwrap();
+    assert!(!rt.async_read.has_background_write());
+    rt.block_cache.store(31, &[0xcd; BLOCK], Some(Data));
+    assert_eq!(rt.block_cache.dirty_blocks(), 2);
+    async_read::periodic_writeback(rt).unwrap();
+    async_read::settle_background(rt).unwrap();
+    DEVICE.with_borrow(|d| {
+        assert_eq!(d.periodic_writes, [(30, 0x31), (31, 0x32), (15, 0x16), (30, 0xab), (31, 0xcd)]);
+        assert_eq!(d.barriers, 3);
+    });
+}
+
+#[test]
+fn deferred_metadata_uses_the_saved_version_even_after_reallocation_as_data() {
+    use block_cache::BlockKind::{Data, Metadata};
+    let (mut f, _window) = staged_fixture(1);
+    let rt = &mut f.runtime;
+    rt.block_cache.store(16, &[0x36; BLOCK], Some(Metadata));
+    async_read::periodic_writeback(rt).unwrap();
+    async_read::before_store(rt, 16, 1).unwrap();
+    rt.block_cache.store(16, &[0xca; BLOCK], Some(Data));
+    assert!(rt.async_read.has_background_write());
+    async_read::settle_background(rt).unwrap();
+    assert_eq!(rt.block_cache.dirty_blocks(), 1);
+    DEVICE.with_borrow(|d| {
+        assert_eq!(d.periodic_writes, [(30, 0x31), (31, 0x32), (15, 0x16), (16, 0x36)]);
+        assert_eq!(d.barriers, 2);
+    });
+    async_read::periodic_writeback(rt).unwrap();
+    async_read::settle_background(rt).unwrap();
+    DEVICE.with_borrow(|d| assert_eq!(d.periodic_writes.last(), Some(&(16, 0xca))));
+}
+
+#[test]
+fn deferred_write_failure_keeps_the_full_data_generation_dirty() {
+    use block_cache::BlockKind::Data;
+    let (mut f, _window) = staged_fixture(1);
+    let rt = &mut f.runtime;
+    DEVICE.with_borrow_mut(|d| d.fail_write = Some(31));
+    async_read::periodic_writeback(rt).unwrap();
+    assert_eq!(async_read::before_store(rt, 31, 1), Err(RequestError::Transport));
+    assert_eq!(rt.block_cache.dirty_blocks(), 3);
+    let failed = rt.block_cache.failure().unwrap();
+    assert_eq!((failed.kind, failed.block, failed.blocks, failed.flush), (Data, 31, 1, false));
+    DEVICE.with_borrow(|d| {
+        assert_eq!(d.periodic_writes, [(30, 0x31)]);
+        assert_eq!(d.barriers, 0);
+    });
 }
 
 #[test]

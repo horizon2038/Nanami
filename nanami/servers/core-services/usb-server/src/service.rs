@@ -80,7 +80,8 @@ pub fn serve(
                 }
                 io_trace!("request code={:#x}", request.code);
                 use nanami_client::block::{
-                    BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH, BLOCK_DEVICE_REQUEST_SUBMIT_WRITE,
+                    BLOCK_DEVICE_REQUEST_PREFETCH_VIEW, BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH,
+                    BLOCK_DEVICE_REQUEST_SUBMIT_WRITE,
                 };
                 let code = request.code;
                 let writeback = matches!(
@@ -100,7 +101,12 @@ pub fn serve(
                     _ => storage.request(request, controllers, input),
                 };
                 let success = reply.0 == nanami_runtime::OS_RESPONSE_OK;
-                let transferred = if writeback && success && reply.2 == 0 {
+                let transferred = if code == BLOCK_DEVICE_REQUEST_PREFETCH_VIEW && success {
+                    // Release ext2 to serve the previous window. Finish the
+                    // hint before receiving any command that could invalidate it.
+                    nanami_runtime::ipc::service_reply(port, reply.0, reply.1, reply.2)?;
+                    storage.complete_prefetch(controllers, input)
+                } else if writeback && success && reply.2 == 0 {
                     // Only the ticket is ready. No later disk request may
                     // overtake this command, even if the reply is lost.
                     let sent = nanami_runtime::ipc::service_reply(port, reply.0, reply.1, reply.2);
@@ -119,7 +125,7 @@ pub fn serve(
                     let elapsed = before
                         .zip(sample_clock(controllers))
                         .map_or(0, |(start, end)| end.saturating_sub(start) as u64);
-                    io.record(code, transferred, elapsed);
+                    io.record(code, transferred, elapsed, reply.2);
                 }
                 // Bulk I/O also dispatches HID completions. This notification
                 // is non-blocking; only service connection belongs to maintain.
@@ -223,6 +229,9 @@ fn maintain(
 #[derive(Default)]
 struct IoProfile {
     reads: u64,
+    read_bytes: u64,
+    prefetch_bytes: u64,
+    reused_bytes: u64,
     writes: u64,
     bytes: u64,
     service_ns: u64,
@@ -232,7 +241,7 @@ struct IoProfile {
 }
 
 impl IoProfile {
-    fn record(&mut self, code: Word, bytes: Word, elapsed: u64) {
+    fn record(&mut self, code: Word, bytes: Word, elapsed: u64, detail: Word) {
         use nanami_client::block::*;
         match code {
             BLOCK_DEVICE_REQUEST_FLUSH | BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH => {
@@ -240,8 +249,21 @@ impl IoProfile {
                 self.flush_ns += elapsed;
                 return;
             }
-            BLOCK_DEVICE_REQUEST_READ | BLOCK_DEVICE_REQUEST_READ_VIEW if bytes != 0 => {
-                self.reads += 1
+            BLOCK_DEVICE_REQUEST_READ_VIEW if detail != 0 => {
+                // Already accounted for at prefetch completion.
+                self.reused_bytes += bytes as u64;
+                return;
+            }
+            BLOCK_DEVICE_REQUEST_READ
+            | BLOCK_DEVICE_REQUEST_READ_VIEW
+            | BLOCK_DEVICE_REQUEST_PREFETCH_VIEW
+                if bytes != 0 =>
+            {
+                self.reads += 1;
+                self.read_bytes += bytes as u64;
+                if code == BLOCK_DEVICE_REQUEST_PREFETCH_VIEW {
+                    self.prefetch_bytes += bytes as u64;
+                }
             }
             BLOCK_DEVICE_REQUEST_WRITE | BLOCK_DEVICE_REQUEST_SUBMIT_WRITE if bytes != 0 => {
                 self.writes += 1;
@@ -255,9 +277,10 @@ impl IoProfile {
 
     fn print(&self, elapsed: Word) {
         nanami_runtime::println!(
-            "[usb.io] bytes={} service-us={} max-service-us={} sample-us={} reads={} writes={} flushes={} flush-us={}",
+            "[usb.io] bytes={} service-us={} max-service-us={} sample-us={} reads={} writes={} flushes={} flush-us={} read-bytes={} prefetch-bytes={} reused-bytes={}",
             self.bytes, self.service_ns / 1000, self.max_service_ns / 1000, elapsed / 1000,
-            self.reads, self.writes, self.flushes, self.flush_ns / 1000
+            self.reads, self.writes, self.flushes, self.flush_ns / 1000,
+            self.read_bytes, self.prefetch_bytes, self.reused_bytes
         );
     }
 }
@@ -266,14 +289,21 @@ impl IoProfile {
 fn profile_counts_successful_commands_and_keeps_barriers_separate() {
     use nanami_client::block::*;
     let mut io = IoProfile::default();
-    io.record(BLOCK_DEVICE_REQUEST_READ, 4096, 5);
-    io.record(BLOCK_DEVICE_REQUEST_WRITE, 8192, 7);
-    io.record(BLOCK_DEVICE_REQUEST_SUBMIT_WRITE, 16384, 11);
-    io.record(BLOCK_DEVICE_REQUEST_SUBMIT_WRITE, 0, 27);
-    io.record(BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH, 0, 5000);
-    io.record(BLOCK_DEVICE_REQUEST_FLUSH, 0, 4000);
-    io.record(Word::MAX, 1, 2000);
-    assert_eq!((io.reads, io.writes, io.bytes), (1, 2, 28672));
-    assert_eq!((io.service_ns, io.max_service_ns), (23, 11));
+    io.record(BLOCK_DEVICE_REQUEST_READ, 4096, 5, 0);
+    io.record(BLOCK_DEVICE_REQUEST_PREFETCH_VIEW, 8192, 12, 0);
+    io.record(BLOCK_DEVICE_REQUEST_READ_VIEW, 4096, 31, 4097);
+    io.record(BLOCK_DEVICE_REQUEST_READ_VIEW, 4096, 3, 0);
+    io.record(BLOCK_DEVICE_REQUEST_WRITE, 8192, 7, 0);
+    io.record(BLOCK_DEVICE_REQUEST_SUBMIT_WRITE, 16384, 11, 0);
+    io.record(BLOCK_DEVICE_REQUEST_SUBMIT_WRITE, 0, 27, 1);
+    io.record(BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH, 0, 5000, 0);
+    io.record(BLOCK_DEVICE_REQUEST_FLUSH, 0, 4000, 0);
+    io.record(Word::MAX, 1, 2000, 0);
+    assert_eq!((io.reads, io.writes, io.bytes), (3, 2, 40960));
+    assert_eq!(
+        (io.read_bytes, io.prefetch_bytes, io.reused_bytes),
+        (16384, 8192, 4096)
+    );
+    assert_eq!((io.service_ns, io.max_service_ns), (38, 12));
     assert_eq!((io.flushes, io.flush_ns), (2, 9000));
 }

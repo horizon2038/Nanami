@@ -73,6 +73,9 @@ pub(super) fn read_file_with_window(
     // Device geometry is fixed after mount; block/cache I/O cannot change it.
     let block_size = runtime.block_size;
     let block_capacity = runtime.block_shm_size as usize / block_size;
+    let large_stream = runtime.read_view != 0 && window > len
+        && window >= runtime.block_shm_size && runtime.block_shm_size >= 1024 * 1024
+        && !streaming;
     // A multi-block cursor read may leave just the last block of a small
     // file for the next call. Include it before the sequential window grows.
     // Positioned reads have window == 0. Keep one-block probes demand-only.
@@ -87,6 +90,21 @@ pub(super) fn read_file_with_window(
         let needed_blocks =
             (block_offset + remaining + block_size - 1) / block_size;
         let max_blocks = min(needed_blocks, block_capacity.max(1));
+        if large_stream {
+            let entries = block_size / core::mem::size_of::<u32>();
+            let last = logical_block + max_blocks - 1;
+            // Only a leaf boundary within this demand can initiate I/O.
+            if last >= EXT2_MAX_DIRECT_BLOCKS + entries
+                && (last - EXT2_MAX_DIRECT_BLOCKS) % entries < max_blocks
+            {
+                if let Some((first, count)) = data_run::plan_leaf_batch(
+                    runtime, &inode, last, file_size.div_ceil(block_size))
+                {
+                    // A rejected batch must not fail a readable demand block.
+                    let _ = read_blocks(runtime, first, count);
+                }
+            }
+        }
         let Ok((physical_block, run_blocks)) =
             get_read_data_run(runtime, &inode, logical_block, max_blocks)
         else {
@@ -127,10 +145,16 @@ pub(super) fn read_file_with_window(
             cursor_run(runtime, &inode, logical_block, start, run_blocks, limit.min(block_capacity))
         } else { None };
         // A speculative suffix must never turn a readable prefix into EIO.
-        let prefetched = ahead.is_some_and(|(prefix, count)| {
+        let filled = ahead.filter(|&(prefix, count)| {
             block_io::read_cold_payload(runtime, start + prefix, count, 0, output, prefix).is_ok()
         });
-        if !prefetched {
+        if let Some((prefix, count)) = filled {
+            // The payload is now independent of the result window. Let
+            // the provider overlap one next extent with cached consumption.
+            if large_stream && count * block_size >= 1024 * 1024 {
+                prefetch_next(runtime, &inode, logical_block + prefix + count, window);
+            }
+        } else {
             read_blocks_into(runtime, start, run_blocks, block_offset, output, streaming)
                 .map_err(map_request_error_to_status)?;
         }
@@ -138,6 +162,30 @@ pub(super) fn read_file_with_window(
         remaining -= n;
     }
     Ok(copied)
+}
+
+fn prefetch_next(runtime: &mut Ext2Runtime, inode: &Ext2Inode, logical: usize, window: usize) {
+    let size = runtime.block_size;
+    let remaining = (inode.size as usize).saturating_sub(logical * size);
+    let entries = size / core::mem::size_of::<u32>();
+    if logical < EXT2_MAX_DIRECT_BLOCKS || remaining < 1024 * 1024 {
+        return;
+    }
+    let leaf = entries - (logical - EXT2_MAX_DIRECT_BLOCKS) % entries;
+    let limit = window.min(runtime.block_shm_size).min(runtime.block_cache.read_ahead_bytes());
+    let count = (limit / size).min(leaf).min(remaining.div_ceil(size));
+    if count * size < 1024 * 1024 { return; }
+    // Never issue a synchronous metadata request to speculate on data.
+    let Ok(Ok((first, blocks))) = data_run::plan_read_data_run(runtime, inode, logical, count)
+        else { return; };
+    let first = first as usize;
+    if first == 0 || blocks != count || validate_run(runtime, first, blocks).is_err()
+        || runtime.block_cache.cold_prefix(first, blocks) != blocks
+    {
+        return;
+    }
+    let ratio = runtime.device_blocks_per_block;
+    let _ = nanami_client::block::block_device_prefetch_view(runtime.block_port, first * ratio, blocks * ratio);
 }
 
 fn cursor_run(

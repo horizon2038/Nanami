@@ -874,6 +874,31 @@ fn independent_read_view_excludes_scratch_and_rejects_overflow() {
 }
 
 #[test]
+fn a_prefetched_subrange_is_offset_checked_before_publishing_data() {
+    let n = 256 * BLOCK_SIZE;
+    for offset in [n / 2, n / 2 + 1, usize::MAX - 31] {
+        let mut r = runtime_with_window((100..356).collect(), n, n);
+        let mut view = vec![0x91u8; n];
+        FAKE.with_borrow_mut(|f| {
+            f.view = view.as_mut_ptr() as usize;
+            f.view_offset = offset;
+        });
+        r.read_view = open_read_view(r.block_port, r.block_shm, n);
+        let mut out = vec![0x33u8; n / 2];
+        let result = read_blocks_into(&mut r, 100, 128, 0, &mut out, false);
+        if offset == n / 2 {
+            result.unwrap();
+            assert!(out.iter().all(|&b| b == 0x77));
+        } else {
+            assert_eq!(result, Err(RequestError::Protocol));
+            assert!(out.iter().all(|&b| b == 0x33));
+            assert!(!r.block_cache.contains(100));
+        }
+        assert!(view[..n / 2].iter().all(|&b| b == 0x91));
+    }
+}
+
+#[test]
 fn direct_cold_payload_is_consumed_once_with_no_scratch_alias_or_published_failure() {
     let n = 256 * BLOCK_SIZE;
     for stream in [false, true] {
@@ -924,6 +949,48 @@ fn mixed_cold_runs_preserve_earlier_payloads_across_multiple_reads() {
         FAKE.with_borrow(|f| {
             assert_eq!(f.view_reads, 0);
             assert_eq!(f.reads, [(100, 128), (229, 127)]);
+        });
+    }
+}
+
+#[test]
+fn a_refused_hint_does_not_affect_demand_and_only_cold_contiguous_leaves_are_suggested() {
+    const SIZE: usize = 4096;
+    const LEAF: usize = SIZE / 4;
+    const FIRST: usize = EXT2_MAX_DIRECT_BLOCKS + LEAF;
+    const NEXT: usize = FIRST + LEAF;
+    const WINDOW: usize = LEAF * SIZE;
+    for case in ["stream", "dirty", "hole", "split", "eof", "small", "growing", "no-view"] {
+        let mut r = runtime_with_window((100..100 + (NEXT + LEAF) as u32).collect(), WINDOW, WINDOW);
+        r.block_size = SIZE;
+        r.device_blocks_per_block = SIZE / BLOCK_SIZE;
+        r.block_count = 4096;
+        r.block_cache = block_cache::BlockCache::new(SIZE, 1 << 20, 1 << 20);
+        r.block_cache.reserve_short_reads(8 << 20, 0);
+        assert_eq!(r.block_cache.reserve_transfer(WINDOW), WINDOW);
+        let mut view = vec![0u8; WINDOW];
+        if case != "no-view" {
+            r.read_view = view.as_mut_ptr() as Word;
+        }
+        FAKE.with_borrow_mut(|f| {
+            f.disk.resize(r.block_count * SIZE, 0x77);
+            f.view = r.read_view;
+        });
+        match case {
+            "dirty" => r.block_cache.store(100 + NEXT + 4, &[0xee; SIZE], Some(block_cache::BlockKind::Data)),
+            "hole" => r.mapping[NEXT] = 0,
+            "split" => r.mapping[NEXT + 17] = 77,
+            _ => {}
+        }
+        let blocks = if case == "eof" { NEXT + 1 } else { NEXT + LEAF };
+        let hint = match case { "small" => 64 * 1024, "growing" => WINDOW / 2, _ => WINDOW };
+        first_read(&mut r, FIRST * SIZE, 64 * 1024, blocks * SIZE, hint);
+        FAKE.with_borrow(|f| {
+            if case == "stream" {
+                assert_eq!(f.hints, [((NEXT + 100) * 4, LEAF * 4)]);
+            } else {
+                assert!(f.hints.is_empty(), "{case}");
+            }
         });
     }
 }

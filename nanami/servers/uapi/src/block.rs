@@ -20,10 +20,16 @@ pub const BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH: Word = 0x9008;
 /// Collect a write or barrier ticket. Argument 1 can request a blocking
 /// fence for callers that need to drain an outstanding command immediately.
 pub const BLOCK_DEVICE_REQUEST_COLLECT_WRITEBACK: Word = 0x9009;
-/// Synchronous read into a dedicated result window, starting at offset
-/// zero. Args 0..1 are device block and count. Only a complete success
-/// publishes bytes, valid until the owner's next READ_VIEW request.
+/// Synchronous read into a dedicated result window. Args 0..1 are device
+/// block and count. Reply words 1..2 are byte length and location. Zero
+/// means a fresh transfer at offset zero. A prefetch hit returns its byte
+/// offset plus one. Only a complete success publishes bytes, valid until
+/// the owner next issues READ_VIEW or PREFETCH_VIEW.
 pub const BLOCK_DEVICE_REQUEST_READ_VIEW: Word = 0x900a;
+/// Optional hint for the next READ_VIEW. An acknowledgement releases the
+/// caller while I/O runs. No bytes are published until a matching READ_VIEW
+/// succeeds. A provider can discard a hint at any time.
+pub const BLOCK_DEVICE_REQUEST_PREFETCH_VIEW: Word = 0x900b;
 pub const BLOCK_DEVICE_RESPONSE_PENDING: Word = 0x9005_0001;
 /// Wakeup hint for the owner of the asynchronous window.
 pub const BLOCK_DEVICE_READ_NOTIFICATION: Word = 1 << 15;

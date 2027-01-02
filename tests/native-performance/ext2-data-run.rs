@@ -335,6 +335,47 @@ fn scalar_and_single_block_runs_need_no_scratch_but_multi_block_runs_load_the_le
     }
 }
 
+#[test]
+fn leaf_batches_require_a_resident_parent_and_a_bounded_cold_extent() {
+    use data_run::plan_leaf_batch as plan;
+    let entries = 16;
+    let first = EXT2_MAX_DIRECT_BLOCKS + entries;
+    let end = first + entries * entries;
+    let (mut r, inode) = fixture(entries, false);
+    assert_eq!(plan(&mut r, &inode, first, end), None);
+    assert!(r.reads.is_empty());
+    let mut parent = r.tables[&101].clone();
+    let install = |r: &mut Ext2Runtime, words: &[u32]| {
+        let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        r.block_cache.store(101, &bytes, Some(block_cache::BlockKind::Metadata));
+    };
+    install(&mut r, &parent);
+    assert_eq!(plan(&mut r, &inode, first - 1, end), None);
+    assert_eq!(plan(&mut r, &inode, first, end), Some((200, 8)));
+    assert_eq!(plan(&mut r, &inode, first, first + entries), None);
+    assert_eq!(plan(&mut r, &inode, first, first + entries + 1), Some((200, 2)));
+    assert_eq!(plan(&mut r, &inode, end - entries, end + 1), None);
+    assert_eq!(plan(&mut r, &inode, end, end + 1), None);
+    assert_eq!(plan(&mut r, &inode, end - 2 * entries, end), Some((214, 2)));
+    for value in [0, 600, 201] {
+        parent[4] = value;
+        install(&mut r, &parent);
+        assert_eq!(plan(&mut r, &inode, first, end), Some((200, 4)));
+    }
+    r.block_cache.store(203, &[11; 64], Some(block_cache::BlockKind::Metadata));
+    assert_eq!(plan(&mut r, &inode, first, end), Some((200, 3)));
+    assert_eq!(plan(&mut r, &inode, first + 3 * entries, end), None);
+    parent[0] = 0;
+    parent[1] = 1;
+    install(&mut r, &parent);
+    assert_eq!(plan(&mut r, &inode, first, end), None);
+    parent[0] = 1023;
+    parent[1] = 1024;
+    install(&mut r, &parent);
+    assert_eq!(plan(&mut r, &inode, first, end), None);
+    assert!(r.reads.is_empty());
+}
+
 fn warm_tables(runtime: &mut Ext2Runtime) {
     runtime.block_cache = block_cache::BlockCache::new(runtime.block_size,
         (runtime.tables.len() + 1) * runtime.block_size, runtime.block_size);

@@ -529,6 +529,175 @@ fn read_view_belongs_to_the_attached_owner_and_respects_both_bounds() {
 }
 
 #[test]
+fn a_hint_serves_only_successful_contained_reads_until_its_tail_is_consumed() {
+    let cap = 1 << 20;
+    let (mut s, mut c) = mounted(Controller {
+        large: true,
+        ..Default::default()
+    });
+    let read = ipc::ServiceRequest {
+        identifier: 3,
+        code: block::BLOCK_DEVICE_REQUEST_READ_VIEW,
+        arg0: 100,
+        arg1: cap / 1024,
+        ..Default::default()
+    };
+    let hint = ipc::ServiceRequest {
+        code: block::BLOCK_DEVICE_REQUEST_PREFETCH_VIEW,
+        ..read
+    };
+    assert_eq!(
+        s.request(hint, &mut c, &mut Input).0,
+        OS_RESPONSE_INVALID_ARGUMENT
+    );
+    assert_eq!(
+        s.request(open_view(cap), &mut c, &mut Input).0,
+        OS_RESPONSE_OK
+    );
+    for bad in [
+        ipc::ServiceRequest {
+            identifier: 7,
+            ..hint
+        },
+        ipc::ServiceRequest { arg0: 7982, ..hint },
+        ipc::ServiceRequest {
+            arg1: cap / 1024 + 1,
+            ..hint
+        },
+        ipc::ServiceRequest { arg2: 1, ..hint },
+    ] {
+        assert_eq!(
+            s.request(bad, &mut c, &mut Input).0,
+            OS_RESPONSE_INVALID_ARGUMENT
+        );
+    }
+    assert_eq!(s.complete_prefetch(&mut c, &mut Input), 0);
+    assert_eq!(s.request(hint, &mut c, &mut Input), (OS_RESPONSE_OK, 0, 0));
+    assert!(c[0].opcodes.is_empty());
+    assert_eq!(s.complete_prefetch(&mut c, &mut Input), cap);
+    assert_eq!(s.complete_prefetch(&mut c, &mut Input), 0);
+    assert_eq!(
+        s.request(read, &mut c, &mut Input),
+        (OS_RESPONSE_OK, cap, 1)
+    );
+    assert_eq!(c[0].opcodes, [0x28]);
+    assert_eq!(
+        s.request(read, &mut c, &mut Input),
+        (OS_RESPONSE_OK, cap, 0)
+    );
+    assert_eq!(s.request(hint, &mut c, &mut Input).0, OS_RESPONSE_OK);
+    assert_eq!(s.complete_prefetch(&mut c, &mut Input), cap);
+    c[0].opcodes.clear();
+    for i in 0..4 {
+        let part = ipc::ServiceRequest {
+            arg0: 100 + i * 256,
+            arg1: 256,
+            ..read
+        };
+        assert_eq!(
+            s.request(part, &mut c, &mut Input),
+            (OS_RESPONSE_OK, cap / 4, i * (cap / 4) + 1)
+        );
+    }
+    assert!(c[0].opcodes.is_empty());
+    assert_eq!(
+        s.request(read, &mut c, &mut Input),
+        (OS_RESPONSE_OK, cap, 0)
+    );
+    for miss in [
+        ipc::ServiceRequest { arg0: 99, ..read },
+        ipc::ServiceRequest { arg0: 101, ..read },
+        ipc::ServiceRequest {
+            arg0: 612,
+            arg1: 513,
+            ..read
+        },
+    ] {
+        assert_eq!(s.request(hint, &mut c, &mut Input).0, OS_RESPONSE_OK);
+        assert_eq!(s.complete_prefetch(&mut c, &mut Input), cap);
+        c[0].opcodes.clear();
+        assert_eq!(
+            s.request(miss, &mut c, &mut Input),
+            (OS_RESPONSE_OK, miss.arg1 * 1024, 0)
+        );
+        assert_eq!(c[0].opcodes, [0x28]);
+    }
+    c[0].short_read = true;
+    assert_eq!(s.request(hint, &mut c, &mut Input).0, OS_RESPONSE_OK);
+    assert_eq!(s.complete_prefetch(&mut c, &mut Input), 0);
+    c[0].short_read = false;
+    assert_eq!(
+        s.request(read, &mut c, &mut Input),
+        (OS_RESPONSE_OK, cap, 0)
+    );
+}
+
+#[test]
+fn ordinary_and_periodic_writes_invalidate_only_overlapping_hints() {
+    let cap = 1 << 20;
+    let (mut s, mut c) = mounted(Controller {
+        large: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        s.request(open_view(cap), &mut c, &mut Input).0,
+        OS_RESPONSE_OK
+    );
+    assert_eq!(
+        s.request(register(21), &mut c, &mut Input).0,
+        OS_RESPONSE_OK
+    );
+    assert_eq!(
+        s.request(open_writes(), &mut c, &mut Input).0,
+        OS_RESPONSE_OK
+    );
+    let read = ipc::ServiceRequest {
+        identifier: 3,
+        code: block::BLOCK_DEVICE_REQUEST_READ_VIEW,
+        arg0: 100,
+        arg1: cap / 1024,
+        ..Default::default()
+    };
+    let hint = ipc::ServiceRequest {
+        code: block::BLOCK_DEVICE_REQUEST_PREFETCH_VIEW,
+        ..read
+    };
+    for periodic in [false, true] {
+        for (first, hit) in [(96, 1), (97, 0), (100, 0), (1123, 0), (1124, 1)] {
+            assert_eq!(s.request(hint, &mut c, &mut Input).0, OS_RESPONSE_OK);
+            assert_eq!(s.complete_prefetch(&mut c, &mut Input), cap);
+            c[0].opcodes.clear();
+            let write = ipc::ServiceRequest {
+                arg0: first,
+                ..write_at(0)
+            };
+            if periodic {
+                STAGED.with_borrow_mut(|mem| mem[..4096].fill(0xab));
+                let (ok, ticket, _) = s.request(write, &mut c, &mut Input);
+                assert_eq!(ok, OS_RESPONSE_OK);
+                assert_eq!(s.complete_writeback(&mut c, &mut Input), 4096);
+                assert_eq!(
+                    s.request(collect(ticket), &mut c, &mut Input).0,
+                    OS_RESPONSE_OK
+                );
+            } else {
+                SHM.with_borrow_mut(|mem| mem[..4096].fill(0xab));
+                let write = ipc::ServiceRequest {
+                    code: block::BLOCK_DEVICE_REQUEST_WRITE,
+                    ..write
+                };
+                assert_eq!(s.request(write, &mut c, &mut Input).0, OS_RESPONSE_OK);
+            }
+            assert_eq!(
+                s.request(read, &mut c, &mut Input),
+                (OS_RESPONSE_OK, cap, hit)
+            );
+            assert_eq!(c[0].opcodes, [0x2a, 0x28][..2 - hit]);
+        }
+    }
+}
+
+#[test]
 fn unavailable_dma_result_does_not_break_normal_io() {
     let (mut s, mut c) = mounted(Controller {
         large: true,

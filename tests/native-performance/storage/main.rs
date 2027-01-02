@@ -176,6 +176,8 @@ struct Fake {
     shm_bytes: usize,
     view: usize,
     view_reads: usize,
+    view_offset: usize,
+    hints: Vec<(Word, Word)>,
     reads: Vec<(usize, usize)>,
     read_error: Option<usize>,
     unreadable: Option<usize>,
@@ -196,17 +198,26 @@ pub mod block {
     pub fn block_device_open_read_view(_: Word, bytes: Word) -> Result<(Word, Word), RequestError> {
         FAKE.with_borrow(|f| Ok((f.view, bytes)))
     }
+    pub fn block_device_prefetch_view(_: Word, first: Word, count: Word) -> Result<(), RequestError> {
+        FAKE.with_borrow_mut(|f| f.hints.push((first, count)));
+        // A refused hint cannot affect the demand's result.
+        Err(RequestError::Unsupported)
+    }
     pub fn block_device_read_view(
         port: Word, first: Word, count: Word,
-    ) -> Result<Word, RequestError> {
-        let scratch = FAKE.with_borrow_mut(|f| {
+    ) -> Result<(Word, Word), RequestError> {
+        let (scratch, offset) = FAKE.with_borrow_mut(|f| {
             assert_ne!(f.view, 0);
             f.view_reads += 1;
-            std::mem::replace(&mut f.shm, f.view)
+            (std::mem::replace(&mut f.shm, f.view), f.view_offset)
         });
-        let result = block_device_read(port, first, count, 0);
+        let result = if offset.checked_add(count * BLOCK_SIZE)
+            .is_some_and(|end| end <= FAKE.with_borrow(|f| f.shm_bytes))
+        {
+            block_device_read(port, first, count, offset)
+        } else { Ok(count * BLOCK_SIZE) };
         FAKE.with_borrow_mut(|f| f.shm = scratch);
-        result
+        result.map(|n| (n, offset))
     }
     pub fn block_device_read(
         _port: Word,
@@ -307,6 +318,22 @@ fn get_read_data_run(
     runtime: &mut Ext2Runtime, inode: &Ext2Inode, logical: usize, maximum: usize,
 ) -> Result<(u32, usize), RequestError> {
     modeled_run(runtime, inode, logical, maximum, true)
+}
+
+// The flat storage fixture has no real indirect tables. Actual parent
+// residency, EOF and leaf batching are exercised by ext2-data-run.
+mod data_run {
+    use super::*;
+
+    pub(super) fn plan_leaf_batch(
+        _: &mut Ext2Runtime, _: &Ext2Inode, _: usize, _: usize,
+    ) -> Option<(usize, usize)> { None }
+
+    pub(super) fn plan_read_data_run(
+        runtime: &mut Ext2Runtime, inode: &Ext2Inode, logical: usize, maximum: usize,
+    ) -> Result<Result<(u32, usize), usize>, RequestError> {
+        get_read_data_run(runtime, inode, logical, maximum).map(Ok)
+    }
 }
 
 fn modeled_run(

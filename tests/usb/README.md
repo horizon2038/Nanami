@@ -182,7 +182,11 @@ NANAMI_USB_WAIT_TRACE=1 cargo xtask build --rebuild-rootfs \
 `completion clock=local-hpet` confirms the fast clock. Every 500 consumed
 maintenance notifications, `usb.io` reports completed read/write counts and
 bytes, service time including periodic writes, and the local-clock sample
-interval. FLUSH requests and time are counted separately, including
+interval. `read-bytes` includes successful speculative reads, reported
+separately as `prefetch-bytes`. `reused-bytes` counts bytes served from
+completed hints without counting the transfer twice. A request and its hit
+can fall in different sampling intervals. FLUSH requests and time are counted
+separately, including
 write-through requests that complete immediately. `usb.wait` reports
 completion counts, IRQ/timer wakes, empty wakes, time asleep and time
 preparing waits. Time fields use microseconds. They include scheduling delay
@@ -887,6 +891,13 @@ When `direct read view bytes=4194304` appears, ext2 can consume a single
 cold extent directly from a separate USB receive buffer. A failed read
 publishes no data. The view never backs metadata scratch, writeback or an
 application mapping. A mapping failure leaves normal block I/O available.
+
+Once a cursor stream reaches the device window, ext2 can suggest one more
+contiguous extent from an already cached mapping. This lets USB read the
+next window while ext2 serves the previous one from cache. The driver
+checks for an overlapping write before reusing any part of the result.
+A failed hint publishes no bytes. A short stream, a positioned read or a
+missing pointer table cannot initiate this extra data transfer.
 
 Use `--usb-irq` to restrict QEMU's advertised message interrupts in the
 HID and storage smoke test. The default is `auto`. Check the serial log

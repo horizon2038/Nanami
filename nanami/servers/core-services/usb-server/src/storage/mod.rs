@@ -18,6 +18,66 @@ struct Root {
     write_cache: Option<bool>,
 }
 
+/// The server runs the command immediately after replying to the hint.
+/// Only a complete transfer can satisfy a subsequent contained read.
+#[derive(Default)]
+enum Prefetch {
+    #[default]
+    Empty,
+    Submitted {
+        lba: u64,
+        bytes: Word,
+    },
+    Ready {
+        lba: u64,
+        bytes: Word,
+    },
+}
+
+impl Prefetch {
+    /// A cursor may change its request size partway through a stream.
+    /// Serve smaller reads in place, retaining the unused tail.
+    fn consume(&mut self, lba: u64, bytes: Word) -> Option<Word> {
+        let Self::Ready {
+            lba: first,
+            bytes: len,
+        } = core::mem::take(self)
+        else {
+            return None;
+        };
+        let offset = lba.checked_sub(first)?.checked_mul(512)?;
+        let offset = Word::try_from(offset).ok()?;
+        let end = offset.checked_add(bytes)?;
+        if end > len {
+            return None;
+        }
+        if end < len {
+            *self = Self::Ready {
+                lba: first,
+                bytes: len,
+            };
+        }
+        Some(offset)
+    }
+
+    fn invalidate_write(&mut self, lba: u64, bytes: Word) {
+        let Self::Ready {
+            lba: first,
+            bytes: len,
+        } = *self
+        else {
+            return;
+        };
+        // Both inclusive ends were checked by block_range. Unrelated
+        // background writeback must not force a second read of the data.
+        let last = first + (len as u64 / 512 - 1);
+        let end = lba + (bytes as u64 / 512 - 1);
+        if lba <= last && first <= end {
+            *self = Self::Empty;
+        }
+    }
+}
+
 struct Session {
     pid: Word,
     local: Word,
@@ -25,6 +85,7 @@ struct Session {
     bytes: Word,
     writeback: writeback::Channel,
     view: Option<(Word, Word)>,
+    prefetch: Prefetch,
 }
 
 impl Session {
@@ -129,6 +190,7 @@ impl Session {
             bytes,
             writeback: writeback::Channel::default(),
             view: None,
+            prefetch: Prefetch::Empty,
         })
     }
 }
@@ -166,6 +228,27 @@ impl Storage {
                 0,
             ),
         }
+    }
+
+    /// Runs before receiving another request. Never publish partial data
+    /// or replay a failed command here. A later demand can read normally.
+    pub fn complete_prefetch(&mut self, controllers: &mut [Controller], input: &mut Input) -> Word {
+        let (Some(session), Some(root)) = (&mut self.session, &self.root) else {
+            return 0;
+        };
+        let Prefetch::Submitted { lba, bytes } = session.prefetch else {
+            return 0;
+        };
+        session.prefetch = Prefetch::Empty;
+        let controller = &mut controllers[root.controller];
+        if root
+            .transfer(controller, input, lba, Data::ReadView(bytes))
+            .is_err()
+        {
+            return 0;
+        }
+        session.prefetch = Prefetch::Ready { lba, bytes };
+        bytes
     }
 
     fn handle(
@@ -236,7 +319,9 @@ impl Storage {
                 writeback::synchronize(root, controller, input)?;
                 return Ok((0, 0));
             }
-            BLOCK_DEVICE_REQUEST_READ | BLOCK_DEVICE_REQUEST_READ_VIEW => false,
+            BLOCK_DEVICE_REQUEST_READ
+            | BLOCK_DEVICE_REQUEST_READ_VIEW
+            | BLOCK_DEVICE_REQUEST_PREFETCH_VIEW => false,
             BLOCK_DEVICE_REQUEST_WRITE | BLOCK_DEVICE_REQUEST_SUBMIT_WRITE => true,
             _ => return Err(RequestError::InvalidArgument),
         };
@@ -247,11 +332,26 @@ impl Storage {
             request.arg1,
         )
         .ok_or(RequestError::InvalidArgument)?;
-        if request.code == BLOCK_DEVICE_REQUEST_READ_VIEW {
+        if write {
+            // Invalidate overlaps before submission, including writes
+            // that might subsequently fail with an uncertain outcome.
+            session.prefetch.invalidate_write(lba, bytes);
+        }
+        if matches!(
+            request.code,
+            BLOCK_DEVICE_REQUEST_READ_VIEW | BLOCK_DEVICE_REQUEST_PREFETCH_VIEW
+        ) {
             if request.arg2 | request.arg3 != 0
                 || session.view.is_none_or(|(_, available)| bytes > available)
             {
                 return Err(RequestError::InvalidArgument);
+            }
+            if request.code == BLOCK_DEVICE_REQUEST_PREFETCH_VIEW {
+                session.prefetch = Prefetch::Submitted { lba, bytes };
+                return Ok((0, 0));
+            }
+            if let Some(offset) = session.prefetch.consume(lba, bytes) {
+                return Ok((bytes, offset + 1));
             }
             root.transfer(controller, input, lba, Data::ReadView(bytes))?;
             return Ok((bytes, 0));

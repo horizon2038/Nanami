@@ -244,15 +244,15 @@ fn read_blocks_uncached(
             return Ok(());
         }
     }
-    read_device(runtime, block, count, offset, false)
+    read_device(runtime, block, count, offset, false).map(|_| ())
 }
 
 /// A validated cold payload can be consumed in place. Reads with multiple
 /// gaps need scratch to retain the earlier results until all have succeeded.
 fn read_payload(runtime: &Ext2Runtime, block: usize, count: usize) -> Result<Word, RequestError> {
     if runtime.read_view != 0 && count * runtime.block_size >= 64 * 1024 {
-        read_device(runtime, block, count, 0, true)?;
-        Ok(runtime.read_view)
+        let offset = read_device(runtime, block, count, 0, true)?;
+        runtime.read_view.checked_add(offset).ok_or(RequestError::Protocol)
     } else {
         read_blocks_uncached(runtime, block, count, 0)?;
         Ok(runtime.block_shm)
@@ -261,9 +261,9 @@ fn read_payload(runtime: &Ext2Runtime, block: usize, count: usize) -> Result<Wor
 
 fn read_device(
     runtime: &Ext2Runtime, block: usize, count: usize, offset: usize, view: bool,
-) -> Result<(), RequestError> {
+) -> Result<usize, RequestError> {
     let mut attempt = 0;
-    let read = loop {
+    let (read, start) = loop {
         if option_env!("NANAMI_BOOT_IO_TRACE") == Some("1") {
             nanami_runtime::println!(
                 "[vfs.trace] block-read begin block={} count={} attempt={}",
@@ -279,12 +279,13 @@ fn read_device(
             nanami_client::block::block_device_read_view(runtime.block_port, first, sectors)
         } else {
             nanami_client::block::block_device_read(runtime.block_port, first, sectors, offset)
+                .map(|bytes| (bytes, 0))
         };
         nanami_runtime::diagnostics::rpc(
             nanami_runtime::diagnostics::RpcStage::VfsUsb,
             before,
             nanami_runtime::diagnostics::stamp(),
-            result.as_ref().copied().unwrap_or(0),
+            result.as_ref().map_or(0, |&(bytes, _)| bytes),
             result.is_err(),
         );
         if option_env!("NANAMI_BOOT_IO_TRACE") == Some("1") {
@@ -317,8 +318,10 @@ fn read_device(
             Err(error) => return Err(error),
         }
     };
-    if read == count * runtime.block_size {
-        Ok(())
+    if read == count * runtime.block_size
+        && start.checked_add(read).is_some_and(|end| end <= runtime.block_shm_size)
+    {
+        Ok(start)
     } else {
         Err(RequestError::Protocol)
     }

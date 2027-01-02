@@ -133,6 +133,37 @@ fn data_run(
     Ok((first, count))
 }
 
+/// Group consecutive double-indirect leaves only when the parent is
+/// resident. No speculative walk, and no reading across a hole, EOF, an
+/// unrelated block or a cached (possibly dirty) table.
+pub(super) fn plan_leaf_batch(
+    runtime: &mut Ext2Runtime, inode: &Ext2Inode, logical: usize, file_blocks: usize,
+) -> Option<(usize, usize)> {
+    let entries = indirect_entries_per_block(runtime);
+    let start = EXT2_MAX_DIRECT_BLOCKS + entries;
+    let index = logical.checked_sub(start)? / entries;
+    // Keep these short reads out of the bulk data ring. At 4 KiB this
+    // represents the mapping for up to 32 MiB of a sequential file.
+    let limit = 8.min(entries.checked_sub(index)?)
+        .min(file_blocks.checked_sub(start)?.div_ceil(entries).checked_sub(index)?);
+    let parent = inode.block[EXT2_DOUBLE_INDIRECT_INDEX] as usize;
+    if parent == 0 || limit < 2 { return None; }
+    validate_run(runtime, parent, 1).ok()?;
+    let bytes = runtime.block_cache.load_slice(parent, index * 4, limit * 4)?;
+    let first = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+    if first == 0 { return None; }
+    let mut count = 1;
+    for word in bytes[4..].chunks_exact(4) {
+        let next = u32::from_le_bytes(word.try_into().unwrap()) as usize;
+        if next != first + count { break; }
+        count += 1;
+    }
+    let count = runtime.block_cache.cold_prefix(first, count);
+    if count < 2 { return None; }
+    validate_run(runtime, first, count).ok()?;
+    Some((first, count))
+}
+
 /// Plan within a direct run or a single indirect leaf using resident metadata.
 pub(super) fn plan_read_data_run(
     runtime: &mut Ext2Runtime, inode: &Ext2Inode, logical: usize, maximum: usize,

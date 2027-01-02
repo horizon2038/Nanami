@@ -72,16 +72,32 @@ pub fn block_device_open_read_view(
     Ok((address, size))
 }
 
+/// Relinquish the current result and suggest the next extent. Consumption
+/// always goes through a later, synchronous block_device_read_view call.
+pub fn block_device_prefetch_view(
+    service_port: CapabilityDescriptor, block_index: Word, block_count: Word,
+) -> Result<(), RequestError> {
+    let (status, _, _) = call_port(
+        service_port, BLOCK_DEVICE_REQUEST_PREFETCH_VIEW, block_index, block_count, 0, 0, 3,
+    )?;
+    if status != OS_RESPONSE_OK {
+        return Err(RequestError::Status(status));
+    }
+    Ok(())
+}
+
+/// Returns the byte count and offset within the negotiated result window.
+/// Check both against the mapping before dereferencing the result.
 pub fn block_device_read_view(
     service_port: CapabilityDescriptor, block_index: Word, block_count: Word,
-) -> Result<Word, RequestError> {
-    let (status, bytes, _) = call_port(
+) -> Result<(Word, Word), RequestError> {
+    let (status, bytes, location) = call_port(
         service_port, BLOCK_DEVICE_REQUEST_READ_VIEW, block_index, block_count, 0, 0, 3,
     )?;
     if status != OS_RESPONSE_OK {
         return Err(RequestError::Status(status));
     }
-    Ok(bytes)
+    Ok((bytes, location.saturating_sub(1)))
 }
 
 pub fn block_device_read(

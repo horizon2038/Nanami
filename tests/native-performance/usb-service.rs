@@ -80,6 +80,7 @@ pub mod usb {
 pub mod block {
     pub const BLOCK_DEVICE_REQUEST_READ: usize = 2;
     pub const BLOCK_DEVICE_REQUEST_READ_VIEW: usize = 7;
+    pub const BLOCK_DEVICE_REQUEST_PREFETCH_VIEW: usize = 8;
     pub const BLOCK_DEVICE_REQUEST_WRITE: usize = 3;
     pub const BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH: usize = 4;
     pub const BLOCK_DEVICE_REQUEST_SUBMIT_WRITE: usize = 5;
@@ -224,6 +225,9 @@ pub mod storage {
     use super::*;
     pub struct Storage;
     impl Storage {
+        pub fn complete_prefetch(&mut self, c: &mut [xhci::Controller], i: &mut input::Input) -> Word {
+            self.complete_writeback(c, i)
+        }
         pub fn complete_writeback(&mut self, _: &mut [xhci::Controller], _: &mut input::Input) -> Word {
             STATE.with_borrow_mut(|s| {
                 assert!(
@@ -459,8 +463,9 @@ fn diagnostic_samples_are_timer_driven_and_never_delay_a_reply() {
 }
 
 #[test]
-fn periodic_writeback_runs_after_its_reply_and_before_the_next_receive() {
+fn submitted_io_runs_after_its_reply_and_before_the_next_receive() {
     for code in [
+        block::BLOCK_DEVICE_REQUEST_PREFETCH_VIEW,
         block::BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH,
         block::BLOCK_DEVICE_REQUEST_SUBMIT_WRITE,
     ] {

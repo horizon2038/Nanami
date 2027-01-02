@@ -395,6 +395,46 @@ pub(super) fn handle(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
     }
 }
 
+// Called only after Alpha confirms that no task can still use this owner.
+// Reverse order keeps every unchecked entry in place across swap_remove.
+pub(super) fn release_owner(runtime: &mut Ext2Runtime, owner: Word) -> Result<(), RequestError> {
+    for index in (0..runtime.mapped_pages.leases.len()).rev() {
+        if runtime.mapped_pages.leases[index].owner == owner {
+            release_lease(runtime, index)?;
+        }
+    }
+    Ok(())
+}
+
+fn release_lease(runtime: &mut Ext2Runtime, index: usize) -> Result<(), RequestError> {
+    let lease = &runtime.mapped_pages.leases[index];
+    let (inode, offset) = (lease.inode, lease.offset as usize);
+    let page = runtime
+        .mapped_pages
+        .find_page(inode, offset)
+        .ok_or(RequestError::Protocol)?;
+    let count = runtime.mapped_pages.pages[page].lease_count;
+    if count == 0 { return Err(RequestError::Protocol); }
+    if count == 1 {
+        let scratch = runtime.mapped_pages.scratch.iter()
+            .position(|&key| key == (inode, offset));
+        if scratch.is_some() {
+            // Keep the lease, page and inode pin on either failure.
+            submit_page(runtime, page)?;
+        }
+        nanami_runtime::request_mapping_release(
+            runtime.mapped_pages.pages[page].address,
+            PAGE_BYTES,
+        )?;
+        if let Some(index) = scratch { runtime.mapped_pages.scratch.swap_remove(index); }
+        runtime.mapped_pages.remove_page(page);
+    } else {
+        runtime.mapped_pages.pages[page].lease_count -= 1;
+    }
+    runtime.mapped_pages.remove_lease(index);
+    Ok(())
+}
+
 fn operate(request: ServiceRequest, runtime: &mut Ext2Runtime) -> Result<Word, RequestError> {
     let file = runtime
         .handles
@@ -417,29 +457,7 @@ fn operate(request: ServiceRequest, runtime: &mut Ext2Runtime) -> Result<Word, R
             .mapped_pages
             .find_lease(request.identifier, request.arg0, file.inode, offset)
             .ok_or(RequestError::InvalidArgument)?;
-        let page = runtime
-            .mapped_pages
-            .find_page(file.inode, offset)
-            .ok_or(RequestError::Protocol)?;
-        let count = runtime.mapped_pages.pages[page].lease_count;
-        if count == 0 { return Err(RequestError::Protocol); }
-        if count == 1 {
-            let scratch = runtime.mapped_pages.scratch.iter()
-                .position(|&key| key == (file.inode, offset));
-            if scratch.is_some() {
-                // Keep the lease, page and inode pin on either failure.
-                submit_page(runtime, page)?;
-            }
-            nanami_runtime::request_mapping_release(
-                runtime.mapped_pages.pages[page].address,
-                PAGE_BYTES,
-            )?;
-            if let Some(index) = scratch { runtime.mapped_pages.scratch.swap_remove(index); }
-            runtime.mapped_pages.remove_page(page);
-        } else {
-            runtime.mapped_pages.pages[page].lease_count -= 1;
-        }
-        runtime.mapped_pages.remove_lease(index);
+        release_lease(runtime, index)?;
         return Ok(0);
     }
     let inode = read_inode(runtime, file.inode)?;

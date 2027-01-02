@@ -16,6 +16,18 @@ impl Endpoint {
     pub(super) const fn new() -> Self {
         Self { peer: 0, control: 0, last: 0 }
     }
+
+    pub(super) fn retire(&mut self, owner: Word) {
+        // Cached reads complete synchronously in this dispatcher.
+        if self.peer != owner { return; }
+        let control = self.control;
+        *self = Self::new();
+        if control != 0 {
+            if let Err(error) = nanami_runtime::request_mapping_release(control, 2 * PAGE) {
+                log_request_error("[ext2-server] release cached read: ", error);
+            }
+        }
+    }
 }
 
 pub(super) fn attach(runtime: &mut Ext2Runtime, request: ServiceRequest) -> (Word, Word, Word) {

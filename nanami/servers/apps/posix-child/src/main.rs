@@ -33,8 +33,12 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
     const PATH: &[u8] = b"/posix-inherit.txt";
     unsafe { core::ptr::copy_nonoverlapping(PATH.as_ptr(), shm as *mut u8, PATH.len()) };
     let fd = posix::posix_open(&context, 0, PATH.len(), posix::POSIX_O_WRITABLE)?;
+    // Every new child owns a direct window. Repeated posixtest runs
+    // must recycle both this window and the primary VFS session.
+    let (marker, _) = context.attach_direct_io(4096)?;
+    unsafe { (marker as *mut u8).write(1); }
     if posix::posix_flock(&context, fd, posix::POSIX_FLOCK_SHARED, true)?
-        || posix::posix_write(&context, fd, 0, 1)? != 1
+        || posix::posix_write_direct(&context, fd, 0, 1)? != 1
     {
         posix::posix_exit(5);
     }

@@ -127,6 +127,36 @@ impl Reads {
         }
     }
 
+    /// The file lane writes to a client-owned data window, independent of
+    /// the source lane. A terminal job will never write its destination again.
+    pub(super) fn file_idle(&self, owner: Word) -> bool {
+        let lane = Lane::File as usize;
+        self.peers[lane].0 != owner
+            || (self.active != Some(Lane::File)
+                && self.jobs[lane].as_ref().is_none_or(|job| job.result.is_some()))
+    }
+
+    /// Called only after confirmation of process exit. Forget old addresses
+    /// before releasing them so even an ambiguous release cannot be replayed.
+    pub(super) fn retire_file(&mut self, owner: Word) -> bool {
+        if !self.file_idle(owner) { return false; }
+        self.background.retire(owner);
+        self.cached.retire(owner);
+        let lane = Lane::File as usize;
+        if self.peers[lane].0 == owner {
+            self.jobs[lane] = None;
+            self.peers[lane] = (0, 0);
+            if let Some((local, _)) = self.file_completion.take() {
+                if let Err(error) = nanami_runtime::request_mapping_release(
+                    local, vfs::VFS_FILE_READ_COMPLETION_BYTES,
+                ) {
+                    log_request_error("[ext2-server] release file completion: ", error);
+                }
+            }
+        }
+        true
+    }
+
     pub(super) fn owns_channel(&self, token: Word) -> bool {
         self.jobs[Lane::Source as usize].as_ref().is_some_and(
             |job| matches!(job.authority, Authority::Source {channel, ..} if channel == token),
@@ -344,7 +374,10 @@ pub(super) fn file_request(
 
 fn attach_file(runtime: &mut Ext2Runtime, owner: Word, slot: Word) -> (Word, Word, Word) {
     let peer = runtime.async_read.peers[Lane::File as usize];
-    if peer != (0, 0) && peer != (owner, slot) {
+    if peer != (0, 0) && peer != (owner, slot)
+        && (peer.0 == owner || nanami_runtime::request_process_alive(peer.0) != Ok(false)
+            || !runtime.async_read.retire_file(peer.0))
+    {
         return response(OS_RESPONSE_ILLEGAL_OPERATION);
     }
     let reply = attach_peer(runtime, Lane::File, owner, slot);

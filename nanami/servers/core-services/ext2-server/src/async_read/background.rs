@@ -72,6 +72,15 @@ impl Writeback {
         }
     }
 
+    pub(super) fn retire(&mut self, owner: Word) {
+        if self.peer.is_some_and(|(pid, _)| pid == owner) {
+            // Only the notification and result belong to this client.
+            // Any pending writes and barriers must run to completion.
+            self.peer = None;
+            self.sync = None;
+        }
+    }
+
     pub(super) fn active(&self) -> bool {
         self.pending.is_some()
     }
@@ -93,11 +102,11 @@ pub(super) fn sync_request(
             return response(OS_RESPONSE_ILLEGAL_OPERATION);
         }
         if let Some(peer) = background.peer {
-            return response(if peer == (owner, request.arg0) {
-                OS_RESPONSE_OK
-            } else {
-                OS_RESPONSE_ILLEGAL_OPERATION
-            });
+            if peer == (owner, request.arg0) { return response(OS_RESPONSE_OK); }
+            if peer.0 == owner || nanami_runtime::request_process_alive(peer.0) != Ok(false) {
+                return response(OS_RESPONSE_ILLEGAL_OPERATION);
+            }
+            background.retire(peer.0);
         }
         if let Err(e) = nanami_runtime::request_notification_port_copy(
             owner, request.arg0, SLOT_SYNC_NOTIFY, vfs::VFS_FILE_SYNC_NOTIFICATION,

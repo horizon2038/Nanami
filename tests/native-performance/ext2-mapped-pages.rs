@@ -690,3 +690,33 @@ fn deferred_writer_accepts_growth_only_for_offsets_inside_the_original_file() {
     assert_eq!(r.data.len(), 16384);
     r.mapped_pages.assert_consistent();
 }
+
+#[test]
+fn a_dead_owner_releases_all_its_aliases_and_retries_dirty_pages_on_failure() {
+    let mut r = runtime();
+    let mut writer = request(0, 20, 4096, false);
+    writer.code = vfs::VFS_REQUEST_MAP_WRITE_PAGE;
+    writer.arg3 = r.data.len();
+    let (status, address, _) = mapped_pages::handle(writer, &mut r);
+    assert_eq!(status, OS_RESPONSE_OK);
+    unsafe { *(address as *mut u8) = 77; }
+    for owner in [21, 20, 21, 20, 20] {
+        assert_eq!(mapped_pages::handle(request(1, owner, 0, false), &mut r).0, OS_RESPONSE_OK);
+    }
+    r.fail_write = true;
+    assert!(mapped_pages::release_owner(&mut r, 20).is_err());
+    r.mapped_pages.assert_consistent();
+    assert!(r.mapped_pages.has_writers());
+    r.fail_write = false;
+    mapped_pages::release_owner(&mut r, 20).unwrap();
+    mapped_pages::release_owner(&mut r, 20).unwrap();
+    r.mapped_pages.assert_consistent();
+    assert!(!r.mapped_pages.has_writers());
+    assert_eq!(r.data[4096], 77);
+    assert_ne!(mapped_pages::handle(request(1, 20, 0, true), &mut r).0, OS_RESPONSE_OK);
+    for _ in 0..2 {
+        assert!(r.mapped_pages.pins(7));
+        assert_eq!(mapped_pages::handle(request(1, 21, 0, true), &mut r).0, OS_RESPONSE_OK);
+    }
+    assert!(!r.mapped_pages.pins(7));
+}

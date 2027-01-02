@@ -84,6 +84,8 @@ pub mod vfs {
 
 #[derive(Default)]
 struct Device {
+    releases: Vec<(Word, Word)>,
+    alive: Option<Result<bool, RequestError>>,
     window: Word,
     completion: Word,
     cache: Word,
@@ -351,16 +353,22 @@ fn request_notification_port_copy(_: Word, _: Word, _: Word, _: Word) -> Result<
 }
 
 fn request_shared_memory(pid: Word, bytes: Word) -> Result<(Word, Word), RequestError> {
-    if pid == CONTROLLER {
-        assert_eq!(bytes, 8192);
+    if bytes == 8192 {
+        assert_eq!(pid, CONTROLLER);
         return DEVICE.with_borrow(|device| Ok((device.cache, device.cache)));
     }
-    assert_eq!((pid, bytes), (POSIX, vfs::VFS_FILE_READ_COMPLETION_BYTES));
+    assert!(matches!(pid, POSIX | CONTROLLER));
+    assert_eq!(bytes, vfs::VFS_FILE_READ_COMPLETION_BYTES);
     DEVICE.with_borrow(|device| Ok((device.completion, device.completion)))
 }
 
 fn request_process_alive(_: Word) -> Result<bool, RequestError> {
-    Ok(true)
+    DEVICE.with_borrow(|device| device.alive.unwrap_or(Ok(true)))
+}
+
+fn request_mapping_release(local: Word, bytes: Word) -> Result<(), RequestError> {
+    DEVICE.with_borrow_mut(|device| device.releases.push((local, bytes)));
+    Ok(())
 }
 
 fn log_request_error(_: &str, _: RequestError) {}
@@ -481,10 +489,14 @@ impl Fixture {
     }
 
     fn file(&mut self, code: Word, first: Word, offset: Word, bytes: Word) -> (Word, Word, Word) {
+        self.file_as(POSIX, code, first, offset, bytes)
+    }
+
+    fn file_as(&mut self, identifier: Word, code: Word, first: Word, offset: Word, bytes: Word) -> (Word, Word, Word) {
         async_read::file_request(
             &mut self.runtime,
             ServiceRequest {
-                identifier: POSIX,
+                identifier,
                 code,
                 arg0: first,
                 arg1: offset,
@@ -1161,6 +1173,14 @@ fn cache_grant_is_checked_on_each_ticket_without_disturbing_background_dma() {
             assert_eq!(device.notifications, ticket);
         });
     }
+    // Cached access has a distinct peer. Never process the old header
+    // after its owner is gone, even if a notification was already queued.
+    assert!(runtime.async_read.retire_file(CONTROLLER));
+    assert!(runtime.async_read.retire_file(CONTROLLER));
+    pages.header.submitted.store(7, Release);
+    async_read::cached::process(runtime);
+    assert_eq!(pages.header.result.ticket.load(Acquire), 6);
+    DEVICE.with_borrow(|d| assert_eq!(d.releases, [(address, 8192)]));
 }
 
 fn mixed_periodic_fixture() -> Fixture {
@@ -1985,4 +2005,81 @@ fn a_periodic_tick_during_an_early_transfer_still_fences_data_then_metadata() {
         assert_eq!(d.periodic_writes, [(12, 12), (13, 13), (14, 14), (15, 15), (7, 7)]);
         assert_eq!(d.barriers, 2);
     });
+}
+
+#[test]
+fn file_window_reclamation_waits_for_the_last_store_and_discards_the_old_completion() {
+    let mut f = Fixture::new();
+    assert_eq!(f.file(vfs::VFS_REQUEST_FILE_READ_SUBMIT, 0, 0, BLOCK), (OS_RESPONSE_OK, 1, 0));
+    assert!(f.runtime.async_read.file_idle(CONTROLLER));
+    assert!(!f.runtime.async_read.file_idle(POSIX));
+    assert!(!f.runtime.async_read.retire_file(POSIX));
+    DEVICE.with_borrow_mut(|device| {
+        assert!(device.releases.is_empty());
+        device.ready = true;
+    });
+    async_read::completed(&mut f.runtime);
+    assert_eq!(&f.file_output[..BLOCK], &[0x5a; BLOCK]);
+    assert!(f.runtime.async_read.file_idle(POSIX));
+    assert!(f.runtime.async_read.retire_file(POSIX));
+    assert!(f.runtime.async_read.retire_file(POSIX));
+    DEVICE.with_borrow(|device| assert_eq!(device.releases,
+        [(device.completion, vfs::VFS_FILE_READ_COMPLETION_BYTES)]));
+    assert_ne!(f.file(vfs::VFS_REQUEST_FILE_READ_COLLECT, 1, 0, 0).0, OS_RESPONSE_OK);
+    assert_eq!(f.file(vfs::VFS_REQUEST_FILE_READ_NOTIFY, 26, 0, 0).0, OS_RESPONSE_OK);
+    assert_eq!(f.file(vfs::VFS_REQUEST_FILE_READ_SUBMIT, 0, BLOCK, BLOCK).0, OS_RESPONSE_OK);
+}
+
+#[test]
+fn replacing_a_read_peer_requires_confirmed_exit_and_a_finished_dma() {
+    use vfs::*;
+    let mut f = Fixture::new();
+    let attach = |f: &mut Fixture| f.file_as(CONTROLLER, VFS_REQUEST_FILE_READ_NOTIFY, 29, 0, 0);
+    for probe in [Ok(true), Err(RequestError::Protocol)] {
+        DEVICE.with_borrow_mut(|d| d.alive = Some(probe));
+        assert_eq!(attach(&mut f).0, OS_RESPONSE_ILLEGAL_OPERATION);
+    }
+    let old = &f.completion.0 as *const FileReadCompletion as Word;
+    let next = Box::new(CompletionPage(FileReadCompletion {
+        ticket: 0.into(), status: 0.into(), bytes: 0.into(),
+    }));
+    let address = &next.0 as *const FileReadCompletion as Word;
+    assert_eq!(f.file(VFS_REQUEST_FILE_READ_SUBMIT, 0, 0, BLOCK), (OS_RESPONSE_OK, 1, 0));
+    DEVICE.with_borrow_mut(|d| {
+        d.alive = Some(Ok(false));
+        d.completion = address;
+    });
+    assert_eq!(attach(&mut f).0, OS_RESPONSE_ILLEGAL_OPERATION);
+    DEVICE.with_borrow_mut(|d| {
+        assert!(d.releases.is_empty());
+        d.ready = true;
+    });
+    async_read::completed(&mut f.runtime);
+    assert_eq!(attach(&mut f), (OS_RESPONSE_OK, address, VFS_FILE_READ_COMPLETION_BYTES));
+    assert_eq!(attach(&mut f), (OS_RESPONSE_OK, address, VFS_FILE_READ_COMPLETION_BYTES));
+    assert_ne!(f.file_as(CONTROLLER, VFS_REQUEST_FILE_READ_COLLECT, 1, 0, 0).0, OS_RESPONSE_OK);
+    assert_eq!(next.0.ticket.load(std::sync::atomic::Ordering::Acquire), 0);
+    DEVICE.with_borrow(|d| assert_eq!(d.releases, [(old, VFS_FILE_READ_COMPLETION_BYTES)]));
+}
+
+#[test]
+fn replacing_a_sync_peer_discards_its_ticket_but_completes_both_fences() {
+    use vfs::*;
+    let mut f = mixed_periodic_fixture();
+    assert_eq!(f.file(VFS_REQUEST_FILE_SYNC_NOTIFY, 21, 0, 0).0, OS_RESPONSE_OK);
+    let ticket = f.file(VFS_REQUEST_FILE_SYNC_SUBMIT, 0, 0, 0).1;
+    assert_ne!(ticket, 0);
+    for probe in [Ok(true), Err(RequestError::Protocol)] {
+        DEVICE.with_borrow_mut(|d| d.alive = Some(probe));
+        assert_eq!(f.file_as(CONTROLLER, VFS_REQUEST_FILE_SYNC_NOTIFY, 22, 0, 0).0,
+            OS_RESPONSE_ILLEGAL_OPERATION);
+    }
+    DEVICE.with_borrow_mut(|d| d.alive = Some(Ok(false)));
+    assert_eq!(f.file_as(CONTROLLER, VFS_REQUEST_FILE_SYNC_NOTIFY, 22, 0, 0).0, OS_RESPONSE_OK);
+    async_read::settle_background(&mut f.runtime).unwrap();
+    assert_eq!(f.file(VFS_REQUEST_FILE_SYNC_COLLECT, ticket, 0, 0).0, OS_RESPONSE_PERMISSION_DENIED);
+    assert_eq!(f.file_as(CONTROLLER, VFS_REQUEST_FILE_SYNC_COLLECT, ticket, 0, 0).0,
+        OS_RESPONSE_INVALID_ARGUMENT);
+    assert_eq!(f.runtime.block_cache.dirty_blocks(), 0);
+    DEVICE.with_borrow(|d| assert_eq!((d.barriers, d.notifications), (2, 0)));
 }

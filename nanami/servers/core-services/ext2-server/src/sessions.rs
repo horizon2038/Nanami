@@ -1,5 +1,5 @@
-//! Primary VFS windows are synchronous. Delegated and asynchronous windows
-//! have separate lifetimes and never participate in slot recycling here.
+//! Select a primary VFS window. The caller also treats any client with a
+//! pending transfer as live until the final store to its data window.
 use super::*;
 
 pub(super) fn select(

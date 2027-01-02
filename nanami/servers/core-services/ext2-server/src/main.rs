@@ -614,6 +614,35 @@ fn handle_request(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, 
     }
 }
 
+/// The client is known to have exited. Keep its session until all
+/// operations that may fail and need its identity have succeeded.
+fn retire_session(runtime: &mut Ext2Runtime, index: usize) -> Result<(), Word> {
+    let owner = runtime.sessions[index].pid;
+    // Dirty leases may need the final open inode to write back.
+    mapped_pages::release_owner(runtime, owner).map_err(map_request_error_to_status)?;
+    if !runtime.async_read.retire_file(owner) {
+        return Err(nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION);
+    }
+    runtime.flocks.detach(index);
+    for handle in 0..runtime.handles.len() {
+        if runtime.handles[handle].active && runtime.handles[handle].owner_pid == owner {
+            let (status, _, _) = file_io::close(runtime, owner, handle);
+            if status != nanami_runtime::OS_RESPONSE_OK { return Err(status); }
+        }
+    }
+    // A local POSIX context owns both ends of this data window. A
+    // delegation to another live PID has a separate lifetime.
+    if let Some(slot) = find_delegated_session(runtime, owner, owner) {
+        let data = core::mem::replace(
+            &mut runtime.delegated_sessions[slot], DelegatedSession::EMPTY,
+        );
+        if let Err(error) = nanami_runtime::request_mapping_release(data.shm_local, data.shm_size) {
+            log_request_error("[ext2-server] release direct data window: ", error);
+        }
+    }
+    Ok(())
+}
+
 fn handle_control(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, Word, Word) {
     match request.arg0 {
         nanami_client::vfs::VFS_CONTROL_FEATURES =>
@@ -627,24 +656,26 @@ fn handle_control(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, 
                 request.arg1
             };
             let Some(index) = sessions::select(
-                &runtime.sessions, request.identifier, nanami_runtime::request_process_alive,
+                &runtime.sessions, request.identifier, |owner| {
+                    // A pending transfer holds the direct window even if the
+                    // client has exited. Try another slot until completion.
+                    if !runtime.async_read.file_idle(owner) { return Ok(true); }
+                    nanami_runtime::request_process_alive(owner)
+                },
             ) else {
                 return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
             };
             let previous = runtime.sessions[index];
+            if previous.active && previous.pid != request.identifier {
+                if let Err(status) = retire_session(runtime, index) {
+                    return (status, 0, 0);
+                }
+            }
             let (local, peer) = match nanami_runtime::request_shared_memory(request.identifier, size) {
                 Ok(mapping) => mapping,
                 Err(e) => return (map_request_error_to_status(e), 0, 0),
             };
             if previous.active {
-                if previous.pid != request.identifier {
-                    runtime.flocks.detach(index);
-                    for handle in 0..runtime.handles.len() {
-                        if runtime.handles[handle].active && runtime.handles[handle].owner_pid == previous.pid {
-                            let _ = file_io::close(runtime, previous.pid, handle);
-                        }
-                    }
-                }
                 let _ = nanami_runtime::request_mapping_release(previous.shm_local, previous.shm_size);
             }
             runtime.sessions[index] = ClientSession {

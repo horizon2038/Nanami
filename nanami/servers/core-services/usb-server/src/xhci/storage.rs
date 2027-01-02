@@ -81,9 +81,9 @@ impl Controller {
                 })
     }
 
-    /// Grow only the selected root's private staging area. In particular,
-    /// on a controller timeout no DMA can race a filesystem reusing its
-    /// shared window. Older controllers and USB2 keep the single-TRB buffer.
+    /// Ordinary I/O uses private staging. A timeout cannot leave DMA
+    /// accessing reusable filesystem scratch. Grow only the selected root.
+    /// Older controllers and USB2 keep the single-TRB buffer.
     pub fn prepare_root_io(&mut self, disk: Disk, sectors: u64) -> usize {
         if !self.xhci_1 {
             return mass_storage::DATA_BYTES;
@@ -108,14 +108,14 @@ impl Controller {
         storage.data.bytes
     }
 
-    /// Map only the dedicated receive pages. Neither command/status TRBs
-    /// nor the private buffers used for sense, probing and writes can alias
-    /// this window. After publication a timeout never recycles the mapping.
-    pub fn open_read_view(
+    /// Each direction owns distinct pages, separate from command/status,
+    /// sense, probing and ordinary I/O. A timeout never recycles a mapping.
+    pub fn open_view(
         &mut self,
         disk: Disk,
         pid: Word,
         bytes: Word,
+        view: mass_storage::View,
     ) -> Result<Word, RequestError> {
         let storage = self
             .slots
@@ -124,10 +124,14 @@ impl Controller {
             .filter(|device| device.generation == disk.generation)
             .and_then(|device| device.storage.as_mut())
             .ok_or(RequestError::Transport)?;
+        let target = match view {
+            mass_storage::View::Read => &mut storage.read_view,
+            mass_storage::View::Writeback => &mut storage.write_view,
+        };
         if bytes <= mass_storage::DATA_BYTES
             || bytes > storage.data.bytes
             || bytes & 4095 != 0
-            || storage.read_view.is_some()
+            || target.is_some()
         {
             return Err(RequestError::InvalidArgument);
         }
@@ -137,7 +141,7 @@ impl Controller {
                 // It was never submitted to the controller.
                 let _ = nanami_runtime::request_mapping_release(dma.virtual_address, bytes);
             })?;
-        storage.read_view = Some(dma);
+        *target = Some(dma);
         Ok(peer)
     }
 
@@ -174,6 +178,16 @@ impl Controller {
         let mut storage = device.storage.take().unwrap();
         let dma = match &data {
             Data::ReadView(_) => storage.read_view,
+            Data::WriteView { offset, bytes } => storage.write_view.and_then(|dma| {
+                if *bytes == 0 || offset.checked_add(*bytes)? > dma.bytes {
+                    return None;
+                }
+                Some(Dma {
+                    physical: dma.physical_at(*offset),
+                    virtual_address: dma.virtual_at(*offset),
+                    bytes: *bytes,
+                })
+            }),
             _ => Some(storage.data),
         };
         let result = if let Some(dma) = dma.filter(|dma| data.len() <= dma.bytes) {
@@ -223,7 +237,7 @@ impl Controller {
         dma: Dma,
         input: &mut Input,
     ) -> Result<(bool, usize), RequestError> {
-        let receive = !matches!(data, Data::Send(_));
+        let receive = !data.outgoing();
         storage.tag = storage.tag.wrapping_add(1);
         let cbw = mass_storage::cbw(storage.tag, disk.lun, cdb, data.len(), receive)
             .map_err(|_| RequestError::InvalidArgument)?;

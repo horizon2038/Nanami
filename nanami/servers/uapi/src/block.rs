@@ -49,8 +49,9 @@ pub const BLOCK_DEVICE_CONTROL_ASYNC_WRITEBACK: Word = 5;
 pub const BLOCK_DEVICE_CONTROL_OPEN_ASYNC_FLUSH: Word = 6;
 /// After OPEN_ASYNC_FLUSH, optionally map a separate writeback window.
 /// SUBMIT_WRITE's arg2 is its byte offset. A single command fits the normal
-/// transfer limit. Keep each submitted range unchanged until collection.
-/// Writes and barriers share a single outstanding ticket and notification.
+/// transfer limit. The driver may DMA from the submitted range. Keep it
+/// unchanged until successful collection. If completion is uncertain,
+/// abandon the window. Writes and barriers share one ticket and notification.
 pub const BLOCK_DEVICE_CONTROL_OPEN_PERIODIC_WRITES: Word = 7;
 /// Optional, provider-owned DMA result window for the existing session.
 /// Arg 1 requests a capacity. The client must never write, free or reuse

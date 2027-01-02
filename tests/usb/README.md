@@ -910,8 +910,14 @@ A first read, a positioned read or a missing pointer table cannot initiate
 this extra data transfer.
 
 Long sequential writes can submit one full data window while the next
-window is being filled. The driver holds an independent snapshot until
-completion. A later overwrite requires a new transfer. Data remains dirty
+window is being filled. When `direct writeback bytes=4194304` appears, xHCI
+sends the submitted byte range from the filesystem's staged snapshot.
+The snapshot uses its own DMA allocation, separate from the read view,
+ordinary I/O and USB command buffers. If that allocation or mapping fails,
+the driver copies each staged write into private DMA memory as before.
+
+The filesystem holds the snapshot unchanged until collection and abandons
+it on error. A later overwrite requires a new transfer. Data remains dirty
 until the data barrier completes, before publishing allocation metadata.
 
 Use `--usb-irq` to restrict QEMU's advertised message interrupts in the

@@ -11,11 +11,7 @@ const DEFAULT_WINDOW_BYTES: usize = 2 * 1024 * 1024;
 #[derive(Clone, Copy)]
 enum Command {
     Flush,
-    Write {
-        lba: u64,
-        address: Word,
-        bytes: Word,
-    },
+    Write { lba: u64, offset: Word, bytes: Word },
 }
 
 #[derive(Default)]
@@ -27,10 +23,53 @@ enum State {
     Disabled,
 }
 
+#[derive(Clone, Copy)]
+struct Window {
+    peer: Word,
+    bytes: Word,
+    // Some for an ordinary shared mapping, None for the dedicated DMA
+    // window. Neither kind can be replaced while a ticket is outstanding.
+    local: Option<Word>,
+}
+
+impl Window {
+    fn open(
+        controller: &mut Controller,
+        disk: Disk,
+        pid: Word,
+        bytes: Word,
+    ) -> Result<Self, RequestError> {
+        // The filesystem keeps the snapshot stable until collection.
+        // Preserve the copy path on small disks and under DMA pressure.
+        if bytes >= DEFAULT_WINDOW_BYTES {
+            if let Ok(peer) = controller.open_view(disk, pid, bytes, mass_storage::View::Writeback)
+            {
+                nanami_runtime::println!("[usb-server] direct writeback bytes={}", bytes);
+                return Ok(Self {
+                    local: None,
+                    peer,
+                    bytes,
+                });
+            }
+        }
+        let shared = |bytes| {
+            nanami_runtime::request_shared_memory(pid, bytes).map(|(local, peer)| Self {
+                local: Some(local),
+                peer,
+                bytes,
+            })
+        };
+        match shared(bytes.max(DEFAULT_WINDOW_BYTES)) {
+            Err(_) if bytes > DEFAULT_WINDOW_BYTES => shared(DEFAULT_WINDOW_BYTES),
+            result => result,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Channel {
     slot: Option<Word>,
-    window: Option<(Word, Word, Word)>,
+    window: Option<Window>,
     ticket: Word,
     state: State,
 }
@@ -67,6 +106,8 @@ impl Channel {
         &mut self,
         request: ServiceRequest,
         transfer_bytes: Word,
+        controller: &mut Controller,
+        disk: Disk,
     ) -> Result<(Word, Word), RequestError> {
         if self.slot.is_none()
             || !matches!(self.state, State::Idle)
@@ -74,25 +115,15 @@ impl Channel {
         {
             return Err(RequestError::InvalidArgument);
         }
-        let (_, peer, bytes) = match self.window {
+        let window = match self.window {
             Some(window) => window,
             None => {
-                // Keep one full command in the staging area when possible.
-                // The client already splits runs to the smaller of both windows.
-                let allocate = |n| {
-                    nanami_runtime::request_shared_memory(request.identifier, n)
-                        .map(|(local, peer)| (local, peer, n))
-                };
-                let window = if transfer_bytes > DEFAULT_WINDOW_BYTES {
-                    allocate(transfer_bytes).or_else(|_| allocate(DEFAULT_WINDOW_BYTES))?
-                } else {
-                    allocate(DEFAULT_WINDOW_BYTES)?
-                };
+                let window = Window::open(controller, disk, request.identifier, transfer_bytes)?;
                 self.window = Some(window);
                 window
             }
         };
-        Ok((peer, bytes))
+        Ok((window.peer, window.bytes))
     }
 
     pub(super) fn submit_flush(
@@ -115,15 +146,14 @@ impl Channel {
         bytes: Word,
         offset: Word,
     ) -> Result<(Word, Word), RequestError> {
-        let (local, _, capacity) = self.window.ok_or(RequestError::InvalidArgument)?;
-        if offset.checked_add(bytes).is_none_or(|end| end > capacity) {
+        let window = self.window.ok_or(RequestError::InvalidArgument)?;
+        if offset
+            .checked_add(bytes)
+            .is_none_or(|end| end > window.bytes)
+        {
             return Err(RequestError::InvalidArgument);
         }
-        self.submit(State::Submitted(Command::Write {
-            lba,
-            address: local + offset,
-            bytes,
-        }))
+        self.submit(State::Submitted(Command::Write { lba, offset, bytes }))
     }
 
     fn submit(&mut self, state: State) -> Result<(Word, Word), RequestError> {
@@ -180,16 +210,17 @@ impl Storage {
                 let controller = &mut controllers[root.controller];
                 match command {
                     Command::Flush => synchronize(root, controller, input).map(|()| 0),
-                    Command::Write {
-                        lba,
-                        address,
-                        bytes,
-                    } => {
-                        // The offset and length were checked at submission. The
-                        // owner holds the mapping stable through collection.
-                        let data =
-                            unsafe { core::slice::from_raw_parts(address as *const u8, bytes) };
-                        root.transfer(controller, input, lba, Data::Send(data))
+                    Command::Write { lba, offset, bytes } => {
+                        // Only accept a range of the snapshot checked at
+                        // submission. Never accept an address from the client.
+                        let window = session.writeback.window.ok_or(RequestError::Protocol)?;
+                        let data = match window.local {
+                            Some(local) => Data::Send(unsafe {
+                                core::slice::from_raw_parts((local + offset) as *const u8, bytes)
+                            }),
+                            None => Data::WriteView { offset, bytes },
+                        };
+                        root.transfer(controller, input, lba, data)
                     }
                 }
             });

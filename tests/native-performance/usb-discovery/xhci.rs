@@ -14,6 +14,9 @@ pub struct Controller {
     pub large: bool,
     pub view: Vec<u8>,
     pub fail_view: bool,
+    pub direct_writeback: bool,
+    pub write_view: Vec<u8>,
+    pub dma_writes: Vec<(usize, usize)>,
     pub short_read: bool,
     pub maximum_read: Option<usize>,
     pub read_probes: Vec<usize>,
@@ -75,13 +78,22 @@ impl Controller {
     pub fn disk_present(&self, disk: Disk) -> bool {
         !self.failed && self.disks.contains(&disk)
     }
-    pub fn open_read_view(
+    pub fn open_view(
         &mut self,
         _: Disk,
         pid: usize,
         bytes: usize,
+        view: super::mass_storage::View,
     ) -> Result<usize, RequestError> {
         assert_eq!(pid, 3);
+        if matches!(view, super::mass_storage::View::Writeback) {
+            if !self.direct_writeback {
+                return Err(RequestError::Unsupported);
+            }
+            assert!(self.large && self.write_view.is_empty());
+            self.write_view.resize(bytes, 0);
+            return Ok(0x5000_0000);
+        }
         assert!(self.view.is_empty());
         if self.fail_view {
             return Err(RequestError::Transport);
@@ -100,6 +112,14 @@ impl Controller {
         match data {
             Data::Receive(buf) => self.scsi(disk, cdb, buf, true, input),
             Data::Send(buf) => self.scsi(disk, cdb, &mut buf.to_vec(), false, input),
+            Data::WriteView { offset, bytes } => {
+                assert_eq!(cdb[0], 0x2a);
+                self.dma_writes.push((offset, bytes));
+                let mut buf = std::mem::take(&mut self.write_view);
+                let result = self.scsi(disk, cdb, &mut buf[offset..offset + bytes], false, input);
+                self.write_view = buf;
+                result
+            }
             Data::ReadView(bytes) => {
                 assert_eq!(cdb[0], 0x28);
                 let mut view = std::mem::take(&mut self.view);

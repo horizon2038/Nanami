@@ -14,20 +14,29 @@ pub fn root_windows(sectors: u64) -> impl Iterator<Item = usize> {
         .filter(move |&bytes| sectors >= (bytes / 512) as u64)
 }
 
-/// BOT keeps control responses and outgoing payloads in its private
-/// staging area. A view READ targets the independent receive buffer.
+/// The only mappings eligible for direct I/O live in the block server
+/// and its filesystem peer. Ordinary I/O still uses private staging.
+pub enum View {
+    Read,
+    Writeback,
+}
 pub enum Data<'a> {
     Receive(&'a mut [u8]),
     Send(&'a [u8]),
     ReadView(usize),
+    WriteView { offset: usize, bytes: usize },
 }
 
 impl Data<'_> {
+    pub fn outgoing(&self) -> bool {
+        matches!(self, Self::Send(_) | Self::WriteView { .. })
+    }
+
     pub fn len(&self) -> usize {
         match self {
             Self::Receive(data) => data.len(),
             Self::Send(data) => data.len(),
-            Self::ReadView(n) => *n,
+            Self::ReadView(n) | Self::WriteView { bytes: n, .. } => *n,
         }
     }
 }

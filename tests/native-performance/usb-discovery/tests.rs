@@ -980,6 +980,89 @@ fn write_at(offset: Word) -> ipc::ServiceRequest {
 }
 
 #[test]
+fn direct_writeback_sends_only_the_owned_snapshot_range_once() {
+    const CAP: usize = 4 << 20;
+    for (offset, bytes, fail_write) in [
+        (0, CAP, false),
+        (CAP - 4096, 4096, false),
+        (4096, 4096, true),
+    ] {
+        let (mut s, mut c) = mounted(Controller {
+            large: true,
+            direct_writeback: true,
+            fail_write,
+            ..Default::default()
+        });
+        assert_eq!(
+            s.request(register(21), &mut c, &mut Input).0,
+            OS_RESPONSE_OK
+        );
+        let foreign = ipc::ServiceRequest {
+            identifier: 4,
+            ..open_writes()
+        };
+        assert_ne!(s.request(foreign, &mut c, &mut Input).0, OS_RESPONSE_OK);
+        assert!(c[0].write_view.is_empty());
+        for _ in 0..2 {
+            assert_eq!(
+                s.request(open_writes(), &mut c, &mut Input),
+                (OS_RESPONSE_OK, 0x5000_0000, CAP)
+            );
+        }
+        assert_eq!(
+            s.request(open_view(CAP), &mut c, &mut Input).0,
+            OS_RESPONSE_OK
+        );
+        c[0].write_view[offset..offset + bytes].fill(0xab);
+        c[0].view.fill(0x41);
+        let write = ipc::ServiceRequest {
+            arg1: bytes / 1024,
+            ..write_at(offset)
+        };
+        for bad in [
+            ipc::ServiceRequest {
+                arg2: CAP - bytes + 1,
+                ..write
+            },
+            ipc::ServiceRequest {
+                arg2: usize::MAX,
+                ..write
+            },
+            ipc::ServiceRequest {
+                identifier: 4,
+                ..write
+            },
+        ] {
+            assert_ne!(s.request(bad, &mut c, &mut Input).0, OS_RESPONSE_OK);
+        }
+        let (ok, ticket, ready) = s.request(write, &mut c, &mut Input);
+        assert_eq!((ok, ready), (OS_RESPONSE_OK, 0));
+        assert_ne!(s.request(write, &mut c, &mut Input).0, OS_RESPONSE_OK);
+        assert_ne!(
+            s.request(open_writes(), &mut c, &mut Input).0,
+            OS_RESPONSE_OK
+        );
+        assert!(c[0].dma_writes.is_empty());
+        SHM.with_borrow_mut(|mem| mem.fill(0x55));
+        let sent = if fail_write { 0 } else { bytes };
+        assert_eq!(s.complete_writeback(&mut c, &mut Input), sent);
+        assert_eq!(s.complete_writeback(&mut c, &mut Input), 0);
+        let status = if fail_write {
+            OS_RESPONSE_FATAL
+        } else {
+            OS_RESPONSE_OK
+        };
+        assert_eq!(
+            s.request(collect(ticket), &mut c, &mut Input),
+            (status, sent, 0)
+        );
+        assert_eq!(c[0].dma_writes, [(offset, bytes)]);
+        assert!(c[0].view.iter().all(|&b| b == 0x41));
+        SHM.with_borrow(|mem| assert!(mem.iter().all(|&b| b == 0x55)));
+    }
+}
+
+#[test]
 fn large_writeback_maps_independently_and_uses_the_smaller_negotiated_size() {
     for capacity in [2 << 20, 4 << 20] {
         let (mut s, mut c) = mounted(Controller {

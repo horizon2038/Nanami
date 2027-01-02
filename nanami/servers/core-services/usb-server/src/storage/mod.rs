@@ -157,7 +157,7 @@ impl Session {
             Some(view) if view.1 == bytes => Ok(view),
             Some(_) => Err(RequestError::InvalidArgument),
             None => {
-                let peer = controller.open_read_view(disk, self.pid, bytes)?;
+                let peer = controller.open_view(disk, self.pid, bytes, mass_storage::View::Read)?;
                 self.view = Some((peer, bytes));
                 Ok((peer, bytes))
             }
@@ -281,7 +281,9 @@ impl Storage {
                     } else if request.arg0 == BLOCK_DEVICE_CONTROL_OPEN_ASYNC_FLUSH {
                         session.writeback.open(request)
                     } else {
-                        session.writeback.open_window(request, session.bytes)
+                        session
+                            .writeback
+                            .open_window(request, session.bytes, controller, root.disk)
                     }
                 }
                 BLOCK_DEVICE_CONTROL_ATTACH_SHARED_MEMORY => {
@@ -390,7 +392,7 @@ impl Root {
         lba: u64,
         data: Data<'_>,
     ) -> Result<Word, RequestError> {
-        let write = matches!(data, Data::Send(_));
+        let write = data.outgoing();
         let bytes = data.len();
         let (cdb, len) = mass_storage::read_write(lba, (bytes / 512) as u32, write)
             .map_err(|_| RequestError::InvalidArgument)?;

@@ -20,6 +20,7 @@ pub(super) struct Storage {
     pub scratch: Dma,
     pub data: Dma,
     pub read_view: Option<Dma>,
+    pub write_view: Option<Dma>,
     pub tag: u32,
     pub failed: bool,
 }
@@ -98,6 +99,7 @@ impl Controller {
                 bytes: data_bytes,
             },
             read_view: None,
+            write_view: None,
             tag: 0,
             failed: false,
         });

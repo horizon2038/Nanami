@@ -228,27 +228,37 @@ impl DisabledMsi {
 pub fn prepare_message_interrupts(
     port: Word, address: Address,
 ) -> Result<Option<DisabledMsi>, RequestError> {
+    prepare_message_routes(port, address).map(|(msi, _)| msi)
+}
+
+/// Quiesce both message mechanisms in one walk. The second value is the
+/// offset of a disabled, function-masked MSI-X capability, when present.
+/// The device owner must validate its table and pending bits against its BARs.
+pub fn prepare_message_routes(
+    port: Word, address: Address,
+) -> Result<(Option<DisabledMsi>, Option<Word>), RequestError> {
     scan_message_interrupts(port, address, true)
 }
 
 /// Probe an inactive, MSI-only function without changing configuration.
 /// Refuse an enabled route or an MSI-X capability owned by someone else.
 pub fn inactive_msi(port: Word, address: Address) -> Result<Option<DisabledMsi>, RequestError> {
-    scan_message_interrupts(port, address, false)
+    scan_message_interrupts(port, address, false).map(|(msi, _)| msi)
 }
 
 fn scan_message_interrupts(
     port: Word, address: Address, quiesce: bool,
-) -> Result<Option<DisabledMsi>, RequestError> {
+) -> Result<(Option<DisabledMsi>, Option<Word>), RequestError> {
     if read(port, address, 6, 2)? & (1 << 4) == 0 {
-        return Ok(None);
+        return Ok((None, None));
     }
     let mut msi = None;
+    let mut msix = None;
     let mut cap = read(port, address, 0x34, 1)? as Word & !3;
     let mut seen = [false; 64];
     for _ in 0..48 {
         if cap == 0 {
-            return Ok(msi);
+            return Ok((msi, msix));
         }
         if cap < 0x40 || seen[cap / 4] {
             return Err(RequestError::Protocol);
@@ -270,7 +280,12 @@ fn scan_message_interrupts(
             write(port, address, cap + 2, 2, next as u32)?;
         }
         if value as u8 == 5 {
+            if msi.is_some() {
+                return Err(RequestError::Protocol);
+            }
             msi = Some(DisabledMsi { port, address, offset: cap, control: next as u32 });
+        } else if value as u8 == 0x11 && msix.replace(cap).is_some() {
+            return Err(RequestError::Protocol);
         }
         cap = ((value >> 8) as u8 & !3) as Word;
     }

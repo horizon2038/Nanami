@@ -39,6 +39,8 @@ pub const DEVICE_MANAGER_SERVICE: &str = "device-manager";
 pub const DEVICE_MANAGER_REQUEST_HPET_MMIO_BASE: Word = 0xd001;
 
 pub const DEVICE_MANAGER_REQUEST_USB_CONTROLLER: Word = 0xd002;
+/// PCI function for one controller assigned to the requesting USB driver.
+pub const DEVICE_MANAGER_REQUEST_USB_FUNCTION: Word = 0xd00c;
 
 pub const DEVICE_MANAGER_REQUEST_STORAGE_PROBE: Word = 0xd003;
 

@@ -77,6 +77,20 @@ pub fn usb_irq(
     Ok((ready != 0).then_some(IrqRoute::decode(irq)))
 }
 
+/// The USB owner sets up message delivery on its assigned PCI function.
+pub fn usb_pci_function(
+    service: CapabilityDescriptor,
+    index: Word,
+) -> Result<crate::pci::Address, RequestError> {
+    let (status, address, _) = call_port(
+        service, DEVICE_MANAGER_REQUEST_USB_FUNCTION, index, 0, 0, 0, 2,
+    )?;
+    if status != OS_RESPONSE_OK {
+        return Err(RequestError::Status(status));
+    }
+    crate::pci::Address::from_packed(address).ok_or(RequestError::Protocol)
+}
+
 /// Only acpi-server can inspect unresolved boot-selected USB PCI functions.
 pub fn usb_pci_route(
     service: CapabilityDescriptor,

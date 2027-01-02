@@ -50,6 +50,7 @@ impl Controller {
             return Err(RequestError::Unsupported);
         }
         let extended::Ports {
+            registers_end,
             slot_type,
             port_major,
             port_speeds,
@@ -114,23 +115,13 @@ impl Controller {
         unsafe { write(op, USBCMD, 2) };
         controller.wait_register(USBCMD, 2, 0, 1000)?;
         controller.wait_register(USBSTS, 1 << 11, 0, 1000)?;
-        if let Some(line) = resource.irq {
-            match nanami_runtime::request_irq_route(
-                line,
-                None,
-                nanami_runtime::PROCESS_SLOT_NOTIFICATION,
-                irq_slot,
-            ) {
-                Ok(_) => {
-                    controller.irq = Some(nanami_runtime::ipc::process_slot_descriptor(irq_slot))
-                }
-                Err(error) => nanami_runtime::println!(
-                    "[usb-server] IRQ {} unavailable: {}; timer polling fallback",
-                    line.number,
-                    error
-                ),
-            }
-        }
+        // MSI-X tables must be disjoint from all controller registers,
+        // including all advertised slots and interrupters.
+        let regs_end = registers_end
+            .max(op_offset + PORTSC + ports * 16)
+            .max(doorbells + (hcs1 as u8 as usize + 1) * 4)
+            .max(runtime + 0x20 + ((hcs1 as usize >> 8) & 0x7ff) * 0x20);
+        controller.irq = resource.enable_irq(irq_slot, regs_end);
         unsafe {
             write(op, 0x38, slots as u32);
             write64(op, 0x30, dma.physical);
@@ -141,7 +132,9 @@ impl Controller {
             write(controller.interrupter, 0x08, 1);
             write64(controller.interrupter, 0x18, dma.physical_at(0x2000));
             write64(controller.interrupter, 0x10, dma.physical_at(0x3000));
-            write(controller.interrupter, 4, 4000); // 1-ms IRQ moderation.
+            // IMODI is in 250 ns units. Bound the delay of a slow BOT
+            // completion behind an earlier stage to 40 us.
+            write(controller.interrupter, 4, 40_000 / 250);
             write(controller.interrupter, 0, 1); // Enable interrupts after initial enumeration.
             write(op, USBCMD, 1);
         }

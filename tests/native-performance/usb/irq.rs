@@ -229,3 +229,15 @@ fn notification_failure_can_retry_without_overwriting_capability() {
     assert!(!routes.query(0, 8).unwrap());
     STATE.with_borrow(|state| assert_eq!((state.copies, state.notifications), (1, 1)));
 }
+
+#[test]
+fn only_the_usb_owner_gets_a_function_for_an_assigned_controller() {
+    let (mut routes, _) = setup();
+    let query = |pid, index| request(pid, nanami_uapi::device::DEVICE_MANAGER_REQUEST_USB_FUNCTION, index, 0);
+    routes.add(1, 0x1500, 0, None); // MSI can work without an INTx pin.
+    assert_eq!(routes.function(query(9, 1), 9, 2), (OS_RESPONSE_OK, 0x1500, 0));
+    assert_eq!(routes.function(query(9, 1), 9, 1).0, OS_RESPONSE_INVALID_ARGUMENT);
+    assert_eq!(routes.function(query(9, usize::MAX), 9, 2).0, OS_RESPONSE_INVALID_ARGUMENT);
+    assert_eq!(routes.function(query(8, 0), 9, 2).0, OS_RESPONSE_PERMISSION_DENIED);
+    assert_eq!(routes.function(query(0, 0), 0, 2).0, OS_RESPONSE_PERMISSION_DENIED);
+}

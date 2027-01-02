@@ -3,6 +3,7 @@ use super::super::{capabilities, protocol, read, write};
 use nanami_runtime::{RequestError, Word};
 
 pub(super) struct Ports {
+    pub registers_end: usize,
     pub slot_type: [u8; 256],
     pub port_major: [u8; 256],
     pub port_speeds: [u32; 256],
@@ -34,6 +35,7 @@ pub(super) fn configure(
     timer: Word,
 ) -> Result<Ports, RequestError> {
     let mut ports = Ports {
+        registers_end: 0,
         slot_type: [0; 256],
         port_major: [0; 256],
         port_speeds: [0; 256],
@@ -48,9 +50,11 @@ pub(super) fn configure(
             cap.offset,
             cap.header
         );
+        ports.registers_end = cap.offset + 4;
         match cap.header as u8 {
             1 => {
                 cap.require(8).map_err(malformed)?;
+                ports.registers_end = cap.offset + 8;
                 unsafe { write(base, cap.offset, cap.header | (1 << 24)) };
                 let mut last = read_cap(cap.offset);
                 for _ in 0..1000 {
@@ -81,6 +85,7 @@ pub(super) fn configure(
                     cap.offset, protocol.name, protocol.major, protocol.minor,
                     protocol.ports.start, protocol.ports.end, protocol.slot_type, protocol.psi_count
                 );
+                ports.registers_end = cap.offset + 16 + 4 * protocol.psi_count;
                 let entries = &protocol.psi[..protocol.psi_count];
                 for (index, value) in entries.iter().enumerate() {
                     nanami_runtime::println!(
@@ -93,7 +98,9 @@ pub(super) fn configure(
                     continue;
                 }
                 if protocol.name != 0x2042_5355 || !matches!(protocol.major, 2 | 3) {
-                    nanami_runtime::println!("[usb-server] unsupported xHCI protocol; ports skipped");
+                    nanami_runtime::println!(
+                        "[usb-server] unsupported xHCI protocol; ports skipped"
+                    );
                     continue;
                 }
                 let speeds = protocol::Speeds::parse(

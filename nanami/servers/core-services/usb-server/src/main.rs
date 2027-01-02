@@ -69,6 +69,18 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
     nanami_runtime::connect_service_by_name(nanami_client::device::DEVICE_MANAGER_SERVICE, 25)?;
     let manager = nanami_runtime::ipc::process_slot_descriptor(25);
     let clock = clock::Clock::prepare(manager, timer);
+    // Controller PCI functions are assigned by Driver Manager. Keep the
+    // explicit INTx/ACPI and polling diagnostics on their requested paths.
+    let pci = if cfg!(target_arch = "x86_64")
+        && option_env!("NANAMI_USB_POLL_ONLY") != Some("1")
+        && option_env!("NANAMI_USB_ACPI_IRQ") != Some("1")
+    {
+        nanami_runtime::connect_service_by_name(nanami_client::pci::PCI_SERVICE, 28)
+            .ok()
+            .map(|()| nanami_runtime::ipc::process_slot_descriptor(28))
+    } else {
+        None
+    };
     let mut resources = Vec::new();
     for index in 0..4 {
         let Some(mut resource) = nanami_client::device::usb_controller(manager, index)? else {
@@ -89,14 +101,19 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
                 }
             }
         }
-        resources.push(resource);
+        let function = pci.and_then(|port| {
+            nanami_client::device::usb_pci_function(manager, index)
+                .ok()
+                .map(|addr| (port, addr))
+        });
+        resources.push((resource, function));
     }
     let mut input = input::Input::new();
     // Storage must work before input-service, which itself lives in rootfs.
     let mut controllers = Vec::new();
     let mut discovery_failed = false;
-    for (index, resource) in resources.into_iter().enumerate() {
-        let controller = arch::prepare(resource)
+    for (index, (resource, function)) in resources.into_iter().enumerate() {
+        let controller = arch::prepare(resource, function)
             .and_then(|resource| xhci::Controller::initialize(resource, timer, clock, 32 + index));
         match controller {
             Ok(mut controller) => {

@@ -19,7 +19,7 @@ pub enum RequestError {
     Status(Word),
 }
 pub mod device {
-    pub use crate::device_uapi::IrqRoute;
+    pub use crate::device_uapi::{IrqRoute, PC99_DEVICE_VECTOR_FIRST, PC99_DEVICE_VECTOR_END};
     #[derive(Debug)]
     pub struct UsbControllerResource {
         pub physical: usize,
@@ -50,7 +50,7 @@ mod pci_client;
 #[path = "../../../nanami/servers/uapi/src/pci.rs"]
 mod pci_uapi;
 pub mod pci {
-    pub use crate::pci_client::{disable_message_interrupts, probe_bar, read, write};
+    pub use crate::pci_client::{disable_message_interrupts, prepare_message_routes, probe_bar, read, remapping, write, DisabledMsi};
     pub use crate::pci_uapi::*;
 }
 #[path = "../../../nanami/servers/core-services/pci-server/src/config.rs"]
@@ -103,6 +103,10 @@ pub fn call_port(
     let address = pci::Address::from_packed(a).ok_or(RequestError::InvalidArgument)?;
     let mut backend = Backend;
     match code {
+        pci::PCI_REQUEST_REMAPPING => {
+            assert_eq!(words, 2);
+            Ok((0, PCI.with_borrow(|state| state.remapping), 0))
+        }
         pci::PCI_REQUEST_READ => {
             assert_eq!(words, 4);
             Ok((0, backend.read(address, b, c)? as Word, 0))
@@ -138,6 +142,8 @@ struct FakePci {
     masks: [u32; 2],
     writes: Vec<(usize, usize, u32)>,
     fail_probe: bool,
+    remapping: usize,
+    fail_unmask: bool,
 }
 impl Default for FakePci {
     fn default() -> Self {
@@ -156,6 +162,8 @@ impl Default for FakePci {
             masks: [0xffffc004, u32::MAX],
             writes: Vec::new(),
             fail_probe: false,
+            remapping: 0,
+            fail_unmask: false,
         }
     }
 }
@@ -187,6 +195,9 @@ pub mod io {
             } else {
                 let offset = pci.selected + address - 0xcfc;
                 pci.writes.push((offset, width, value as u32));
+                if pci.fail_unmask && offset == 0x42 && value & 0xc000 == 0x8000 {
+                    return Err(RequestError::Transport);
+                }
                 if width == 4 {
                     pci.config[offset / 4] = value as u32;
                 } else {
@@ -414,4 +425,108 @@ fn read_only_msi_probe_refuses_existing_delivery_and_ambiguous_routes() {
     PCI.with_borrow_mut(|state| state.config[0x48 / 4] = 0x0080_0005);
     assert!(pci_client::inactive_msi(16, pci::Address::new(0, 6, 0)).unwrap().is_some());
     PCI.with_borrow(|state| assert!(state.writes.is_empty()));
+}
+
+#[path = "../../../nanami/servers/core-services/usb-server/src/arch/message.rs"]
+mod message;
+
+fn xhci_function() -> message::Function {
+    PCI.with_borrow_mut(|state| {
+        *state = FakePci::default();
+        state.config[1] &= !(1 << 10);
+        state.config[0x40/4] = 0x0003_0011; // MSI-X, four entries
+        state.config[0x44/4] = 0x3000;
+        state.config[0x48/4] = 0x3800;
+    });
+    message::Function { port: 16, address: pci::Address::new(0, 6, 0), physical: 0xc1000000 }
+}
+
+#[test]
+fn xhci_only_unmasks_the_primary_message_after_the_table_is_ready() {
+    let function = xhci_function();
+    let mut mmio = vec![0x5a5a5a5au32; 0x4000/4];
+    let result = function.enable(mmio.as_mut_ptr() as Word, 0x4000, 0x2700, || Ok((3, 0x47)));
+    assert_eq!(result, Ok(Some("MSI-X")));
+    let table = &mmio[0x3000/4..0x3040/4];
+    assert_eq!(&table[0..4], &[0xfee0_3000, 0, 0x47, 0]);
+    for masked in table[4..].chunks_exact(4) {
+        assert_eq!(&masked[..3], &[0x5a5a5a5a; 3]);
+        assert_eq!(masked[3], 1);
+    }
+    assert!(mmio[..0x3000/4].iter().chain(&mmio[0x3040/4..]).all(|&x| x == 0x5a5a5a5a));
+    PCI.with_borrow(|state| {
+        assert_ne!(state.config[1] & (1 << 10), 0);
+        let control: Vec<_> = state.writes.iter()
+            .filter(|w| w.0 == 0x42).map(|w| w.2).collect();
+        assert_eq!(control, [0x4003, 0xc003, 0x8003]);
+    });
+}
+
+#[test]
+fn xhci_uses_single_msi_when_both_capabilities_exist() {
+    let function = xhci_function();
+    PCI.with_borrow_mut(|s| {
+        s.config[0x40/4] |= 0x5000;
+        s.config[0x50/4] = 0x0080_0005;
+    });
+    let mut mmio = vec![0u32; 0x4000/4];
+    let result = function.enable(mmio.as_mut_ptr() as Word, 0x4000, 0x2700, || Ok((2, 0x64)));
+    assert_eq!(result, Ok(Some("MSI")));
+    assert!(mmio.iter().all(|&x| x == 0));
+    PCI.with_borrow(|state| {
+        assert_eq!(state.config[0x40/4] >> 16, 0x4003);
+        assert_eq!(state.config[0x50/4] >> 16, 0x81);
+        assert_eq!(&state.config[0x54/4..0x60/4], &[0xfee0_2000, 0, 0x64]);
+    });
+}
+
+#[test]
+fn xhci_never_maps_an_unassigned_or_overlapping_message_table() {
+    for (table, pba) in [(0x3002, 0x3800), (0x3000, 0x3802), (0xfff8, 0x3800),
+        (0x26f8, 0x3800), (0x3000, 0x3038), (0x3000, 0x4000), (0x3fe0, 0x3800)]
+    {
+        let function = xhci_function();
+        PCI.with_borrow_mut(|s| {
+            s.config[0x44/4] = table;
+            s.config[0x48/4] = pba;
+        });
+        let mut mmio = vec![0u32; 0x4000/4];
+        let result = function.enable(mmio.as_mut_ptr() as Word, 0x4000, 0x2700, || panic!("unexpected IRQ grant"));
+        assert!(matches!(result, Ok(None) | Err(RequestError::Protocol)));
+        assert!(mmio.iter().all(|&x| x == 0));
+        PCI.with_borrow(|s| assert_eq!(s.config[1] & (1 << 10), 0));
+    }
+}
+
+#[test]
+fn xhci_refuses_remapped_or_mismatched_destinations_before_touching_the_source() {
+    let mut mmio = vec![0u32; 0x4000/4];
+    let base = mmio.as_mut_ptr() as Word;
+    for (cpu, vector) in [(255, 0x44), (1, 0x2f), (2, 0xf0)] {
+        let function = xhci_function();
+        assert_eq!(function.enable(base, 0x4000, 0x2700, || Ok((cpu, vector))), Err(RequestError::Protocol));
+        PCI.with_borrow(|s| assert_eq!(s.config[1] & (1 << 10), 0));
+    }
+    let function = xhci_function();
+    PCI.with_borrow_mut(|s| s.remapping=12);
+    assert_eq!(function.enable(base,0x4000,0x2700,|| unreachable!()),Ok(None));
+    PCI.with_borrow_mut(|s| s.config[4] += 0x4000);
+    assert_eq!(function.enable(base,0x4000,0x2700,|| unreachable!()),Err(RequestError::Protocol));
+    PCI.with_borrow(|s| assert!(s.writes.is_empty()));
+    assert!(mmio.iter().all(|&x| x == 0));
+}
+
+#[test]
+fn xhci_denied_receiver_and_enable_failure_leave_the_message_disabled() {
+    let function = xhci_function();
+    let mut mmio = vec![0u32; 0x4000/4];
+    let base = mmio.as_mut_ptr() as Word;
+    assert_eq!(function.enable(base,0x4000,0x2700,||Err(RequestError::Unsupported)),Ok(None));
+    assert!(mmio.iter().all(|&x| x == 0));
+    PCI.with_borrow_mut(|s| s.fail_unmask=true);
+    assert_eq!(function.enable(base,0x4000,0x2700,|| Ok((0, 0x50))),Err(RequestError::Transport));
+    PCI.with_borrow(|s| {
+        assert_eq!(s.config[0x40/4] >> 16, 0x4003);
+        assert_eq!(s.config[1] & (1 << 10), 0);
+    });
 }

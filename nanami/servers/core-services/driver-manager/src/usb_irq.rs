@@ -28,6 +28,20 @@ impl Routes {
         };
     }
 
+    /// A PCI function is needed to program message interrupts after xHCI
+    /// reset, even if its firmware INTx pin is absent or already resolved.
+    pub fn function(
+        &self, request: ServiceRequest, usb_pid: Word, count: usize,
+    ) -> (Word, Word, Word) {
+        if usb_pid == 0 || request.identifier != usb_pid {
+            return (nanami_runtime::OS_RESPONSE_PERMISSION_DENIED, 0, 0);
+        }
+        if request.arg0 >= count || request.arg0 >= self.devices.len() {
+            return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+        }
+        (nanami_runtime::OS_RESPONSE_OK, self.devices[request.arg0].address, 0)
+    }
+
     pub fn query(&mut self, index: usize, acpi_pid: Word) -> Result<bool, RequestError> {
         let route = self
             .devices

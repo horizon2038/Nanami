@@ -85,6 +85,9 @@ fn handle_request(request: ServiceRequest, state: &mut DriverState) -> (Word, Wo
                 .usb_routes
                 .handle(request, state.acpi_pid, &mut state.usb_controllers)
         }
+        nanami_client::device::DEVICE_MANAGER_REQUEST_USB_FUNCTION => {
+            state.usb_routes.function(request, state.usb_pid, state.usb_count)
+        }
         nanami_client::device::DEVICE_MANAGER_REQUEST_USB_IRQ => {
             if state.usb_pid == 0 || request.identifier != state.usb_pid {
                 return (nanami_runtime::OS_RESPONSE_PERMISSION_DENIED, 0, 0);

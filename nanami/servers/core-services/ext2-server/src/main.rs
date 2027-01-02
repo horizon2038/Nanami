@@ -271,6 +271,7 @@ struct Ext2Runtime {
     watches: watch::State,
     block_port: Word,
     block_shm: Word,
+    read_view: Word,
     block_shm_size: Word,
     block_size: usize,
     device_blocks_per_block: usize,
@@ -329,6 +330,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         async_read: async_read::Reads::new(),
         block_port,
         block_shm,
+        read_view: 0,
         block_shm_size,
         block_size: block_size as usize,
         device_blocks_per_block: 1,
@@ -365,6 +367,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
     };
     mount_ext2(&mut runtime).map_err(|e| log_error("[ext2-server] mount failed: ", e))?;
     runtime.block_shm_size = runtime.block_cache.reserve_transfer(offered);
+    runtime.read_view = block_io::open_read_view(block_port, block_shm, runtime.block_shm_size);
     writeback::initialize(&mut runtime)
         .map_err(|e| log_error("[ext2-server] writeback init failed: ", e))?;
 

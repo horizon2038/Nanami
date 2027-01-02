@@ -5,7 +5,7 @@ mod writeback;
 
 use crate::{
     input::Input,
-    usb::mass_storage,
+    usb::mass_storage::{self, Data},
     xhci::{Controller, Disk},
 };
 use nanami_client::block::*;
@@ -24,6 +24,7 @@ struct Session {
     peer: Word,
     bytes: Word,
     writeback: writeback::Channel,
+    view: Option<(Word, Word)>,
 }
 
 impl Session {
@@ -52,7 +53,13 @@ impl Session {
                 mass_storage::read_write(root.partition.first_lba, (bytes / 512) as u32, false)
                     .map_err(|_| RequestError::InvalidArgument)?;
             let data = unsafe { core::slice::from_raw_parts_mut(local as *mut u8, bytes) };
-            let read = scsi::execute(controller, root.disk, &cdb[..len], data, true, input);
+            let read = scsi::execute(
+                controller,
+                root.disk,
+                &cdb[..len],
+                Data::Receive(data),
+                input,
+            );
             data.fill(0);
             if !controller.disk_present(root.disk) || matches!(read, Err(RequestError::Transport)) {
                 return Err(RequestError::Transport);
@@ -71,6 +78,31 @@ impl Session {
             None => nanami_runtime::request_shared_memory(pid, bytes)?,
         };
         Ok((local, peer, bytes))
+    }
+
+    fn open_read_view(
+        &mut self,
+        controller: &mut Controller,
+        disk: Disk,
+        request: ServiceRequest,
+    ) -> Result<(Word, Word), RequestError> {
+        let bytes = request.arg1;
+        if bytes <= BLOCK_DEVICE_DEFAULT_SHM_BYTES
+            || bytes > self.bytes
+            || bytes & 4095 != 0
+            || request.arg2 | request.arg3 != 0
+        {
+            return Err(RequestError::InvalidArgument);
+        }
+        match self.view {
+            Some(view) if view.1 == bytes => Ok(view),
+            Some(_) => Err(RequestError::InvalidArgument),
+            None => {
+                let peer = controller.open_read_view(disk, self.pid, bytes)?;
+                self.view = Some((peer, bytes));
+                Ok((peer, bytes))
+            }
+        }
     }
 
     fn attach(
@@ -96,6 +128,7 @@ impl Session {
             peer,
             bytes,
             writeback: writeback::Channel::default(),
+            view: None,
         })
     }
 }
@@ -155,13 +188,16 @@ impl Storage {
                     (root.partition.sector_count / 2) as Word,
                 )),
                 BLOCK_DEVICE_CONTROL_OPEN_ASYNC_FLUSH
+                | BLOCK_DEVICE_CONTROL_OPEN_READ_VIEW
                 | BLOCK_DEVICE_CONTROL_OPEN_PERIODIC_WRITES => {
                     let session = self
                         .session
                         .as_mut()
                         .filter(|s| s.pid == request.identifier)
                         .ok_or(RequestError::InvalidArgument)?;
-                    if request.arg0 == BLOCK_DEVICE_CONTROL_OPEN_ASYNC_FLUSH {
+                    if request.arg0 == BLOCK_DEVICE_CONTROL_OPEN_READ_VIEW {
+                        session.open_read_view(controller, root.disk, request)
+                    } else if request.arg0 == BLOCK_DEVICE_CONTROL_OPEN_ASYNC_FLUSH {
                         session.writeback.open(request)
                     } else {
                         session.writeback.open_window(request, session.bytes)
@@ -200,7 +236,7 @@ impl Storage {
                 writeback::synchronize(root, controller, input)?;
                 return Ok((0, 0));
             }
-            BLOCK_DEVICE_REQUEST_READ => false,
+            BLOCK_DEVICE_REQUEST_READ | BLOCK_DEVICE_REQUEST_READ_VIEW => false,
             BLOCK_DEVICE_REQUEST_WRITE | BLOCK_DEVICE_REQUEST_SUBMIT_WRITE => true,
             _ => return Err(RequestError::InvalidArgument),
         };
@@ -211,6 +247,15 @@ impl Storage {
             request.arg1,
         )
         .ok_or(RequestError::InvalidArgument)?;
+        if request.code == BLOCK_DEVICE_REQUEST_READ_VIEW {
+            if request.arg2 | request.arg3 != 0
+                || session.view.is_none_or(|(_, available)| bytes > available)
+            {
+                return Err(RequestError::InvalidArgument);
+            }
+            root.transfer(controller, input, lba, Data::ReadView(bytes))?;
+            return Ok((bytes, 0));
+        }
         if request.code == BLOCK_DEVICE_REQUEST_SUBMIT_WRITE {
             if bytes > session.bytes || request.arg3 != 0 {
                 return Err(RequestError::InvalidArgument);
@@ -227,7 +272,12 @@ impl Storage {
         let data = unsafe {
             core::slice::from_raw_parts_mut((session.local + request.arg2) as *mut u8, bytes)
         };
-        root.transfer(controller, input, lba, data, write)?;
+        let payload = if write {
+            Data::Send(data)
+        } else {
+            Data::Receive(data)
+        };
+        root.transfer(controller, input, lba, payload)?;
         Ok((bytes, 0))
     }
 }
@@ -238,13 +288,13 @@ impl Root {
         controller: &mut Controller,
         input: &mut Input,
         lba: u64,
-        data: &mut [u8],
-        write: bool,
+        data: Data<'_>,
     ) -> Result<Word, RequestError> {
+        let write = matches!(data, Data::Send(_));
         let bytes = data.len();
         let (cdb, len) = mass_storage::read_write(lba, (bytes / 512) as u32, write)
             .map_err(|_| RequestError::InvalidArgument)?;
-        let transferred = scsi::execute(controller, self.disk, &cdb[..len], data, !write, input)?;
+        let transferred = scsi::execute(controller, self.disk, &cdb[..len], data, input)?;
         if transferred != bytes {
             return Err(RequestError::Protocol);
         }

@@ -79,6 +79,7 @@ pub mod usb {
 }
 pub mod block {
     pub const BLOCK_DEVICE_REQUEST_READ: usize = 2;
+    pub const BLOCK_DEVICE_REQUEST_READ_VIEW: usize = 7;
     pub const BLOCK_DEVICE_REQUEST_WRITE: usize = 3;
     pub const BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH: usize = 4;
     pub const BLOCK_DEVICE_REQUEST_SUBMIT_WRITE: usize = 5;

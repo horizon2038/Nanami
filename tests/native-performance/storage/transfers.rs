@@ -863,6 +863,72 @@ fn sequential_windows_respect_direct_indirect_device_and_eof_boundaries() {
 }
 
 #[test]
+fn independent_read_view_excludes_scratch_and_rejects_overflow() {
+    let n = 256 * BLOCK_SIZE;
+    for (location, valid) in [(0, false), (n, true), (n + 4096, false), (2*n, false),
+                              (3*n - 4096, false), (3*n, true), (usize::MAX - n + 1, false)] {
+        FAKE.with_borrow_mut(|f| f.view = location);
+        assert_eq!(open_read_view(1, 2*n, n), if valid { location } else { 0 });
+    }
+    assert_eq!(open_read_view(1, 2*n, 64 * 1024), 0);
+}
+
+#[test]
+fn direct_cold_payload_is_consumed_once_with_no_scratch_alias_or_published_failure() {
+    let n = 256 * BLOCK_SIZE;
+    for stream in [false, true] {
+        for fail in [false, true] {
+            let mut r = runtime_with_window((100..356).collect(), n, n);
+            let mut view = vec![0x91u8; n];
+            FAKE.with_borrow_mut(|f| {
+                f.view = view.as_mut_ptr() as usize;
+                if fail { f.unreadable = Some(131); }
+            });
+            r.read_view = open_read_view(r.block_port, r.block_shm, r.block_shm_size);
+            let mut out = vec![0x33u8; n - 2];
+            let result = read_blocks_into(&mut r, 100, 256, 2, &mut out, stream);
+            assert!(r.scratch.iter().all(|&b| b == 0xcc));
+            assert_eq!(result.is_err(), fail);
+            assert!(out.iter().all(|&b| b == if fail { 0x33 } else { 0x77 }));
+            assert_eq!(r.block_cache.contains(100), !fail && !stream);
+            FAKE.with_borrow(|f| assert!(f.view_reads > 0 && f.view_reads == f.reads.len()));
+            view.fill(0xa3);
+            if !stream && !fail {
+                out.fill(0);
+                read_blocks_into(&mut r, 100, 256, 2, &mut out, false).unwrap();
+                assert!(out.iter().all(|&b| b == 0x77));
+                FAKE.with_borrow(|f| assert_eq!(f.view_reads, 1));
+            }
+        }
+    }
+}
+
+#[test]
+fn mixed_cold_runs_preserve_earlier_payloads_across_multiple_reads() {
+    for stream in [true, false] {
+        let n = 256 * BLOCK_SIZE;
+        let mut r = runtime_with_window((100..356).collect(), n, n);
+        r.block_cache.store(228, &[0xd1; BLOCK_SIZE], Some(block_cache::BlockKind::Data));
+        let mut view = vec![0x42u8; n];
+        r.read_view = view.as_mut_ptr() as Word;
+        FAKE.with_borrow_mut(|f| {
+            f.view = r.read_view;
+            f.disk[229 * BLOCK_SIZE..356 * BLOCK_SIZE].fill(0x55);
+        });
+        let mut out = vec![0x33u8; n];
+        read_blocks_into(&mut r, 100, 256, 0, &mut out, stream).unwrap();
+        assert!(out[..128 * BLOCK_SIZE].iter().all(|&b| b == 0x77));
+        assert!(out[128 * BLOCK_SIZE..129 * BLOCK_SIZE].iter().all(|&b| b == 0xd1));
+        assert!(out[129 * BLOCK_SIZE..].iter().all(|&b| b == 0x55));
+        assert!(view.iter().all(|&b| b == 0x42));
+        FAKE.with_borrow(|f| {
+            assert_eq!(f.view_reads, 0);
+            assert_eq!(f.reads, [(100, 128), (229, 127)]);
+        });
+    }
+}
+
+#[test]
 fn a_warm_leaf_tail_leaves_the_whole_transfer_for_the_next_leaf() {
     let window = 256 * BLOCK_SIZE;
     for (size, count) in [(400 * BLOCK_SIZE, 256), (17 * BLOCK_SIZE + 1, 6)] {

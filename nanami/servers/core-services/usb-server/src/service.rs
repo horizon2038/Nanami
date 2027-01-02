@@ -240,7 +240,9 @@ impl IoProfile {
                 self.flush_ns += elapsed;
                 return;
             }
-            BLOCK_DEVICE_REQUEST_READ if bytes != 0 => self.reads += 1,
+            BLOCK_DEVICE_REQUEST_READ | BLOCK_DEVICE_REQUEST_READ_VIEW if bytes != 0 => {
+                self.reads += 1
+            }
             BLOCK_DEVICE_REQUEST_WRITE | BLOCK_DEVICE_REQUEST_SUBMIT_WRITE if bytes != 0 => {
                 self.writes += 1;
             }

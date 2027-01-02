@@ -1,7 +1,7 @@
 //! BOT command sequencing and recovery. HID events continue to be dispatched
 //! while synchronous block I/O waits for its command/data/status stages.
 use super::*;
-use crate::usb::mass_storage;
+use crate::usb::mass_storage::{self, Data};
 use bulk::Storage;
 
 #[derive(Clone, Copy, Debug)]
@@ -108,12 +108,60 @@ impl Controller {
         storage.data.bytes
     }
 
+    /// Map only the dedicated receive pages. Neither command/status TRBs
+    /// nor the private buffers used for sense, probing and writes can alias
+    /// this window. After publication a timeout never recycles the mapping.
+    pub fn open_read_view(
+        &mut self,
+        disk: Disk,
+        pid: Word,
+        bytes: Word,
+    ) -> Result<Word, RequestError> {
+        let storage = self
+            .slots
+            .get_mut(disk.slot as usize)
+            .and_then(Option::as_mut)
+            .filter(|device| device.generation == disk.generation)
+            .and_then(|device| device.storage.as_mut())
+            .ok_or(RequestError::Transport)?;
+        if bytes <= mass_storage::DATA_BYTES
+            || bytes > storage.data.bytes
+            || bytes & 4095 != 0
+            || storage.read_view.is_some()
+        {
+            return Err(RequestError::InvalidArgument);
+        }
+        let dma = Dma::allocate(bytes, self.address64)?;
+        let peer = nanami_runtime::request_mapping_share(pid, dma.virtual_address, bytes)
+            .inspect_err(|_| {
+                // It was never submitted to the controller.
+                let _ = nanami_runtime::request_mapping_release(dma.virtual_address, bytes);
+            })?;
+        storage.read_view = Some(dma);
+        Ok(peer)
+    }
+
     pub fn scsi(
         &mut self,
         disk: Disk,
         cdb: &[u8],
         data: &mut [u8],
         receive: bool,
+        input: &mut Input,
+    ) -> Result<(bool, usize), RequestError> {
+        let payload = if receive {
+            Data::Receive(data)
+        } else {
+            Data::Send(data)
+        };
+        self.scsi_data(disk, cdb, payload, input)
+    }
+
+    pub fn scsi_data(
+        &mut self,
+        disk: Disk,
+        cdb: &[u8],
+        data: Data<'_>,
         input: &mut Input,
     ) -> Result<(bool, usize), RequestError> {
         if !self.disk_present(disk) {
@@ -124,14 +172,18 @@ impl Controller {
             .ok_or(RequestError::Transport)?;
         // disk_present already checked that this generation has storage.
         let mut storage = device.storage.take().unwrap();
-        let result = if data.len() > storage.data.bytes {
-            Err(RequestError::InvalidArgument)
-        } else {
-            let result = self.bot(disk, &mut device, &mut storage, cdb, data, receive, input);
+        let dma = match &data {
+            Data::ReadView(_) => storage.read_view,
+            _ => Some(storage.data),
+        };
+        let result = if let Some(dma) = dma.filter(|dma| data.len() <= dma.bytes) {
+            let result = self.bot(disk, &mut device, &mut storage, cdb, data, dma, input);
             // Also close the interrupt handshake on short transfers, failed
             // status checks and reset recovery, before releasing the slot.
             let rearmed = self.finish_completions(input);
             result.and_then(|value| rearmed.map(|()| value))
+        } else {
+            Err(RequestError::InvalidArgument)
         };
         if result.is_err() {
             storage.failed = true;
@@ -167,10 +219,11 @@ impl Controller {
         device: &mut Device,
         storage: &mut Storage,
         cdb: &[u8],
-        data: &mut [u8],
-        receive: bool,
+        data: Data<'_>,
+        dma: Dma,
         input: &mut Input,
     ) -> Result<(bool, usize), RequestError> {
+        let receive = !matches!(data, Data::Send(_));
         storage.tag = storage.tag.wrapping_add(1);
         let cbw = mass_storage::cbw(storage.tag, disk.lun, cdb, data.len(), receive)
             .map_err(|_| RequestError::InvalidArgument)?;
@@ -194,26 +247,25 @@ impl Controller {
                 return Err(RequestError::Protocol);
             }
             let mut transferred = 0;
-            if !data.is_empty() {
-                if !receive {
+            if data.len() != 0 {
+                if let Data::Send(data) = &data {
                     unsafe {
                         core::ptr::copy_nonoverlapping(
                             data.as_ptr(),
-                            storage.data.virtual_address as *mut u8,
+                            dma.virtual_address as *mut u8,
                             data.len(),
                         )
                     };
                 }
                 let endpoint = &mut storage.endpoints[receive as usize];
-                transferred =
-                    match self.bulk(disk.slot, endpoint, storage.data, data.len(), input, "data") {
-                        Ok(bytes) => bytes,
-                        Err(RequestError::Unsupported) => {
-                            self.clear_halt(disk.slot, device, endpoint, input)?;
-                            0 // Fetch CSW; the failed SCSI command can then request sense.
-                        }
-                        Err(error) => return Err(error),
-                    };
+                transferred = match self.bulk(disk.slot, endpoint, dma, data.len(), input, "data") {
+                    Ok(bytes) => bytes,
+                    Err(RequestError::Unsupported) => {
+                        self.clear_halt(disk.slot, device, endpoint, input)?;
+                        0 // Fetch CSW; the failed SCSI command can then request sense.
+                    }
+                    Err(error) => return Err(error),
+                };
                 if receive {
                     // Reusing Bulk IN immediately can publish the CSW TRB
                     // while an emulated HC is still in the data completion
@@ -248,14 +300,16 @@ impl Controller {
             };
             let (passed, processed) = mass_storage::csw(csw, storage.tag, data.len(), transferred)
                 .map_err(|_| RequestError::Protocol)?;
-            if passed && receive && processed != 0 {
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        storage.data.virtual_address as *const u8,
-                        data.as_mut_ptr(),
-                        processed,
-                    )
-                };
+            if let Data::Receive(data) = data {
+                if passed && processed != 0 {
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            dma.virtual_address as *const u8,
+                            data.as_mut_ptr(),
+                            processed,
+                        )
+                    };
+                }
             }
             Ok((passed, processed))
         })();

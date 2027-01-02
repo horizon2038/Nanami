@@ -29,12 +29,11 @@ pub(super) fn execute(
     controller: &mut Controller,
     disk: Disk,
     cdb: &[u8],
-    data: &mut [u8],
-    receive: bool,
+    data: Data<'_>,
     input: &mut Input,
 ) -> Result<usize, RequestError> {
     let (ok, bytes) = controller
-        .scsi(disk, cdb, data, receive, input)
+        .scsi_data(disk, cdb, data, input)
         .map_err(|error| {
             nanami_runtime::println!(
                 "[usb-server] SCSI transport failed slot={} lun={} opcode={:#04x}: {}",
@@ -91,7 +90,7 @@ pub(super) fn write_cache(
     ten[8] = MODE_BYTES as u8;
     for cdb in [&six[..], &ten[..]] {
         let mut data = [0; MODE_BYTES];
-        let bytes = match execute(controller, disk, cdb, &mut data, true, input) {
+        let bytes = match execute(controller, disk, cdb, Data::Receive(&mut data), input) {
             Ok(bytes) => bytes,
             Err(RequestError::Unsupported) => continue,
             Err(error) => {

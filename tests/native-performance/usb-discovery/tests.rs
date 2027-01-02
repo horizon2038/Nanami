@@ -429,6 +429,127 @@ fn short_or_rejected_read_and_allocation_failure_limit_future_writes() {
     }
 }
 
+fn open_view(bytes: usize) -> ipc::ServiceRequest {
+    ipc::ServiceRequest {
+        arg0: block::BLOCK_DEVICE_CONTROL_OPEN_READ_VIEW,
+        arg1: bytes,
+        ..register(21)
+    }
+}
+
+#[test]
+fn read_view_belongs_to_the_attached_owner_and_respects_both_bounds() {
+    let cap = 2 << 20;
+    let (mut s, mut c) = mounted(Controller {
+        large: true,
+        ..Default::default()
+    });
+    let read = ipc::ServiceRequest {
+        identifier: 3,
+        code: block::BLOCK_DEVICE_REQUEST_READ_VIEW,
+        arg0: 0,
+        arg1: cap / 1024,
+        ..Default::default()
+    };
+    for bad in [
+        read,
+        open_view(0),
+        open_view(65536),
+        open_view(cap - 1),
+        open_view(8 << 20),
+        ipc::ServiceRequest {
+            identifier: 11,
+            ..open_view(cap)
+        },
+        ipc::ServiceRequest {
+            arg2: 1,
+            ..open_view(cap)
+        },
+        ipc::ServiceRequest {
+            arg3: 1,
+            ..open_view(cap)
+        },
+    ] {
+        assert_eq!(
+            s.request(bad, &mut c, &mut Input).0,
+            OS_RESPONSE_INVALID_ARGUMENT
+        );
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            s.request(open_view(cap), &mut c, &mut Input),
+            (OS_RESPONSE_OK, 0x4000_0000, cap)
+        );
+    }
+    for bad in [
+        open_view(cap / 2),
+        ipc::ServiceRequest {
+            identifier: 11,
+            ..read
+        },
+        ipc::ServiceRequest { arg0: 7982, ..read },
+        ipc::ServiceRequest {
+            arg1: cap / 1024 + 1,
+            ..read
+        },
+        ipc::ServiceRequest { arg2: 1, ..read },
+        ipc::ServiceRequest { arg3: 1, ..read },
+    ] {
+        assert_eq!(
+            s.request(bad, &mut c, &mut Input).0,
+            OS_RESPONSE_INVALID_ARGUMENT
+        );
+    }
+    assert!(c[0].opcodes.is_empty());
+    assert_eq!(
+        s.request(read, &mut c, &mut Input),
+        (OS_RESPONSE_OK, cap, 0)
+    );
+    assert!(c[0].view.iter().all(|&b| b == 0xab));
+    SHM.with_borrow(|mem| assert!(mem.iter().all(|&b| b == 0)));
+    c[0].view.fill(0x47);
+    assert_eq!(root_io(&mut s, &mut c, false, 1, 0).1, 1024);
+    assert_eq!(root_io(&mut s, &mut c, true, 1, 0).1, 1024);
+    assert!(c[0].view.iter().all(|&b| b == 0x47));
+    c[0].short_read = true;
+    assert_eq!(
+        s.request(read, &mut c, &mut Input),
+        (OS_RESPONSE_FATAL, 0, 0)
+    );
+    c[0].fail_read = true;
+    assert_eq!(
+        s.request(read, &mut c, &mut Input),
+        (OS_RESPONSE_FATAL, 0, 0)
+    );
+    assert_eq!(
+        s.request(read, &mut c, &mut Input),
+        (OS_RESPONSE_FATAL, 0, 0)
+    );
+    assert_eq!(c[0].opcodes, [0x28, 0x28, 0x2a, 0x28, 0x28]);
+}
+
+#[test]
+fn unavailable_dma_result_does_not_break_normal_io() {
+    let (mut s, mut c) = mounted(Controller {
+        large: true,
+        fail_view: true,
+        ..Default::default()
+    });
+    assert_ne!(
+        s.request(open_view(4 << 20), &mut c, &mut Input).0,
+        OS_RESPONSE_OK
+    );
+    assert!(c[0].opcodes.is_empty());
+    assert_eq!(
+        root_io(&mut s, &mut c, false, 4096, 0),
+        (OS_RESPONSE_OK, 4 << 20, 0)
+    );
+    assert_eq!(
+        root_io(&mut s, &mut c, true, 4096, 0),
+        (OS_RESPONSE_OK, 4 << 20, 0)
+    );
+}
+
 #[test]
 fn a_smaller_proven_window_survives_a_larger_refusal_or_mapping_limit() {
     const MIB: usize = 1 << 20;

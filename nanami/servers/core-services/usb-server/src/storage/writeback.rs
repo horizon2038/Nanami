@@ -188,8 +188,8 @@ impl Storage {
                         // The offset and length were checked at submission. The
                         // owner holds the mapping stable through collection.
                         let data =
-                            unsafe { core::slice::from_raw_parts_mut(address as *mut u8, bytes) };
-                        root.transfer(controller, input, lba, data, true)
+                            unsafe { core::slice::from_raw_parts(address as *const u8, bytes) };
+                        root.transfer(controller, input, lba, Data::Send(data))
                     }
                 }
             });
@@ -216,7 +216,7 @@ pub(super) fn synchronize(
     // IMMED=0: only a successful CSW establishes durability. No retries.
     let mut cdb = [0; 10];
     cdb[0] = mass_storage::SYNCHRONIZE_CACHE_10;
-    if scsi::execute(controller, root.disk, &cdb, &mut [], false, input)? != 0 {
+    if scsi::execute(controller, root.disk, &cdb, Data::Send(&[]), input)? != 0 {
         return Err(RequestError::Protocol);
     }
     Ok(())

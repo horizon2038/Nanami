@@ -19,6 +19,7 @@ pub(super) struct Storage {
     pub endpoints: [BulkEndpoint; 2], // OUT, IN
     pub scratch: Dma,
     pub data: Dma,
+    pub read_view: Option<Dma>,
     pub tag: u32,
     pub failed: bool,
 }
@@ -96,6 +97,7 @@ impl Controller {
                 virtual_address: device.dma.virtual_at(data_offset),
                 bytes: data_bytes,
             },
+            read_view: None,
             tag: 0,
             failed: false,
         });

@@ -48,6 +48,7 @@ struct Ext2Runtime {
     mapped_pages: MappedPages,
     block_port: Word,
     block_shm: Word,
+    read_view: Word,
     block_shm_size: Word,
     block_size: usize,
     device_blocks_per_block: usize,
@@ -173,6 +174,8 @@ struct Fake {
     durable: Vec<u8>,
     shm: usize,
     shm_bytes: usize,
+    view: usize,
+    view_reads: usize,
     reads: Vec<(usize, usize)>,
     read_error: Option<usize>,
     unreadable: Option<usize>,
@@ -190,6 +193,21 @@ thread_local! { static FAKE: RefCell<Fake> = RefCell::new(Fake::default()); }
 pub fn yield_now() {}
 pub mod block {
     use super::*;
+    pub fn block_device_open_read_view(_: Word, bytes: Word) -> Result<(Word, Word), RequestError> {
+        FAKE.with_borrow(|f| Ok((f.view, bytes)))
+    }
+    pub fn block_device_read_view(
+        port: Word, first: Word, count: Word,
+    ) -> Result<Word, RequestError> {
+        let scratch = FAKE.with_borrow_mut(|f| {
+            assert_ne!(f.view, 0);
+            f.view_reads += 1;
+            std::mem::replace(&mut f.shm, f.view)
+        });
+        let result = block_device_read(port, first, count, 0);
+        FAKE.with_borrow_mut(|f| f.shm = scratch);
+        result
+    }
     pub fn block_device_read(
         _port: Word,
         first: Word,
@@ -391,6 +409,7 @@ fn runtime_with_window(mapping: Vec<u32>, window: usize, cache_budget: usize) ->
         mapped_pages: MappedPages::default(),
         block_port: 1,
         block_shm: scratch.as_mut_ptr() as usize,
+        read_view: 0,
         block_shm_size: window,
         block_size: BLOCK_SIZE,
         device_blocks_per_block: 1,

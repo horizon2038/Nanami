@@ -14,6 +14,24 @@ pub fn root_windows(sectors: u64) -> impl Iterator<Item = usize> {
         .filter(move |&bytes| sectors >= (bytes / 512) as u64)
 }
 
+/// BOT keeps control responses and outgoing payloads in its private
+/// staging area. A view READ targets the independent receive buffer.
+pub enum Data<'a> {
+    Receive(&'a mut [u8]),
+    Send(&'a [u8]),
+    ReadView(usize),
+}
+
+impl Data<'_> {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Receive(data) => data.len(),
+            Self::Send(data) => data.len(),
+            Self::ReadView(n) => *n,
+        }
+    }
+}
+
 pub const REQUEST_SENSE: u8 = 0x03;
 pub const MODE_SENSE_6: u8 = 0x1a;
 pub const MODE_SENSE_10: u8 = 0x5a;

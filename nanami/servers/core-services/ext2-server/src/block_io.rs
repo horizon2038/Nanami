@@ -1,6 +1,20 @@
 use super::*;
 use core::num::NonZeroU32;
 
+/// Keep this optional, single-owner result mapping separate from ordinary
+/// scratch. A device can still be writing to it after a failed transfer.
+pub(super) fn open_read_view(port: Word, scratch: Word, size: Word) -> Word {
+    if size <= 64 * 1024 { return 0; }
+    let Ok((address, bytes)) = nanami_client::block::block_device_open_read_view(port, size) else {
+        return 0;
+    };
+    let Some(end) = address.checked_add(bytes) else { return 0; };
+    let Some(scratch_end) = scratch.checked_add(size) else { return 0; };
+    if address == 0 || bytes != size || (address < scratch_end && scratch < end) { return 0; }
+    nanami_runtime::println!("[ext2-server] direct read view bytes={}", bytes);
+    address
+}
+
 pub(super) fn zero_block(runtime: &mut Ext2Runtime, block: usize) -> Result<(), RequestError> {
     validate_run(runtime, block, 1)?;
     unsafe {
@@ -28,6 +42,15 @@ pub(super) fn read_blocks_into(
     }
     if streaming && count * runtime.block_size >= 64 * 1024 {
         let blocks = block..block + count;
+        if runtime.read_view != 0
+            && runtime.block_cache.read_gaps(blocks.clone()).next() == Some(blocks.clone())
+        {
+            let address = read_payload(runtime, block, count)?;
+            // No block call or event dispatch before consuming this result.
+            let source = unsafe { core::slice::from_raw_parts(address as *const u8, count * runtime.block_size) };
+            target.copy_from_slice(&source[offset..offset + target.len()]);
+            return Ok(());
+        }
         // Read only gaps. Until every transfer succeeds, leave both the
         // client output and cache alone. Then copy each byte from its source.
         for gap in runtime.block_cache.read_gaps(blocks.clone()) {
@@ -93,13 +116,15 @@ pub(super) fn read_cold_payload(
     if prefix > block || offset > bytes || cold.len() > bytes - offset {
         return Err(RequestError::InvalidArgument);
     }
-    read_blocks_uncached(runtime, block, count, 0)?;
+    let address = read_payload(runtime, block, count)?;
     if prefix != 0 && !runtime.block_cache.load_range(block - prefix, 0, cached) {
         return Err(RequestError::Protocol);
     }
-    let scratch = unsafe { core::slice::from_raw_parts(runtime.block_shm as *const u8, bytes) };
-    cold.copy_from_slice(&scratch[offset..offset + cold.len()]);
-    runtime.block_cache.store_read_misses(block, scratch);
+    // Both copies complete before the next block command. No pointer to
+    // the DMA result is installed in the cache or handed to the client.
+    let source = unsafe { core::slice::from_raw_parts(address as *const u8, bytes) };
+    cold.copy_from_slice(&source[offset..offset + cold.len()]);
+    runtime.block_cache.store_read_misses(block, source);
     Ok(())
 }
 
@@ -219,6 +244,24 @@ fn read_blocks_uncached(
             return Ok(());
         }
     }
+    read_device(runtime, block, count, offset, false)
+}
+
+/// A validated cold payload can be consumed in place. Reads with multiple
+/// gaps need scratch to retain the earlier results until all have succeeded.
+fn read_payload(runtime: &Ext2Runtime, block: usize, count: usize) -> Result<Word, RequestError> {
+    if runtime.read_view != 0 && count * runtime.block_size >= 64 * 1024 {
+        read_device(runtime, block, count, 0, true)?;
+        Ok(runtime.read_view)
+    } else {
+        read_blocks_uncached(runtime, block, count, 0)?;
+        Ok(runtime.block_shm)
+    }
+}
+
+fn read_device(
+    runtime: &Ext2Runtime, block: usize, count: usize, offset: usize, view: bool,
+) -> Result<(), RequestError> {
     let mut attempt = 0;
     let read = loop {
         if option_env!("NANAMI_BOOT_IO_TRACE") == Some("1") {
@@ -230,12 +273,13 @@ fn read_blocks_uncached(
             );
         }
         let before = nanami_runtime::diagnostics::stamp();
-        let result = nanami_client::block::block_device_read(
-            runtime.block_port,
-            block * runtime.device_blocks_per_block,
-            count * runtime.device_blocks_per_block,
-            offset,
-        );
+        let first = block * runtime.device_blocks_per_block;
+        let sectors = count * runtime.device_blocks_per_block;
+        let result = if view {
+            nanami_client::block::block_device_read_view(runtime.block_port, first, sectors)
+        } else {
+            nanami_client::block::block_device_read(runtime.block_port, first, sectors, offset)
+        };
         nanami_runtime::diagnostics::rpc(
             nanami_runtime::diagnostics::RpcStage::VfsUsb,
             before,

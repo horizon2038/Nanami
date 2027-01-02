@@ -20,6 +20,10 @@ pub const BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH: Word = 0x9008;
 /// Collect a write or barrier ticket. Argument 1 can request a blocking
 /// fence for callers that need to drain an outstanding command immediately.
 pub const BLOCK_DEVICE_REQUEST_COLLECT_WRITEBACK: Word = 0x9009;
+/// Synchronous read into a dedicated result window, starting at offset
+/// zero. Args 0..1 are device block and count. Only a complete success
+/// publishes bytes, valid until the owner's next READ_VIEW request.
+pub const BLOCK_DEVICE_REQUEST_READ_VIEW: Word = 0x900a;
 pub const BLOCK_DEVICE_RESPONSE_PENDING: Word = 0x9005_0001;
 /// Wakeup hint for the owner of the asynchronous window.
 pub const BLOCK_DEVICE_READ_NOTIFICATION: Word = 1 << 15;
@@ -42,6 +46,10 @@ pub const BLOCK_DEVICE_CONTROL_OPEN_ASYNC_FLUSH: Word = 6;
 /// transfer limit. Keep each submitted range unchanged until collection.
 /// Writes and barriers share a single outstanding ticket and notification.
 pub const BLOCK_DEVICE_CONTROL_OPEN_PERIODIC_WRITES: Word = 7;
+/// Optional, provider-owned DMA result window for the existing session.
+/// Arg 1 requests a capacity. The client must never write, free or reuse
+/// these pages as scratch. A failed request can leave DMA outstanding.
+pub const BLOCK_DEVICE_CONTROL_OPEN_READ_VIEW: Word = 8;
 
 pub const BLOCK_DEVICE_DEFAULT_SHM_BYTES: Word = 0x10000;
 pub const BLOCK_DEVICE_BLOCK_SIZE: Word = 1024;

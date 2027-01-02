@@ -58,6 +58,32 @@ pub fn block_device_info(service_port: CapabilityDescriptor) -> Result<(Word, Wo
     Ok((block_size, block_count))
 }
 
+/// Obtain a separate bulk result window. Retain its mapping even on a
+/// subsequent transport error. It is never used for ordinary READ or WRITE.
+pub fn block_device_open_read_view(
+    service_port: CapabilityDescriptor, bytes: Word,
+) -> Result<(Word, Word), RequestError> {
+    let (address, size) = attach_memory(service_port, bytes, BLOCK_DEVICE_CONTROL_OPEN_READ_VIEW)?;
+    if address == 0 || address & 4095 != 0 || size != bytes || size == 0
+        || address.checked_add(size).is_none()
+    {
+        return Err(RequestError::Protocol);
+    }
+    Ok((address, size))
+}
+
+pub fn block_device_read_view(
+    service_port: CapabilityDescriptor, block_index: Word, block_count: Word,
+) -> Result<Word, RequestError> {
+    let (status, bytes, _) = call_port(
+        service_port, BLOCK_DEVICE_REQUEST_READ_VIEW, block_index, block_count, 0, 0, 3,
+    )?;
+    if status != OS_RESPONSE_OK {
+        return Err(RequestError::Status(status));
+    }
+    Ok(bytes)
+}
+
 pub fn block_device_read(
     service_port: CapabilityDescriptor,
     block_index: Word,

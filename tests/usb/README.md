@@ -883,6 +883,11 @@ boundaries. A transport failure still disables the
 disk, and a failed write is never retried. Explicitly sized sessions keep
 their requested size.
 
+When `direct read view bytes=4194304` appears, ext2 can consume a single
+cold extent directly from a separate USB receive buffer. A failed read
+publishes no data. The view never backs metadata scratch, writeback or an
+application mapping. A mapping failure leaves normal block I/O available.
+
 Use `--usb-irq` to restrict QEMU's advertised message interrupts in the
 HID and storage smoke test. The default is `auto`. Check the serial log
 for the selected route. These commands use snapshots of a native image.

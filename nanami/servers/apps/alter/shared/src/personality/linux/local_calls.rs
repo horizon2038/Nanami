@@ -16,6 +16,7 @@ pub const ENTRY_BYTES: usize = 512;
 pub const IMAGE_OFFSET: usize = 7040;
 pub const UNKNOWN: Word = Word::MAX;
 pub const AGAIN: Word = (-11isize) as Word;
+pub const POLL_ALWAYS: u16 = 0x38; // POLLERR | POLLHUP | POLLNVAL
 const WAIT_PRIVATE: Word = 128;
 const WAKE_PRIVATE: Word = 129;
 const FD_COUNT: usize = 512;
@@ -125,6 +126,8 @@ pub enum Call {
     FileStatus(Word),
     FilePosition(Word),
     FutexCompare(Word),
+    Poll,
+    EmptyEpoll(Word),
     Read(Word),
     Stat(Word),
     Uname,
@@ -151,6 +154,10 @@ impl Call {
             SYS_FUTEX if b == WAKE_PRIVATE && a & 3 == 0 => Some(Self::Constant(0)),
             SYS_FUTEX if b == WAIT_PRIVATE && a & 3 == 0 && d == 0 =>
                 Some(Self::FutexCompare(byte_page(a, 4)?)),
+            SYS_POLL if c as i32 == 0 && b == 0 => Some(Self::Constant(0)),
+            SYS_POLL if c as i32 == 0 && b == 1 && a % 4 == 0 => Some(Self::Poll),
+            SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT if b != 0 && c as i32 > 0 && d as i32 == 0
+                && (number == SYS_EPOLL_WAIT || e == 0) => Some(Self::EmptyEpoll(a)),
             SYS_CLOCK_GETRES if (0..=9).contains(&(a as i32)) => Some(if b == 0 {
                 Self::Constant(0)
             } else { Self::Clock(ClockCall::Resolution) }),
@@ -242,7 +249,8 @@ impl Call {
                 let count = view.groups().len();
                 (size == 0 || count == 0).then_some(count)
             }
-            Self::Record(_) | Self::Clock(_) | Self::FutexCompare(_) => None,
+            Self::Record(_) | Self::Clock(_) | Self::FutexCompare(_)
+            | Self::Poll | Self::EmptyEpoll(_) => None,
             Self::Value(field) => Some(field.get(&view.settings())),
             Self::TaskId => Some(view.pid()),
             Self::Identity(nr) => view.identity(nr),
@@ -269,6 +277,8 @@ impl Call {
     pub fn admits(self, view: &impl View, result: Word) -> bool {
         match self {
             Self::FutexCompare(_) => result == AGAIN,
+            Self::Poll => result <= 1,
+            Self::EmptyEpoll(_) => result == 0,
             Self::Clock(query) => query.admits(&view.clock(), result),
             Self::Uname | Self::Priority | Self::Record(_) => result == 0,
             Self::Affinity => result == WORD && view.cpu_mask() != 0,
@@ -290,7 +300,7 @@ impl Call {
             Self::Clock(query) => query.writes(),
             Self::Groups(size) => size != 0 && result != 0,
             Self::Read(_) => result != 0,
-            Self::Stat(_) | Self::Uname | Self::ResIds(_) | Self::Priority | Self::Affinity | Self::Record(_) => true,
+            Self::Poll | Self::Stat(_) | Self::Uname | Self::ResIds(_) | Self::Priority | Self::Affinity | Self::Record(_) => true,
             _ => false,
         }
     }
@@ -302,6 +312,7 @@ impl Call {
             Self::Groups(size) if size >= result && result <= 16 => byte_page(b, result * 4),
             Self::Clock(query) => query.page([a, b, c]),
             Self::Record(record) => record.page([a, b, c]),
+            Self::Poll => byte_page(a, 8),
             Self::Stat(_) => word_page(b, STAT_WORDS * WORD),
             // A page-sized zero read can start at any byte. The controller
             // checks both pages when this crosses a boundary.
@@ -347,11 +358,14 @@ pub struct Snapshot {
     private_fd: Word,
     file_flags: Word,
     file_position: Word,
+    poll_fd: Word,
+    poll_mask: Word,
+    empty_epoll: Word,
     stat_fd: Word,
     stat: [Word; STAT_WORDS],
     files: [Descriptor; FD_COUNT],
 }
-const _: () = assert!(core::mem::size_of::<Snapshot>() == (18 + IDENTITIES.len() + STAT_WORDS) * WORD + core::mem::size_of::<Settings>() + 6 * WORD + FD_COUNT + 16 * 4);
+const _: () = assert!(core::mem::size_of::<Snapshot>() == (21 + IDENTITIES.len() + STAT_WORDS) * WORD + core::mem::size_of::<Settings>() + 6 * WORD + FD_COUNT + 16 * 4);
 
 // Parent and group changes revoke affected receivers before publication.
 pub const IDENTITIES: [Word; 6] = [
@@ -429,6 +443,9 @@ impl Snapshot {
             private_fd: UNKNOWN,
             file_flags: 0,
             file_position: UNKNOWN,
+            poll_fd: UNKNOWN,
+            poll_mask: 0,
+            empty_epoll: UNKNOWN,
             stat_fd: UNKNOWN,
             stat: [0; STAT_WORDS],
             files: core::array::from_fn(|fd| view.descriptor(fd).unwrap_or_default()),
@@ -462,6 +479,15 @@ impl Snapshot {
         }
     }
 
+    pub fn set_poll(&mut self, fd: u32, mask: i16) {
+        self.poll_fd = fd as Word;
+        self.poll_mask = mask as u16 as Word;
+    }
+
+    pub fn set_empty_epoll(&mut self, fd: Word) {
+        self.empty_epoll = fd;
+    }
+
     pub fn set_stat(&mut self, fd: Word, encode: impl FnOnce(&mut [Word; STAT_WORDS])) {
         encode(&mut self.stat);
         self.stat_fd = fd;
@@ -484,6 +510,9 @@ impl Snapshot {
     pub fn dispatch(&self, number: Word, args: [Word; 5], mut memory: impl UserMemory) -> Option<Word> {
         let call = Call::decode_for(self.pid, number, args)?;
         let args = [args[0], args[1], args[2]];
+        if let Call::EmptyEpoll(fd) = call {
+            return (fd != UNKNOWN && fd == self.empty_epoll).then_some(0);
+        }
         if let Call::FutexCompare(page) = call {
             // Read the current value, never the one seen at installation.
             // A match needs a serialized compare and park in the controller.
@@ -517,13 +546,27 @@ impl Snapshot {
     fn copyout(&self, call: Call, args: [Word; 3], count: Word, memory: &mut impl UserMemory) -> Option<Word> {
         if call.output_page(args, count)? != self.output_page { return None; }
         match call {
+            Call::Poll => {
+                // Re-read fd and events on every invocation. revents is the
+                // only field we publish, after validating the complete entry.
+                if self.poll_fd == UNKNOWN || memory.load_u32(args[0]) as Word != self.poll_fd {
+                    return None;
+                }
+                let events = memory.load_u32(args[0] + 4) as u16;
+                let returned = (events | POLL_ALWAYS) & self.poll_mask as u16;
+                memory.store_bytes(args[0] + 6, &returned.to_ne_bytes());
+                return Some(Word::from(returned != 0));
+            }
             Call::Record(record) => return record.write(&self.settings, args, memory),
             Call::Stat(fd) if fd == self.stat_fd && self.descriptor(fd).is_some() => {
                 for (index, value) in self.stat.iter().enumerate() {
                     memory.store(args[1] + index * WORD, *value);
                 }
             }
-            Call::Read(fd) if self.descriptor(fd)?.0 & Descriptor::ZERO != 0 => {
+            Call::Read(fd) => {
+                let flags = self.descriptor(fd)?.0;
+                if flags & Descriptor::EOF != 0 { return Some(0); }
+                if flags & Descriptor::ZERO == 0 { return None; }
                 if args[1] % PAGE + args[2] > self.output_pages * PAGE { return None; }
                 memory.zero(args[1], args[2]);
                 return Some(args[2]);
@@ -546,7 +589,7 @@ impl Snapshot {
                 }
                 return Some(count);
             }
-            _ => return call.resolve(self),
+            _ => return None,
         }
         Some(0)
     }

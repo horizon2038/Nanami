@@ -18,7 +18,8 @@ mod file_burst;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod native {
     use super::super::{
-        descriptors, identity, metadata, posix, private_memory, LinuxFile, LinuxFileKind, VirtualNode,
+        descriptors, guest_views, identity, local_readiness, metadata, posix, private_memory,
+        LinuxFile, LinuxFileKind, VirtualNode, LINUX_POLLERR, LINUX_POLLHUP, LINUX_POLLNVAL,
         STAT_SIZE, LINUX_FD_CLOEXEC, LINUX_F_GETFD, LINUX_F_GETFL,
     };
     use super::*;
@@ -27,6 +28,7 @@ mod native {
 
     use crate::UTD_IMAGE as CODE;
     const _: () = assert!(super::super::LINUX_IOV_MAX == local::IOV_MAX);
+    const _: () = assert!(local::POLL_ALWAYS == (LINUX_POLLERR | LINUX_POLLHUP | LINUX_POLLNVAL) as u16);
     const _: () = assert!(STAT_SIZE == local::STAT_WORDS * size_of::<Word>());
     const _: () = assert!(CODE.len() <= local::IMAGE_OFFSET);
     const _: () =
@@ -254,6 +256,13 @@ mod native {
             runtime.fault_routes[slot].set(Route::Central);
             return Ok(());
         }
+        if let local::Call::EmptyEpoll(fd) = call {
+            if files.is_empty() || !local_readiness::empty_epoll(runtime, pid, fd) {
+                runtime.fault_routes[slot].set(Route::Cooling(64));
+                return Ok(());
+            }
+            state.set_empty_epoll(fd);
+        }
         if call.writes_memory(result as Word) {
             if let local::Call::Stat(fd) = call {
                 let Some(stat) = files.get(fd).copied().and_then(metadata::fixed_descriptor_stat) else {
@@ -275,6 +284,21 @@ mod native {
             }) {
                 runtime.fault_routes[slot].set(Route::Central);
                 return Ok(());
+            }
+            if let local::Call::Poll = call {
+                // The sample only selects an FD. Authorize both reading and
+                // writing this private page. Dispatch checks the FD anew.
+                let selected = (!files.is_empty()
+                    && runtime.memory_access_allowed(pid, args[0] & !(local::PAGE - 1), local::PAGE, 1))
+                    .then(|| guest_views::inspect_cached(runtime, pid, args[0], 4, |address| {
+                        unsafe { (address as *const i32).read_unaligned() }
+                    })).flatten()
+                    .and_then(|fd| local_readiness::poll_mask(runtime, pid, fd).map(|mask| (fd, mask)));
+                let Some((fd, mask)) = selected else {
+                    runtime.fault_routes[slot].set(Route::Cooling(64));
+                    return Ok(());
+                };
+                state.set_poll(fd as u32, mask);
             }
             // Future local writes can target any validated span in these pages.
             private_memory::invalidate_write_origin(runtime, pid);

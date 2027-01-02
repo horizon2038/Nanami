@@ -559,6 +559,8 @@ mod eventfd;
 mod unix;
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/unix_message.rs"]
 mod unix_message;
+#[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/local_readiness.rs"]
+mod local_readiness;
 use unix::*;
 fn call(r: &mut Runtime, pid: Word, nr: Word, args: [Word; 6]) -> EmulationAction {
     unix::dispatch(r, pid, LinuxSyscallContext { number: nr, args }).unwrap()
@@ -3826,4 +3828,72 @@ fn waitall_returns_a_short_read_at_eof_or_on_nonblocking_and_message_sockets() {
         assert_eq!(call(&mut r, 10, SYS_RECVFROM, args), EmulationAction::Return(2));
         assert_eq!(&output, b"ok\0\0");
     }
+}
+
+#[test]
+fn private_readiness_excludes_remote_fds_and_queued_rights_on_either_end() {
+    use unix_sockets::{Address, Packet};
+    let mut r = Runtime::new();
+    let [a, b] = pair(&mut r, LINUX_SOCK_STREAM);
+    let input = r.linux_file(10, b as Word).unwrap();
+    let output = r.linux_file(10, a as Word).unwrap();
+    let initial = unix::readiness(&r, input.resource).unwrap();
+    assert_eq!(local_readiness::poll_mask(&r, 10, b), Some(initial));
+    for held in [input, output] {
+        let remote = r.allocate_linux_file(20, held, 0).unwrap();
+        assert_eq!(local_readiness::poll_mask(&r, 10, b), None);
+        r.clear_linux_file(20, remote).unwrap();
+        let socket = r.unix_sockets.get_mut(output.resource).unwrap();
+        socket.packets.push_back(Packet {
+            sender: Default::default(), data: vec![1], offset: 0,
+            rights: vec![held], source: Address::UNNAMED,
+        });
+        socket.queued_bytes = 1;
+        socket.queued_rights = 1;
+        assert_eq!(local_readiness::poll_mask(&r, 10, b), None);
+        let socket = r.unix_sockets.get_mut(output.resource).unwrap();
+        socket.packets.clear();
+        socket.queued_bytes = 0;
+        socket.queued_rights = 0;
+        assert_eq!(local_readiness::poll_mask(&r, 10, b), Some(initial));
+    }
+    let [_, d] = pair(&mut r, LINUX_SOCK_DGRAM);
+    assert_eq!(local_readiness::poll_mask(&r, 10, d), None);
+    assert_eq!(local_readiness::poll_mask(&r, 10, -1), Some(0));
+    assert_eq!(local_readiness::poll_mask(&r, 10, i32::MAX), Some(LINUX_POLLNVAL));
+}
+
+#[test]
+fn local_epoll_requires_private_ownership_and_quiet_level_triggered_sources() {
+    use poll_objects::{Epoll, Object, Watch, EPOLL_EDGE};
+    let mut r = Runtime::new();
+    let [a, b] = pair(&mut r, LINUX_SOCK_STREAM);
+    let input = r.linux_file(10, b as Word).unwrap();
+    let output = r.linux_file(10, a as Word).unwrap();
+    let id = r.poll_objects.insert(Object::Epoll(Epoll {
+        watches: vec![Watch {
+            fd: b as Word, file: input, terminal: 0, events: LINUX_POLLIN as u32,
+            data: 1, armed: true, pending: u32::MAX,
+        }],
+        cursor: 0, source_mask: core::cell::Cell::new(None),
+    })).unwrap();
+    let epoll = LinuxFile { kind: LinuxFileKind::Epoll, resource: id, ..LinuxFile::EMPTY };
+    let fd = r.allocate_linux_file(10, epoll, 0).unwrap();
+    assert!(local_readiness::empty_epoll(&r, 10, fd));
+    for file in [output, input, epoll] {
+        let other = r.allocate_linux_file(20, file, 0).unwrap();
+        assert!(!local_readiness::empty_epoll(&r, 10, fd));
+        r.clear_linux_file(20, other).unwrap();
+    }
+    for events in [EPOLL_EDGE, 1 << 30, LINUX_POLLOUT as u32] {
+        let Some(Object::Epoll(obj)) = r.poll_objects.get_mut(id) else { unreachable!() };
+        obj.watches[0].events = events;
+        assert!(!local_readiness::empty_epoll(&r, 10, fd));
+    }
+    let Some(Object::Epoll(obj)) = r.poll_objects.get_mut(id) else { unreachable!() };
+    obj.watches[0].events = LINUX_POLLIN as u32;
+    assert!(local_readiness::empty_epoll(&r, 10, fd));
+    assert_eq!(send(&mut r, a, b"x"), EmulationAction::Return(1));
+    assert!(!local_readiness::empty_epoll(&r, 10, fd));
+    assert_ne!(local_readiness::poll_mask(&r, 10, b).unwrap() & LINUX_POLLIN, 0);
 }

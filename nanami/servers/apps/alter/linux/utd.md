@@ -201,6 +201,16 @@ payload pointer. A mapping change
 requires handback first. No controller alias, heap address or capability
 is passed to the receiver.
 
+For zero-time polls the controller checks which descriptions can change
+without running this task. A single pollfd can refer to a regular file,
+a fixed virtual descriptor or a private unnamed UNIX stream or sequenced
+packet pair. Both ends must be reachable only through the current task.
+A parked reader, queued SCM_RIGHTS transfer, external alias or shared
+descriptor table prevents admission. The receiver rereads the descriptor
+and requested events before storing revents. An empty level-triggered epoll
+wait can stay local only while the epoll object and all watched pairs pass
+the same ownership checks. A bounded scan can decline this optimization.
+
 For output, the receiver needs a current writable private RAM view.
 A /dev/zero read of up to 4,096 bytes can span two adjacent pages. The
 controller checks each lease. Alpha checks each hardware translation and
@@ -288,7 +298,8 @@ The AArch64 table includes placeholders for calls absent from its ABI.
 | Controller | `fsync` `fdatasync` `sync` `syncfs` `sync_file_range` `fallocate` `ftruncate` `fadvise64` `flock` | Provider state, durability, grants or lock ownership must survive cancellation. |
 | Controller | `socket` `socketpair` `bind` `connect` `accept` `accept4` `listen` `shutdown` `setsockopt` `getsockopt` `getpeername` `getsockname` | The UNIX socket registry and network providers own endpoints and peer state. |
 | Controller | `recvfrom` `recvmsg` `sendto` `sendmsg` `sendmmsg` | Even EAGAIN needs current queues. Payload copies, credentials and descriptor transfers require coordinated commit. |
-| Controller | `select` `pselect6` `poll` `ppoll` `epoll_create` `epoll_create1` `epoll_ctl` `epoll_wait` `epoll_pwait` | Couple the readiness check with waiter registration, masks and timeout handling to avoid lost wakeups. |
+| Local | `poll` `epoll_wait` `epoll_pwait` | Zero timeout only. Up to one stable pollfd or an empty result for a private epoll object. A signal mask, timed wait or mutable provider needs the controller. |
+| Controller | `select` `pselect6` `ppoll` `epoll_create` `epoll_create1` `epoll_ctl` | Couple the readiness check with waiter registration, masks and timeout handling to avoid lost wakeups. |
 | Controller | `eventfd` `eventfd2` `inotify_init` `inotify_init1` `inotify_add_watch` `inotify_rm_watch` `io_uring_setup` `io_uring_register` `io_uring_enter` `ioctl` | Live device state, notifications, rings or descriptor registration require shared ownership. |
 | Controller | `mmap` `mprotect` `munmap` `mremap` `madvise` `mlock` `munlock` `mincore` `msync` `shmget` `shmctl` `shmat` `shmdt` | Detach before any VM observation or mutation. Alpha owns backing, page-table edits and publication. |
 | Controller | `clone` `clone3` `fork` `vfork` `execve` `exit` `exit_group` `wait4` `waitid` | Process identity, peer lifetimes, image replacement and reaping must remain serialized. |

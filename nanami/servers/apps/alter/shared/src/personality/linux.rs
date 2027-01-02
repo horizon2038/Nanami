@@ -416,6 +416,9 @@ mod priority;
 pub(crate) mod drm_surface;
 #[path = "linux/deferred_mmap.rs"]
 pub mod deferred_mmap;
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+#[path = "linux/local_readiness.rs"]
+mod local_readiness;
 #[path = "linux/fault_peer.rs"]
 pub mod fault_peer;
 #[cfg(target_os = "none")]

@@ -686,3 +686,62 @@ fn private_futex_wait_rechecks_the_word_and_only_returns_again() {
         assert_eq!(state.dispatch(SYS_FUTEX, request, reject), None);
     }
 }
+
+#[test]
+fn local_poll_checks_the_live_fd_and_interest_bits_before_modifying_revents() {
+    struct Entry([u8; 8]);
+    impl local::UserMemory for &mut Entry {
+        fn load(&mut self, _: Word) -> Word { unreachable!() }
+        fn load_u32(&mut self, p: Word) -> u32 {
+            let i = p - PAGE - 4;
+            u32::from_ne_bytes(self.0[i..i+4].try_into().unwrap())
+        }
+        fn store(&mut self, _: Word, _: Word) { unreachable!() }
+        fn store_byte(&mut self, p: Word, value: u8) {
+            assert!(matches!(p - PAGE, 10 | 11));
+            self.0[p - PAGE - 4] = value;
+        }
+    }
+    let mut state = local::Snapshot::capture(&Guest::default());
+    let args = [PAGE + 4, 1, 0];
+    let reject = |_| unreachable!("unexpected read");
+    assert_eq!(state.execute(SYS_POLL, [0, 0, 0], reject), Some(0));
+    let call = local::Call::decode_for(42, SYS_POLL, [args[0], 1, 0, 0, 0]).unwrap();
+    assert_eq!(state.authorize_call(call, args, 0), Some(PAGE));
+    assert_eq!(state.execute(SYS_POLL, args, reject), None);
+    state.set_poll(7, 4);
+    let mut entry = Entry([7, 0, 0, 0, 1, 0, 0xff, 0xff]);
+    assert_eq!(state.execute(SYS_POLL, args, &mut entry), Some(0));
+    assert_eq!(entry.0, [7, 0, 0, 0, 1, 0, 0, 0]);
+    entry.0[4] = 5;
+    assert_eq!(state.execute(SYS_POLL, args, &mut entry), Some(1));
+    assert_eq!(entry.0, [7, 0, 0, 0, 5, 0, 4, 0]);
+    state.set_poll(7, 0x38);
+    assert_eq!(state.execute(SYS_POLL, args, &mut entry), Some(1));
+    assert_eq!(entry.0[6], 0x38);
+    entry.0[0] = 8;
+    assert_eq!(state.execute(SYS_POLL, args, &mut entry), None);
+    assert_eq!(entry.0[6], 0x38);
+    for arg in [[PAGE, 1, 1], [PAGE, 2, 0], [PAGE + 1, 1, 0],
+        [PAGE + 4092, 1, 0], [PAGE * 2, 1, 0], [0, 1, 0]] {
+        assert_eq!(state.execute(SYS_POLL, arg, reject), None);
+    }
+}
+
+#[test]
+fn empty_epoll_requires_a_proven_object_zero_timeout_and_no_signal_mask() {
+    let mut state = local::Snapshot::capture(&Guest::default());
+    let reject = |_| unreachable!("empty epoll has no guest-memory access");
+    let args = [8, PAGE, 1, 0, 0];
+    assert_eq!(state.dispatch(SYS_EPOLL_WAIT, args, reject), None);
+    assert_eq!(state.dispatch(SYS_EPOLL_WAIT, [Word::MAX, PAGE, 1, 0, 0], reject), None);
+    state.set_empty_epoll(8);
+    for number in [SYS_EPOLL_WAIT, SYS_EPOLL_PWAIT] {
+        assert_eq!(state.dispatch(number, args, reject), Some(0));
+        for bad in [[7, PAGE, 1, 0, 0], [8, 0, 1, 0, 0], [8, PAGE, 0, 0, 0],
+            [8, PAGE, Word::MAX, 0, 0], [8, PAGE, 1, 1, 0], [8, PAGE, 1, Word::MAX, 0]] {
+            assert_eq!(state.dispatch(number, bad, reject), None);
+        }
+    }
+    assert_eq!(state.dispatch(SYS_EPOLL_PWAIT, [8, PAGE, 1, 0, PAGE], reject), None);
+}

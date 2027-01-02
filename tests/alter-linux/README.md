@@ -685,7 +685,9 @@ the same disk. Require status zero and the corresponding `-PASS` line.
 - `utd-futex` checks untimed private wait mismatches, a matching wait
   interrupted by a signal, alignment, timeouts and a real pthread wake.
 - `utd-readiness` varies poll interests, closes descriptors and checks both
-  local and cross-process socket wakeups for poll and epoll.
+  local and cross-process socket wakeups for poll and epoll. It also
+  checks nonblocking recvmsg and recvfrom across vector changes, data
+  arrival and shutdown.
 - [`posix-library`](../native-performance/posix-io.md) checks file operations,
   advisory locks and the replacement of a symlink by a child process.
 - `posix-descriptors` opens 4,096 regular files and duplicates each

@@ -19,6 +19,8 @@ pub const AGAIN: Word = (-11isize) as Word;
 pub const POLL_ALWAYS: u16 = 0x38; // POLLERR | POLLHUP | POLLNVAL
 const WAIT_PRIVATE: Word = 128;
 const WAKE_PRIVATE: Word = 129;
+const DONTWAIT: Word = 0x40;
+const MSG_HEADER_BYTES: Word = 7 * WORD;
 const FD_COUNT: usize = 512;
 const FD_BYTES: usize = FD_COUNT / 2;
 pub const PAGE: Word = 4096;
@@ -130,6 +132,7 @@ pub enum Call {
     FutexCompare(Word),
     Poll,
     EmptyEpoll(Word),
+    TryReceive { fd: Word, page: Word },
     Read(Word),
     Stat(Word),
     Uname,
@@ -156,6 +159,10 @@ impl Call {
             SYS_FUTEX if b == WAKE_PRIVATE && a & 3 == 0 => Some(Self::Constant(0)),
             SYS_FUTEX if b == WAIT_PRIVATE && a & 3 == 0 && d == 0 =>
                 Some(Self::FutexCompare(byte_page(a, 4)?)),
+            SYS_RECVFROM if d == DONTWAIT && b != 0 && (c as isize) > 0 =>
+                Some(Self::TryReceive { fd: a, page: 0 }),
+            SYS_RECVMSG if c == DONTWAIT =>
+                Some(Self::TryReceive { fd: a, page: word_page(b, MSG_HEADER_BYTES)? }),
             SYS_POLL if c as i32 == 0 && b == 0 => Some(Self::Constant(0)),
             SYS_POLL if c as i32 == 0 && b == 1 && a % 4 == 0 => Some(Self::Poll),
             SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT if b != 0 && c as i32 > 0 && d as i32 == 0
@@ -252,7 +259,7 @@ impl Call {
                 (size == 0 || count == 0).then_some(count)
             }
             Self::Record(_) | Self::Clock(_) | Self::FutexCompare(_)
-            | Self::Poll | Self::EmptyEpoll(_) => None,
+            | Self::Poll | Self::EmptyEpoll(_) | Self::TryReceive { .. } => None,
             Self::Value(field) => Some(field.get(&view.settings())),
             Self::TaskId => Some(view.pid()),
             Self::Identity(nr) => view.identity(nr),
@@ -278,7 +285,7 @@ impl Call {
     /// user memory a second time to predict the result of a future call.
     pub fn admits(self, view: &impl View, result: Word) -> bool {
         match self {
-            Self::FutexCompare(_) => result == AGAIN,
+            Self::FutexCompare(_) | Self::TryReceive { .. } => result == AGAIN,
             Self::Poll => result <= 1,
             Self::EmptyEpoll(_) => result == 0,
             Self::Clock(query) => query.admits(&view.clock(), result),
@@ -333,6 +340,7 @@ impl Call {
 
     pub fn input_page(self) -> Option<Word> {
         match self {
+            Self::TryReceive { page, .. } if page != 0 => Some(page),
             Self::FutexCompare(page) | Self::ReadVector { page, .. } | Self::DiscardVector { page, .. } => Some(page),
             _ => None,
         }
@@ -363,11 +371,12 @@ pub struct Snapshot {
     poll_fd: Word,
     poll_mask: Word,
     empty_epoll: Word,
+    empty_socket: Word,
     stat_fd: Word,
     stat: [Word; STAT_WORDS],
     files: [u8; FD_BYTES],
 }
-const _: () = assert!(core::mem::size_of::<Snapshot>() == (21 + IDENTITIES.len() + STAT_WORDS) * WORD + core::mem::size_of::<Settings>() + 6 * WORD + FD_BYTES + 16 * 4);
+const _: () = assert!(core::mem::size_of::<Snapshot>() == (22 + IDENTITIES.len() + STAT_WORDS) * WORD + core::mem::size_of::<Settings>() + 6 * WORD + FD_BYTES + 16 * 4);
 
 // Parent and group changes revoke affected receivers before publication.
 pub const IDENTITIES: [Word; 6] = [
@@ -448,6 +457,7 @@ impl Snapshot {
             poll_fd: UNKNOWN,
             poll_mask: 0,
             empty_epoll: UNKNOWN,
+            empty_socket: UNKNOWN,
             stat_fd: UNKNOWN,
             stat: [0; STAT_WORDS],
             files: core::array::from_fn(|index| {
@@ -489,6 +499,10 @@ impl Snapshot {
         self.poll_mask = mask as u16 as Word;
     }
 
+    pub fn set_empty_socket(&mut self, fd: Word) {
+        self.empty_socket = fd;
+    }
+
     pub fn set_empty_epoll(&mut self, fd: Word) {
         self.empty_epoll = fd;
     }
@@ -517,6 +531,22 @@ impl Snapshot {
         let args = [args[0], args[1], args[2]];
         if let Call::EmptyEpoll(fd) = call {
             return (fd != UNKNOWN && fd == self.empty_epoll).then_some(0);
+        }
+        if let Call::TryReceive { fd, page } = call {
+            if fd == UNKNOWN || fd != self.empty_socket { return None; }
+            // recvfrom reaches the empty queue before touching a non-null
+            // buffer. recvmsg first imports the header and every iovec.
+            if page != 0 {
+                if page != self.input_page { return None; }
+                let iov = memory.load(args[1] + 2 * WORD);
+                let count = memory.load(args[1] + 3 * WORD);
+                if !(1..=IOV_MAX).contains(&count) || word_page(iov, count * IOV_BYTES)? != page
+                    || Self::vector_length(iov, count, |p| memory.load(p))? == 0
+                {
+                    return None;
+                }
+            }
+            return Some(AGAIN);
         }
         if let Call::FutexCompare(page) = call {
             // Read the current value, never the one seen at installation.

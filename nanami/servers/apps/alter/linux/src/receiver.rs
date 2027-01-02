@@ -19,6 +19,8 @@ use bounds::priority_bound;
 #[allow(dead_code)]
 #[path = "../../shared/src/personality/linux/fixed_abi.rs"]
 mod fixed_abi;
+// Admission and snapshot construction are compiled into the controller.
+#[allow(dead_code)]
 #[path = "../../shared/src/personality/linux/local_calls.rs"]
 mod local;
 

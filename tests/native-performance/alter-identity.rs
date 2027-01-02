@@ -295,6 +295,7 @@ fn local_output_checks_the_current_span_before_storing_any_words() {
     assert_eq!(state.execute(SYS_READ, read, Output(&mut writes)), None);
     assert!(writes.is_empty());
     assert_eq!(state.authorize_call(local::Call::Read(6), read, local::PAGE), Some(page));
+    assert_eq!(state.output_page_count(), 2);
     assert_eq!(state.required_pages(), Some((page, true, 2)));
     assert_eq!(state.execute(SYS_READ, [6, page + local::PAGE + 1, local::PAGE], Output(&mut writes)), None);
     assert_eq!(state.execute(SYS_READ, [6, page, local::PAGE + 1], Output(&mut writes)), None);
@@ -751,4 +752,48 @@ fn empty_epoll_requires_a_proven_object_zero_timeout_and_no_signal_mask() {
         }
     }
     assert_eq!(state.dispatch(SYS_EPOLL_PWAIT, [8, PAGE, 1, 0, PAGE], reject), None);
+}
+
+#[test]
+fn empty_receive_revalidates_flags_vector_and_nonzero_capacity_on_each_fault() {
+    let mut state = local::Snapshot::capture(&Guest::default());
+    let msg = PAGE + 64;
+    let iov = PAGE + 128;
+    let header = [7, msg, 0x40, 0, 0];
+    let scalar = [7, 1, 1, 0x40, 0];
+    let cold = |_| panic!("unauthorized guest memory load");
+    assert_eq!(state.dispatch(SYS_RECVFROM, scalar, cold), None);
+    state.set_empty_socket(7);
+    assert_eq!(state.dispatch(SYS_RECVFROM, scalar, cold), Some(local::AGAIN));
+    assert_eq!(state.dispatch(SYS_RECVMSG, header, cold), None);
+    for args in [[6, 1, 1, 0x40, 0], [7, 0, 1, 0x40, 0], [7, 1, 0, 0x40, 0],
+        [7, 1, 1, 0, 0], [7, 1, 1, 0x41, 0], [7, 1, Word::MAX, 0x40, 0]]
+    {
+        assert_eq!(state.dispatch(SYS_RECVFROM, args, cold), None);
+    }
+    state.authorize_input(PAGE);
+    for args in [[8, msg, 0x40, 0, 0], [7, msg, 0, 0, 0], [7, msg, 0x41, 0, 0],
+        [7, msg + 1, 0x40, 0, 0], [7, PAGE + 4048, 0x40, 0, 0], [7, msg + 4096, 0x40, 0, 0]]
+    {
+        assert_eq!(state.dispatch(SYS_RECVMSG, args, cold), None);
+    }
+    let run = |vector, count, base, first, last| {
+        state.dispatch(SYS_RECVMSG, header, |p| {
+            if p == msg + 16 { return vector; }
+            if p == msg + 24 { return count; }
+            assert!((iov..iov + 32).contains(&p));
+            [base, first, 1, last][(p - iov) / 8]
+        })
+    };
+    assert_eq!(run(iov, 2, 0, 0, 1), Some(local::AGAIN));
+    assert_eq!(run(iov, 1, 1, 2, 0), Some(local::AGAIN));
+    assert_eq!(run(iov, 2, 0, 1, 2), None);
+    assert_eq!(run(iov, 2, 1, 0, 0), None);
+    assert_eq!(run(iov, 2, 1, Word::MAX, 1), None);
+    assert_eq!(run(iov, 2, 1, isize::MAX as Word, 1), None);
+    for (vector, count) in [(iov, 0), (iov, 17), (iov, Word::MAX), (0, 1),
+        (iov + 1, 1), (PAGE + 4080, 2), (iov + 4096, 1)]
+    {
+        assert_eq!(run(vector, count, 1, 1, 1), None);
+    }
 }

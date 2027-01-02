@@ -62,6 +62,16 @@ pub(super) fn poll_mask(runtime: &Runtime, pid: Word, fd: i32) -> Option<i16> {
     }
 }
 
+/// Only EAGAIN on a nonempty receive buffer. The same readiness
+/// computation includes buffered messages, EOF and pending resets.
+pub(super) fn empty_socket(runtime: &Runtime, pid: Word, fd: Word) -> bool {
+    let Some(file) = runtime.linux_file(pid, fd).filter(|f| f.kind == LinuxFileKind::SocketUnix)
+        else { return false; };
+    let mut budget = FILE_BUDGET;
+    private_pair(runtime, pid, file, &mut budget)
+        .is_some_and(|mask| mask & (LINUX_POLLIN | LINUX_POLLERR | LINUX_POLLHUP) == 0)
+}
+
 /// Only an empty level-triggered poll can skip the event copy, rotation
 /// and one-shot transitions. Recheck the entire interest set at admission.
 pub(super) fn empty_epoll(runtime: &Runtime, pid: Word, fd: Word) -> bool {

@@ -7,6 +7,8 @@ use nanami_runtime::{ipc::ServiceRequest, Word};
 #[cfg(target_arch = "x86_64")]
 use super::{arch_syscalls::*, fixed_abi, scheduler::priority_bound};
 #[cfg(target_arch = "x86_64")]
+// The separately linked RX image uses the dispatch half of this module.
+#[allow(dead_code)]
 #[path = "local_calls.rs"]
 mod local;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -182,7 +184,8 @@ mod native {
         }
         let Some(call) =
             local::Call::decode_for(pid, number, [args[0], args[1], args[2], args[3], args[4]])
-                .filter(|call| result >= 0 || matches!(call, local::Call::FutexCompare(_)))
+                .filter(|call| result >= 0 || matches!(call,
+                    local::Call::FutexCompare(_) | local::Call::TryReceive { .. }))
         else {
             // The original lookup already supplied the route. Only a broken
             // run of eligible calls needs an update to the task record.
@@ -255,6 +258,13 @@ mod native {
         if !call.admits(&state, result as Word) {
             runtime.fault_routes[slot].set(Route::Central);
             return Ok(());
+        }
+        if let local::Call::TryReceive { fd, .. } = call {
+            if files.is_empty() || !local_readiness::empty_socket(runtime, pid, fd) {
+                runtime.fault_routes[slot].set(Route::Cooling(64));
+                return Ok(());
+            }
+            state.set_empty_socket(fd);
         }
         if let local::Call::EmptyEpoll(fd) = call {
             if files.is_empty() || !local_readiness::empty_epoll(runtime, pid, fd) {

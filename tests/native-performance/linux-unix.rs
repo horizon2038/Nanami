@@ -3897,3 +3897,39 @@ fn local_epoll_requires_private_ownership_and_quiet_level_triggered_sources() {
     assert!(!local_readiness::empty_epoll(&r, 10, fd));
     assert_ne!(local_readiness::poll_mask(&r, 10, b).unwrap() & LINUX_POLLIN, 0);
 }
+
+#[test]
+fn empty_receive_requires_exclusive_connected_pair_without_eof_reset_or_packets() {
+    use unix_sockets::{Address, Packet};
+    let mut r = Runtime::new();
+    for kind in [LINUX_SOCK_STREAM, SOCK_SEQPACKET] {
+        let [a, b] = pair(&mut r, kind);
+        let input = r.linux_file(10, b as Word).unwrap();
+        let output = r.linux_file(10, a as Word).unwrap();
+        let empty = |r: &Runtime| local_readiness::empty_socket(r, 10, b as Word);
+        assert!(empty(&r));
+        for held in [input, output] {
+            let remote = r.allocate_linux_file(20, held, 0).unwrap();
+            assert!(!empty(&r));
+            r.clear_linux_file(20, remote).unwrap();
+        }
+        r.unix_sockets.get_mut(input.resource).unwrap().reset_pending = true;
+        assert!(!empty(&r));
+        r.unix_sockets.get_mut(input.resource).unwrap().reset_pending = false;
+        r.unix_sockets.get_mut(output.resource).unwrap().write_closed = true;
+        assert!(!empty(&r));
+        r.unix_sockets.get_mut(output.resource).unwrap().write_closed = false;
+        r.unix_sockets.get_mut(input.resource).unwrap().read_closed = true;
+        assert!(!empty(&r));
+        r.unix_sockets.get_mut(input.resource).unwrap().read_closed = false;
+        assert!(empty(&r));
+        r.unix_sockets.get_mut(input.resource).unwrap().packets.push_back(Packet {
+            sender: Default::default(), data: vec![1], offset: 0,
+            rights: Vec::new(), source: Address::UNNAMED,
+        });
+        assert!(!empty(&r));
+    }
+    let [_, d] = pair(&mut r, LINUX_SOCK_DGRAM);
+    assert!(!local_readiness::empty_socket(&r, 10, d as Word));
+    assert!(!local_readiness::empty_socket(&r, 10, Word::MAX));
+}

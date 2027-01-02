@@ -211,6 +211,14 @@ and requested events before storing revents. An empty level-triggered epoll
 wait can stay local only while the epoll object and all watched pairs pass
 the same ownership checks. A bounded scan can decline this optimization.
 
+For MSG_DONTWAIT on the same private pairs, a receiver can report EAGAIN
+while no packet, EOF or reset is pending. It never consumes a message.
+Each recvmsg checks the current header and complete iovec array on the
+admitted input page, including the vector count, null buffers and total
+capacity. A zero-capacity call, a flag change or a different socket forces
+handback. A send, shutdown, fork or descriptor transfer must also pass
+through the controller before the socket can change.
+
 For output, the receiver needs a current writable private RAM view.
 A /dev/zero read of up to 4,096 bytes can span two adjacent pages. The
 controller checks each lease. Alpha checks each hardware translation and
@@ -297,7 +305,8 @@ The AArch64 table includes placeholders for calls absent from its ABI.
 | Controller | `chown` `lchown` `fchown` `fchownat` `chmod` `fchmod` `fchmodat` `fchmodat2` `utimes` `utimensat` `futimesat` | Authorize and update inode metadata once. |
 | Controller | `fsync` `fdatasync` `sync` `syncfs` `sync_file_range` `fallocate` `ftruncate` `fadvise64` `flock` | Provider state, durability, grants or lock ownership must survive cancellation. |
 | Controller | `socket` `socketpair` `bind` `connect` `accept` `accept4` `listen` `shutdown` `setsockopt` `getsockopt` `getpeername` `getsockname` | The UNIX socket registry and network providers own endpoints and peer state. |
-| Controller | `recvfrom` `recvmsg` `sendto` `sendmsg` `sendmmsg` | Even EAGAIN needs current queues. Payload copies, credentials and descriptor transfers require coordinated commit. |
+| Local | `recvfrom` `recvmsg` | MSG_DONTWAIT and positive capacity on a verified empty private UNIX pair. Only EAGAIN. |
+| Controller | `sendto` `sendmsg` `sendmmsg` | Payload copies, credentials and descriptor transfers require coordinated commit. |
 | Local | `poll` `epoll_wait` `epoll_pwait` | Zero timeout only. Up to one stable pollfd or an empty result for a private epoll object. A signal mask, timed wait or mutable provider needs the controller. |
 | Controller | `select` `pselect6` `ppoll` `epoll_create` `epoll_create1` `epoll_ctl` | Couple the readiness check with waiter registration, masks and timeout handling to avoid lost wakeups. |
 | Controller | `eventfd` `eventfd2` `inotify_init` `inotify_init1` `inotify_add_watch` `inotify_rm_watch` `io_uring_setup` `io_uring_register` `io_uring_enter` `ioctl` | Live device state, notifications, rings or descriptor registration require shared ownership. |

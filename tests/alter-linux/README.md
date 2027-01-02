@@ -45,13 +45,12 @@ Run again with `--statx` to measure a warmed descriptor on a different file
 on the same mount. This checks inode, type and size on every call and exposes
 any remaining waits at the filesystem even when the controller can make progress.
 
-Build both Alter/Linux and POSIX with `NANAMI_POSIX_QUEUED_IO=sync`
-(the default on x86_64) to park only fsync and fdatasync callers. This
-mode shares one control page and leaves reads and writes on their existing
-paths. Compare duration and gap against `NANAMI_POSIX_QUEUED_IO=0`.
-The sync caller can wait longer under load. If ext2 cannot register
-asynchronous completions, POSIX performs the sync directly. The separate
-`=1` transfer mode retains its usual queue ordering.
+Build Alter/Linux with `NANAMI_POSIX_QUEUED_IO=sync` (the default on
+x86_64) to queue only fsync and fdatasync in the linked POSIX library.
+Reads and writes keep their usual paths. Compare duration and gap against
+`NANAMI_POSIX_QUEUED_IO=0`. The sync caller can wait longer under load.
+If ext2 cannot register asynchronous completions, Alter performs the sync
+directly. Use `=1` to test queued transfers separately.
 
 `ext2-bulk-read.c` checks cached data across large reads and a partial
 overwrite spanning two 4 KiB blocks. Build it with
@@ -71,8 +70,8 @@ checks that its own pages retain their original contents.
 
 Build with `cc -O2 -pthread queued-io-peers.c -o queued-io-peers`. Run in a
 writable ext2 directory in the Debian guest. For the queued path, enable
-`NANAMI_POSIX_QUEUED_IO=1` on Alter and POSIX, and
-`NANAMI_POSIX_QUEUED_VECTORS=1` on Alter. Check the Alter queue registration
+`NANAMI_POSIX_QUEUED_IO=1` and `NANAMI_POSIX_QUEUED_VECTORS=1` when
+building Alter/Linux. Check the Alter queue registration
 in the boot log, process exit zero and `QUEUED-IO-PEERS-PASS`. The guest
 workload exercises scheduling races. The native tests in `linux-queued-io`
 control the exact order of mapping changes and provider completions.
@@ -229,9 +228,8 @@ exercise isolated invalidation, CLONE_VM, stale generations and failures.
 `linux-scheduler` checks normal-policy setters/getters, Linux priority bounds,
 PID/domain validation and guest-memory failures. Realtime changes return EPERM
 rather than pretending to grant native authority. `posix-io` also verifies that
-dup2-created regular files at descriptors 0, 1 and 2 retain positioned I/O,
-instead of being misclassified as console placeholders. Rebuild the POSIX
-server in the rootfs as well as Alter to receive that fix.
+dup2-created regular files at descriptors 0, 1 and 2 retain positioned I/O.
+Alter includes the POSIX library in its executable.
 
 ## Kernel ABI boundary and Debian performance
 
@@ -339,12 +337,10 @@ alternating stack, heap and DSO buffers do not continuously displace each other.
 Every mapping mutation still revokes stale proofs, including CLONE_VM aliases;
 backing and Alpha permission checks are not bypassed.
 
-An active native POSIX descriptor 0, 1 or 2 is a valid file reference. Alter now
-accepts the first backend duplicate rather than allocating these three numbers,
-allocating another descriptor and closing the temporary references. That changes
-the empty-low-descriptor case from seven backend RPCs to one. `linux-posix-dup`
-checks this call count and error handling; `posix-io` checks actual low-numbered
-backend descriptions, I/O, close and reference lifetime.
+An active native POSIX descriptor 0, 1 or 2 is a valid file reference. Alter
+accepts the first duplicate the local descriptor table allocates.
+`linux-posix-dup` checks that one call suffices and covers error handling.
+`posix-io` checks low-numbered descriptions, I/O, close and reference lifetime.
 
 Alpha's user-level physical-allocation metadata activates an exact-key hash
 index only after an ownership lookup walks 1,024 records. This is an optimization
@@ -3055,8 +3051,8 @@ a timer, the final retry, timeout accounting, and error propagation.
 - Short guest paths start with a 128-byte read, growing subsequent reads rather
   than copying a whole page for every path.
 - Launch stack buffers are reused, and replaced ELF buffers are released.
-- Positioned I/O is one POSIX request, with direct-buffer reads where available;
-  it does not emulate offsets using seek/read/seek.
+- Positioned I/O passes an explicit offset to the POSIX library and uses
+  direct-buffer reads where available.
 
 These are structural reductions, not a claimed measured speedup percentage.
 The Alter architecture-specific register writeback code is unchanged. A9N changes are

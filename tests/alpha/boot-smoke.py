@@ -106,9 +106,8 @@ with (output / "qemu.log").open("w") as errors, (output / "monitor.log").open("w
                     time.sleep(0.15)
                     continue
                 if args.arch == "aarch64" and not args.expect_suspend:
-                    # Alter registers only after connecting to POSIX and
-                    # attaching its shared buffers through real POSIX IPC.
-                    # That also proves POSIX readiness if its log interleaves.
+                    # POSIX is linked into Alter. Check Alter's registration
+                    # and the VFS registration above.
                     services = ["[alter] service registered: alter-linux"]
                     terminal_dependency = (
                         args.expect_buffers and re.search(r"\[domain\] parent=0 child=\d+ label=buffers budget=536870912 started", text)

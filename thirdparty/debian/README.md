@@ -542,14 +542,14 @@ These are compile-time options. Set them in the build shell before running
 the image recipe below. Rebuild the participating services together. Use a
 fresh output directory for experiments and keep the original disk intact.
 
-On x86_64 the default build parks the calling thread during regular file
-`fsync` and `fdatasync`. Alter can process input and graphics requests
-while POSIX waits for storage. A single control page carries the completion
-status. Reads and writes keep their existing paths. If ext2 declines
-completion registration, POSIX performs the sync directly. If the control
-queue cannot attach, Alter uses the synchronous call.
+On x86_64 the default build queues regular file `fsync` and `fdatasync`
+in the POSIX library linked into Alter. When ext2 supports asynchronous
+completion, Alter parks the calling thread and can process input and
+graphics requests while waiting for storage. If registration or queue
+setup fails, Alter uses the synchronous call. Reads and writes keep their
+usual paths.
 
-Both services read `NANAMI_POSIX_QUEUED_IO` at build time. Set `sync` to
+Set `NANAMI_POSIX_QUEUED_IO` when building Alter/Linux. Use `sync` to
 select the control queue explicitly or `0` to disable it. Other architectures
 keep the synchronous default. The calling thread can wait longer under
 load. The [file sync progress test](../../tests/alter-linux/README.md)
@@ -565,7 +565,7 @@ polls on a timer. In either case it checks command and error status before
 reporting completion. Leave this option unset for timer polling.
 
 For x86_64 guests using the AHCI driver, the following options let Alter
-park a caller while POSIX and ext2 handle eligible reads. The driver reports
+park a caller while ext2 handles eligible reads. The driver reports
 DMA completion to ext2. An interrupt can wake the driver, with a timer as
 a fallback.
 
@@ -583,15 +583,15 @@ QEMU storage device is USB. For a comparison on Linux, choose
 same test image each time. Look for `queued file I/O capacity=` in the
 Alter log to confirm queue setup. The mmap actor handles eligible large
 private mappings. A cached mapping may need no device reads. Ordinary writes
-can still block POSIX during a filesystem call.
+can still block Alter during a filesystem call.
 
 With these settings, build ext2 and Alter together and set
 `NANAMI_GRANT_CACHED_PREAD=1` when building Alter to enable the optional
 x86_64 path for readonly `pread` requests of up to 4096 bytes. Look for
 `granted cached pread enabled` in the Alter boot log. Alter parks the
 caller and sends the read grant and offset to ext2 through a dedicated
-mailbox. A cache miss returns to the POSIX queue before any data reaches
-the guest. Ordinary reads that advance a shared cursor always use POSIX.
+mailbox. On a cache miss Alter uses its local file queue before any data
+reaches the guest. Reads that advance a shared cursor use the library.
 The [positioned read test](../../tests/native-performance/writeback.md#positioned-reads-through-a-readonly-descriptor)
 checks EOF, mutation and descriptor reuse.
 

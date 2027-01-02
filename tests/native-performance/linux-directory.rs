@@ -301,8 +301,8 @@ fn read(runtime: &mut Runtime, fd: Word, capacity: usize) -> Vec<(String, Word, 
 
 #[test]
 fn directory_records_use_vfs_types_not_the_distinct_posix_stat_namespace() {
-    // The POSIX service copies VFS records unchanged. In particular 3 is a
-    // VFS socket, not a POSIX character device; 4 is a link, not a block device.
+    // nanami-posix passes through VFS records unchanged. Type 3 is a VFS
+    // socket and type 4 is a link. POSIX stat uses those numbers for devices.
     let cases = [
         (vfs::VFS_FILE_TYPE_UNKNOWN, 0, 0),
         (vfs::VFS_FILE_TYPE_REGULAR, 8, 0o100000),

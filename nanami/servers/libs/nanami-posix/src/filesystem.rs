@@ -215,8 +215,7 @@ pub(crate) fn fstat_with_attributes(
     };
     // An inherited grant can be revoked independently. Content versions and
     // execution checks must always consult the live file at the provider.
-    let attributes = POSIX_STAT_INCLUDE_MODE | POSIX_STAT_INCLUDE_LINKS | POSIX_STAT_INCLUDE_ATTRIBUTES;
-    let revision = if entry.kind != FdKind::Inherited && flags & !attributes == 0 {
+    let revision = if entry.kind != FdKind::Inherited && flags & !STAT_ATTRIBUTES == 0 {
         runtime.metadata.revision()
     } else { 0 };
     if let Some(value) = runtime.metadata.get(revision, index, flags) {

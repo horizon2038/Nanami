@@ -7,6 +7,11 @@ const ROOT_OFFSET: Word = 128;
 const PATH_OFFSET: Word = ROOT_OFFSET + 4096;
 const TARGET_OFFSET: Word = PATH_OFFSET + 4096;
 const OUTPUT_OFFSET: Word = TARGET_OFFSET + 4096;
+// Read-only opens need just one input word in the target region. Reserve
+// the tail for a VFS-only prefix, preserving the entire guest output limit.
+const OPEN_STAT_BYTES: Word = core::mem::size_of::<PathStat>();
+const OPEN_STAT_OFFSET: Word = OUTPUT_OFFSET - OPEN_STAT_BYTES;
+const _: () = assert!(TARGET_OFFSET + core::mem::size_of::<Word>() <= OPEN_STAT_OFFSET);
 
 fn copy_input(
     runtime: &Runtime,
@@ -212,6 +217,7 @@ pub(crate) fn rooted(
     let requested_open = request.operation == VFS_PATH_OPEN_READONLY;
     let output_limit = request.output_bytes;
     let resolve_only = requested_open && !can_allocate_open_file_and_fd(runtime);
+    let mut open_revision = 0;
     if requested_open {
         if request.output_bytes < open_prefix
             || request.target_bytes != core::mem::size_of::<Word>()
@@ -253,6 +259,18 @@ pub(crate) fn rooted(
             request.operation = VFS_PATH_RESOLVE;
             request.output_offset += open_prefix;
             request.output_bytes -= open_prefix;
+        } else if runtime.vfs_features & VFS_FEATURE_OPEN_STAT != 0 {
+            open_revision = runtime.metadata.revision();
+            if open_revision != 0 {
+                request.flags |= VFS_PATH_WITH_METADATA | VFS_PATH_WITH_ATTRIBUTES;
+                request.output_offset = OPEN_STAT_OFFSET;
+                request.output_bytes += OPEN_STAT_BYTES;
+                unsafe {
+                    core::ptr::write_unaligned(
+                        (runtime.vfs_shm + OPEN_STAT_OFFSET) as *mut PathStat, PathStat::default(),
+                    );
+                }
+            }
         }
     }
     if let Some(ids) = credentials {
@@ -372,6 +390,10 @@ pub(crate) fn rooted(
                         (runtime.vfs_shm + OUTPUT_OFFSET) as *const PathOpenResult,
                     )
                 };
+                if open_revision != 0 {
+                    // A truncated reply follows the same close-on-error path.
+                    detail0 = detail0.saturating_sub(OPEN_STAT_BYTES);
+                }
                 if detail0 <= open_prefix
                     || detail0 > output_limit
                     || unsafe { *((runtime.vfs_shm + OUTPUT_OFFSET + open_prefix) as *const u8) }
@@ -401,6 +423,12 @@ pub(crate) fn rooted(
                         .map_err(PathError::Transport)?;
                     let open_index = runtime.session.fds[fd].open_file;
                     runtime.open_files[open_index].vfs_cursor = cursor;
+                    if open_revision != 0 {
+                        let stat = unsafe {
+                            core::ptr::read_unaligned((runtime.vfs_shm + OPEN_STAT_OFFSET) as *const PathStat)
+                        };
+                        runtime.metadata.opened(open_revision, open_index, detail1, stat);
+                    }
                     fd
                 };
                 unsafe {

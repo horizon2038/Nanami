@@ -31,7 +31,23 @@ mod vfs {
                 }
                 return Ok((descriptor, state.kind));
             }
-            let base = state.shm + request.output_offset;
+            let mut base = state.shm + request.output_offset;
+            let stat = request.operation == VFS_PATH_OPEN_READONLY
+                && request.flags & VFS_PATH_WITH_ATTRIBUTES != 0;
+            let stat_bytes = if stat { std::mem::size_of::<PathStat>() } else { 0 };
+            if stat {
+                assert_ne!(request.flags & VFS_PATH_WITH_METADATA, 0);
+                let value = PathStat {
+                    metadata: PathMetadata {
+                        inode: 31, size: 513, mode: 0o100640, file_type: state.kind, links_count: 4,
+                    },
+                    attributes: StatAttributes {
+                        inode: 31, uid: 70001, block_size: 4096, ..Default::default()
+                    },
+                };
+                unsafe { (base as *mut PathStat).write_unaligned(value); }
+                base += stat_bytes;
+            }
             let prefix = if request.operation == VFS_PATH_OPEN_READONLY { std::mem::size_of::<PathOpenResult>() } else { 0 };
             unsafe {
                 if prefix != 0 {
@@ -40,7 +56,7 @@ mod vfs {
                 std::ptr::copy_nonoverlapping(state.path.as_ptr(),
                     (base + prefix) as *mut u8, state.path.len());
             }
-            Ok((state.reply_bytes.unwrap_or(prefix + state.path.len()),
+            Ok((state.reply_bytes.unwrap_or(stat_bytes + prefix + state.path.len()),
                 state.kind))
         })
     }
@@ -94,6 +110,8 @@ thread_local! {
 mod state;
 #[path = "../../nanami/servers/libs/nanami-posix/src/metadata.rs"]
 mod metadata;
+#[path = "../../nanami/servers/libs/nanami-posix/src/path.rs"]
+mod path;
 use state::*;
 mod flock { pub fn notify(_: &super::Runtime) {} }
 #[path = "../../nanami/servers/libs/nanami-posix/src/fd.rs"]
@@ -156,6 +174,56 @@ impl Fixture {
     fn descriptor(&self) -> Word {
         unsafe { (self.client.as_ptr().add(1024) as *const PathOpenResult).read_unaligned().descriptor }
     }
+}
+
+#[test]
+fn only_tracked_opens_seed_fstat_without_changing_the_guest_reply_or_cursor() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    for (feature, revision) in [(false, 9), (true, 0), (true, 9)] {
+        let mut f = Fixture::new();
+        let stamp = AtomicUsize::new(revision);
+        unsafe { f.runtime.metadata.track(stamp.as_ptr() as Word); }
+        if feature { f.runtime.vfs_features |= VFS_FEATURE_OPEN_STAT; }
+        BACKEND.with(|b| b.borrow_mut().grant = 17);
+        let (bytes, _) = cursor_open(&mut f).unwrap();
+        assert_eq!(bytes, 8 + b"/lib/file".len());
+        let fd = output_fd(&f);
+        let index = f.runtime.session.fds[fd].open_file;
+        assert!(f.runtime.open_files[index].vfs_cursor);
+        assert_eq!(&f.client[1032..1024+bytes], b"/lib/file");
+        let tracked = feature && revision != 0;
+        BACKEND.with(|b| {
+            let b = b.borrow();
+            assert_eq!(b.requests.len(), 1);
+            assert_eq!(b.requests[0].flags & VFS_PATH_WITH_ATTRIBUTES != 0, tracked);
+            assert_eq!(b.requests[0].output_bytes,
+                4096 + if tracked { std::mem::size_of::<PathStat>() } else { 0 });
+        });
+        let cached = |flags| f.runtime.metadata.get(f.runtime.metadata.revision(), index, flags);
+        assert_eq!(cached(STAT_ATTRIBUTES).is_some(), tracked);
+        if tracked {
+            let (stat, attr) = cached(STAT_ATTRIBUTES).unwrap();
+            assert_eq!(stat, (31 | (0o100640 << 32) | (4 << 48), 513, POSIX_FILE_TYPE_REGULAR, 0, 0));
+            assert_eq!(attr.uid, 70001);
+            assert!(cached(POSIX_STAT_INCLUDE_VERSION).is_none());
+            stamp.store(10, Ordering::Release);
+            assert!(cached(STAT_ATTRIBUTES).is_none());
+        }
+    }
+}
+
+#[test]
+fn short_tracked_open_cleans_up_the_acquired_handle_without_retrying() {
+    let mut f = Fixture::new();
+    let stamp = core::sync::atomic::AtomicUsize::new(3);
+    unsafe { f.runtime.metadata.track(stamp.as_ptr() as Word); }
+    f.runtime.vfs_features |= VFS_FEATURE_OPEN_STAT;
+    BACKEND.with(|b| b.borrow_mut().reply_bytes = Some(17));
+    assert!(f.handle().is_err());
+    BACKEND.with(|b| {
+        assert_eq!(b.borrow().closed, vec![7]);
+        assert_eq!(b.borrow().requests.len(), 1);
+    });
 }
 
 #[test]

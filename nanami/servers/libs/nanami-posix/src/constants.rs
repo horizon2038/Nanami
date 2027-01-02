@@ -19,6 +19,8 @@ pub const POSIX_STAT_REQUIRE_EXECUTABLE: Word = nanami_uapi::vfs::VFS_STAT_REQUI
 pub const POSIX_STAT_INCLUDE_LINKS: Word = 4;
 /// FSTAT on a regular file or directory writes vfs::StatAttributes at offset zero.
 pub const POSIX_STAT_INCLUDE_ATTRIBUTES: Word = nanami_uapi::vfs::VFS_STAT_INCLUDE_ATTRIBUTES;
+pub(crate) const STAT_ATTRIBUTES: Word =
+    POSIX_STAT_INCLUDE_MODE | POSIX_STAT_INCLUDE_LINKS | POSIX_STAT_INCLUDE_ATTRIBUTES;
 
 pub const POSIX_PATH_MAX: usize = 4096;
 pub const POSIX_ENV_NAME_MAX: usize = 32;

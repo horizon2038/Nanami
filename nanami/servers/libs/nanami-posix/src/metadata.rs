@@ -59,6 +59,24 @@ impl Metadata {
             && entry.description == description && entry.flags == flags).then_some(entry.value)
     }
 
+    /// Seed the same entry used by fstat, with the revision sampled before
+    /// opening. Bad optional metadata must never cause a second open.
+    pub(super) fn opened(
+        &self, revision: Word, description: usize, kind: Word, stat: PathStat,
+    ) {
+        let m = stat.metadata;
+        let a = stat.attributes;
+        if m.inode == 0 || m.inode != a.inode as Word || m.file_type != kind
+            || m.mode > u16::MAX as Word || m.links_count > u16::MAX as Word
+            || !a.block_size.is_power_of_two()
+        {
+            return;
+        }
+        let identity = m.inode | (m.mode << 32) | (m.links_count << 48);
+        let value = (identity, m.size, super::path::vfs_kind_to_posix(kind), 0, 0);
+        self.put(revision, description, super::constants::STAT_ATTRIBUTES, (value, a));
+    }
+
     pub(super) fn put(
         &self, revision: Word, description: usize, flags: Word, value: (Stat, StatAttributes),
     ) {

@@ -113,7 +113,8 @@ int main(void) {
     CHECK(close(alias) == 0);
     CHECK(lseek(fd, 0, SEEK_CUR) == 4);
 
-    struct stat st;
+    struct stat st, file;
+    CHECK(fstat(fd, &file) == 0);
     for (int trial = 0; trial < 5; ++trial) {
         int64_t start = now();
         for (int i = 0; i < 1024; ++i) {
@@ -136,9 +137,19 @@ int main(void) {
             CHECK(f >= 0 && close(f) == 0);
         }
         int64_t opens = now();
-        printf("POSIX trial=%d dup_ns=%lld seek_ns=%lld stat_ns=%lld pread_ns=%lld open_ns=%lld\n",
+        for (int i = 0; i < 512; ++i) {
+            int f = openat(dir, "body", O_RDONLY);
+            CHECK(f >= 0 && fstat(f, &st) == 0);
+            CHECK(st.st_ino == file.st_ino && st.st_size == file.st_size && st.st_mode == file.st_mode);
+            CHECK(st.st_uid == file.st_uid && st.st_gid == file.st_gid && st.st_nlink == file.st_nlink);
+            CHECK(st.st_blocks == file.st_blocks && st.st_blksize == file.st_blksize);
+            CHECK(close(f) == 0);
+        }
+        int64_t opened_stats = now();
+        printf("POSIX trial=%d dup_ns=%lld seek_ns=%lld stat_ns=%lld pread_ns=%lld open_ns=%lld openstat_ns=%lld\n",
                trial, (long long)(copies - start), (long long)(seeks - copies),
-               (long long)(stats - seeks), (long long)(reads - stats), (long long)(opens - reads));
+               (long long)(stats - seeks), (long long)(reads - stats), (long long)(opens - reads),
+               (long long)(opened_stats - opens));
     }
     CHECK(metadata_test(path, dir, fd) == 0);
     CHECK(renameat(dir, "body", dir, "renamed") == 0);

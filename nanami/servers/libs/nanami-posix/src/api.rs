@@ -146,7 +146,7 @@ pub fn posix_fstat_attributes(
 ) -> Result<(Stat, vfs::StatAttributes), RequestError> {
     filesystem::fstat_with_attributes(
         &posix.state.borrow(), fd,
-        POSIX_STAT_INCLUDE_MODE | POSIX_STAT_INCLUDE_LINKS | POSIX_STAT_INCLUDE_ATTRIBUTES,
+        STAT_ATTRIBUTES,
     )
 }
 

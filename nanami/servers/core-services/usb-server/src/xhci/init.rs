@@ -82,6 +82,7 @@ impl Controller {
             interrupter: base + runtime + 0x20,
             doorbells: base + doorbells,
             irq: None,
+            unproven_irq: 0,
             timer,
             clock,
             maintenance_started: false,
@@ -121,7 +122,10 @@ impl Controller {
             .max(op_offset + PORTSC + ports * 16)
             .max(doorbells + (hcs1 as u8 as usize + 1) * 4)
             .max(runtime + 0x20 + ((hcs1 as usize >> 8) & 0x7ff) * 0x20);
-        controller.irq = resource.enable_irq(irq_slot, regs_end);
+        if let Some((irq, badge)) = resource.enable_irq(irq_slot, regs_end) {
+            controller.irq = Some(irq);
+            controller.unproven_irq = badge;
+        }
         unsafe {
             write(op, 0x38, slots as u32);
             write64(op, 0x30, dma.physical);

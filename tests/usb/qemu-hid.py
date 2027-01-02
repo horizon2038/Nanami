@@ -21,6 +21,9 @@ from wheel import exercise as exercise_wheel
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--image', type=pathlib.Path, required=True)
 parser.add_argument('--smp', type=int, default=4)
+parser.add_argument('--accel', choices=('tcg', 'kvm'), default='tcg')
+parser.add_argument('--usb-irq', choices=('auto', 'intx', 'msi', 'msix'), default='auto',
+                    help='Use the normal xHCI model or constrain its advertised message capabilities')
 parser.add_argument('--memory', default='4G')
 parser.add_argument('--coexist-ps2', action='store_true')
 parser.add_argument('--hpet', choices=('on', 'off'), default='on')
@@ -102,16 +105,19 @@ if args.late_root:
 firmware = repo / 'spencer/a9nloader-rs/tools'
 shutil.copyfile(firmware / 'OVMF_VARS.fd', logs / 'OVMF_VARS.fd')
 serial = logs / 'serial.log'
+irq_mode = {'auto': '', 'intx': ',msi=off,msix=off',
+            'msi': ',msi=on,msix=off', 'msix': ',msi=off,msix=on'}[args.usb_irq]
 qmp_path = logs / 'qmp.sock'
 command = [
     'qemu-system-x86_64', '-machine', f'hpet={args.hpet},i8042={"on" if args.coexist_ps2 else "off"}',
-    '-cpu', 'max', '-smp', str(args.smp), '-m', args.memory, '-display', 'none',
+    '-accel', args.accel, '-cpu', 'host' if args.accel == 'kvm' else 'max',
+    '-smp', str(args.smp), '-m', args.memory, '-display', 'none',
     *([] if args.high_mmio else ['-fw_cfg', 'name=opt/ovmf/X-PciMmio64Mb,string=0']),
     '-serial', f'file:{serial}', '-qmp', f'unix:{qmp_path},server=on,wait=off',
     *(['-nic', 'none'] if args.no_network else [
         '-netdev', 'user,id=net0,restrict=on',
         '-device', 'virtio-net,netdev=net0,addr=5,disable-legacy=off,disable-modern=on']),
-    '-device', 'qemu-xhci,id=xhci,addr=6,msi=off,msix=off' + (',p3=0' if args.usb2 else ''),
+    '-device', 'qemu-xhci,id=xhci,addr=6' + irq_mode + (',p3=0' if args.usb2 else ''),
     '-device', 'usb-kbd,id=usb-kbd,bus=xhci.0,port=1',
     '-device', 'usb-mouse,id=usb-mouse,bus=xhci.0,port=2',
     '-drive', f'if=pflash,format=raw,readonly=on,file={firmware / "OVMF_CODE.fd"}',
@@ -208,7 +214,7 @@ with (logs / 'qemu.log').open('w') as diagnostics:
             raise SystemExit(0)
         wait_for(lambda s: 'usb-server] online controllers=' in s
                  and s.count('boot-hid=1') >= 2
-                 and (args.shell_width_smoke or 'font init end' in s)
+                 and (args.shell_width_smoke or 'input-ready' in s or 'font init end' in s)
                  and '[              honoka] online' in s)
         if args.usb_storage:
             log = serial.read_text(errors='replace')

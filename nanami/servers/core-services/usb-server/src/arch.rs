@@ -42,13 +42,14 @@ pub fn prepare(
 }
 
 impl ControllerResource {
-    pub fn enable_irq(&self, slot: usize, _regs_end: usize) -> Option<usize> {
+    pub fn enable_irq(&self, slot: usize, _regs_end: usize) -> Option<(usize, usize)> {
         use nanami_runtime::{ipc, PROCESS_SLOT_NOTIFICATION};
         #[cfg(target_arch = "x86_64")]
         if let Some(function) = &self.function {
             // Slots 32..35 hold INTx grants. A failed allocation can have
             // consumed its slot, so request messages in separate slots.
             let descriptor = ipc::process_slot_descriptor(slot + 4);
+            let mut badge = 0;
             let message = function.enable(self.mmio, self.bytes, _regs_end, || {
                 let grant = nanami_runtime::request_irq_receiver(
                     nanami_client::device::IrqRoute {
@@ -61,12 +62,13 @@ impl ControllerResource {
                     slot + 4,
                 )?;
                 ipc::interrupt_ack(descriptor)?;
+                badge = grant.badge;
                 Ok((grant.receiver.target_id, grant.receiver.receive_id))
             });
             match message {
                 Ok(Some(mode)) => {
                     nanami_runtime::println!("[usb-server] xHCI {} enabled", mode);
-                    return Some(descriptor);
+                    return Some((descriptor, badge));
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -80,7 +82,7 @@ impl ControllerResource {
         }
         let line = self.irq?;
         match nanami_runtime::request_irq_route(line, None, PROCESS_SLOT_NOTIFICATION, slot) {
-            Ok(_) => Some(ipc::process_slot_descriptor(slot)),
+            Ok(badge) => Some((ipc::process_slot_descriptor(slot), badge)),
             Err(error) => {
                 nanami_runtime::println!(
                     "[usb-server] IRQ {} unavailable: {}; timer polling fallback",

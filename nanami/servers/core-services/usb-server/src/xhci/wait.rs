@@ -20,6 +20,14 @@ impl Controller {
         })
     }
 
+    pub fn note_wakeup(&mut self, badge: Word) {
+        // A firmware line can be granted successfully even when the PCI
+        // device is wired elsewhere. Only this controller's badge counts.
+        if badge & self.unproven_irq != 0 {
+            self.unproven_irq = 0;
+        }
+    }
+
     pub fn start_maintenance(&mut self) {
         self.maintenance_started = true;
     }
@@ -215,7 +223,8 @@ impl Controller {
                         }
                     }
                     let before = profile.then(|| self.clock.local_nanoseconds()).flatten();
-                    expired = !wait.prepare(self.interrupts_enabled)?;
+                    let delivered = self.interrupts_enabled && self.unproven_irq == 0;
+                    expired = !wait.prepare(delivered)?;
                     if let (Some(before), Some(after)) = (
                         before,
                         profile.then(|| self.clock.local_nanoseconds()).flatten(),
@@ -227,6 +236,7 @@ impl Controller {
                     if !expired && !self.events.ready() {
                         let before = profile.then(|| self.clock.local_nanoseconds()).flatten();
                         let badge = wait.wait()?;
+                        self.note_wakeup(badge);
                         woke = true;
                         if profile {
                             self.wait_profile.irqs += u64::from(badge & !(1 << 63) != 0);
@@ -341,26 +351,42 @@ impl CompletionWait {
         if now >= deadline {
             return Ok(false);
         }
-        // The permanent 10-ms maintenance notification is independent of all
-        // alarms and wakes this exact bound notification. Once registered, it
-        // bounds timeout checks even if an IRQ is lost. No per-TD timer arm or
-        // cancellation RPC is necessary. Enumeration still uses 1-ms alarms.
-        if self.periodic_wake {
-            return Ok(true);
-        }
-        // Without an IRQ (including initial enumeration), recheck at 1 ms.
-        // With an IRQ, the alarm is only a timeout; a completion wakes us early.
-        let alarm = if interrupt_driven {
+        // Proven IRQs need only the permanent 10 ms maintenance watchdog.
+        // A polling-only (or as yet silent) controller must not round every
+        // BOT phase up to the next maintenance tick. Use short one-shots
+        // only while blocked and back off for long media operations.
+        let alarm = if self.periodic_wake {
+            let elapsed = ticks(self.milliseconds).saturating_sub(deadline - now);
+            if interrupt_driven || elapsed >= ticks(64) || ticks(1) == ticks(10) {
+                return Ok(true);
+            }
+            let interval = if elapsed < ticks(2) {
+                hz.div_ceil(2000) // 500 us
+            } else if elapsed < ticks(8) {
+                ticks(1)
+            } else {
+                ticks(2)
+            };
+            now.saturating_add(interval).min(deadline)
+        } else if interrupt_driven {
             deadline
         } else {
+            // Enumeration runs before periodic maintenance starts.
             now.saturating_add(ticks(1)).min(deadline)
         };
         if self.alarm != Some(alarm) {
-            timer_service_set_alarm_ticks(self.timer, PROCESS_SLOT_NOTIFICATION, Some(alarm))
-                .inspect_err(|error| {
+            match timer_service_set_alarm_ticks(self.timer, PROCESS_SLOT_NOTIFICATION, Some(alarm))
+            {
+                Ok(()) => self.alarm = Some(alarm),
+                // The timer service can refuse a one-shot if its queue is
+                // full. Its independent maintenance interval still wakes us.
+                Err(RequestError::Status(nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT))
+                    if self.periodic_wake => {}
+                Err(error) => {
                     nanami_runtime::println!("[usb-server] completion alarm failed: {}", error);
-                })?;
-            self.alarm = Some(alarm);
+                    return Err(error);
+                }
+            }
         }
         Ok(true)
     }

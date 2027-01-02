@@ -74,6 +74,7 @@ pub struct Controller {
     interrupter: usize,
     doorbells: usize,
     pub irq: Option<Word>,
+    unproven_irq: Word,
     timer: Word,
     clock: crate::clock::Clock,
     maintenance_started: bool,
@@ -370,6 +371,13 @@ impl Controller {
                 error
             );
         })
+    }
+    /// The first drain has already cleared IP and EHB. Close the race with
+    /// unmasking by reading coherent event memory before another MMIO pass.
+    pub fn poll_after_ack(&mut self, input: &mut Input) {
+        if self.running && (self.dirty || self.events.ready()) {
+            self.poll(input);
+        }
     }
     pub fn poll(&mut self, input: &mut Input) {
         if !self.running {

@@ -133,6 +133,9 @@ pub fn serve(
                     );
                 }
                 io_trace!("notification badge={:#x}", identifier);
+                for controller in controllers.iter_mut() {
+                    controller.note_wakeup(identifier);
+                }
                 maintain(controllers, input, storage, timer)?;
                 if option_env!("NANAMI_BOOT_PC_TRACE") == Some("1")
                     || option_env!("NANAMI_USB_WAIT_TRACE") == Some("1")
@@ -209,8 +212,7 @@ fn maintain(
         controller.poll(input);
         if let Some(irq) = controller.irq {
             nanami_runtime::ipc::interrupt_ack(irq)?;
-            // Close the masked IRQ window. Poll-only controllers need no second pass.
-            controller.poll(input);
+            controller.poll_after_ack(input);
         }
     }
     storage.poll(controllers, input, timer)?;

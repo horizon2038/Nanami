@@ -9,8 +9,10 @@ pub mod diagnostics;
 use std::{cell::RefCell, collections::VecDeque};
 pub type Word = usize;
 pub const PROCESS_SLOT_NOTIFICATION: Word = 21;
+pub const OS_RESPONSE_INVALID_ARGUMENT: Word = 1;
 #[derive(Debug, PartialEq)]
 pub enum RequestError {
+    Status(Word),
     Transport,
     Protocol,
     Unsupported,
@@ -54,6 +56,7 @@ struct State {
     polling: bool,
     local_counter: usize,
     cancel_error: bool,
+    full_timer_queue: bool,
 }
 thread_local! { static STATE: RefCell<State> = RefCell::default(); }
 mod registers {
@@ -152,6 +155,9 @@ pub mod timer {
         assert_eq!(slot, 21);
         STATE.with_borrow_mut(|s| {
             s.alarms.push(deadline);
+            if deadline.is_some() && s.full_timer_queue {
+                return Err(RequestError::Status(OS_RESPONSE_INVALID_ARGUMENT));
+            }
             if deadline.is_none() && s.cancel_error {
                 return Err(RequestError::Transport);
             }
@@ -187,6 +193,7 @@ struct Controller {
     runtime: usize,
     timer: Word,
     irq: Option<Word>,
+    unproven_irq: Word,
     interrupts_enabled: bool,
     running: bool,
     clock: clock::Clock,
@@ -222,6 +229,7 @@ fn fixture() -> (Box<[Trb; 256]>, Controller, Input) {
         runtime: 0x200,
         timer: 24,
         irq: Some(IRQ),
+        unproven_irq: 0,
         interrupts_enabled: true,
         running: true,
         clock: clock::Clock::rpc(24),
@@ -531,7 +539,7 @@ fn periodic_wakes_bound_timeout_without_usb_interrupt_or_mouse_input() {
     assert!(!c.running);
     STATE.with_borrow(|s| {
         assert_eq!(s.clocks, 0);
-        assert!(s.alarms.is_empty());
+        assert_eq!(s.alarms, [Some(500_000), Some(12_000_000), None]);
         assert_eq!(s.waits, 3);
     });
 }
@@ -655,4 +663,57 @@ fn alarm_cancel_failure_after_completion_does_not_revoke_dma_ownership() {
     });
     assert_eq!(receive(&mut c, &mut input), Err(RequestError::Transport));
     assert!(c.running);
+}
+
+#[test]
+fn only_the_controllers_own_badge_ends_short_wakeups() {
+    let (_page, mut c, mut input) = fixture();
+    let _counter = local_clock(&mut c);
+    c.start_maintenance();
+    c.unproven_irq = 1 << 16;
+    c.note_wakeup((1 << 63) | (1 << 17));
+    assert_eq!(c.unproven_irq, 1 << 16);
+    STATE.with_borrow_mut(|s| s.actions.push_back((1, Some(completion()))));
+    assert_eq!(receive(&mut c, &mut input), Ok(123));
+    assert_eq!(c.unproven_irq, 0);
+    STATE.with_borrow(|s| assert_eq!(s.alarms, [Some(500_000), None]));
+    c.unproven_irq = 1 << 16;
+    c.note_wakeup((1 << 63) | (1 << 16));
+    assert_eq!(c.unproven_irq, 0);
+}
+
+#[test]
+fn granted_but_silent_irq_falls_back_to_short_checks_without_hid() {
+    let (_page, mut c, mut input) = fixture();
+    let _counter = local_clock(&mut c);
+    c.start_maintenance();
+    c.unproven_irq = 1 << 16;
+    STATE.with_borrow_mut(|s| {
+        s.polling = true;
+        s.actions
+            .extend([(1, None), (2, None), (3, Some(completion()))]);
+    });
+    assert_eq!(receive(&mut c, &mut input), Ok(123));
+    assert_eq!(c.unproven_irq, 1 << 16);
+    STATE.with_borrow(|s| {
+        assert_eq!(
+            s.alarms,
+            [Some(500_000), Some(1_500_000), Some(3_000_000), None]
+        );
+    });
+}
+
+#[test]
+fn a_full_timer_queue_can_fall_back_to_the_permanent_watchdog() {
+    let (_page, mut c, mut input) = fixture();
+    c.start_maintenance();
+    c.interrupts_enabled = false;
+    STATE.with_borrow_mut(|s| {
+        s.polling = true;
+        s.full_timer_queue = true;
+        s.actions.push_back((10, Some(completion())));
+    });
+    assert_eq!(receive(&mut c, &mut input), Ok(123));
+    assert!(c.running);
+    STATE.with_borrow(|s| assert_eq!(s.alarms, [Some(1)]));
 }

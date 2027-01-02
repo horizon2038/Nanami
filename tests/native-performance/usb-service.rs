@@ -33,6 +33,8 @@ struct State {
     received: usize,
     replied: usize,
     polls: usize,
+    rechecks: usize,
+    badges: Vec<Word>,
     acks: usize,
     discoveries: usize,
     connections: usize,
@@ -185,6 +187,18 @@ pub mod xhci {
     impl Controller {
         pub fn start_maintenance(&mut self) {
             STATE.with_borrow_mut(|s| s.startup.push("maintenance-start".into()));
+        }
+        pub fn note_wakeup(&mut self, badge: Word) {
+            STATE.with_borrow_mut(|s| s.badges.push(badge));
+        }
+        pub fn poll_after_ack(&mut self, input: &mut input::Input) {
+            if STATE.with_borrow_mut(|s| {
+                s.rechecks += 1;
+                assert_eq!(s.rechecks, s.acks);
+                s.badges.last() == Some(&0x100)
+            }) {
+                self.poll(input);
+            }
         }
         pub fn print_wait_profile(&mut self) {}
         pub fn profile_clock(&self) -> Option<Word> {
@@ -394,7 +408,8 @@ fn deferred_notification_replies_first_then_runs_maintenance() {
     STATE.with_borrow(|s| {
         assert_eq!(s.replied, 2);
         assert_eq!(s.acks, 2);
-        assert_eq!(s.polls, 4); // close the IRQ-masked window on each maintenance pass
+        assert_eq!((s.polls, s.rechecks), (2, 2));
+        assert_eq!(s.badges, [1 << 63]);
         assert_eq!(s.connections, 2);
     });
 }
@@ -459,4 +474,16 @@ fn periodic_writeback_runs_after_its_reply_and_before_the_next_receive() {
             assert_eq!((s.replied, s.completed_commands), (2, 1));
         });
     }
+}
+
+#[test]
+fn a_completion_racing_irq_unmask_is_drained_immediately() {
+    run(
+        vec![ipc::ServiceEvent::Notification { identifier: 0x100 }],
+        Some(32),
+    );
+    STATE.with_borrow(|s| {
+        assert_eq!((s.acks, s.rechecks, s.polls), (2, 2, 3));
+        assert_eq!(s.badges, [0x100]);
+    });
 }

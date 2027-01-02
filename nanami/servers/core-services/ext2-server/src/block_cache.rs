@@ -28,18 +28,24 @@ pub(super) struct PeriodicFence {
     pub follow: bool,
 }
 
-/// A bounded set of block images. Separate instances hold the pending
-/// metadata generation and the optional clean images used for comparison.
-/// The current dirty row keeps the block in the cache index. Only the
-/// writeback walk can see the old version. The two sets have independent byte limits.
+/// A bounded set of block images. The writeback passes and the optional
+/// comparison with clean metadata have independent limits. The current
+/// dirty row keeps the block in the cache index. Only the writeback walk
+/// can see an old version.
 #[derive(Default)]
-struct SavedMetadata {
+struct SavedBlocks {
     // Sorted by disk block for the ordered writeback pass.
     offsets: Vec<(usize, usize)>,
     bytes: Vec<u8>,
 }
 
-impl SavedMetadata {
+impl SavedBlocks {
+    fn get(&self, block: usize, size: usize) -> Option<&[u8]> {
+        let at = self.offsets.binary_search_by_key(&block, |&(key, _)| key).ok()?;
+        let offset = self.offsets[at].1;
+        Some(&self.bytes[offset..offset + size])
+    }
+
     fn preserve(&mut self, block: usize, contents: &[u8], limit: usize) -> bool {
         let Err(at) = self.offsets.binary_search_by_key(&block, |&(key, _)| key) else {
             return true;
@@ -156,8 +162,8 @@ pub(super) struct BlockCache {
     writeback_slots: usize,
     reserve_limit: usize,
     scratch_backup: Vec<u8>,
-    saved_metadata: SavedMetadata,
-    clean_metadata: SavedMetadata,
+    saved_metadata: SavedBlocks,
+    clean_metadata: SavedBlocks,
     block_size: usize,
     // Both CLOCK rings use one index. An overwrite of a cached block
     // stays in its original slot, regardless of which ring admitted it.
@@ -268,9 +274,9 @@ impl BlockCache {
         }
     }
 
-    /// Called only on pressure, after outstanding device work is settled.
-    /// Cache plans and pending snapshots refer to slot numbers, never entries
-    /// by address. Publish a whole chunk or retain the old policy on failure.
+    /// Growth is safe during writeback. Cache plans use slot numbers, the
+    /// payload stays in place, and in-flight commands own a separate window.
+    /// Publish a whole chunk or retain the old policy on failure.
     pub(super) fn grow_writeback(&mut self) -> bool {
         let Some(slots) = self.io_slots.checked_mul(8) else { return false };
         if slots > self.reserve_limit.saturating_sub(self.writeback_slots) {
@@ -465,8 +471,8 @@ impl BlockCache {
             writeback_slots: 0,
             reserve_limit: 0,
             scratch_backup: vec![0; transfer_bytes],
-            saved_metadata: SavedMetadata::default(),
-            clean_metadata: SavedMetadata::default(),
+            saved_metadata: SavedBlocks::default(),
+            clean_metadata: SavedBlocks::default(),
             block_size,
             io_slots: capacity,
             short_slots: 0,

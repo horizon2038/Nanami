@@ -1605,7 +1605,7 @@ fn periodic_watchdog_only_polls_a_silent_queue() {
 }
 
 #[test]
-fn only_a_conflict_with_a_deferred_row_drains_before_replacing_it() {
+fn the_first_version_of_a_deferred_row_survives_repeated_store_conflicts() {
     use block_cache::BlockKind::Data;
     let (mut f, _window) = staged_fixture(1);
     let rt = &mut f.runtime;
@@ -1615,10 +1615,13 @@ fn only_a_conflict_with_a_deferred_row_drains_before_replacing_it() {
     rt.block_cache.store(30, &[0xab; BLOCK], Some(Data));
     async_read::before_store(rt, 32, 1).unwrap();
     assert!(rt.async_read.has_background_write());
-    // A run straddling the first deferred block must settle it first.
-    async_read::before_store(rt, 30, 2).unwrap();
-    assert!(!rt.async_read.has_background_write());
-    rt.block_cache.store(31, &[0xcd; BLOCK], Some(Data));
+    // A run straddling the first deferred block saves just its pinned row.
+    for value in [0xbc, 0xcd] {
+        async_read::before_store(rt, 30, 2).unwrap();
+        assert!(rt.async_read.has_background_write());
+        rt.block_cache.store(31, &[value; BLOCK], Some(Data));
+    }
+    async_read::settle_background(rt).unwrap();
     assert_eq!(rt.block_cache.dirty_blocks(), 2);
     async_read::periodic_writeback(rt).unwrap();
     async_read::settle_background(rt).unwrap();
@@ -1650,13 +1653,105 @@ fn deferred_metadata_uses_the_saved_version_even_after_reallocation_as_data() {
 }
 
 #[test]
+fn growing_the_reserve_during_a_write_keeps_the_pinned_suffix_and_later_stores() {
+    use block_cache::BlockKind::{Data, Metadata};
+    let (mut f, _window) = staged_fixture(1);
+    let rt = &mut f.runtime;
+    rt.block_cache = block_cache::BlockCache::new(BLOCK, BLOCK, BLOCK);
+    let cache = &mut rt.block_cache;
+    cache.reserve_short_reads(8 * BLOCK, 6 * BLOCK);
+    cache.enable_writeback_reserve(16 * BLOCK);
+    cache.store(15, &[0x16; BLOCK], Some(Metadata));
+    for n in 30..35 {
+        cache.store(n, &[n as u8; BLOCK], Some(Data));
+    }
+    assert!(!cache.has_room_for(35, 1));
+    async_read::periodic_writeback(rt).unwrap();
+    for n in 35..45 {
+        async_read::before_store(rt, n, 1).unwrap();
+        let cache = &mut rt.block_cache;
+        if !cache.has_room_for(n, 1) {
+            assert!(cache.grow_writeback());
+        }
+        assert!(cache.has_room_for(n, 1));
+        cache.store(n, &[n as u8; BLOCK], Some(Data));
+    }
+    assert!(!rt.block_cache.has_room_for(45, 1));
+    DEVICE.with_borrow(|d| assert_eq!(d.pending, Some(1)));
+    async_read::settle_background(rt).unwrap();
+    assert!(rt.block_cache.has_room_for(45, 1));
+    assert_eq!(rt.block_cache.dirty_blocks(), 10);
+    DEVICE.with_borrow(|d| {
+        assert_eq!(d.periodic_writes, [(30, 30), (31, 31), (32, 32), (33, 33), (34, 34), (15, 0x16)]);
+        assert_eq!(d.barriers, 2);
+    });
+    async_read::periodic_writeback(rt).unwrap();
+    async_read::settle_background(rt).unwrap();
+    DEVICE.with_borrow(|d| {
+        for n in 35..45 {
+            assert_eq!(d.periodic_writes[n - 35 + 6], (n, n as u8));
+        }
+    });
+}
+
+#[test]
+fn deferred_conflicts_drain_before_exceeding_the_copy_limit() {
+    use block_cache::BlockKind::Data;
+    let (mut f, _window) = staged_fixture(1);
+    let rt = &mut f.runtime;
+    rt.block_cache.store(32, &[0x33; BLOCK], Some(Data));
+    async_read::periodic_writeback(rt).unwrap();
+    async_read::before_store(rt, 31, 1).unwrap();
+    rt.block_cache.store(31, &[0xff; BLOCK], Some(Data));
+    assert!(rt.async_read.has_background_write());
+    async_read::before_store(rt, 32, 1).unwrap();
+    assert!(!rt.async_read.has_background_write());
+    rt.block_cache.store(32, &[0xcc; BLOCK], Some(Data));
+    DEVICE.with_borrow(|d| {
+        assert_eq!(d.periodic_writes, [(30, 0x31), (31, 0x32), (32, 0x33), (15, 0x16)]);
+        assert_eq!(d.barriers, 2);
+    });
+    async_read::periodic_writeback(rt).unwrap();
+    async_read::settle_background(rt).unwrap();
+    DEVICE.with_borrow(|d| assert_eq!(d.periodic_writes[4..], [(31, 0xff), (32, 0xcc)]));
+}
+
+#[test]
+fn deferred_metadata_replaced_during_its_own_pass_uses_the_original_bytes() {
+    use block_cache::BlockKind::{Data, Metadata};
+    let (mut f, _window) = staged_fixture(1);
+    let rt = &mut f.runtime;
+    rt.block_cache.store(16, &[0x36; BLOCK], Some(Metadata));
+    async_read::periodic_writeback(rt).unwrap();
+    for _ in 0..3 {
+        DEVICE.with_borrow_mut(|d| d.ready = true);
+        async_read::completed(rt);
+    }
+    DEVICE.with_borrow(|d| assert_eq!(d.staged, Some((15, 0))));
+    async_read::before_store(rt, 16, 1).unwrap();
+    rt.block_cache.store(16, &[0xaa; BLOCK], Some(Data));
+    assert!(rt.async_read.has_background_write());
+    async_read::settle_background(rt).unwrap();
+    DEVICE.with_borrow(|d| assert_eq!(d.periodic_writes.last(), Some(&(16, 0x36))));
+    assert_eq!(rt.block_cache.dirty_blocks(), 1);
+    async_read::periodic_writeback(rt).unwrap();
+    async_read::settle_background(rt).unwrap();
+    DEVICE.with_borrow(|d| assert_eq!(d.periodic_writes.last(), Some(&(16, 0xaa))));
+}
+
+#[test]
 fn deferred_write_failure_keeps_the_full_data_generation_dirty() {
     use block_cache::BlockKind::Data;
     let (mut f, _window) = staged_fixture(1);
     let rt = &mut f.runtime;
     DEVICE.with_borrow_mut(|d| d.fail_write = Some(31));
     async_read::periodic_writeback(rt).unwrap();
-    assert_eq!(async_read::before_store(rt, 31, 1), Err(RequestError::Transport));
+    async_read::before_store(rt, 31, 1).unwrap();
+    rt.block_cache.store(31, &[0xcd; BLOCK], Some(Data));
+    assert_eq!(async_read::settle_background(rt), Err(RequestError::Transport));
+    let mut latest = [0; BLOCK];
+    assert!(rt.block_cache.load_range(31, 0, &mut latest));
+    assert_eq!(latest, [0xcd; BLOCK]);
     assert_eq!(rt.block_cache.dirty_blocks(), 3);
     let failed = rt.block_cache.failure().unwrap();
     assert_eq!((failed.kind, failed.block, failed.blocks, failed.flush), (Data, 31, 1, false));

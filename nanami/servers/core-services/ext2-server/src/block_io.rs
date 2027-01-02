@@ -314,17 +314,17 @@ fn reserve_write(
     #[cfg(target_os = "none")]
     async_read::before_store(runtime, block, count)?;
     runtime.block_cache.check_writable()?;
-    if !runtime.block_cache.has_room_for(block, count) {
-        // A pending fence may release enough rows by itself. Never allocate
-        // around an unresolved I/O error or make a selected snapshot stale.
+    let cache = &mut runtime.block_cache;
+    if !cache.has_room_for(block, count)
+        && !(cache.grow_writeback() && cache.has_room_for(block, count))
+    {
+        // Only wait once the bounded reserve is exhausted. A completed
+        // background pass may release enough space to avoid another flush.
         #[cfg(target_os = "none")]
         if async_read::async_writeback() {
             async_read::settle_background(runtime)?;
         }
-        let cache = &mut runtime.block_cache;
-        if !cache.has_room_for(block, count)
-            && !(cache.grow_writeback() && cache.has_room_for(block, count))
-        {
+        if !runtime.block_cache.has_room_for(block, count) {
             flush_blocks(runtime)?;
         }
     }

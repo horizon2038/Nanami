@@ -216,11 +216,14 @@ pub(crate) fn periodic_writeback(runtime: &mut Ext2Runtime) -> Result<(), Reques
     }
 }
 
-/// The device already owns submitted data. Preserve unsent metadata only
-/// on a conflicting store. If that fails, drain before modifying any row.
+/// Preserve any unsent bytes on a conflicting store. If that fails,
+/// drain before modifying any row.
 pub(crate) fn before_store(
     runtime: &mut Ext2Runtime, block: usize, count: usize,
 ) -> Result<(), RequestError> {
+    if !runtime.async_read.has_background_write() {
+        return Ok(());
+    }
     if periodic_barriers() && matches!(
         runtime.async_read.background.pending,
         Some((_, Operation::Periodic(PeriodicFence { follow: true, .. })))
@@ -229,8 +232,8 @@ pub(crate) fn before_store(
     }
     // An oversized generation pins only its not-yet-staged suffix. Recheck
     // after a data drain, which can select a new metadata suffix.
-    if runtime.async_read.background.staged.as_ref()
-        .is_some_and(|s| s.needs_original(block, count))
+    if runtime.async_read.background.staged.as_mut()
+        .is_some_and(|s| !s.preserve(&runtime.block_cache, block, count))
     {
         settle_background(runtime)?;
     }

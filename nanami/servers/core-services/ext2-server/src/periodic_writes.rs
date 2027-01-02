@@ -1,7 +1,7 @@
 //! An independent, bounded snapshot for one writeback pass. The device
 //! owns only the front run, but later runs must retain the same generation
 //! while ext2 serves new requests.
-use super::{BlockCache, BlockKind};
+use super::{BlockCache, BlockKind, SavedBlocks};
 use alloc::collections::VecDeque;
 use nanami_runtime::{RequestError, Word};
 
@@ -17,6 +17,7 @@ pub(crate) struct StagedWrites {
     address: Word,
     bytes: usize,
     pub runs: VecDeque<Run>,
+    replaced: SavedBlocks,
 }
 
 impl StagedWrites {
@@ -35,6 +36,7 @@ impl StagedWrites {
             address,
             bytes,
             runs: VecDeque::new(),
+            replaced: SavedBlocks::default(),
         })
     }
 
@@ -59,14 +61,44 @@ impl StagedWrites {
     }
 
     /// Runs are sorted by disk block, with all staged runs before the
-    /// deferred suffix. A cache hit or non-overlapping store stays local.
-    pub fn needs_original(&self, first: usize, count: usize) -> bool {
+    /// deferred suffix. Preserve only the first version of an overlapping
+    /// row. If the bounded reserve fills, drain before the store instead.
+    pub fn preserve(&mut self, cache: &BlockCache, first: usize, count: usize) -> bool {
+        let Some(end) = first.checked_add(count) else {
+            return false;
+        };
         let at = self
             .runs
             .partition_point(|run| run.offset.is_some() || run.first + run.count <= first);
-        self.runs
-            .get(at)
-            .is_some_and(|run| run.first < first.saturating_add(count))
+        let size = cache.block_size;
+        let limit = self.bytes.min(1024 * 1024);
+        for run in self.runs.range(at..) {
+            if run.first >= end {
+                break;
+            }
+            for block in run.first.max(first)..end.min(run.first + run.count) {
+                // Metadata replaced during the earlier data phase already
+                // has an immutable copy until its own barrier completes.
+                if self.replaced.get(block, size).is_some()
+                    || cache.saved_metadata.get(block, size).is_some()
+                {
+                    continue;
+                }
+                let Some(&slot) = cache.index.get(&block) else {
+                    return false;
+                };
+                let row = &cache.entries[slot];
+                if !row.background
+                    || !row.submitted
+                    || !self
+                        .replaced
+                        .preserve(block, cache.data.slice(slot * size, size), limit)
+                {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Called before submission, only after the preceding ticket has been
@@ -77,6 +109,7 @@ impl StagedWrites {
         kind: BlockKind,
     ) -> Result<Option<(usize, usize, usize)>, RequestError> {
         let Some(run) = self.runs.front_mut() else {
+            self.replaced.clear();
             return Ok(None);
         };
         if let Some(offset) = run.offset {
@@ -96,15 +129,13 @@ impl StagedWrites {
             if block != run.first + i {
                 return Err(RequestError::Protocol);
             }
-            // A metadata row could have been overwritten during the data
-            // fence. Preserve the exact version selected for this pass.
-            if kind == BlockKind::Metadata {
-                let saved = &cache.saved_metadata;
-                if let Ok(at) = saved.offsets.binary_search_by_key(&block, |&(b, _)| b) {
-                    let pos = saved.offsets[at].1;
-                    output.copy_from_slice(&saved.bytes[pos..pos + size]);
-                    continue;
-                }
+            let original = match kind {
+                BlockKind::Data => None,
+                BlockKind::Metadata => cache.saved_metadata.get(block, size),
+            };
+            if let Some(saved) = original.or_else(|| self.replaced.get(block, size)) {
+                output.copy_from_slice(saved);
+                continue;
             }
             let row = &cache.entries[slot];
             if !row.background || !row.submitted || row.dirty != Some(kind) {

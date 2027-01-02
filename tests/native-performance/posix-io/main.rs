@@ -186,6 +186,11 @@ pub fn call_port(
     if code == vfs::VFS_REQUEST_CLOSE {
         ext2::flock_closed(fd);
     }
+    if code == vfs::VFS_REQUEST_CONTROL && fd == vfs::VFS_CONTROL_ATTACH_TRACKED_MEMORY {
+        assert_eq!((words, buffer, len, offset), (3, 65536, 0, 0));
+        let (base, size) = BACKEND.with_borrow(|b| b.stat_reply.unwrap());
+        return Ok((OS_RESPONSE_OK, base, size));
+    }
     if code == vfs::VFS_REQUEST_CONTROL && fd == vfs::VFS_CONTROL_FEATURES {
         assert_eq!((words, buffer, len, offset), (2, 0, 0, 0));
         return Ok((OS_RESPONSE_OK, vfs::VFS_FEATURE_APPEND, 0));
@@ -237,7 +242,7 @@ pub fn call_port(
             2
         } else if matches!(
             code,
-            vfs::VFS_REQUEST_FTRUNCATE | vfs::VFS_REQUEST_FSTAT_GRANTED
+            vfs::VFS_REQUEST_FTRUNCATE | vfs::VFS_REQUEST_FSTAT | vfs::VFS_REQUEST_FSTAT_GRANTED
         ) {
             3
         } else if positioned {
@@ -260,7 +265,7 @@ pub fn call_port(
         delegate: if matches!(code, vfs::VFS_REQUEST_READ_CURSOR | vfs::VFS_REQUEST_READ_STREAM) { offset >> vfs::VFS_DELEGATE_ID_SHIFT } else { 0 },
     })
     .map(|bytes| (bytes, 0));
-    if code == vfs::VFS_REQUEST_FSTAT_GRANTED {
+    if matches!(code, vfs::VFS_REQUEST_FSTAT | vfs::VFS_REQUEST_FSTAT_GRANTED) {
         reply?;
         let (identity, metadata) = BACKEND.with(|b| b.borrow().stat_reply.unwrap_or((0, 0)));
         return Ok((OS_RESPONSE_OK, identity, metadata));

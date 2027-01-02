@@ -5,7 +5,7 @@ use io::ReadAt;
 use namespace::Open;
 use vfs::{FilePage, PathCredentials, PathError};
 
-use filesystem::Stat;
+use state::Stat;
 
 pub fn posix_getcwd(posix: &Posix, out_offset: Word, max_len: Word) -> Result<Word, RequestError> {
     filesystem::getcwd(&posix.state.borrow(), out_offset, max_len)
@@ -137,6 +137,17 @@ pub fn posix_fstat(posix: &Posix, fd: Word) -> Result<Stat, RequestError> {
 
 pub fn posix_fstat_flags(posix: &Posix, fd: Word, flags: Word) -> Result<Stat, RequestError> {
     filesystem::fstat(&posix.state.borrow(), fd, flags)
+}
+
+/// Return the attributes from the same lookup without staging them in
+/// caller scratch or an asynchronous transfer window.
+pub fn posix_fstat_attributes(
+    posix: &Posix, fd: Word,
+) -> Result<(Stat, vfs::StatAttributes), RequestError> {
+    filesystem::fstat_with_attributes(
+        &posix.state.borrow(), fd,
+        POSIX_STAT_INCLUDE_MODE | POSIX_STAT_INCLUDE_LINKS | POSIX_STAT_INCLUDE_ATTRIBUTES,
+    )
 }
 
 pub fn posix_getenv(

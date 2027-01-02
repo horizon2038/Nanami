@@ -17,6 +17,7 @@ mod flock;
 mod io;
 mod mapping;
 mod memory;
+mod metadata;
 mod namespace;
 mod path;
 mod process;
@@ -47,9 +48,17 @@ impl Posix {
     pub fn connect(slot: Word, scratch_bytes: Word) -> Result<Self, RequestError> {
         let provider = registry::connect_service_with_pid(registry::VFS_SERVICE, slot)?;
         let port = nanami_runtime::ipc::process_slot_descriptor(slot);
-        let (address, bytes) = vfs::vfs_attach_shared_memory(port, VFS_SHM_BYTES)?;
-        // SAFETY: the VFS service supplies the control mapping for this process.
-        unsafe { Self::from_vfs(port, provider, address, bytes, scratch_bytes) }
+        let features = vfs::vfs_features(port).unwrap_or(0);
+        let tracked = features & vfs::VFS_FEATURE_METADATA_REVISION != 0;
+        let attach = if tracked { vfs::vfs_attach_tracked_memory } else { vfs::vfs_attach_shared_memory };
+        let (address, bytes) = attach(port, VFS_SHM_BYTES)?;
+        let mut context = Self::with_features(port, provider, address, bytes, scratch_bytes, features)?;
+        if tracked {
+            // SAFETY: tracked attachment validated the mapping and size.
+            // This process owns the extra page until its VFS session ends.
+            unsafe { context.state.get_mut().metadata.track(address + bytes); }
+        }
+        Ok(context)
     }
 
     /// Reuse an existing VFS attachment. A second attach replaces the original
@@ -64,6 +73,14 @@ impl Posix {
         address: Word,
         bytes: Word,
         scratch_bytes: Word,
+    ) -> Result<Self, RequestError> {
+        if port == 0 || provider == 0 { return Err(RequestError::InvalidArgument); }
+        let features = vfs::vfs_features(port).unwrap_or(0);
+        Self::with_features(port, provider, address, bytes, scratch_bytes, features)
+    }
+
+    fn with_features(
+        port: Word, provider: Word, address: Word, bytes: Word, scratch_bytes: Word, features: Word,
     ) -> Result<Self, RequestError> {
         if port == 0
             || provider == 0
@@ -96,7 +113,8 @@ impl Posix {
             state: RefCell::new(Runtime {
                 vfs_port: port,
                 vfs_provider_pid: provider,
-                vfs_features: vfs::vfs_features(port).unwrap_or(0),
+                vfs_features: features,
+                metadata: Default::default(),
                 vfs_shm: address,
                 vfs_shm_size: bytes,
                 session,

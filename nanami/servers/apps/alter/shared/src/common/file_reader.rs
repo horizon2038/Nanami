@@ -47,14 +47,6 @@ impl Reader {
         })
     }
     pub fn fstat(&self, posix: &posix::Posix, fd: Word, flags: Word) -> Result<(Word, Word, Word, Word, Word), RequestError> {
-        self.fstat_with_source(posix, fd, flags).map(|(stat, _)| stat)
-    }
-
-    /// The boolean identifies the actual reply window, including fallback
-    /// after a revoked grant. The caller must read it before another RPC.
-    pub fn fstat_with_source(&self, posix: &posix::Posix, fd: Word, flags: Word)
-        -> Result<((Word, Word, Word, Word, Word), bool), RequestError>
-    {
         if self.matches(fd) {
             let result = vfs::vfs_fstat_granted(self.port, self.token, flags);
             self.trace("fstat", result.is_ok());
@@ -62,11 +54,10 @@ impl Reader {
                 // Grants are issued only for regular files. Do not publish a
                 // malformed provider type as POSIX device/socket metadata.
                 if kind == vfs::VFS_FILE_TYPE_REGULAR {
-                    return Ok(((inode, size, posix::POSIX_FILE_TYPE_REGULAR, 0, 0), true));
+                    return Ok((inode, size, posix::POSIX_FILE_TYPE_REGULAR, 0, 0));
                 }
             }
         }
-        posix::posix_fstat_flags(posix, fd, flags).map(|stat| (stat, false))
+        posix::posix_fstat_flags(posix, fd, flags)
     }
 }
-

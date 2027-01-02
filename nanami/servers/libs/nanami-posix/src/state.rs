@@ -153,6 +153,9 @@ pub(crate) enum FdKind {
     DevZero,
 }
 
+/// Inode, size, type and device numbers. Keep all fields at their native width.
+pub(crate) type Stat = (Word, Word, Word, Word, Word);
+
 pub(crate) struct Runtime {
     pub(crate) vfs_port: Word,
     pub(crate) vfs_provider_pid: Word,
@@ -163,4 +166,5 @@ pub(crate) struct Runtime {
     pub(crate) open_files: alloc::vec::Vec<OpenFile>,
     pub(crate) first_open: usize,
     pub(crate) locks_changed: bool,
+    pub(super) metadata: super::metadata::Metadata,
 }

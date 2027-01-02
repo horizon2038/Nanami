@@ -8,8 +8,6 @@ use core::ptr;
 use nanami_client::vfs;
 use nanami_runtime::{RequestError, Word};
 
-/// Inode, size, type and device numbers. Keep all fields at their native width.
-pub(crate) type Stat = (Word, Word, Word, Word, Word);
 const INVALID: RequestError = RequestError::Status(nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT);
 const ILLEGAL: RequestError = RequestError::Status(nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION);
 
@@ -191,37 +189,56 @@ pub(crate) fn two_paths(
 }
 
 pub(crate) fn fstat(runtime: &Runtime, fd: Word, flags: Word) -> Result<Stat, RequestError> {
-    let entry = &runtime.open_files[fd::description(runtime, fd)?];
+    let extended = flags & POSIX_STAT_INCLUDE_ATTRIBUTES != 0;
+    if extended && runtime.session.shm_size < core::mem::size_of::<vfs::StatAttributes>() {
+        return Err(INVALID);
+    }
+    let (stat, attributes) = fstat_with_attributes(runtime, fd, flags)?;
+    if extended {
+        unsafe { ptr::write_unaligned(runtime.session.shm_local as *mut vfs::StatAttributes, attributes); }
+    }
+    Ok(stat)
+}
+
+pub(crate) fn fstat_with_attributes(
+    runtime: &Runtime, fd: Word, flags: Word,
+) -> Result<(Stat, vfs::StatAttributes), RequestError> {
+    let index = fd::description(runtime, fd)?;
+    let entry = &runtime.open_files[index];
     if let Some(stat) = device_stat(entry.kind) {
-        return Ok(stat);
+        return Ok((stat, vfs::StatAttributes::default()));
     }
     let query = match entry.kind {
         FdKind::Inherited => vfs::vfs_fstat_granted,
         FdKind::Regular | FdKind::Directory => vfs::vfs_fstat_flags,
-        _ => {
-            return Err(RequestError::Status(
-                nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR,
-            ))
-        }
+        _ => return Err(RequestError::Status(nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR)),
     };
+    // An inherited grant can be revoked independently. Content versions and
+    // execution checks must always consult the live file at the provider.
+    let attributes = POSIX_STAT_INCLUDE_MODE | POSIX_STAT_INCLUDE_LINKS | POSIX_STAT_INCLUDE_ATTRIBUTES;
+    let revision = if entry.kind != FdKind::Inherited && flags & !attributes == 0 {
+        runtime.metadata.revision()
+    } else { 0 };
+    if let Some(value) = runtime.metadata.get(revision, index, flags) {
+        return Ok(value);
+    }
     let extended = flags & POSIX_STAT_INCLUDE_ATTRIBUTES != 0;
-    let bytes = core::mem::size_of::<vfs::StatAttributes>();
+    let address = runtime.vfs_shm as *mut vfs::StatAttributes;
+    let mut attrs = vfs::StatAttributes::default();
     if extended {
-        if runtime.session.shm_size < bytes || runtime.vfs_shm_size < bytes {
-            return Err(INVALID);
-        }
+        if runtime.vfs_shm_size < core::mem::size_of::<vfs::StatAttributes>() { return Err(INVALID); }
         // An older VFS may ignore the flag. Never forward stale attributes.
-        unsafe { ptr::write_bytes(runtime.vfs_shm as *mut u8, 0, bytes) };
+        unsafe { ptr::write_unaligned(address, attrs); }
     }
-    let stat = query(runtime.vfs_port, entry.vfs_handle, flags)?;
+    let stat = file_stat(query(runtime.vfs_port, entry.vfs_handle, flags)?);
     if extended {
-        unsafe {
-            ptr::copy_nonoverlapping(
-                runtime.vfs_shm as *const u8,
-                runtime.session.shm_local as *mut u8,
-                bytes,
-            );
+        attrs = unsafe { ptr::read_unaligned(address) };
+        if attrs != vfs::StatAttributes::default()
+            && (attrs.inode == 0 || attrs.inode != stat.0 as u32 || !attrs.block_size.is_power_of_two())
+        {
+            return Err(RequestError::Protocol);
         }
     }
-    Ok(file_stat(stat))
+    runtime.metadata.put(revision, index, flags, (stat, attrs));
+    Ok((stat, attrs))
 }

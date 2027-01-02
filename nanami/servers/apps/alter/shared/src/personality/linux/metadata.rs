@@ -425,35 +425,9 @@ pub(super) fn sys_fstat(
 fn posix_fd_stat(
     runtime: &mut Runtime, file: LinuxFile,
 ) -> Result<((Word, Word, Word, Word, Word), Option<StatAttributes>), i32> {
-    runtime.with_file_reader(file, |runtime| {
-        let bytes = core::mem::size_of::<StatAttributes>();
-        if runtime.posix_scratch_size < bytes
-            || (runtime.posix_direct_shm != 0 && runtime.posix_direct_shm_size < bytes)
-        {
-            return Err(super::EIO);
-        }
-        // Only the synchronous prefix is used. Pending I/O owns the suffix.
-        unsafe {
-            core::ptr::write_bytes(runtime.posix_scratch as *mut u8, 0, bytes);
-            if file.posix_read_grant() != 0 && runtime.posix_direct_shm != 0 {
-                core::ptr::write_bytes(runtime.posix_direct_shm as *mut u8, 0, bytes);
-            }
-        }
-        let (stat, direct) = runtime.file_reader.fstat_with_source(
-            &runtime.posix, file.posix_fd,
-            posix::POSIX_STAT_INCLUDE_MODE | posix::POSIX_STAT_INCLUDE_LINKS
-                | posix::POSIX_STAT_INCLUDE_ATTRIBUTES,
-        ).map_err(map_request_error)?;
-        let source = if direct { runtime.posix_direct_shm } else { runtime.posix_scratch };
-        let a = unsafe { core::ptr::read_unaligned(source as *const StatAttributes) };
-        if a == StatAttributes::default() {
-            return Ok((stat, None));
-        }
-        if a.inode == 0 || a.inode != stat.0 as u32 || !a.block_size.is_power_of_two() {
-            return Err(super::EIO);
-        }
-        Ok((stat, Some(a)))
-    })
+    let (stat, attributes) = posix::posix_fstat_attributes(&runtime.posix, file.posix_fd)
+        .map_err(map_request_error)?;
+    Ok((stat, (attributes != StatAttributes::default()).then_some(attributes)))
 }
 
 pub(super) fn virtual_node_stat(

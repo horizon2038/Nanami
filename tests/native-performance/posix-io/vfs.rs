@@ -187,3 +187,20 @@ pub fn vfs_read_dir(
         result
     })
 }
+
+#[test]
+fn tracked_vfs_attachment_requires_a_complete_aligned_trailer() {
+    reset();
+    let attach = service::vfs_attach_tracked_memory;
+    for size in [0, 1, 65535, Word::MAX & !4095] {
+        assert_eq!(attach(8, size), Err(RequestError::InvalidArgument));
+    }
+    for base in [0, 1, Word::MAX & !4095] {
+        BACKEND.with_borrow_mut(|b| b.stat_reply = Some((base, 65536)));
+        assert_eq!(attach(8, 65536), Err(RequestError::Protocol));
+    }
+    BACKEND.with_borrow_mut(|b| b.stat_reply = Some((4096, 4096)));
+    assert_eq!(attach(8, 65536), Err(RequestError::Protocol));
+    BACKEND.with_borrow_mut(|b| b.stat_reply = Some((4096, 65536)));
+    assert_eq!(attach(8, 65536), Ok((4096, 65536)));
+}

@@ -7,6 +7,8 @@ struct Posix {
 }
 #[path = "../../../nanami/servers/libs/nanami-posix/src/state.rs"]
 mod state;
+#[path = "../../../nanami/servers/libs/nanami-posix/src/metadata.rs"]
+mod metadata;
 #[path = "../../../nanami/servers/libs/nanami-posix/src/path.rs"]
 mod path;
 #[path = "../../../nanami/servers/libs/nanami-posix/src/filesystem.rs"]
@@ -288,6 +290,7 @@ fn runtime() -> Runtime {
         vfs_port: 23,
         vfs_provider_pid: 42,
         vfs_features: vfs::VFS_FEATURE_APPEND,
+        metadata: Default::default(),
         vfs_shm: 0,
         vfs_shm_size: 0,
         session: Box::new(Session::EMPTY),
@@ -897,4 +900,67 @@ fn environment_is_local_to_the_context_and_checks_both_buffer_lengths() {
     assert_eq!(environment::getenv(&mut r, 0, 4, 60, 4),
         Err(RequestError::Status(OS_RESPONSE_INVALID_DESCRIPTOR)));
     BACKEND.with_borrow(|backend| assert!(backend.calls.is_empty()));
+}
+
+#[test]
+fn stat_reuse_requires_the_same_live_description_flags_and_revision() {
+    use core::sync::atomic::{AtomicUsize, Ordering::Release};
+    let revision = AtomicUsize::new(1);
+    let mut r = runtime();
+    unsafe { r.metadata.track(revision.as_ptr() as Word); }
+    let set_size = |size| BACKEND.with_borrow_mut(|b| {
+        b.stat_reply = Some((42, size | (vfs::VFS_FILE_TYPE_REGULAR << vfs::VFS_STAT_TYPE_SHIFT)));
+    });
+    let queries = || BACKEND.with_borrow(|b| b.calls.iter()
+        .filter(|c| c.code == vfs::VFS_REQUEST_FSTAT).count());
+    set_size(55);
+    assert_eq!(filesystem::fstat(&r, 3, 0).unwrap().1, 55);
+    assert_eq!(filesystem::fstat(&r, 4, 0).unwrap().1, 55);
+    assert_eq!(queries(), 1);
+    assert_eq!(filesystem::fstat(&r, 4, POSIX_STAT_INCLUDE_MODE).unwrap().1, 55);
+    assert_eq!(queries(), 2);
+    set_size(62);
+    revision.store(2, Release);
+    assert_eq!(filesystem::fstat(&r, 3, POSIX_STAT_INCLUDE_MODE).unwrap().1, 62);
+    assert_eq!(queries(), 3);
+    for _ in 0..2 {
+        filesystem::fstat(&r, 3, POSIX_STAT_INCLUDE_VERSION).unwrap();
+    }
+    assert_eq!(queries(), 5);
+    fd::close(&mut r, 3).unwrap();
+    assert_eq!(filesystem::fstat(&r, 4, POSIX_STAT_INCLUDE_MODE).unwrap().1, 62);
+    assert_eq!(queries(), 5);
+    fd::close(&mut r, 4).unwrap();
+    // Both the descriptor and the VFS handle can be reused without a mutation.
+    assert_eq!(fd::alloc_open_file_and_fd(&mut r, FdKind::Regular, 9, 0), Ok(3));
+    set_size(17);
+    assert_eq!(filesystem::fstat(&r, 3, POSIX_STAT_INCLUDE_MODE).unwrap().1, 17);
+    assert_eq!(queries(), 6);
+    revision.store(0, Release);
+    for _ in 0..2 {
+        filesystem::fstat(&r, 3, POSIX_STAT_INCLUDE_MODE).unwrap();
+    }
+    assert_eq!(queries(), 8);
+}
+
+#[test]
+fn failed_stats_and_inherited_grants_always_consult_vfs() {
+    use core::sync::atomic::AtomicUsize;
+    let revision = AtomicUsize::new(44);
+    let mut r = runtime();
+    unsafe { r.metadata.track(revision.as_ptr() as Word); }
+    BACKEND.with_borrow_mut(|b| b.result = Some(Err(RequestError::Transport)));
+    for _ in 0..2 {
+        assert_eq!(filesystem::fstat(&r, 3, 0), Err(RequestError::Transport));
+    }
+    BACKEND.with_borrow_mut(|b| {
+        assert_eq!(b.calls.len(), 2);
+        b.result = None;
+        b.stat_reply = Some((42, 1 | (vfs::VFS_FILE_TYPE_REGULAR << vfs::VFS_STAT_TYPE_SHIFT)));
+    });
+    r.open_files[0].kind = FdKind::Inherited;
+    assert_eq!(filesystem::fstat(&r, 3, 0).unwrap().1, 1);
+    BACKEND.with_borrow_mut(|b| b.granted_result = Some(Err(RequestError::Protocol)));
+    assert_eq!(filesystem::fstat(&r, 3, 0), Err(RequestError::Protocol));
+    BACKEND.with_borrow(|b| assert_eq!(b.calls.len(), 4));
 }

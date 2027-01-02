@@ -191,8 +191,8 @@ local replies delays the next sample by 64 calls. These hints never
 authorize a page or determine a syscall result.
 
 For short vectors and private futex comparisons the controller may also
-identify a single readable guest page. Admission requires a current, acknowledged private RAM view for this
-VM and mapping generation. Alpha verifies a present readable translation in
+identify a single readable guest page. Admission requires a current,
+acknowledged private RAM view for this VM and mapping generation. Alpha verifies a present readable translation in
 the installation request. A deferred or uncertain mapping leaves routing
 with the controller. The receiver reads aligned words at the original
 guest VA only while the sole VM user is stopped. It samples fresh iovec
@@ -202,11 +202,13 @@ requires handback first. No controller alias, heap address or capability
 is passed to the receiver.
 
 For output, the receiver needs a current writable private RAM view.
-Alpha checks the hardware translation and excludes shared and COW pages.
-The receiver validates all destinations before its first store. It uses
-aligned words for bulk output and byte stores for potentially unaligned
-records. A miss has no side effects. The output page belongs to the guest
-and cannot overlap the receiver.
+A /dev/zero read of up to 4,096 bytes can span two adjacent pages. The
+controller checks each lease. Alpha checks each hardware translation and
+excludes shared and COW pages before installing the receiver. The receiver
+checks the complete range again on each call before its first store. It
+uses integer string instructions for zeroing and byte records. A miss has
+no side effects. Output pages belong to the guest and cannot overlap the
+receiver.
 The controller uses the same native stat encoder for ordinary delivery
 and for the one immutable descriptor in the image. For a regular file
 the POSIX library can also prove exclusive ownership of a description.

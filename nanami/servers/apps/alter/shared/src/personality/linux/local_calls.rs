@@ -35,6 +35,10 @@ pub trait UserMemory {
     fn store(&mut self, address: Word, value: Word);
     fn store_byte(&mut self, address: Word, value: u8);
 
+    fn zero(&mut self, address: Word, bytes: Word) {
+        for offset in 0..bytes { self.store_byte(address + offset, 0); }
+    }
+
     fn store_bytes(&mut self, address: Word, bytes: &[u8]) {
         for (offset, &byte) in bytes.iter().enumerate() {
             self.store_byte(address + offset, byte);
@@ -299,7 +303,10 @@ impl Call {
             Self::Clock(query) => query.page([a, b, c]),
             Self::Record(record) => record.page([a, b, c]),
             Self::Stat(_) => word_page(b, STAT_WORDS * WORD),
-            Self::Read(_) => word_page(b, result),
+            // A page-sized zero read can start at any byte. The controller
+            // checks both pages when this crosses a boundary.
+            Self::Read(_) if b >= PAGE && (1..=PAGE).contains(&result)
+                && b.checked_add(result).is_some() => Some(b & !(PAGE - 1)),
             Self::Uname => byte_page(a, fixed_abi::UTS.len()),
             Self::Priority => byte_page(b, 4),
             Self::Affinity => word_page(c, b),
@@ -336,6 +343,7 @@ pub struct Snapshot {
     // Guest VA only. This is never an alias in the controller's address space.
     input_page: Word,
     output_page: Word,
+    output_pages: Word,
     private_fd: Word,
     file_flags: Word,
     file_position: Word,
@@ -343,7 +351,7 @@ pub struct Snapshot {
     stat: [Word; STAT_WORDS],
     files: [Descriptor; FD_COUNT],
 }
-const _: () = assert!(core::mem::size_of::<Snapshot>() == (17 + IDENTITIES.len() + STAT_WORDS) * WORD + core::mem::size_of::<Settings>() + 6 * WORD + FD_COUNT + 16 * 4);
+const _: () = assert!(core::mem::size_of::<Snapshot>() == (18 + IDENTITIES.len() + STAT_WORDS) * WORD + core::mem::size_of::<Settings>() + 6 * WORD + FD_COUNT + 16 * 4);
 
 // Parent and group changes revoke affected receivers before publication.
 pub const IDENTITIES: [Word; 6] = [
@@ -417,6 +425,7 @@ impl Snapshot {
             groups: core::array::from_fn(|i| view.groups().get(i).copied().unwrap_or(0)),
             input_page: 0,
             output_page: 0,
+            output_pages: 0,
             private_fd: UNKNOWN,
             file_flags: 0,
             file_position: UNKNOWN,
@@ -428,6 +437,7 @@ impl Snapshot {
 
     pub fn authorize_input(&mut self, page: Word) {
         self.output_page = 0;
+        self.output_pages = 0;
         self.input_page = page;
     }
 
@@ -435,6 +445,9 @@ impl Snapshot {
         let page = call.output_page(args, result)?;
         self.input_page = 0;
         self.output_page = page;
+        self.output_pages = if matches!(call, Call::Read(_)) && args[1] % PAGE + result > PAGE {
+            2
+        } else { 1 };
         Some(page)
     }
 
@@ -454,9 +467,11 @@ impl Snapshot {
         self.stat_fd = fd;
     }
 
-    pub fn required_page(&self) -> Option<(Word, bool)> {
-        if self.output_page != 0 { Some((self.output_page, true)) }
-        else if self.input_page != 0 { Some((self.input_page, false)) }
+    pub fn output_page_count(&self) -> Word { self.output_pages }
+
+    pub fn required_pages(&self) -> Option<(Word, bool, Word)> {
+        if self.output_page != 0 { Some((self.output_page, true, self.output_pages)) }
+        else if self.input_page != 0 { Some((self.input_page, false, 1)) }
         else { None }
     }
 
@@ -509,9 +524,8 @@ impl Snapshot {
                 }
             }
             Call::Read(fd) if self.descriptor(fd)?.0 & Descriptor::ZERO != 0 => {
-                for index in 0..args[2] / WORD {
-                    memory.store(args[1] + index * WORD, 0);
-                }
+                if args[1] % PAGE + args[2] > self.output_pages * PAGE { return None; }
+                memory.zero(args[1], args[2]);
                 return Some(args[2]);
             }
             Call::Uname => memory.store_bytes(args[0], &fixed_abi::UTS),

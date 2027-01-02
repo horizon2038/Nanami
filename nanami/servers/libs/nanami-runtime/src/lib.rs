@@ -1256,18 +1256,24 @@ pub fn request_isolated_receiver(
         ISOLATED_RECEIVER_ADDRESS | FAULT_RECEIVER_NO_FPU, image.as_ptr() as Word, image.len())
 }
 
-/// Validate a resident target page in the same transaction as installation.
+/// Validate resident target pages in the same transaction as installation.
 /// The supervisor must keep this VM exclusive until the receiver is detached.
-pub fn request_process_fault_receiver_with_page<const N: usize>(
+pub fn request_process_fault_receiver_with_pages<const N: usize>(
     pid: Word, base: Word, image: &[u8; N],
-    page: Word, writable: bool,
+    page: Word, writable: bool, pages: Word,
 ) -> Result<FaultReceiverState, RequestError> {
+    use nanami_uapi::os::{FAULT_RECEIVER_OUTPUT_PAIR, FAULT_RECEIVER_WRITABLE};
     if pid == 0 || base == 0 || page == 0 || page % 4096 != 0 {
         return Err(RequestError::InvalidArgument);
     }
+    let flags = match (writable, pages) {
+        (false, 1) => 0,
+        (true, 1) => FAULT_RECEIVER_WRITABLE,
+        (true, 2) => FAULT_RECEIVER_WRITABLE | FAULT_RECEIVER_OUTPUT_PAIR,
+        _ => return Err(RequestError::InvalidArgument),
+    };
     fault_receiver_request(nanami_uapi::os::OS_REQUEST_PROCESS_FAULT_RECEIVER_PAGE,
-        pid, private_receiver_base(base, N)?, image.as_ptr() as Word,
-        page | if writable { nanami_uapi::os::FAULT_RECEIVER_WRITABLE } else { 0 })
+        pid, private_receiver_base(base, N)?, image.as_ptr() as Word, page | flags)
 }
 
 fn fault_receiver_request(code: Word, pid: Word, base: Word, source: Word, arg3: Word)

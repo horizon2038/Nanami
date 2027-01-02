@@ -158,6 +158,20 @@ int main(void) {
     CHECK(!syscall(SYS_fstat, fd, p + 4096 - 8));
     CHECK(!memcmp(p + 4096 - 8, &reference, sizeof reference));
     CHECK(read(fd, p + 3, 113) == 113);
+    /* The second page is needed even when just one byte spills into it. */
+    for (int i = 0; i < 256; ++i) {
+        size_t offset = (i & 1) ? 1 : 4095;
+        unsigned char *dest = p + offset;
+        memset(dest - 1, 0xa5, 4098);
+        CHECK(read(fd, dest, 4096) == 4096);
+        CHECK(dest[-1] == 0xa5 && dest[4096] == 0xa5);
+        for (int j = 0; j < 4096; ++j) CHECK(!dest[j]);
+    }
+    p[4096] = 0x5a;
+    CHECK(!mprotect(p + 4096, 4096, PROT_READ));
+    CHECK(read(fd, p + 4096, 1) == -1 && errno == EFAULT);
+    CHECK(p[4096] == 0x5a);
+    CHECK(!mprotect(p + 4096, 4096, rw));
     for (int i = 0; i < 32; i++) CHECK(!syscall(SYS_fstat, fd, p));
     CHECK(!mprotect(p, 4096, PROT_READ));
     CHECK(syscall(SYS_fstat, fd, p) == -1 && errno == EFAULT);

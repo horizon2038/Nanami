@@ -252,7 +252,7 @@ fn local_output_checks_the_current_span_before_storing_any_words() {
     struct Output<'a>(&'a mut Vec<(Word, Word)>);
     impl local::UserMemory for Output<'_> {
         fn load(&mut self, _: Word) -> Word { panic!("copyout read guest memory") }
-        fn store_byte(&mut self, _: Word, _: u8) { panic!("unexpected byte store") }
+        fn store_byte(&mut self, p: Word, value: u8) { self.0.push((p, value as Word)); }
         fn store(&mut self, p: Word, value: Word) { self.0.push((p, value)); }
     }
 
@@ -264,13 +264,13 @@ fn local_output_checks_the_current_span_before_storing_any_words() {
     state.authorize_input(page);
     assert_eq!(state.execute(SYS_FSTAT, [5, addr, 0], Output(&mut writes)), None);
     assert_eq!(state.authorize_call(local::Call::Stat(5), [5, addr, 0], 0), Some(page));
-    assert_eq!(state.required_page(), Some((page, true)));
+    assert_eq!(state.required_pages(), Some((page, true, 1)));
     for (nr, args) in [
         (SYS_FSTAT, [6, addr, 0]), (SYS_FSTAT, [5, addr + 8, 0]),
         (SYS_FSTAT, [5, addr - 1, 0]), (SYS_FSTAT, [5, page - 8, 0]),
         (SYS_READ, [7, page, 16]), (SYS_READ, [6, page + 8, local::PAGE]),
         (SYS_READ, [6, page, Word::MAX]), (SYS_READ, [6, Word::MAX - 7, 8]),
-        (SYS_READ, [6, page + 1, 8]), (SYS_READ, [6, page, 7]),
+        (SYS_READ, [6, page, local::PAGE + 1]), (SYS_READ, [6, page - 1, 7]),
     ] {
         assert_eq!(state.execute(nr, args, Output(&mut writes)), None);
     }
@@ -279,7 +279,21 @@ fn local_output_checks_the_current_span_before_storing_any_words() {
     assert_eq!(writes, (0..STAT_WORDS).map(|i| (addr + i * 8, 100 + i)).collect::<Vec<_>>());
     writes.clear();
     assert_eq!(state.execute(SYS_READ, [6, page + 8, 16], Output(&mut writes)), Some(16));
-    assert_eq!(writes, vec![(page + 8, 0), (page + 16, 0)]);
+    assert_eq!(writes, (8..24).map(|i| (page + i, 0)).collect::<Vec<_>>());
+    writes.clear();
+    assert_eq!(state.execute(SYS_READ, [6, page + 3, 7], Output(&mut writes)), Some(7));
+    assert_eq!(writes, (3..10).map(|i| (page + i, 0)).collect::<Vec<_>>());
+    let read = [6, page + 3, local::PAGE];
+    writes.clear();
+    assert_eq!(state.execute(SYS_READ, read, Output(&mut writes)), None);
+    assert!(writes.is_empty());
+    assert_eq!(state.authorize_call(local::Call::Read(6), read, local::PAGE), Some(page));
+    assert_eq!(state.required_pages(), Some((page, true, 2)));
+    assert_eq!(state.execute(SYS_READ, [6, page + local::PAGE + 1, local::PAGE], Output(&mut writes)), None);
+    assert_eq!(state.execute(SYS_READ, [6, page, local::PAGE + 1], Output(&mut writes)), None);
+    assert!(writes.is_empty());
+    assert_eq!(state.execute(SYS_READ, read, Output(&mut writes)), Some(local::PAGE));
+    assert_eq!(writes, (3..local::PAGE + 3).map(|i| (page + i, 0)).collect::<Vec<_>>());
 }
 
 const PAGE: Word = 0x90000;
@@ -325,7 +339,7 @@ fn receiver_proves_all_output_addresses_before_writing_fixed_records() {
     let end = PAGE + local::PAGE;
     let ids = local::Call::decode(SYS_GETRESUID, [start, start + 1, end - 4]).unwrap();
     assert_eq!(state.authorize_call(ids, [start, start + 1, end - 3], 0), None);
-    assert_eq!(state.required_page(), None);
+    assert_eq!(state.required_pages(), None);
     assert_eq!(state.authorize_call(ids, [start, start + 1, end - 4], 0), Some(PAGE));
     for (nr, args) in [
         (SYS_GETRESUID, [start, start + 1, end - 3]),

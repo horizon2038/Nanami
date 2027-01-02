@@ -781,3 +781,38 @@ fn extended_receiver_keeps_the_checked_page_and_pager_arguments_distinct_from_im
         assert!(calls().contains(&Call::Unmap(102, req.arg1 + 3 * PAGE_SIZE)));
     }
 }
+
+#[test]
+fn paired_receiver_output_needs_two_exclusive_writable_translations() {
+    use nanami_uapi::os::*;
+    let page = 0x18000;
+    let flags = FAULT_RECEIVER_OUTPUT_PAIR | FAULT_RECEIVER_WRITABLE;
+    for bad in [page, page + PAGE_SIZE] {
+        for case in 0..7 {
+            let (mut a, mut req) = setup();
+            req.code = OS_REQUEST_PROCESS_FAULT_RECEIVER_PAGE;
+            req.arg3 = page | flags;
+            let vm = a.processes.vm_space_mut(1).unwrap();
+            for (addr, frame) in [(page, 17), (page + PAGE_SIZE, 18)] {
+                if addr != bad || case != 0 { vm.record_frame(addr, frame).unwrap(); }
+                vm.set_permissions(addr, if addr == bad && case == 1 { 1 } else { 3 });
+            }
+            match case {
+                2 => vm.mark_mapping_deferred(bad),
+                3 => vm.mark_mapping_uncertain(bad),
+                4 => vm.mark_private_page_shared(bad, true),
+                5 => vm.mark_private_page_cow_write(bad, true),
+                _ => {}
+            }
+            assert_eq!(a.handle_fault_receiver(req), Ok(usize::from(case == 6)));
+            assert_eq!(calls().is_empty(), case != 6);
+        }
+    }
+    let (mut a, mut req) = setup();
+    req.code = OS_REQUEST_PROCESS_FAULT_RECEIVER_PAGE;
+    for arg in [page | FAULT_RECEIVER_OUTPUT_PAIR, flags, ((1 << 47) - PAGE_SIZE) | flags, page | flags | 8] {
+        req.arg3 = arg;
+        assert_eq!(a.handle_fault_receiver(req), Err(CapabilityError::InvalidArgument));
+        assert!(calls().is_empty());
+    }
+}

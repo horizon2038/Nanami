@@ -76,6 +76,24 @@ impl local::UserMemory for Guest {
         unsafe { (address as *const u32).read_volatile() }
     }
 
+    // The complete range was checked before the first store. Keep the
+    // receiver integer-only, including for unaligned guest destinations.
+    fn zero(&mut self, address: Word, bytes: Word) {
+        unsafe {
+            core::arch::asm!("cld", "rep stosb",
+                inout("rdi") address => _, inout("rcx") bytes => _, in("al") 0u8,
+                options(nostack));
+        }
+    }
+
+    fn store_bytes(&mut self, address: Word, bytes: &[u8]) {
+        unsafe {
+            core::arch::asm!("cld", "rep movsb",
+                inout("rdi") address => _, inout("rsi") bytes.as_ptr() => _,
+                inout("rcx") bytes.len() => _, options(nostack));
+        }
+    }
+
     fn store_byte(&mut self, address: Word, value: u8) {
         unsafe { (address as *mut u8).write_volatile(value); }
     }

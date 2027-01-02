@@ -266,14 +266,17 @@ mod native {
                 });
             }
             let output = state.authorize_call(call, [args[0], args[1], args[2]], result as Word);
-            if !output.is_some_and(|page| {
-                runtime.memory_access_allowed(pid, page, local::PAGE, 2)
-                    && runtime.write_window.resident(pid, task.mappings.generation(), page)
+            if !output.is_some_and(|base| {
+                (0..state.output_page_count()).all(|index| {
+                    let page = base + index * local::PAGE;
+                    runtime.memory_access_allowed(pid, page, local::PAGE, 2)
+                        && runtime.write_window.resident(pid, task.mappings.generation(), page)
+                })
             }) {
                 runtime.fault_routes[slot].set(Route::Central);
                 return Ok(());
             }
-            // Future local writes can target any aligned span of this page.
+            // Future local writes can target any validated span in these pages.
             private_memory::invalidate_write_origin(runtime, pid);
         } else if let Some(page) = call.input_page() {
             // Only this task can change its VM, and every VM mutation first
@@ -325,7 +328,7 @@ mod native {
     #[inline(never)]
     fn install_snapshot(runtime: &Runtime, pid: Word, state: local::Snapshot) -> Result<bool, ()> {
         let mut image = [0u8; FAULT_RECEIVER_PRIVATE_IMAGE_BYTES];
-        let page = state.required_page();
+        let page = state.required_pages();
         let mut thread = local::ThreadSnapshot::private(&state);
         // No unrelated output/input view or VM sibling can still be live.
         // Recheck the VMA. The sampling history alone carries no authority.
@@ -574,7 +577,7 @@ fn receiver_base(base: Word) -> Word {
 /// external effect or signal frame first detaches the reservation.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 fn install(runtime: &Runtime, pid: Word,
-    code: &[u8; nanami_uapi::os::FAULT_RECEIVER_PRIVATE_IMAGE_BYTES], access: Option<(Word, bool)>, admitted: Word,
+    code: &[u8; nanami_uapi::os::FAULT_RECEIVER_PRIVATE_IMAGE_BYTES], access: Option<(Word, bool, Word)>, admitted: Word,
 ) -> Result<bool, ()> {
     use super::{address_gap, LINUX_PAGE_SIZE as PAGE};
     use nanami_runtime::FaultReceiverState;
@@ -600,8 +603,8 @@ fn install(runtime: &Runtime, pid: Word,
                 break;
             };
             let installed = match access {
-                Some((page, writable)) => nanami_runtime::request_process_fault_receiver_with_page(
-                    pid, receiver_base(base), code, page, writable,
+                Some((page, writable, pages)) => nanami_runtime::request_process_fault_receiver_with_pages(
+                    pid, receiver_base(base), code, page, writable, pages,
                 ),
                 None if admitted != 0 => nanami_runtime::request_private_vm_receiver(
                     pid, receiver_base(base), code, admitted,

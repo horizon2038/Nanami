@@ -720,7 +720,8 @@ Build the direct output test with
 `UTD-MEMORY-PASS` and exit 0. Each sample alternates 256 fstat and
 /dev/zero reads, varying the destination and length. The program compares
 the entire ABI object to the controller result, checks adjacent bytes,
-crosses a page boundary, revokes WRITE, replaces the mapping and reuses
+checks page-sized reads at offsets 1 and 4,095, revokes WRITE on each
+page in turn, replaces the mapping and reuses
 the FD for a pipe. Also require `GUEST-RECORDS-PASS` for unaligned
 cross-page uname, clock, prlimit, signal mask, eventfd and socket records.
 The eventfd read must report a protected tail page, and aliased signal mask

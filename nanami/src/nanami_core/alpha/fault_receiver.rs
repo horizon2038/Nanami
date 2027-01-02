@@ -197,23 +197,30 @@ impl Alpha {
             .vm_space(pid)
             .ok_or(CapabilityError::InvalidArgument)?;
         if check_page {
-            use nanami_uapi::os::FAULT_RECEIVER_WRITABLE;
-            let page = request.arg3 & !FAULT_RECEIVER_WRITABLE;
+            use nanami_uapi::os::{FAULT_RECEIVER_OUTPUT_PAIR, FAULT_RECEIVER_WRITABLE};
+            let first = request.arg3 & !(FAULT_RECEIVER_WRITABLE | FAULT_RECEIVER_OUTPUT_PAIR);
             let output = request.arg3 & FAULT_RECEIVER_WRITABLE != 0;
+            let pair = request.arg3 & FAULT_RECEIVER_OUTPUT_PAIR != 0;
+            let pages = if pair { 2 } else { 1 };
             let required = if output { 2 } else { 1 };
-            if page == 0 || page >= 1usize << 47 || page % PAGE_SIZE != 0 {
+            if first == 0 || first > (1usize << 47) - pages * PAGE_SIZE
+                || first % PAGE_SIZE != 0 || (pair && !output)
+            {
                 return Err(CapabilityError::InvalidArgument);
             }
             // A retained frame can still have no PTE. The receiver cannot
             // service a nested demand fault. Check the current translation
             // before acquiring slots, publishing code or changing routing.
-            if vm.mapping_is_uncertain(page)
-                || vm.hardware_permissions(page) & required == 0
-                || (output && (vm.private_page_shared(page) || vm.private_page_cow_write(page)))
-                || vm.find_frame(page).is_none()
-                || vm.has_device_pages(page, page + PAGE_SIZE)
-            {
-                return Ok(0);
+            for index in 0..pages {
+                let page = first + index * PAGE_SIZE;
+                if vm.mapping_is_uncertain(page)
+                    || vm.hardware_permissions(page) & required == 0
+                    || (output && (vm.private_page_shared(page) || vm.private_page_cow_write(page)))
+                    || vm.find_frame(page).is_none()
+                    || vm.has_device_pages(page, page + PAGE_SIZE)
+                {
+                    return Ok(0);
+                }
             }
         }
         let end = base + bytes;

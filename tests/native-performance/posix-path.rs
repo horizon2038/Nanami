@@ -5,15 +5,15 @@ extern crate self as nanami_client;
 extern crate self as nanami_runtime;
 type Word = usize;
 const OS_RESPONSE_OK: Word = 0;
-mod posix {
+mod constants {
     pub use nanami_uapi::posix::*;
 }
 mod vfs {
     pub use nanami_uapi::vfs::*;
 }
-#[path = "../../nanami/servers/apps/posix-server/src/path.rs"]
+#[path = "../../nanami/servers/libs/nanami-posix/src/path.rs"]
 mod path;
-#[path = "../../nanami/servers/apps/posix-server/src/state.rs"]
+#[path = "../../nanami/servers/libs/nanami-posix/src/state.rs"]
 mod state;
 
 const ALSA: &str = "/alter/linux/debian/rootfs/usr/share/alsa/ucm2/MediaTek/mt8183/mt8183_mt6358_ts3a227_max98357/mt8183_mt6358_ts3a227_max98357.conf";
@@ -69,11 +69,9 @@ fn overlong_and_invalid_inputs_do_not_escape_the_forwarding_buffers() {
         vfs_features: 0,
         vfs_shm: memory.as_mut_ptr() as Word,
         vfs_shm_size: memory.len(),
-        sessions: Vec::new(),
+        session: Box::new(state::Session::EMPTY),
         open_files: Vec::new(),
-        next_posix_pid: 1,
-        cached_owner_pid: 0,
-        cached_session_index: state::INVALID_SESSION_INDEX,
+        locks_changed: false,
     };
     let first = vec![b'a'; state::PATH_MAX];
     let second = vec![b'b'; state::PATH_MAX];
@@ -93,7 +91,7 @@ fn overlong_and_invalid_inputs_do_not_escape_the_forwarding_buffers() {
 }
 
 #[test]
-fn client_shared_memory_bounds_are_checked_before_reading_a_path() {
+fn local_scratch_bounds_are_checked_before_reading_a_path() {
     let mut memory = vec![0xcc; 512];
     memory[8..8 + ALSA.len()].copy_from_slice(ALSA.as_bytes());
     let mut session = state::Session::EMPTY;
@@ -107,15 +105,13 @@ fn client_shared_memory_bounds_are_checked_before_reading_a_path() {
         vfs_features: 0,
         vfs_shm: 0,
         vfs_shm_size: 0,
-        sessions: vec![session],
+        session: Box::new(session),
         open_files: Vec::new(),
-        next_posix_pid: 1,
-        cached_owner_pid: 0,
-        cached_session_index: state::INVALID_SESSION_INDEX,
+        locks_changed: false,
     };
-    let (output, len) = path::resolve_client_path(&runtime, 0, 8, ALSA.len()).unwrap();
+    let (output, len) = path::resolve_client_path(&runtime, 8, ALSA.len()).unwrap();
     assert_eq!(&output[..len], ALSA.as_bytes());
     for (offset, bytes) in [(0, 0), (0, 513), (Word::MAX, 2), (8, state::PATH_MAX + 1)] {
-        assert!(path::resolve_client_path(&runtime, 0, offset, bytes).is_none());
+        assert!(path::resolve_client_path(&runtime, offset, bytes).is_none());
     }
 }

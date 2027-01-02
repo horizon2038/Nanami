@@ -1,5 +1,18 @@
 # Nanami Releases
 
+## v0.14.0
+
+- Negotiate USB 3 root transfers up to 4 MiB on xHCI 1.x. Larger reads and writes use separate DMA windows when available. USB 2 retains the 64 KiB limit.
+- Overlap sequential ext2 reads and writeback, batch contiguous file growth and preserve the ordering of data and metadata flushes. Alter/Linux reports the completed part of a write when a subsequent request fails.
+- Reduce the cost of shared memory, fork, timers and event delivery for Linux applications. Improve allocation and reuse of GPU buffers on systems with fragmented RAM.
+- Improve Intel render recovery, Venus resource lifetime and full-screen presentation through DRI3 and KMS. The standard Debian desktop sessions now select the available graphics path. The separate `-gpu` launchers have been removed.
+- Add [incremental Debian disk updates](https://github.com/horizon2038/Nanami/blob/v0.14.0/thirdparty/debian/README.md#update-nanami-on-an-existing-disk) for native services and applications. Use `./thirdparty/debian/build.py update` on a detached disk, or add `--app alter-linux` for just the supervisor.
+- Support `sudo`, `passwd` and APT in the Debian user sessions. Fresh Debian disks start with the root password `admin` and an empty password for `nanami`. **Set both passwords before browsing or running untrusted programs.** See [account setup](https://github.com/horizon2038/Nanami/blob/v0.14.0/thirdparty/debian/README.md#passwords-and-package-installation).
+
+The release images include native services, Alter and Negoto. Build [Debian and the optional browser and audio packages](https://github.com/horizon2038/Nanami/blob/v0.14.0/thirdparty/debian/README.md#browsers-in-xfce) separately. To pick up changes to the Debian packages, Mesa or launchers, build a new Debian disk.
+
+The kernel remains A9N v0.6.1. The AArch64 image targets headless QEMU. The new storage paths were tested in QEMU. Physical USB throughput and full-HD video performance depend on the hardware and remain unverified.
+
 ## v0.13.0
 
 - Add a hardware-independent PCM playback service. The first provider, `intel-hd-audio-server`, supports a 48 kHz stereo stream on x86_64. Alter/Linux exposes an ALSA playback device with interleaved writes, mapped buffers, polling and underrun recovery.
@@ -135,8 +148,8 @@ Build jobs have read-only repository permissions; only the publication job gets
 For example, after committing the version and release changes:
 
 ```sh
-git tag -a v0.13.0 -F /path/to/release-notes.txt
-git push origin v0.13.0
+git tag -a v0.14.0 -F /path/to/release-notes.txt
+git push origin v0.14.0
 ```
 
 Use an English bullet list for `release-notes.txt`. Do not create a lightweight
@@ -159,7 +172,7 @@ checksums afterwards:
 
 ```sh
 sha256sum --check SHA256SUMS
-tar -xzf nanami-v0.13.0-x86_64-pc99.tar.gz -C /path/to/empty-directory
+tar -xzf nanami-v0.14.0-x86_64-pc99.tar.gz -C /path/to/empty-directory
 cd /path/to/empty-directory
 sha256sum --check SHA256SUMS
 ```

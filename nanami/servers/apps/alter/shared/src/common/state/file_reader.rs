@@ -7,8 +7,8 @@ impl Runtime {
             let port = if self.posix_direct_shm != 0 {
                 self.posix.vfs_endpoint().0
             } else { 0 };
-            // Retain cursor ownership even when the direct port is missing:
-            // an uncertain POSIX proxy read must still not be replayed.
+            // Retain cursor ownership even when the direct port is missing.
+            // Never replay a VFS read with an uncertain outcome.
             super::super::file_reader::Reader::new(file.posix_fd, token, port)
                 .with_cursor(file.posix_read_cursor())
         } else { super::super::file_reader::Reader::EMPTY };

@@ -658,6 +658,37 @@ is slightly slower, 21.148 -> 21.543 s. First-ping elapsed medians are
 two observations per variant and visible boot variance, no browser speedup is
 established. Raw reports and hashes are in `out/private-free-LDm2ck/`.
 
+## UtD local syscall queries
+
+Build the x86-64 fixtures from the repository root.
+
+```sh
+mkdir -p out/utd
+for test in utd-queries utd-settings utd-clock posix-library; do
+    cc -O2 -pthread -static -no-pie -Wall -Wextra -Werror \
+        "tests/alter-linux/$test.c" -o "out/utd/$test"
+done
+```
+
+Run each executable in a writable Debian guest on 1 and 4 vCPUs.
+Compare `negoto run --mode utd` with `negoto run --mode isolated` on
+the same disk. Require status zero and the corresponding `-PASS` line.
+
+- `utd-queries` checks getpgid, getsid, sched_yield, cross-task lookups
+  and delivery of a blocked signal after unmasking.
+- `utd-settings` changes task names, scheduling, limits and signal masks
+  between runs of read-only calls. It includes changes made by another task.
+- `utd-clock` calls the kernel ABI directly. It checks monotonic progress,
+  realtime, clock resolution, CPU clocks and invalid arguments.
+- [`posix-library`](../native-performance/posix-io.md) checks file operations
+  and advisory locks with the library linked into Alter.
+
+For a separate diagnostic run, build Alter with `NANAMI_UTD_DIAG=1` and
+look for `[alter.utd.peer]` local reply counts on serial. Handbacks caused
+by asynchronous interruption can omit a count. Turn off diagnostics and
+tracing for timing. See [the dispatch rules](../../nanami/servers/apps/alter/linux/utd.md)
+for receiver eligibility.
+
 Build the mixed syscall check with
 `cc -O2 -Wall -Wextra -Werror -o utd-syscalls utd-syscalls.c`. Run the same
 binary in both Linux modes and require exit 0 and `UTD-MIX-PASS`. Each
@@ -813,8 +844,8 @@ negative relative seek. The same rootfs base, Alter binary and archive hash
 (`c53c33f587ceaf0fc9a4b6bb5c5437082068f64ac70eb3b7a0d899e7ac5ffd3d`)
 pass archive listing, Clang compilation/linking and generated-program execution
 with the fixed Booter. This requires the ext2 provider cursor fix inside the
-Booter as well as the POSIX server fix; replacing only Alter does not update
-the provider. The reported `getrusage` ENOSYS still occurs on the successful
+Booter along with the POSIX cursor fix. Replacing Alter alone leaves the
+provider unchanged. The reported `getrusage` ENOSYS still occurs on the successful
 run, independently of archive parsing. These checks do not provide CPU-usage
 accounting, and neither compiler is added to the default image.
 

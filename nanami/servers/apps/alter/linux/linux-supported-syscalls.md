@@ -62,7 +62,7 @@ virtual mounts is not yet supported. `O_APPEND` is applied on each POSIX write (
 Linux), and `F_GETFL`/`F_SETFL` share append/nonblocking state across duplicates.
 
 Rooted VFS requests accept an optional filesystem UID and
-primary GID after the path descriptor. The POSIX proxy supplies the session's
+primary GID after the path descriptor. The POSIX library supplies the session's
 own effective IDs for a non-root session. A root supervisor can restrict a
 request to another identity. The ext2 walker checks search permission on
 each directory visited through the supplied path and any symlink expansions.

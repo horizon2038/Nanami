@@ -54,6 +54,18 @@ settings. With warm caches, add `--offline`. For example, after the
 cargo xtask run --image out/debian-audio/nanami-debian.img --audio
 ```
 
+**Upgrading a v0.14.0 or older disk to the in-process POSIX library**
+requires one full Nanami update. Stop the VM and back up the disk first.
+With warm caches, run the following from the updated checkout.
+
+```sh
+./thirdparty/debian/build.py update --offline --output out/debian
+```
+
+This refreshes Alpha, VFS, both Alter applications, the native shell and the
+startup lists together. It also removes the obsolete `/bin/posix-server`.
+After this migration, edits confined to Alter/Linux can use `--app alter-linux`.
+
 `update` changes that image file in place. Back up valuable data first.
 A full update replaces the EFI partition contents, refreshes the native
 `/bin` applications and updates `/nanami/system-list` and

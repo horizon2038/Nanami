@@ -409,7 +409,7 @@ starts no services.
 ### System Services
 
 System services live in the ext2 root filesystem under `/bin`. The
-`system-manager` reads `/nanami/system-list` and starts terminal, POSIX, Alter, Negoto,
+`system-manager` reads `/nanami/system-list` and starts terminal, Alter, Negoto,
 input distribution, desktop, and network-stack services. Hardware providers
 are selected separately by Driver Manager.
 
@@ -617,7 +617,7 @@ placement rules. Requests from a guest running on another CPU still cross
 cores, and competing for CPU 0 may cost more on other workloads.
 
 The x86 boot list gives ext2, Intel HD Audio and HPET the CPU preference
-of their POSIX and Alter clients. The audio driver runs at priority 23
+of their Alter clients. The audio driver runs at priority 23
 and handles synchronous [ALSA writes and position queries](audio.md#alsa-playback).
 Alter makes a synchronous call to HPET when it needs to change the active
 one-shot. With a calibrated TSC it can keep a pending earlier wake and
@@ -850,7 +850,6 @@ Current service names include:
 | `vfs-service` | `ext2-server` | ext2-backed VFS |
 | `exec-service` | `system-manager` | Rootfs process launch |
 | `terminal-service` | `terminal-service` | Terminal sessions |
-| `posix-service` | `posix-server` | POSIX-oriented process and FD facade |
 | `alter-linux` | Alter/Linux | Linux ABI personality |
 | `alter-freebsd` | Alter/FreeBSD | FreeBSD ABI personality |
 | `negoto-service` | Negoto | OCI bundle/lifecycle management over Alter/Linux |
@@ -1163,7 +1162,7 @@ use Port revoke as a general cancellation primitive.
 Large or frequent data is not copied through message registers:
 
 - virtio drivers use DMA queues;
-- block, VFS, POSIX, terminal, and network services use shared memory;
+- block, VFS, terminal, and network services use shared memory;
 - Honoka clients draw into shared logical framebuffers;
 - input and device paths use shared queues.
 
@@ -1281,23 +1280,38 @@ notifications.
 
 ## POSIX and Alter
 
-`posix-server` provides process metadata, credentials, environment variables,
-file descriptors, open-file descriptions, directories, terminal I/O,
-filesystem operations, memory operations, process launch, waiting, and socket
-plumbing over native services.
+[nanami-posix](../nanami/servers/libs/nanami-posix/src/lib.rs) is a
+`no_std` library linked into Alter/Linux, Alter/FreeBSD and native callers.
+Each personality owns a context for its native PID. Descriptors, open file
+descriptions, credentials, environment, current directory and scratch memory
+live in that context. There is no service registry entry or POSIX RPC.
+Alter keeps each guest's descriptor table, limits and ABI policy separate.
 
-Each POSIX session and the server-wide open-description pool allow 512 entries.
-Alter multiplexes its Linux tasks over one such session; the guest's per-task
-FD limit remains 256. Session descriptor tables are heap-backed, not placed on
-the native service stack. Ext2's 512 handles and grant-slot encoding match this
-capacity. Filesystem change watches are maintained by ext2 and delivered through
-a bounded shared queue plus notification, so native and foreign mutations share
-one source of events without periodic filesystem scans.
+Descriptor and open file tables grow on demand up to 131,072 entries each.
+An alias shares a file position and status flags. Most seeks, duplicate
+operations and closes of non-final aliases are local. A negotiated read
+cursor lives at VFS so that direct reads and seeks see the same position.
+The library talks directly to VFS for storage, page leases and metadata.
+The control window is distinct from local scratch and from the larger
+delegated data window. The controller owns the file queue, advances VFS
+completions and commits only the bytes delivered to the guest.
+See [file I/O tests](../tests/native-performance/posix-io.md).
 
-Alter reuses this facade but owns ABI-specific structures and behavior. Linux
-and FreeBSD support remains partial; a dispatched syscall may intentionally
-implement only the semantics needed by currently tested static binaries.
-Canonical syscall lists are maintained beside each personality implementation.
+Native callers can launch a child with read-only regular files using
+`Posix::spawn_readonly`. It skips close-on-exec descriptors and rejects
+unsupported kinds. An inherited cursor is bound to the child's PID and
+the parent's live description. Reaping restores the parent's final offset.
+Linux fork and exec use the personality's own tables and do not need this
+handoff.
+
+On x86_64, the private UtD receiver can answer self identity, group, limit,
+scheduler and signal-mask queries from a per-task snapshot. It can also
+answer supported wall-clock queries using the validated vDSO calibration.
+The receiver returns control for changes, unsupported clocks, guest-memory
+ranges it cannot validate and pending signal delivery. A blocked signal
+in an unrelated task does not disable local execution. The receiver image
+and snapshot have separate size checks and permissions. See the
+[guest tests](../tests/alter-linux/README.md#utd-local-syscall-queries).
 
 Linux guests execute with an empty native capability namespace. Alter explicitly
 asks Alpha to seal each initially suspended Linux task before starting it;
@@ -1424,13 +1438,12 @@ tracing from guest FDs and listener accept queues collects ancillary reference
 cycles without making connected peers strong references.
 
 Pathname sockets are ext2 `S_IFSOCK` inodes. Linux bind uses
-`POSIX_REQUEST_OPEN_ROOTED` with `VFS_PATH_CREATE_SOCKET` (20). The filesystem
+`posix_rooted_open_request` with `VFS_PATH_CREATE_SOCKET` (20). The filesystem
 checks the guest's access to the parent, creates the node with the supplied
 credentials and masked mode, and pins the new inode in the same request.
 The reply contains the pin FD and inode number. The endpoint owns this FD.
 VFS stat/readdir report `VFS_FILE_TYPE_SOCKET` (3), which POSIX translates to
-`POSIX_FILE_TYPE_SOCKET` (5). The legacy native `POSIX_REQUEST_CREATE_SOCKET_NODE`
-(`0xa13b`) retains its original reply order `(status, inode, pin_fd)`.
+`POSIX_FILE_TYPE_SOCKET` (5).
 Ext2 defers freeing an unlinked socket inode until the final handle closes,
 preserving identity across unlink/rebind, rename and hardlinks. Socket closes
 during a storage freeze defer reclamation until thaw without dirtying frozen

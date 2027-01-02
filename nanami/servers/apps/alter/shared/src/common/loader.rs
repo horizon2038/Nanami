@@ -341,7 +341,7 @@ fn open_image(
         shm.add(target).cast::<Word>().write_unaligned(0);
         shm.add(output).cast::<PathImageStat>().write_unaligned(PathImageStat::default());
     }
-    // Older POSIX and ext2 servers reject nonzero output_bytes before
+    // Older ext2 providers reject nonzero output_bytes before
     // opening anything. Keep exactly the same rooted execute request and
     // IDs. Never retry a transport error or use an unrestricted open.
     let mut opened = crate::posix::posix_rooted_open_request(&runtime.posix, 0);

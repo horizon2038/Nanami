@@ -716,7 +716,6 @@ IDLでFault handlingを対象に含めるなら、Normal RPC、Notification、Fa
 | Input | [input.rs](../nanami/servers/uapi/src/input.rs) | 同期fallback、共有ring、Notification |
 | Honoka | [gfx/honoka.rs](../nanami/servers/uapi/src/gfx/honoka.rs) | window handle、surface、damage ring、input、mailbox |
 | Terminal | [terminal.rs](../nanami/servers/uapi/src/terminal.rs) | 共有transfer bufferとinput / output通知 |
-| POSIX | [posix.rs](../nanami/servers/uapi/src/posix.rs) | 共有buffer、fd / Process管理、delegated direct I/O |
 | Exec | [exec.rs](../nanami/servers/uapi/src/exec.rs) | path / argv / env payload、Process管理 |
 | Alter | [alter.rs](../nanami/servers/uapi/src/alter.rs) | context record、legacy launch、Fault IPC |
 | Negoto | [negoto.rs](../nanami/servers/uapi/src/negoto.rs) | in/out JSON共有buffer |
@@ -1034,10 +1033,15 @@ Frame・物理参照を保持する。private／shared releaseは確認前のbac
 opcode・Word配置・通常の成功応答は変えず、単発／範囲操作の失敗時に全体の原子性を
 新しく保証するものでもない。clientが失敗を未実行とみなして別mappingを重ねてはならない。
 
-### 16.2 POSIX / VFSのrooted pathname操作
+### 16.2 ライブラリからVFSへのrooted pathname操作
 
-`POSIX_REQUEST_PATH=0xa13c`、`VFS_REQUEST_PATH=0x9116`は`MR2=descriptor offset`
-という形で、接続済みshared buffer内の`PathRequest`を指定する。
+Alter/LinuxとFreeBSDは [nanami-posix](../nanami/servers/libs/nanami-posix/src/lib.rs)
+をリンクする。FD表、環境変数、資格情報、通常のファイル位置は呼び出し元が保持する。
+ライブラリ呼び出しにはIPC、サービス登録、共有メールボックスを使わない。
+ストレージの操作ではVFSのプロトコルを使う。
+
+`VFS_REQUEST_PATH=0x9116`は`MR2=descriptor offset`で、
+VFSとの共有バッファ内の`PathRequest`を指定する。
 descriptorは11個のWordからなる`repr(C)`構造体で、順序は次のとおり。
 
 ```text
@@ -1046,7 +1050,7 @@ root_offset, root_bytes, path_offset, path_bytes,
 target_offset, target_bytes, output_offset, output_bytes, flags
 ```
 
-offsetはすべて接続先shared bufferのbaseからの相対値。path/targetはNULを含まない
+ライブラリへの入力offsetはローカル作業領域の先頭から、VFSへ渡すoffsetはVFS共有領域の先頭からの相対値。path/targetはNULを含まない
 byte列で、rootは物理VFS上のnamespace root。directoryはPOSIX側ではsessionのFD、
 VFS側ではsessionが所有するdirectory handleであり、`Word::MAX`はrootからの解決を示す。
 絶対pathはdirectoryを使わない。POSIXは入力を自分のVFS共有領域にコピーし、FDを
@@ -1081,20 +1085,18 @@ IDLでは通常のAlpha statusと区別する必要がある。新file typeはVF
 
 ### 16.3 Creation mode・stat mode・advisory lock
 
-作成時modeは既存requestの未使用引数を拡張する。POSIX OPENとVFS
-OPEN_COMPOUNDはarg3、POSIX MKDIR／CREATE_SOCKET_NODEはarg2、VFS
-MKDIR／CREATEはarg3を使用する。0は従来のdefault、`(1 << 16) | permissions`
+作成時modeはVFSのOPEN_COMPOUND、MKDIR、CREATEのarg3に渡す。0は従来のdefault、`(1 << 16) | permissions`
 は明示指定（permissionは下位12bit）で、mode 0000とも区別する。
 Linux umaskはAlterのFS contextに保持し、マスク適用後のmodeを転送する。
 Kernelのmapping属性とは別のfilesystem metadataである。
 
-Alter/Linuxのパス名付きUNIXソケットは、`POSIX_REQUEST_OPEN_ROOTED` で
+Alter/Linuxのパス名付きUNIXソケットは、`posix_rooted_open_request` を通じて
 `VFS_PATH_CREATE_SOCKET`（20）を送る。targetの1ワードにはumask適用後の
 下位9ビットを格納する。ext2は親ディレクトリの書き込み・検索権限を確認し、
 ゲストのUIDとGIDを使って作成したinodeを同じ処理内で保持する。成功時は
 detail0が保持用FD、detail1がinode番号になる。既存の名前は上書きしない。
 
-POSIX／VFS STATのarg2、FSTATのarg1に`INCLUDE_MODE=1`を指定すると、
+VFS STATのarg2、FSTATのarg1に`INCLUDE_MODE=1`を指定すると、
 detail0は`(mode << 32) | inode`になる。inodeはext2の32bit番号、modeは
 file typeを含む16bitのディスク値。detail1の既存packed metadataは変更しない。
 flags=0の従来clientはinodeのみを受け取る。
@@ -1119,26 +1121,21 @@ positioned readの完了後に再度FSTATして、読み込み中にtoken/size�
 途中のデータを飛ばさない。ゲストへのMAP_PRIVATEはsnapshotからのprivate copyであり、
 書き込み可能なcache aliasを渡したり、MAP_SHAREDのcoherence契約を置き換えたりしない。
 
-`POSIX_REQUEST_FCHMOD=0xa13e`、`VFS_REQUEST_FCHMOD=0x9117`はarg0にFD／
-owned open handle、arg1にpermission/special mode `0000..7777`を受け取る。
+`VFS_REQUEST_FCHMOD=0x9117`はarg0にowned open handle、arg1にpermission/special mode `0000..7777`を受け取る。
 shared bufferは使用しない。POSIXはsessionのFDからVFS handleへ変換する。
 成功は通常のOKとdetail0/detail1=0、filesystem errorはPATHと同じ
 `0x91160001`とdetail0のerror code。無効・別ownerのhandleは通常の
 INVALID_DESCRIPTOR。pathnameへの再変換はせず、rename/unlink後も開いたinodeを
 変更する。ext2のmodeと各open-handle cacheを更新し、既存writeback/fsyncで永続化する。
 
-`POSIX_REQUEST_FLOCK=0xa13d`はarg0=FD、arg1=SHARED(1)／EXCLUSIVE(2)／
-UNLOCK(8)、arg2=呼出元notification slot（0なら通知登録なし）。成功は通常の
-OK、競合は専用status `0xa13d0001`。Server自体は待機しない。非zeroの通知slotを
-登録したsessionには、unlock・lock変換・最終closeでidentifierのbit 21を通知する。
-通知は競合判定より前に接続する。Alterは競合時に対象taskをparkし、通知後に
-再試行するため、他のRPCを処理でき、check/park間の通知も取りこぼさない。
-lockの所有者はPOSIX open-file description、対象はinodeであり、FD番号やPIDではない。
+ライブラリの `posix_flock` はFDとSHARED(1)、EXCLUSIVE(2)、UNLOCK(8)の
+いずれかを受け取る。ロックは開いたファイル記述に属し、dupとforkで共有する。
+競合があるとAlterは該当タスクだけを待機させる。解除、ロック変換、最後のcloseを
+イベントループで検出し、待機タスクの取得を再試行する。
 
 ### ファイルシステム統計
 
-`POSIX_REQUEST_FSTATFS=0xa141` はarg0=FD、`VFS_REQUEST_FSTATFS=0x911a`
-はarg0=owned handle。成功時、各clientの登録済みshared bufferのoffset 0へ
+`VFS_REQUEST_FSTATFS=0x911a` はarg0=owned handle。成功時、各clientの登録済みshared bufferのoffset 0へ
 `vfs::FilesystemStats`（80 bytes）を書き、通常OK、detail0/detail1=0を返す。
 fieldはkind、block_size、blocks、free_blocks、available_blocks、files、
 free_files、fsid、name_max、flagsの順で、各fieldはu64。POSIXはFD所有権を
@@ -1150,12 +1147,10 @@ page leaseや新しいnotificationは作らない。
 
 ### 通常ファイルの読み取り共有page lease
 
-`POSIX_REQUEST_MAP_READ_PAGE=0xa13f` / `UNMAP_READ_PAGE=0xa140`は
-arg0=FD、arg1=4096-byte境界のfile offset。POSIXはowned regular-file FDを
+ライブラリは通常ファイルのFDと4096バイト境界のオフセットを受け取る。FDを
 VFS handleへ変換し、`VFS_REQUEST_MAP_READ_PAGE=0x9118` /
 `UNMAP_READ_PAGE=0x9119`へ転送する。VFS側のarg0=owned handle、arg1=offset、
-arg2=peer PIDである。POSIXがpeerへ設定するのは受信identifierであり、clientは
-別PIDを指定できない。MAPの通常OK replyのdetail0はpeer側のpage VA、detail1=0。
+arg2=peer PIDである。ライブラリは自身のネイティブPIDをpeerに設定する。MAPの通常OK replyのdetail0はpeer側のpage VA、detail1=0。
 
 VFSはinode/offsetごとに一つのNormal/WB RAM pageを保持し、Alphaの既存
 MAPPING_SHAREでpeerへaliasを作る。これはbulk-transfer bufferでもprivateな
@@ -1179,12 +1174,16 @@ arg3 はマッピング時に観測したファイルサイズである。遅延
 ファイルが拡張されていても、offset が観測したサイズ未満であり、現在のサイズが
 観測値以上ならページを共有できる。各ページの書き戻しはファイル内の範囲に限る。
 
-### POSIX接続のidentity取得
+### ネイティブ子プロセスへの読み取り権限の引き継ぎ
 
-`GETUID` / `GETEUID` / `GETGID` / `GETEGID`は、それぞれsessionのreal/effective
-user/group IDを通常replyのdetail0で返す。現行APIにはcredential変更操作がなく、
-これらの値は同じsession内では不変である。Alter/Linuxは各値の最初の成功だけを
-接続単位で保持する。失敗は保持せず、別接続では再取得する。同じdescriptorを再利用
-するsessionの再bind時も明示的な失効が必要であり、descriptorの数値一致だけでは
-sessionの継続を証明しない。今後credential変更を追加する場合は、所有者側のsnapshot
-更新・失効を変更契約に含める。VFSの権限判定結果をcacheする仕様ではない。
+`Posix::spawn_readonly` は子を停止状態で生成し、`FD_CLOEXEC` が付いたFDを除く。
+通常ファイルの読み取り専用FDのうち、同じファイル記述を指す別名を一つにまとめる。
+`VFS_REQUEST_LEND_READ_CURSOR=0x9140` のarg0は所有ハンドル、arg1は子のPID、
+arg2は現在位置。VFSは所有権とファイル種別を検証し、detail0に子専用のtokenを返す。
+子は `Posix::inherit_readonly` で自分のFD表を作り、自分のVFS共有領域で読み取る。
+親子のreadとseekはVFSの一つの位置を使用し、preadはその位置を変更しない。
+
+子を回収するとき、親は `VFS_REQUEST_RECLAIM_READ_CURSOR=0x9141` のarg0に
+所有ハンドル、arg1にtokenを渡す。VFSはtokenを失効させ、detail0に最終位置を返す。
+別PIDによる使用、失効済みtoken、別のハンドルへの再利用は拒否する。
+Linuxのforkとexecは同じAlter内のファイル記述を共有し、この引き継ぎ処理を通らない。

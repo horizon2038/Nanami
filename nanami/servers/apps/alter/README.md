@@ -26,11 +26,11 @@ changes it. The option is Linux-only.
 
 After eight consecutive eligible calls, Alter can ask Alpha to start a
 receiver on the guest thread's CPU. Each thread can then issue `getpid`,
-`gettid`, `getppid`, `getpgrp`, `getuid`, `getgid`, `geteuid` and `getegid`
-without queuing at the central controller. The receiver uses a fault IPC
+`gettid`, `getppid`, `getpgrp`, `getuid`, `getgid`, `geteuid`, `getegid` and
+`sched_yield` without queuing at the central controller. The receiver uses a fault IPC
 and a reply for each call. The kernel and its scheduling rules are unchanged.
-Tracing, exit diagnostics, active syscall filters and pending signals suppress
-activation. Profiling uses the controller unless explicitly measuring UtD.
+Tracing, exit diagnostics, active syscall filters and pending signal
+delivery suppress activation. A blocked signal in a different task does not. Profiling uses the controller unless explicitly measuring UtD.
 
 In `isolated` mode each receiver runs in a separate address space. Alpha
 maps one read-only executable page there with the code, thread and group
@@ -51,16 +51,16 @@ stay outside the guest mappings.
 For a sole UtD VM user, the register-only entry answers the eight identity
 queries from an immutable copy of the admitted values. A flag on the RX page
 allows only this private receiver to call Rust for other queries.
-Alter finds three free pages below the vDSO or in the private
-mapping range. It respects PROT_NONE reservations. Alpha checks all three
+Alter finds four free pages below the vDSO or in the private
+mapping range. It respects PROT_NONE reservations. Alpha checks all four
 pages against resident, lazy, device and shared mappings. Only an explicit
 occupancy response permits trying a different address.
 
 | Offset | Access | Contents visible to both threads |
 | --- | --- | --- |
-| 0 | RX | Position-independent entry, Rust dispatcher and immutable task values |
-| 4096 | R | The receiver's fault IPC frame with the guest's register arguments |
-| 8192 | RW | A non-executable stack. Each call to Rust resets the stack pointer. |
+| 0–8191 | RX | Position-independent entry, Rust dispatcher and immutable task values |
+| 8192 | R | The receiver's fault IPC frame with the guest's register arguments |
+| 12288 | RW | A non-executable stack. Each call to Rust resets the stack pointer. |
 
 The receiver uses a separate capability root with a private fault port and
 an identified callback to Alter. The guest retains its sealed root. Alter's

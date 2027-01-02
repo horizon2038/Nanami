@@ -1,4 +1,4 @@
-//! Bounded ordinary-file reads through the POSIX service window.
+//! Bounded ordinary-file reads through the local POSIX context.
 use super::{Word, EIO};
 
 pub(super) fn read(

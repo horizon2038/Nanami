@@ -28,7 +28,8 @@ These are separate inherent `impl Runtime` blocks, with no new runtime
 indirection, allocation, or trait dispatch.
 
 Native POSIX I/O selection belongs in `state/io.rs`. Linux `write`, `writev` and
-`pwrite` stage data in the negotiated delegated buffer when available; the native
-POSIX service retains descriptor and shared-offset ownership. See
+`pwrite` stage data in the delegated VFS buffer when available. The local
+`nanami-posix` context owns descriptors, shared file descriptions and the
+queue. A provider-managed read cursor can also own a file position. See
 [POSIX transfer validation](../../../../../tests/native-performance/posix-io.md)
-for the protocol, compatibility boundary and regression tests.
+for VFS operations and regression tests.

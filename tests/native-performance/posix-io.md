@@ -1,102 +1,60 @@
-# Alter / POSIX delegated writes and module split
+# Alter and the POSIX library
 
-## Scope
+## File operations
 
-The Linux personality entry point shrank from 9,324 to 671 lines; its handlers
-and helpers are grouped by responsibility in private modules. The existing
-Runtime methods moved from the 1,617-line `state.rs` into six modules, leaving
-556 lines of definitions/initialization. POSIX's 836-line `main.rs` is now 186
-lines: startup, dispatch and logging. Its filesystem, I/O and buffer-attachment
-handlers live in separate modules alongside the existing process/fd/path/env
-modules. The SDK's POSIX I/O calls and ext2's file-I/O handlers were also split
-out of their service entry points.
+Alter/Linux and Alter/FreeBSD link
+[`nanami-posix`](../../nanami/servers/libs/nanami-posix/src/lib.rs).
+Each Alter runtime owns a POSIX context. Linux translates a guest descriptor
+to a local POSIX descriptor. A duplicate shares the same open description,
+offset and status flags. Close-on-exec belongs to the individual descriptor.
+Table lookups, duplication, most seeks and non-final closes are local calls.
+There is no POSIX endpoint, message queue or service process.
 
-Function-body comparison, ignoring visibility and formatting, found only three
-changed pre-existing Linux functions (`sys_write`, `sys_writev`,
-`sys_positioned_io`) among 321. All 78 pre-existing Runtime methods/helpers
-were preserved. The changes to those three handlers select the write buffer
-and request route below. Register-writeback logic is unchanged.
+Only the controller has access to the library. A private UtD receiver can
+answer selected queries from its immutable snapshot. It hands calls requiring
+the live descriptor table or mutable file state back to Alter.
 
-## Transfer path
+## VFS transfers
 
-Previously a regular file write went through:
-
-`guest → Alter/POSIX shared buffer → POSIX/ext2 shared buffer → ext2 storage I/O`
-
-With the previously negotiated direct-I/O buffer it now goes through:
-
-`guest → Alter/ext2 delegated shared buffer → ext2 storage I/O`
-
-Control still passes through POSIX, which validates the fd and maintains the
-shared open-file-description offset. The optimization removes **one full-payload
-copy** at POSIX, not every copy and not an IPC hop. No additional shared buffer
-is allocated for writing: the direct-read buffer is reused. A full 64-KiB buffer
-can be transferred instead of the conventional scratch capacity of 64 KiB − 512.
-`writev` retains its existing batching and partial-progress behavior.
-
-- `POSIX_REQUEST_WRITE_DIRECT` / `POSIX_REQUEST_PWRITE_DIRECT` use the same
-  argument layout as write/pwrite, but offsets refer to the delegated buffer.
-- `VFS_REQUEST_WRITE_DELEGATED` packs delegate ID and input offset as delegated
-  read already does. ext2 checks both delegation ownership and handle ownership,
-  then validates the buffer range with checked arithmetic.
-- Conventional clients still use the existing requests and copy path. Alter
-  chooses that path when direct-buffer attachment is unavailable. Rebuild Alter,
-  POSIX, ext2 and the SDK together when upgrading from versions that
-  predate direct writes. Attaching a buffer only confirms buffer access.
-- Storage may already have committed part of a failed write. POSIX leaves
-  the shared offset unchanged on error and never retries on another route.
-- POSIX queries the provider's optional operations at startup. When
-  `VFS_FEATURE_APPEND` is available, `O_APPEND` uses `VFS_REQUEST_APPEND`
-  or `VFS_REQUEST_APPEND_DELEGATED`. Both keep the buffer layout of the
-  corresponding write. The offset argument must be zero. ext2 uses its
-  current inode size, including changes through other handles, and
-  writes in the same dispatch. The two reply words give the byte count
-  and the end position of that write. POSIX can update the shared offset
-  without issuing a separate stat.
-- Linux also appends on `pwrite`, which leaves the shared offset untouched.
-  Synchronous writes retain the file barrier. All routes preserve the
-  existing write chunk limits. The server selects EOF separately for
-  each chunk of a larger guest write.
-- With an older provider, POSIX chooses the existing stat and write
-  sequence before attempting any transfer. This retains the race with
-  other writers between those operations. Neither path retries a write
-  after a transport error, a malformed reply or a failed barrier.
-- Read/write success updates only the offset field. Read-only path/environment/
-  cwd operations borrow the session instead of explicitly copying it. These
-  source-level copy removals are not a separate measured speedup claim.
-
-An x86_64 release disassembly confirms that `handle_write_with_mode`'s direct
-branch calls `vfs_write_delegated` without passing through `memcpy`. The
-conventional branch retains its payload `memcpy` before `vfs_write`.
+- The context owns local scratch space and a distinct primary VFS window.
+  A delegated VFS window can carry data directly between Alter and ext2.
+  Linux stages ordinary and vectored writes there when available. Without
+  the delegated window, the library copies through the primary VFS window.
+- ext2 checks handle ownership, delegation and buffer ranges. A read grant
+  can place a shared read cursor at VFS. Seek and read operations on aliases
+  must use the same cursor. Positioned I/O leaves the offset unchanged.
+- For append, the provider selects EOF and writes a chunk in one dispatch.
+  Its reply contains the count and end position. Linux also appends on
+  `pwrite64`. On providers without append support the library checks the
+  length before writing, leaving a race with concurrent writers.
+- The optional file queue lives in the caller. Its operations pin the open
+  description across close and reuse. Alter advances VFS completions, copies
+  results to guest memory and commits the consumed bytes. An uncertain
+  transfer must never be replayed. A failed barrier can follow a committed
+  write.
+- The native shell's `posixtest` starts a child with a read-only regular
+  file. VFS lends its cursor to the child PID. The test checks inheritance
+  after unlink, close-on-exec and the parent's position after wait. Repeat
+  more than 16 times to exercise recycling of exited VFS peers. Guest fork
+  and exec use the personality's descriptor tables.
 
 ## Regression tests
 
 ```sh
 cargo test --release --manifest-path tests/native-performance/Cargo.toml \
-  --test posix-io
-RUSTFLAGS=-Zsanitizer=address cargo test \
-  --manifest-path tests/native-performance/Cargo.toml \
-  --target aarch64-apple-darwin --test posix-io
+    --test posix-io --test linux-queued-io --test ext2-async-read
 ```
 
-The 16 tests include the production Alter Runtime I/O methods, SDK POSIX I/O
-helpers, POSIX I/O handlers/state types and ext2 file-I/O handlers. IPC, session
-lookup and block storage are mocked. Tests cover direct and conventional routes,
-nonzero buffer offsets, full-capacity transfer, short writes, dup-shared offsets,
-pread/pwrite, append, invalid descriptors, overflow, missing/inactive/unowned
-delegates, separate handle ownership and no retries after errors. Direct-handler
-tests deliberately leave POSIX's intermediate-buffer pointers null.
+The host fixtures exercise production library, Alter and ext2 code with
+substitutes at the kernel and I/O boundaries. They cover range and ownership
+checks, direct and staged transfers, short I/O, append, sync, descriptor
+aliases, cursor leases, queue completion, cancellation and error recovery.
 
-Validation on 2026-09-15:
-
-- All 38 host correctness tests passed in release and AddressSanitizer runs
-  (the two pre-existing timing benchmarks remain ignored).
-- All selected native Rust apps/services built in release for x86_64 and AArch64.
-- QEMU with one and four CPUs passed `linux-syscall-smoke`, `glibc-true`, and
-  `glibc-regression`, including vectored I/O and dynamic-loader coverage.
-  Tests used snapshot disks, temporary firmware variables and no networking.
-- A9N source was unchanged; its existing kernel ELF remained byte-identical:
-  SHA-256 `bb98956fa845b877fc3067cbd7c23c9995f2d30f848b78e99455bc488a50bb5a`.
-
-Physical-hardware throughput and AArch64 runtime behavior were not measured.
-Copy elimination is verified; no end-to-end speed multiplier is claimed.
+For end-to-end testing, follow the
+[Debian guest instructions](../alter-linux/README.md#utd-local-syscall-queries).
+`posix-library.c` checks fork, blocking flock, descriptor flags, file
+position, relative opens, rename, truncation, sync and reads after unlink.
+It times 1,024 dup/close pairs, 1,024 seeks, 512 fstats, 512 positioned
+reads and 256 open/close pairs per trial. Compare medians on the same guest
+with tracing off. The measurements include Linux syscall dispatch and any
+required VFS work.

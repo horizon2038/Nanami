@@ -1576,9 +1576,20 @@ int test_main(void) {
     volatile unsigned char *a = (void *)first;
     volatile unsigned char *b = (void *)other;
     if (a[4097] != (unsigned char)data[4097] || b[1] != a[4097]) { return 12; }
+    if (linux_call(9, 0, 4096, 3, 1, ro, 0) != -13) { return 35; }
     if (call(3, ro, 0, 0, 0) != 0) { return 13; }
     if (call(10, first, 4096, 3, 0) != -13) { return 14; }
-    if (linux_call(9, 0, 4096, 3, 1, fd, 0) != -95) { return 15; }
+    // An independent O_RDWR handle can map this page for writing. The
+    // original O_RDONLY view must see the change without acquiring write rights.
+    long writable = linux_call(9, 0, 4096, 3, 1, fd, 0);
+    if (writable < 0) { return 15; }
+    volatile unsigned char *writer = (void *)writable;
+    writer[37] = 0xce;
+    if (a[37] != 0xce || call(26, writable, 4096, 4, 0) != 0) { return 31; }
+    if (call(11, writable, 4096, 0, 0) != 0 || a[37] != 0xce) { return 32; }
+    unsigned char stored = 0;
+    if (call(17, fd, (word)&stored, 1, 37) != 1 || stored != 0xce) { return 33; }
+    if (call(10, first, 4096, 3, 0) != -13) { return 34; }
     char value = 0x7b;
     if (call(18, fd, (word)&value, 1, 4097) != 1 || a[4097] != 0x7b || b[1] != 0x7b) { return 16; }
     if (call(77, fd, 0, 0, 0) != -16) { return 17; }

@@ -1311,17 +1311,19 @@ do not store extended attributes. Valid set, get, list and remove requests
 return EOPNOTSUPP. The probe checks file descriptors, dangling symlinks,
 bad input buffers, missing paths and unchanged output buffers.
 
-`file-mapping.c` exercises ordinary-file read-only `MAP_SHARED` through the real
-VFS/Alpha path: two aliases, native backing coherence via pwrite, fork, FD close,
-unlink, partial unmap, final-page zero fill, mprotect write rejection, and final
-lease reclamation. Shrinking a pinned file returns `EBUSY`, then succeeds after
-unmap. The Tiny Core `--desktop --with-tests` recipe includes this fixture and
-the desktop probe executes it before starting Xfbdev/wbar.
+`file-mapping.c` maps an ordinary file through the VFS and Alpha. It checks
+that an O_RDONLY descriptor rejects shared writes and mprotect upgrades.
+A separate O_RDWR mapping must update the read-only alias and preserve the
+changed byte across msync and unmap. The fixture also checks pwrite, fork,
+FD close, unlink, partial unmap, final-page zero fill and lease reclamation.
+Shrinking a pinned file returns `EBUSY`, then succeeds after unmap.
+The Tiny Core `--desktop --with-tests` recipe runs this fixture before
+starting Xfbdev and wbar.
 
 The same fixture emits `READLINK-KIND-PASS` after checking regular files,
 directories, bound UNIX sockets, symlink truncation/dangling targets, dirfd and
 absolute-path rules, regular-to-link-to-regular replacement, NULL/zero output,
-protected output pages and `/proc/self{,/exe}`. A strict native probe built with
+protected output pages and `/proc/self{,/exe}`.
 The fixture additionally emits `ROOTED-OPEN-PASS` for read-only open/read,
 CLOEXEC, relative/absolute dirfd, NOFOLLOW, dangling symlink, directory mismatch,
 invalid guest pointer, virtual mount priority and repeated FD pressure. It
@@ -1330,13 +1332,13 @@ symlink into `/dev` with POSIX capacity exhausted. `/` has a POSIX backing FD
 for its merged listing and is not a pure-virtual capacity assertion.
 `NANAMI_REQUIRE_ROOTED_OPEN=1` makes the strict native probe require this marker
 in the same collected buffer as generic mapping completion and emit
-`TINYCORE-ROOTED-OPEN-PASS`; use it with the readlink and recvmsg requirements.
+`TINYCORE-ROOTED-OPEN-PASS`. Use it with the readlink and recvmsg requirements.
 
 `NANAMI_REQUIRE_READLINK_KIND=1` checks `READLINK-KIND-PASS` in the same console buffer as
 `FILE-MAPPING-PASS`, then emits `TINYCORE-READLINK-KIND-PASS`. Guest console output
-is consumed by the probe; do not search the host serial log for the guest marker
-and mistake its absence for the test not running. Default probe behavior is
-unchanged. The new strict marker and existing16 UNIX fault marker are independent.
+is consumed by the probe. Look for the probe marker in the host serial log.
+Default probe behavior is unchanged. The strict marker and UNIX fault
+marker are independent.
 
 The same fixture checks private file mmap through cached and over-2-MiB uncached
 paths, partial-EOF zero fill and MAP_FIXED replacement of dirty backing. It

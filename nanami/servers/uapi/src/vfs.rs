@@ -505,6 +505,11 @@ pub const VFS_FEATURE_READ_STREAM: Word = 1 << 1;
 /// Its first aligned word is a VFS-published metadata revision. Zero
 /// disables reuse. Both the request and reply size exclude the page.
 pub const VFS_FEATURE_METADATA_REVISION: Word = 1 << 2;
+/// OPEN_READONLY accepts WITH_METADATA | WITH_ATTRIBUTES. Its output then
+/// starts with a PathStat before the usual PathOpenResult and canonical
+/// path. The byte count includes the prefix. Only an acquired descriptor
+/// has valid attributes. Existing clients receive the original layout.
+pub const VFS_FEATURE_OPEN_STAT: Word = 1 << 3;
 pub const VFS_CONTROL_ATTACH_TRACKED_MEMORY: Word = 5;
 pub const VFS_METADATA_PAGE: Word = 4096;
 

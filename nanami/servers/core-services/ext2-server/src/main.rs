@@ -652,7 +652,8 @@ fn handle_control(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, 
         nanami_client::vfs::VFS_CONTROL_FEATURES =>
             (nanami_runtime::OS_RESPONSE_OK, nanami_client::vfs::VFS_FEATURE_APPEND
                 | nanami_client::vfs::VFS_FEATURE_READ_STREAM
-                | nanami_client::vfs::VFS_FEATURE_METADATA_REVISION, 0),
+                | nanami_client::vfs::VFS_FEATURE_METADATA_REVISION
+                | nanami_client::vfs::VFS_FEATURE_OPEN_STAT, 0),
         nanami_client::vfs::VFS_CONTROL_STORAGE_STATUS => writeback::handle_status(request, runtime),
         nanami_client::vfs::VFS_CONTROL_ATTACH_SHARED_MEMORY
         | nanami_client::vfs::VFS_CONTROL_ATTACH_TRACKED_MEMORY => {

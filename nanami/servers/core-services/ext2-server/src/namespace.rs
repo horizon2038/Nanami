@@ -9,6 +9,19 @@ use path_walk::{Error, Filesystem, Kind, Node};
 mod disk;
 use disk::kind;
 
+fn path_stat(inode: Ext2Inode, number: u32, block_size: usize) -> PathStat {
+    PathStat {
+        metadata: PathMetadata {
+            inode: number as Word,
+            size: inode.size as Word,
+            mode: inode.mode as Word,
+            file_type: file_kind(inode.mode),
+            links_count: inode.links_count as Word,
+        },
+        attributes: inode.attributes(number, block_size),
+    }
+}
+
 fn input(session: ClientSession, offset: Word, bytes: Word) -> Result<Vec<u8>, Error> {
     if bytes > path_walk::PATH_MAX
         || offset
@@ -166,7 +179,9 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
             || (request.flags & VFS_PATH_WITH_ATTRIBUTES != 0
                 && request.flags & VFS_PATH_WITH_METADATA == 0)
             || (request.flags & VFS_PATH_WITH_METADATA != 0
-                && request.operation != VFS_PATH_RESOLVE)
+                && request.operation != VFS_PATH_RESOLVE
+                && !(request.operation == VFS_PATH_OPEN_READONLY
+                    && request.flags & VFS_PATH_WITH_ATTRIBUTES != 0))
         {
             return Err(Error::Invalid);
         }
@@ -327,8 +342,8 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
             VFS_PATH_OPEN_READONLY => {
                 let flags = super::path_input::word(session.shm_local, session.shm_size,
                     request.target_offset, request.target_bytes)?;
-                let total = core::mem::size_of::<PathOpenResult>()
-                    .checked_add(resolved.path.len()).ok_or(Error::TooLong)?;
+                let stat = request.flags & VFS_PATH_WITH_ATTRIBUTES != 0;
+                let total = readonly_open::reply_size(resolved.path.len(), stat)?;
                 if request.output_offset.checked_add(total)
                     .is_none_or(|end| end > session.shm_size)
                 {
@@ -342,7 +357,7 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
                 };
                 let mut grant = 0;
                 let result = readonly_open::complete(&resolved.path, resolved.node.map(|node| node.kind),
-                    flags, output, || {
+                    flags, stat, output, |metadata| {
                         let node = resolved.node.ok_or(Error::Missing)?;
                         let inode = load_inode(runtime, node.inode)?;
                         if !credentials.allows(inode.mode, inode.uid, inode.gid, 4) {
@@ -350,6 +365,9 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
                         }
                         let handle = alloc_handle(runtime, message.identifier, node.inode, inode);
                         if let Some(handle) = handle {
+                            if let Some(out) = metadata {
+                                *out = path_stat(inode, node.inode, runtime.block_size);
+                            }
                             let name = resolved.path.rsplit(|byte| *byte == b'/').next().unwrap_or(&[]);
                             super::watch::opened(runtime, handle, resolved.parent, name, false);
                         }
@@ -387,16 +405,7 @@ pub(super) fn handle(message: ServiceRequest, runtime: &mut Ext2Runtime) -> (Wor
                     let metadata = match resolved.node {
                         Some(node) => {
                             let inode = load_inode(runtime, node.inode)?;
-                            PathStat {
-                                metadata: PathMetadata {
-                                    inode: node.inode as Word,
-                                    size: inode.size as Word,
-                                    mode: inode.mode as Word,
-                                    file_type,
-                                    links_count: inode.links_count as Word,
-                                },
-                                attributes: inode.attributes(node.inode, runtime.block_size),
-                            }
+                            path_stat(inode, node.inode, runtime.block_size)
                         }
                         None => PathStat::default(),
                     };

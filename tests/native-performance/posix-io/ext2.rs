@@ -3,6 +3,8 @@ use ipc::ServiceRequest;
 
 const EXT2_S_IFREG: u16 = 0x8000;
 const MAX_HANDLES: usize = 512;
+#[path = "../../../nanami/servers/core-services/ext2-server/src/handle_slots.rs"]
+mod handle_slots;
 const MAX_SESSIONS: usize = 16;
 #[path = "../../../nanami/servers/core-services/ext2-server/src/flock.rs"]
 mod flock;
@@ -41,6 +43,7 @@ struct DelegatedSession {
 struct FileHandle {
     active: bool,
     close_pending: bool,
+    may_be_unlinked: bool,
     owner_pid: Word,
     inode: u32,
     size: u32,
@@ -54,6 +57,7 @@ impl FileHandle {
     const EMPTY: Self = Self {
         active: false,
         close_pending: false,
+        may_be_unlinked: false,
         owner_pid: 0,
         inode: 0,
         size: 0,
@@ -76,6 +80,7 @@ struct Ext2Runtime {
     read_channels: read_channels::Channels,
     next_read_grant: Word,
     handles: [FileHandle; MAX_HANDLES],
+    handle_slots: handle_slots::Slots,
     delegated_sessions: [DelegatedSession; 1],
     session: Option<ClientSession>,
     written: Vec<u8>,
@@ -247,7 +252,7 @@ fn read_directory(
 fn runtime(input: &[u8]) -> Ext2Runtime {
     let mut handles = [FileHandle::EMPTY; MAX_HANDLES];
     handles[0] = FileHandle {
-        active: true, close_pending: false, owner_pid: 10, inode: 7, size: 0,
+        active: true, close_pending: false, may_be_unlinked: false, owner_pid: 10, inode: 7, size: 0,
         mode: EXT2_S_IFREG, read_grant: read_grants::Grant::EMPTY, cursor: None, sequential_reads: 0, stream_end: 0,
     };
     Ext2Runtime {
@@ -256,6 +261,7 @@ fn runtime(input: &[u8]) -> Ext2Runtime {
         read_channels: read_channels::Channels::new(),
         next_read_grant: 1,
         handles,
+        handle_slots: handle_slots::Slots::new(),
         delegated_sessions: [DelegatedSession {
             active: true,
             owner_pid: 10,
@@ -323,6 +329,7 @@ fn frozen_close_defers_inode_reclamation_until_thaw() {
     for mode in [EXT2_S_IFSOCK, EXT2_S_IFREG, EXT2_S_IFDIR] {
         let mut runtime = runtime(&[]);
         runtime.handles[0].mode = mode;
+        handle_slots::removing_last_link(&mut runtime.handles, 7);
         runtime.frozen_by = Some(9);
         let request = request(1, 0, 0);
         assert_eq!(file_io::handle_close(request, &mut runtime).0, OS_RESPONSE_OK);
@@ -615,4 +622,43 @@ fn primary_vfs_slots_only_probe_on_exhaustion_and_only_reuse_confirmed_dead_owne
     assert_eq!(sessions::select(&entries, 4, |pid| match pid {
         1 => Err(RequestError::Transport), 2 => Ok(true), _ => Ok(false),
     }), Some(2));
+}
+
+#[test]
+fn linked_close_avoids_inode_reclamation_and_returns_the_lowest_free_handle() {
+    let mut r = runtime(&[]);
+    for slot in 1..MAX_HANDLES {
+        // Repeated preflights must reserve nothing until a handle is published.
+        assert_eq!(r.handle_slots.candidate(&r.handles), slot);
+        assert_eq!(r.handle_slots.candidate(&r.handles), slot);
+        r.handles[slot] = FileHandle { inode: slot as u32 + 100, ..r.handles[0] };
+    }
+    assert_eq!(r.handle_slots.candidate(&r.handles), MAX_HANDLES);
+    assert_eq!(file_io::close(&mut r, 11, 2).0, OS_RESPONSE_INVALID_DESCRIPTOR);
+    assert_eq!(r.handle_slots.candidate(&r.handles), MAX_HANDLES);
+    assert_eq!(file_io::close(&mut r, 10, 70).0, OS_RESPONSE_OK);
+    assert_eq!(r.handle_slots.candidate(&r.handles), 70);
+    assert_eq!(file_io::close(&mut r, 10, 8).0, OS_RESPONSE_OK);
+    assert_eq!(r.handle_slots.candidate(&r.handles), 8);
+    assert_eq!(r.socket_reclaims, 0);
+}
+
+#[test]
+fn unlink_marks_only_open_aliases_and_thaw_makes_retired_handles_reusable() {
+    let mut r = runtime(&[]);
+    r.handles[1] = r.handles[0];
+    r.handles[2] = FileHandle { inode: 8, ..r.handles[0] };
+    r.handles[3] = FileHandle { inode: 7, ..FileHandle::EMPTY };
+    assert_eq!(r.handle_slots.candidate(&r.handles), 3);
+    handle_slots::removing_last_link(&mut r.handles, 7);
+    assert!(r.handles[0].may_be_unlinked && r.handles[1].may_be_unlinked);
+    assert!(!r.handles[2].may_be_unlinked && !r.handles[3].may_be_unlinked);
+    r.frozen_by = Some(10);
+    assert_eq!(file_io::close(&mut r, 10, 1).0, OS_RESPONSE_OK);
+    assert_eq!(r.handle_slots.candidate(&r.handles), 3);
+    r.frozen_by = None;
+    file_io::reclaim_closed_inodes(&mut r).unwrap();
+    assert_eq!(r.socket_reclaims, 1);
+    assert_eq!(r.handle_slots.candidate(&r.handles), 1);
+    assert!(!r.handles[1].may_be_unlinked);
 }

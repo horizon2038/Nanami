@@ -37,6 +37,7 @@ mod file_io;
 use file_io::*;
 mod read_grants;
 mod sessions;
+mod handle_slots;
 mod flock;
 mod read_channels;
 mod directory;
@@ -162,6 +163,7 @@ struct FileHandle {
     active: bool,
     // A frozen filesystem must not reclaim an unlinked inode on close.
     close_pending: bool,
+    may_be_unlinked: bool,
     owner_pid: Word,
     open_generation: Word,
     inode: u32,
@@ -179,6 +181,7 @@ impl FileHandle {
     const EMPTY: Self = Self {
         active: false,
         close_pending: false,
+        may_be_unlinked: false,
         owner_pid: 0,
         open_generation: 0,
         inode: 0,
@@ -288,6 +291,7 @@ struct Ext2Runtime {
     sessions: [ClientSession; MAX_SESSIONS],
     delegated_sessions: [DelegatedSession; MAX_DELEGATED_SESSIONS],
     handles: alloc::vec::Vec<FileHandle>,
+    handle_slots: handle_slots::Slots,
     next_read_grant: Word,
     next_open_generation: Word,
     block_cache: block_cache::BlockCache,
@@ -353,6 +357,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         sessions: [ClientSession::EMPTY; MAX_SESSIONS],
         delegated_sessions: [DelegatedSession::EMPTY; MAX_DELEGATED_SESSIONS],
         handles: alloc::vec![FileHandle::EMPTY],
+        handle_slots: handle_slots::Slots::new(),
         next_read_grant: 1,
         next_open_generation: 1,
         block_cache: block_cache::BlockCache::new(
@@ -1399,6 +1404,9 @@ fn release_directory_link(
         } else {
             inode.links_count -= 1;
         }
+        if inode.links_count == 0 {
+            handle_slots::removing_last_link(&mut runtime.handles, inode_no);
+        }
         write_inode(runtime, inode_no, inode).map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;
     } else {
         free_inode_blocks(runtime, inode).map_err(|_| nanami_runtime::OS_RESPONSE_FATAL)?;
@@ -2003,6 +2011,7 @@ fn alloc_handle(
     runtime.handles[i] = FileHandle {
         active: true,
         close_pending: false,
+        may_be_unlinked: inode.links_count == 0,
         owner_pid,
         open_generation,
         inode: inode_no,
@@ -2017,12 +2026,8 @@ fn alloc_handle(
 // Handles, cursor cache entries and read grants all use stable slot numbers.
 // Reserve both vectors before a create/truncate operation can take effect.
 fn vacant_handle(runtime: &mut Ext2Runtime) -> Option<usize> {
-    if let Some(index) = (1..runtime.handles.len()).find(|&i| {
-        !runtime.handles[i].active && !runtime.handles[i].close_pending
-    }) {
-        return Some(index);
-    }
-    let index = runtime.handles.len();
+    let index = runtime.handle_slots.candidate(&runtime.handles);
+    if index < runtime.handles.len() { return Some(index); }
     if index == MAX_HANDLES { return None; }
     runtime.handles.try_reserve(1).ok()?;
     runtime.directory_cursors.ensure_slot(index)?;

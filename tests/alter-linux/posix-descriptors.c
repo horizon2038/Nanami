@@ -84,6 +84,18 @@ int main(void) {
     char data[4];
     CHECK(read(other, data, sizeof data) == 2 && !memcmp(data, "te", 2));
     CHECK(!close(other));
+    // Replacing an open target also drops its final directory link.
+    int old = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    int source = open(other_path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(old >= 0 && source >= 0);
+    CHECK(write(old, "old", 3) == 3 && write(source, "new", 3) == 3);
+    CHECK(!rename(other_path, path));
+    CHECK(!fstat(old, &st) && st.st_nlink == 0);
+    CHECK(pread(old, data, 3, 0) == 3 && !memcmp(data, "old", 3));
+    CHECK(!close(old));
+    other = open(path, O_RDONLY);
+    CHECK(other >= 0 && read(other, data, 3) == 3 && !memcmp(data, "new", 3));
+    CHECK(!close(source) && !close(other) && !unlink(path));
     puts("POSIX-DESCRIPTORS-PASS");
     return 0;
 }

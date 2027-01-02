@@ -223,7 +223,7 @@ pub(super) fn close(runtime: &mut Ext2Runtime, owner: Word, handle: usize) -> (W
             return (nanami_runtime::OS_RESPONSE_OK, 0, 0);
         }
         runtime.handles[handle] = FileHandle::EMPTY;
-        if matches!(
+        if file.may_be_unlinked && matches!(
             file.mode & EXT2_S_IFMT,
             EXT2_S_IFREG | EXT2_S_IFDIR | EXT2_S_IFSOCK
         ) {
@@ -232,6 +232,7 @@ pub(super) fn close(runtime: &mut Ext2Runtime, owner: Word, handle: usize) -> (W
                 return (map_request_error_to_status(error), 0, 0);
             }
         }
+        runtime.handle_slots.released(handle);
         return (nanami_runtime::OS_RESPONSE_OK, 0, 0);
     }
     (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0)
@@ -242,10 +243,13 @@ pub(super) fn reclaim_closed_inodes(runtime: &mut Ext2Runtime) -> Result<(), Req
         let file = runtime.handles[index];
         if file.close_pending {
             runtime.handles[index] = FileHandle::EMPTY;
-            if let Err(error) = release_unlinked_inode(runtime, file.inode) {
-                runtime.handles[index] = file;
-                return Err(error);
+            if file.may_be_unlinked {
+                if let Err(error) = release_unlinked_inode(runtime, file.inode) {
+                    runtime.handles[index] = file;
+                    return Err(error);
+                }
             }
+            runtime.handle_slots.released(index);
         }
     }
     Ok(())

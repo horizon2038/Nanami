@@ -1040,6 +1040,15 @@ Alter/LinuxとFreeBSDは [nanami-posix](../nanami/servers/libs/nanami-posix/src/
 ライブラリ呼び出しにはIPC、サービス登録、共有メールボックスを使わない。
 ストレージの操作ではVFSのプロトコルを使う。
 
+VFSは `VFS_CONTROL_FEATURES=4` のdetail0に対応機能を返す。
+`VFS_FEATURE_METADATA_REVISION=4` があれば、
+`VFS_CONTROL_ATTACH_TRACKED_MEMORY=5` で制御用共有領域の直後に4 KiBを追加する。
+要求・応答の領域サイズはこのページを除く。先頭WordはVFSがinodeやディレクトリを
+変更する前に更新する世代番号で、クライアントごとに別のページを使う。
+ライブラリは問い合わせ前に取得した値と現在の値が一致し、かつ0以外の場合に限り、
+同じ記述子の属性や同じルート・資格情報・フラグを使ったパス解決結果を再利用する。
+ファイルの内容の版や実行権限の確認は毎回VFSへ送る。
+
 `VFS_REQUEST_PATH=0x9116`は`MR2=descriptor offset`で、
 VFSとの共有バッファ内の`PathRequest`を指定する。
 descriptorは11個のWordからなる`repr(C)`構造体で、順序は次のとおり。
@@ -1063,14 +1072,22 @@ pathは `.`、flagsとtarget_bytesは0。ext2はhandleの所有者、現在の�
 最大output_bytesまでNUL終端なしで返し、detail0に転送バイト数を返す。
 削除済みの通常ファイルは対象外。新たなhandleやgrantは発行しない。
 flagsのbit 0はfinal symlinkを辿る、bit 1は最後のcomponentの未存在を許容する。
-bit 2（`VFS_PATH_WITH_METADATA=4`）はRESOLVE専用で、outputを4 Wordの
-`PathMetadata { inode, size, mode, file_type }`と、それに続くcanonical pathにする。
+RESOLVEでbit 2（`VFS_PATH_WITH_METADATA=4`）を指定すると、outputは5 Wordの
+`PathMetadata { inode, size, mode, file_type, links_count }` と、それに続くcanonical pathになる。
+bit 3（`VFS_PATH_WITH_ATTRIBUTES=8`）を併用すると、ヘッダは
+`PathStat { metadata, attributes }` になる。
 output_bytesとdetail0はともにheaderを含むbyte数で、detail1とheaderのfile_typeは
 従来どおりVFS file type。headerとpathの間にpaddingやNUL終端は入れない。
 modeはfile typeを含むinode modeの全16bitで、permission bitsだけではない。
 未存在の最後のcomponentを許容した場合はheaderを全0にし、canonical pathは返す。
-このflagを指定しない既存clientのpath-only形式は変更しない。情報はその解決処理で
-取得したsnapshotで、後続requestに有効なcacheや永続的なobject handleではない。
+フラグを指定しない場合はパスだけを返す。
+
+OPEN_READONLYの通常の応答は `PathOpenResult { descriptor }` とcanonical path。
+`VFS_FEATURE_OPEN_STAT=8` に対応するVFSでは、bit 2とbit 3を併用して
+その前に `PathStat` を追加できる。detail0はこの領域を含むバイト数。
+属性が有効なのはハンドル取得時のみで、ライブラリは取得した属性を保存し、
+呼び出し元に従来どおりの記述子とパスを返す。
+
 SYMLINKのtargetは保存するlink内容。bit 2未指定のRESOLVEのoutputはnamespaceから見たcanonicalな
 絶対path、READLINKのoutputはlink内容であり、どちらもNUL終端を含まない。
 成功時detail0は返却byte数（STATではinode）、detail1はfile type（STATではpacked metadata）。

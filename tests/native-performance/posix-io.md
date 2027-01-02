@@ -30,6 +30,15 @@ the live descriptor table or mutable file state back to Alter.
 - ext2 checks handle ownership, delegation and buffer ranges. A read grant
   can place a shared read cursor at VFS. Seek and read operations on aliases
   must use the same cursor. Positioned I/O leaves the offset unchanged.
+- With a tracked control window, ext2 publishes a revision before any
+  directory or inode change. The library compares it on every metadata
+  hit and samples it before a miss. Zero disables reuse. The descriptor
+  table holds up to 16 cached stat records and the path cache holds eight
+  successful resolutions. The latter compares root, credentials, flags
+  and path bytes and excludes directory-relative lookups.
+- If VFS offers `VFS_FEATURE_OPEN_STAT`, a read-only rooted open can seed
+  fstat using the inode already checked for access. This also works for a
+  granted read cursor. A malformed prefix never triggers a second open.
 - For append, the provider selects EOF and writes a chunk in one dispatch.
   Its reply contains the count and end position. Linux also appends on
   `pwrite64`. On providers without append support the library checks the
@@ -52,7 +61,8 @@ the live descriptor table or mutable file state back to Alter.
 
 ```sh
 cargo test --release --manifest-path tests/native-performance/Cargo.toml \
-    --test posix-io --test linux-queued-io --test ext2-async-read
+    --test posix-io --test linux-queued-io --test ext2-async-read \
+    --test posix-rooted-open --test ext2-readonly-open
 ```
 
 The host fixtures exercise production library, Alter and ext2 code with
@@ -65,7 +75,8 @@ For end-to-end testing, follow the
 `posix-library.c` checks fork, blocking flock, descriptor flags, file
 position, relative opens, rename, truncation, sync and reads after unlink.
 It times 1,024 dup/close pairs, 1,024 seeks, 512 fstats, 512 positioned
-reads and 256 open/close pairs per trial. Compare medians on the same guest
+reads, 256 read-write open/close pairs and 512 read-only open/fstat/close
+sequences per trial. Compare medians on the same guest
 with tracing off. The measurements include Linux syscall dispatch and any
 required VFS work.
 

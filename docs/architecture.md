@@ -1295,6 +1295,14 @@ The library talks directly to VFS for storage, page leases and metadata.
 The control window is distinct from local scratch and from the larger
 delegated data window. The controller owns the file queue, advances VFS
 completions and commits only the bytes delivered to the guest.
+When VFS offers metadata revisions, each client gets a separate trailer
+page after its control window. VFS publishes a new revision before an
+inode or directory mutation. The library can reuse a successful lookup
+or descriptor stat only at the revision sampled before the request.
+A read-only rooted open can return the same inode attributes as fstat.
+A content-version or executable check still goes to VFS. On client exit
+VFS drains outstanding transfers and dirty page leases before recycling
+that client's windows and handles.
 See [file I/O tests](../tests/native-performance/posix-io.md).
 
 Native callers can launch a child with read-only regular files using
@@ -1307,10 +1315,13 @@ handoff.
 On x86_64, the private UtD receiver can answer self identity, group, limit,
 scheduler and signal-mask queries from a per-task snapshot. It can also
 answer supported wall-clock queries using the validated vDSO calibration.
+A sole VM user can complete private futex mismatches, selected regular-file
+queries and zero-time readiness checks. Empty nonblocking receives require
+a private UNIX pair with both ends under the same task's control.
 The receiver returns control for changes, unsupported clocks, guest-memory
 ranges it cannot validate and pending signal delivery. A blocked signal
 in an unrelated task does not disable local execution. The receiver image
-and snapshot have separate size checks and permissions. See the
+and snapshot are size-checked and read-only. See the
 [guest tests](../tests/alter-linux/README.md#utd-local-syscall-queries).
 
 Linux guests execute with an empty native capability namespace. Alter explicitly

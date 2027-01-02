@@ -14,7 +14,7 @@ pub struct Posix {
 impl Posix {
     pub fn new() -> Self { Self { port: 22, tracked: false, lookups: Default::default() } }
     pub fn reusable_read(&self, _: Word, bytes: Word) -> bool {
-        self.tracked && bytes <= super::vfs::VFS_REUSABLE_READ_BYTES
+        self.tracked && bytes <= 4096
     }
     pub fn vfs_endpoint(&self) -> (Word, Word) {
         self.lookups.set(self.lookups.get() + 1);

@@ -45,7 +45,7 @@ pub(crate) fn read(
             nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT,
         ));
     }
-    let entry = &runtime.open_files[open_index];
+    let entry = runtime.open_files[open_index];
     if let ReadAt::Version(version) = position {
         if !direct || out_offset != 0 || len == 0 || version >> 32 == 0 {
             return Err(RequestError::Status(
@@ -111,6 +111,7 @@ pub(crate) fn read(
             }
             let stream = !positioned
                 && runtime.vfs_features & nanami_client::vfs::VFS_FEATURE_READ_STREAM != 0;
+            let port = runtime.vfs_port;
             let mut revision = 0;
             let read = if entry.kind == FdKind::Inherited {
                 if positioned {
@@ -144,6 +145,12 @@ pub(crate) fn read(
             } else if direct && !entry.vfs_cursor && runtime.read_window.accepts(out_offset, chunk) {
                 if runtime.read_window.copy(&runtime.metadata, open_index, file_offset, out_offset, chunk) {
                     Ok(chunk)
+                } else if let Some(bytes) = runtime.read_ahead(open_index, file_offset, out_offset, chunk, |len| {
+                    nanami_client::vfs::vfs_read_with_revision(
+                        port, entry.vfs_handle, file_offset, len, 0, VFS_IO_OFFSET, stream,
+                    ).ok()
+                }) {
+                    Ok(bytes)
                 } else {
                     let (bytes, stamp) = nanami_client::vfs::vfs_read_with_revision(
                         runtime.vfs_port, entry.vfs_handle, file_offset, chunk,

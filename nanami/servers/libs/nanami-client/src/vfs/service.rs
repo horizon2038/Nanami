@@ -248,6 +248,7 @@ pub fn vfs_read_delegated(
     delegate_id: Word,
     out_offset: Word,
 ) -> Result<Word, RequestError> {
+    if delegate_id == 0 { return Err(RequestError::InvalidArgument); }
     vfs_read_with_revision(
         service_port, handle, file_offset, len, delegate_id, out_offset, false,
     ).map(|r| r.0)
@@ -259,10 +260,9 @@ pub fn vfs_read_with_revision(
     port: CapabilityDescriptor, handle: Word, offset: Word, bytes: Word,
     delegate: Word, output: Word, stream: bool,
 ) -> Result<(Word, Word), RequestError> {
-    if delegate == 0 {
-        return Err(RequestError::InvalidArgument);
-    }
-    let code = if stream { super::VFS_REQUEST_READ_STREAM } else { VFS_REQUEST_READ_DELEGATED };
+    let code = if stream { super::VFS_REQUEST_READ_STREAM }
+        else if delegate != 0 { VFS_REQUEST_READ_DELEGATED }
+        else { VFS_REQUEST_READ };
     owner_read(port, code, handle, offset, bytes, delegate, output)
 }
 

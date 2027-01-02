@@ -234,3 +234,109 @@ fn sequential_misses_do_not_displace_the_saved_header() {
     assert_eq!(BACKEND.with_borrow(|b| b.calls.len()), 12);
     assert_eq!(r.open_files[0].offset, 192);
 }
+
+#[test]
+fn adjacent_short_reads_use_bounded_control_io_without_overwriting_the_output_tail() {
+    use core::sync::atomic::{AtomicUsize, Ordering::Release};
+    for positioned in [false, true] {
+        let word = AtomicUsize::new(101);
+        let (mut r, _control, mut direct, _vfs, _) = setup();
+        let mut content: Vec<u8> = (0..24000).map(|i| (i % 241) as u8).collect();
+        r.open_files[0].vfs_cursor = false;
+        r.open_files[0].offset = 0;
+        r.vfs_features |= vfs::VFS_FEATURE_READ_STREAM;
+        unsafe { r.read_window.attach(word.as_ptr() as Word, direct.as_mut_ptr() as Word, direct.len()); }
+        BACKEND.with_borrow_mut(|b| {
+            b.read_revision = 101;
+            b.read_payload.as_mut().unwrap().bytes.clone_from(&content);
+        });
+        for n in 0..5 {
+            let pos = if positioned { io::ReadAt::Offset(n * 4096) } else { io::ReadAt::Cursor };
+            direct.fill(0xac);
+            assert_eq!(io::read(&mut r, 4, 5, 4096, pos, true), Ok((4096, 0)));
+            assert_eq!(&direct[5..4101], &content[n * 4096..(n + 1) * 4096]);
+            assert_eq!(&direct[..5], &[0xac; 5]);
+            assert!(direct[4101..].iter().all(|&v| v == 0xac));
+        }
+        assert_eq!(r.open_files[0].offset, if positioned { 0 } else { 20480 });
+        BACKEND.with_borrow(|b| {
+            assert_eq!(b.calls.len(), 2);
+            assert_eq!(b.calls[0].len, 4096);
+            assert_eq!(b.calls[1], Call {
+                code: if positioned { vfs::VFS_REQUEST_READ } else { vfs::VFS_REQUEST_READ_STREAM },
+                offset: 4096, len: 16384, handle: 9, delegate: 0, buffer: VFS_IO_OFFSET,
+            });
+        });
+        assert_eq!(io::read(&mut r, 3, 10, 4096, io::ReadAt::Offset(20480), true), Ok((3520, 0)));
+        assert_eq!(&direct[10..3530], &content[20480..]);
+        assert_eq!(io::read(&mut r, 3, 0, 12, io::ReadAt::Offset(0), true), Ok((12, 0)));
+        assert_eq!(BACKEND.with_borrow(|b| b.calls.len()), 3);
+        // A new read revision must invalidate both the header and tail.
+        word.store(102, Release);
+        content.fill(0x55);
+        BACKEND.with_borrow_mut(|b| {
+            b.read_revision = 102;
+            b.read_payload.as_mut().unwrap().bytes = content;
+        });
+        for offset in [8192, 0] {
+            assert_eq!(io::read(&mut r, 3, 0, 20, io::ReadAt::Offset(offset), true), Ok((20, 0)));
+            assert_eq!(&direct[..20], &[0x55; 20]);
+        }
+    }
+}
+
+#[test]
+fn speculative_failure_retries_the_exact_range_without_advancing_twice() {
+    let word = core::sync::atomic::AtomicUsize::new(6);
+    let (mut r, _control, mut direct, _vfs, _) = setup();
+    r.open_files[0].vfs_cursor = false;
+    r.open_files[0].offset = 0;
+    r.vfs_features |= vfs::VFS_FEATURE_READ_STREAM;
+    unsafe { r.read_window.attach(word.as_ptr() as Word, direct.as_mut_ptr() as Word, direct.len()); }
+    BACKEND.with_borrow_mut(|b| {
+        b.read_revision = 6;
+        b.read_payload.as_mut().unwrap().bytes = vec![0xf2; 1024];
+        b.read_results.extend([Ok(512), Err(RequestError::Status(OS_RESPONSE_FATAL)), Ok(512)]);
+    });
+    for _ in 0..2 {
+        direct.fill(0x55);
+        assert_eq!(io::read(&mut r, 3, 7, 512, io::ReadAt::Cursor, true), Ok((512, 0)));
+        assert_eq!(&direct[7..519], &[0xf2; 512]);
+    }
+    assert_eq!(r.open_files[0].offset, 1024);
+    BACKEND.with_borrow(|b| assert_eq!(b.calls.iter().map(|c| (c.offset, c.len)).collect::<Vec<_>>(),
+        [(0, 512), (512, 4096), (512, 512)]));
+}
+
+#[test]
+fn writes_during_and_after_a_read_ahead_revoke_the_entire_tail() {
+    use core::sync::atomic::{AtomicUsize, Ordering::Release};
+    for intervening_write in [false, true] {
+        let word = AtomicUsize::new(42);
+        let (mut r, _control, mut direct, _vfs, _) = setup();
+        r.open_files[0].vfs_cursor = false;
+        r.open_files[0].offset = 0;
+        r.vfs_features |= vfs::VFS_FEATURE_READ_STREAM;
+        unsafe { r.read_window.attach(word.as_ptr() as Word, direct.as_mut_ptr() as Word, direct.len()); }
+        BACKEND.with_borrow_mut(|b| {
+            b.read_revision = 42;
+            b.read_payload.as_mut().unwrap().bytes = vec![17; 8192];
+        });
+        let read = |r: &mut Runtime| io::read(r, 3, 0, 1024, io::ReadAt::Cursor, true);
+        assert_eq!(read(&mut r), Ok((1024, 0)));
+        // A writable mapping established during the larger read can
+        // produce valid data without a reusable revision.
+        if intervening_write { BACKEND.with_borrow_mut(|b| b.read_revision = 0); }
+        assert_eq!(read(&mut r), Ok((1024, 0)));
+        assert_eq!(direct[0], 17);
+        if !intervening_write { word.store(43, Release); }
+        BACKEND.with_borrow_mut(|b| {
+            if !intervening_write { b.read_revision = 43; }
+            b.read_payload.as_mut().unwrap().bytes[2048] = 105;
+        });
+        assert_eq!(read(&mut r), Ok((1024, 0)));
+        assert_eq!(direct[0], 105);
+        assert_eq!(r.open_files[0].offset, 3072);
+        assert_eq!(BACKEND.with_borrow(|b| b.calls.len()), 3);
+    }
+}

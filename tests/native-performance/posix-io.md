@@ -38,8 +38,14 @@ the live descriptor table or mutable file state back to Alter.
   fit completely and the second word of the trailer must still equal the
   nonzero revision from that reply. The server revokes the revision before
   changing file contents or publishing a writable mapping. Reads that
-  overlap a writable alias receive no revision. An ascending stream skips
-  repeated copies. Inherited descriptors and VFS cursors use the provider.
+  overlap a writable alias receive no revision. Inherited descriptors
+  and VFS cursors use the provider.
+- For a subsequent adjacent request of 512 bytes to 4 KiB, the library
+  can ask for up to eight blocks of that size, capped at 16 KiB. This read
+  uses an explicit offset in the primary control window. Only the requested
+  bytes go to the direct output. The rest can serve later reads at the
+  same revision. A failed speculative read falls back to the exact range.
+  Only delivered bytes advance the local cursor. A pread never moves it.
 - With a tracked control window, ext2 publishes a revision before any
   directory or inode change. The library compares it on every metadata
   hit and samples it before a miss. Zero disables reuse. The descriptor
@@ -85,8 +91,8 @@ For end-to-end testing, follow the
 [Debian guest instructions](../alter-linux/README.md#utd-local-syscall-queries).
 `posix-reads.c` checks cross-handle and shared-page visibility, child
 writes and file replacement. `posix-library.c` checks fork, blocking
-flock, descriptor flags, file
-position, relative opens, rename, truncation, sync and reads after unlink.
+flock, descriptor flags, file position, relative opens, rename, truncation,
+sync and reads after unlink.
 It times 1,024 dup/close pairs, 1,024 seeks, 512 fstats, 512 positioned
 reads, 256 read-write open/close pairs and 512 read-only open/fstat/close
 sequences per trial. Compare medians on the same guest

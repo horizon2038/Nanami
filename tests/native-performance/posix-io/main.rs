@@ -222,15 +222,11 @@ pub fn call_port(
     {
         return channel_effects::wire(_port, code, [fd, buffer, len, offset], words);
     }
-    let positioned = matches!(
-        code,
-        vfs::VFS_REQUEST_READ_GRANTED
-            | vfs::VFS_REQUEST_READ_VERSIONED_GRANTED
-            | vfs::VFS_REQUEST_READ_STREAM
-            | vfs::VFS_REQUEST_READ_DELEGATED
-            | vfs::VFS_REQUEST_READ_CURSOR
-            | vfs::VFS_REQUEST_READ_CURSOR_GRANTED
-    );
+    let data_read = matches!(code, vfs::VFS_REQUEST_READ | vfs::VFS_REQUEST_READ_STREAM
+        | vfs::VFS_REQUEST_READ_DELEGATED);
+    let owner_read = data_read || code == vfs::VFS_REQUEST_READ_CURSOR;
+    let positioned = owner_read || matches!(code, vfs::VFS_REQUEST_READ_GRANTED
+        | vfs::VFS_REQUEST_READ_VERSIONED_GRANTED | vfs::VFS_REQUEST_READ_CURSOR_GRANTED);
     assert_eq!(
         words,
         if matches!(
@@ -257,16 +253,15 @@ pub fn call_port(
         code,
         handle: fd,
         buffer: if matches!(code, vfs::VFS_REQUEST_READ_GRANTED | vfs::VFS_REQUEST_READ_CURSOR_GRANTED) { offset }
-            else if matches!(code, vfs::VFS_REQUEST_READ_CURSOR | vfs::VFS_REQUEST_READ_STREAM | vfs::VFS_REQUEST_READ_DELEGATED) { offset & vfs::VFS_DELEGATE_VALUE_MASK }
+            else if owner_read { offset & vfs::VFS_DELEGATE_VALUE_MASK }
             else if matches!(code, vfs::VFS_REQUEST_READ_VERSIONED_GRANTED | vfs::VFS_REQUEST_SEEK_CURSOR | vfs::VFS_REQUEST_SEEK_CURSOR_GRANTED) { 0 }
             else { buffer },
         len,
-        offset: if matches!(code, vfs::VFS_REQUEST_READ_GRANTED | vfs::VFS_REQUEST_READ_VERSIONED_GRANTED
-            | vfs::VFS_REQUEST_READ_CURSOR | vfs::VFS_REQUEST_READ_CURSOR_GRANTED | vfs::VFS_REQUEST_READ_STREAM | vfs::VFS_REQUEST_READ_DELEGATED
-            | vfs::VFS_REQUEST_SEEK_CURSOR | vfs::VFS_REQUEST_SEEK_CURSOR_GRANTED) { buffer } else { offset },
-        delegate: if matches!(code, vfs::VFS_REQUEST_READ_CURSOR | vfs::VFS_REQUEST_READ_STREAM | vfs::VFS_REQUEST_READ_DELEGATED) { offset >> vfs::VFS_DELEGATE_ID_SHIFT } else { 0 },
+        offset: if positioned || matches!(code, vfs::VFS_REQUEST_SEEK_CURSOR | vfs::VFS_REQUEST_SEEK_CURSOR_GRANTED)
+            { buffer } else { offset },
+        delegate: if owner_read { offset >> vfs::VFS_DELEGATE_ID_SHIFT } else { 0 },
     })
-    .map(|bytes| (bytes, if matches!(code, vfs::VFS_REQUEST_READ_STREAM | vfs::VFS_REQUEST_READ_DELEGATED) {
+    .map(|bytes| (bytes, if data_read {
         BACKEND.with_borrow(|b| b.read_revision)
     } else { 0 }));
     if matches!(code, vfs::VFS_REQUEST_FSTAT | vfs::VFS_REQUEST_FSTAT_GRANTED) {

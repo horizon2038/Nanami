@@ -22,11 +22,45 @@ static int read_at(int fd, off_t offset, int expected) {
     return pread(fd, &ch, 1, offset) == 1 && ch == expected;
 }
 
+static int read_sequence(int dir) {
+    int writer = openat(dir, "sequence", O_RDWR | O_CREAT | O_EXCL, 0600);
+    CHECK(writer >= 0);
+    unsigned char block[PAGE + 2];
+    for (int n = 0; n < 8; ++n) {
+        memset(block, n, PAGE);
+        CHECK(write(writer, block, PAGE) == PAGE);
+    }
+    int fd = openat(dir, "sequence", O_RDONLY);
+    CHECK(fd >= 0);
+    for (int n = 0; n < 6; ++n) {
+        if (n == 2) CHECK(pwrite(writer, "X", 1, n * PAGE + 15) == 1);
+        memset(block, 0xcc, sizeof block);
+        CHECK(read(fd, block + 1, PAGE) == PAGE);
+        CHECK(block[0] == 0xcc && block[PAGE + 1] == 0xcc);
+        for (int i = 0; i < PAGE; ++i) CHECK(block[1 + i] == (n == 2 && i == 15 ? 'X' : n));
+        CHECK(lseek(fd, 0, SEEK_CUR) == (n + 1) * PAGE);
+    }
+    CHECK(ftruncate(writer, 6 * PAGE + 9) == 0);
+    memset(block, 0xcc, sizeof block);
+    CHECK(read(fd, block, PAGE) == 9);
+    CHECK(block[8] == 6 && block[9] == 0xcc);
+    CHECK(read(fd, block, PAGE) == 0);
+    CHECK(pread(fd, block, PAGE, 0) == PAGE && block[PAGE - 1] == 0);
+    CHECK(pread(fd, block, PAGE, PAGE) == PAGE && block[PAGE - 1] == 1);
+    CHECK(pwrite(writer, "Y", 1, 2 * PAGE + 15) == 1);
+    CHECK(pread(fd, block, PAGE, 2 * PAGE) == PAGE && block[15] == 'Y');
+    CHECK(lseek(fd, 0, SEEK_CUR) == 6 * PAGE + 9);
+    CHECK(close(writer) == 0 && close(fd) == 0);
+    CHECK(unlinkat(dir, "sequence", 0) == 0);
+    return 0;
+}
+
 int main(void) {
     char path[] = "reads-XXXXXX";
     CHECK(mkdtemp(path));
     int dir = open(path, O_DIRECTORY | O_RDONLY);
     CHECK(dir >= 0);
+    CHECK(read_sequence(dir) == 0);
     int writer = openat(dir, "data", O_RDWR | O_CREAT | O_EXCL, 0600);
     CHECK(writer >= 0);
     unsigned char source[PAGE * 2], output[PAGE];

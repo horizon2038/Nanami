@@ -169,9 +169,9 @@ pub(super) fn read_file_handle_window(
                     session.shm_local + out_offset, bytes)
             };
             let revision = if !shared && bytes != 0
-                && request.arg2 <= nanami_client::vfs::VFS_REUSABLE_READ_BYTES
-                && matches!(request.code, nanami_client::vfs::VFS_REQUEST_READ_DELEGATED
-                    | nanami_client::vfs::VFS_REQUEST_READ_STREAM)
+                && request.arg2 <= nanami_client::vfs::VFS_READ_AHEAD_BYTES
+                && matches!(request.code, nanami_client::vfs::VFS_REQUEST_READ
+                    | nanami_client::vfs::VFS_REQUEST_READ_DELEGATED | nanami_client::vfs::VFS_REQUEST_READ_STREAM)
                 && request.identifier == file.owner_pid
             {
                 runtime.file_versions.offer_read(request.identifier, file.inode)

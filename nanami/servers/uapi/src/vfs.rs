@@ -511,11 +511,12 @@ pub const VFS_FEATURE_METADATA_REVISION: Word = 1 << 2;
 /// has valid attributes. Existing clients receive the original layout.
 pub const VFS_FEATURE_OPEN_STAT: Word = 1 << 3;
 /// The second aligned word of the tracked trailer is a per-client read
-/// revision. A nonzero second result of READ_DELEGATED or READ_STREAM
+/// revision. A nonzero second result of READ, READ_DELEGATED or READ_STREAM
 /// permits reuse of the returned bytes while this word still matches.
 /// Zero always declines. The word is separate from the metadata revision.
 pub const VFS_FEATURE_READ_REVISION: Word = 1 << 4;
-pub const VFS_REUSABLE_READ_BYTES: Word = 4096;
+/// Limit speculative reads to a small part of the ordinary control buffer.
+pub const VFS_READ_AHEAD_BYTES: Word = 16 * 1024;
 pub const VFS_CONTROL_ATTACH_TRACKED_MEMORY: Word = 5;
 pub const VFS_METADATA_PAGE: Word = 4096;
 

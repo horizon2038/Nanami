@@ -1,9 +1,10 @@
-//! At most one page per POSIX context. A private copy is necessary because
-//! both reads and writes can reuse the delegated transfer buffer.
+//! One short read and its optional sequential continuation per context.
+//! Both reads and writes can overwrite the delegated transfer buffer.
 use super::metadata::Metadata;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering::Acquire};
-use nanami_client::vfs::VFS_REUSABLE_READ_BYTES;
+use super::state::{Runtime, VFS_IO_OFFSET};
+use nanami_client::vfs::VFS_READ_AHEAD_BYTES;
 use nanami_runtime::Word;
 
 #[derive(Default)]
@@ -17,6 +18,8 @@ pub(super) struct ReadWindow {
     offset: Word,
     next: Option<(usize, Word)>,
     bytes: Vec<u8>,
+    ahead_offset: Word,
+    ahead: Vec<u8>,
 }
 
 impl ReadWindow {
@@ -29,7 +32,7 @@ impl ReadWindow {
     }
 
     pub(super) fn accepts(&self, output: Word, bytes: Word) -> bool {
-        self.word != 0 && bytes != 0 && bytes <= VFS_REUSABLE_READ_BYTES
+        self.word != 0 && bytes != 0 && bytes <= 4096
             && output.checked_add(bytes).is_some_and(|end| end <= self.capacity)
     }
 
@@ -47,8 +50,10 @@ impl ReadWindow {
         &self, metadata: &Metadata, description: usize, offset: Word, output: Word, bytes: Word,
     ) -> bool {
         if !self.accepts(output, bytes) || self.revision == 0 { return false; }
-        let Some(start) = offset.checked_sub(self.offset) else { return false; };
-        let Some(slice) = self.bytes.get(start..).and_then(|s| s.get(..bytes)) else { return false; };
+        let range = |base| offset.checked_sub(base).and_then(|i| i.checked_add(bytes).map(|end| i..end));
+        let Some(slice) = range(self.offset).and_then(|r| self.bytes.get(r))
+            .or_else(|| range(self.ahead_offset).and_then(|r| self.ahead.get(r)))
+        else { return false; };
         if self.description != Some(description)
             && (self.inode.is_none() || self.inode != metadata.inode(description))
         {
@@ -77,8 +82,13 @@ impl ReadWindow {
         let sequential = self.next == Some((description, offset)) && self.revision == revision;
         self.next = offset.checked_add(bytes).map(|end| (description, end));
         if sequential { return; }
+        self.ahead.clear();
         self.bytes.clear();
-        if self.bytes.try_reserve(bytes).is_err() { return; }
+        if self.bytes.try_reserve(bytes).is_err() {
+            self.next = None;
+            self.revision = 0;
+            return;
+        }
         // SAFETY: the completed VFS read initialized precisely these bytes.
         let data = unsafe { core::slice::from_raw_parts((self.base + output) as *const u8, bytes) };
         self.bytes.extend_from_slice(data);
@@ -86,5 +96,48 @@ impl ReadWindow {
         self.offset = offset;
         self.description = Some(description);
         self.inode = metadata.inode(description);
+    }
+}
+
+impl Runtime {
+    /// Once the caller asks for the next block, fetch a bounded continuation
+    /// into the *primary* window. Only the requested bytes may overwrite the
+    /// delegated output. These reads have an explicit offset and no provider
+    /// cursor, so an error on speculative bytes can fall back to exact I/O.
+    pub(super) fn read_ahead(
+        &mut self, description: usize, offset: Word, output: Word, bytes: Word,
+        fetch: impl FnOnce(Word) -> Option<(Word, Word)>,
+    ) -> Option<Word> {
+        let window = &mut self.read_window;
+        if bytes < 512 || window.next != Some((description, offset))
+            || !window.accepts(output, bytes) || self.vfs_shm == 0
+        {
+            return None;
+        }
+        let length = (bytes * 8).min(VFS_READ_AHEAD_BYTES)
+            .min(self.vfs_shm_size.checked_sub(VFS_IO_OFFSET)?);
+        if length <= bytes || offset.checked_add(length)? > isize::MAX as Word { return None; }
+        let word = unsafe { AtomicUsize::from_ptr(window.word as *mut Word) };
+        if word.load(Acquire) != window.revision { return None; }
+        window.next = None;
+        window.ahead.clear();
+        window.ahead.try_reserve(length - bytes).ok()?;
+        let (got, revision) = fetch(length)?;
+        if got > length { return None; }
+        let used = got.min(bytes);
+        // SAFETY: both bounds were checked above. The live control mapping
+        // is distinct from the direct transfer mapping and all private data.
+        let data = unsafe {
+            core::slice::from_raw_parts((self.vfs_shm + VFS_IO_OFFSET) as *const u8, got)
+        };
+        unsafe {
+            core::ptr::copy_nonoverlapping(data.as_ptr(), (window.base + output) as *mut u8, used);
+        }
+        if got > used && revision != 0 && revision == window.revision {
+            window.ahead_offset = offset + used;
+            window.ahead.extend_from_slice(&data[used..]);
+            window.next = Some((description, offset + got));
+        }
+        Some(used)
     }
 }

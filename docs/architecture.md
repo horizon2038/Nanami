@@ -1301,9 +1301,10 @@ inode or directory mutation. The library can reuse a successful lookup
 or descriptor stat only at the revision sampled before the request.
 A read-only rooted open can return the same inode attributes as fstat.
 VFS can also return a separate revision for a short data read. The library
-keeps up to 4 KiB privately and checks the revision before each reuse.
-Writes, truncation and writable page sharing revoke it. A content-version
-or executable check still goes to VFS. On client exit
+keeps a private copy of up to 4 KiB and checks its revision before reuse.
+On consecutive requests it can fetch up to 16 KiB through the control
+window. Writes, truncation and writable page sharing revoke the revision.
+A content-version or executable check still goes to VFS. On client exit
 VFS drains outstanding transfers and dirty page leases before recycling
 that client's windows and handles.
 See [file I/O tests](../tests/native-performance/posix-io.md).

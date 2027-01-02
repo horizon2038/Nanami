@@ -148,6 +148,13 @@ pub fn block_device_open_async_flush(
     Ok(())
 }
 
+/// Optional staging space for the owner of a FLUSH notification channel.
+pub fn block_device_open_periodic_writes(
+    service_port: CapabilityDescriptor,
+) -> Result<(Word, Word), RequestError> {
+    attach_memory(service_port, 0, BLOCK_DEVICE_CONTROL_OPEN_PERIODIC_WRITES)
+}
+
 pub fn block_device_submit_read(
     service_port: CapabilityDescriptor,
     block_index: Word,
@@ -175,7 +182,16 @@ pub fn block_device_submit_write(
     block_index: Word,
     block_count: Word,
 ) -> Result<(Word, bool), RequestError> {
-    submit(service_port, BLOCK_DEVICE_REQUEST_SUBMIT_WRITE, block_index, block_count, 0)
+    block_device_submit_write_at(service_port, block_index, block_count, 0)
+}
+
+pub fn block_device_submit_write_at(
+    service_port: CapabilityDescriptor,
+    block_index: Word,
+    block_count: Word,
+    offset: Word,
+) -> Result<(Word, bool), RequestError> {
+    submit(service_port, BLOCK_DEVICE_REQUEST_SUBMIT_WRITE, block_index, block_count, offset)
 }
 
 pub fn block_device_submit_flush(

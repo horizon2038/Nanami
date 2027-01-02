@@ -35,8 +35,13 @@ pub const BLOCK_DEVICE_CONTROL_OPEN_ASYNC_READ: Word = 4;
 /// Check whether an opened asynchronous window also allows writeback.
 pub const BLOCK_DEVICE_CONTROL_ASYNC_WRITEBACK: Word = 5;
 /// Register the legacy session owner's notification slot (arg1) for FLUSH
-/// tickets only. No DMA mapping is created or returned.
+/// tickets. No DMA mapping is created or returned.
 pub const BLOCK_DEVICE_CONTROL_OPEN_ASYNC_FLUSH: Word = 6;
+/// After OPEN_ASYNC_FLUSH, optionally map a separate writeback window.
+/// SUBMIT_WRITE's arg2 is its byte offset. A single command fits the normal
+/// transfer limit. Keep each submitted range unchanged until collection.
+/// Writes and barriers share a single outstanding ticket and notification.
+pub const BLOCK_DEVICE_CONTROL_OPEN_PERIODIC_WRITES: Word = 7;
 
 pub const BLOCK_DEVICE_DEFAULT_SHM_BYTES: Word = 0x10000;
 pub const BLOCK_DEVICE_BLOCK_SIZE: Word = 1024;

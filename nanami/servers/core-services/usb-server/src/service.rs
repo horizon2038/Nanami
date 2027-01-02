@@ -86,8 +86,11 @@ pub fn serve(
                     nanami_client::block::BLOCK_DEVICE_REQUEST_READ
                         | nanami_client::block::BLOCK_DEVICE_REQUEST_WRITE
                 );
-                let submit_flush =
-                    request.code == nanami_client::block::BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH;
+                let writeback = matches!(
+                    request.code,
+                    nanami_client::block::BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH
+                        | nanami_client::block::BLOCK_DEVICE_REQUEST_SUBMIT_WRITE
+                );
                 let before = sample_clock(controllers);
                 let reply = match request.code {
                     nanami_client::usb::USB_SERVICE_REQUEST_INFO => {
@@ -108,11 +111,11 @@ pub fn serve(
                         trace_service_max_ns = trace_service_max_ns.max(elapsed);
                     }
                 }
-                if submit_flush && reply.0 == nanami_runtime::OS_RESPONSE_OK {
+                if writeback && reply.0 == nanami_runtime::OS_RESPONSE_OK && reply.2 == 0 {
                     // Only the ticket is ready. No later disk request may
                     // overtake this command, even if the reply is lost.
                     let sent = nanami_runtime::ipc::service_reply(port, reply.0, reply.1, reply.2);
-                    storage.complete_flush(controllers, input);
+                    storage.complete_writeback(controllers, input);
                     sent?;
                 } else {
                     pending = Some(reply);

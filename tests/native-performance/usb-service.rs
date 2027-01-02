@@ -38,7 +38,7 @@ struct State {
     connections: usize,
     flushes: usize,
     samples: usize,
-    completed_flushes: usize,
+    completed_commands: usize,
 }
 thread_local! {
     static STATE: RefCell<State> = RefCell::default();
@@ -79,6 +79,7 @@ pub mod block {
     pub const BLOCK_DEVICE_REQUEST_READ: usize = 2;
     pub const BLOCK_DEVICE_REQUEST_WRITE: usize = 3;
     pub const BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH: usize = 4;
+    pub const BLOCK_DEVICE_REQUEST_SUBMIT_WRITE: usize = 5;
 }
 pub mod timer {
     use super::*;
@@ -207,14 +208,14 @@ pub mod storage {
     use super::*;
     pub struct Storage;
     impl Storage {
-        pub fn complete_flush(&mut self, _: &mut [xhci::Controller], _: &mut input::Input) {
+        pub fn complete_writeback(&mut self, _: &mut [xhci::Controller], _: &mut input::Input) {
             STATE.with_borrow_mut(|s| {
                 assert!(
                     !s.pending_reply,
-                    "client still blocked during periodic FLUSH"
+                    "client still blocked during periodic writeback"
                 );
-                assert_eq!(s.received, 1, "a later request overtook the FLUSH");
-                s.completed_flushes += 1;
+                assert_eq!(s.received, 1, "a later request overtook the command");
+                s.completed_commands += 1;
             });
         }
         pub fn poll(
@@ -440,19 +441,22 @@ fn diagnostic_samples_are_timer_driven_and_never_delay_a_reply() {
 }
 
 #[test]
-fn periodic_flush_runs_after_its_reply_and_before_the_next_receive() {
-    run(
-        vec![
-            ipc::ServiceEvent::Request(ipc::ServiceRequest {
-                code: block::BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH,
-            }),
-            ipc::ServiceEvent::Request(ipc::ServiceRequest {
-                code: block::BLOCK_DEVICE_REQUEST_READ,
-            }),
-        ],
-        Some(32),
-    );
-    STATE.with_borrow(|s| {
-        assert_eq!((s.replied, s.completed_flushes), (2, 1));
-    });
+fn periodic_writeback_runs_after_its_reply_and_before_the_next_receive() {
+    for code in [
+        block::BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH,
+        block::BLOCK_DEVICE_REQUEST_SUBMIT_WRITE,
+    ] {
+        run(
+            vec![
+                ipc::ServiceEvent::Request(ipc::ServiceRequest { code }),
+                ipc::ServiceEvent::Request(ipc::ServiceRequest {
+                    code: block::BLOCK_DEVICE_REQUEST_READ,
+                }),
+            ],
+            Some(32),
+        );
+        STATE.with_borrow(|s| {
+            assert_eq!((s.replied, s.completed_commands), (2, 1));
+        });
+    }
 }

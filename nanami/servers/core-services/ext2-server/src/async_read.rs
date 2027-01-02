@@ -160,9 +160,9 @@ pub(super) fn configure(runtime: &mut Ext2Runtime) {
 
 pub(super) fn configure_device(runtime: &mut Ext2Runtime, transfers: bool) {
     if !transfers {
-        // Ordinary WRITE commands use the existing device window. A FLUSH
-        // carries no payload, so the only new resource is the wakeup port.
-        runtime.async_read.background.open_flush(runtime.block_port);
+        runtime.async_read.background.open_flush(
+            runtime.block_port, runtime.block_shm, runtime.block_shm_size,
+        );
         return;
     }
     let open = |bytes| {

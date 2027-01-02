@@ -539,8 +539,8 @@ fn periodic_flush_is_bound_to_the_session_and_collected_exactly_once() {
         block::BLOCK_DEVICE_RESPONSE_PENDING
     );
     assert!(c[0].opcodes.is_empty());
-    s.complete_flush(&mut c, &mut Input);
-    s.complete_flush(&mut c, &mut Input);
+    s.complete_writeback(&mut c, &mut Input);
+    s.complete_writeback(&mut c, &mut Input);
     assert_eq!(NOTIFIED.get(), 1);
     assert_eq!(c[0].opcodes, [mass_storage::SYNCHRONIZE_CACHE_10]);
     for request in [
@@ -580,7 +580,7 @@ fn periodic_failures_survive_a_lost_wakeup_without_replay() {
     );
     let (ok, ticket, _) = s.request(submit(), &mut c, &mut Input);
     assert_eq!(ok, OS_RESPONSE_OK);
-    s.complete_flush(&mut c, &mut Input);
+    s.complete_writeback(&mut c, &mut Input);
     LOSE_WAKE.set(false);
     assert_eq!(s.request(collect(ticket), &mut c, &mut Input), (47, 0, 0));
     assert_eq!(
@@ -612,10 +612,161 @@ fn write_through_root_needs_no_periodic_device_work() {
         write_cache: Some(false),
         ..Default::default()
     });
-    assert_ne!(
+    assert_eq!(
         s.request(register(21), &mut c, &mut Input).0,
         OS_RESPONSE_OK
     );
+    let (status, ticket, ready) = s.request(submit(), &mut c, &mut Input);
+    assert_eq!((status, ready), (OS_RESPONSE_OK, 1));
+    assert_eq!(
+        s.request(collect(ticket), &mut c, &mut Input),
+        (OS_RESPONSE_OK, 0, 0)
+    );
     assert!(c[0].opcodes.is_empty());
-    assert_eq!(COPIES.get(), 0);
+    assert_eq!(NOTIFIED.get(), 0);
+}
+
+fn open_writes() -> ipc::ServiceRequest {
+    ipc::ServiceRequest {
+        arg0: block::BLOCK_DEVICE_CONTROL_OPEN_PERIODIC_WRITES,
+        ..register(0)
+    }
+}
+
+fn write_at(offset: Word) -> ipc::ServiceRequest {
+    ipc::ServiceRequest {
+        code: block::BLOCK_DEVICE_REQUEST_SUBMIT_WRITE,
+        arg0: 100,
+        arg1: 4,
+        arg2: offset,
+        ..submit()
+    }
+}
+
+#[test]
+fn periodic_writes_validate_both_windows_and_share_one_ticket_with_flush() {
+    let (mut s, mut c) = mounted(Controller::default());
+    assert_ne!(
+        s.request(open_writes(), &mut c, &mut Input).0,
+        OS_RESPONSE_OK
+    );
+    assert_eq!(
+        s.request(register(21), &mut c, &mut Input).0,
+        OS_RESPONSE_OK
+    );
+    for request in [
+        ipc::ServiceRequest {
+            identifier: 4,
+            ..open_writes()
+        },
+        ipc::ServiceRequest {
+            arg1: 1,
+            ..open_writes()
+        },
+        write_at(0),
+    ] {
+        assert_ne!(s.request(request, &mut c, &mut Input).0, OS_RESPONSE_OK);
+    }
+    let (ok, peer, bytes) = s.request(open_writes(), &mut c, &mut Input);
+    assert_eq!((ok, peer), (OS_RESPONSE_OK, 0x30000000));
+    assert_eq!(
+        s.request(open_writes(), &mut c, &mut Input),
+        (ok, peer, bytes)
+    );
+    for request in [
+        ipc::ServiceRequest {
+            identifier: 4,
+            ..write_at(0)
+        },
+        ipc::ServiceRequest {
+            arg0: 1982,
+            ..write_at(0)
+        },
+        ipc::ServiceRequest {
+            arg1: 0,
+            ..write_at(0)
+        },
+        ipc::ServiceRequest {
+            arg1: 65,
+            ..write_at(0)
+        },
+        ipc::ServiceRequest {
+            arg3: 1,
+            ..write_at(0)
+        },
+        write_at(bytes - 4095),
+        write_at(usize::MAX),
+    ] {
+        assert_eq!(
+            s.request(request, &mut c, &mut Input).0,
+            OS_RESPONSE_INVALID_ARGUMENT
+        );
+    }
+    STAGED.with_borrow_mut(|mem| mem[bytes - 4096..].fill(0xab));
+    let (ok, ticket, ready) = s.request(write_at(bytes - 4096), &mut c, &mut Input);
+    assert_eq!((ok, ready), (OS_RESPONSE_OK, 0));
+    assert!(c[0].opcodes.is_empty());
+    for request in [submit(), write_at(0), open_writes()] {
+        assert_ne!(s.request(request, &mut c, &mut Input).0, OS_RESPONSE_OK);
+    }
+    s.complete_writeback(&mut c, &mut Input);
+    s.complete_writeback(&mut c, &mut Input);
+    assert_eq!(c[0].opcodes, [0x2a]);
+    assert_eq!(NOTIFIED.get(), 1);
+    SHM.with_borrow(|mem| assert!(mem.iter().all(|&x| x == 0)));
+    assert_ne!(s.request(submit(), &mut c, &mut Input).0, OS_RESPONSE_OK);
+    assert_eq!(
+        s.request(collect(ticket), &mut c, &mut Input),
+        (OS_RESPONSE_OK, 4096, 0)
+    );
+    assert_ne!(
+        s.request(collect(ticket), &mut c, &mut Input).0,
+        OS_RESPONSE_OK
+    );
+    assert_eq!(s.request(submit(), &mut c, &mut Input).0, OS_RESPONSE_OK);
+}
+
+#[test]
+fn unavailable_write_window_keeps_flush_registration_and_sync_io() {
+    let (mut s, mut c) = mounted(Controller::default());
+    assert_eq!(
+        s.request(register(21), &mut c, &mut Input).0,
+        OS_RESPONSE_OK
+    );
+    FAIL_LARGE.set(true);
+    assert_ne!(
+        s.request(open_writes(), &mut c, &mut Input).0,
+        OS_RESPONSE_OK
+    );
+    FAIL_LARGE.set(false);
+    assert_ne!(s.request(write_at(0), &mut c, &mut Input).0, OS_RESPONSE_OK);
+    assert_eq!(root_io(&mut s, &mut c, false, 4, 0).0, OS_RESPONSE_OK);
+    assert_eq!(root_io(&mut s, &mut c, true, 4, 0).0, OS_RESPONSE_OK);
+    assert_eq!(s.request(submit(), &mut c, &mut Input).0, OS_RESPONSE_OK);
+}
+
+#[test]
+fn failed_periodic_write_is_reported_once_even_if_the_notification_is_lost() {
+    let (mut s, mut c) = mounted(Controller {
+        fail_write: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        s.request(register(21), &mut c, &mut Input).0,
+        OS_RESPONSE_OK
+    );
+    assert_eq!(
+        s.request(open_writes(), &mut c, &mut Input).0,
+        OS_RESPONSE_OK
+    );
+    let (ok, ticket, _) = s.request(write_at(0), &mut c, &mut Input);
+    assert_eq!(ok, OS_RESPONSE_OK);
+    LOSE_WAKE.set(true);
+    s.complete_writeback(&mut c, &mut Input);
+    LOSE_WAKE.set(false);
+    assert_eq!(
+        s.request(collect(ticket), &mut c, &mut Input).0,
+        OS_RESPONSE_FATAL
+    );
+    assert_eq!(c[0].opcodes, [0x2a, mass_storage::REQUEST_SENSE]);
 }

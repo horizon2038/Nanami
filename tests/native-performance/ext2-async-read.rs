@@ -98,6 +98,9 @@ struct Device {
     barriers: usize,
     scratch: usize,
     periodic_writes: Vec<(Word, u8)>,
+    staging: Option<(Word, Word)>,
+    staged: Option<(Word, Word)>,
+    short_write: bool,
     fail_write: Option<Word>,
 }
 
@@ -114,6 +117,11 @@ pub mod block {
         DEVICE.with_borrow(|device| {
             if device.writeback { Ok(()) } else { Err(RequestError::Unsupported) }
         })
+    }
+
+    pub fn block_device_open_periodic_writes(port: Word) -> Result<(Word, Word), RequestError> {
+        assert_eq!(port, 3);
+        DEVICE.with_borrow(|device| device.staging.ok_or(RequestError::Unsupported))
     }
 
     pub fn block_device_open_async_read(
@@ -187,6 +195,24 @@ pub mod block {
         })
     }
 
+    pub fn block_device_submit_write_at(
+        port: Word, first: Word, count: Word, offset: Word,
+    ) -> Result<(Word, bool), RequestError> {
+        DEVICE.with_borrow_mut(|d| {
+            assert_eq!(port, 3);
+            assert!(d.pending.is_none() && d.staged.is_none());
+            assert!(offset + count * BLOCK <= d.staging.unwrap().1);
+            if d.fail_write == Some(first) {
+                return Err(RequestError::Transport);
+            }
+            d.staged = Some((first, offset));
+            d.tickets += 1;
+            d.pending = Some(d.tickets);
+            d.write_bytes = count * BLOCK;
+            Ok((d.tickets, false))
+        })
+    }
+
     pub fn block_device_submit_flush(_: Word) -> Result<(Word, bool), RequestError> {
         DEVICE.with_borrow_mut(|device| {
             assert!(device.pending.is_none());
@@ -211,6 +237,16 @@ pub mod block {
             let count = device.write_bytes;
             if count == 0 {
                 device.barriers += 1;
+            } else if let Some((first, offset)) = device.staged.take() {
+                let address = device.staging.unwrap().0 + offset;
+                let snapshot = unsafe { std::slice::from_raw_parts(address as *const u8, count) };
+                for (i, bytes) in snapshot.chunks_exact(BLOCK).enumerate() {
+                    assert!(bytes.iter().all(|&b| b == bytes[0]));
+                    device.periodic_writes.push((first + i, bytes[0]));
+                }
+                if device.short_write {
+                    return Ok(Some(count - 1));
+                }
             } else {
                 let snapshot = unsafe { std::slice::from_raw_parts(device.window as *const u8, count) };
                 device.wrote.extend_from_slice(snapshot);
@@ -1465,4 +1501,135 @@ fn explicit_sync_drain_and_failure_publish_a_terminal_status_once() {
         }
         DEVICE.with_borrow(|d| assert_eq!(d.notifications, 1));
     }
+}
+
+fn staged_fixture(blocks: usize) -> (Fixture, Box<[u8]>) {
+    let mut fixture = mixed_periodic_fixture();
+    let mut window = vec![0xc3; blocks * BLOCK].into_boxed_slice();
+    let address = window.as_mut_ptr() as Word;
+    DEVICE.with_borrow_mut(|d| d.staging = Some((address, blocks * BLOCK)));
+    fixture.runtime.async_read = async_read::Reads::new();
+    async_read::configure_device(&mut fixture.runtime, false);
+    (fixture, window)
+}
+
+#[test]
+fn staged_commands_hold_the_snapshot_and_fence_before_metadata() {
+    use block_cache::BlockKind::{Data, Metadata};
+    let (mut fixture, _window) = staged_fixture(3);
+    let rt = &mut fixture.runtime;
+    async_read::periodic_writeback(rt).unwrap();
+    assert!(fixture.scratch.iter().all(|&b| b == 0xb5));
+    fixture.scratch.fill(0x58);
+    // Replace both the active and the unsent run, plus metadata while
+    // the original data is waiting to reach the device.
+    for (block, kind) in [(30, Data), (31, Data), (15, Metadata)] {
+        async_read::before_store(rt, block, 1).unwrap();
+        rt.block_cache.store(block, &fixture.scratch, Some(kind));
+    }
+    let writes = [(30, 0x31), (31, 0x32), (15, 0x16)];
+    for (i, (command, written, barriers)) in [
+        (Some((30, 0)), 0, 0), (Some((31, BLOCK)), 1, 0), (None, 2, 0),
+        (Some((15, 0)), 2, 1), (None, 3, 1),
+    ].into_iter().enumerate() {
+        async_read::completed(rt); // A spurious wake cannot release the window.
+        assert_eq!(rt.block_cache.dirty_blocks(), 3);
+        let mut data = [0; BLOCK];
+        assert!(rt.block_cache.load_range(31, 0, &mut data));
+        assert_eq!(data, [0x58; BLOCK]);
+        DEVICE.with_borrow_mut(|d| {
+            assert_eq!((d.pending, d.staged), (Some(i + 1), command));
+            assert_eq!(d.periodic_writes, &writes[..written]);
+            assert_eq!(d.barriers, barriers);
+            d.ready = true;
+        });
+        async_read::completed(rt);
+    }
+    assert!(!rt.async_read.has_background_write());
+    assert_eq!(rt.block_cache.dirty_blocks(), 3);
+    async_read::periodic_writeback(rt).unwrap();
+    async_read::settle_background(rt).unwrap();
+    assert_eq!(rt.block_cache.dirty_blocks(), 0);
+    assert!(fixture.scratch.iter().all(|&b| b == 0x58));
+    DEVICE.with_borrow(|d| {
+        assert_eq!(d.barriers, 4);
+        assert_eq!(d.periodic_writes[3..], [(30, 0x58), (31, 0x58), (15, 0x58)]);
+    });
+}
+
+#[test]
+fn oversized_pass_uses_ordered_writes_and_can_stage_its_metadata() {
+    let (mut f, _window) = staged_fixture(1);
+    let rt = &mut f.runtime;
+    async_read::periodic_writeback(rt).unwrap();
+    DEVICE.with_borrow_mut(|d| {
+        assert_eq!(d.periodic_writes, [(30, 0x31), (31, 0x32)]);
+        assert_eq!((d.pending, d.staged), (Some(1), None));
+        d.ready = true;
+    });
+    async_read::completed(rt);
+    DEVICE.with_borrow(|d| assert_eq!((d.barriers, d.staged), (1, Some((15, 0)))));
+    async_read::settle_background(rt).unwrap();
+    assert_eq!(rt.block_cache.dirty_blocks(), 0);
+    DEVICE.with_borrow(|d| assert_eq!(d.barriers, 2));
+}
+
+#[test]
+fn failed_staged_extent_is_not_replayed_or_mistaken_for_a_barrier() {
+    use block_cache::BlockKind::{Data, Metadata};
+    for (block, kind, short, remaining) in [(30, Data, true, 3), (31, Data, false, 3), (15, Metadata, false, 1)] {
+        let (mut f, _window) = staged_fixture(4);
+        let rt = &mut f.runtime;
+        DEVICE.with_borrow_mut(|d| {
+            d.short_write = short;
+            d.fail_write = (!short).then_some(block);
+        });
+        async_read::periodic_writeback(rt).unwrap();
+        let error = if short { RequestError::Protocol } else { RequestError::Transport };
+        assert_eq!(async_read::settle_background(rt), Err(error));
+        let failed = rt.block_cache.failure().unwrap();
+        assert_eq!((failed.kind, failed.block, failed.blocks, failed.flush), (kind, block, 1, false));
+        assert_eq!(rt.block_cache.dirty_blocks(), remaining);
+        let sent = DEVICE.with_borrow(|d| d.tickets);
+        assert_eq!(async_read::settle_background(rt), Err(error));
+        DEVICE.with_borrow(|d| assert_eq!(d.tickets, sent));
+    }
+}
+
+#[test]
+fn staging_rejects_an_overlapping_or_wrapped_mapping() {
+    use block_cache::StagedWrites;
+    for (base, bytes) in [(0, BLOCK), (4096, 0), (usize::MAX - 2048, BLOCK), (4097, BLOCK), (12287, BLOCK)] {
+        assert!(StagedWrites::new(base, bytes, 8192, BLOCK).is_none());
+    }
+    assert!(StagedWrites::new(4096, BLOCK, 8192, BLOCK).is_some());
+}
+
+#[test]
+fn staged_writes_coalesce_only_contiguous_blocks_up_to_the_transfer_limit() {
+    use block_cache::BlockKind::Data;
+    let (mut f, _window) = staged_fixture(4);
+    let rt = &mut f.runtime;
+    f.scratch = vec![0xb5; 2 * BLOCK].into_boxed_slice();
+    rt.block_shm = f.scratch.as_mut_ptr() as Word;
+    rt.block_shm_size = f.scratch.len();
+    rt.block_cache = block_cache::BlockCache::new(BLOCK, BLOCK * 6, rt.block_shm_size);
+    for n in [12, 13, 14, 22] {
+        rt.block_cache.store(n, &[n as u8; BLOCK], Some(Data));
+    }
+    async_read::periodic_writeback(rt).unwrap();
+    for (block, offset, bytes) in [(12, 0, 2 * BLOCK), (14, 2 * BLOCK, BLOCK), (22, 3 * BLOCK, BLOCK)] {
+        DEVICE.with_borrow_mut(|d| {
+            assert_eq!((d.staged, d.write_bytes), (Some((block, offset)), bytes));
+            d.ready = true;
+        });
+        async_read::completed(rt);
+    }
+    assert_eq!(rt.block_cache.dirty_blocks(), 4);
+    async_read::settle_background(rt).unwrap();
+    assert_eq!(rt.block_cache.dirty_blocks(), 0);
+    DEVICE.with_borrow(|d| {
+        assert_eq!(d.periodic_writes, [(12, 12), (13, 13), (14, 14), (22, 22)]);
+        assert_eq!(d.barriers, 1);
+    });
 }

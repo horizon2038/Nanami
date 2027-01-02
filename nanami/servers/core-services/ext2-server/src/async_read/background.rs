@@ -1,6 +1,7 @@
-//! Periodic and explicit writeback share the device window with source reads.
+//! Periodic and explicit writeback. Providers can supply an independent
+//! write window, or just release ext2 while a durability barrier runs.
 use super::*;
-use crate::block_cache::{BlockKind, PeriodicFence, WritebackFailure};
+use crate::block_cache::{BlockKind, PeriodicFence, StagedWrites, WritebackFailure};
 
 const SLOT_SYNC_NOTIFY: Word = 28;
 
@@ -19,6 +20,7 @@ enum Operation {
 pub(super) struct Writeback {
     enabled: bool,
     pending: Option<(Word, Operation)>,
+    staged: Option<StagedWrites>,
     peer: Option<(Word, Word)>,
     sync: Option<Sync>,
 }
@@ -28,6 +30,7 @@ impl Writeback {
         Self {
             enabled: false,
             pending: None,
+            staged: None,
             peer: None,
             sync: None,
         }
@@ -40,12 +43,21 @@ impl Writeback {
         }
     }
 
-    pub(super) fn open_flush(&mut self, port: Word) {
+    pub(super) fn open_flush(&mut self, port: Word, scratch: Word, scratch_bytes: usize) {
         match block::block_device_open_async_flush(port, nanami_runtime::PROCESS_SLOT_NOTIFICATION) {
             Ok(()) => {
                 self.enabled = true;
+                let mut capacity = 0;
+                if let Ok((window, bytes)) = block::block_device_open_periodic_writes(port) {
+                    self.staged = StagedWrites::new(window, bytes, scratch, scratch_bytes);
+                    if self.staged.is_some() {
+                        capacity = bytes;
+                    }
+                }
                 if !cfg!(test) {
-                    nanami_runtime::println!("[ext2-server] asynchronous FLUSH enabled");
+                    nanami_runtime::println!(
+                        "[ext2-server] asynchronous FLUSH enabled writeback-window={}", capacity,
+                    );
                 }
             }
             Err(RequestError::Status(OS_RESPONSE_ILLEGAL_OPERATION | OS_RESPONSE_INVALID_ARGUMENT))
@@ -240,13 +252,14 @@ impl Reads {
         runtime: &mut Ext2Runtime,
         first: BlockKind,
     ) -> Result<(), RequestError> {
-        // The synchronous WRITE path owns the normal scratch. FLUSH carries
-        // no data and uses a ticket on the separate asynchronous session.
+        // The ordinary scratch also bounds each device command. A staged
+        // pass copies its entire selection before releasing the cache.
         let scratch = unsafe {
             core::slice::from_raw_parts_mut(runtime.block_shm as *mut u8, runtime.block_shm_size)
         };
         if let Some(fence) = runtime.block_cache.submit_periodic(
             runtime.block_port, scratch, runtime.device_blocks_per_block, first,
+            self.background.staged.as_mut(),
         )? {
             self.submit_background(runtime, Operation::Periodic(fence))?;
         }
@@ -263,7 +276,16 @@ impl Reads {
                 let ratio = runtime.device_blocks_per_block;
                 block::block_device_submit_write(runtime.block_port, first * ratio, count * ratio)
             }
-            Operation::Barrier | Operation::Periodic(_) => block::block_device_submit_flush(runtime.block_port),
+            Operation::Periodic(_) => match self.background.staged.as_ref().and_then(|s| s.runs.front()) {
+                Some(run) => {
+                    let ratio = runtime.device_blocks_per_block;
+                    block::block_device_submit_write_at(
+                        runtime.block_port, run.first * ratio, run.count * ratio, run.offset,
+                    )
+                }
+                None => block::block_device_submit_flush(runtime.block_port),
+            },
+            Operation::Barrier => block::block_device_submit_flush(runtime.block_port),
         };
         match submitted {
             Ok((ticket, ready)) => {
@@ -298,26 +320,34 @@ impl Reads {
     }
 
     fn advance_writeback(&mut self, runtime: &mut Ext2Runtime, wait: bool) {
-        let Some((ticket, operation)) = self.background.pending else {
-            return;
+        // Notifications advance one command. A blocking drain consumes
+        // exactly this pass, including its barrier, before returning.
+        let operation = loop {
+            let Some((ticket, operation)) = self.background.pending else { return; };
+            let expected = match operation {
+                Operation::Write { count, .. } => count * runtime.block_size,
+                Operation::Periodic(_) => self.background.staged.as_ref()
+                    .and_then(|s| s.runs.front()).map_or(0, |run| run.count * runtime.block_size),
+                Operation::Barrier => 0,
+            };
+            let collected = block::block_device_collect_writeback(runtime.block_port, ticket, wait);
+            if collected == Ok(None) && !wait {
+                return;
+            }
+            self.background.pending = None;
+            if collected != Ok(Some(expected)) {
+                self.fail_background(runtime, operation, collected.err().unwrap_or(RequestError::Protocol));
+                return;
+            }
+            if !matches!(operation, Operation::Periodic(_))
+                || self.background.staged.as_mut().and_then(|s| s.runs.pop_front()).is_none()
+            {
+                break operation;
+            }
+            if self.submit_background(runtime, operation).is_err() || !wait {
+                return;
+            }
         };
-        let expected = match operation {
-            Operation::Write { count, .. } => count * runtime.block_size,
-            Operation::Barrier | Operation::Periodic(_) => 0,
-        };
-        let collected = block::block_device_collect_writeback(runtime.block_port, ticket, wait);
-        if collected == Ok(None) && !wait {
-            return;
-        }
-        self.background.pending = None;
-        if collected != Ok(Some(expected)) {
-            self.fail_background(
-                runtime,
-                operation,
-                collected.err().unwrap_or(RequestError::Protocol),
-            );
-            return;
-        }
         match operation {
             Operation::Write { first, count } => {
                 runtime.block_cache.complete_background_write(first, count);
@@ -364,7 +394,10 @@ impl Reads {
         self.failed = true;
         let (flush, block, blocks) = match operation {
             Operation::Write { first, count } => (false, first, count),
-            Operation::Barrier | Operation::Periodic(_) => (true, 0, 0),
+            Operation::Periodic(_) => self.background.staged.as_ref()
+                .and_then(|s| s.runs.front())
+                .map_or((true, 0, 0), |run| (false, run.first, run.count)),
+            Operation::Barrier => (true, 0, 0),
         };
         runtime.block_cache.fail_background_write(WritebackFailure {
             error,

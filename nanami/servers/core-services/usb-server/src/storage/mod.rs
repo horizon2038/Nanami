@@ -1,7 +1,7 @@
 mod discovery;
-mod flush;
 mod probe;
 mod scsi;
+mod writeback;
 
 use crate::{
     input::Input,
@@ -23,7 +23,7 @@ struct Session {
     local: Word,
     peer: Word,
     bytes: Word,
-    flush: flush::Channel,
+    writeback: writeback::Channel,
 }
 
 impl Session {
@@ -74,7 +74,7 @@ impl Session {
             local,
             peer,
             bytes,
-            flush: flush::Channel::default(),
+            writeback: writeback::Channel::default(),
         })
     }
 }
@@ -133,13 +133,18 @@ impl Storage {
                     BLOCK_DEVICE_BLOCK_SIZE,
                     (root.partition.sector_count / 2) as Word,
                 )),
-                BLOCK_DEVICE_CONTROL_OPEN_ASYNC_FLUSH if root.write_cache != Some(false) => {
+                BLOCK_DEVICE_CONTROL_OPEN_ASYNC_FLUSH
+                | BLOCK_DEVICE_CONTROL_OPEN_PERIODIC_WRITES => {
                     let session = self
                         .session
                         .as_mut()
                         .filter(|s| s.pid == request.identifier)
                         .ok_or(RequestError::InvalidArgument)?;
-                    session.flush.open(request)
+                    if request.arg0 == BLOCK_DEVICE_CONTROL_OPEN_ASYNC_FLUSH {
+                        session.writeback.open(request)
+                    } else {
+                        session.writeback.open_window(request)
+                    }
                 }
                 BLOCK_DEVICE_CONTROL_ATTACH_SHARED_MEMORY => {
                     if let Some(session) = &self.session {
@@ -166,14 +171,16 @@ impl Storage {
             .filter(|s| s.pid == request.identifier)
             .ok_or(RequestError::InvalidArgument)?;
         let write = match request.code {
-            BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH => return session.flush.submit(request),
-            BLOCK_DEVICE_REQUEST_COLLECT_WRITEBACK => return session.flush.collect(request),
+            BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH => {
+                return session.writeback.submit_flush(request, root)
+            }
+            BLOCK_DEVICE_REQUEST_COLLECT_WRITEBACK => return session.writeback.collect(request),
             BLOCK_DEVICE_REQUEST_FLUSH => {
-                flush::synchronize(root, controller, input)?;
+                writeback::synchronize(root, controller, input)?;
                 return Ok((0, 0));
             }
             BLOCK_DEVICE_REQUEST_READ => false,
-            BLOCK_DEVICE_REQUEST_WRITE => true,
+            BLOCK_DEVICE_REQUEST_WRITE | BLOCK_DEVICE_REQUEST_SUBMIT_WRITE => true,
             _ => return Err(RequestError::InvalidArgument),
         };
         let (lba, bytes) = mass_storage::block_range(
@@ -183,6 +190,12 @@ impl Storage {
             request.arg1,
         )
         .ok_or(RequestError::InvalidArgument)?;
+        if request.code == BLOCK_DEVICE_REQUEST_SUBMIT_WRITE {
+            if bytes > session.bytes || request.arg3 != 0 {
+                return Err(RequestError::InvalidArgument);
+            }
+            return session.writeback.submit_write(lba, bytes, request.arg2);
+        }
         if request
             .arg2
             .checked_add(bytes)
@@ -193,12 +206,27 @@ impl Storage {
         let data = unsafe {
             core::slice::from_raw_parts_mut((session.local + request.arg2) as *mut u8, bytes)
         };
+        root.transfer(controller, input, lba, data, write)?;
+        Ok((bytes, 0))
+    }
+}
+
+impl Root {
+    fn transfer(
+        &self,
+        controller: &mut Controller,
+        input: &mut Input,
+        lba: u64,
+        data: &mut [u8],
+        write: bool,
+    ) -> Result<Word, RequestError> {
+        let bytes = data.len();
         let (cdb, len) = mass_storage::read_write(lba, (bytes / 512) as u32, write)
             .map_err(|_| RequestError::InvalidArgument)?;
-        let transferred = scsi::execute(controller, root.disk, &cdb[..len], data, !write, input)?;
+        let transferred = scsi::execute(controller, self.disk, &cdb[..len], data, !write, input)?;
         if transferred != bytes {
             return Err(RequestError::Protocol);
         }
-        Ok((bytes, 0))
+        Ok(bytes)
     }
 }

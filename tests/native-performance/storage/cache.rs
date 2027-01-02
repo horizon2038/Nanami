@@ -1772,7 +1772,7 @@ fn equal_bytes_never_cancel_inflight_data_or_hide_a_failed_fence() {
     let mut rt = runtime(vec![]);
     initialize_file_block(&mut rt, 42, 8, 1).unwrap();
     let pass = rt.block_cache.submit_periodic(
-        1, &mut rt.scratch, 1, block_cache::BlockKind::Data,
+        1, &mut rt.scratch, 1, block_cache::BlockKind::Data, None,
     ).unwrap().unwrap();
     initialize_file_block(&mut rt, 42, 8, 1).unwrap();
     rt.block_cache.finish_periodic(pass.kind);
@@ -1831,18 +1831,18 @@ fn periodic_writeback_consumes_only_the_current_clean_image() {
     write_block(&mut rt, 5).unwrap();
     flush_blocks(&mut rt).unwrap();
     write_block(&mut rt, 5).unwrap();
-    assert!(rt.block_cache.submit_periodic(1, &mut rt.scratch, 1, BlockKind::Data).unwrap().is_none());
+    assert!(rt.block_cache.submit_periodic(1, &mut rt.scratch, 1, BlockKind::Data, None).unwrap().is_none());
     assert!(!rt.block_cache.is_dirty());
     rt.scratch.fill(0x22);
     write_block(&mut rt, 5).unwrap();
     write_blocks(&mut rt, 7, 1).unwrap();
-    let f = rt.block_cache.submit_periodic(1, &mut rt.scratch, 1, BlockKind::Data).unwrap().unwrap();
+    let f = rt.block_cache.submit_periodic(1, &mut rt.scratch, 1, BlockKind::Data, None).unwrap().unwrap();
     assert!(f.follow);
     assert!(rt.block_cache.preserve_pending_metadata(5, 1));
     rt.scratch.fill(0x11);
     write_block(&mut rt, 5).unwrap();
     rt.block_cache.finish_periodic(f.kind);
-    let m = rt.block_cache.submit_periodic(1, &mut rt.scratch, 1, BlockKind::Metadata).unwrap().unwrap();
+    let m = rt.block_cache.submit_periodic(1, &mut rt.scratch, 1, BlockKind::Metadata, None).unwrap().unwrap();
     rt.block_cache.finish_periodic(m.kind);
     assert_eq!(rt.block_cache.dirty_blocks(), 1);
     FAKE.with_borrow(|fake| assert_eq!(fake.disk[5 * BLOCK_SIZE], 0x22));

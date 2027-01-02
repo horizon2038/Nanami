@@ -10,6 +10,9 @@ use cache_payload::Payload;
 #[path = "compact_blocks.rs"]
 mod compact_blocks;
 use compact_blocks::CompactBlocks;
+#[path = "periodic_writes.rs"]
+mod periodic_writes;
+pub(super) use periodic_writes::StagedWrites;
 use nanami_runtime::{RequestError, Word};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1326,7 +1329,20 @@ impl BlockCache {
         &self, port: Word, scratch: &mut [u8], device_blocks_per_block: usize, kind: BlockKind,
         selected_only: bool,
     ) -> Result<bool, WritebackFailure> {
-        let max_blocks = scratch.len() / self.block_size;
+        self.gather_kind(scratch, scratch.len() / self.block_size, kind, selected_only,
+            |first, count, _| {
+                self.write_run(port, first, count, kind, device_blocks_per_block)?;
+                Ok(0) // Each ordinary WRITE releases the same scratch.
+            })
+    }
+
+    /// Emit each contiguous extent in disk order. The sink returns the byte
+    /// offset for the next run, reusing scratch or appending to a snapshot.
+    fn gather_kind(
+        &self, output: &mut [u8], max_blocks: usize, kind: BlockKind, selected_only: bool,
+        mut emit: impl FnMut(usize, usize, usize) -> Result<usize, WritebackFailure>,
+    ) -> Result<bool, WritebackFailure> {
+        let mut offset = 0;
         let mut first = 0;
         let mut count = 0;
         let mut wrote = false;
@@ -1352,13 +1368,14 @@ impl BlockCache {
             };
             wrote = true;
             if count != 0 && (block != first + count || count == max_blocks) {
-                self.write_run(port, first, count, kind, device_blocks_per_block)?;
+                offset = emit(first, count, offset)?;
                 count = 0;
             }
             if count == 0 {
                 first = block;
             }
-            scratch[count * self.block_size..(count + 1) * self.block_size].copy_from_slice(contents);
+            let start = offset + count * self.block_size;
+            output[start..start + self.block_size].copy_from_slice(contents);
             count += 1;
         }
         if selected_only && saved.peek().is_some() {
@@ -1367,9 +1384,21 @@ impl BlockCache {
             });
         }
         if count != 0 {
-            self.write_run(port, first, count, kind, device_blocks_per_block)?;
+            emit(first, count, offset)?;
         }
         Ok(wrote)
+    }
+
+    fn select_pass(
+        first: BlockKind, mut write: impl FnMut(BlockKind) -> Result<bool, WritebackFailure>,
+    ) -> Result<Option<BlockKind>, WritebackFailure> {
+        if write(first)? {
+            Ok(Some(first))
+        } else if first == BlockKind::Data && write(BlockKind::Metadata)? {
+            Ok(Some(BlockKind::Metadata))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Return the pending fence, if any. Dirty rows stay resident. Any store
@@ -1377,6 +1406,7 @@ impl BlockCache {
     /// old fence cannot retire a newer generation of the same block.
     pub(super) fn submit_periodic(
         &mut self, port: Word, scratch: &mut [u8], ratio: usize, first: BlockKind,
+        staging: Option<&mut StagedWrites>,
     ) -> Result<Option<PeriodicFence>, RequestError> {
         self.check_writable()?;
         if first == BlockKind::Data {
@@ -1388,15 +1418,24 @@ impl BlockCache {
         // Only a continuation starts at metadata. Never publish newer
         // allocation metadata before the data it depends on is durable.
         let continuation = first == BlockKind::Metadata;
-        let selected = self.with_writeback_scratch(scratch, |cache, buf| {
-            if cache.write_kind(port, buf, ratio, first, continuation)? {
-                return Ok(Some(first));
-            }
-            if !continuation && cache.write_kind(port, buf, ratio, BlockKind::Metadata, false)? {
-                return Ok(Some(BlockKind::Metadata));
-            }
-            Ok(None)
-        })?;
+        let selected = if let Some((window, runs)) =
+            staging.and_then(|w| w.prepare(self.dirty_count, self.block_size))
+        {
+            let maximum = scratch.len() / self.block_size;
+            Self::select_pass(first, |kind| {
+                self.gather_kind(window, maximum, kind, continuation, |first, count, offset| {
+                    runs.push_back(periodic_writes::Run { first, count, offset });
+                    Ok(offset + count * self.block_size)
+                })
+            }).map_err(|failure| {
+                self.error = Some(failure);
+                failure.error
+            })?
+        } else {
+            self.with_writeback_scratch(scratch, |cache, buf| {
+                Self::select_pass(first, |kind| cache.write_kind(port, buf, ratio, kind, continuation))
+            })?
+        };
         let Some(kind) = selected else { return Ok(None); };
         let mut follow = false;
         for entry in &mut self.entries {

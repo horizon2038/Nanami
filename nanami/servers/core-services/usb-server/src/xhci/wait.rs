@@ -120,6 +120,13 @@ impl Controller {
         if profile {
             self.wait_profile.transfers += 1;
         }
+        // Keep polling short BOT headers and status as usual. For a disk
+        // payload, give up the CPU sooner once an IRQ has actually arrived
+        // and the maintenance watchdog is running.
+        let irq_payload = self.maintenance_started
+            && self.interrupts_enabled
+            && self.unproven_irq == 0
+            && target.is_some_and(|t| t.bytes >= 4096);
         let mut poll = None;
         let mut wait = CompletionWait::new(
             self.clock,
@@ -170,11 +177,12 @@ impl Controller {
                 // Check coherent event memory before the first MMIO read.
                 // Amortize subsequent MFINDEX reads over a bounded number
                 // of Cycle checks. Still stop on frame expiry or a stuck HC.
-                let mf = unsafe { read(self.runtime, MFINDEX) };
-                if poll
-                    .get_or_insert_with(|| CompletionPoll::new(mf))
-                    .keep_polling(mf)
-                {
+                let active = !slow && {
+                    let mf = unsafe { read(self.runtime, MFINDEX) };
+                    poll.get_or_insert_with(|| CompletionPoll::new(mf, irq_payload))
+                        .keep_polling(mf)
+                };
+                if active {
                     for _ in 0..16 {
                         core::hint::spin_loop();
                         if self.events.ready() {

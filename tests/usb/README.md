@@ -163,6 +163,10 @@ polling remain available. It rearms the IRQ before sleeping and at the end
 of each BOT command, including fast and failed completions. A controller
 that has delivered its IRQ can use a local HPET view and registered
 maintenance without per-transfer clock, alarm or cancellation RPCs.
+Once both IRQ delivery and maintenance are available, payloads of 4 KiB
+or more use at most 16 active polling batches before switching to the
+IRQ wait. Other transfers retain the 256-batch limit. Both stop within
+one USB frame when MFINDEX advances normally.
 Initial enumeration retains its 1-ms polling alarms. Scheduling policy,
 process affinities, quantum accounting and A9N are unchanged.
 

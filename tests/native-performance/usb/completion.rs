@@ -41,6 +41,7 @@ const PHYSICAL: u64 = 0x2000;
 const IRQ: Word = 32;
 #[derive(Default)]
 struct State {
+    microframe_reads: std::cell::Cell<usize>,
     iman: u32,
     erdp: u64,
     writes: Vec<(usize, u64)>,
@@ -68,7 +69,10 @@ mod registers {
         STATE.with_borrow(|s| match (base, offset) {
             (0x100, 0) => s.iman,
             (0x100, 0x18) => s.erdp as u32,
-            (0x200, 0) => 16, // Stopped MFINDEX also bounds active polling.
+            (0x200, 0) => {
+                s.microframe_reads.set(s.microframe_reads.get() + 1);
+                16 // Stopped MFINDEX also bounds active polling.
+            }
             _ => 0,
         })
     }
@@ -317,6 +321,42 @@ fn slow_bot_payload_rearms_before_sleep_after_a_polled_header() {
 }
 
 #[test]
+fn bulk_payload_shortens_polling_only_after_interrupt_delivery() {
+    let polls = |bytes, maintenance, interrupts, unproven| {
+        let (_page, mut c, mut input) = fixture();
+        c.maintenance_started = maintenance;
+        c.interrupts_enabled = interrupts;
+        c.unproven_irq = unproven;
+        STATE.with_borrow_mut(|s| {
+            s.polling = !interrupts;
+            s.actions.push_back((1, Some(completion())));
+        });
+        let target = wait_trace::Target {
+            phase: "data",
+            slot: 1,
+            dci: 2,
+            td: 123,
+            bytes,
+            context: 0,
+        };
+        let result = c.wait_bulk_completion(1000, &mut input, target, |_, _, event| {
+            Ok(Some(event.parameter))
+        });
+        assert_eq!(result, Ok(123));
+        STATE.with_borrow(|s| {
+            assert_eq!(s.waits, 1);
+            s.microframe_reads.get()
+        })
+    };
+    assert_eq!(polls(4096, true, true, 0), 16);
+    assert_eq!(polls(1024 * 1024, true, true, 0), 16);
+    assert_eq!(polls(31, true, true, 0), 256);
+    assert_eq!(polls(4096, false, true, 0), 256);
+    assert_eq!(polls(4096, true, true, 1 << 16), 256);
+    assert_eq!(polls(4096, true, false, 0), 256);
+}
+
+#[test]
 fn long_drain_returns_ring_space_before_wrap_without_unmasking() {
     let (mut page, mut c, _) = fixture();
     page.fill(completion());
@@ -488,6 +528,7 @@ fn unrelated_wakeups_do_not_extend_timeout() {
     assert!(!c.running);
     STATE.with_borrow(|s| {
         assert_eq!(s.waits, 3);
+        assert_eq!(s.microframe_reads.get(), 256, "repolled after sleeping");
         assert_eq!(s.alarms, [Some(1000), None]);
     });
 }

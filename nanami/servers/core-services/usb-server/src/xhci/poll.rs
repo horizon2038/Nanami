@@ -6,10 +6,10 @@ pub(super) struct CompletionPoll {
 }
 
 impl CompletionPoll {
-    pub fn new(mfindex: u32) -> Self {
+    pub fn new(mfindex: u32, irq_payload: bool) -> Self {
         Self {
             start: mfindex,
-            batches: 256,
+            batches: if irq_payload { 16 } else { 256 },
         }
     }
 

@@ -2,7 +2,7 @@ use super::poll::CompletionPoll;
 
 #[test]
 fn fast_poll_covers_one_usb_frame_then_stays_expired() {
-    let mut poll = CompletionPoll::new(1234);
+    let mut poll = CompletionPoll::new(1234, false);
     for microframe in 1234..1242 {
         assert!(poll.keep_polling(microframe));
     }
@@ -13,7 +13,7 @@ fn fast_poll_covers_one_usb_frame_then_stays_expired() {
 
 #[test]
 fn fast_poll_handles_microframe_counter_wrap() {
-    let mut poll = CompletionPoll::new(0x3ffc);
+    let mut poll = CompletionPoll::new(0x3ffc, false);
     assert!(poll.keep_polling(0x3fff));
     assert!(poll.keep_polling(0));
     assert!(poll.keep_polling(3));
@@ -22,7 +22,7 @@ fn fast_poll_handles_microframe_counter_wrap() {
 
 #[test]
 fn stopped_controller_cannot_spin_forever() {
-    let mut poll = CompletionPoll::new(0);
+    let mut poll = CompletionPoll::new(0, false);
     for _ in 1..256 {
         assert!(poll.keep_polling(0));
     }

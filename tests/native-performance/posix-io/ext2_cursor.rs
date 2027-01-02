@@ -272,3 +272,44 @@ fn long_cursor_streams_use_large_hints_without_advancing_past_demand() {
         assert_eq!(r.last_read_window, chunk);
     }
 }
+
+#[test]
+fn lent_cursor_tracks_one_position_and_revocation_rejects_stale_tokens() {
+    let (mut r, control, direct, existing) = fixture();
+    let lend = ServiceRequest { identifier: 10, arg0: 0, arg1: 16, arg2: 4, ..ServiceRequest::default() };
+    let reclaim = |token| ServiceRequest { identifier: 10, arg0: 0, arg1: token, ..ServiceRequest::default() };
+    assert_eq!(read_grants::lend(lend, &mut r).0, OS_RESPONSE_ILLEGAL_OPERATION);
+    assert_eq!(read_grants::reclaim(reclaim(existing), &mut r).0, OS_RESPONSE_INVALID_DESCRIPTOR);
+    r.handles[0].read_grant = read_grants::Grant::EMPTY;
+    r.handles[0].cursor = None;
+    for bad in [
+        ServiceRequest { identifier: 12, ..lend },
+        ServiceRequest { arg1: 10, ..lend },
+        ServiceRequest { arg1: 0, ..lend },
+        ServiceRequest { arg2: Word::MAX, ..lend },
+    ] {
+        assert_ne!(read_grants::lend(bad, &mut r).0, OS_RESPONSE_OK);
+        assert_eq!(r.handles[0].cursor, None);
+    }
+    let (status, token, _) = read_grants::lend(lend, &mut r);
+    assert_eq!(status, OS_RESPONSE_OK);
+    assert_ne!(token, 0);
+    assert_eq!(read_grants::lend(lend, &mut r).0, OS_RESPONSE_ILLEGAL_OPERATION);
+    assert_eq!(file_cursor::read_granted(peer(token, 2, 0), &mut r).0, OS_RESPONSE_INVALID_DESCRIPTOR);
+    assert_eq!(file_cursor::read_owned(owner(3, 1), &mut r), (OS_RESPONSE_OK, 3, 7));
+    assert_eq!(&control[1..4], &[4, 5, 6]);
+    r.session.as_mut().unwrap().pid = 16;
+    assert_eq!(file_cursor::read_granted(peer(token, 2, 5), &mut r), (OS_RESPONSE_OK, 2, 9));
+    assert_eq!(&control[5..7], &[7, 8]);
+    assert!(direct.iter().all(|&b| b == 0xa5));
+    assert!(read_grants::resolve(&r, 10, token).is_none());
+    assert_eq!(read_grants::reclaim(ServiceRequest { identifier: 16, ..reclaim(token) }, &mut r).0, OS_RESPONSE_INVALID_DESCRIPTOR);
+    assert_eq!(read_grants::reclaim(reclaim(token), &mut r), (OS_RESPONSE_OK, 9, 0));
+    assert_eq!(r.handles[0].cursor, None);
+    assert_eq!(file_cursor::read_granted(peer(token, 2, 0), &mut r).0, OS_RESPONSE_INVALID_DESCRIPTOR);
+    let (status, next, _) = read_grants::lend(lend, &mut r);
+    assert_eq!(status, OS_RESPONSE_OK);
+    assert_ne!(token, next);
+    assert_eq!(read_grants::reclaim(reclaim(token), &mut r).0, OS_RESPONSE_INVALID_DESCRIPTOR);
+    assert!(read_grants::resolve(&r, 16, next).is_some());
+}

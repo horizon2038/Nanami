@@ -560,6 +560,8 @@ fn handle_request(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, 
         nanami_client::vfs::VFS_REQUEST_READ_CURSOR
         | nanami_client::vfs::VFS_REQUEST_READ_STREAM => file_cursor::read_owned(request, runtime),
         nanami_client::vfs::VFS_REQUEST_READ_CURSOR_GRANTED => file_cursor::read_granted(request, runtime),
+        nanami_client::vfs::VFS_REQUEST_LEND_READ_CURSOR => read_grants::lend(request, runtime),
+        nanami_client::vfs::VFS_REQUEST_RECLAIM_READ_CURSOR => read_grants::reclaim(request, runtime),
         nanami_client::vfs::VFS_REQUEST_SEEK_CURSOR => file_cursor::seek_owned(request, runtime),
         nanami_client::vfs::VFS_REQUEST_SEEK_CURSOR_GRANTED => file_cursor::seek_granted(request, runtime),
         nanami_client::vfs::VFS_REQUEST_FSTAT_GRANTED => handle_fstat_granted(request, runtime),

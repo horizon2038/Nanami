@@ -613,3 +613,27 @@ pub fn vfs_close(service_port: CapabilityDescriptor, handle: Word) -> Result<(),
     }
     Ok(())
 }
+
+/// The owner must retain the handle until reclaim. The peer can only
+/// read and seek through the grant, using its own attached VFS buffer.
+pub fn vfs_lend_read_cursor(
+    port: CapabilityDescriptor, handle: Word, peer: Word, offset: Word,
+) -> Result<Word, RequestError> {
+    if peer == 0 || offset > isize::MAX as Word { return Err(RequestError::InvalidArgument); }
+    let (status, token, reserved) =
+        call_port(port, super::VFS_REQUEST_LEND_READ_CURSOR, handle, peer, offset, 0, 4)?;
+    if status != OS_RESPONSE_OK { return Err(RequestError::Status(status)); }
+    if token == 0 || reserved != 0 { return Err(RequestError::Protocol); }
+    Ok(token)
+}
+
+pub fn vfs_reclaim_read_cursor(
+    port: CapabilityDescriptor, handle: Word, token: Word,
+) -> Result<Word, RequestError> {
+    if token == 0 { return Err(RequestError::InvalidArgument); }
+    let (status, offset, reserved) =
+        call_port(port, super::VFS_REQUEST_RECLAIM_READ_CURSOR, handle, token, 0, 0, 3)?;
+    if status != OS_RESPONSE_OK { return Err(RequestError::Status(status)); }
+    if offset > isize::MAX as Word || reserved != 0 { return Err(RequestError::Protocol); }
+    Ok(offset)
+}

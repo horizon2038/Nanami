@@ -29,6 +29,11 @@ pub const VFS_REQUEST_APPEND_DELEGATED: Word = 0x913e;
 /// are owned handle, explicit offset, length and READ_CURSOR destination.
 /// May train read-ahead but never advances a VFS cursor. Pread uses READ.
 pub const VFS_REQUEST_READ_STREAM: Word = 0x913f;
+/// Lend one owned file's read cursor to a peer's own VFS window.
+/// (handle, peer PID, initial offset) -> token. Reclaim (handle, token)
+/// revokes that token and returns the last position to the owner.
+pub const VFS_REQUEST_LEND_READ_CURSOR: Word = 0x9140;
+pub const VFS_REQUEST_RECLAIM_READ_CURSOR: Word = 0x9141;
 pub const VFS_REQUEST_FSYNC: Word = 0x9111;
 pub const VFS_REQUEST_SYNC: Word = 0x9112;
 pub const VFS_REQUEST_FTRUNCATE: Word = 0x9113;

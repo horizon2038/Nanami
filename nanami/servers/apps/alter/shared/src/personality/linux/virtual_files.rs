@@ -65,7 +65,7 @@ pub(crate) fn virtual_entries(
             (name_offset + entry.name.len() + 1) as Word,
             8,
         ) as usize;
-        if out + reclen > count as usize || out + reclen > runtime.posix_shm_size as usize {
+        if out + reclen > count as usize || out + reclen > runtime.posix_scratch_size as usize {
             if out == 0 {
                 return Err(EINVAL);
             }
@@ -83,7 +83,7 @@ pub(crate) fn virtual_entries(
         // The common writer initializes NUL/padding only; its header/name
         // writes cover every other byte of the already capacity-checked record.
         write_entry(
-            runtime.posix_shm + out as Word, entry.resource, entry.next, dtype, entry.name,
+            runtime.posix_scratch + out as Word, entry.resource, entry.next, dtype, entry.name,
         );
         out += reclen;
         index = entry.next;
@@ -120,8 +120,8 @@ pub(super) fn sys_virtual_read(
         return Ok(0);
     }
     if node == VirtualNode::DevZero {
-        let bytes = len.min(runtime.posix_shm_size);
-        unsafe { ::core::ptr::write_bytes(runtime.posix_shm as *mut u8, 0, bytes as usize) };
+        let bytes = len.min(runtime.posix_scratch_size);
+        unsafe { ::core::ptr::write_bytes(runtime.posix_scratch as *mut u8, 0, bytes as usize) };
         write_target_memory(runtime, pid, user_buffer, bytes)?;
         return Ok(bytes);
     }
@@ -204,12 +204,12 @@ fn read_contents(
             result?
         } else {
             let mut buffer = [0u8; 4096];
-            let limit = len.min(buffer.len()).min(runtime.posix_shm_size);
+            let limit = len.min(buffer.len()).min(runtime.posix_scratch_size);
             let amount = super::procfs::read(
                 runtime, pid, resource, offset, &mut buffer[..limit],
             )?;
             unsafe {
-                core::ptr::copy_nonoverlapping(buffer.as_ptr(), runtime.posix_shm as *mut u8, amount);
+                core::ptr::copy_nonoverlapping(buffer.as_ptr(), runtime.posix_scratch as *mut u8, amount);
             }
             amount
         };
@@ -258,18 +258,18 @@ fn read_contents(
     }
     let amount = (bytes.len() - offset)
         .min(len as usize)
-        .min(runtime.posix_shm_size as usize);
+        .min(runtime.posix_scratch_size as usize);
     unsafe {
         ::core::ptr::copy_nonoverlapping(
             bytes[offset..offset + amount].as_ptr(),
-            runtime.posix_shm as *mut u8,
+            runtime.posix_scratch as *mut u8,
             amount,
         );
     }
     if node == VirtualNode::ProcMounts && offset <= 15 && offset + amount > 15
         && runtime.managed_process(pid).is_some_and(|process| process.rootfs.readonly)
     {
-        unsafe { *((runtime.posix_shm + 15 - offset) as *mut u8) = b'o'; }
+        unsafe { *((runtime.posix_scratch + 15 - offset) as *mut u8) = b'o'; }
     }
     write_target_memory(runtime, pid, user_buffer, amount as Word)?;
     Ok(amount as Word)
@@ -331,7 +331,7 @@ pub(super) fn open_virtual_path(
         .map(|process| process.graphics_enabled)
         .ok_or(ESRCH)?;
     let path =
-        unsafe { ::core::slice::from_raw_parts(runtime.posix_shm as *const u8, len as usize) };
+        unsafe { ::core::slice::from_raw_parts(runtime.posix_scratch as *const u8, len as usize) };
     if super::pty::number(path).is_some() {
         let id = super::pty::path_id(runtime, pid, path)?;
         return super::pty::open_slave(runtime, pid, id, linux_flags).map(Some);
@@ -342,7 +342,7 @@ pub(super) fn open_virtual_path(
     let Some(node) = virtual_fs::lookup(path, graphics_enabled)
         .or_else(|| super::alsa::node(runtime, pid, path))
         .or_else(|| super::graphics_session::render_node(runtime, pid, path)) else {
-        return if is_linux_virtual_path(runtime.posix_shm, len) {
+        return if is_linux_virtual_path(runtime.posix_scratch, len) {
             Err(ENOENT)
         } else {
             Ok(None)
@@ -407,12 +407,12 @@ fn open_virtual_resource(
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     root.as_ptr(),
-                    runtime.posix_shm as *mut u8,
+                    runtime.posix_scratch as *mut u8,
                     root.len(),
                 );
             }
             let backing = super::posix::posix_open(
-                runtime.posix_port,
+                &runtime.posix,
                 0,
                 root.len() as Word,
                 super::posix::POSIX_O_DIRECTORY,
@@ -499,7 +499,7 @@ fn open_virtual_resource(
         Some(fd) => Ok(fd),
         None => {
             if file.has_posix_backend() {
-                let _ = super::posix::posix_close(runtime.posix_port, file.posix_fd);
+                let _ = super::posix::posix_close(&runtime.posix, file.posix_fd);
             }
             Err(EMFILE)
         }

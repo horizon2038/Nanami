@@ -75,12 +75,9 @@ mod vfs {
 }
 struct Channel;
 impl Channel {
-    fn port(&mut self, _: usize) -> Option<usize> {
-        Some(1)
-    }
+    fn vfs_endpoint(&self) -> (usize, usize) { (1, 2) }
     fn watch_path(
-        &mut self,
-        _: usize,
+        &self,
         _: &[u8],
         cookie: usize,
         _: u32,
@@ -105,12 +102,11 @@ impl UnixSockets {
 struct Runtime {
     managed: Vec<Process>,
     poll_objects: poll_objects::Objects,
-    posix_port: Word,
-    rooted_channel: Channel,
+    posix: Channel,
     vfs_watch_queue: Word,
     readiness_changes: Word,
     unix_sockets: UnixSockets,
-    posix_shm: Word,
+    posix_scratch: Word,
     scratch: Box<[u8]>,
     queue: Box<[usize]>,
 }
@@ -148,12 +144,11 @@ impl Runtime {
                 },
             ],
             poll_objects: poll_objects::Objects::new(),
-            posix_port: 1,
-            rooted_channel: Channel,
+            posix: Channel,
             vfs_watch_queue: 0,
             readiness_changes: 0,
             unix_sockets: UnixSockets,
-            posix_shm: scratch.as_mut_ptr() as usize,
+            posix_scratch: scratch.as_mut_ptr() as usize,
             scratch,
             queue,
         }
@@ -191,7 +186,7 @@ fn read_target_memory(runtime: &mut Runtime, _: Word, input: Word, bytes: Word) 
         return Err(EFAULT);
     }
     unsafe {
-        core::ptr::copy_nonoverlapping(input as *const u8, runtime.posix_shm as *mut u8, bytes);
+        core::ptr::copy_nonoverlapping(input as *const u8, runtime.posix_scratch as *mut u8, bytes);
     }
     Ok(())
 }
@@ -270,7 +265,7 @@ fn read_c_string(runtime: &Runtime, _: Word, pointer: Word) -> Result<Word, i32>
         .checked_sub(text.len())
         .ok_or(EFAULT)?;
     unsafe {
-        std::ptr::copy_nonoverlapping(text.as_ptr(), runtime.posix_shm as *mut u8, text.len());
+        std::ptr::copy_nonoverlapping(text.as_ptr(), runtime.posix_scratch as *mut u8, text.len());
     }
     Ok(text.len())
 }

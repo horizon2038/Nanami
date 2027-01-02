@@ -182,7 +182,7 @@ fn bursts_of_short_sleeps_use_bounded_storage_and_only_one_fresh_query() {
     r.resume_guest(1, 1).unwrap();
     at(900);
     let mut ts = [0usize; 2];
-    r.posix_shm = ts.as_mut_ptr() as Word;
+    r.posix_scratch = ts.as_mut_ptr() as Word;
     assert_eq!(sys_clock_gettime(&mut r, 1, 3, 1), Ok(0));
     assert_eq!(ts, [0, 670]);
     assert_eq!(reads(), 3);

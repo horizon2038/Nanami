@@ -6,12 +6,12 @@ use super::{
 };
 
 pub(super) fn copy_current_path_to_client_shm(runtime: &mut Runtime, len: Word) -> Result<(), i32> {
-    if len == 0 || len > runtime.client_shm_size || len > runtime.posix_shm_size {
+    if len == 0 || len > runtime.client_shm_size || len > runtime.posix_scratch_size {
         return Err(ENAMETOOLONG);
     }
     unsafe {
         ::core::ptr::copy_nonoverlapping(
-            runtime.posix_shm as *const u8,
+            runtime.posix_scratch as *const u8,
             runtime.client_shm as *mut u8,
             len as usize,
         );
@@ -161,7 +161,7 @@ pub(super) fn read_current_elf_metadata_at(
     if nanami_runtime::request_process_memory_read(
         pid,
         image_base,
-        runtime.posix_shm,
+        runtime.posix_scratch,
         LINUX_ELF_HEADER_BYTES,
     )
     .is_err()
@@ -232,7 +232,7 @@ pub(super) fn install_freebsd_exec_tls(
         return Err(EINVAL);
     }
     let total = align_up_word(elf.tls_memory_size + 16, 16);
-    if total == 0 || total > runtime.posix_shm_size {
+    if total == 0 || total > runtime.posix_scratch_size {
         return Err(ENOMEM);
     }
     let (tls_base, mapped) =
@@ -241,13 +241,13 @@ pub(super) fn install_freebsd_exec_tls(
         return Err(ENOMEM);
     }
     unsafe {
-        ::core::ptr::write_bytes(runtime.posix_shm as *mut u8, 0, total as usize);
+        ::core::ptr::write_bytes(runtime.posix_scratch as *mut u8, 0, total as usize);
     }
     if elf.tls_file_size != 0 {
         nanami_runtime::request_process_memory_read(
             pid,
             elf.tls_vaddr,
-            runtime.posix_shm,
+            runtime.posix_scratch,
             elf.tls_file_size,
         )
         .map_err(map_request_error)?;
@@ -255,11 +255,11 @@ pub(super) fn install_freebsd_exec_tls(
     let fs_base = tls_base + elf.tls_memory_size;
     unsafe {
         ::core::ptr::write_unaligned(
-            (runtime.posix_shm + elf.tls_memory_size) as *mut Word,
+            (runtime.posix_scratch + elf.tls_memory_size) as *mut Word,
             fs_base,
         );
     }
-    nanami_runtime::request_process_memory_write(pid, tls_base, runtime.posix_shm, total)
+    nanami_runtime::request_process_memory_write(pid, tls_base, runtime.posix_scratch, total)
         .map_err(map_request_error)?;
     nanami_runtime::println!(
         "[alter/freebsd] exec tls pid={} base={:#x} fs={:#x} file={:#x} mem={:#x}",

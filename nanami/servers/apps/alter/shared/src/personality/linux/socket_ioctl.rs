@@ -60,7 +60,7 @@ pub(super) fn sys_socket_ioctl(
     let mut data = [0u8; IFREQ_BYTES];
     unsafe {
         core::ptr::copy_nonoverlapping(
-            runtime.posix_shm as *const u8,
+            runtime.posix_scratch as *const u8,
             data.as_mut_ptr(),
             data.len(),
         );
@@ -159,7 +159,7 @@ fn write_address(data: &mut [u8; IFREQ_BYTES], address: [u8; 4]) {
 
 fn copy_result(runtime: &Runtime, pid: Word, address: Word, data: &[u8]) -> Result<(), i32> {
     unsafe {
-        core::ptr::copy_nonoverlapping(data.as_ptr(), runtime.posix_shm as *mut u8, data.len());
+        core::ptr::copy_nonoverlapping(data.as_ptr(), runtime.posix_scratch as *mut u8, data.len());
     }
     write_target_memory(runtime, pid, address, data.len())
 }
@@ -169,7 +169,7 @@ fn interface_list(runtime: &mut Runtime, pid: Word, argument: Word) -> Result<Wo
     let mut conf = [0u8; IFCONF_BYTES];
     unsafe {
         core::ptr::copy_nonoverlapping(
-            runtime.posix_shm as *const u8,
+            runtime.posix_scratch as *const u8,
             conf.as_mut_ptr(),
             conf.len(),
         );

@@ -26,15 +26,19 @@ mod file_table;
 pub use file_table::FileTable;
 #[path = "state/events.rs"]
 mod events;
-#[path = "state/identity_cache.rs"]
-mod identity_cache;
 #[path = "state/io.rs"]
 mod io;
 #[path = "state/file_reader.rs"]
 mod file_reader;
 #[path = "state/read_grant.rs"]
 mod read_grant;
-pub use identity_cache::{IdentityCache, IdentityField};
+#[derive(Clone, Copy)]
+pub enum IdentityField {
+    RealUser,
+    EffectiveUser,
+    RealGroup,
+    EffectiveGroup,
+}
 #[path = "state/job_control.rs"]
 pub mod job_control;
 pub use job_control::{JobControlError, ProcessJobControl, TerminalControl};
@@ -639,15 +643,13 @@ pub struct Runtime {
     pub clients: [clients::ClientMemory; ALTER_CONTROL_CLIENT_MAX],
     pub internal_shm: Word,
     pub internal_shm_size: Word,
-    pub posix_port: Word,
+    pub posix: crate::posix::Posix,
     pub file_reader: super::file_reader::Reader,
     /// 2: cursor grants, 1: positioned grants, 0: legacy rooted open.
     pub rooted_grants: u8,
-    pub rooted_channel: super::rooted_channel::Channel,
     pub vfs_watch_queue: Word,
-    pub identity_cache: IdentityCache,
-    pub posix_shm: Word,
-    pub posix_shm_size: Word,
+    pub posix_scratch: Word,
+    pub posix_scratch_size: Word,
     pub posix_direct_shm: Word,
     pub posix_direct_shm_size: Word,
     pub terminal_port: Word,
@@ -754,15 +756,14 @@ impl Runtime {
     }
 
     pub fn new(
-        posix_port: Word,
-        posix_shm: Word,
-        posix_shm_size: Word,
+        posix: crate::posix::Posix,
         posix_direct_shm: Word,
         posix_direct_shm_size: Word,
         terminal_port: Word,
         terminal_shm: Word,
         terminal_shm_size: Word,
     ) -> Self {
+        let (posix_scratch, posix_scratch_size) = posix.scratch();
         Self {
             #[cfg(target_os = "none")]
             queued_file_io: crate::personality::linux::queued_io::Controller::new(),
@@ -782,17 +783,15 @@ impl Runtime {
             clients: [clients::ClientMemory::EMPTY; ALTER_CONTROL_CLIENT_MAX],
             internal_shm: 0,
             internal_shm_size: 0,
-            posix_port,
+            posix,
             file_reader: super::file_reader::Reader::EMPTY,
             rooted_grants: match option_env!("NANAMI_READ_CURSOR") {
                 Some(value) if matches!(value.as_bytes(), [b'0']) => 1,
                 _ => 2,
             },
-            rooted_channel: super::rooted_channel::Channel::new(),
             vfs_watch_queue: 0,
-            identity_cache: IdentityCache::new(),
-            posix_shm,
-            posix_shm_size,
+            posix_scratch,
+            posix_scratch_size,
             posix_direct_shm,
             posix_direct_shm_size,
             terminal_port,

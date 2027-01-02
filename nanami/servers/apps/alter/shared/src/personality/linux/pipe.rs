@@ -18,7 +18,7 @@ pub(super) fn sys_pipe_read(
     if max == 0 {
         return Ok(0);
     }
-    let shm = runtime.posix_shm;
+    let shm = runtime.posix_scratch;
     let pipe = runtime.pipe(pipe_id).ok_or(EBADF)?;
     if pipe.len == 0 {
         return if pipe.writers == 0 {
@@ -80,7 +80,7 @@ pub(super) fn sys_pipe_write(
         read_target_memory(runtime, pid, user_buffer, accepted)?;
         false
     };
-    let shm = runtime.posix_shm;
+    let shm = runtime.posix_scratch;
     let pipe = runtime.pipe_mut(pipe_id).ok_or(EBADF)?;
     if pipe.readers == 0 {
         return Err(EPIPE);

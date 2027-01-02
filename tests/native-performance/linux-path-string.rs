@@ -7,7 +7,7 @@ pub mod nul_scan;
 mod common {pub use crate::nul_scan;}
 #[cfg(feature="wait-shape")]
 mod wait_shape {pub fn path(_: &mut super::Runtime,_:usize,_:usize) {}}
-struct Runtime {posix_shm:Word,posix_shm_size:Word}
+struct Runtime {posix_scratch:Word,posix_scratch_size:Word}
 #[derive(Clone)]
 struct Memory {data:Vec<u8>,fail:Option<usize>,calls:Vec<(Word,Word,Word)>}
 impl Memory {
@@ -77,7 +77,7 @@ fn actual_path_reader_keeps_copy_boundaries_fault_prefix_and_errno() {
                 for fail in [None,Some(0),Some(1),Some(2)] {
                     let mut data=vec![0x81;4*4096];if let Some(zero)=zero {data[offset+zero]=0;}
                     let memory=Memory {data,fail,calls:vec![]};let mut old=memory.clone();let mut expected=vec![0xa5;capacity];
-                    let mut scratch=vec![0xa5;capacity+32];let mut runtime=Runtime {posix_shm:scratch[16..].as_mut_ptr() as Word,posix_shm_size:capacity};
+                    let mut scratch=vec![0xa5;capacity+32];let mut runtime=Runtime {posix_scratch:scratch[16..].as_mut_ptr() as Word,posix_scratch_size:capacity};
                     MEMORY.with(|m|*m.borrow_mut()=memory);
                     let a=original(&mut old,0x10000+offset,&mut expected);
                     let b=production::read_c_string(&mut runtime,7,0x10000+offset);
@@ -89,14 +89,14 @@ fn actual_path_reader_keeps_copy_boundaries_fault_prefix_and_errno() {
             }
         }
     }
-    let mut scratch=[0xa5;32];let mut runtime=Runtime {posix_shm:scratch.as_mut_ptr() as Word,posix_shm_size:scratch.len()};
+    let mut scratch=[0xa5;32];let mut runtime=Runtime {posix_scratch:scratch.as_mut_ptr() as Word,posix_scratch_size:scratch.len()};
     assert_eq!(production::read_c_string(&mut runtime,7,0),Err(EFAULT));
 }
 
 #[test]
 fn attribute_name_does_not_probe_past_linux_limit() {
     let mut out = [0; 512];
-    let mut runtime = Runtime { posix_shm: out.as_mut_ptr() as Word, posix_shm_size: out.len() };
+    let mut runtime = Runtime { posix_scratch: out.as_mut_ptr() as Word, posix_scratch_size: out.len() };
     for (last, expected) in [(0, Err(ENAMETOOLONG)), (1, Ok(255))] {
         let mut data = vec![b'x'; 4096];
         data[4095] = if last == 1 { 0 } else { b'x' };
@@ -132,7 +132,7 @@ mod guest_views {
 fn warm_path_only_publishes_the_string_and_its_terminator() {
     let mut data = vec![0x81u8; 8192];
     let mut dest = [0xa5u8; 4100];
-    let mut runtime = Runtime { posix_shm: dest[1..].as_mut_ptr() as usize, posix_shm_size: 4096 };
+    let mut runtime = Runtime { posix_scratch: dest[1..].as_mut_ptr() as usize, posix_scratch_size: 4096 };
     for start in (0..8).chain(4087..4096) {
         for size in [0, 1, 2, 7, 8, 9, 63, 125, 127, 128, 129, 4095] {
             dest.fill(0xa5);

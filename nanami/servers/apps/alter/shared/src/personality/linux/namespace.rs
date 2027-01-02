@@ -71,14 +71,14 @@ pub(super) fn create_current(
 pub(super) fn open_current(
     runtime: &mut Runtime, pid: Word, len: Word, options: PathCreate, op: Word, flags: Word,
 ) -> Result<Word, i32> {
-    let path = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, len) };
+    let path = unsafe { core::slice::from_raw_parts(runtime.posix_scratch as *const u8, len) };
     if path.first() != Some(&b'/') || len >= LINUX_CWD_MAX { return Err(EINVAL); }
     let (result, kind) = request_path_reply(runtime, pid, op, VFS_PATH_DIRECTORY_ROOT,
         path, &options.encode().to_le_bytes(), flags, 0)?;
     if op == VFS_PATH_MKDIR {
         if result != 0 || kind != 0 { return Err(EIO); }
     } else if kind != VFS_FILE_TYPE_REGULAR || result == VFS_PATH_OPEN_NONE {
-        if result != VFS_PATH_OPEN_NONE { let _ = posix::posix_close(runtime.posix_port, result); }
+        if result != VFS_PATH_OPEN_NONE { let _ = posix::posix_close(&runtime.posix, result); }
         return Err(EIO);
     }
     Ok(result)
@@ -91,13 +91,13 @@ pub(super) fn bind_socket(
     runtime: &mut Runtime, pid: Word, input_bytes: Word, mode: Word,
 ) -> Result<(Word, Word), i32> {
     let len = resolve_for_check(runtime, pid, LINUX_AT_FDCWD, input_bytes, false)?.bytes;
-    reject_virtual_fs_mutation(runtime, pid, runtime.posix_shm, len)?;
-    let path = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, len) };
+    reject_virtual_fs_mutation(runtime, pid, runtime.posix_scratch, len)?;
+    let path = unsafe { core::slice::from_raw_parts(runtime.posix_scratch as *const u8, len) };
     let (pin, inode) = request_path_reply(runtime, pid, VFS_PATH_CREATE_SOCKET,
         VFS_PATH_DIRECTORY_ROOT, path, &(mode & 0o777).to_le_bytes(), 0, 0)?;
     if pin == VFS_PATH_OPEN_NONE { return Err(EIO); }
     if inode == 0 || inode > u32::MAX as Word {
-        let _ = posix::posix_close(runtime.posix_port, pin);
+        let _ = posix::posix_close(&runtime.posix, pin);
         return Err(EIO);
     }
     Ok((inode, pin))
@@ -110,7 +110,7 @@ pub(super) fn remove_at(
 ) -> Result<Word, i32> {
     if input_bytes == 0 { return Err(ENOENT); }
     if input_bytes >= LINUX_CWD_MAX { return Err(ENAMETOOLONG); }
-    let input = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, input_bytes) };
+    let input = unsafe { core::slice::from_raw_parts(runtime.posix_scratch as *const u8, input_bytes) };
     let end = input.iter().rposition(|&b| b != b'/').ok_or(EBUSY)? + 1;
     let special = match input[..end].rsplit(|&b| b == b'/').next() {
         Some(b".") => Some(if directory { EINVAL } else { EISDIR }),
@@ -120,7 +120,7 @@ pub(super) fn remove_at(
     let resolved = resolve_for_check(runtime, pid, dirfd, end, false)?;
     if let Some(error) = special { return Err(error); }
     let len = resolved.bytes;
-    reject_virtual_fs_mutation(runtime, pid, runtime.posix_shm, len)?;
+    reject_virtual_fs_mutation(runtime, pid, runtime.posix_scratch, len)?;
     if !directory && end != input_bytes {
         return Err(match resolved.file_type {
             VFS_FILE_TYPE_DIRECTORY => EISDIR,
@@ -129,7 +129,7 @@ pub(super) fn remove_at(
         });
     }
     let op = if directory { VFS_PATH_RMDIR } else { VFS_PATH_UNLINK };
-    let path = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, len) };
+    let path = unsafe { core::slice::from_raw_parts(runtime.posix_scratch as *const u8, len) };
     match request_path_reply(runtime, pid, op, VFS_PATH_DIRECTORY_ROOT, path, &[], 0, 0)? {
         (0, 0) => Ok(0),
         _ => Err(EIO),
@@ -144,12 +144,12 @@ pub(super) fn rename_path(
 ) -> Result<ResolvedPath, i32> {
     let len = read_c_string(runtime, pid, pointer)?;
     if len == 0 { return Err(ENOENT); }
-    let path = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, len) };
+    let path = unsafe { core::slice::from_raw_parts(runtime.posix_scratch as *const u8, len) };
     let end = path.iter().rposition(|&b| b != b'/').ok_or(EBUSY)? + 1;
     let special = matches!(path[..end].rsplit(|&b| b == b'/').next(), Some(b"." | b".."));
     let resolved = resolve_for_check(runtime, pid, dirfd, end, false)?;
     if special { return Err(EBUSY); }
-    reject_virtual_fs_mutation(runtime, pid, runtime.posix_shm, resolved.bytes)?;
+    reject_virtual_fs_mutation(runtime, pid, runtime.posix_scratch, resolved.bytes)?;
     if end != len {
         let kind = source_kind.unwrap_or(resolved.file_type);
         if kind == VFS_FILE_TYPE_UNKNOWN { return Err(ENOENT); }
@@ -174,12 +174,12 @@ pub(super) fn link_path(
     let (end, follow) = match path {
         LinkPath::Source { follow } => (len, follow),
         LinkPath::Destination => {
-            let input = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, len) };
+            let input = unsafe { core::slice::from_raw_parts(runtime.posix_scratch as *const u8, len) };
             (input.iter().rposition(|&b| b != b'/').ok_or(EEXIST)? + 1, false)
         }
     };
     let resolved = resolve_for_check(runtime, pid, dirfd, end, follow)?;
-    reject_virtual_fs_mutation(runtime, pid, runtime.posix_shm, resolved.bytes)?;
+    reject_virtual_fs_mutation(runtime, pid, runtime.posix_scratch, resolved.bytes)?;
     match (path, resolved.file_type) {
         (LinkPath::Source { .. }, VFS_FILE_TYPE_UNKNOWN) => Err(ENOENT),
         (LinkPath::Source { .. }, _) => Ok(resolved.bytes),
@@ -202,8 +202,8 @@ pub(super) fn mutate_pair(
     if new_len > old_offset || old_offset.checked_add(old_len).is_none_or(|end| end > DESCRIPTOR) {
         return Err(ENAMETOOLONG);
     }
-    let old = unsafe { core::slice::from_raw_parts((runtime.posix_shm + old_offset) as *const u8, old_len) };
-    let new = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, new_len) };
+    let old = unsafe { core::slice::from_raw_parts((runtime.posix_scratch + old_offset) as *const u8, old_len) };
+    let new = unsafe { core::slice::from_raw_parts(runtime.posix_scratch as *const u8, new_len) };
     let (op, flags) = match mutation {
         PairMutation::Rename { no_replace: true } => (VFS_PATH_RENAME_NOREPLACE, 0),
         PairMutation::Rename { no_replace: false } => (VFS_PATH_RENAME, 0),
@@ -227,7 +227,7 @@ pub(super) fn readlink_current_path(
     let details = {
         // Request fields and reply occupy separate high SHM offsets. Finish
         // borrowing the prefix before staging the reply over that prefix.
-        let path = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, path_bytes) };
+        let path = unsafe { core::slice::from_raw_parts(runtime.posix_scratch as *const u8, path_bytes) };
         request_path_reply(runtime, pid, VFS_PATH_READLINK, VFS_PATH_DIRECTORY_ROOT,
             path, &[], 0, output_bytes)?
     };
@@ -240,8 +240,8 @@ fn copy_reply_to_shm(runtime: &Runtime, bytes: Word) {
     #[cfg(test)]
     REPLY_STAGING_BYTES.set(REPLY_STAGING_BYTES.get() + bytes);
     unsafe {
-        core::ptr::copy((runtime.posix_shm + OUTPUT) as *const u8,
-            runtime.posix_shm as *mut u8, bytes);
+        core::ptr::copy((runtime.posix_scratch + OUTPUT) as *const u8,
+            runtime.posix_scratch as *mut u8, bytes);
     }
 }
 
@@ -270,7 +270,7 @@ fn request_path_reply(
         || output_bytes > 4096 + reply_prefix
         || OUTPUT
             .checked_add(output_bytes)
-            .is_none_or(|end| end > runtime.posix_shm_size)
+            .is_none_or(|end| end > runtime.posix_scratch_size)
     {
         return Err(ENAMETOOLONG);
     }
@@ -287,7 +287,7 @@ fn request_path_reply(
     if caller != PathCredentials::default() {
         let offset = PathCredentials::offset(DESCRIPTOR, ROOT).ok_or(EIO)?;
         unsafe {
-            core::ptr::write_unaligned((runtime.posix_shm + offset) as *mut PathCredentials, caller);
+            core::ptr::write_unaligned((runtime.posix_scratch + offset) as *mut PathCredentials, caller);
         }
         flags |= VFS_PATH_WITH_CREDENTIALS;
     }
@@ -307,26 +307,26 @@ fn request_path_reply(
     unsafe {
         core::ptr::copy_nonoverlapping(
             root.as_ptr(),
-            (runtime.posix_shm + ROOT) as *mut u8,
+            (runtime.posix_scratch + ROOT) as *mut u8,
             root.len(),
         );
         core::ptr::copy_nonoverlapping(
             path.as_ptr(),
-            (runtime.posix_shm + PATH) as *mut u8,
+            (runtime.posix_scratch + PATH) as *mut u8,
             path.len(),
         );
         core::ptr::copy_nonoverlapping(
             target.as_ptr(),
-            (runtime.posix_shm + TARGET) as *mut u8,
+            (runtime.posix_scratch + TARGET) as *mut u8,
             target.len(),
         );
         core::ptr::write_unaligned(
-            (runtime.posix_shm + DESCRIPTOR) as *mut PathRequest,
+            (runtime.posix_scratch + DESCRIPTOR) as *mut PathRequest,
             request,
         );
         if operation == VFS_PATH_OPEN_READONLY {
             core::ptr::write_unaligned(
-                (runtime.posix_shm + OUTPUT) as *mut PathOpenResult,
+                (runtime.posix_scratch + OUTPUT) as *mut PathOpenResult,
                 PathOpenResult { descriptor: VFS_PATH_OPEN_NONE },
             );
         }
@@ -339,13 +339,13 @@ fn request_path_reply(
     }
     let details = if PathCreate::opens_file(operation) {
         // A lost reply may have created the inode. Never retry the operation.
-        posix_rooted_open_request(runtime.posix_port, DESCRIPTOR)
+        crate::posix::posix_rooted_open_request(&runtime.posix, DESCRIPTOR)
     } else if operation == VFS_PATH_OPEN_READONLY {
         loop {
             let result = match runtime.rooted_grants {
-                2 => posix_rooted_open_cursor_granted_request(runtime.posix_port, DESCRIPTOR),
-                1 => posix_rooted_open_granted_request(runtime.posix_port, DESCRIPTOR),
-                _ => break posix_rooted_open_request(runtime.posix_port, DESCRIPTOR),
+                2 => crate::posix::posix_rooted_open_cursor_granted_request(&runtime.posix, DESCRIPTOR),
+                1 => crate::posix::posix_rooted_open_granted_request(&runtime.posix, DESCRIPTOR),
+                _ => break crate::posix::posix_rooted_open_request(&runtime.posix, DESCRIPTOR),
             };
             match result {
                 Err(PathError::Filesystem(VFS_PATH_ERROR_UNSUPPORTED)) => {
@@ -355,9 +355,7 @@ fn request_path_reply(
             }
         }
     } else {
-        runtime.rooted_channel.request(runtime.posix_port, runtime.posix_shm,
-            runtime.posix_shm_size, DESCRIPTOR, request)
-            .unwrap_or_else(|| posix_path_request(runtime.posix_port, DESCRIPTOR))
+        crate::posix::posix_path_request(&runtime.posix, DESCRIPTOR)
     }.map_err(path_error)?;
     if matches!(operation, VFS_PATH_RESOLVE | VFS_PATH_READLINK | VFS_PATH_OPEN_READONLY | VFS_PATH_HANDLE_NAME) {
         if details.0 > output_bytes
@@ -365,9 +363,9 @@ fn request_path_reply(
         {
             if operation == VFS_PATH_OPEN_READONLY {
                 let fd = unsafe {
-                    core::ptr::read_unaligned((runtime.posix_shm + OUTPUT) as *const PathOpenResult).descriptor
+                    core::ptr::read_unaligned((runtime.posix_scratch + OUTPUT) as *const PathOpenResult).descriptor
                 };
-                if fd != VFS_PATH_OPEN_NONE { let _ = posix::posix_close(runtime.posix_port, fd); }
+                if fd != VFS_PATH_OPEN_NONE { let _ = posix::posix_close(&runtime.posix, fd); }
             }
             return Err(EIO);
         }
@@ -580,7 +578,7 @@ fn resolve_inner(
         return Err(ENAMETOOLONG);
     }
     let mut path = [0u8; LINUX_CWD_MAX];
-    let input = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, input_bytes) };
+    let input = unsafe { core::slice::from_raw_parts(runtime.posix_scratch as *const u8, input_bytes) };
     let root = runtime.managed_process(pid).ok_or(ESRCH)?.rootfs.proc_root;
     if root != 0 {
         let from_root = if input[0] == b'/' || is_at_fdcwd(dirfd) {
@@ -608,7 +606,7 @@ fn resolve_inner(
             if !input.split(|b| *b == b'/').all(|c| matches!(c, b"" | b"." | b"..")) {
                 return Err(ENOENT);
             }
-            unsafe { (runtime.posix_shm as *mut u8).write(b'/'); }
+            unsafe { (runtime.posix_scratch as *mut u8).write(b'/'); }
             return Ok(ResolvedPath {
                 bytes: 1, metadata: None, attributes: None, file_type: VFS_FILE_TYPE_DIRECTORY,
                 opened: None, read_grant: 0, read_cursor: false,
@@ -665,13 +663,13 @@ fn resolve_inner(
     // /dev, /proc and /sys are personality-owned mounts, not disk directories.
     if is_linux_virtual_path(path.as_ptr() as Word, total) {
         unsafe {
-            core::ptr::copy_nonoverlapping(path.as_ptr(), runtime.posix_shm as *mut u8, total);
+            core::ptr::copy_nonoverlapping(path.as_ptr(), runtime.posix_scratch as *mut u8, total);
         }
         let bytes = resolve_lexical_shm_path(runtime, pid, total)?;
-        if is_linux_virtual_path(runtime.posix_shm, bytes) {
+        if is_linux_virtual_path(runtime.posix_scratch, bytes) {
             if last == FinalComponent::Read {
                 let current = unsafe {
-                    core::slice::from_raw_parts(runtime.posix_shm as *const u8, bytes)
+                    core::slice::from_raw_parts(runtime.posix_scratch as *const u8, bytes)
                 };
                 if let Some((prefix, name)) = super::procfs::executable_link(runtime, pid, current) {
                     let size = prefix.len() + name.len();
@@ -687,7 +685,7 @@ fn resolve_inner(
                         return Err(ELOOP);
                     }
                     unsafe {
-                        core::ptr::copy_nonoverlapping(path.as_ptr(), runtime.posix_shm as *mut u8, size);
+                        core::ptr::copy_nonoverlapping(path.as_ptr(), runtime.posix_scratch as *mut u8, size);
                     }
                     return resolve_inner(
                         runtime, pid, LINUX_AT_FDCWD, size, FinalComponent::Follow, with_metadata, open_flags,
@@ -757,31 +755,31 @@ fn resolve_inner(
     let read_grant = if open.is_some() { wire_type >> VFS_OPEN_GRANT_TYPE_BITS } else { 0 };
     let opened = if open.is_some() && output_bytes >= metadata_bytes {
         let descriptor = unsafe {
-            core::ptr::read_unaligned((runtime.posix_shm + OUTPUT) as *const PathOpenResult).descriptor
+            core::ptr::read_unaligned((runtime.posix_scratch + OUTPUT) as *const PathOpenResult).descriptor
         };
         if descriptor == VFS_PATH_OPEN_NONE { None } else { Some(descriptor) }
     } else {
         None
     };
     if read_cursor && (runtime.rooted_grants != 2 || opened.is_none() || read_grant == 0 || file_type != VFS_FILE_TYPE_REGULAR) {
-        if let Some(fd) = opened { let _ = posix::posix_close(runtime.posix_port, fd); }
+        if let Some(fd) = opened { let _ = posix::posix_close(&runtime.posix, fd); }
         return Err(EIO);
     }
     if output_bytes <= metadata_bytes {
         copy_reply_to_shm(runtime, output_bytes);
-        if let Some(fd) = opened { let _ = posix::posix_close(runtime.posix_port, fd); }
+        if let Some(fd) = opened { let _ = posix::posix_close(&runtime.posix, fd); }
         return Err(EIO);
     }
     if (with_metadata || open.is_some())
-        && (unsafe { *((runtime.posix_shm + OUTPUT + metadata_bytes) as *const u8) } != b'/'
+        && (unsafe { *((runtime.posix_scratch + OUTPUT + metadata_bytes) as *const u8) } != b'/'
             || (opened.is_some() && !matches!(file_type, VFS_FILE_TYPE_REGULAR | VFS_FILE_TYPE_DIRECTORY)))
     {
         copy_reply_to_shm(runtime, output_bytes);
-        if let Some(fd) = opened { let _ = posix::posix_close(runtime.posix_port, fd); }
+        if let Some(fd) = opened { let _ = posix::posix_close(&runtime.posix, fd); }
         return Err(EIO);
     }
     let (metadata, attributes) = if with_metadata {
-        let reply = unsafe { core::ptr::read_unaligned((runtime.posix_shm + OUTPUT) as *const PathStat) };
+        let reply = unsafe { core::ptr::read_unaligned((runtime.posix_scratch + OUTPUT) as *const PathStat) };
         if reply.metadata.file_type != file_type
             || reply.attributes.inode as Word != reply.metadata.inode
             || (reply.metadata.inode != 0 && !reply.attributes.block_size.is_power_of_two())
@@ -799,29 +797,29 @@ fn resolve_inner(
         // Retain even the old scratch tail after the canonical path. Only the
         // metadata-sized tail needs restoring; the path itself is copied once.
         if metadata_bytes != 0 {
-            core::ptr::copy((runtime.posix_shm + OUTPUT + bytes) as *const u8,
-                (runtime.posix_shm + bytes) as *mut u8, metadata_bytes);
+            core::ptr::copy((runtime.posix_scratch + OUTPUT + bytes) as *const u8,
+                (runtime.posix_scratch + bytes) as *mut u8, metadata_bytes);
         }
         core::ptr::copy(
-            (runtime.posix_shm + OUTPUT + metadata_bytes) as *const u8,
-            runtime.posix_shm as *mut u8,
+            (runtime.posix_scratch + OUTPUT + metadata_bytes) as *const u8,
+            runtime.posix_scratch as *mut u8,
             bytes,
         );
-        *((runtime.posix_shm + bytes) as *mut u8) = 0;
+        *((runtime.posix_scratch + bytes) as *mut u8) = 0;
     }
     Ok(ResolvedPath { bytes, metadata, attributes, file_type, opened, read_grant: if opened.is_some() { read_grant } else { 0 }, read_cursor })
 }
 
 pub(super) fn fchdir(runtime: &mut Runtime, pid: Word, fd: Word) -> Result<Word, i32> {
     unsafe {
-        *(runtime.posix_shm as *mut u8) = b'.';
+        *(runtime.posix_scratch as *mut u8) = b'.';
     }
     let bytes = resolve_directory(runtime, pid, fd, 1)?.bytes;
     if bytes != 1 && runtime.managed_process(pid).ok_or(ESRCH)?.rootfs.proc_root != 0 {
         return Err(ENOENT);
     }
     // set_cwd only copies into process records; it does not mutate SHM or do I/O.
-    let path = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, bytes) };
+    let path = unsafe { core::slice::from_raw_parts(runtime.posix_scratch as *const u8, bytes) };
     if !runtime.set_cwd(pid, path) {
         return Err(ENAMETOOLONG);
     }
@@ -840,14 +838,14 @@ pub(super) fn symlink(
     }
     let target_bytes = read_c_string(runtime, pid, target)?;
     let target =
-        unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, target_bytes) }
+        unsafe { core::slice::from_raw_parts(runtime.posix_scratch as *const u8, target_bytes) }
             .to_vec();
     let path_bytes = read_c_string(runtime, pid, path)?;
     let bytes = resolve_at(runtime, pid, dirfd, path_bytes, false)?;
-    reject_virtual_fs_mutation(runtime, pid, runtime.posix_shm, bytes)?;
+    reject_virtual_fs_mutation(runtime, pid, runtime.posix_scratch, bytes)?;
     // SYMLINK has no reply payload to stage over this prefix. Request fields
     // and the target are copied into the disjoint high SHM regions.
-    let path = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, bytes) };
+    let path = unsafe { core::slice::from_raw_parts(runtime.posix_scratch as *const u8, bytes) };
     request_path(
         runtime,
         pid,

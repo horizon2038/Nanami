@@ -16,7 +16,7 @@ pub(super) fn sys_chroot(runtime: &mut Runtime, pid: Word, ptr: Word) -> Result<
     if task.rootfs.proc_root != 0 { return Err(super::EOPNOTSUPP); }
     let len = read_c_string(runtime, pid, ptr)?;
     let len = super::resolve_current_shm_path(runtime, pid, len)?;
-    let path = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, len) };
+    let path = unsafe { core::slice::from_raw_parts(runtime.posix_scratch as *const u8, len) };
     let resource = super::procfs::lookup(runtime, pid, path).ok_or(super::EOPNOTSUPP)?;
     if super::procfs::node(resource) != Some(super::VirtualNode::ProcFdInfo) {
         return Err(super::EOPNOTSUPP);
@@ -60,7 +60,7 @@ pub(super) fn sys_mkdirat(
 ) -> Result<Word, i32> {
     let raw_len = read_c_string(runtime, pid, path_ptr)?;
     let len = super::namespace::resolve_for_mkdir(runtime, pid, dirfd, raw_len)?;
-    reject_virtual_fs_mutation(runtime, pid, runtime.posix_shm, len)?;
+    reject_virtual_fs_mutation(runtime, pid, runtime.posix_scratch, len)?;
     let options = nanami_client::vfs::PathCreate {
         mode: creation_mode(runtime, pid, mode)? as u16,
         ..Default::default()
@@ -88,7 +88,7 @@ pub(super) fn sys_mknodat(
 ) -> Result<Word, i32> {
     let raw_len = read_c_string(runtime, pid, path_ptr)?;
     let len = super::resolve_at(runtime, pid, dirfd, raw_len, false)?;
-    reject_virtual_fs_mutation(runtime, pid, runtime.posix_shm, len)?;
+    reject_virtual_fs_mutation(runtime, pid, runtime.posix_scratch, len)?;
     match mode & LINUX_S_IFMT {
         0 | LINUX_S_IFREG => {}
         LINUX_S_IFCHR | LINUX_S_IFBLK | LINUX_S_IFIFO | LINUX_S_IFSOCK => return Err(ENOSYS),
@@ -101,7 +101,7 @@ pub(super) fn sys_mknodat(
         ..Default::default()
     };
     let fd = super::namespace::create_current(runtime, pid, len, options, false)?;
-    let _ = posix::posix_close(runtime.posix_port, fd);
+    let _ = posix::posix_close(&runtime.posix, fd);
     Ok(0)
 }
 
@@ -194,7 +194,7 @@ pub(super) fn readlink_from_current_path(
     if user_buffer == 0 && len != 0 {
         return Err(EFAULT);
     }
-    let path = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, path_len) };
+    let path = unsafe { core::slice::from_raw_parts(runtime.posix_scratch as *const u8, path_len) };
     if super::graphics_session::render_node(runtime, pid, path) == Some(super::VirtualNode::SysDrmSubsystem) {
         if len == 0 { return Err(EINVAL); }
         let target = b"/sys/bus/platform";
@@ -238,7 +238,7 @@ pub(super) fn readlink_from_current_path(
         let mut name = [0u8; 20];
         let size = super::append_decimal_to_array(&mut name, 0, runtime.thread_group(pid)).min(len);
         unsafe {
-            core::ptr::copy_nonoverlapping(name.as_ptr(), runtime.posix_shm as *mut u8, size);
+            core::ptr::copy_nonoverlapping(name.as_ptr(), runtime.posix_scratch as *mut u8, size);
         }
         write_target_memory(runtime, pid, user_buffer, size)?;
         return Ok(size);
@@ -261,7 +261,7 @@ pub(super) fn readlink_from_current_path(
         let bytes = len.min(prefix.len() + name.len());
         let first = prefix.len().min(bytes);
         unsafe {
-            let output = runtime.posix_shm as *mut u8;
+            let output = runtime.posix_scratch as *mut u8;
             core::ptr::copy_nonoverlapping(prefix.as_ptr(), output, first);
             core::ptr::copy_nonoverlapping(name.as_ptr(), output.add(first), bytes - first);
         }
@@ -321,10 +321,10 @@ pub(super) fn sys_getcwd(
     unsafe {
         ::core::ptr::copy_nonoverlapping(
             process.cwd.as_ptr(),
-            runtime.posix_shm as *mut u8,
+            runtime.posix_scratch as *mut u8,
             process.cwd_len,
         );
-        ::core::ptr::write((runtime.posix_shm + bytes) as *mut u8, 0);
+        ::core::ptr::write((runtime.posix_scratch + bytes) as *mut u8, 0);
     }
     let total = bytes + 1;
     write_target_memory(runtime, pid, user_buffer, total)?;

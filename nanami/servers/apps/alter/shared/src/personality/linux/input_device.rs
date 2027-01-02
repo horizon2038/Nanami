@@ -346,8 +346,8 @@ pub(super) fn sys_evdev_read(
     if len < LINUX_INPUT_EVENT_BYTES {
         return Err(EINVAL);
     }
-    let len = len.min(runtime.posix_shm_size);
-    if user_buffer == 0 || runtime.posix_shm == 0 || len < LINUX_INPUT_EVENT_BYTES {
+    let len = len.min(runtime.posix_scratch_size);
+    if user_buffer == 0 || runtime.posix_scratch == 0 || len < LINUX_INPUT_EVENT_BYTES {
         return Err(EFAULT);
     }
     pump_input_events(runtime);
@@ -362,7 +362,7 @@ pub(super) fn sys_evdev_read(
         };
         let Some(packed) = packed else { break };
         let (event_type, code, value) = unpack_linux_input_event(packed);
-        write_input_event(runtime.posix_shm + written as Word, event_type, code, value);
+        write_input_event(runtime.posix_scratch + written as Word, event_type, code, value);
         written += LINUX_INPUT_EVENT_BYTES as usize;
     }
     if written == 0 {
@@ -434,16 +434,16 @@ pub(super) fn sys_evdev_ioctl(
         return Err(EFAULT);
     }
     if request == LINUX_EVIOCGVERSION {
-        unsafe { write_u32(runtime.posix_shm, 0x0001_0001) };
+        unsafe { write_u32(runtime.posix_scratch, 0x0001_0001) };
         write_target_memory(runtime, pid, argument, 4)?;
         return Ok(0);
     }
     if request == LINUX_EVIOCGID {
         unsafe {
-            write_u16(runtime.posix_shm, 0x0011);
-            write_u16(runtime.posix_shm + 2, 0);
-            write_u16(runtime.posix_shm + 4, 0);
-            write_u16(runtime.posix_shm + 6, 1);
+            write_u16(runtime.posix_scratch, 0x0011);
+            write_u16(runtime.posix_scratch + 2, 0);
+            write_u16(runtime.posix_scratch + 4, 0);
+            write_u16(runtime.posix_scratch + 6, 1);
         }
         write_target_memory(runtime, pid, argument, 8)?;
         return Ok(0);
@@ -452,7 +452,7 @@ pub(super) fn sys_evdev_ioctl(
     let direction = (request >> 30) & 0x3;
     let ioctl_type = (request >> 8) & 0xff;
     let number = request & 0xff;
-    let requested_len = ((request >> 16) & 0x3fff).min(runtime.posix_shm_size);
+    let requested_len = ((request >> 16) & 0x3fff).min(runtime.posix_scratch_size);
     let session_id = file.resource >> 32;
     let absolute = file.kind == LinuxFileKind::EvdevMouse && session_id != 0;
     if direction == 2 && ioctl_type == 0x45 {
@@ -471,7 +471,7 @@ pub(super) fn sys_evdev_ioctl(
                 let info = [value, 0, extent.saturating_sub(1) as i32, 0, 0, 0];
                 let bytes = requested_len.min(core::mem::size_of_val(&info));
                 unsafe {
-                    core::ptr::copy_nonoverlapping(info.as_ptr().cast::<u8>(), runtime.posix_shm as *mut u8, bytes);
+                    core::ptr::copy_nonoverlapping(info.as_ptr().cast::<u8>(), runtime.posix_scratch as *mut u8, bytes);
                 }
                 write_target_memory(runtime, pid, argument, bytes)?;
                 return Ok(0);
@@ -495,7 +495,7 @@ pub(super) fn sys_evdev_ioctl(
                 unsafe {
                     ::core::ptr::copy_nonoverlapping(
                         state.as_ptr(),
-                        runtime.posix_shm as *mut u8,
+                        runtime.posix_scratch as *mut u8,
                         bytes,
                     );
                 }
@@ -515,7 +515,7 @@ pub(super) fn sys_evdev_ioctl(
         unsafe {
             ::core::ptr::copy_nonoverlapping(
                 name.as_ptr(),
-                runtime.posix_shm as *mut u8,
+                runtime.posix_scratch as *mut u8,
                 bytes as usize,
             );
         }
@@ -524,38 +524,38 @@ pub(super) fn sys_evdev_ioctl(
     }
     if direction == 2 && ioctl_type == 0x45 && (0x20..=0x3f).contains(&number) {
         let bytes = requested_len;
-        unsafe { ::core::ptr::write_bytes(runtime.posix_shm as *mut u8, 0, bytes as usize) };
+        unsafe { ::core::ptr::write_bytes(runtime.posix_scratch as *mut u8, 0, bytes as usize) };
         let event_type = number - 0x20;
         if event_type == 0 && bytes != 0 {
-            set_bitmap_bit(runtime.posix_shm, bytes, LINUX_EV_SYN as Word);
-            set_bitmap_bit(runtime.posix_shm, bytes, LINUX_EV_KEY as Word);
+            set_bitmap_bit(runtime.posix_scratch, bytes, LINUX_EV_SYN as Word);
+            set_bitmap_bit(runtime.posix_scratch, bytes, LINUX_EV_KEY as Word);
             if file.kind == LinuxFileKind::EvdevMouse {
-                set_bitmap_bit(runtime.posix_shm, bytes, LINUX_EV_REL as Word);
+                set_bitmap_bit(runtime.posix_scratch, bytes, LINUX_EV_REL as Word);
                 if absolute {
-                    set_bitmap_bit(runtime.posix_shm, bytes, LINUX_EV_ABS as Word);
+                    set_bitmap_bit(runtime.posix_scratch, bytes, LINUX_EV_ABS as Word);
                 }
             }
         } else if event_type == LINUX_EV_KEY as Word {
             if file.kind == LinuxFileKind::EvdevKeyboard {
                 let mut bit = 0;
                 while bit <= 0xff {
-                    set_bitmap_bit(runtime.posix_shm, bytes, bit);
+                    set_bitmap_bit(runtime.posix_scratch, bytes, bit);
                     bit += 1;
                 }
             } else {
-                set_bitmap_bit(runtime.posix_shm, bytes, 0x110);
-                set_bitmap_bit(runtime.posix_shm, bytes, 0x111);
-                set_bitmap_bit(runtime.posix_shm, bytes, 0x112);
+                set_bitmap_bit(runtime.posix_scratch, bytes, 0x110);
+                set_bitmap_bit(runtime.posix_scratch, bytes, 0x111);
+                set_bitmap_bit(runtime.posix_scratch, bytes, 0x112);
             }
         } else if event_type == LINUX_EV_REL as Word && file.kind == LinuxFileKind::EvdevMouse {
             if !absolute {
-                set_bitmap_bit(runtime.posix_shm, bytes, LINUX_REL_X as Word);
-                set_bitmap_bit(runtime.posix_shm, bytes, LINUX_REL_Y as Word);
+                set_bitmap_bit(runtime.posix_scratch, bytes, LINUX_REL_X as Word);
+                set_bitmap_bit(runtime.posix_scratch, bytes, LINUX_REL_Y as Word);
             }
-            set_bitmap_bit(runtime.posix_shm, bytes, LINUX_REL_WHEEL as Word);
+            set_bitmap_bit(runtime.posix_scratch, bytes, LINUX_REL_WHEEL as Word);
         } else if event_type == LINUX_EV_ABS as Word && absolute {
-            set_bitmap_bit(runtime.posix_shm, bytes, LINUX_ABS_X as Word);
-            set_bitmap_bit(runtime.posix_shm, bytes, LINUX_ABS_Y as Word);
+            set_bitmap_bit(runtime.posix_scratch, bytes, LINUX_ABS_X as Word);
+            set_bitmap_bit(runtime.posix_scratch, bytes, LINUX_ABS_Y as Word);
         }
         write_target_memory(runtime, pid, argument, bytes)?;
         return Ok(bytes);

@@ -205,9 +205,9 @@ struct Runtime {
     poll_objects: poll_objects::Objects,
     managed: Vec<Process>,
     scratch: Box<[u8]>,
-    posix_shm: Word,
-    posix_shm_size: Word,
-    posix_port: Word,
+    posix_scratch: Word,
+    posix_scratch_size: Word,
+    posix: Word,
     readiness_changes: Word,
     record_locks: record_locks::Table,
     readiness_waiters: WaiterSlots,
@@ -255,9 +255,9 @@ impl Runtime {
                 })
                 .collect(),
             scratch,
-            posix_shm: address,
-            posix_shm_size: 65536,
-            posix_port: address,
+            posix_scratch: address,
+            posix_scratch_size: 65536,
+            posix: address,
             readiness_changes: 0,
             record_locks: record_locks::Table::default(),
             readiness_waiters: WaiterSlots::new(),
@@ -308,7 +308,7 @@ fn read_message_words(r: &Runtime, pid: Word, address: Word) -> Result<[Word; 6]
     Ok(core::array::from_fn(|i| read_shm_u64(r, i * 8)))
 }
 fn read_target_memory(r: &Runtime, _: Word, pointer: Word, len: Word) -> Result<(), i32> {
-    copyin_into(r, 0, pointer, r.posix_shm, len)
+    copyin_into(r, 0, pointer, r.posix_scratch, len)
 }
 fn copyin_into(
     r: &Runtime,
@@ -320,19 +320,19 @@ fn copyin_into(
     if len == 0 {
         return Ok(());
     }
-    if pointer == 0 || pointer == r.bad_read || len > r.posix_shm_size {
+    if pointer == 0 || pointer == r.bad_read || len > r.posix_scratch_size {
         return Err(EFAULT);
     }
     unsafe {
         core::ptr::copy_nonoverlapping(pointer as *const u8, destination as *mut u8, len);
     }
-    if destination != r.posix_shm {
+    if destination != r.posix_scratch {
         r.direct_input.set(r.direct_input.get() + 1);
     }
     Ok(())
 }
 fn write_target_memory(r: &Runtime, _: Word, pointer: Word, len: Word) -> Result<(), i32> {
-    copyout_from(r, 0, pointer, r.posix_shm, len)
+    copyout_from(r, 0, pointer, r.posix_scratch, len)
 }
 fn copyout_from(r: &Runtime, _: Word, pointer: Word, source: Word, len: Word) -> Result<(), i32> {
     if len == 0 {
@@ -340,13 +340,13 @@ fn copyout_from(r: &Runtime, _: Word, pointer: Word, source: Word, len: Word) ->
     }
     r.output_requests.set(r.output_requests.get() + 1);
     let end = pointer.checked_add(len).ok_or(EFAULT)?;
-    if pointer == 0 || (pointer <= r.bad_write && r.bad_write < end) || len > r.posix_shm_size {
+    if pointer == 0 || (pointer <= r.bad_write && r.bad_write < end) || len > r.posix_scratch_size {
         return Err(EFAULT);
     }
     unsafe {
         core::ptr::copy_nonoverlapping(source as *const u8, pointer as *mut u8, len);
     }
-    if source != r.posix_shm {
+    if source != r.posix_scratch {
         r.direct_output.set(r.direct_output.get() + 1);
         r.last_output_source.set(source);
     }
@@ -354,7 +354,7 @@ fn copyout_from(r: &Runtime, _: Word, pointer: Word, source: Word, len: Word) ->
 }
 fn write_u32_to_target(r: &mut Runtime, pid: Word, pointer: Word, value: u32) -> Result<(), i32> {
     unsafe {
-        write_u32(r.posix_shm, value);
+        write_u32(r.posix_scratch, value);
     }
     write_target_memory(r, pid, pointer, 4)
 }
@@ -364,7 +364,7 @@ mod guest_memory {
         r: &Runtime, pid: Word, bases: &[Word], lengths: &[Word],
         destination: &mut [core::mem::MaybeUninit<u8>],
     ) -> Option<Result<(), i32>> {
-        let plan = owned_gather::plan(bases, lengths, destination, r.posix_shm_size, 16384)?;
+        let plan = owned_gather::plan(bases, lengths, destination, r.posix_scratch_size, 16384)?;
         let before = r.direct_input.get();
         for entry in plan.entries() {
             let result = copyin_into(r, pid, entry.target, entry.local, entry.bytes);
@@ -429,13 +429,13 @@ unsafe fn write_u64(pointer: Word, value: Word) {
     (pointer as *mut u64).write_unaligned(value as u64);
 }
 fn read_shm_u32(r: &Runtime, offset: usize) -> u32 {
-    unsafe { ((r.posix_shm + offset) as *const u32).read_unaligned() }
+    unsafe { ((r.posix_scratch + offset) as *const u32).read_unaligned() }
 }
 fn read_shm_u64(r: &Runtime, offset: usize) -> Word {
-    unsafe { ((r.posix_shm + offset) as *const u64).read_unaligned() as Word }
+    unsafe { ((r.posix_scratch + offset) as *const u64).read_unaligned() as Word }
 }
 fn read_shm_u16(r: &Runtime, offset: usize) -> u16 {
-    unsafe { ((r.posix_shm + offset) as *const u16).read_unaligned() }
+    unsafe { ((r.posix_scratch + offset) as *const u16).read_unaligned() }
 }
 fn read_linux_iovecs<const N: usize>(
     r: &mut Runtime,
@@ -476,7 +476,7 @@ mod namespace {
     use super::*;
     pub fn bind_socket(r: &mut Runtime, _: Word, len: Word, mode: Word) -> Result<(Word, Word), i32> {
         assert_eq!(mode & 0o777, 0o755);
-        let name = unsafe { core::slice::from_raw_parts(r.posix_shm as *const u8, len) }.to_vec();
+        let name = unsafe { core::slice::from_raw_parts(r.posix_scratch as *const u8, len) }.to_vec();
         FS.with(|fs| {
             let mut fs = fs.borrow_mut();
             if fs.contains_key(&name) {
@@ -491,11 +491,11 @@ mod namespace {
 mod posix {
     use super::*;
     pub const POSIX_FILE_TYPE_SOCKET: Word = 5;
-    pub fn posix_close(_: Word, _: Word) -> Result<(), RequestError> {
+    pub fn posix_close(_: &Word, _: Word) -> Result<(), RequestError> {
         Ok(())
     }
     pub fn posix_stat(
-        shm: Word,
+        &shm: &Word,
         _: Word,
         len: Word,
     ) -> Result<(Word, Word, Word, Word, Word), RequestError> {
@@ -1698,7 +1698,7 @@ fn vector_payload_retains_large_iovec_chunk_fault_prefix() {
     let payload = [7u8; 96]; assert_eq!(send(&mut r, a, &payload), EmulationAction::Return(96));
     let mut output = [0u8; 96]; let base = output.as_mut_ptr() as Word;
     let iov = [Iov { pointer: base, len: 80 }, Iov { pointer: base + 80, len: 16 }];
-    r.posix_shm_size = 64; r.bad_write = base + 70;
+    r.posix_scratch_size = 64; r.bad_write = base + 70;
     assert_eq!(call(&mut r, 10, SYS_READV, [b as Word, iov.as_ptr() as Word, 2, 0, 0, 0]), EmulationAction::Return(-(EFAULT as isize)));
     assert_eq!(&output[..64], &[7u8; 64]); assert_eq!(&output[64..], &[0u8; 32]);
 }
@@ -2672,7 +2672,7 @@ fn bounded_coalesced_recvmsg_reuses_owned_scratch_without_payload_allocation() {
         assert_eq!(call(&mut r, 10, SYS_READ,
                        [b as Word, prefix.as_mut_ptr() as Word, 1, 0, 0, 0]), EmulationAction::Return(1));
         assert_eq!(prefix[0], input[0]);
-        r.posix_shm_size = scratch_bytes;
+        r.posix_scratch_size = scratch_bytes;
         let mut bytes = vec![0; size];
         let mut iov = [Iov { pointer: bytes.as_mut_ptr() as Word, len: size }];
         let mut control = [0; 24];
@@ -2885,7 +2885,7 @@ fn recvmsg_keeps_large_payload_chunk_fault_order() {
     msg.name_len = 99;
     msg.flags = 123;
     // Header input is 56 bytes. Use a 56-byte chunk, then fail in its suffix.
-    r.posix_shm_size = 56;
+    r.posix_scratch_size = 56;
     r.bad_write = bytes.as_mut_ptr() as Word + 60;
     let before = r.output_requests.get();
     assert_eq!(

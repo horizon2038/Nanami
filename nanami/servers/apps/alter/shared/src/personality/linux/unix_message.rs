@@ -105,7 +105,7 @@ fn copy_in_append(
             let count = lengths[index].min(len - copied);
             let mut done = 0;
             while done < count {
-                let chunk = (count - done).min(runtime.posix_shm_size);
+                let chunk = (count - done).min(runtime.posix_scratch_size);
                 let initialized = data.len();
                 guest_memory::copyin_owned(
                     runtime,
@@ -198,7 +198,7 @@ fn copy_out(runtime: &Runtime, pid: Word, message: &Message, data: &[u8]) -> Res
             if bytes == 0 { continue; }
             // Preserve each original checked-copy chunk. In particular a
             // larger iovec must keep its successful prefix before a fault.
-            if bytes > runtime.posix_shm_size || count == fields.len() { break; }
+            if bytes > runtime.posix_scratch_size || count == fields.len() { break; }
             fields[count] = (base, &data[copied..copied + bytes]);
             count += 1;
             copied += bytes;
@@ -220,7 +220,7 @@ fn copy_out(runtime: &Runtime, pid: Word, message: &Message, data: &[u8]) -> Res
         let count = lengths[index].min(data.len() - copied);
         let mut done = 0;
         while done < count {
-            let chunk = (count - done).min(runtime.posix_shm_size);
+            let chunk = (count - done).min(runtime.posix_scratch_size);
             guest_memory::copyout_owned(
                 runtime,
                 pid,
@@ -265,14 +265,14 @@ fn copy_queued_payload(
 }
 
 fn coalesced_scratch<'a>(runtime: &'a Runtime, this: &Socket, bytes: usize) -> Result<Option<&'a [u8]>, i32> {
-    if runtime.posix_shm == 0 || bytes > runtime.posix_shm_size || bytes > isize::MAX as usize {
+    if runtime.posix_scratch == 0 || bytes > runtime.posix_scratch_size || bytes > isize::MAX as usize {
         return Ok(None);
     }
     // Message/iovec/control planning has finished. This is owned native scratch,
     // not a guest view. Payload copyout and write_receive_result use independent
     // stack descriptors and Alpha transfers; neither overwrites this source.
     // No service dispatch occurs until these bytes have been consumed.
-    let output = unsafe { core::slice::from_raw_parts_mut(runtime.posix_shm as *mut u8, bytes) };
+    let output = unsafe { core::slice::from_raw_parts_mut(runtime.posix_scratch as *mut u8, bytes) };
     gather_payload(this, output)?;
     Ok(Some(output))
 }
@@ -754,7 +754,7 @@ fn receive(
                 && files.is_empty()
                 && message.vectors.parts().0.len() == 1
                 && queued != 0
-                && queued <= runtime.posix_shm_size
+                && queued <= runtime.posix_scratch_size
             {
                 let this = socket(runtime, file.resource)?;
                 let packet = this.packets
@@ -828,7 +828,7 @@ fn receive(
                 unsafe {
                     core::ptr::copy_nonoverlapping(
                         source.bytes.as_ptr(),
-                        runtime.posix_shm as *mut u8,
+                        runtime.posix_scratch as *mut u8,
                         source.len,
                     );
                 }
@@ -844,7 +844,7 @@ fn receive(
                 // At most 32 + CMSG_SPACE(SCM_MAX_FD * 4) bytes in the shared
                 // transfer page. Format full credentials even for short copyout.
                 let control = unsafe {
-                    core::slice::from_raw_parts_mut(runtime.posix_shm as *mut u8, control_len.max(28))
+                    core::slice::from_raw_parts_mut(runtime.posix_scratch as *mut u8, control_len.max(28))
                 };
                 control.fill(0);
                 if let Some(id) = sender {

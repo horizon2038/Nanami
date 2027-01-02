@@ -7,10 +7,6 @@ pub(super) fn map_word(result: Result<Word, RequestError>) -> Result<Word, i32> 
     result.map_err(map_request_error)
 }
 
-pub(super) fn map_unit(result: Result<(), RequestError>, value: Word) -> Result<Word, i32> {
-    result.map(|_| value).map_err(map_request_error)
-}
-
 pub(super) fn map_request_error(error: RequestError) -> i32 {
     match error {
         RequestError::InvalidArgument => EINVAL,

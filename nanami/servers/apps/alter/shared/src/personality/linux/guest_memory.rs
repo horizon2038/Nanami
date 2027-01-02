@@ -47,7 +47,7 @@ fn with_input_words<T>(
         }
     }
     read_target_memory(runtime, pid, address, bytes)?;
-    extract(&InputWords { address: runtime.posix_shm, bytes })
+    extract(&InputWords { address: runtime.posix_scratch, bytes })
 }
 
 /// Validate the full Linux LP64 msghdr, including the flags word. Only the
@@ -109,7 +109,7 @@ pub(super) fn read_target_memory(
     user_ptr: Word,
     len: Word,
 ) -> Result<(), i32> {
-    copyin_into(runtime, pid, user_ptr, runtime.posix_shm, len)
+    copyin_into(runtime, pid, user_ptr, runtime.posix_scratch, len)
 }
 
 // Retry only a pure checked read, after faulting previously untouched shared
@@ -215,7 +215,7 @@ pub(super) fn copyin_owned_gather(
 ) -> Option<Result<(), i32>> {
     let bytes = destination.len();
     let plan = owned_gather::plan(
-        bases, lengths, destination, runtime.posix_shm_size,
+        bases, lengths, destination, runtime.posix_scratch_size,
         super::guest_views::MAX_CONTIGUOUS_READ_BYTES,
     )?;
     // Nothing in this private destination has been published. A later denied
@@ -261,7 +261,7 @@ pub(super) fn write_target_memory(
     user_ptr: Word,
     len: Word,
 ) -> Result<(), i32> {
-    copyout_from(runtime, pid, user_ptr, runtime.posix_shm, len)
+    copyout_from(runtime, pid, user_ptr, runtime.posix_scratch, len)
 }
 
 pub(super) fn copyout_from(
@@ -625,7 +625,7 @@ pub(super) fn align_down_usize(value: usize, align: usize) -> usize {
 }
 
 pub(super) fn read_shm_u8(runtime: &Runtime, offset: usize) -> u8 {
-    unsafe { ::core::ptr::read((runtime.posix_shm as usize + offset) as *const u8) }
+    unsafe { ::core::ptr::read((runtime.posix_scratch as usize + offset) as *const u8) }
 }
 
 pub(super) fn move_shm_bytes(runtime: &Runtime, src_offset: Word, dst_offset: Word, len: Word) {
@@ -634,23 +634,23 @@ pub(super) fn move_shm_bytes(runtime: &Runtime, src_offset: Word, dst_offset: Wo
     }
     unsafe {
         ::core::ptr::copy(
-            (runtime.posix_shm + src_offset) as *const u8,
-            (runtime.posix_shm + dst_offset) as *mut u8,
+            (runtime.posix_scratch + src_offset) as *const u8,
+            (runtime.posix_scratch + dst_offset) as *mut u8,
             len as usize,
         );
     }
 }
 
 pub(super) fn read_shm_u16(runtime: &Runtime, offset: usize) -> u16 {
-    unsafe { ::core::ptr::read_unaligned((runtime.posix_shm as usize + offset) as *const u16) }
+    unsafe { ::core::ptr::read_unaligned((runtime.posix_scratch as usize + offset) as *const u16) }
 }
 
 pub(super) fn read_shm_u32(runtime: &Runtime, offset: usize) -> u32 {
-    unsafe { ::core::ptr::read_unaligned((runtime.posix_shm as usize + offset) as *const u32) }
+    unsafe { ::core::ptr::read_unaligned((runtime.posix_scratch as usize + offset) as *const u32) }
 }
 
 pub(super) fn read_shm_u64(runtime: &Runtime, offset: usize) -> Word {
-    unsafe { ::core::ptr::read_unaligned((runtime.posix_shm as usize + offset) as *const Word) }
+    unsafe { ::core::ptr::read_unaligned((runtime.posix_scratch as usize + offset) as *const Word) }
 }
 
 pub(super) unsafe fn write_u32(address: Word, value: u32) {

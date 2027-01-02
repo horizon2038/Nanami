@@ -51,9 +51,9 @@ mod state {
         }
     }
     pub struct Runtime {
-        pub posix_shm: Word,
-        pub posix_shm_size: Word,
-        pub posix_port: Word,
+        pub posix_scratch: Word,
+        pub posix_scratch_size: Word,
+        pub posix: Word,
         pub image_cache: ImageCache,
         pub process: Process,
         _scratch: Box<[u8]>,
@@ -62,7 +62,7 @@ mod state {
         pub fn new() -> Self {
             let mut scratch = vec![0; PAGE].into_boxed_slice();
             let address = scratch.as_mut_ptr() as Word;
-            Self { posix_shm: address, posix_shm_size: scratch.len(), posix_port: address,
+            Self { posix_scratch: address, posix_scratch_size: scratch.len(), posix: address,
                 image_cache: ImageCache(false), process: Process::default(), _scratch: scratch }
         }
         pub fn managed_process_mut(&mut self, _: Word) -> Option<&mut Process> {
@@ -78,9 +78,10 @@ mod state {
     }
 }
 
+pub mod posix { pub use super::vfs::posix_path_request; }
 pub mod vfs {
     pub use nanami_uapi::vfs::*;
-    pub fn posix_path_request(port: usize, offset: usize) -> Result<(usize, usize), ()> {
+    pub fn posix_path_request(&port: &usize, offset: usize) -> Result<(usize, usize), ()> {
         assert_eq!(offset, 0);
         let request = unsafe { (port as *const PathRequest).read_unaligned() };
         assert_eq!(request.operation, VFS_PATH_RESOLVE);

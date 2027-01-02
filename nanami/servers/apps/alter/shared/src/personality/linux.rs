@@ -363,7 +363,8 @@ use errors::*;
 mod constants;
 use constants::*;
 
-use nanami_client::{gfx::honoka, input, net, posix, vfs};
+use nanami_client::{gfx::honoka, input, net, vfs};
+use crate::posix;
 use nanami_runtime::{RequestError, Word};
 
 use crate::abi::{

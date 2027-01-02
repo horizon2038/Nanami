@@ -34,7 +34,7 @@ pub(super) fn sys_execve(
     }
     unsafe {
         core::ptr::copy_nonoverlapping(
-            runtime.posix_shm as *const u8, execfn.as_mut_ptr(), execfn_len,
+            runtime.posix_scratch as *const u8, execfn.as_mut_ptr(), execfn_len,
         );
     }
     // Keep /proc/self/exe intact until the executable identity check.
@@ -51,7 +51,7 @@ pub(super) fn sys_execve(
     let mut path_len = len as usize;
     unsafe {
         ::core::ptr::copy_nonoverlapping(
-            runtime.posix_shm as *const u8,
+            runtime.posix_scratch as *const u8,
             exec_path.as_mut_ptr(),
             path_len,
         );
@@ -90,7 +90,7 @@ pub(super) fn sys_execve(
         unsafe {
             core::ptr::copy_nonoverlapping(
                 exec_path.as_ptr(),
-                runtime.posix_shm as *mut u8,
+                runtime.posix_scratch as *mut u8,
                 path_len,
             );
         }
@@ -113,7 +113,7 @@ pub(super) fn sys_execve(
                 unsafe {
                     core::ptr::copy_nonoverlapping(
                         script.interpreter.as_ptr(),
-                        runtime.posix_shm as *mut u8,
+                        runtime.posix_scratch as *mut u8,
                         script_len,
                     );
                 }
@@ -123,7 +123,7 @@ pub(super) fn sys_execve(
                 }
                 unsafe {
                     core::ptr::copy_nonoverlapping(
-                        runtime.posix_shm as *const u8,
+                        runtime.posix_scratch as *const u8,
                         exec_path.as_mut_ptr(),
                         path_len,
                     );
@@ -288,7 +288,7 @@ fn read_script_header(
         Ok((header, copied))
     })();
     let closed =
-        super::posix::posix_close(runtime.posix_port, fd).map_err(super::map_request_error);
+        super::posix::posix_close(&runtime.posix, fd).map_err(super::map_request_error);
     let header = result?;
     closed?;
     Ok(header)
@@ -312,7 +312,7 @@ pub(super) fn log_execve_stage_error(
         stage,
         path_len,
         runtime.client_shm_size,
-        runtime.posix_shm_size,
+        runtime.posix_scratch_size,
         errno
     );
 }

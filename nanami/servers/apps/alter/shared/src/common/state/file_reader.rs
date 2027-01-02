@@ -5,7 +5,7 @@ impl Runtime {
         let token = file.posix_read_grant();
         let reader = if token != 0 {
             let port = if self.posix_direct_shm != 0 {
-                self.rooted_channel.port(self.posix_port).unwrap_or(0)
+                self.posix.vfs_endpoint().0
             } else { 0 };
             // Retain cursor ownership even when the direct port is missing:
             // an uncertain POSIX proxy read must still not be replayed.

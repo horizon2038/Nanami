@@ -64,7 +64,7 @@ thread_local! { static EFFECTS: RefCell<Effects> = RefCell::new(Effects::default
 struct Process { pid: Word, pcb: Word, vm_group: Word, mmap_waiting: bool, exited: bool }
 struct Reader { size: Word, identity: Word }
 impl Reader {
-    fn fstat(&self, _: Word, fd: Word, _: Word) -> Result<(Word, Word, Word, Word, Word), ()> {
+    fn fstat(&self, _: &RootedChannel, fd: Word, _: Word) -> Result<(Word, Word, Word, Word, Word), ()> {
         EFFECTS.with_borrow(|e| {
             if e.fail_stat == Some(fd) { return Err(()); }
             let (identity, size) = e.stat_overrides.iter().find(|entry| entry.0 == fd)
@@ -79,14 +79,13 @@ struct Runtime {
     #[cfg(feature = "syscall-scope")]
     scope_tick: std::cell::Cell<u64>,
     deferred_mmap: deferred_mmap::Controller,
-    managed: Vec<Process>, file_reader: Reader, posix_port: Word,
+    managed: Vec<Process>, file_reader: Reader, posix: RootedChannel,
     monotonic_ticks: Word, monotonic_tick_hz: Word, protected: bool,
     image_cache: image_cache::ImageCache,
-    rooted_channel: RootedChannel,
 }
 struct RootedChannel;
 impl RootedChannel {
-    fn endpoint(&mut self, _: Word) -> Option<(Word, Word)> { Some((32, 503)) }
+    fn vfs_endpoint(&self) -> (Word, Word) { (32, 503) }
 }
 impl Runtime {
     fn resume_guest(&mut self, _: usize, pcb: usize) -> Result<(), ()> {
@@ -343,8 +342,8 @@ fn setup() -> Runtime {
         #[cfg(feature = "syscall-scope")]
         scope_tick: std::cell::Cell::new(0),
         managed: vec![Process { pid: 1, pcb: 101, vm_group: 1, mmap_waiting: false, exited: false }],
-        file_reader: Reader { size: SIZE, identity: 72 }, posix_port: 22, monotonic_ticks: 10, monotonic_tick_hz: 1000,
-        protected: false, image_cache: image_cache::ImageCache::new(), rooted_channel: RootedChannel }
+        file_reader: Reader { size: SIZE, identity: 72 }, posix: RootedChannel, monotonic_ticks: 10, monotonic_tick_hz: 1000,
+        protected: false, image_cache: image_cache::ImageCache::new() }
 }
 fn start(r: &mut Runtime, pid: Word) -> Option<Result<(), i32>> {
     deferred_mmap::start(r, pid, LinuxSyscallContext { number: 9, args: [0, SIZE, 1, 2, 10, 0] })

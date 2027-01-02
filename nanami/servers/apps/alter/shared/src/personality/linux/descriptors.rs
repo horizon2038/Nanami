@@ -122,7 +122,7 @@ pub(super) fn sys_lseek(
             return Err(EINVAL);
         }
         return map_word(posix::posix_seek(
-            runtime.posix_port,
+            &runtime.posix,
             file.posix_fd,
             offset,
             whence,
@@ -304,7 +304,7 @@ pub(super) fn sys_fcntl(
                 };
                 return Ok((file.flags & !LINUX_FD_CLOEXEC) | access);
             }
-            let flags = posix::posix_fcntl_status_flags(runtime.posix_port, file.posix_fd, None)
+            let flags = posix::posix_fcntl_status_flags(&runtime.posix, file.posix_fd, None)
                 .map_err(map_request_error)?;
             Ok((file.resource
                 & !(LINUX_O_CREAT
@@ -350,7 +350,7 @@ pub(super) fn sys_fcntl(
             }
             if file.kind == LinuxFileKind::Posix {
                 return posix::posix_fcntl_status_flags(
-                    runtime.posix_port,
+                    &runtime.posix,
                     file.posix_fd,
                     Some(translate_open_flags(argument)),
                 )

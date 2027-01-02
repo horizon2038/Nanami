@@ -150,36 +150,38 @@ pub mod vfs {
     pub use nanami_uapi::vfs::watch;
 }
 pub mod posix {
-    pub fn posix_fstat(_: usize, fd: usize)
+    pub fn posix_fstat(_: &Posix, fd: usize)
         -> Result<(usize, usize, usize, usize, usize), super::RequestError>
     {
         assert_eq!(fd, 77, "use the retained backing descriptor");
         super::REMAP_FILE_SIZE.take().map(|size| (1, size, 1, 0, 0))
             .ok_or(super::RequestError::Transport)
     }
-    pub fn posix_fsync(_: usize, fd: usize) -> Result<(), super::RequestError> {
+    pub fn posix_fsync(_: &Posix, fd: usize) -> Result<(), super::RequestError> {
         super::MEMFD_SYNCS.with(|trace| {
             let mut trace = trace.borrow_mut();
             trace.0.push(fd);
             if trace.1 == Some(trace.0.len()) { Err(super::RequestError::Transport) } else { Ok(()) }
         })
     }
-    pub const POSIX_NOTIFICATION_LOCK_CHANGE: usize = 1 << 21;
-    pub fn posix_dup(_: usize, _: usize) -> Result<usize, super::RequestError> {
+    #[derive(Default)]
+    pub struct Posix;
+    impl Posix { pub fn take_lock_change(&self) -> bool { false } }
+    pub fn posix_dup(_: &Posix, _: usize) -> Result<usize, super::RequestError> {
         if super::FILE_PAGE_READS.with(|reads| reads.borrow().is_some()) {
             Ok(77)
         } else {
             Err(super::RequestError::Transport)
         }
     }
-    pub fn posix_close(_: usize, fd: usize) -> Result<(), super::RequestError> {
+    pub fn posix_close(_: &Posix, fd: usize) -> Result<(), super::RequestError> {
         let fail = super::MEMFD_CLEANUP_TRACE.with(|trace| {
             let mut trace = trace.borrow_mut();
             if let Some(trace) = trace.as_mut() { trace.closes.push(fd); trace.fail_close } else { false }
         });
         if fail { Err(super::RequestError::Transport) } else { Ok(()) }
     }
-    pub fn posix_map_read_page(_: usize, _: usize, offset: usize) -> Result<usize, super::RequestError> {
+    pub fn posix_map_read_page(_: &Posix, _: usize, offset: usize) -> Result<usize, super::RequestError> {
         super::FILE_PAGE_READS.with(|reads| {
             let mut reads = reads.borrow_mut();
             let reads = reads.as_mut().ok_or(super::RequestError::Transport)?;
@@ -188,10 +190,10 @@ pub mod posix {
             super::request_memory_create(super::LINUX_PAGE_SIZE)
         })
     }
-    pub fn posix_map_write_page(port: usize, fd: usize, offset: usize, _size: usize) -> Result<usize, super::RequestError> {
+    pub fn posix_map_write_page(port: &Posix, fd: usize, offset: usize, _size: usize) -> Result<usize, super::RequestError> {
         posix_map_read_page(port, fd, offset)
     }
-    pub fn posix_unmap_read_page(_: usize, fd: usize, offset: usize) -> Result<(), super::RequestError> {
+    pub fn posix_unmap_read_page(_: &Posix, fd: usize, offset: usize) -> Result<(), super::RequestError> {
         let fail = super::MEMFD_CLEANUP_TRACE.with(|trace| {
             let mut trace = trace.borrow_mut();
             if let Some(trace) = trace.as_mut() { trace.unmaps.push((fd, offset)); trace.fail_unmap == Some(offset) } else { false }
@@ -551,13 +553,13 @@ struct Runtime {
     mapping_share_rw_pages_supported: std::cell::Cell<Option<bool>>,
     mapping_release_pages_supported: std::cell::Cell<Option<bool>>,
     tcp_receive: tcp_receive::TcpReceive,
-    posix_port: Word,
+    posix: posix::Posix,
     tasks: task_sync::Tasks,
     unix_sockets: UnixSocketMock,
     io_calls: usize,
     drain_pipe_on_read: bool,
     io_result: Result<Word, i32>,
-    posix_shm: Word,
+    posix_scratch: Word,
     scratch: Box<[u8]>,
     files: Vec<LinuxFile>,
     pipe: Pipe,
@@ -585,7 +587,7 @@ struct Runtime {
     alarm_error: bool,
     realtime_anchor: Option<(Word, Word)>,
     copy_error: bool,
-    posix_shm_size: Word,
+    posix_scratch_size: Word,
     poll_objects: poll_objects::Objects,
     memfd_batch: std::cell::RefCell<(Result<bool, RequestError>, Vec<usize>)>,
     pty_deadline_override: Option<Option<Word>>,
@@ -729,7 +731,7 @@ fn read_target_memory(r: &mut Runtime, pid: Word, ptr: Word, bytes: Word) -> Res
     if bytes != 0 {
         unsafe {
             let source = alias_pointer(pid, ptr, bytes).unwrap_or(ptr);
-            std::ptr::copy_nonoverlapping(source as *const u8, r.posix_shm as *mut u8, bytes);
+            std::ptr::copy_nonoverlapping(source as *const u8, r.posix_scratch as *mut u8, bytes);
         }
     }
     Ok(())
@@ -741,7 +743,7 @@ fn write_target_memory(r: &mut Runtime, _: Word, ptr: Word, bytes: Word) -> Resu
     r.writes += usize::from(bytes != 0);
     if bytes != 0 {
         unsafe {
-            std::ptr::copy_nonoverlapping(r.posix_shm as *const u8, ptr as *mut u8, bytes);
+            std::ptr::copy_nonoverlapping(r.posix_scratch as *const u8, ptr as *mut u8, bytes);
         }
     }
     Ok(())
@@ -759,9 +761,9 @@ fn copyout_owned(r: &mut Runtime, _: Word, ptr: Word, source: &[u8]) -> Result<(
 mod guest_memory {
     use super::*;
     pub(super) fn copyin_owned(r: &mut Runtime, pid: Word, ptr: Word, dst: &mut [core::mem::MaybeUninit<u8>]) -> Result<(), i32> {
-        let saved = core::mem::replace(&mut r.posix_shm, dst.as_mut_ptr() as Word);
+        let saved = core::mem::replace(&mut r.posix_scratch, dst.as_mut_ptr() as Word);
         let result = read_target_memory(r, pid, ptr, dst.len());
-        r.posix_shm = saved;
+        r.posix_scratch = saved;
         result
     }
     pub(super) fn copyout_owned_many<const N: usize>(r: &mut Runtime, pid: Word, fields: &[(Word, &[u8]); N]) -> Result<(), i32> {
@@ -897,11 +899,11 @@ mod realtime {
     }
 }
 fn read_shm_u64(runtime: &Runtime, offset: Word) -> Word {
-    unsafe { ((runtime.posix_shm + offset) as *const Word).read_unaligned() }
+    unsafe { ((runtime.posix_scratch + offset) as *const Word).read_unaligned() }
 }
 fn write_guest_u64(runtime: &mut Runtime, pid: Word, ptr: Word, value: Word) -> Result<(), i32> {
     unsafe {
-        write_u64(runtime.posix_shm, value);
+        write_u64(runtime.posix_scratch, value);
     }
     write_target_memory(runtime, pid, ptr, 8)
 }
@@ -976,7 +978,7 @@ mod guest_views {
 }
 fn record_action_result(_: &mut Runtime, _: Word, _: Word, _: EmulationAction) {}
 fn read_shm_u32(runtime: &Runtime, offset: Word) -> u32 {
-    unsafe { ((runtime.posix_shm + offset) as *const u32).read_unaligned() }
+    unsafe { ((runtime.posix_scratch + offset) as *const u32).read_unaligned() }
 }
 fn write_guest_u32(_: &mut Runtime, pid: Word, ptr: Word, value: u32) -> Result<(), i32> {
     let destination = alias_pointer(pid, ptr, 4).unwrap_or(ptr);
@@ -1469,14 +1471,14 @@ fn runtime() -> Runtime {
         mapping_share_rw_pages_supported: std::cell::Cell::new(None),
         mapping_release_pages_supported: std::cell::Cell::new(None),
         tcp_receive: tcp_receive::TcpReceive::new(),
-        posix_port: 0,
+        posix: posix::Posix,
         tasks: task_sync::Tasks::new(),
         unix_sockets: UnixSocketMock { edge_interests: Vec::new() },
         io_calls: 0,
         drain_pipe_on_read: false,
         io_result: Ok(0),
         copy_error: false,
-        posix_shm_size: 4096,
+        posix_scratch_size: 4096,
         poll_objects: poll_objects::Objects::new(),
         memfd_batch: std::cell::RefCell::new((Ok(false), Vec::new())),
         pty_deadline_override: None,
@@ -1488,7 +1490,7 @@ fn runtime() -> Runtime {
         unix_retries: Vec::new(),
         unix_collections: 0,
         futex_handoff: None,
-        posix_shm: scratch.as_mut_ptr() as Word,
+        posix_scratch: scratch.as_mut_ptr() as Word,
         scratch,
         files: [
             LinuxFileKind::EvdevKeyboard,

@@ -221,8 +221,8 @@ fn sysfs_cpu_lists_cover_the_machine_even_when_a_thread_has_a_smaller_mask() {
         runtime.online_cores = cores;
         runtime.managed[0].cpu_mask = 1;
         let mut shm = [0xa5u8; 32];
-        runtime.posix_shm = shm.as_mut_ptr() as Word;
-        runtime.posix_shm_size = shm.len();
+        runtime.posix_scratch = shm.as_mut_ptr() as Word;
+        runtime.posix_scratch_size = shm.len();
         SMP_QUERIES.set(0);
         for name in ["online", "present", "possible", "offline"] {
             let path = format!("/sys/devices/system/cpu/{name}");
@@ -456,8 +456,8 @@ struct Runtime {
     terminal_controls: Vec<Terminal>,
     monotonic_ticks: usize,
     monotonic_tick_hz: usize,
-    posix_shm: usize,
-    posix_shm_size: usize,
+    posix_scratch: usize,
+    posix_scratch_size: usize,
     _shm: Box<[u8; 4096]>,
     memory_maps: Vec<memfd::Mapping>,
 }
@@ -480,8 +480,8 @@ impl Runtime {
             terminal_controls: vec![],
             monotonic_ticks: 1245,
             monotonic_tick_hz: 100,
-            posix_shm: shm.as_mut_ptr() as usize,
-            posix_shm_size: 4096,
+            posix_scratch: shm.as_mut_ptr() as usize,
+            posix_scratch_size: 4096,
             _shm: shm,
             memory_maps: Vec::new(),
         }
@@ -812,12 +812,12 @@ fn pure_proc_shm_output_matches_staged_read_for_limits_offsets_and_scope() {
                     for len in [0, 1, 16, 127, 4096, 4097, usize::MAX] {
                         let mut r = Runtime::new();
                         r.managed[0].mappings.push(Mapping { base: 0x1000, size: 0x2000, prot: 3 });
-                        r.posix_shm_size = if subject == 3 { 128 } else { 4096 };
+                        r.posix_scratch_size = if subject == 3 { 128 } else { 4096 };
                         // External SHM ownership stays outside Runtime's borrowed fields.
                         let mut shm = [0xa5u8; 4096];
-                        r.posix_shm = shm.as_mut_ptr() as Word;
+                        r.posix_scratch = shm.as_mut_ptr() as Word;
                         let value = (subject << 32) | node.id();
-                        let limit = len.min(4096).min(r.posix_shm_size);
+                        let limit = len.min(4096).min(r.posix_scratch_size);
                         let mut staged = [0u8; 4096];
                         let expected = procfs::read(&mut r, caller, value, offset, &mut staged[..limit]);
                         let mut expected_shm = shm;
@@ -837,7 +837,7 @@ fn pure_proc_shm_output_matches_staged_read_for_limits_offsets_and_scope() {
 fn proc_cpu_direct_reads_require_warm_inputs_and_preserve_unwritten_bytes() {
     let mut r = Runtime::new();
     let mut shm = [0xa5u8; 4096];
-    r.posix_shm = shm.as_mut_ptr() as Word;
+    r.posix_scratch = shm.as_mut_ptr() as Word;
     let stat = VirtualNode::ProcSystemStat.id();
     let info = VirtualNode::ProcCpuInfo.id();
     SMP_QUERIES.set(0);
@@ -851,9 +851,9 @@ fn proc_cpu_direct_reads_require_warm_inputs_and_preserve_unwritten_bytes() {
     for value in [stat, info] {
         for offset in [0, 5, 63, 4096, usize::MAX] {
             for len in [0, 1, 37, 4096, usize::MAX] {
-                r.posix_shm_size = if offset == 5 { 128 } else { 4096 };
+                r.posix_scratch_size = if offset == 5 { 128 } else { 4096 };
                 let mut expected = [0xa5; 4096];
-                let out = &mut expected[..len.min(r.posix_shm_size)];
+                let out = &mut expected[..len.min(r.posix_scratch_size)];
                 let amount = procfs::read(&mut r, 9, value, offset, out).unwrap();
                 shm.fill(0xa5);
                 assert_eq!(procfs::try_read_current_shm(&mut r, 9, value, offset, len), Some(Ok(amount)));
@@ -869,7 +869,7 @@ fn proc_shm_route_rejects_scratch_using_or_other_nodes_without_side_effects() {
     for node in [VirtualNode::ProcCmdline, VirtualNode::ProcUptime, VirtualNode::ProcSelfExe,
         VirtualNode::ProcMemInfo, VirtualNode::ProcNetArp, VirtualNode::DevZero] {
         let mut r = Runtime::new();
-        let mut shm = [0xa5u8; 4096]; r.posix_shm = shm.as_mut_ptr() as Word;
+        let mut shm = [0xa5u8; 4096]; r.posix_scratch = shm.as_mut_ptr() as Word;
         PROCESS_QUERIES.with(|count| count.set(0));
         assert_eq!(procfs::try_read_current_shm(&mut r, 9, (9 << 32) | node.id(), 0, 4096), None);
         assert_eq!(PROCESS_QUERIES.with(|count| count.get()), 0);

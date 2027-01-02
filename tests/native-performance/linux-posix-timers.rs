@@ -61,7 +61,7 @@ impl Process {
 struct Runtime {
     managed: Vec<Process>,
     scratch: Box<[u8; 4096]>,
-    posix_shm: Word,
+    posix_scratch: Word,
     monotonic_ticks: Word,
     monotonic_tick_hz: Word,
     realtime_anchor: Option<(Word, Word)>,
@@ -101,7 +101,7 @@ impl Runtime {
                     signals: signals::Signals::new(),
                 },
             ],
-            posix_shm: scratch.as_mut_ptr() as Word,
+            posix_scratch: scratch.as_mut_ptr() as Word,
             scratch,
             monotonic_ticks: 100,
             monotonic_tick_hz: 1000,
@@ -161,7 +161,7 @@ fn read_target_memory(runtime: &Runtime, _: Word, pointer: Word, bytes: Word) ->
         return Err(EFAULT);
     }
     unsafe {
-        std::ptr::copy_nonoverlapping(pointer as *const u8, runtime.posix_shm as *mut u8, bytes);
+        std::ptr::copy_nonoverlapping(pointer as *const u8, runtime.posix_scratch as *mut u8, bytes);
     }
     Ok(())
 }

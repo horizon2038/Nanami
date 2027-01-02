@@ -65,7 +65,7 @@ pub(super) fn setup(
     params: Word,
 ) -> Result<Word, i32> {
     read_target_memory(runtime, pid, params, 120)?;
-    let input = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u32, 30) };
+    let input = unsafe { core::slice::from_raw_parts(runtime.posix_scratch as *const u32, 30) };
     let flags = input[2];
     let requested_cq = input[1];
     if input[7..10].iter().any(|word| *word != 0) || flags & !(CQSIZE | CLAMP | NO_SQARRAY) != 0 {
@@ -101,7 +101,7 @@ pub(super) fn setup(
         store(runtime, memory, 40, cq_entries - 1)?;
         store(runtime, memory, 44, cq_entries)?;
         unsafe {
-            core::ptr::write_bytes(runtime.posix_shm as *mut u8, 0, 120);
+            core::ptr::write_bytes(runtime.posix_scratch as *mut u8, 0, 120);
         }
         for (index, value) in [
             (0, entries),
@@ -125,7 +125,7 @@ pub(super) fn setup(
             (26, 52),
         ] {
             unsafe {
-                ((runtime.posix_shm + index * 4) as *mut u32).write_unaligned(value);
+                ((runtime.posix_scratch + index * 4) as *mut u32).write_unaligned(value);
             }
         }
         write_target_memory(runtime, pid, params, 120)?;
@@ -538,18 +538,18 @@ pub(super) fn register(
     }
     let bytes = 16 + count * 8;
     read_target_memory(runtime, pid, arg, bytes)?;
-    if unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, bytes) }
+    if unsafe { core::slice::from_raw_parts(runtime.posix_scratch as *const u8, bytes) }
         .iter()
         .any(|byte| *byte != 0)
     {
         return Err(EINVAL);
     }
     unsafe {
-        core::ptr::write_bytes(runtime.posix_shm as *mut u8, 0, bytes);
-        *(runtime.posix_shm as *mut u8) = 55;
-        *((runtime.posix_shm + 1) as *mut u8) = count.min(56) as u8;
+        core::ptr::write_bytes(runtime.posix_scratch as *mut u8, 0, bytes);
+        *(runtime.posix_scratch as *mut u8) = 55;
+        *((runtime.posix_scratch + 1) as *mut u8) = count.min(56) as u8;
         for index in 0..count.min(56) {
-            let address = runtime.posix_shm + 16 + index * 8;
+            let address = runtime.posix_scratch + 16 + index * 8;
             *(address as *mut u8) = index as u8;
             if OPS.contains(&(index as u8)) {
                 ((address + 2) as *mut u16).write_unaligned(1);

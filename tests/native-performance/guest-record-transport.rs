@@ -16,7 +16,7 @@ fn copyin_owned(
     read_target_memory(r, pid, target, out.len())?;
     unsafe {
         core::ptr::copy_nonoverlapping(
-            r.posix_shm as *const MaybeUninit<u8>,
+            r.posix_scratch as *const MaybeUninit<u8>,
             out.as_mut_ptr(),
             out.len(),
         );
@@ -25,7 +25,7 @@ fn copyin_owned(
 }
 fn copyout_owned(r: &mut Runtime, pid: Word, target: Word, src: &[u8]) -> Result<(), i32> {
     unsafe {
-        core::ptr::copy_nonoverlapping(src.as_ptr(), r.posix_shm as *mut u8, src.len());
+        core::ptr::copy_nonoverlapping(src.as_ptr(), r.posix_scratch as *mut u8, src.len());
     }
     write_target_memory(r, pid, target, src.len())
 }

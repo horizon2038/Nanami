@@ -109,7 +109,7 @@ fn write_target_memory(runtime: &Runtime, _: Word, address: Word, bytes: Word) -
         return Err(EFAULT);
     }
     unsafe {
-        std::ptr::copy_nonoverlapping(runtime.posix_shm as *const u8, address as *mut u8, bytes);
+        std::ptr::copy_nonoverlapping(runtime.posix_scratch as *const u8, address as *mut u8, bytes);
     }
     Ok(())
 }
@@ -203,8 +203,8 @@ struct Runtime {
     input_queue: Word,
     graphics: [Graphics; 2],
     managed: [Process; 0],
-    posix_shm: Word,
-    posix_shm_size: Word,
+    posix_scratch: Word,
+    posix_scratch_size: Word,
 }
 impl Runtime {
     fn resume_guest(&mut self, _: usize, pcb: usize) -> Result<(), ()> {
@@ -216,8 +216,8 @@ impl Runtime {
             input_queue: 0,
             graphics: [Graphics::new(), Graphics::new()],
             managed: [],
-            posix_shm: 0,
-            posix_shm_size: 0,
+            posix_scratch: 0,
+            posix_scratch_size: 0,
         }
     }
     fn push_keyboard_event(&mut self, _: Word) {
@@ -302,8 +302,8 @@ fn evdev_reports_per_window_absinfo_and_keeps_the_raw_mouse_relative() {
     use input_device::sys_evdev_ioctl as ioctl;
     let mut r = Runtime::new();
     let mut scratch = [0u8; 96];
-    r.posix_shm = scratch.as_mut_ptr() as usize;
-    r.posix_shm_size = scratch.len();
+    r.posix_scratch = scratch.as_mut_ptr() as usize;
+    r.posix_scratch_size = scratch.len();
     let mouse = LinuxFile { kind: LinuxFileKind::EvdevMouse, resource: (1 << 32) | 8 };
     let raw = LinuxFile { resource: 8, ..mouse };
     let mut info = [0i32; 6];
@@ -336,8 +336,8 @@ fn evdev_reports_per_window_absinfo_and_keeps_the_raw_mouse_relative() {
 fn libevdev_queries_preserve_window_local_pressed_keys_after_queue_reads() {
     let mut runtime = Runtime::new();
     let mut scratch = [0u8; 256];
-    runtime.posix_shm = scratch.as_mut_ptr() as usize;
-    runtime.posix_shm_size = scratch.len();
+    runtime.posix_scratch = scratch.as_mut_ptr() as usize;
+    runtime.posix_scratch_size = scratch.len();
     let keyboard = LinuxFile {
         kind: LinuxFileKind::EvdevKeyboard,
         resource: (1 << 32) | 7,

@@ -11,6 +11,7 @@ const UTD_IMAGE: &[u8] = &[];
 mod context_api;
 mod notifications;
 
+pub use nanami_posix as posix;
 use nanami_runtime::ipc::{ServiceEvent, ServiceRequest};
 use nanami_runtime::{RequestError, Word};
 
@@ -69,16 +70,14 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
     nanami_runtime::ipc::bind_current_thread_notification(notification)
         .map_err(|e| log_error("[alter] bind notification failed: ", e))?;
 
-    let (posix_port, posix_provider) = connect_posix_service();
+    let posix = posix::Posix::connect(SLOT_VFS_SERVICE, ALTER_DEFAULT_SHM_BYTES)
+        .map_err(|e| log_error("[alter] VFS initialization failed: ", e))?;
     let timer_port = connect_timer_service();
-    let (posix_shm, posix_shm_size) =
-        nanami_client::posix::posix_attach_shared_memory(posix_port, ALTER_DEFAULT_SHM_BYTES)
-            .map_err(|e| log_error("[alter] posix shm attach failed: ", e))?;
-    use nanami_client::posix::FileIoQueue;
+    use posix::FileIoQueue;
     let queued_io_bytes = usize::from(FileIoQueue::configured() == FileIoQueue::Transfers)
-        * nanami_client::posix::POSIX_FILE_IO_CAPACITY;
+        * posix::POSIX_FILE_IO_CAPACITY;
     let (posix_direct_shm, posix_direct_shm_size) =
-        nanami_client::posix::posix_attach_direct_io(posix_port, ALTER_LINUX_FILE_IO_BYTES + queued_io_bytes)
+        posix.attach_direct_io(ALTER_LINUX_FILE_IO_BYTES + queued_io_bytes)
             .unwrap_or((0, 0));
 
     let service_pid = nanami_client::registry::register_service_with_pid(SERVICE_NAME)
@@ -91,9 +90,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
     nanami_runtime::bind_vm_worker(SLOT_VM_WORKER)?;
     let service_port = nanami_runtime::ipc::process_slot_descriptor(SLOT_SERVICE_PORT);
     let mut runtime = Runtime::new(
-        posix_port,
-        posix_shm,
-        posix_shm_size,
+        posix,
         posix_direct_shm,
         posix_direct_shm_size,
         0,
@@ -105,7 +102,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
     linux::deferred_mmap::set_read_actor_owner(&mut runtime, service_pid, service_port);
     #[cfg(not(target_arch = "x86_64"))]
     let _ = service_pid;
-    linux::queued_io::connect(&mut runtime, posix_provider);
+    linux::queued_io::connect(&mut runtime);
     let (scratch, scratch_bytes) = nanami_runtime::request_heap(ALTER_DEFAULT_SHM_BYTES)?;
     runtime.internal_shm = scratch;
     runtime.internal_shm_size = scratch_bytes;
@@ -192,6 +189,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
             }
             ServiceEvent::Notification { identifier, .. } => {
                 notifications.delivered();
+                linux::queued_io::notify(&runtime, identifier);
                 if identifier & nanami_client::timer::TIMER_NOTIFICATION_IDENTIFIER_BIT != 0 {
                     linux::handle_timer_notification(&mut runtime, identifier);
                 }
@@ -407,29 +405,6 @@ fn append_decimal(out: &mut [u8], pos: usize, value: Word) -> usize {
         out_pos = append_bytes(out, out_pos, &digits[count..count + 1]);
     }
     out_pos
-}
-
-fn connect_posix_service() -> (Word, Word) {
-    let mut tries = 0usize;
-    loop {
-        let registration = if linux::queued_io::enabled() {
-            nanami_client::registry::connect_service_with_pid(
-                nanami_client::registry::POSIX_SERVICE, SLOT_POSIX_SERVICE,
-            )
-        } else {
-            nanami_client::registry::connect_posix_service(SLOT_POSIX_SERVICE).map(|()| 0)
-        };
-        match registration {
-            Ok(provider) => return (nanami_runtime::ipc::process_slot_descriptor(SLOT_POSIX_SERVICE), provider),
-            Err(e) => {
-                if tries == 0 {
-                    log_request_error("[alter] waiting posix-service: ", e);
-                }
-                tries += 1;
-                nanami_runtime::yield_now();
-            }
-        }
-    }
 }
 
 fn connect_timer_service() -> Word {

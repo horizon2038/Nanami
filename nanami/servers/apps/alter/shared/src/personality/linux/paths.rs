@@ -30,13 +30,13 @@ pub(super) fn translate_guest_path_at(
     if offset
         .checked_add(len)
         .and_then(|value| value.checked_add(1))
-        .filter(|end| *end <= runtime.posix_shm_size)
+        .filter(|end| *end <= runtime.posix_scratch_size)
         .is_none()
     {
         return Err(ENAMETOOLONG);
     }
 
-    let base = runtime.posix_shm + offset;
+    let base = runtime.posix_scratch + offset;
     let rootfs = &runtime.managed_process(pid).ok_or(ESRCH)?.rootfs;
     if rootfs.proc_root != 0 { return Err(super::ENOENT); }
     if rootfs.root_len != 0 {
@@ -53,7 +53,7 @@ pub(super) fn translate_guest_path_at(
             .ok_or(ENAMETOOLONG)?;
         if offset
             .checked_add(host_len + 1)
-            .is_none_or(|end| end > runtime.posix_shm_size)
+            .is_none_or(|end| end > runtime.posix_scratch_size)
         {
             return Err(ENAMETOOLONG);
         }
@@ -106,7 +106,7 @@ pub(super) fn translate_guest_path_at(
     if offset
         .checked_add(new_len as Word)
         .and_then(|value| value.checked_add(1))
-        .filter(|end| *end <= runtime.posix_shm_size)
+        .filter(|end| *end <= runtime.posix_scratch_size)
         .is_none()
     {
         return Err(ENAMETOOLONG);
@@ -159,7 +159,7 @@ pub(super) fn path_has_component_prefix(base: Word, len: Word, prefix: &[u8]) ->
 
 pub(super) fn current_virtual_node(runtime: &Runtime, pid: Word, len: Word) -> Option<VirtualNode> {
     let path =
-        unsafe { ::core::slice::from_raw_parts(runtime.posix_shm as *const u8, len as usize) };
+        unsafe { ::core::slice::from_raw_parts(runtime.posix_scratch as *const u8, len as usize) };
     super::procfs::lookup(runtime, pid, path)
         .and_then(super::procfs::node)
         .or_else(|| virtual_fs::lookup(path, graphics_enabled(runtime, pid)))
@@ -205,7 +205,7 @@ pub(super) fn resolve_lexical_shm_path(
     // SHM is only read until the complete result is ready. Borrow its input;
     // keep staging the output so every failure leaves the input unchanged.
     let input = unsafe {
-        core::slice::from_raw_parts(runtime.posix_shm as *const u8, input_len)
+        core::slice::from_raw_parts(runtime.posix_scratch as *const u8, input_len)
     };
 
     let mut out = [0u8; LINUX_CWD_MAX];
@@ -248,8 +248,8 @@ pub(super) fn resolve_lexical_shm_path(
         out_len = 1;
     }
     unsafe {
-        ::core::ptr::copy_nonoverlapping(out.as_ptr(), runtime.posix_shm as *mut u8, out_len);
-        ::core::ptr::write((runtime.posix_shm + out_len as Word) as *mut u8, 0);
+        ::core::ptr::copy_nonoverlapping(out.as_ptr(), runtime.posix_scratch as *mut u8, out_len);
+        ::core::ptr::write((runtime.posix_scratch + out_len as Word) as *mut u8, 0);
     }
     Ok(out_len as Word)
 }

@@ -202,7 +202,7 @@ fn read_address(
         return Err(EINVAL);
     }
     read_target_memory(runtime, pid, pointer, len).map_err(|_| EFAULT)?;
-    let bytes = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, len) };
+    let bytes = unsafe { core::slice::from_raw_parts(runtime.posix_scratch as *const u8, len) };
     if u16::from_ne_bytes(bytes[..2].try_into().unwrap()) != AF_UNIX as u16 {
         return Err(EAFNOSUPPORT);
     }
@@ -239,7 +239,7 @@ fn address_name(
     unsafe {
         core::ptr::copy_nonoverlapping(
             address.bytes[2..].as_ptr(),
-            runtime.posix_shm as *mut u8,
+            runtime.posix_scratch as *mut u8,
             len,
         );
     }
@@ -251,7 +251,7 @@ fn address_name(
     }
     let len = resolve_current_shm_path(runtime, pid, len)?;
     let len = translate_guest_path_for_vfs(runtime, pid, len)?;
-    let stat = posix::posix_stat(runtime.posix_port, 0, len).map_err(map_path_request_error)?;
+    let stat = posix::posix_stat(&runtime.posix, 0, len).map_err(map_path_request_error)?;
     if stat.2 != posix::POSIX_FILE_TYPE_SOCKET {
         return Err(ECONNREFUSED);
     }
@@ -277,7 +277,7 @@ fn bind(runtime: &mut Runtime, pid: Word, id: Word, pointer: Word, len: Word) ->
     let (name, pin) = address_name(runtime, pid, address, true)?;
     if runtime.unix_sockets.find_name(&name).is_some() {
         if let Some(pin) = pin {
-            let _ = posix::posix_close(runtime.posix_port, pin);
+            let _ = posix::posix_close(&runtime.posix, pin);
         }
         return Err(EADDRINUSE);
     }
@@ -388,7 +388,7 @@ pub(super) fn write_address(
     unsafe {
         core::ptr::copy_nonoverlapping(
             address.bytes.as_ptr(),
-            runtime.posix_shm as *mut u8,
+            runtime.posix_scratch as *mut u8,
             address.len,
         );
     }
@@ -633,7 +633,7 @@ fn option(
         4
     };
     unsafe {
-        core::ptr::copy_nonoverlapping(output.as_ptr(), runtime.posix_shm as *mut u8, size);
+        core::ptr::copy_nonoverlapping(output.as_ptr(), runtime.posix_scratch as *mut u8, size);
     }
     write_target_memory(runtime, pid, args[3], size.min(capacity)).map_err(|_| EFAULT)?;
     write_u32_to_target(runtime, pid, args[4], size as u32).map(|_| 0)
@@ -886,7 +886,7 @@ pub(super) fn collect(runtime: &mut Runtime) {
         }
         super::epoll::forget_closed(runtime, 0, file(socket.id(), 0));
         if let Some(pin) = socket.inode_pin {
-            let _ = posix::posix_close(runtime.posix_port, pin);
+            let _ = posix::posix_close(&runtime.posix, pin);
         }
         for packet in socket.packets {
             for file in packet.rights {

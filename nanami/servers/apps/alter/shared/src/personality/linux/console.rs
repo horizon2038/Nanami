@@ -96,7 +96,7 @@ pub(super) fn read(
     if output == 0 {
         return Err(EFAULT);
     }
-    let len = len.min(runtime.posix_shm_size);
+    let len = len.min(runtime.posix_scratch_size);
     let id = file.resource >> 32;
     pump_input_events(runtime);
     let mut written = 0;
@@ -123,7 +123,7 @@ pub(super) fn read(
             byte
         };
         unsafe {
-            *((runtime.posix_shm + written) as *mut u8) = byte;
+            *((runtime.posix_scratch + written) as *mut u8) = byte;
         }
         written += 1;
     }
@@ -147,11 +147,11 @@ pub(super) fn write(
     if len == 0 {
         return Ok(0);
     }
-    let len = len.min(runtime.posix_shm_size);
+    let len = len.min(runtime.posix_scratch_size);
     read_target_memory(runtime, pid, input, len)?;
     let mut accepted = 0;
     while accepted < len {
-        let byte = unsafe { *((runtime.posix_shm + accepted) as *const u8) };
+        let byte = unsafe { *((runtime.posix_scratch + accepted) as *const u8) };
         if !state(runtime, file)?.mouse.command(byte) {
             break;
         }
@@ -168,7 +168,7 @@ fn reply(runtime: &Runtime, pid: Word, output: Word, bytes: &[u8]) -> Result<Wor
         return Err(EFAULT);
     }
     unsafe {
-        core::ptr::copy_nonoverlapping(bytes.as_ptr(), runtime.posix_shm as *mut u8, bytes.len());
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), runtime.posix_scratch as *mut u8, bytes.len());
     }
     write_target_memory(runtime, pid, output, bytes.len())?;
     Ok(0)
@@ -195,7 +195,7 @@ pub(super) fn ioctl(
             let mut mode = [0; 8];
             unsafe {
                 core::ptr::copy_nonoverlapping(
-                    runtime.posix_shm as *const u8,
+                    runtime.posix_scratch as *const u8,
                     mode.as_mut_ptr(),
                     8,
                 );
@@ -235,8 +235,8 @@ pub(super) fn ioctl(
         KDGKBTYPE => reply(runtime, pid, argument, &[2]), // KB_101
         KDGKBENT => {
             read_target_memory(runtime, pid, argument, 4)?;
-            let table = unsafe { *(runtime.posix_shm as *const u8) };
-            let key = unsafe { *((runtime.posix_shm + 1) as *const u8) };
+            let table = unsafe { *(runtime.posix_scratch as *const u8) };
+            let key = unsafe { *((runtime.posix_scratch + 1) as *const u8) };
             let value = keymap(table, key).to_le_bytes();
             reply(runtime, pid, argument, &[table, key, value[0], value[1]])
         }
@@ -253,7 +253,7 @@ pub(super) fn ioctl(
             if let Some(termios) = termios {
                 return reply(runtime, pid, argument, &termios);
             }
-            write_linux_termios(runtime.posix_shm, false, false);
+            write_linux_termios(runtime.posix_scratch, false, false);
             write_target_memory(runtime, pid, argument, LINUX_TERMIOS_BYTES)?;
             Ok(0)
         }
@@ -262,7 +262,7 @@ pub(super) fn ioctl(
             let mut termios = [0; 36];
             unsafe {
                 core::ptr::copy_nonoverlapping(
-                    runtime.posix_shm as *const u8,
+                    runtime.posix_scratch as *const u8,
                     termios.as_mut_ptr(),
                     36,
                 );

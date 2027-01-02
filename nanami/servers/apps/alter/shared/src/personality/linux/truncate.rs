@@ -29,7 +29,7 @@ pub(super) fn sys_fallocate(
     if file.resource & LINUX_O_ACCMODE == LINUX_O_RDONLY {
         return Err(EBADF);
     }
-    posix::posix_fallocate(runtime.posix_port, file.posix_fd, offset, length, mode)
+    posix::posix_fallocate(&runtime.posix, file.posix_fd, offset, length, mode)
         .map_err(map_request_error)?;
     Ok(0)
 }
@@ -50,6 +50,6 @@ pub(super) fn sys_ftruncate(
     {
         return Err(EINVAL);
     }
-    posix::posix_ftruncate(runtime.posix_port, file.posix_fd, length).map_err(map_request_error)?;
+    posix::posix_ftruncate(&runtime.posix, file.posix_fd, length).map_err(map_request_error)?;
     Ok(0)
 }

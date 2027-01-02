@@ -46,7 +46,7 @@ fn arguments(
         return Err(E2BIG); // Linux bounds extensible structures to one page.
     }
     read_target_memory(runtime, pid, context.args[0], size)?;
-    let bytes = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, size) };
+    let bytes = unsafe { core::slice::from_raw_parts(runtime.posix_scratch as *const u8, size) };
     if bytes
         .get(88..)
         .is_some_and(|tail| tail.iter().any(|byte| *byte != 0))

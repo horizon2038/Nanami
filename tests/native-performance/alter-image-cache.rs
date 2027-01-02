@@ -338,7 +338,7 @@ pub mod vfs {
     use super::*;
     pub use nanami_uapi::vfs::*;
     pub enum PathError { Filesystem(Word), Transport }
-    pub fn posix_rooted_open_request(port: Word, offset: Word) -> Result<(Word, Word), PathError> {
+    pub fn posix_rooted_open_request(&port: &Word, offset: Word) -> Result<(Word, Word), PathError> {
         assert_eq!(offset, 0);
         let request = unsafe { (port as *const PathRequest).read_unaligned() };
         let ids = unsafe { ((port + size_of::<PathRequest>()) as *const PathCredentials).read_unaligned() };
@@ -366,21 +366,22 @@ pub mod vfs {
     }
 }
 pub mod posix {
+    pub use super::vfs::posix_rooted_open_request;
     use super::*;
     pub const POSIX_STAT_INCLUDE_VERSION: Word = 2;
     pub const POSIX_STAT_REQUIRE_EXECUTABLE: Word = 16;
     pub const POSIX_FILE_TYPE_REGULAR: Word = 1;
-    pub fn posix_open(_: Word, _: Word, _: Word, _: Word) -> Result<Word, RequestError> {
+    pub fn posix_open(_: &Word, _: Word, _: Word, _: Word) -> Result<Word, RequestError> {
         BACKEND.with(|b| b.borrow_mut().opens += 1);
         Ok(7)
     }
-    pub fn posix_close(_: Word, fd: Word) -> Result<(), RequestError> {
+    pub fn posix_close(_: &Word, fd: Word) -> Result<(), RequestError> {
         assert_eq!(fd, 7);
         BACKEND.with(|b| b.borrow_mut().closes += 1);
         Ok(())
     }
     pub fn posix_fstat_flags(
-        _: Word,
+        _: &Word,
         fd: Word,
         flags: Word,
     ) -> Result<(Word, Word, Word, Word, Word), RequestError> {
@@ -402,9 +403,9 @@ pub mod posix {
 mod state {
     use super::*;
     pub struct Runtime {
-        pub posix_port: Word,
-        pub posix_shm: Word,
-        pub posix_shm_size: Word,
+        pub posix: Word,
+        pub posix_scratch: Word,
+        pub posix_scratch_size: Word,
         pub client_shm: Word,
         pub client_shm_size: Word,
         pub exec_image_buffer: Word,
@@ -415,13 +416,13 @@ mod state {
     }
     impl Runtime {
         pub fn posix_read_buffer_size(&self) -> Word {
-            self.posix_shm_size.min(65536)
+            self.posix_scratch_size.min(65536)
         }
-        pub fn posix_image_read_buffer_size(&self) -> Word { self.posix_shm_size }
+        pub fn posix_image_read_buffer_size(&self) -> Word { self.posix_scratch_size }
         pub fn pread_versioned_image(
             &self, fd: Word, size: Word, identity: Word,
         ) -> Result<Option<Word>, RequestError> {
-            if !BACKEND.with(|b| b.borrow().versioned_read) || size > self.posix_shm_size {
+            if !BACKEND.with(|b| b.borrow().versioned_read) || size > self.posix_scratch_size {
                 return Ok(None);
             }
             if !BACKEND.with(|b| {
@@ -448,18 +449,18 @@ mod state {
                     return Err(RequestError::Transport);
                 }
                 let count = len.min(b.bytes.len().saturating_sub(offset)).min(b.short_read.unwrap_or(usize::MAX));
-                assert!(out + count <= self.posix_shm_size);
+                assert!(out + count <= self.posix_scratch_size);
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         b.bytes.as_ptr().add(offset),
-                        (self.posix_shm + out) as *mut u8,
+                        (self.posix_scratch + out) as *mut u8,
                         count,
                     );
                 }
                 if b.change_during_read {
                     b.identity += 1 << 32;
                 }
-                Ok((count, self.posix_shm + out))
+                Ok((count, self.posix_scratch + out))
             })
         }
         pub fn read_posix(
@@ -818,9 +819,9 @@ fn fixture(shm: &mut [u8]) -> state::Runtime {
         }
     });
     state::Runtime {
-        posix_port: 1,
-        posix_shm: shm.as_mut_ptr() as Word,
-        posix_shm_size: shm.len(),
+        posix: 1,
+        posix_scratch: shm.as_mut_ptr() as Word,
+        posix_scratch_size: shm.len(),
         client_shm: shm.as_mut_ptr() as Word,
         client_shm_size: shm.len(),
         exec_image_buffer: 0,
@@ -842,7 +843,7 @@ fn guest_exec_checks_the_backing_ids_on_each_open_even_with_a_cached_image() {
     use loader::LoadError;
     let mut window = vec![0; 65536];
     let mut runtime = fixture(&mut window);
-    runtime.posix_port = runtime.posix_shm;
+    runtime.posix = runtime.posix_scratch;
     let ids = vfs::PathCredentials { uid: 70001, gid: 70002 };
     let access = Some((b"/root".as_slice(), ids));
     let mut exec = |native: &[u8]| {
@@ -874,7 +875,7 @@ fn guest_exec_checks_the_backing_ids_on_each_open_even_with_a_cached_image() {
 fn older_rooted_opens_keep_the_same_credentials_and_require_a_separate_stat() {
     let mut window = vec![0; 65536];
     let mut runtime = fixture(&mut window);
-    runtime.posix_port = runtime.posix_shm;
+    runtime.posix = runtime.posix_scratch;
     let ids = vfs::PathCredentials { uid: 70001, gid: 70002 };
     let access = Some((b"/root".as_slice(), ids));
     let mut open = || {
@@ -883,7 +884,7 @@ fn older_rooted_opens_keep_the_same_credentials_and_require_a_separate_stat() {
     };
     BACKEND.with_borrow_mut(|b| b.legacy_rooted_open = true);
     let fd = open().ok().unwrap();
-    posix::posix_close(runtime.posix_port, fd).unwrap();
+    posix::posix_close(&runtime.posix, fd).unwrap();
     BACKEND.with_borrow_mut(|b| b.deny_exec = true);
     assert!(matches!(open(), Err(loader::LoadError::PermissionDenied)));
     BACKEND.with_borrow(|b| assert_eq!((b.rooted_attempts, b.stat_calls, b.closes, b.opens), (4, 2, 2, 0)));
@@ -896,7 +897,7 @@ fn older_rooted_opens_keep_the_same_credentials_and_require_a_separate_stat() {
 fn guest_open_with_missing_stat_closes_its_fd_before_any_read_or_stat() {
     let mut window = vec![0xff; 65536];
     let mut runtime = fixture(&mut window);
-    runtime.posix_port = runtime.posix_shm;
+    runtime.posix = runtime.posix_scratch;
     window[..9].copy_from_slice(b"/root/elf");
     let ids = vfs::PathCredentials { uid: 70001, gid: 70002 };
     BACKEND.with_borrow_mut(|b| b.fail_stat = true);

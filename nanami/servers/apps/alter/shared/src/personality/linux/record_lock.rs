@@ -28,7 +28,7 @@ const _: () = assert!(BYTES == 32);
 fn stat(runtime: &mut Runtime, file: LinuxFile) -> Result<(Word, Word), i32> {
     let (inode, size, kind, _, _) = runtime
         .with_file_reader(file, |r| {
-            r.file_reader.fstat(r.posix_port, file.posix_fd, 0)
+            r.file_reader.fstat(&r.posix, file.posix_fd, 0)
         })
         .map_err(map_request_error)?;
     Ok((

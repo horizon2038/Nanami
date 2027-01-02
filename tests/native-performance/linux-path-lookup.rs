@@ -81,14 +81,8 @@ const LINUX_CWD_MAX: usize = 4096;
 const LINUX_AT_FDCWD: Word = (-100i32) as Word;
 mod posix {
     pub use nanami_uapi::posix::*;
-    pub fn posix_vfs_provider(_: usize) -> Result<usize, super::RequestError> {
-        super::PROVIDER.with(|p| {
-            let mut p = p.borrow_mut();
-            p.provider_queries += 1;
-            if p.direct_pid == 0 { Err(super::RequestError::Status(1)) } else { Ok(p.direct_pid) }
-        })
-    }
-    pub fn posix_stat(_: usize, _: usize, _: usize) -> Result<(usize, usize, usize, usize, usize), super::RequestError> {
+    pub use super::vfs::{posix_rooted_open_request, posix_rooted_open_granted_request, posix_rooted_open_cursor_granted_request, posix_path_request};
+    pub fn posix_stat(_: &usize, _: usize, _: usize) -> Result<(usize, usize, usize, usize, usize), super::RequestError> {
         super::PROVIDER.with(|provider| {
             let mut p = provider.borrow_mut();
             p.legacy_stats += 1;
@@ -98,11 +92,11 @@ mod posix {
             Ok((0, 0, p.stat_kind, 0, 0))
         })
     }
-    pub fn posix_close(_: usize, fd: usize) -> Result<(), i32> {
+    pub fn posix_close(_: &usize, fd: usize) -> Result<(), i32> {
         super::PROVIDER.with(|provider| provider.borrow_mut().closed.push(fd));
         Ok(())
     }
-    pub fn posix_open_mode(_: usize, offset: usize, bytes: usize, flags: usize, _: usize) -> Result<usize, super::RequestError> {
+    pub fn posix_open_mode(_: &usize, offset: usize, bytes: usize, flags: usize, _: usize) -> Result<usize, super::RequestError> {
         super::PROVIDER.with(|provider| {
             let mut p = provider.borrow_mut();
             p.legacy_opens += 1;
@@ -121,52 +115,24 @@ mod arch {
 #[path = "../../nanami/servers/apps/alter/shared/src/common/virtual_fs.rs"]
 mod virtual_fs;
 use virtual_fs::VirtualNode;
-mod abi { pub const SLOT_VFS_SERVICE: usize = 33; }
-mod ipc { pub fn process_slot_descriptor(slot: usize) -> usize { slot } }
-mod registry {
-    pub const VFS_SERVICE: &str = "vfs-service";
-    pub fn connect_service_with_pid(name: &str, slot: usize) -> Result<usize, super::RequestError> {
-        assert_eq!((name, slot), (VFS_SERVICE, super::abi::SLOT_VFS_SERVICE));
-        super::PROVIDER.with(|p| {
-            let mut p = p.borrow_mut();
-            p.connections += 1;
-            if p.registry_pid == 0 { Err(super::RequestError::Status(1)) } else { Ok(p.registry_pid) }
-        })
-    }
-}
-#[path = "../../nanami/servers/apps/alter/shared/src/common/rooted_channel.rs"]
-mod rooted_channel;
 mod vfs {
-    pub fn vfs_watch_add(_: usize, _: usize, _: usize, _: usize, _: u32) -> Result<(usize, bool), PathError> {
-        Err(PathError::Filesystem(VFS_PATH_ERROR_UNSUPPORTED))
-    }
     use super::*;
     pub use nanami_uapi::vfs::*;
     pub enum PathError {
         Transport(i32),
         Filesystem(Word),
     }
-    pub fn vfs_attach_shared_memory(port: Word, size: Word) -> Result<(Word, Word), RequestError> {
-        assert_eq!((port, size), (abi::SLOT_VFS_SERVICE, 65536));
-        PROVIDER.with(|p| {
-            let mut p = p.borrow_mut(); p.attachments += 1;
-            if p.attach_fails { Err(RequestError::Status(1)) } else { Ok((p.direct_shm, p.direct_size)) }
-        })
-    }
-    pub fn vfs_path_request(_: Word, descriptor: Word) -> Result<(Word, Word), PathError> {
-        path_request(true, descriptor)
-    }
-    pub fn posix_rooted_open_request(port: Word, descriptor: Word) -> Result<(Word, Word), PathError> {
+    pub fn posix_rooted_open_request(port: &Word, descriptor: Word) -> Result<(Word, Word), PathError> {
         posix_path_request(port, descriptor)
     }
-    pub fn posix_rooted_open_granted_request(port: Word, descriptor: Word) -> Result<(Word, Word), PathError> {
+    pub fn posix_rooted_open_granted_request(port: &Word, descriptor: Word) -> Result<(Word, Word), PathError> {
         let unsupported = PROVIDER.with(|p| { let mut p=p.borrow_mut(); p.granted_open_calls+=1; p.unsupported_grant });
         if unsupported { return Err(PathError::Filesystem(VFS_PATH_ERROR_UNSUPPORTED)); }
         let (bytes, kind) = posix_rooted_open_request(port, descriptor)?;
         let grant = PROVIDER.with(|p| p.borrow().grant);
         Ok((bytes, kind | (grant << VFS_OPEN_GRANT_TYPE_BITS)))
     }
-    pub fn posix_rooted_open_cursor_granted_request(port: Word, descriptor: Word) -> Result<(Word, Word), PathError> {
+    pub fn posix_rooted_open_cursor_granted_request(port: &Word, descriptor: Word) -> Result<(Word, Word), PathError> {
         let (unsupported, transport) = PROVIDER.with(|p| {
             let mut p=p.borrow_mut(); p.cursor_open_calls+=1; (p.unsupported_cursor,p.cursor_transport)
         });
@@ -176,17 +142,11 @@ mod vfs {
         let grant = PROVIDER.with(|p| p.borrow().grant);
         Ok((bytes, kind | (grant << VFS_OPEN_GRANT_TYPE_BITS) | if grant != 0 { VFS_OPEN_CURSOR_TYPE_FLAG } else { 0 }))
     }
-    pub fn posix_path_request(_: Word, descriptor: Word) -> Result<(Word, Word), PathError> {
-        path_request(false, descriptor)
-    }
-    fn path_request(direct: bool, descriptor: Word) -> Result<(Word, Word), PathError> {
+    pub fn posix_path_request(_: &Word, descriptor: Word) -> Result<(Word, Word), PathError> {
         PROVIDER.with(|p| {
             let mut p = p.borrow_mut();
-            let base = if direct {
-                p.direct_calls += 1;
-                if p.direct_transport_error { return Err(PathError::Transport(EIO)); }
-                p.direct_shm
-            } else { p.proxy_calls += 1; p.shm };
+            p.path_calls += 1;
+            let base = p.shm;
             let request = unsafe { ((base + descriptor) as *const PathRequest).read_unaligned() };
             let root = unsafe {
                 std::slice::from_raw_parts(
@@ -220,11 +180,10 @@ mod vfs {
             if request.operation == VFS_PATH_OPEN_READONLY && p.unsupported_open {
                 return Err(PathError::Filesystem(VFS_PATH_ERROR_UNSUPPORTED));
             }
-            if direct && request.operation == VFS_PATH_STAT {
+            if request.operation == VFS_PATH_STAT {
                 return Ok((p.metadata.inode, p.metadata.size | (p.metadata.file_type << VFS_STAT_TYPE_SHIFT)));
             }
             if PathCreate::opens_file(request.operation) {
-                assert!(!direct);
                 if request.operation == VFS_PATH_CREATE_SOCKET {
                     return Ok((21, 71_234));
                 }
@@ -263,15 +222,13 @@ mod vfs {
                 );
             }
             Ok((
-                (if direct { p.direct_reply_bytes } else { None }).or(p.reply_bytes).unwrap_or(metadata_bytes + payload.len()),
+                p.reply_bytes.unwrap_or(metadata_bytes + payload.len()),
                 p.reply_type.unwrap_or(p.metadata.file_type),
             ))
         })
     }
 }
 use vfs::*;
-#[path = "linux-path-lookup/direct.rs"]
-mod direct_tests;
 
 #[test]
 fn granted_rooted_open_retains_the_token_with_the_owned_linux_file() {
@@ -286,7 +243,7 @@ fn granted_rooted_open_retains_the_token_with_the_owned_linux_file() {
 }
 
 #[test]
-fn legacy_posix_disables_granted_entry_after_one_unsupported_probe() {
+fn unsupported_vfs_grants_disable_repeated_probes() {
     let mut r=Runtime::new();r.rooted_grants=1;
     PROVIDER.with(|p|p.borrow_mut().unsupported_grant=true);
     for _ in 0..2 {
@@ -315,7 +272,7 @@ fn cursor_open_records_only_a_negotiated_regular_file_and_preserves_the_opaque_t
 }
 
 #[test]
-fn cursor_negotiation_remembers_old_posix_without_losing_positioned_grants() {
+fn unsupported_vfs_cursors_keep_positioned_grants() {
     for grants in [true,false] {
         let mut r=Runtime::new();r.rooted_grants=2;
         PROVIDER.with(|p| {let mut p=p.borrow_mut();p.unsupported_cursor=true;p.unsupported_grant=!grants;p.grant=if grants {71}else{0};});
@@ -335,7 +292,7 @@ fn cursor_open_transport_failure_is_not_a_signal_to_acquire_another_descriptor()
     let n=r.path(b"value");
     assert!(matches!(namespace::resolve_for_open(&mut r,1,LINUX_AT_FDCWD,n,true,0),Err(EIO)));
     assert_eq!(r.rooted_grants,2);
-    PROVIDER.with(|p| {let p=p.borrow();assert_eq!((p.cursor_open_calls,p.granted_open_calls,p.proxy_calls),(1,0,0));assert!(p.closed.is_empty());});
+    PROVIDER.with(|p| {let p=p.borrow();assert_eq!((p.cursor_open_calls,p.granted_open_calls,p.path_calls),(1,0,0));assert!(p.closed.is_empty());});
 }
 
 #[test]
@@ -361,10 +318,7 @@ struct Provider {
     cursor_open_calls: usize, unsupported_cursor: bool, cursor_transport: bool,
     grant: Word, granted_open_calls: usize, unsupported_grant: bool,
     shm: Word,
-    direct_shm: Word, direct_size: Word, direct_pid: Word, registry_pid: Word,
-    provider_queries: usize, connections: usize, attachments: usize,
-    direct_calls: usize, proxy_calls: usize, direct_transport_error: bool,
-    attach_fails: bool, direct_reply_bytes: Option<Word>,
+    path_calls: usize,
     requests: Vec<PathRequest>,
     inputs: Vec<Vec<u8>>,
     metadata: PathMetadata,
@@ -396,10 +350,7 @@ impl Provider {
             cursor_open_calls: 0, unsupported_cursor: false, cursor_transport: false,
             grant: 0, granted_open_calls: 0, unsupported_grant: false,
             shm,
-            direct_shm: 0, direct_size: 65536, direct_pid: 0, registry_pid: 42,
-            provider_queries: 0, connections: 0, attachments: 0,
-            direct_calls: 0, proxy_calls: 0, direct_transport_error: false,
-            attach_fails: false, direct_reply_bytes: None,
+            path_calls: 0,
             requests: Vec::new(),
             inputs: Vec::new(),
             metadata: PathMetadata {
@@ -476,10 +427,9 @@ struct Runtime {
     #[cfg(feature = "syscall-scope")]
     scope_tick: std::cell::Cell<u64>,
     rooted_grants: u8,
-    posix_port: Word,
-    rooted_channel: rooted_channel::Channel,
-    posix_shm: Word,
-    posix_shm_size: Word,
+    posix: Word,
+    posix_scratch: Word,
+    posix_scratch_size: Word,
     process: Process,
     file: LinuxFile,
     buffer: Box<[u8; 65536]>,
@@ -505,10 +455,9 @@ impl Runtime {
             #[cfg(feature = "syscall-scope")]
             scope_tick: std::cell::Cell::new(0),
             rooted_grants: 0,
-            posix_port: 1,
-            rooted_channel: rooted_channel::Channel::new(),
-            posix_shm: shm,
-            posix_shm_size: buffer.len(),
+            posix: 1,
+            posix_scratch: shm,
+            posix_scratch_size: buffer.len(),
             process,
             file: LinuxFile {
                 grant: 0,
@@ -566,11 +515,11 @@ fn translate_guest_path_for_vfs(runtime: &mut Runtime, _: Word, bytes: Word) -> 
     Ok(bytes)
 }
 fn current_virtual_node(runtime: &Runtime, _: Word, bytes: Word) -> Option<VirtualNode> {
-    let path = unsafe { std::slice::from_raw_parts(runtime.posix_shm as *const u8, bytes) };
+    let path = unsafe { std::slice::from_raw_parts(runtime.posix_scratch as *const u8, bytes) };
     if path == b"/" { Some(VirtualNode::Root) } else { None }
 }
 fn open_virtual_path(runtime: &mut Runtime, _: Word, bytes: Word, _: Word) -> Result<Option<Word>, i32> {
-    Ok(if current_virtual_node(runtime, 1, bytes).is_some() || is_linux_virtual_path(runtime.posix_shm, bytes) {
+    Ok(if current_virtual_node(runtime, 1, bytes).is_some() || is_linux_virtual_path(runtime.posix_scratch, bytes) {
         Some(33)
     } else { None })
 }
@@ -616,7 +565,7 @@ fn read_c_string(runtime: &Runtime, _: Word, pointer: Word) -> Result<Word, i32>
     for index in 0..LINUX_CWD_MAX {
         let byte = unsafe { ((pointer + index) as *const u8).read() };
         if byte == 0 { return Ok(index); }
-        unsafe { ((runtime.posix_shm + index) as *mut u8).write(byte); }
+        unsafe { ((runtime.posix_scratch + index) as *mut u8).write(byte); }
     }
     Err(ENAMETOOLONG)
 }
@@ -629,7 +578,7 @@ mod filesystem {
         if output == 0 && bytes != 0 { return Err(EFAULT); }
         if bytes == 0 { return Err(EINVAL); }
         let count = namespace::readlink_current_path(r, pid, size, bytes.min(4096))?;
-        unsafe { std::ptr::copy_nonoverlapping(r.posix_shm as *const u8, output as *mut u8, count); }
+        unsafe { std::ptr::copy_nonoverlapping(r.posix_scratch as *const u8, output as *mut u8, count); }
         Ok(count)
     }
     pub fn creation_mode(_: &Runtime, _: Word, mode: Word) -> Result<Word, i32> { Ok(mode) }
@@ -798,7 +747,7 @@ fn cwd_commit_borrows_resolved_shm_and_removes_the_fchdir_vector() {
         assert_eq!(result, Ok(0));
         assert_eq!(&r.process.cwd[..r.process.cwd_len], canonical);
         counts.push(allocations);
-        borrowed.push(r.cwd_source == r.posix_shm);
+        borrowed.push(r.cwd_source == r.posix_scratch);
     }
     println!("CWD-PATH-BORROW fchdir/chdir/virtual-allocations={counts:?} commit-from-shm={borrowed:?}");
     // One allocation remains in the transport mock's captured input Vec.
@@ -826,7 +775,7 @@ fn legacy_chdir_stages_guest_cwd_across_translation_and_keeps_failure_state() {
             assert!(r.buffer.starts_with(b"/test/rootfs/guest-target"));
             if result.is_ok() {
                 assert_eq!(&r.process.cwd[..r.process.cwd_len], b"/guest-target");
-                assert_ne!(r.cwd_source, r.posix_shm);
+                assert_ne!(r.cwd_source, r.posix_scratch);
             } else {
                 assert_eq!(&r.process.cwd[..r.process.cwd_len], b"/lib");
                 assert_eq!(r.cwd_source, 0);
@@ -1738,7 +1687,7 @@ fn request_limits_precede_writes_and_nonoutput_replies_preserve_existing_bytes()
         0xc000 + 512 + LINUX_CWD_MAX + 4096 + 127 - 1,
     ] {
         let mut r = Runtime::new();
-        r.posix_shm_size = size;
+        r.posix_scratch_size = size;
         r.buffer.fill(0xa5);
         assert_eq!(
             namespace::request_path(
@@ -2131,11 +2080,6 @@ fn terminal_dot_components_and_root_are_never_removed() {
 #[test]
 fn rooted_queries_bind_the_callers_ids_and_clear_the_flag_for_the_next_process() {
     let mut r = Runtime::new();
-    let mut shared = vec![0u8; 65536];
-    PROVIDER.with_borrow_mut(|p| {
-        p.direct_pid = 42;
-        p.direct_shm = shared.as_mut_ptr() as Word;
-    });
     let ids = PathCredentials { uid: 70_001, gid: 70_002 };
     for caller in [PathCredentials::default(), ids, PathCredentials::default()] {
         r.process.rootfs.credentials = caller;
@@ -2151,5 +2095,5 @@ fn rooted_queries_bind_the_callers_ids_and_clear_the_flag_for_the_next_process()
             }
         });
     }
-    PROVIDER.with_borrow(|p| assert_eq!((p.direct_calls, p.proxy_calls), (2, 1)));
+    PROVIDER.with_borrow(|p| assert_eq!(p.path_calls, 3));
 }

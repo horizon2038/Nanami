@@ -59,10 +59,6 @@ impl LinuxFile {
 }
 #[path = "../../nanami/servers/apps/alter/shared/src/common/file_reader.rs"]
 mod file_reader;
-struct Channel;
-impl Channel {
-    fn port(&mut self, _: Word) -> Option<Word> { Some(22) }
-}
 mod reader_scope {
     use super::*;
     mod production {
@@ -74,10 +70,9 @@ mod pipe_state;
 use pipe_state::LinuxPipe as Pipe;
 struct Runtime {
     file_reader: file_reader::Reader,
-    rooted_channel: Channel,
     posix_direct_shm: Word,
-    posix_port: Word,
-    posix_shm: Word,
+    posix: posix::Posix,
+    posix_scratch: Word,
     terminal_port: Word,
     terminal_shm: Word,
     network_port: Word,
@@ -120,7 +115,7 @@ fn send(bytes: usize) -> Result<Word, i32> {
 }
 impl Runtime {
     fn seek_posix(&self, fd: Word, offset: Word, whence: Word) -> Result<Word, i32> {
-        self.file_reader.seek(fd, offset, whence).unwrap_or_else(|| posix::posix_seek(self.posix_port, fd, offset, whence))
+        self.file_reader.seek(fd, offset, whence).unwrap_or_else(|| posix::posix_seek(&self.posix, fd, offset, whence))
     }
     fn linux_file(&self, _: Word, fd: Word) -> Option<LinuxFile> {
         match fd {
@@ -130,14 +125,14 @@ impl Runtime {
         }
     }
     fn posix_write_buffer(&self) -> (Word, Word) {
-        (self.posix_shm, 64)
+        (self.posix_scratch, 64)
     }
     fn posix_read_buffer_size(&self) -> Word {
         64
     }
     fn pread_posix(&self, fd: Word, output: Word, len: Word, offset: Word) -> Result<(Word, Word), i32> {
         if let Some(Ok(bytes)) = self.file_reader.pread(fd, output, len, offset) {
-            return Ok((bytes, self.posix_shm));
+            return Ok((bytes, self.posix_scratch));
         }
         BACKEND.with(|backend| {
             let b = backend.borrow();
@@ -146,12 +141,12 @@ impl Runtime {
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         b.data.as_ptr().add(offset),
-                        self.posix_shm as *mut u8,
+                        self.posix_scratch as *mut u8,
                         len,
                     );
                 }
             }
-            Ok((len, self.posix_shm))
+            Ok((len, self.posix_scratch))
         })
     }
     fn write_posix(&self, _: Word, _: Word, len: Word, _: Option<Word>) -> Result<Word, i32> {
@@ -162,22 +157,24 @@ impl Runtime {
     }
 }
 mod posix {
+    pub struct Posix;
+    impl Posix { pub fn vfs_endpoint(&self) -> (Word, Word) { (22, 503) } }
     use super::*;
     pub const POSIX_FILE_TYPE_REGULAR: Word = 1;
     pub const POSIX_O_APPEND: Word = 8;
     pub const POSIX_SEEK_SET: Word = 0;
     pub const POSIX_SEEK_CUR: Word = 1;
-    pub fn posix_fstat(_: Word, _: Word) -> Result<(Word, Word, Word, Word, Word), i32> {
+    pub fn posix_fstat(_: &Posix, _: Word) -> Result<(Word, Word, Word, Word, Word), i32> {
         BACKEND.with(|b| b.borrow_mut().proxy_stats += 1);
         Ok((1, 100, POSIX_FILE_TYPE_REGULAR, 0, 0))
     }
-    pub fn posix_fstat_flags(port: Word, fd: Word, _: Word) -> Result<(Word, Word, Word, Word, Word), i32> {
+    pub fn posix_fstat_flags(port: &Posix, fd: Word, _: Word) -> Result<(Word, Word, Word, Word, Word), i32> {
         posix_fstat(port, fd)
     }
-    pub fn posix_fcntl_status_flags(_: Word, _: Word, _: Option<Word>) -> Result<Word, i32> {
+    pub fn posix_fcntl_status_flags(_: &Posix, _: Word, _: Option<Word>) -> Result<Word, i32> {
         BACKEND.with(|b| Ok(b.borrow().flags))
     }
-    pub fn posix_seek(_: Word, _: Word, offset: Word, whence: Word) -> Result<Word, i32> {
+    pub fn posix_seek(_: &Posix, _: Word, offset: Word, whence: Word) -> Result<Word, i32> {
         BACKEND.with(|b| {
             let mut b = b.borrow_mut();
             if whence == POSIX_SEEK_SET {
@@ -197,8 +194,8 @@ mod vfs {
         let read=vfs_pread_granted(port,grant,position,bytes,output)?;
         BACKEND.with(|b|b.borrow_mut().position=position+read);Ok(read)
     }
-    pub fn vfs_seek_cursor_granted(port: Word, _: Word, offset: Word, whence: Word) -> Result<Word, i32> {
-        posix::posix_seek(port,0,offset,whence)
+    pub fn vfs_seek_cursor_granted(_port: Word, _: Word, offset: Word, whence: Word) -> Result<Word, i32> {
+        posix::posix_seek(&posix::Posix,0,offset,whence)
     }
     pub fn vfs_fstat_granted(_: Word, _: Word, _: Word) -> Result<(Word, Word, Word), i32> {
         BACKEND.with(|b| {
@@ -265,7 +262,7 @@ fn read_target_memory(runtime: &Runtime, _: Word, address: Word, len: Word) -> R
         return Err(EFAULT);
     }
     unsafe {
-        std::ptr::copy_nonoverlapping(address as *const u8, runtime.posix_shm as *mut u8, len);
+        std::ptr::copy_nonoverlapping(address as *const u8, runtime.posix_scratch as *mut u8, len);
     }
     Ok(())
 }
@@ -274,7 +271,7 @@ fn write_target_memory(runtime: &Runtime, _: Word, address: Word, len: Word) -> 
         return Err(EFAULT);
     }
     unsafe {
-        std::ptr::copy_nonoverlapping(runtime.posix_shm as *const u8, address as *mut u8, len);
+        std::ptr::copy_nonoverlapping(runtime.posix_scratch as *const u8, address as *mut u8, len);
     }
     Ok(())
 }
@@ -297,10 +294,9 @@ fn setup() -> (Box<[u8; 128]>, Runtime) {
     let mut pipe_storage = Box::new([0; LINUX_PIPE_BYTES]);
     let runtime = Runtime {
         file_reader: file_reader::Reader::EMPTY,
-        rooted_channel: Channel,
-        posix_direct_shm: address,
-        posix_port: 1,
-        posix_shm: address,
+            posix_direct_shm: address,
+        posix: posix::Posix,
+        posix_scratch: address,
         terminal_port: 2,
         terminal_shm: address,
         network_port: 3,

@@ -67,10 +67,7 @@ pub(super) fn start(runtime: &mut Runtime) {
         return;
     }
     let result = (|| {
-        let (port, provider) = runtime
-            .rooted_channel
-            .endpoint(runtime.posix_port)
-            .ok_or(RequestError::Unsupported)?;
+        let (port, provider) = runtime.posix.vfs_endpoint();
         let pid = read_worker::spawn(state.owner, provider)?;
         if pid == 0 {
             return Err(RequestError::Protocol);

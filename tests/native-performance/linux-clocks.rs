@@ -188,7 +188,7 @@ struct Runtime {
     audio: deferred_mmap::Controller,
     deferred_mmap: deferred_mmap::Controller,
     poll_objects: PollObjects,
-    posix_shm: Word,
+    posix_scratch: Word,
     timer_port: Word,
     clock_reader: timer::MonotonicReader,
     monotonic_ticks: Word,
@@ -525,7 +525,7 @@ fn absent_timer_does_not_query_zero_or_fabricate_time_and_can_connect_later() {
 }
 fn sleep(runtime: &mut Runtime, pid: Word, ns: Word) -> EmulationAction {
     let mut request = [ns / 1_000_000_000, ns % 1_000_000_000];
-    runtime.posix_shm = request.as_mut_ptr() as Word;
+    runtime.posix_scratch = request.as_mut_ptr() as Word;
     sys_nanosleep_action(
         runtime,
         pid,
@@ -596,7 +596,7 @@ fn timer_notification_reads_stopped_rows_without_pid_queries() {
 fn clock_queries_sample_time_without_creating_periodic_notifications() {
     let mut runtime = runtime(1_000_000_000);
     let mut timespec = [0usize; 2];
-    runtime.posix_shm = timespec.as_mut_ptr() as Word;
+    runtime.posix_scratch = timespec.as_mut_ptr() as Word;
     for ticks in [123, 1_234_567_890] {
         FAKE.with(|fake| fake.borrow_mut().ticks = ticks);
         sys_clock_gettime(&mut runtime, 1, 1, 1).unwrap();
@@ -612,7 +612,7 @@ fn clock_queries_sample_time_without_creating_periodic_notifications() {
 fn timespec_fraction_preserves_non_divisor_frequency() {
     let mut runtime = runtime(3);
     let mut timespec = [0usize; 2];
-    runtime.posix_shm = timespec.as_mut_ptr() as Word;
+    runtime.posix_scratch = timespec.as_mut_ptr() as Word;
     FAKE.with(|fake| fake.borrow_mut().ticks = 2);
     sys_clock_gettime(&mut runtime, 1, 1, 1).unwrap();
     assert_eq!(timespec, [0, 666_666_666]);
@@ -622,7 +622,7 @@ fn timespec_fraction_preserves_non_divisor_frequency() {
 fn realtime_and_gettimeofday_share_one_rtc_anchor_but_always_sample_current_time() {
     let mut runtime = runtime(1_000_000_000);
     let mut result = [0usize; 2];
-    runtime.posix_shm = result.as_mut_ptr() as Word;
+    runtime.posix_scratch = result.as_mut_ptr() as Word;
     FAKE.with(|fake| fake.borrow_mut().ticks = 10_000_000_000);
     sys_clock_gettime(&mut runtime, 1, 0, 1).unwrap();
     assert_eq!(result, [951827696, 0]); // 2000-02-29 12:34:56 UTC
@@ -659,7 +659,7 @@ fn time_null_returns_unix_seconds_without_touching_guest_memory() {
 fn time_writes_exactly_eight_bytes_and_shares_the_realtime_anchor() {
     let mut runtime = runtime(3);
     let mut staging = [0usize, Word::MAX];
-    runtime.posix_shm = staging.as_mut_ptr() as Word;
+    runtime.posix_scratch = staging.as_mut_ptr() as Word;
     // The ABI uses a 64-bit time_t even after the 2038 boundary.
     runtime.realtime_anchor = Some((2_200_000_000, 0));
     FAKE.with(|f| f.borrow_mut().ticks = 7);
@@ -678,7 +678,7 @@ fn time_writes_exactly_eight_bytes_and_shares_the_realtime_anchor() {
 fn time_reports_bad_destinations_and_clock_failures() {
     let mut runtime = runtime(1_000_000_000);
     let mut staging = [0usize];
-    runtime.posix_shm = staging.as_mut_ptr() as Word;
+    runtime.posix_scratch = staging.as_mut_ptr() as Word;
     FAKE.with(|f| f.borrow_mut().write_error = true);
     assert_eq!(sys_time(&mut runtime, 1, 1), Err(EFAULT));
     FAKE.with(|f| {
@@ -699,7 +699,7 @@ fn clock_sleep(
     flags: Word,
     request: &mut [Word; 2],
 ) -> EmulationAction {
-    runtime.posix_shm = request.as_mut_ptr() as Word;
+    runtime.posix_scratch = request.as_mut_ptr() as Word;
     sys_clock_nanosleep_action(
         runtime,
         1,
@@ -717,7 +717,7 @@ fn nanosecond_sleep_deadlines_keep_saturation_and_absolute_relative_bases() {
             for nanos in [0usize, 1, 999_999_999] {
                 for absolute in [false, true] {
                     let mut r = runtime(hz); FAKE.with_borrow_mut(|f| f.ticks = 17);
-                    let mut request = [seconds, nanos]; r.posix_shm = request.as_mut_ptr() as Word;
+                    let mut request = [seconds, nanos]; r.posix_scratch = request.as_mut_ptr() as Word;
                     let ticks = (seconds as u128 * hz as u128 + (nanos as u128 * hz as u128).div_ceil(1_000_000_000)).min(Word::MAX as u128) as Word;
                     let deadline = (if absolute { 0usize } else { 17usize }).saturating_add(ticks);
                     let expected = if (seconds == 0 && nanos == 0 && !absolute) || deadline <= 17 { None } else { Some(deadline) };
@@ -837,7 +837,7 @@ fn clock_sleep_validates_requests_and_rolls_back_failed_alarm() {
 fn thread_cpu_clock_shares_only_runnable_intervals_and_does_not_double_resume() {
     let mut r = runtime(1000);
     let mut scratch = [0u64; 2];
-    r.posix_shm = scratch.as_mut_ptr() as Word;
+    r.posix_scratch = scratch.as_mut_ptr() as Word;
     let mut ts = [0u64; 2];
     let out = ts.as_mut_ptr() as Word;
     FAKE.with_borrow_mut(|f| { f.ticks = 5000; f.cores = 2; });
@@ -1167,7 +1167,7 @@ mod cpu_transitions;
 fn process_clock_follows_the_group_through_exit_reap_and_slot_reuse() {
     let mut r = runtime(1_000_000_000);
     let mut scratch = [0u64; 2];
-    r.posix_shm = scratch.as_mut_ptr() as Word;
+    r.posix_scratch = scratch.as_mut_ptr() as Word;
     for pid in 1..=4 {
         // A CLONE_VM process shares the VM but owns its own CPU time.
         r.managed[pid - 1].tgid = if pid == 4 { 4 } else { 1 };
@@ -1221,7 +1221,7 @@ fn polling_does_not_round_every_runnable_share_down_to_zero() {
 fn encoded_scheduler_clocks_resolve_the_task_at_each_query() {
     let mut r = runtime(1_000_000_000);
     let mut scratch = [0u64; 2];
-    r.posix_shm = scratch.as_mut_ptr() as Word;
+    r.posix_scratch = scratch.as_mut_ptr() as Word;
     r.managed[1].tgid = 1;
     for pid in 1..=4 {
         r.note_guest_cpu(pid, Some(pid - 1));
@@ -1258,7 +1258,7 @@ fn encoded_scheduler_clocks_resolve_the_task_at_each_query() {
 fn scheduler_clock_ids_obey_the_callers_pid_namespace() {
     let mut r = runtime(1_000_000_000);
     let mut scratch = [0u64; 2];
-    r.posix_shm = scratch.as_mut_ptr() as Word;
+    r.posix_scratch = scratch.as_mut_ptr() as Word;
     let inner = namespace::PidNamespace::INITIAL.child(3);
     r.managed[2].rootfs.pid_namespace = inner;
     r.managed[3].rootfs.pid_namespace = inner;
@@ -1643,7 +1643,7 @@ fn zero_sleep_is_immediate_and_arm_error_does_not_park_guest() {
 fn continuous_resolution_uses_metadata_but_time_still_samples_the_clock() {
     let mut runtime = runtime(1_000_000_000);
     let mut scratch = [0u64; 2];
-    runtime.posix_shm = scratch.as_mut_ptr() as Word;
+    runtime.posix_scratch = scratch.as_mut_ptr() as Word;
     let mut ts = [0u64; 2];
     let pointer = ts.as_mut_ptr() as Word;
     FAKE.with_borrow_mut(|f| f.continuous_hz = Some(f.hz));
@@ -1660,7 +1660,7 @@ fn continuous_resolution_uses_metadata_but_time_still_samples_the_clock() {
 fn clock_getres_reports_backend_tick_and_accepts_null_destination() {
     let mut runtime = runtime(250);
     let mut scratch = [0u64; 2];
-    runtime.posix_shm = scratch.as_mut_ptr() as Word;
+    runtime.posix_scratch = scratch.as_mut_ptr() as Word;
     let mut ts = [0u64; 2];
     let pointer = ts.as_mut_ptr() as Word;
     assert_eq!(sys_clock_getres(&mut runtime, 1, 1, pointer), Ok(0));
@@ -1681,7 +1681,7 @@ use guest_records::*;
 fn scheduler_intersects_requested_cpus_with_the_guest_mask() {
     let mut r = runtime(1_000_000);
     let mut mask = [0u8; 8];
-    r.posix_shm = mask.as_mut_ptr() as Word;
+    r.posix_scratch = mask.as_mut_ptr() as Word;
     assert_eq!(sys_sched_setaffinity(&mut r, 1, 0, 0, 1), Err(EINVAL));
     assert_eq!(sys_sched_setaffinity(&mut r, 1, 0, 8, 0), Err(EFAULT));
     assert_eq!(sys_sched_setaffinity(&mut r, 1, 0, 8, 1), Err(EINVAL));
@@ -1701,7 +1701,7 @@ fn confirmed_initial_mask_skips_alpha_and_unexpected_placement_invalidates_it() 
     let mut r = runtime(1_000_000);
     FAKE.with_borrow_mut(|f| f.cores = 4);
     let mut mask = [0usize; 2];
-    r.posix_shm = mask.as_mut_ptr() as Word;
+    r.posix_scratch = mask.as_mut_ptr() as Word;
     r.managed[0].cpu_mask = 0b1010;
     for cpu in [1, 3] {
         r.note_guest_cpu(1, Some(cpu));
@@ -1723,7 +1723,7 @@ fn raw_affinity_returns_a_word_caches_queries_and_does_not_wake_parked_targets()
     let mut r = runtime(1_000_000);
     FAKE.with_borrow_mut(|f| f.cores = 4);
     let mut mask = [0xa5usize; 2];
-    r.posix_shm = mask.as_mut_ptr() as Word;
+    r.posix_scratch = mask.as_mut_ptr() as Word;
     for size in [8, 16, 8192] {
         assert_eq!(sys_sched_getaffinity(&mut r, 1, 0, size, 15), Ok(8));
         assert_eq!(mask, [15, 0xa5]);
@@ -1753,7 +1753,7 @@ fn peer_affinity_releases_the_stopped_task_on_error_and_invalidates_its_snapshot
     let mut r = runtime(1_000_000);
     FAKE.with_borrow_mut(|f| f.cores = 4);
     let mut mask = 4usize;
-    r.posix_shm = (&mut mask as *mut Word) as Word;
+    r.posix_scratch = (&mut mask as *mut Word) as Word;
     assert_eq!(sys_sched_setaffinity(&mut r, 1, 2, 8, 1), Ok(0));
     assert_eq!(r.managed[1].cpu_mask, 4);
     mask = 3;

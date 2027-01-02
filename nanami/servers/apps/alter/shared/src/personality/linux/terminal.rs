@@ -257,7 +257,7 @@ pub(super) fn sys_ioctl(
             return Err(EFAULT);
         }
         read_target_memory(runtime, pid, argument, 4)?;
-        let enabled = unsafe { core::ptr::read_unaligned(runtime.posix_shm as *const i32) != 0 };
+        let enabled = unsafe { core::ptr::read_unaligned(runtime.posix_scratch as *const i32) != 0 };
         let mut flags = super::sys_fcntl(runtime, pid, fd, super::LINUX_F_GETFL, 0)?;
         if enabled {
             flags |= super::LINUX_O_NONBLOCK;
@@ -323,7 +323,7 @@ pub(super) fn sys_ioctl(
             .managed_process(pid)
             .map(|process| (process.terminal_canonical, process.terminal_echo))
             .unwrap_or((true, true));
-        write_linux_termios(runtime.posix_shm, canonical, echo);
+        write_linux_termios(runtime.posix_scratch, canonical, echo);
         if let Some(termios) = runtime
             .managed_process(pid)
             .and_then(|p| p.terminal_termios)
@@ -331,7 +331,7 @@ pub(super) fn sys_ioctl(
             unsafe {
                 ::core::ptr::copy_nonoverlapping(
                     termios.as_ptr(),
-                    runtime.posix_shm as *mut u8,
+                    runtime.posix_scratch as *mut u8,
                     termios.len(),
                 );
             }
@@ -347,12 +347,12 @@ pub(super) fn sys_ioctl(
         let mut termios = [0; 36];
         unsafe {
             ::core::ptr::copy_nonoverlapping(
-                runtime.posix_shm as *const u8,
+                runtime.posix_scratch as *const u8,
                 termios.as_mut_ptr(),
                 termios.len(),
             );
         }
-        let lflag = unsafe { ::core::ptr::read_unaligned((runtime.posix_shm + 12) as *const u32) };
+        let lflag = unsafe { ::core::ptr::read_unaligned((runtime.posix_scratch + 12) as *const u32) };
         let oflag = u32::from_ne_bytes(termios[4..8].try_into().unwrap());
         let echo_enabled = (lflag & LINUX_ECHO) != 0;
         let terminal_id = terminal_id_for_pid(runtime, pid)?;
@@ -400,10 +400,10 @@ pub(super) fn sys_ioctl(
             nanami_client::terminal::terminal_get_size(runtime.terminal_port, terminal_id)
                 .map_err(map_request_error)?;
         unsafe {
-            write_u16(runtime.posix_shm, rows as u16);
-            write_u16(runtime.posix_shm + 2, columns as u16);
-            write_u16(runtime.posix_shm + 4, 0);
-            write_u16(runtime.posix_shm + 6, 0);
+            write_u16(runtime.posix_scratch, rows as u16);
+            write_u16(runtime.posix_scratch + 2, columns as u16);
+            write_u16(runtime.posix_scratch + 4, 0);
+            write_u16(runtime.posix_scratch + 6, 0);
         }
         write_target_memory(runtime, pid, argument, 8)?;
         return Ok(0);
@@ -414,8 +414,8 @@ pub(super) fn sys_ioctl(
             return Err(EFAULT);
         }
         read_target_memory(runtime, pid, argument, 8)?;
-        let rows = unsafe { ::core::ptr::read_unaligned(runtime.posix_shm as *const u16) };
-        let cols = unsafe { ::core::ptr::read_unaligned((runtime.posix_shm + 2) as *const u16) };
+        let rows = unsafe { ::core::ptr::read_unaligned(runtime.posix_scratch as *const u16) };
+        let cols = unsafe { ::core::ptr::read_unaligned((runtime.posix_scratch + 2) as *const u16) };
         let terminal_id = terminal_id_for_pid(runtime, pid)?;
         nanami_client::terminal::terminal_set_size(
             runtime.terminal_port,

@@ -11,7 +11,7 @@ pub(super) fn sync_file_range(runtime: &Runtime, pid: Word, args: [Word; 6]) -> 
     match file.kind {
         LinuxFileKind::MemoryFile => Ok(0), // RAM files have no disk writeback.
         LinuxFileKind::Posix => {
-            posix::posix_sync_range(runtime.posix_port, file.posix_fd, offset, bytes, flags)
+            posix::posix_sync_range(&runtime.posix, file.posix_fd, offset, bytes, flags)
                 .map_err(map_request_error)?;
             Ok(0)
         }
@@ -37,9 +37,9 @@ fn sync_fd(runtime: &Runtime, pid: Word, fd: Word, sync_mount: bool) -> Result<W
     // The guest root overlay and POSIX files share the ext2 mount.
     // fdatasync uses the stronger per-file fsync operation.
     if sync_mount || overlay_root {
-        posix::posix_sync(runtime.posix_port)
+        posix::posix_sync(&runtime.posix)
     } else {
-        posix::posix_fsync(runtime.posix_port, file.posix_fd)
+        posix::posix_fsync(&runtime.posix, file.posix_fd)
     }.map_err(map_request_error)?;
     Ok(0)
 }
@@ -47,6 +47,6 @@ fn sync_fd(runtime: &Runtime, pid: Word, fd: Word, sync_mount: bool) -> Result<W
 pub(super) fn sys_sync(runtime: &mut Runtime) -> Result<Word, i32> {
     // Linux sync(2) has no error return. ext2 retains any writeback error for
     // subsequent fsync/fdatasync/syncfs calls, which do report it.
-    let _ = posix::posix_sync(runtime.posix_port);
+    let _ = posix::posix_sync(&runtime.posix);
     Ok(0)
 }

@@ -208,7 +208,7 @@ fn resolve_interpreter(
     let root_offset = core::mem::size_of::<PathRequest>();
     let path_offset = root_offset + root.len();
     let output_offset = path_offset.checked_add(path.len()).ok_or(LoadError::InvalidArgument)?;
-    if output_offset.checked_add(output.len()).is_none_or(|end| end > runtime.posix_shm_size) {
+    if output_offset.checked_add(output.len()).is_none_or(|end| end > runtime.posix_scratch_size) {
         return Err(LoadError::InvalidArgument);
     }
     let request = PathRequest {
@@ -218,16 +218,16 @@ fn resolve_interpreter(
         ..PathRequest::default()
     };
     unsafe {
-        core::ptr::copy_nonoverlapping(root.as_ptr(), (runtime.posix_shm + root_offset) as *mut u8, root.len());
-        core::ptr::copy_nonoverlapping(path.as_ptr(), (runtime.posix_shm + path_offset) as *mut u8, path.len());
-        core::ptr::write_unaligned(runtime.posix_shm as *mut PathRequest, request);
+        core::ptr::copy_nonoverlapping(root.as_ptr(), (runtime.posix_scratch + root_offset) as *mut u8, root.len());
+        core::ptr::copy_nonoverlapping(path.as_ptr(), (runtime.posix_scratch + path_offset) as *mut u8, path.len());
+        core::ptr::write_unaligned(runtime.posix_scratch as *mut PathRequest, request);
     }
-    let (bytes, kind) = posix_path_request(runtime.posix_port, 0).map_err(|_| LoadError::Io)?;
+    let (bytes, kind) = crate::posix::posix_path_request(&runtime.posix, 0).map_err(|_| LoadError::Io)?;
     if bytes == 0 || bytes > output.len() || kind != VFS_FILE_TYPE_REGULAR {
         return Err(LoadError::InvalidElf);
     }
     unsafe {
-        core::ptr::copy_nonoverlapping((runtime.posix_shm + output_offset) as *const u8, output.as_mut_ptr(), bytes);
+        core::ptr::copy_nonoverlapping((runtime.posix_scratch + output_offset) as *const u8, output.as_mut_ptr(), bytes);
     }
     Ok(bytes)
 }

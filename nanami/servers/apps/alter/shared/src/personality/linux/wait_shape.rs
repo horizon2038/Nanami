@@ -66,7 +66,7 @@ pub(super) fn path(runtime: &mut Runtime, pid: Word, bytes: usize) {
     if !runtime.wait_shape.in_gap(pid) { return; }
     // read_c_string already copied and validated this NUL-terminated prefix.
     // Snapshot now, before any path translation or subsequent IPC reuses SHM.
-    let value = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, bytes) };
+    let value = unsafe { core::slice::from_raw_parts(runtime.posix_scratch as *const u8, bytes) };
     runtime.wait_shape.path(pid, value);
 }
 

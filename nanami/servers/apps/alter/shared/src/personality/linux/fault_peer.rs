@@ -99,7 +99,7 @@ mod native {
             }
             let field = identity::GETTERS.iter().find(|(nr, _)| *nr == number)?.1;
             identity::local(root.credentials, field)
-                .or_else(|| self.runtime.identity_cache.cached(self.runtime.posix_port, field))
+                .or_else(|| Some(identity::read(self.runtime, field)))
         }
         fn descriptor(&self, fd: Word) -> Option<local::Descriptor> {
             let file = *self.files.get(fd).filter(|file| file.is_open())?;
@@ -113,7 +113,7 @@ mod native {
                 node.is_some_and(VirtualNode::reads_as_eof),
                 node.is_some_and(VirtualNode::discards_writes),
             );
-            Some(if node == Some(VirtualNode::DevZero) && self.runtime.posix_shm_size >= local::PAGE {
+            Some(if node == Some(VirtualNode::DevZero) && self.runtime.posix_scratch_size >= local::PAGE {
                 descriptor.with_zero_reads()
             } else {
                 descriptor

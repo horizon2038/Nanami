@@ -1,7 +1,8 @@
 //! Persistent permission changes, using the same rooted namespace as open/stat.
 use super::*;
+use crate::posix::{posix_fchmod, posix_fchown, posix_fsetattr_as};
 use nanami_client::vfs::{
-    posix_fchmod, posix_fchown, posix_fsetattr_as, PathCredentials, VFS_PATH_CHMOD, VFS_PATH_CHOWN, VFS_PATH_DIRECTORY_ROOT, VFS_PATH_FOLLOW_FINAL,
+    PathCredentials, VFS_PATH_CHMOD, VFS_PATH_CHOWN, VFS_PATH_DIRECTORY_ROOT, VFS_PATH_FOLLOW_FINAL,
 };
 
 pub(super) const AT_SYMLINK_NOFOLLOW: Word = 0x100;
@@ -56,7 +57,7 @@ pub(super) fn descriptor(runtime: &mut Runtime, pid: Word, fd: Word, update: Upd
     }
     let (operation, value) = update.wire();
     if fs.credentials != PathCredentials::default() {
-        posix_fsetattr_as(runtime.posix_port, file.posix_fd, operation, value, fs.credentials)
+        posix_fsetattr_as(&runtime.posix, file.posix_fd, operation, value, fs.credentials)
             .map_err(namespace::path_error)?;
         return Ok(0);
     }
@@ -64,7 +65,7 @@ pub(super) fn descriptor(runtime: &mut Runtime, pid: Word, fd: Word, update: Upd
         Update::Mode(_) => posix_fchmod,
         Update::Owner { .. } => posix_fchown,
     };
-    send(runtime.posix_port, file.posix_fd, value).map_err(namespace::path_error)?;
+    send(&runtime.posix, file.posix_fd, value).map_err(namespace::path_error)?;
     Ok(0)
 }
 
@@ -84,24 +85,24 @@ pub(super) fn at(
         if !is_at_fdcwd(directory) {
             return descriptor(runtime, pid, directory, update);
         }
-        unsafe { *(runtime.posix_shm as *mut u8) = b'.' };
+        unsafe { *(runtime.posix_scratch as *mut u8) = b'.' };
         bytes = 1;
     }
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
     let bytes = resolve_at(runtime, pid, directory, bytes, follow)?;
-    let name = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, bytes) };
+    let name = unsafe { core::slice::from_raw_parts(runtime.posix_scratch as *const u8, bytes) };
     if pty::number(name).is_some() {
         let id = pty::path_id(runtime, pid, name)?;
         return slave(runtime, pid, id, update);
     }
-    reject_virtual_fs_mutation(runtime, pid, runtime.posix_shm, bytes)?;
+    reject_virtual_fs_mutation(runtime, pid, runtime.posix_scratch, bytes)?;
     let mut path = [0u8; LINUX_CWD_MAX];
     let bytes = bytes as usize;
     if bytes >= path.len() {
         return Err(ENAMETOOLONG);
     }
     unsafe {
-        core::ptr::copy_nonoverlapping(runtime.posix_shm as *const u8, path.as_mut_ptr(), bytes);
+        core::ptr::copy_nonoverlapping(runtime.posix_scratch as *const u8, path.as_mut_ptr(), bytes);
     }
     let (operation, value) = update.wire();
     namespace::request_path(

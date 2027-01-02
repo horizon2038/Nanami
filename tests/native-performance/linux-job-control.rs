@@ -31,7 +31,7 @@ struct ManagedProcess {
 struct Runtime {
     managed: Vec<ManagedProcess>,
     terminal_controls: [TerminalControl; 8],
-    posix_shm: Word,
+    posix_scratch: Word,
     scratch: Box<[u8; 8]>,
     fail_memory: bool,
     fail_revoke: Option<Word>,
@@ -40,11 +40,11 @@ struct Runtime {
 impl Runtime {
     fn new() -> Self {
         let mut scratch = Box::new([0; 8]);
-        let posix_shm = scratch.as_mut_ptr() as Word;
+        let posix_scratch = scratch.as_mut_ptr() as Word;
         Self {
             managed: Vec::new(),
             terminal_controls: [TerminalControl::EMPTY; 8],
-            posix_shm,
+            posix_scratch,
             scratch,
             fail_memory: false,
             fail_revoke: None,
@@ -88,7 +88,7 @@ fn read_target_memory(
     }
     assert_eq!(bytes, 4);
     unsafe {
-        core::ptr::copy_nonoverlapping(address as *const u8, runtime.posix_shm as *mut u8, bytes);
+        core::ptr::copy_nonoverlapping(address as *const u8, runtime.posix_scratch as *mut u8, bytes);
     }
     Ok(())
 }

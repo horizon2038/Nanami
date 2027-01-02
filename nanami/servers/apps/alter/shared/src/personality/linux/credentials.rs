@@ -36,7 +36,7 @@ pub(super) fn setgroups(
     if count != 0 {
         read_target_memory(runtime, pid, address, count * 4)?;
         for (i, slot) in groups[..count].iter_mut().enumerate() {
-            *slot = unsafe { core::ptr::read_unaligned((runtime.posix_shm + i * 4) as *const u32) };
+            *slot = unsafe { core::ptr::read_unaligned((runtime.posix_scratch + i * 4) as *const u32) };
             if *slot == u32::MAX { return Err(EINVAL); }
         }
         groups[..count].sort_unstable();
@@ -58,8 +58,8 @@ pub(super) fn capabilities(
     let header = context.args[0];
     let data = context.args[1];
     read_target_memory(runtime, pid, header, 8)?;
-    let version = unsafe { core::ptr::read_unaligned(runtime.posix_shm as *const u32) };
-    let target = unsafe { core::ptr::read_unaligned((runtime.posix_shm + 4) as *const i32) };
+    let version = unsafe { core::ptr::read_unaligned(runtime.posix_scratch as *const u32) };
+    let target = unsafe { core::ptr::read_unaligned((runtime.posix_scratch + 4) as *const i32) };
     let bytes = match version {
         VERSION_1 => 12,
         VERSION_2 | VERSION_3 => 24,
@@ -96,7 +96,7 @@ pub(super) fn capabilities(
         if target != 0 && target as Word != namespace.local(pid) { return Err(EPERM); }
         read_target_memory(runtime, pid, data, bytes)?;
         let requested =
-            unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, bytes) };
+            unsafe { core::slice::from_raw_parts(runtime.posix_scratch as *const u8, bytes) };
         if requested[8..].iter().any(|byte| *byte != 0) { return Err(EPERM); }
         let effective = u32::from_ne_bytes(requested[..4].try_into().unwrap());
         let permitted = u32::from_ne_bytes(requested[4..8].try_into().unwrap());

@@ -11,7 +11,7 @@ use constants::*;
 const BASE: Word = 0x100000;
 #[derive(Clone, Copy)]
 struct Mapping { base: Word, size: Word, anonymous: bool, prot: Word }
-struct Runtime { mappings: Vec<Mapping>, posix_shm: Word, posix_shm_size: Word, scratch: Box<[u8]> }
+struct Runtime { mappings: Vec<Mapping>, posix_scratch: Word, posix_scratch_size: Word, scratch: Box<[u8]> }
 impl Runtime {
     fn new(pages: usize) -> Self {
         EFFECTS.with_borrow_mut(|effects| *effects = Effects {
@@ -20,7 +20,7 @@ impl Runtime {
         });
         let mut scratch = vec![0xcc; 65536].into_boxed_slice();
         Self { mappings: vec![Mapping {base: BASE, size: pages * LINUX_PAGE_SIZE, anonymous: true, prot: 3}],
-            posix_shm: scratch.as_mut_ptr() as Word, posix_shm_size: scratch.len(), scratch }
+            posix_scratch: scratch.as_mut_ptr() as Word, posix_scratch_size: scratch.len(), scratch }
     }
     fn mapping_at(&self, _: Word, address: Word) -> Option<Mapping> {
         self.mappings.iter().copied().find(|mapping|

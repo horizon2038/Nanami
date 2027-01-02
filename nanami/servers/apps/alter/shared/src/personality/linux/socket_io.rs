@@ -320,13 +320,13 @@ pub(super) fn sys_sendmsg(
         let len = lens[index];
         if total
             .checked_add(len)
-            .filter(|end| *end <= runtime.posix_shm_size)
+            .filter(|end| *end <= runtime.posix_scratch_size)
             .is_none()
         {
             return Err(EMSGSIZE);
         }
         if len != 0 {
-            super::copyin_into(runtime, pid, bases[index], runtime.posix_shm + total, len)?;
+            super::copyin_into(runtime, pid, bases[index], runtime.posix_scratch + total, len)?;
         }
         total += len;
         index += 1;
@@ -382,7 +382,7 @@ fn receive_netlink(
     for (&base, &len) in out.bases.iter().zip(out.lengths) {
         let chunk = len.min(response_len - copied);
         if chunk != 0 {
-            super::copyout_from(runtime, pid, base, runtime.posix_shm + copied, chunk)?;
+            super::copyout_from(runtime, pid, base, runtime.posix_scratch + copied, chunk)?;
             copied += chunk;
         }
         if copied == response_len {

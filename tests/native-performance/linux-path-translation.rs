@@ -30,7 +30,7 @@ struct Process {
     cwd: [u8; LINUX_CWD_MAX],
     cwd_len: usize,
 }
-struct Runtime { posix_shm: Word, posix_shm_size: Word, process: Process, exists: bool }
+struct Runtime { posix_scratch: Word, posix_scratch_size: Word, process: Process, exists: bool }
 impl Runtime {
     fn managed_process(&self, _: Word) -> Option<&Process> {
         self.exists.then_some(&self.process)
@@ -81,8 +81,8 @@ fn private_roots_translate_long_paths_without_using_the_launch_record_limit() {
         let mut memory = vec![0xa5; LINUX_CWD_MAX + 32];
         memory[..bytes].copy_from_slice(&guest);
         let mut runtime = Runtime {
-            posix_shm: memory.as_mut_ptr() as Word,
-            posix_shm_size: memory.len(), exists: true,
+            posix_scratch: memory.as_mut_ptr() as Word,
+            posix_scratch_size: memory.len(), exists: true,
             process: Process {
                 rootfs: context::RootfsContext::new(root, b"/bin/sh", false).unwrap(),
                 personality: Personality::Linux, cwd: [0; LINUX_CWD_MAX], cwd_len: 0,
@@ -99,7 +99,7 @@ fn private_roots_translate_long_paths_without_using_the_launch_record_limit() {
     memory[0] = b'/';
     let before = memory.clone();
     let mut runtime = Runtime {
-        posix_shm: memory.as_mut_ptr() as Word, posix_shm_size: memory.len(), exists: true,
+        posix_scratch: memory.as_mut_ptr() as Word, posix_scratch_size: memory.len(), exists: true,
         process: Process {
             rootfs: context::RootfsContext::new(root, b"/bin/sh", false).unwrap(),
             personality: Personality::Linux, cwd: [0; LINUX_CWD_MAX], cwd_len: 0,
@@ -185,8 +185,8 @@ fn translation_matches_staging_oracle_including_all_error_bytes_and_guards() {
                                 storage[start + offset..start + offset + input.len()].copy_from_slice(input);
                                 let mut expected = storage.clone();
                                 let result = original(&rootfs, persona, exists, &mut expected[start..], capacity, offset, input.len());
-                                let mut runtime = Runtime { posix_shm: storage.as_mut_ptr() as usize + start,
-                                    posix_shm_size: capacity, exists,
+                                let mut runtime = Runtime { posix_scratch: storage.as_mut_ptr() as usize + start,
+                                    posix_scratch_size: capacity, exists,
                                     process: Process { rootfs, personality: persona, cwd: [0; LINUX_CWD_MAX], cwd_len: 0 } };
                                 let actual = paths::translate_guest_path_at(&mut runtime, 1, offset, input.len());
                                 assert_eq!(actual, result, "private={private} exists={exists} input={input:?} offset={offset} capacity={capacity}");
@@ -278,8 +278,8 @@ fn lexical_borrow_preserves_relative_cwd_errors_and_entire_output_buffer() {
                             expected[start + bytes.len()] = 0;
                             bytes.len()
                         });
-                        let mut runtime = Runtime { posix_shm: storage.as_mut_ptr() as usize + start,
-                            posix_shm_size: 512 - start, process, exists };
+                        let mut runtime = Runtime { posix_scratch: storage.as_mut_ptr() as usize + start,
+                            posix_scratch_size: 512 - start, process, exists };
                         let result = paths::resolve_lexical_shm_path(&mut runtime, 1, input.len());
                         assert_eq!(result, expected_result, "cwd={cwd:?} len={cwd_len} input={input:?}");
                         assert_eq!(storage, expected, "cwd={cwd:?} len={cwd_len} input={input:?}");

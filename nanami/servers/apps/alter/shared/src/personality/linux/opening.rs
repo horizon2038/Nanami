@@ -24,7 +24,7 @@ fn open_current_path(
         && runtime
             .managed_process(pid)
             .is_some_and(|process| process.rootfs.readonly)
-        && !super::is_linux_virtual_path(runtime.posix_shm, len)
+        && !super::is_linux_virtual_path(runtime.posix_scratch, len)
     {
         return Err(super::EROFS);
     }
@@ -36,7 +36,7 @@ fn open_current_path(
     {
         return open_disk_file(runtime, pid, len, linux_flags, mode, false);
     }
-    let path = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, len) };
+    let path = unsafe { core::slice::from_raw_parts(runtime.posix_scratch as *const u8, len) };
     let fallback = super::virtual_fs::fallback_file(path);
     // An unsupported rooted operation, missing leaf or exhausted proxy
     // must not reopen the canonical path under the session owner's identity.
@@ -64,7 +64,7 @@ fn open_current_path(
     let vfs_len = translate_guest_path_for_vfs(runtime, pid, len)?;
     let mode = super::filesystem::creation_mode(runtime, pid, mode)?;
     let fd = match (
-        io_stage!(runtime, OpenProvider, posix::posix_open_mode(runtime.posix_port, 0, vfs_len, flags, mode)),
+        io_stage!(runtime, OpenProvider, posix::posix_open_mode(&runtime.posix, 0, vfs_len, flags, mode)),
         fallback,
     ) {
         (
@@ -119,7 +119,7 @@ fn allocate_posix_file(runtime: &mut Runtime, pid: Word, fd: Word, linux_flags: 
         .with_posix_read_grant(grant).with_posix_read_cursor(cursor), 0) {
         Some(local) => Ok(local),
         None => {
-            let _ = posix::posix_close(runtime.posix_port, fd);
+            let _ = posix::posix_close(&runtime.posix, fd);
             Err(EMFILE)
         }
     } })
@@ -148,7 +148,7 @@ pub(super) fn sys_openat(
         // follow the leaf or retry via a separate non-exclusive open.
         let len = super::resolve_at(runtime, pid, dirfd, raw_len, false)?;
         if super::current_virtual_node(runtime, pid, len).is_some() { return Err(EEXIST); }
-        if super::is_linux_virtual_path(runtime.posix_shm, len)
+        if super::is_linux_virtual_path(runtime.posix_scratch, len)
             || runtime.managed_process(pid).is_some_and(|p| p.rootfs.readonly)
         {
             return Err(EROFS);
@@ -169,9 +169,9 @@ pub(super) fn sys_openat(
             // Personality-owned mounts take precedence even when a disk path
             // (including a symlink) resolves into one. Release before delegating.
             if super::current_virtual_node(runtime, pid, resolved.bytes).is_some()
-                || super::is_linux_virtual_path(runtime.posix_shm, resolved.bytes)
+                || super::is_linux_virtual_path(runtime.posix_scratch, resolved.bytes)
             {
-                posix::posix_close(runtime.posix_port, fd).map_err(map_request_error)?;
+                posix::posix_close(&runtime.posix, fd).map_err(map_request_error)?;
                 return open_current_path(runtime, pid, resolved.bytes, resolved.file_type, linux_flags, mode);
             }
             #[cfg(target_os = "none")]
@@ -237,11 +237,11 @@ fn check_no_follow(runtime: &mut Runtime, pid: Word, bytes: Word) -> Result<(), 
     // stat may translate/overwrite SHM, so retain the path until it returns.
     let mut path = [0u8; super::LINUX_CWD_MAX];
     path[..bytes].copy_from_slice(unsafe {
-        core::slice::from_raw_parts(runtime.posix_shm as *const u8, bytes)
+        core::slice::from_raw_parts(runtime.posix_scratch as *const u8, bytes)
     });
     let stat = super::stat_current_path(runtime, pid, bytes);
     unsafe {
-        core::ptr::copy_nonoverlapping(path.as_ptr(), runtime.posix_shm as *mut u8, bytes);
+        core::ptr::copy_nonoverlapping(path.as_ptr(), runtime.posix_scratch as *mut u8, bytes);
     }
     if stat.is_ok_and(|stat| stat.2 == posix::POSIX_FILE_TYPE_SYMLINK) {
         return Err(super::ELOOP);

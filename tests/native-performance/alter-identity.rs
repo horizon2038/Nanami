@@ -1,4 +1,4 @@
-//! Production cache and Linux getter adapter; POSIX transport is modeled.
+//! Production Linux identity, ABI records and UtD receiver snapshots.
 extern crate self as nanami_client;
 extern crate self as nanami_runtime;
 
@@ -18,8 +18,6 @@ pub enum RequestError {
     Io,
 }
 
-#[path = "../../nanami/servers/apps/alter/shared/src/common/state/identity_cache.rs"]
-mod identity_cache;
 
 pub mod vfs { pub use nanami_uapi::vfs::PathCredentials; }
 #[path = "../../nanami/servers/apps/alter/shared/src/common/user_ids.rs"]
@@ -35,66 +33,36 @@ pub mod state {
     }
     #[derive(Clone, Copy, Default)]
     pub struct Process { pub rootfs: Rootfs }
-    pub use super::identity_cache::{IdentityCache, IdentityField};
+    #[derive(Clone, Copy)]
+    pub enum IdentityField { RealUser, EffectiveUser, RealGroup, EffectiveGroup }
     use super::Word;
 
     pub struct Runtime {
         pub processes: [Process; 2],
-        pub posix_port: Word,
-        pub identity_cache: IdentityCache,
+        pub posix: Word,
     }
     impl Runtime {
         pub fn managed_process(&self, pid: Word) -> Option<&Process> { self.processes.get(pid) }
         pub fn new(port: Word) -> Self {
             Self {
                 processes: [Process::default(); 2],
-                posix_port: port,
-                identity_cache: IdentityCache::new(),
+                posix: port,
             }
         }
     }
 }
 
 pub mod posix {
-    use super::{RequestError, Word};
-    use std::cell::RefCell;
-    #[derive(Default)]
-    pub struct Mock {
-        pub calls: Vec<(Word, usize)>,
-        pub failures: usize,
-        pub generation: Word,
-    }
-    thread_local! {
-        pub static MOCK: RefCell<Mock> = RefCell::new(Mock::default());
-    }
-    fn query(port: Word, field: usize) -> Result<Word, RequestError> {
-        MOCK.with(|mock| {
-            let mut mock = mock.borrow_mut();
-            mock.calls.push((port, field));
-            if mock.failures != 0 {
-                mock.failures -= 1;
-                return Err(RequestError::Io);
-            }
-            Ok(port * 100 + field + mock.generation)
-        })
-    }
-    pub fn posix_getuid(port: Word) -> Result<Word, RequestError> {
-        query(port, 0)
-    }
-    pub fn posix_geteuid(port: Word) -> Result<Word, RequestError> {
-        query(port, 1)
-    }
-    pub fn posix_getgid(port: Word) -> Result<Word, RequestError> {
-        query(port, 2)
-    }
-    pub fn posix_getegid(port: Word) -> Result<Word, RequestError> {
-        query(port, 3)
-    }
+    use super::Word;
+    pub fn posix_getuid(state: &Word) -> Word { state * 100 }
+    pub fn posix_geteuid(state: &Word) -> Word { state * 100 + 1 }
+    pub fn posix_getgid(state: &Word) -> Word { state * 100 + 2 }
+    pub fn posix_getegid(state: &Word) -> Word { state * 100 + 3 }
 }
 
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/identity.rs"]
 mod identity;
-use state::{IdentityCache, IdentityField, Runtime};
+use state::{IdentityField, Runtime};
 
 fn fields() -> [IdentityField; 4] {
     [
@@ -106,106 +74,15 @@ fn fields() -> [IdentityField; 4] {
 }
 
 #[test]
-fn cold_fields_query_their_exact_identity_once_and_warm_reads_are_local() {
-    let mut runtime = Runtime::new(7);
-    for _ in 0..10_000 {
-        for (index, field) in fields().into_iter().enumerate() {
-            assert_eq!(identity::read(&mut runtime, field), Ok(700 + index));
-        }
+fn identity_follows_the_owned_context_including_zero() {
+    let mut a = Runtime::new(0);
+    let b = Runtime::new(8);
+    for (i, (_, field)) in identity::GETTERS.into_iter().enumerate() {
+        assert_eq!(identity::read(&a, field), i);
+        assert_eq!(identity::read(&b, field), 800 + i);
     }
-    posix::MOCK.with(|mock| assert_eq!(mock.borrow().calls, [(7, 0), (7, 1), (7, 2), (7, 3)]));
-}
-
-#[test]
-fn a_failed_field_is_retried_without_discarding_other_valid_fields() {
-    let mut runtime = Runtime::new(4);
-    assert_eq!(
-        identity::read(&mut runtime, IdentityField::RealUser),
-        Ok(400)
-    );
-    posix::MOCK.with(|mock| mock.borrow_mut().failures = 1);
-    assert_eq!(
-        identity::read(&mut runtime, IdentityField::EffectiveUser),
-        Err(RequestError::Io)
-    );
-    assert_eq!(
-        identity::read(&mut runtime, IdentityField::RealUser),
-        Ok(400)
-    );
-    assert_eq!(
-        identity::read(&mut runtime, IdentityField::EffectiveUser),
-        Ok(401)
-    );
-    assert_eq!(
-        identity::read(&mut runtime, IdentityField::EffectiveUser),
-        Ok(401)
-    );
-    posix::MOCK.with(|mock| assert_eq!(mock.borrow().calls, [(4, 0), (4, 1), (4, 1)]));
-}
-
-#[test]
-fn a_different_connection_invalidates_every_cached_field() {
-    let mut runtime = Runtime::new(3);
-    for field in fields() {
-        identity::read(&mut runtime, field).unwrap();
-    }
-    runtime.posix_port = 9;
-    for (index, field) in fields().into_iter().enumerate() {
-        assert_eq!(identity::read(&mut runtime, field), Ok(900 + index));
-    }
-    posix::MOCK.with(|mock| assert_eq!(mock.borrow().calls.len(), 8));
-}
-
-#[test]
-fn same_descriptor_rebinding_explicitly_clears_the_old_session_snapshot() {
-    let mut runtime = Runtime::new(3);
-    assert_eq!(
-        identity::read(&mut runtime, IdentityField::RealUser),
-        Ok(300)
-    );
-    posix::MOCK.with(|mock| mock.borrow_mut().generation = 40);
-    runtime.identity_cache.clear();
-    assert_eq!(
-        identity::read(&mut runtime, IdentityField::RealUser),
-        Ok(340)
-    );
-    posix::MOCK.with(|mock| assert_eq!(mock.borrow().calls.len(), 2));
-}
-
-#[test]
-fn independent_runtimes_do_not_share_cached_identity_state() {
-    let mut a = Runtime::new(8);
-    let mut b = Runtime::new(8);
-    identity::read(&mut a, IdentityField::RealUser).unwrap();
-    identity::read(&mut b, IdentityField::RealUser).unwrap();
-    posix::MOCK.with(|mock| assert_eq!(mock.borrow().calls, [(8, 0), (8, 0)]));
-}
-
-#[test]
-fn zero_identity_is_a_value_not_an_empty_cache_sentinel() {
-    let mut cache = IdentityCache::new();
-    assert_eq!(
-        cache.get_or_query::<()>(1, IdentityField::RealUser, || Ok(0)),
-        Ok(0)
-    );
-    assert_eq!(
-        cache.get_or_query::<()>(1, IdentityField::RealUser, || panic!("warm query")),
-        Ok(0)
-    );
-    assert!(std::mem::size_of::<IdentityCache>() <= 6 * std::mem::size_of::<Word>());
-}
-
-#[test]
-fn peer_only_snapshots_resolved_fields_of_the_current_session() {
-    let mut cache = state::IdentityCache::new();
-    for (number, field) in identity::GETTERS {
-        assert_eq!(cache.cached(5, field), None);
-        cache.get_or_query(5, field, || Ok::<_, ()>(number)).unwrap();
-        assert_eq!(cache.cached(5, field), Some(number));
-        assert_eq!(cache.cached(9, field), None);
-    }
-    cache.clear();
-    assert!(identity::GETTERS.iter().all(|(_, field)| cache.cached(5, *field).is_none()));
+    a.posix = 1;
+    assert_eq!(identity::read(&a, IdentityField::RealUser), 100);
 }
 
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/priority_bound.rs"]
@@ -505,7 +382,7 @@ fn private_register_replies_match_the_admitted_snapshot_and_decline_gaps() {
 }
 
 #[test]
-fn process_ids_are_independent_of_the_posix_session_cache() {
+fn process_ids_are_independent_of_the_local_posix_credentials() {
     let mut runtime = Runtime::new(7);
     let ids = vfs::PathCredentials { uid: 70001, gid: 70002 };
     runtime.processes[1].rootfs.credentials = ids;
@@ -516,7 +393,6 @@ fn process_ids_are_independent_of_the_posix_session_cache() {
         assert_eq!(identity::read_for(&mut runtime, 0, field), Ok(700 + i));
         assert_eq!(identity::read_for(&mut runtime, 2, field), Err(RequestError::InvalidArgument));
     }
-    posix::MOCK.with(|m| assert_eq!(m.borrow().calls.len(), 4));
 }
 
 #[test]
@@ -568,7 +444,6 @@ fn setuid_exec_requires_a_versioned_trusted_file_and_keeps_the_real_uid() {
         assert_eq!(identity::visible_for(&mut runtime, 1, field), Ok(expected));
         assert_eq!(identity::read_for(&mut runtime, 1, field), Ok(expected));
     }
-    posix::MOCK.with(|m| assert!(m.borrow().calls.is_empty()));
 }
 
 #[test]

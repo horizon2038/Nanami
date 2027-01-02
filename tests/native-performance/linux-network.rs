@@ -130,7 +130,7 @@ struct Runtime {
     network_port: Word,
     network_shm: Word,
     network_shm_size: Word,
-    posix_shm: Word,
+    posix_scratch: Word,
     sent: Vec<Vec<u8>>,
     received: Vec<u8>,
     fail_send: Option<usize>,
@@ -152,10 +152,10 @@ mod unix { pub const MSG_PEEK: usize = 2; pub const MSG_CMSG_CLOEXEC: usize = 0x
 #[path = "../../nanami/servers/apps/alter/shared/src/personality/linux/message_io.rs"]
 mod message_io;
 fn read_shm_u32(runtime: &Runtime, offset: Word) -> u32 {
-    unsafe { ((runtime.posix_shm + offset) as *const u32).read_unaligned() }
+    unsafe { ((runtime.posix_scratch + offset) as *const u32).read_unaligned() }
 }
 fn read_shm_u64(runtime: &Runtime, offset: Word) -> Word {
-    unsafe { ((runtime.posix_shm + offset) as *const u64).read_unaligned() as Word }
+    unsafe { ((runtime.posix_scratch + offset) as *const u64).read_unaligned() as Word }
 }
 fn copyin_into(_: &Runtime, _: Word, source: Word, destination: Word, bytes: Word) -> Result<(), i32> {
     if bytes != 0 && (source == 0 || destination == 0) { return Err(EFAULT); }
@@ -214,7 +214,7 @@ fn read_target_memory(runtime: &Runtime, _: Word, address: Word, len: Word) -> R
         return Err(EFAULT);
     }
     unsafe {
-        std::ptr::copy_nonoverlapping(address as *const u8, runtime.posix_shm as *mut u8, len);
+        std::ptr::copy_nonoverlapping(address as *const u8, runtime.posix_scratch as *mut u8, len);
     }
     Ok(())
 }
@@ -223,7 +223,7 @@ fn write_target_memory(runtime: &Runtime, _: Word, address: Word, len: Word) -> 
         return Err(EFAULT);
     }
     unsafe {
-        std::ptr::copy_nonoverlapping(runtime.posix_shm as *const u8, address as *mut u8, len);
+        std::ptr::copy_nonoverlapping(runtime.posix_scratch as *const u8, address as *mut u8, len);
     }
     Ok(())
 }
@@ -257,7 +257,7 @@ fn setup() -> (Box<[u8; 4096]>, Runtime) {
         network_port: 1,
         network_shm: 0,
         network_shm_size: 0,
-        posix_shm: memory.as_mut_ptr() as Word,
+        posix_scratch: memory.as_mut_ptr() as Word,
         sent: Vec::new(), received: Vec::new(), fail_send: None,
     };
     (memory, runtime)

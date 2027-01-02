@@ -77,8 +77,8 @@ struct Runtime {
     first_touch: Option<(Word, Word)>,
     fail_metadata: bool,
     committed: bool,
-    posix_shm: Word,
-    posix_shm_size: Word,
+    posix_scratch: Word,
+    posix_scratch_size: Word,
     posix_direct_shm: Word,
     posix_direct_shm_size: Word,
     network_shm: Word,
@@ -529,8 +529,8 @@ fn runtime(scratch: &[u8], personality: OsPersonality) -> Runtime {
         first_touch: None,
         fail_metadata: false,
         committed: false,
-        posix_shm: scratch.as_ptr() as Word,
-        posix_shm_size: scratch.len(),
+        posix_scratch: scratch.as_ptr() as Word,
+        posix_scratch_size: scratch.len(),
         posix_direct_shm: 0,
         posix_direct_shm_size: 0,
         network_shm: 0,
@@ -822,7 +822,7 @@ fn freebsd_translation_never_attempts_a_writable_linux_view() {
         &runtime,
         7,
         4096,
-        runtime.posix_shm,
+        runtime.posix_scratch,
         8
     ));
     REQUESTS.with(|count| assert_eq!(count.get(), 0));
@@ -852,7 +852,7 @@ fn bounds_exited_and_unknown_tasks_are_rejected_before_any_native_request() {
         &runtime,
         7,
         4096,
-        runtime.posix_shm + 25,
+        runtime.posix_scratch + 25,
         8
     ));
     assert!(!production::copy_from_scratch(
@@ -920,7 +920,7 @@ fn cached_copyout_adapter_never_installs_and_rejects_unowned_scratch() {
     }
     assert!(!production::copy_from_scratch_cached(&runtime, 7, 0x5013, unowned.as_ptr() as Word, 32));
     for _ in 0..2048 {
-        assert!(production::copy_from_scratch_cached(&runtime, 7, 0x5013, runtime.posix_shm, 32));
+        assert!(production::copy_from_scratch_cached(&runtime, 7, 0x5013, runtime.posix_scratch, 32));
     }
     REQUESTS.with(|n| assert_eq!(n.get(), 1));
     VIEWS.with(|views| {
@@ -1015,14 +1015,14 @@ fn native_vector_fatal_transport_and_malformed_replies_keep_every_uncertain_pin(
         // The fake server installs both pages, then loses/corrupts its reply.
         // In particular actual FATAL=5 must never become NotInstalled.
         VECTOR_REPLY.with(|value| value.set(Some(reply)));
-        assert!(!production::copy_from_scratch(&runtime, 7, 0x5013, runtime.posix_shm, 4096));
+        assert!(!production::copy_from_scratch(&runtime, 7, 0x5013, runtime.posix_scratch, 4096));
         VIEWS.with(|views| {
             assert_eq!(views.borrow().len(), 2);
             for &(_, local) in views.borrow().iter() {
                 assert!(unsafe { core::slice::from_raw_parts(local as *const u8, 4096) }.iter().all(|&byte| byte==0));
             }
         });
-        assert!(!production::copy_from_scratch_cached(&runtime, 7, 0x5013, runtime.posix_shm, 4096));
+        assert!(!production::copy_from_scratch_cached(&runtime, 7, 0x5013, runtime.posix_scratch, 4096));
         REQUESTS.with(|count| assert_eq!(count.get(), 2));
         production::invalidate(&runtime, 7);
         VIEWS.with(|views| assert!(views.borrow().is_empty()));
@@ -1039,12 +1039,12 @@ fn native_release_vectors_keep_unknown_acks_unready_and_retry_already_released_p
         let scratch = vec![0x57; 4096];
         let runtime = runtime(&scratch, OsPersonality::Linux);
         INSTALL_VIEWS.with(|mode| mode.set(true));
-        assert!(production::copy_from_scratch(&runtime, 7, 0x5013, runtime.posix_shm, 4096));
+        assert!(production::copy_from_scratch(&runtime, 7, 0x5013, runtime.posix_scratch, 4096));
         RELEASE_REPLY.with(|value| value.set(Some(reply)));
         production::invalidate(&runtime, 7);
         VIEWS.with(|views| assert!(views.borrow().is_empty()));
         assert!(runtime.write_window.has_owner(7));
-        assert!(!production::copy_from_scratch_cached(&runtime, 7, 0x5013, runtime.posix_shm, 4096));
+        assert!(!production::copy_from_scratch_cached(&runtime, 7, 0x5013, runtime.posix_scratch, 4096));
         RELEASE_REPLY.with(|value| value.set(None));
         production::invalidate(&runtime, 7);
         assert!(!runtime.write_window.has_owner(7));

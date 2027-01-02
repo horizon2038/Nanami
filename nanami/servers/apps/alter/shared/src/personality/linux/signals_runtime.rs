@@ -255,11 +255,11 @@ pub(super) fn enter_handler(
             }
         }
     }
-    if runtime.posix_shm_size < signal_frame::FRAME_BYTES {
+    if runtime.posix_scratch_size < signal_frame::FRAME_BYTES {
         return Err(ENOMEM);
     }
     let frame = unsafe {
-        ::core::slice::from_raw_parts_mut(runtime.posix_shm as *mut u8, signal_frame::FRAME_BYTES)
+        ::core::slice::from_raw_parts_mut(runtime.posix_scratch as *mut u8, signal_frame::FRAME_BYTES)
     };
     signal_frame::save(frame, registers, restorer, address);
     if let Some(exception) = exception {
@@ -344,8 +344,8 @@ fn sleep_remainder(
         runtime.monotonic_tick_hz,
     );
     unsafe {
-        write_u64(runtime.posix_shm, seconds);
-        write_u64(runtime.posix_shm + 8, nanos);
+        write_u64(runtime.posix_scratch, seconds);
+        write_u64(runtime.posix_scratch + 8, nanos);
     }
     write_target_memory(runtime, pid, pointer, 16)
 }
@@ -448,12 +448,12 @@ pub fn restore(
     registers: &mut HardwareContext,
 ) -> Result<(), ()> {
     let address = signal_frame::return_frame_address(registers).ok_or(())?;
-    if !signal_frame::user_address(address) || runtime.posix_shm_size < signal_frame::RETURN_BYTES {
+    if !signal_frame::user_address(address) || runtime.posix_scratch_size < signal_frame::RETURN_BYTES {
         return Err(());
     }
     read_target_memory(runtime, pid, address, signal_frame::RETURN_BYTES).map_err(|_| ())?;
     let frame = unsafe {
-        ::core::slice::from_raw_parts(runtime.posix_shm as *const u8, signal_frame::RETURN_BYTES)
+        ::core::slice::from_raw_parts(runtime.posix_scratch as *const u8, signal_frame::RETURN_BYTES)
     };
     if !signal_frame::restore(frame, registers) {
         return Err(());

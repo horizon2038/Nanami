@@ -95,7 +95,7 @@ fn set_attr(runtime: &mut Runtime, caller: Word, pid: Word, pointer: Word) -> Re
     // thread races the initial size probe. Unknown extension bytes must be zero.
     let supported = if (ATTR_V0..=LINUX_PAGE_SIZE).contains(&size) {
         read_target_memory(runtime, caller, pointer, size)?;
-        let attr = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, size) };
+        let attr = unsafe { core::slice::from_raw_parts(runtime.posix_scratch as *const u8, size) };
         attr.iter().skip(ATTR_V1).all(|&byte| byte == 0)
     } else {
         false

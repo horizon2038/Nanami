@@ -39,11 +39,11 @@ pub(super) fn sys_getdents64(
             let mut out = 0;
             while let Some(entry) = mounts.get(index) {
                 let len = record_len(entry.name.len());
-                if out + len > count.min(ALTER_IO_OFFSET).min(runtime.posix_shm_size) {
+                if out + len > count.min(ALTER_IO_OFFSET).min(runtime.posix_scratch_size) {
                     break;
                 }
                 write_entry(
-                    runtime.posix_shm + out,
+                    runtime.posix_scratch + out,
                     entry.node.id(),
                     index + 1,
                     LINUX_DT_DIR,
@@ -99,7 +99,7 @@ pub(super) fn sys_getdents64(
 }
 
 fn seek(runtime: &Runtime, file: LinuxFile, offset: Word, whence: Word) -> Result<Word, i32> {
-    posix::posix_seek(runtime.posix_port, file.posix_fd, offset, whence).map_err(map_request_error)
+    posix::posix_seek(&runtime.posix, file.posix_fd, offset, whence).map_err(map_request_error)
 }
 
 fn read_backing(
@@ -123,9 +123,9 @@ fn read_backing_inner(
     bias: Option<Word>,
 ) -> Result<Option<Word>, i32> {
     let source_offset = ALTER_IO_OFFSET as Word;
-    let capacity = count.min(runtime.posix_shm_size);
+    let capacity = count.min(runtime.posix_scratch_size);
     // Reserve worst-case space for larger batches.
-    let mut max_records = (runtime.posix_shm_size.saturating_sub(source_offset)
+    let mut max_records = (runtime.posix_scratch_size.saturating_sub(source_offset)
         / vfs::VFS_DIRECTORY_ENTRY_RECORD_BYTES)
         .min((capacity / MAX_RECORD_BYTES).max(SMALL_BUFFER_BATCH_ENTRIES));
     if capacity < SMALL_BUFFER_BATCH_ENTRIES * MIN_RECORD_BYTES && mounts.is_empty() {
@@ -143,11 +143,11 @@ fn read_backing_inner(
     loop {
         let reply = if let Some(bias) = bias {
             posix::posix_read_dir_biased(
-                runtime.posix_port, file.posix_fd, max_records, source_offset, bias,
+                &runtime.posix, file.posix_fd, max_records, source_offset, bias,
             )
         } else {
             posix::posix_read_dir(
-                runtime.posix_port, file.posix_fd, max_records, source_offset,
+                &runtime.posix, file.posix_fd, max_records, source_offset,
             )
         };
         let (entries, next_index) = match reply {
@@ -168,7 +168,7 @@ fn read_backing_inner(
         let mut out = 0;
         let packed = (|| {
             while consumed < entries {
-                let entry = runtime.posix_shm
+                let entry = runtime.posix_scratch
                     + source_offset
                     + consumed * vfs::VFS_DIRECTORY_ENTRY_RECORD_BYTES;
                 let inode = unsafe { core::ptr::read_unaligned(entry as *const Word) };
@@ -210,7 +210,7 @@ fn read_backing_inner(
                     _ => LINUX_DT_UNKNOWN,
                 };
                 write_entry(
-                    runtime.posix_shm + out,
+                    runtime.posix_scratch + out,
                     inode,
                     mounts.len() + start + consumed + 1,
                     dtype,

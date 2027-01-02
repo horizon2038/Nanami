@@ -7,7 +7,6 @@ pub const SLOT_GPU_RING_WAKE: Word = 14;
 pub const SLOT_AUDIO_SERVICE: Word = 15;
 pub const SLOT_GRAPHICS_WORKER_BASE: Word = 16; // Four sessions, 16..19.
 pub const SLOT_SERVICE_PORT: Word = 20;
-pub const SLOT_POSIX_SERVICE: Word = 22;
 pub const SLOT_TERMINAL_SERVICE: Word = 23;
 pub const SLOT_NETWORK_SERVICE: Word = 24;
 pub const SLOT_INPUT_SERVICE: Word = 25;

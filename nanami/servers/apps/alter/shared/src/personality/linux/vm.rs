@@ -309,7 +309,7 @@ fn sys_file_mmap_inner(
 ) -> Result<Word, i32> {
     let metadata = if flags & 3 == 1 { 0 } else { posix::POSIX_STAT_INCLUDE_VERSION };
     let (identity, file_size, kind, _, _) = mmap_stage!(runtime, FileStat, runtime.file_reader.fstat(
-        runtime.posix_port,
+        &runtime.posix,
         file.posix_fd,
         metadata,
     ))

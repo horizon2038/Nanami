@@ -7,6 +7,7 @@ extern crate alloc;
 #[cfg(target_arch = "x86_64")]
 const UTD_IMAGE: &[u8] = &[];
 
+pub use nanami_posix as posix;
 use nanami_runtime::ipc::{ServiceEvent, ServiceRequest};
 use nanami_runtime::{RequestError, Word};
 
@@ -65,13 +66,11 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
     nanami_runtime::ipc::bind_current_thread_notification(notification)
         .map_err(|e| log_error("[alter] bind notification failed: ", e))?;
 
-    let posix_port = connect_posix_service();
+    let posix = posix::Posix::connect(SLOT_VFS_SERVICE, ALTER_DEFAULT_SHM_BYTES)
+        .map_err(|e| log_error("[alter] VFS initialization failed: ", e))?;
     let timer_port = connect_timer_service();
-    let (posix_shm, posix_shm_size) =
-        nanami_client::posix::posix_attach_shared_memory(posix_port, ALTER_DEFAULT_SHM_BYTES)
-            .map_err(|e| log_error("[alter] posix shm attach failed: ", e))?;
     let (posix_direct_shm, posix_direct_shm_size) =
-        nanami_client::posix::posix_attach_direct_io(posix_port, ALTER_FILE_IO_BYTES)
+        posix.attach_direct_io(ALTER_FILE_IO_BYTES)
             .unwrap_or((0, 0));
 
     nanami_client::registry::register_service(SERVICE_NAME)
@@ -82,9 +81,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
 
     let service_port = nanami_runtime::ipc::process_slot_descriptor(SLOT_SERVICE_PORT);
     let mut runtime = Runtime::new(
-        posix_port,
-        posix_shm,
-        posix_shm_size,
+        posix,
         posix_direct_shm,
         posix_direct_shm_size,
         0,
@@ -291,22 +288,6 @@ fn append_decimal(out: &mut [u8], pos: usize, value: Word) -> usize {
         out_pos = append_bytes(out, out_pos, &digits[count..count + 1]);
     }
     out_pos
-}
-
-fn connect_posix_service() -> Word {
-    let mut tries = 0usize;
-    loop {
-        match nanami_client::registry::connect_posix_service(SLOT_POSIX_SERVICE) {
-            Ok(()) => return nanami_runtime::ipc::process_slot_descriptor(SLOT_POSIX_SERVICE),
-            Err(e) => {
-                if tries == 0 {
-                    log_request_error("[alter] waiting posix-service: ", e);
-                }
-                tries += 1;
-                nanami_runtime::yield_now();
-            }
-        }
-    }
 }
 
 fn connect_timer_service() -> Word {

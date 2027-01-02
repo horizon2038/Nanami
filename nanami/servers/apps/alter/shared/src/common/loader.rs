@@ -1,4 +1,5 @@
-use nanami_client::{posix, vfs};
+use nanami_client::vfs;
+use crate::posix;
 use nanami_runtime::{RequestError, Word};
 
 use crate::abi::{ALTER_IO_OFFSET, ALTER_PATH_MAX};
@@ -265,23 +266,23 @@ pub fn validate_linux_elf(
 ) -> Result<ElfMetadata, LoadError> {
     let (path, path_len) = read_client_path(runtime, path_offset, path_len)?;
     let path = &path[..path_len];
-    if runtime.posix_shm_size < path.len() as Word
+    if runtime.posix_scratch_size < path.len() as Word
         || runtime.posix_read_buffer_size() < (ALTER_IO_OFFSET + 1024) as Word
     {
         return Err(LoadError::InvalidArgument);
     }
 
-    copy_path_to_posix_shm(runtime, path);
-    let fd = posix::posix_open(runtime.posix_port, 0, path.len() as Word, 0)
+    copy_path_to_posix_scratch(runtime, path);
+    let fd = posix::posix_open(&runtime.posix, 0, path.len() as Word, 0)
         .map_err(map_load_request_error)?;
     let (read, source) = match runtime.read_posix(fd, ALTER_IO_OFFSET as Word, 1024) {
         Ok(result) => result,
         Err(_) => {
-            let _ = posix::posix_close(runtime.posix_port, fd);
+            let _ = posix::posix_close(&runtime.posix, fd);
             return Err(LoadError::Io);
         }
     };
-    posix::posix_close(runtime.posix_port, fd).map_err(|_| LoadError::Io)?;
+    posix::posix_close(&runtime.posix, fd).map_err(|_| LoadError::Io)?;
     if read < 64 {
         return Err(LoadError::InvalidElf);
     }
@@ -305,12 +306,12 @@ fn open_image(
 ) -> Result<(Word, vfs::PathImageStat), LoadError> {
     use core::mem::size_of;
     use vfs::*;
-    if native.is_empty() || native.len() > runtime.posix_shm_size {
+    if native.is_empty() || native.len() > runtime.posix_scratch_size {
         return Err(LoadError::InvalidArgument);
     }
     let Some((root, ids)) = access else {
-        copy_path_to_posix_shm(runtime, native);
-        let fd = posix::posix_open(runtime.posix_port, 0, native.len(), 0)
+        copy_path_to_posix_scratch(runtime, native);
+        let fd = posix::posix_open(&runtime.posix, 0, native.len(), 0)
             .map_err(map_load_request_error)?;
         return stat_open_image(runtime, fd);
     };
@@ -320,7 +321,7 @@ fn open_image(
     // The input is one prefixed pathname. Keep both slices in that copy.
     let target = root_offset.checked_add(native.len()).ok_or(LoadError::InvalidArgument)?;
     let output = target.checked_add(size_of::<Word>()).ok_or(LoadError::InvalidArgument)?;
-    if root.is_empty() || output.checked_add(size_of::<PathImageStat>()).is_none_or(|end| end > runtime.posix_shm_size) {
+    if root.is_empty() || output.checked_add(size_of::<PathImageStat>()).is_none_or(|end| end > runtime.posix_scratch_size) {
         return Err(LoadError::InvalidArgument);
     }
     let request = PathRequest {
@@ -332,7 +333,7 @@ fn open_image(
         output_offset: output, output_bytes: size_of::<PathImageStat>(),
         flags: VFS_PATH_WITH_CREDENTIALS | VFS_PATH_FOLLOW_FINAL,
     };
-    let shm = runtime.posix_shm as *mut u8;
+    let shm = runtime.posix_scratch as *mut u8;
     unsafe {
         shm.cast::<PathRequest>().write_unaligned(request);
         shm.add(size_of::<PathRequest>()).cast::<PathCredentials>().write_unaligned(ids);
@@ -343,12 +344,12 @@ fn open_image(
     // Older POSIX and ext2 servers reject nonzero output_bytes before
     // opening anything. Keep exactly the same rooted execute request and
     // IDs. Never retry a transport error or use an unrestricted open.
-    let mut opened = posix_rooted_open_request(runtime.posix_port, 0);
+    let mut opened = crate::posix::posix_rooted_open_request(&runtime.posix, 0);
     let separate_stat = matches!(opened, Err(PathError::Filesystem(VFS_PATH_ERROR_INVALID)));
     if separate_stat {
         let legacy = PathRequest { output_offset: 0, output_bytes: 0, ..request };
         unsafe { shm.cast::<PathRequest>().write_unaligned(legacy); }
-        opened = posix_rooted_open_request(runtime.posix_port, 0);
+        opened = crate::posix::posix_rooted_open_request(&runtime.posix, 0);
     }
     match opened {
         Ok((fd, VFS_FILE_TYPE_REGULAR)) if fd != VFS_PATH_OPEN_NONE => {
@@ -357,13 +358,13 @@ fn open_image(
             }
             let stat = unsafe { shm.add(output).cast::<PathImageStat>().read_unaligned() };
             if !stat.valid() {
-                let _ = posix::posix_close(runtime.posix_port, fd);
+                let _ = posix::posix_close(&runtime.posix, fd);
                 return Err(LoadError::Io);
             }
             Ok((fd, stat))
         }
         Ok((fd, _)) => {
-            if fd != VFS_PATH_OPEN_NONE { let _ = posix::posix_close(runtime.posix_port, fd); }
+            if fd != VFS_PATH_OPEN_NONE { let _ = posix::posix_close(&runtime.posix, fd); }
             Err(LoadError::PermissionDenied)
         }
         Err(PathError::Filesystem(VFS_PATH_ERROR_MISSING | VFS_PATH_ERROR_NOT_DIRECTORY)) =>
@@ -376,14 +377,14 @@ fn open_image(
 
 fn stat_open_image(runtime: &Runtime, fd: Word) -> Result<(Word, vfs::PathImageStat), LoadError> {
     executable_identity(runtime, fd).map(|info| (fd, info)).inspect_err(|_| {
-        let _ = posix::posix_close(runtime.posix_port, fd);
+        let _ = posix::posix_close(&runtime.posix, fd);
     })
 }
 
 /// Legacy opens still need the execute check with the cache key.
 fn executable_identity(runtime: &Runtime, fd: Word) -> Result<vfs::PathImageStat, LoadError> {
     let (identity, size, kind, _, _) = posix::posix_fstat_flags(
-        runtime.posix_port, fd,
+        &runtime.posix, fd,
         posix::POSIX_STAT_INCLUDE_VERSION | posix::POSIX_STAT_REQUIRE_EXECUTABLE,
     ).map_err(|error| match error {
         RequestError::Status(nanami_runtime::OS_RESPONSE_PERMISSION_DENIED) => LoadError::PermissionDenied,
@@ -402,7 +403,7 @@ fn load_elf_image(
     expected: Option<Word>,
     access: ImageAccess<'_>,
 ) -> Result<LoadedElfImage, LoadError> {
-    if runtime.posix_shm_size < path.len() as Word
+    if runtime.posix_scratch_size < path.len() as Word
         || runtime.posix_read_buffer_size() <= ALTER_IO_OFFSET as Word
     {
         return Err(LoadError::InvalidArgument);
@@ -419,7 +420,7 @@ fn load_elf_image(
         }
         load_opened_image(runtime, fd, stat, buffer)
     })();
-    let closed = posix::posix_close(runtime.posix_port, fd);
+    let closed = posix::posix_close(&runtime.posix, fd);
     let loaded = result?;
     closed.map_err(|_| LoadError::Io)?;
     Ok(loaded)
@@ -618,7 +619,7 @@ fn fill_file_snapshot(
         }
         if identity >> 32 != 0 && !version_verified {
             let current =
-                posix::posix_fstat_flags(runtime.posix_port, fd, posix::POSIX_STAT_INCLUDE_VERSION)
+                posix::posix_fstat_flags(&runtime.posix, fd, posix::POSIX_STAT_INCLUDE_VERSION)
                     .map_err(|_| LoadError::Io)?;
             if current.0 != identity || current.1 != size {
                 return Err(LoadError::Io);
@@ -786,9 +787,9 @@ fn read_client_path(
     Ok((path, path_len))
 }
 
-fn copy_path_to_posix_shm(runtime: &Runtime, path: &[u8]) {
+fn copy_path_to_posix_scratch(runtime: &Runtime, path: &[u8]) {
     unsafe {
-        ::core::ptr::copy_nonoverlapping(path.as_ptr(), runtime.posix_shm as *mut u8, path.len());
+        ::core::ptr::copy_nonoverlapping(path.as_ptr(), runtime.posix_scratch as *mut u8, path.len());
     }
 }
 

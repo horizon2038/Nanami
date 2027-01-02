@@ -10,12 +10,12 @@ fn setup() -> (Runtime, Vec<u8>, Vec<u8>, Vec<u8>) {
     let mut control = vec![0xa5; 65536];
     let mut direct = control.clone();
     let data: Vec<_> = (0..200).map(|i| i as u8).collect();
-    r.posix_shm = control.as_mut_ptr() as Word;
+    r.posix_scratch = control.as_mut_ptr() as Word;
     r.posix_direct_shm = direct.as_mut_ptr() as Word;
     r.file = Some(LinuxFile::readonly(3, 71).with_posix_read_cursor(true));
     BACKEND.with(|b| {
         let mut b = b.borrow_mut(); b.cursor_position = 7;
-        b.read_payload = Some(ReadPayload { bytes: data.clone(), control: r.posix_shm, direct: r.posix_direct_shm });
+        b.read_payload = Some(ReadPayload { bytes: data.clone(), control: r.posix_scratch, direct: r.posix_direct_shm });
     });
     (r, control, direct, data)
 }
@@ -41,7 +41,7 @@ fn ordinary_read_and_seek_use_the_provider_cursor_while_pread_keeps_its_explicit
             vfs::VFS_REQUEST_SEEK_CURSOR_GRANTED, vfs::VFS_REQUEST_READ_CURSOR_GRANTED, vfs::VFS_REQUEST_READ_GRANTED]);
         assert!(b.calls.iter().all(|c| c.handle == 71));
     });
-    assert_eq!(r.rooted_channel.connections, 1);
+    assert_eq!(r.posix.lookups.get(), 1);
     assert!(!r.file_reader.cursor_for(3));
 }
 
@@ -66,7 +66,7 @@ fn lost_or_invalid_success_replies_are_never_replayed_after_a_committed_read_or_
 fn a_missing_direct_port_still_prevents_replay_of_an_uncertain_proxy_read() {
     for buffer in [true, false] {
         let (mut r, _control, _direct, _) = setup(); let file = r.file.unwrap();
-        r.rooted_channel.port = None;
+        r.posix.port = 0;
         if !buffer { r.posix_direct_shm = 0; }
         BACKEND.with(|b| b.borrow_mut().cursor_committed_error = Some(RequestError::Transport));
         assert_eq!(r.with_cursor_file_reader(file, 1, "read", |r| {
@@ -75,7 +75,7 @@ fn a_missing_direct_port_still_prevents_replay_of_an_uncertain_proxy_read() {
         }), Err(RequestError::Transport));
         BACKEND.with(|b| {
             let b = b.borrow(); assert_eq!((b.cursor_position, b.calls.len()), (11, 1));
-            assert_eq!(b.calls[0].code, if buffer { posix::POSIX_REQUEST_READ_DIRECT } else { posix::POSIX_REQUEST_READ });
+            assert_eq!(b.calls[0].code, if buffer { posix::READ_DIRECT } else { posix::READ });
         });
     }
 }
@@ -91,7 +91,7 @@ fn definite_rejection_falls_back_to_the_same_authoritative_cursor_only_once() {
         BACKEND.with(|b| {
             let b = b.borrow(); assert_eq!(b.cursor_position, 11);
             assert_eq!(b.calls.iter().map(|c| c.code).collect::<Vec<_>>(),
-                [vfs::VFS_REQUEST_READ_CURSOR_GRANTED, posix::POSIX_REQUEST_READ_DIRECT]);
+                [vfs::VFS_REQUEST_READ_CURSOR_GRANTED, posix::READ_DIRECT]);
         });
     }
 }
@@ -108,7 +108,7 @@ fn a_definitely_rejected_proxy_buffer_can_fall_back_but_a_fatal_proxy_reply_cann
             assert_eq!(result, Err(error));
             BACKEND.with(|b| { let b = b.borrow(); assert_eq!((b.calls.len(), b.cursor_position), (2, 7)); });
         } else {
-            assert_eq!(result, Ok((4, r.posix_shm)));
+            assert_eq!(result, Ok((4, r.posix_scratch)));
             assert_eq!(&control[..4], &data[7..11]);
             BACKEND.with(|b| { let b = b.borrow(); assert_eq!((b.calls.len(), b.cursor_position), (3, 11)); });
         }
@@ -130,9 +130,9 @@ fn positioned_only_descriptors_do_not_connect_or_inherit_an_outer_cursor_grant()
     let file = LinuxFile::readonly(3, 71);
     r.file_reader = file_reader::Reader::new(3, 99, 22).with_cursor(true);
     assert_eq!(r.with_cursor_file_reader(file, 1, "read", |r| r.read_posix(3, 0, 4)), Ok((4, r.posix_direct_shm)));
-    assert_eq!(r.rooted_channel.connections, 0);
+    assert_eq!(r.posix.lookups.get(), 0);
     assert!(r.file_reader.cursor_for(3));
-    BACKEND.with(|b| { let b = b.borrow(); assert_eq!(b.calls.len(), 1); assert_eq!(b.calls[0].code, posix::POSIX_REQUEST_READ_DIRECT); });
+    BACKEND.with(|b| { let b = b.borrow(); assert_eq!(b.calls.len(), 1); assert_eq!(b.calls[0].code, posix::READ_DIRECT); });
 }
 
 #[test]

@@ -16,10 +16,7 @@ fn object_mut(runtime: &mut Runtime, id: Word) -> Result<&mut Inotify, i32> {
     runtime.poll_objects.inotify_by_id_mut(id).ok_or(EINVAL)
 }
 fn port(runtime: &mut Runtime) -> Result<Word, i32> {
-    runtime
-        .rooted_channel
-        .port(runtime.posix_port)
-        .ok_or(EOPNOTSUPP)
+    Ok(runtime.posix.vfs_endpoint().0)
 }
 pub(super) fn create(runtime: &mut Runtime, pid: Word, flags: Word) -> Result<Word, i32> {
     if flags & !(LINUX_O_NONBLOCK | LINUX_O_CLOEXEC) != 0 {
@@ -80,11 +77,9 @@ pub(super) fn add(
         return Err(EOPNOTSUPP);
     }
     let bytes = translate_guest_path_for_vfs(runtime, pid, bytes)?;
-    let path = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, bytes) };
+    let path = unsafe { core::slice::from_raw_parts(runtime.posix_scratch as *const u8, bytes) };
     let token = ((u32::try_from(file.resource).map_err(|_| ENOSPC)? as Word) << 32) | watch as Word;
-    let (token, exists) = runtime
-        .rooted_channel
-        .watch_path(runtime.posix_port, path, token, mask)
+    let (token, exists) = runtime.posix.watch_path(path, token, mask)
         .map_err(namespace::path_error)?;
     if exists {
         return Err(EEXIST);

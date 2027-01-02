@@ -257,7 +257,7 @@ fn owns_io_window(runtime: &Runtime, address: Word, bytes: Word) -> bool {
     let owned = |base: Word, size: Word| base != 0 && size != 0
         && address.checked_sub(base).and_then(|offset| offset.checked_add(bytes))
             .is_some_and(|end| end <= size);
-    owned(runtime.posix_shm, runtime.posix_shm_size)
+    owned(runtime.posix_scratch, runtime.posix_scratch_size)
         || owned(runtime.posix_direct_shm, runtime.posix_direct_shm_size)
         || owned(runtime.network_shm, runtime.network_shm_size)
         || owned(runtime.terminal_shm, runtime.terminal_shm_size)

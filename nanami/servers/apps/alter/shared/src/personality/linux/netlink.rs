@@ -17,7 +17,7 @@ pub(super) fn sys_netlink_send(
     buffer: Word,
     len: Word,
 ) -> Result<Word, i32> {
-    if len > runtime.posix_shm_size {
+    if len > runtime.posix_scratch_size {
         return Err(EMSGSIZE);
     }
     read_target_memory(runtime, pid, buffer, len)?;
@@ -85,7 +85,7 @@ pub(super) fn write_sockaddr_nl(
     }
     read_target_memory(runtime, pid, address_len, 4)?;
     let available = read_shm_u32(runtime, 0) as Word;
-    write_sockaddr_nl_value(runtime.posix_shm, port_id);
+    write_sockaddr_nl_value(runtime.posix_scratch, port_id);
     write_target_memory(runtime, pid, address, available.min(LINUX_SOCKADDR_NL_LEN))?;
     write_u32_to_target(runtime, pid, address_len, LINUX_SOCKADDR_NL_LEN as u32)?;
     Ok(0)
@@ -111,8 +111,8 @@ pub(super) fn build_netlink_dump(
             let (mac, online) = net::net_service_link(runtime.network_port)
                 .map_err(map_network_error)?;
             offset = append_netlink_link(
-                runtime.posix_shm,
-                runtime.posix_shm_size as usize,
+                runtime.posix_scratch,
+                runtime.posix_scratch_size as usize,
                 offset,
                 sequence,
                 pid as u32,
@@ -123,8 +123,8 @@ pub(super) fn build_netlink_dump(
                 &[0; 6],
             )?;
             offset = append_netlink_link(
-                runtime.posix_shm,
-                runtime.posix_shm_size as usize,
+                runtime.posix_scratch,
+                runtime.posix_scratch_size as usize,
                 offset,
                 sequence,
                 pid as u32,
@@ -139,8 +139,8 @@ pub(super) fn build_netlink_dump(
             let (ip, _, _) =
                 net::net_service_ipv4_config(runtime.network_port).map_err(map_network_error)?;
             offset = append_netlink_address(
-                runtime.posix_shm,
-                runtime.posix_shm_size as usize,
+                runtime.posix_scratch,
+                runtime.posix_scratch_size as usize,
                 offset,
                 sequence,
                 pid as u32,
@@ -152,8 +152,8 @@ pub(super) fn build_netlink_dump(
                 b"lo\0",
             )?;
             offset = append_netlink_address(
-                runtime.posix_shm,
-                runtime.posix_shm_size as usize,
+                runtime.posix_scratch,
+                runtime.posix_scratch_size as usize,
                 offset,
                 sequence,
                 pid as u32,
@@ -168,8 +168,8 @@ pub(super) fn build_netlink_dump(
         _ => return Err(EOPNOTSUPP),
     }
     offset = append_netlink_done(
-        runtime.posix_shm,
-        runtime.posix_shm_size as usize,
+        runtime.posix_scratch,
+        runtime.posix_scratch_size as usize,
         offset,
         sequence,
         pid as u32,

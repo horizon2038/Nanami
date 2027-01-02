@@ -21,7 +21,7 @@ struct LinuxSyscallContext { number: Word, args: [Word; 6] }
 struct Root { leader: Word }
 struct Job { nice: i32 }
 struct Process { pid: Word, rootfs: Root, exited: bool, reset_on_fork: bool, job: Job }
-struct Runtime { managed: Vec<Process>, posix_shm: Word, fail_detach: Option<Word> }
+struct Runtime { managed: Vec<Process>, posix_scratch: Word, fail_detach: Option<Word> }
 impl Runtime {
     fn detach_local_receiver(&self, pid: Word) -> Result<(), ()> {
         if self.fail_detach == Some(pid) { Err(()) } else { Ok(()) }
@@ -35,14 +35,14 @@ impl Runtime {
 }
 fn read_target_memory(runtime: &mut Runtime, _: Word, input: Word, bytes: Word) -> Result<(), i32> {
     if input < 4096 || bytes > LINUX_PAGE_SIZE { return Err(EFAULT); }
-    unsafe { core::ptr::copy_nonoverlapping(input as *const u8, runtime.posix_shm as *mut u8, bytes); }
+    unsafe { core::ptr::copy_nonoverlapping(input as *const u8, runtime.posix_scratch as *mut u8, bytes); }
     Ok(())
 }
 fn read_shm_u32(runtime: &Runtime, offset: Word) -> u32 {
-    unsafe { core::ptr::read_unaligned((runtime.posix_shm + offset) as *const u32) }
+    unsafe { core::ptr::read_unaligned((runtime.posix_scratch + offset) as *const u32) }
 }
 fn read_shm_u64(runtime: &Runtime, offset: Word) -> Word {
-    unsafe { core::ptr::read_unaligned((runtime.posix_shm + offset) as *const Word) }
+    unsafe { core::ptr::read_unaligned((runtime.posix_scratch + offset) as *const Word) }
 }
 mod priority {
     use super::*;
@@ -65,7 +65,7 @@ fn fixture(shm: &mut [u8; LINUX_PAGE_SIZE]) -> Runtime {
         managed: [(5, 5), (6, 5), (7, 7), (8, 5)].into_iter().map(|(pid, leader)| Process {
             pid, rootfs: Root { leader }, exited: pid == 8, reset_on_fork: false, job: Job { nice: 0 },
         }).collect(),
-        posix_shm: shm.as_mut_ptr() as Word,
+        posix_scratch: shm.as_mut_ptr() as Word,
         fail_detach: None,
     }
 }

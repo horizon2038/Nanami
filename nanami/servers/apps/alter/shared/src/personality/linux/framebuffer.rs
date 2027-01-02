@@ -216,7 +216,7 @@ pub(super) fn sys_framebuffer_ioctl(
             if argument == 0 {
                 return Err(EFAULT);
             }
-            write_fb_fix_screeninfo(runtime.posix_shm, size);
+            write_fb_fix_screeninfo(runtime.posix_scratch, size);
             write_target_memory(runtime, pid, argument, LINUX_FB_FIX_SCREENINFO_BYTES)?;
             Ok(0)
         }
@@ -224,7 +224,7 @@ pub(super) fn sys_framebuffer_ioctl(
             if argument == 0 {
                 return Err(EFAULT);
             }
-            write_fb_var_screeninfo(runtime.posix_shm, size);
+            write_fb_var_screeninfo(runtime.posix_scratch, size);
             write_target_memory(runtime, pid, argument, LINUX_FB_VAR_SCREENINFO_BYTES)?;
             Ok(0)
         }

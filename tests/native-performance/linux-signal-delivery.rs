@@ -186,8 +186,8 @@ struct Runtime {
     readiness_changes: Word,
     managed: Vec<ManagedProcess>,
     signals_pending: bool,
-    posix_shm: Word,
-    posix_shm_size: Word,
+    posix_scratch: Word,
+    posix_scratch_size: Word,
     monotonic_ticks: Word,
     monotonic_tick_hz: Word,
     timer_port: Word,
@@ -223,8 +223,8 @@ impl Runtime {
             readiness_changes: 0,
             managed: Vec::new(),
             signals_pending: false,
-            posix_shm: scratch.as_mut_ptr() as Word,
-            posix_shm_size: scratch.len(),
+            posix_scratch: scratch.as_mut_ptr() as Word,
+            posix_scratch_size: scratch.len(),
             monotonic_ticks: 0,
             monotonic_tick_hz: 1_000_000_000,
             timer_port: 0,
@@ -272,7 +272,7 @@ impl Runtime {
             terminal_line_read: 0,
             terminal_line_ready: false,
         });
-        BACKEND.with(|state| state.borrow_mut().input_shm = runtime.posix_shm);
+        BACKEND.with(|state| state.borrow_mut().input_shm = runtime.posix_scratch);
         runtime.managed[0].signals_mut().trampoline.set(0x6000);
         runtime.managed[0].signals_mut().actions.borrow_mut()[9] = Action {
             handler: 0x2000,
@@ -512,7 +512,7 @@ fn write_target_memory_from(_: &Runtime, _: Word, _: Word, _: Word, _: Word) -> 
 fn write_target_memory(runtime: &mut Runtime, _: Word, _: Word, bytes: Word) -> Result<(), i32> {
     BACKEND.with(|state| {
         state.borrow_mut().frame =
-            unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, bytes).to_vec() };
+            unsafe { core::slice::from_raw_parts(runtime.posix_scratch as *const u8, bytes).to_vec() };
     });
     Ok(())
 }

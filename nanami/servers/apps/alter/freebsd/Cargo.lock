@@ -24,6 +24,7 @@ version = "0.1.0"
 dependencies = [
  "a9n_abi",
  "nanami-client",
+ "nanami-posix",
  "nanami-runtime",
  "nanami-uapi",
  "rand_chacha",
@@ -59,6 +60,15 @@ name = "nanami-client"
 version = "0.1.0"
 dependencies = [
  "a9n_abi",
+ "nanami-runtime",
+ "nanami-uapi",
+]
+
+[[package]]
+name = "nanami-posix"
+version = "0.1.0"
+dependencies = [
+ "nanami-client",
  "nanami-runtime",
  "nanami-uapi",
 ]

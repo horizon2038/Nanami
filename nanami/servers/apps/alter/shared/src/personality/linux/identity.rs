@@ -1,7 +1,6 @@
-//! Prepared process trees can use different IDs on one POSIX connection.
-//! Only the session identity belongs in the connection-wide cache.
+//! Translate runtime-local credentials at the Linux ABI boundary.
 use crate::state::{IdentityField, Runtime};
-use nanami_client::posix;
+use crate::posix;
 use nanami_runtime::{RequestError, Word};
 
 /// Only no-argument getters of the immutable POSIX session belong here.
@@ -48,18 +47,15 @@ pub(super) fn read_for(runtime: &mut Runtime, pid: Word, field: IdentityField) -
     }
     match local(root.credentials, field) {
         Some(id) => Ok(id),
-        None => read(runtime, field),
+        None => Ok(read(runtime, field)),
     }
 }
 
-pub(super) fn read(runtime: &mut Runtime, field: IdentityField) -> Result<Word, RequestError> {
-    let port = runtime.posix_port;
-    runtime
-        .identity_cache
-        .get_or_query(port, field, || match field {
-            IdentityField::RealUser => posix::posix_getuid(port),
-            IdentityField::EffectiveUser => posix::posix_geteuid(port),
-            IdentityField::RealGroup => posix::posix_getgid(port),
-            IdentityField::EffectiveGroup => posix::posix_getegid(port),
-        })
+pub(super) fn read(runtime: &Runtime, field: IdentityField) -> Word {
+    match field {
+        IdentityField::RealUser => posix::posix_getuid(&runtime.posix),
+        IdentityField::EffectiveUser => posix::posix_geteuid(&runtime.posix),
+        IdentityField::RealGroup => posix::posix_getgid(&runtime.posix),
+        IdentityField::EffectiveGroup => posix::posix_getegid(&runtime.posix),
+    }
 }

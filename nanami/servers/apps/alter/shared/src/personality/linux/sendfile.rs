@@ -42,7 +42,7 @@ fn transfer(
     count: Word,
 ) -> Result<Word, i32> {
     let (_, _, kind, _, _) =
-        runtime.file_reader.fstat(runtime.posix_port, input.posix_fd, 0).map_err(map_request_error)?;
+        runtime.file_reader.fstat(&runtime.posix, input.posix_fd, 0).map_err(map_request_error)?;
     if kind != posix::POSIX_FILE_TYPE_REGULAR {
         return Err(EINVAL);
     }
@@ -52,7 +52,7 @@ fn transfer(
             if output.resource & LINUX_O_ACCMODE == LINUX_O_RDONLY {
                 return Err(EBADF);
             }
-            let flags = posix::posix_fcntl_status_flags(runtime.posix_port, output.posix_fd, None)
+            let flags = posix::posix_fcntl_status_flags(&runtime.posix, output.posix_fd, None)
                 .map_err(map_request_error)?;
             if flags & posix::POSIX_O_APPEND != 0 {
                 return Err(EINVAL);
@@ -99,7 +99,7 @@ fn transfer(
             .map_err(map_request_error)?
     } else {
         read_target_memory(runtime, pid, offset_ptr, 8).map_err(|_| EFAULT)?;
-        unsafe { core::ptr::read_unaligned(runtime.posix_shm as *const u64) as Word }
+        unsafe { core::ptr::read_unaligned(runtime.posix_scratch as *const u64) as Word }
     };
     if offset > isize::MAX as Word {
         return Err(EINVAL);
@@ -177,7 +177,7 @@ fn transfer(
         .map_err(map_request_error)?;
     } else {
         unsafe {
-            write_u64(runtime.posix_shm, offset + written);
+            write_u64(runtime.posix_scratch, offset + written);
         }
         write_target_memory(runtime, pid, offset_ptr, 8).map_err(|_| EFAULT)?;
     }

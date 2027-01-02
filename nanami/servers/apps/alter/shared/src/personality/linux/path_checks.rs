@@ -12,7 +12,7 @@ pub(super) fn chdir(runtime: &mut Runtime, pid: Word, input_bytes: Word) -> Resu
             return Err(ENOTDIR);
         }
     } else {
-        if is_linux_virtual_path(runtime.posix_shm, len) {
+        if is_linux_virtual_path(runtime.posix_scratch, len) {
             return Err(ENOENT);
         }
         let directory = match resolved.file_type {
@@ -26,7 +26,7 @@ pub(super) fn chdir(runtime: &mut Runtime, pid: Word, input_bytes: Word) -> Resu
     }
     // The checked canonical path is still in SHM on the known-kind and virtual
     // paths. set_cwd copies it synchronously without changing that buffer.
-    let path = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, len) };
+    let path = unsafe { core::slice::from_raw_parts(runtime.posix_scratch as *const u8, len) };
     if runtime.set_cwd(pid, path) {
         Ok(0)
     } else {
@@ -39,10 +39,10 @@ fn chdir_with_stat(runtime: &mut Runtime, pid: Word, len: Word) -> Result<Word, 
     // for this fallback, then commit it after the directory check succeeds.
     let mut guest_path = [0u8; LINUX_CWD_MAX];
     unsafe {
-        core::ptr::copy_nonoverlapping(runtime.posix_shm as *const u8, guest_path.as_mut_ptr(), len);
+        core::ptr::copy_nonoverlapping(runtime.posix_scratch as *const u8, guest_path.as_mut_ptr(), len);
     }
     let vfs_len = translate_guest_path_for_vfs(runtime, pid, len)?;
-    let kind = posix::posix_stat(runtime.posix_port, 0, vfs_len).map_err(map_path_request_error)?.2;
+    let kind = posix::posix_stat(&runtime.posix, 0, vfs_len).map_err(map_path_request_error)?.2;
     if kind != posix::POSIX_FILE_TYPE_DIRECTORY {
         return Err(ENOTDIR);
     }
@@ -61,7 +61,7 @@ pub(super) fn check_times(
     if current_virtual_node(runtime, pid, len).is_some() {
         return Ok(0);
     }
-    if is_linux_virtual_path(runtime.posix_shm, len) {
+    if is_linux_virtual_path(runtime.posix_scratch, len) {
         return Err(ENOENT);
     }
     match resolved.file_type {
@@ -69,7 +69,7 @@ pub(super) fn check_times(
         | vfs::VFS_FILE_TYPE_SOCKET => Ok(0),
         _ => {
             let vfs_len = translate_guest_path_for_vfs(runtime, pid, len)?;
-            posix::posix_stat(runtime.posix_port, 0, vfs_len)
+            posix::posix_stat(&runtime.posix, 0, vfs_len)
                 .map(|_| 0).map_err(map_path_request_error)
         }
     }

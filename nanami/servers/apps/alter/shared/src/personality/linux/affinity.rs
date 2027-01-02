@@ -89,7 +89,7 @@ pub(super) fn sys_sched_setaffinity(
     // SAFETY: read_target_memory staged exactly this many bytes.
     unsafe {
         core::ptr::copy_nonoverlapping(
-            runtime.posix_shm as *const u8,
+            runtime.posix_scratch as *const u8,
             requested.as_mut_ptr(),
             bytes,
         );

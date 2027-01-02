@@ -30,9 +30,9 @@ fn copy_private_process_range(
         let chunk = ::core::cmp::min(fork_copy_chunk(runtime), size - done);
         let src = src_base + done;
         let dst = dst_base + done;
-        nanami_runtime::request_process_memory_read(pid, src, runtime.posix_shm, chunk)
+        nanami_runtime::request_process_memory_read(pid, src, runtime.posix_scratch, chunk)
             .map_err(map_request_error)?;
-        nanami_runtime::request_process_memory_write(pid, dst, runtime.posix_shm, chunk)
+        nanami_runtime::request_process_memory_write(pid, dst, runtime.posix_scratch, chunk)
             .map_err(map_request_error)?;
         done += chunk;
     }
@@ -40,7 +40,7 @@ fn copy_private_process_range(
 }
 
 pub(super) fn fork_copy_chunk(runtime: &Runtime) -> Word {
-    let limit = runtime.posix_shm_size.min(0x10000);
+    let limit = runtime.posix_scratch_size.min(0x10000);
     if limit < LINUX_PAGE_SIZE {
         LINUX_PAGE_SIZE
     } else {

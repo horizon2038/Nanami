@@ -796,7 +796,7 @@ fn read_target_elf_metadata_at(
     if nanami_runtime::request_process_memory_read(
         pid,
         image_base,
-        runtime.posix_shm,
+        runtime.posix_scratch,
         LINUX_ELF_PROBE_BYTES,
     )
     .is_err()
@@ -869,7 +869,7 @@ fn install_freebsd_initial_tls(
         return Err(());
     }
     let total = align_up_word(elf.tls_memory_size + 16, 16);
-    if total == 0 || total > runtime.posix_shm_size {
+    if total == 0 || total > runtime.posix_scratch_size {
         return Err(());
     }
     let (tls_base, mapped) =
@@ -878,13 +878,13 @@ fn install_freebsd_initial_tls(
         return Err(());
     }
     unsafe {
-        ::core::ptr::write_bytes(runtime.posix_shm as *mut u8, 0, total as usize);
+        ::core::ptr::write_bytes(runtime.posix_scratch as *mut u8, 0, total as usize);
     }
     if elf.tls_file_size != 0 {
         nanami_runtime::request_process_memory_read(
             pid,
             elf.tls_vaddr,
-            runtime.posix_shm,
+            runtime.posix_scratch,
             elf.tls_file_size,
         )
         .map_err(|_| ())?;
@@ -892,11 +892,11 @@ fn install_freebsd_initial_tls(
     let fs_base = tls_base + elf.tls_memory_size;
     unsafe {
         ::core::ptr::write_unaligned(
-            (runtime.posix_shm + elf.tls_memory_size) as *mut Word,
+            (runtime.posix_scratch + elf.tls_memory_size) as *mut Word,
             fs_base,
         );
     }
-    nanami_runtime::request_process_memory_write(pid, tls_base, runtime.posix_shm, total)
+    nanami_runtime::request_process_memory_write(pid, tls_base, runtime.posix_scratch, total)
         .map_err(|_| ())?;
     nanami_runtime::println!(
         "[alter/freebsd] tls pid={} base={:#x} fs={:#x} file={:#x} mem={:#x}",
@@ -917,19 +917,19 @@ fn align_up_word(value: Word, align: Word) -> Word {
 }
 
 fn read_probe_u8(runtime: &Runtime, offset: usize) -> u8 {
-    unsafe { ::core::ptr::read((runtime.posix_shm as usize + offset) as *const u8) }
+    unsafe { ::core::ptr::read((runtime.posix_scratch as usize + offset) as *const u8) }
 }
 
 fn read_probe_u16(runtime: &Runtime, offset: usize) -> u16 {
-    unsafe { ::core::ptr::read_unaligned((runtime.posix_shm as usize + offset) as *const u16) }
+    unsafe { ::core::ptr::read_unaligned((runtime.posix_scratch as usize + offset) as *const u16) }
 }
 
 fn read_probe_u32(runtime: &Runtime, offset: usize) -> u32 {
-    unsafe { ::core::ptr::read_unaligned((runtime.posix_shm as usize + offset) as *const u32) }
+    unsafe { ::core::ptr::read_unaligned((runtime.posix_scratch as usize + offset) as *const u32) }
 }
 
 fn read_probe_u64(runtime: &Runtime, offset: usize) -> Word {
-    unsafe { ::core::ptr::read_unaligned((runtime.posix_shm as usize + offset) as *const Word) }
+    unsafe { ::core::ptr::read_unaligned((runtime.posix_scratch as usize + offset) as *const Word) }
 }
 
 fn register_linux_stack_mappings(runtime: &mut Runtime, pid: Word) -> bool {

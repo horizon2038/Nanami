@@ -38,7 +38,7 @@ struct LinuxFile {
     resource: Word,
 }
 struct Runtime {
-    posix_port: Word,
+    posix: posix::Posix,
     file: LinuxFile,
 }
 impl Runtime {
@@ -59,7 +59,7 @@ mod production;
 mod truncate;
 
 #[test]
-fn ftruncate_validates_access_and_signed_length_before_ipc() {
+fn ftruncate_validates_access_and_signed_length_before_file_io() {
     let mut runtime = runtime(LinuxFileKind::Posix, 0);
     assert_eq!(truncate::sys_ftruncate(&mut runtime, 42, 99, 1), Err(EBADF));
     assert_eq!(truncate::sys_ftruncate(&mut runtime, 42, 7, 1), Err(EINVAL));
@@ -75,7 +75,7 @@ fn ftruncate_validates_access_and_signed_length_before_ipc() {
     assert_eq!(truncate::sys_ftruncate(&mut runtime, 42, 7, 1234), Ok(0));
     BACKEND.with(|backend| {
         let backend = backend.borrow();
-        assert_eq!(backend.calls[0].code, posix::POSIX_REQUEST_FTRUNCATE);
+        assert_eq!(backend.calls[0].code, posix::FTRUNCATE);
         assert_eq!(backend.calls[0].handle, 8);
         assert_eq!(backend.calls[0].buffer, 1234);
     });
@@ -98,8 +98,7 @@ fn fallocate_rejects_bad_arguments_and_forwards_the_native_reservation() {
     assert_eq!(truncate::sys_fallocate(&mut runtime, 42, 7, 1, 31, 1024), Ok(0));
     BACKEND.with(|backend| {
         let backend = backend.borrow();
-        assert_eq!(backend.calls[0].code, posix::POSIX_REQUEST_FALLOCATE);
-        // call_port's arguments are captured before any server conversion.
+        assert_eq!(backend.calls[0].code, posix::FALLOCATE);
         assert_eq!(backend.calls[0].handle, 8);
     });
 }
@@ -107,7 +106,7 @@ fn fallocate_rejects_bad_arguments_and_forwards_the_native_reservation() {
 fn runtime(kind: LinuxFileKind, resource: Word) -> Runtime {
     reset();
     Runtime {
-        posix_port: 20,
+        posix: posix::Posix::new(),
         file: LinuxFile {
             kind,
             posix_fd: 8,
@@ -128,7 +127,7 @@ fn sync_file_range_validates_ranges_and_encodes_all_arguments() {
     BACKEND.with(|backend| assert!(backend.borrow().calls.is_empty()));
     assert_eq!(production::sync_file_range(&runtime, 42, [7, 17, 4095, 7, 0, 0]), Ok(0));
     BACKEND.with(|backend| {
-        assert_eq!(backend.borrow().calls, vec![Call { code: posix::POSIX_REQUEST_SYNC_RANGE,
+        assert_eq!(backend.borrow().calls, vec![Call { code: posix::SYNC_RANGE,
             handle: 8, buffer: 17, len: 4095, offset: 7, delegate: 0 }]);
     });
     BACKEND.with(|backend| backend.borrow_mut().result = Some(Err(RequestError::Transport)));
@@ -136,7 +135,7 @@ fn sync_file_range_validates_ranges_and_encodes_all_arguments() {
 }
 
 #[test]
-fn regular_file_uses_the_posix_fd_and_bad_fds_never_issue_ipc() {
+fn regular_file_uses_the_posix_fd_and_bad_fds_never_call_posix() {
     let mut runtime = runtime(LinuxFileKind::Posix, 0);
     assert_eq!(
         production::sys_fsync(&mut runtime, 42, usize::MAX),
@@ -147,7 +146,7 @@ fn regular_file_uses_the_posix_fd_and_bad_fds_never_issue_ipc() {
     assert_eq!(production::sys_fsync(&mut runtime, 42, 7), Ok(0));
     BACKEND.with(|backend| {
         let backend = backend.borrow();
-        assert_eq!(backend.calls[0].code, posix::POSIX_REQUEST_FSYNC);
+        assert_eq!(backend.calls[0].code, posix::FSYNC);
         assert_eq!(backend.calls[0].handle, 8);
     });
 }
@@ -164,7 +163,7 @@ fn syncfs_checks_the_fd_and_synchronizes_the_mount() {
     assert_eq!(production::sys_syncfs(&runtime, 42, 7), Ok(0));
     BACKEND.with(|backend| {
         assert_eq!(backend.borrow().calls.len(), 1);
-        assert_eq!(backend.borrow().calls[0].code, posix::POSIX_REQUEST_SYNC);
+        assert_eq!(backend.borrow().calls[0].code, posix::SYNC);
         backend.borrow_mut().result = Some(Err(RequestError::Transport));
     });
     assert_eq!(production::sys_syncfs(&runtime, 42, 7), Err(5));
@@ -174,7 +173,7 @@ fn syncfs_checks_the_fd_and_synchronizes_the_mount() {
 fn overlay_root_synchronizes_real_directory_entries_but_not_arbitrary_virtual_nodes() {
     let mut runtime = runtime(LinuxFileKind::VirtualDirectory, VirtualNode::Root.id());
     assert_eq!(production::sys_fsync(&mut runtime, 42, 7), Ok(0));
-    BACKEND.with(|backend| assert_eq!(backend.borrow().calls[0].code, posix::POSIX_REQUEST_SYNC));
+    BACKEND.with(|backend| assert_eq!(backend.borrow().calls[0].code, posix::SYNC));
     runtime.file.resource = 10; // /proc, not the real guest-root overlay.
     assert_eq!(production::sys_fsync(&mut runtime, 42, 7), Err(EINVAL));
     runtime.file.kind = LinuxFileKind::VirtualFile;

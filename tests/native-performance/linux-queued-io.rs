@@ -6,7 +6,7 @@ extern crate self as nanami_client;
 extern crate self as nanami_runtime;
 
 use nanami_uapi::{os::OS_RESPONSE_OK, vfs};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 pub use std::println;
 use std::rc::Rc;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
@@ -29,7 +29,6 @@ const ADDRESS: Word = 0x10000;
 const FD: Word = 7;
 const BACKEND: Word = 81;
 const GRANT: Word = 123;
-const POSIX: Word = 10;
 const EXT2: Word = 11;
 
 #[derive(Default)]
@@ -82,18 +81,7 @@ mod ipc {
     }
 }
 mod posix {
-    use super::*;
-    include!("../../nanami/servers/libs/nanami-client/src/posix/constants.rs");
-    pub fn posix_attach_file_sync(_: Word, _: Word) -> Result<Word, RequestError> {
-        unreachable!()
-    }
-    pub fn posix_attach_file_io(
-        _: Word,
-        _: Word,
-        _: Word,
-    ) -> Result<(Word, Word, bool), RequestError> {
-        unreachable!()
-    }
+    include!("../../nanami/servers/libs/nanami-posix/src/constants.rs");
 }
 mod state {
     pub enum OsPersonality {
@@ -215,14 +203,13 @@ impl Task {
 }
 struct Runtime {
     queued_file_io: queued_io::Controller,
-    _windows: Rc<Provider>,
+    posix: Rc<Provider>,
     tasks: [Task; 2],
     fd: Word,
     closed: Vec<Word>,
     results: Vec<(Word, isize)>,
     posix_direct_shm_size: Word,
     posix_direct_shm: Word,
-    posix_port: Word,
     rooted_grants: Word,
     monotonic_ticks: Word,
     monotonic_tick_hz: Word,
@@ -349,8 +336,20 @@ struct Cache {
     header: Page<vfs::CachedRead>,
     data: [u8; 4096],
 }
+#[derive(Default)]
+struct Submission {
+    ticket: Cell<Word>,
+    operation: Cell<Option<posix::FileOp>>,
+    fd: Cell<Word>,
+    length: Cell<Word>,
+    offset: Cell<Word>,
+    consumed: Cell<Word>,
+    consumed_bytes: Cell<Word>,
+}
 struct Provider {
-    mailbox: posix::FileIoMailbox,
+    submitted: Submission,
+    result: Cell<Option<(Word, posix::FileResult)>>,
+    immediate: Cell<bool>,
     data: [u8; 8],
     cache: Cache,
 }
@@ -362,9 +361,34 @@ impl Provider {
         done.ticket.store(ticket, Release);
     }
     fn posix(&self, ticket: Word, status: Word, bytes: Word) {
-        self.mailbox.status.store(status, Relaxed);
-        self.mailbox.bytes.store(bytes, Relaxed);
-        self.mailbox.completed.store(ticket, Release);
+        let outcome = if status == OS_RESPONSE_OK { posix::FileResult::Complete(bytes) }
+            else { posix::FileResult::Error(status) };
+        self.result.set(Some((ticket, outcome)));
+    }
+    fn attach_queue(&self, _: posix::FileIoQueue, _: Word) -> Result<bool, RequestError> { Ok(true) }
+    fn vfs_endpoint(&self) -> (Word, Word) { (22, EXT2) }
+    fn progress_file(&self, _: Word, _: bool) {}
+    fn file_result_ready(&self) -> bool { self.result.get().is_some() }
+    fn take_file_result(&self) -> Option<(Word, posix::FileResult)> { self.result.take() }
+    fn consume_file(&self, ticket: Word, bytes: Word) -> Result<(), RequestError> {
+        assert_eq!(ticket, self.submitted.ticket.get());
+        self.submitted.consumed.set(ticket);
+        self.submitted.consumed_bytes.set(bytes);
+        Ok(())
+    }
+    fn submit_file(&self, ticket: Word, op: posix::FileOp, fd: Word, len: Word, offset: Word)
+        -> Result<(), RequestError>
+    {
+        assert!(self.result.get().is_none());
+        let m = &self.submitted;
+        assert!(ticket > m.ticket.get());
+        m.ticket.set(ticket);
+        m.operation.set(Some(op));
+        m.fd.set(fd);
+        m.length.set(len);
+        m.offset.set(offset);
+        if self.immediate.get() { self.posix(ticket, OS_RESPONSE_OK, len); }
+        Ok(())
     }
 }
 mod queued_io {
@@ -381,21 +405,21 @@ mod queued_io {
         let mut io = Controller::new();
         io.enabled = true;
         io.async_cursor = true;
-        io.provider = POSIX;
-        io.mailbox = &p.mailbox as *const _ as Word;
+        io.provider = EXT2;
         io.data = p.data.as_ptr() as Word;
         io.capacity = p.data.len();
         io.cache = &p.cache as *const _ as Word;
-        io.cache_provider = EXT2;
         io
     }
 }
 
 fn setup() -> (Runtime, Rc<Provider>) {
     EFFECTS.with_borrow_mut(|e| *e = Effects::default());
-    // Both repr(C) UAPI records contain only AtomicUsize fields, initially zero.
+    // Only the VFS cache uses a shared atomic control page.
     let p = Rc::new(Provider {
-        mailbox: unsafe { std::mem::zeroed() },
+        submitted: Default::default(),
+        result: Cell::new(None),
+        immediate: Cell::new(false),
         data: [0x77; 8],
         cache: Cache {
             header: Page(unsafe { std::mem::zeroed() }),
@@ -404,7 +428,7 @@ fn setup() -> (Runtime, Rc<Provider>) {
     });
     let mut r = Runtime {
         queued_file_io: queued_io::attached(&p),
-        _windows: p.clone(),
+        posix: p.clone(),
         tasks: [101, 102].map(|pcb| Task {
             pcb,
             vm_group: pcb + 10,
@@ -418,7 +442,6 @@ fn setup() -> (Runtime, Rc<Provider>) {
         results: Vec::new(),
         posix_direct_shm_size: 0,
         posix_direct_shm: 0,
-        posix_port: 0,
         rooted_grants: 1,
         monotonic_ticks: 0,
         monotonic_tick_hz: 1000,
@@ -464,21 +487,21 @@ fn idle_sync_parks_just_the_caller_and_retains_the_original_fd_until_completion(
     r.park(1, SYS_FDATASYNC, usize::MAX);
     assert!(r.queued_file_io.has_work());
     assert!(r.tasks[0].file_io_waiting && !r.tasks[1].file_io_waiting);
-    let m = &p.mailbox;
-    assert_eq!(m.ticket.load(Acquire), 1);
-    assert_eq!(m.operation.load(Relaxed), posix::POSIX_REQUEST_FSYNC);
-    assert_eq!((m.fd.load(Relaxed), m.offset.load(Relaxed), m.length.load(Relaxed)), (BACKEND, 0, 0));
+    let m = &p.submitted;
+    assert_eq!(m.ticket.get(), 1);
+    assert_eq!(m.operation.get(), Some(posix::FileOp::Sync));
+    assert_eq!((m.fd.get(), m.offset.get(), m.length.get()), (BACKEND, 0, 0));
     assert!(r.queued_file_io.delay_close(BACKEND));
     r.fd = BACKEND + 1;
     r.park(2, SYS_FSYNC, 1);
-    assert_eq!(m.ticket.load(Acquire), 1);
+    assert_eq!(m.ticket.get(), 1);
     assert!(r.closed.is_empty() && r.results.is_empty());
     p.posix(1, OS_RESPONSE_OK, 0);
     queued_io::drive(&mut r);
     assert_eq!(r.closed, [BACKEND]);
     assert_eq!(r.results, [(1, 0)]);
     assert!(r.queued_file_io.has_work());
-    assert_eq!((m.ticket.load(Acquire), m.fd.load(Relaxed)), (2, BACKEND + 1));
+    assert_eq!((m.ticket.get(), m.fd.get()), (2, BACKEND + 1));
     queued_io::drive(&mut r);
     assert_eq!(r.results, [(1, 0)]);
     p.posix(2, nanami_uapi::os::OS_RESPONSE_FATAL, 0);
@@ -486,7 +509,7 @@ fn idle_sync_parks_just_the_caller_and_retains_the_original_fd_until_completion(
     queued_io::drive(&mut r);
     assert_eq!(r.results, [(1, 0), (2, -(EIO as isize))]);
     assert!(!r.queued_file_io.has_work());
-    assert_eq!(m.ticket.load(Acquire), 2);
+    assert_eq!(m.ticket.get(), 2);
 }
 
 #[test]
@@ -521,7 +544,7 @@ fn cached_short_read_and_eof_resume_once_per_matching_ticket() {
     queued_io::drive(&mut r);
     queued_io::drive(&mut r);
     assert_eq!(r.results, [(1, 3), (1, 0)]);
-    assert_eq!(p.mailbox.ticket.load(Acquire), 0);
+    assert_eq!(p.submitted.ticket.get(), 0);
     EFFECTS.with_borrow(|e| {
         assert_eq!(e.writes, [(1, ADDRESS, vec![0x55; 3])]);
         assert_eq!(e.registers, [(101, 3), (101, 0)]);
@@ -537,13 +560,13 @@ fn declined_cache_lookup_retries_only_the_pinned_description() {
     r.fd = BACKEND + 1;
     p.cached(1, vfs::VFS_RESPONSE_FILE_READ_DECLINED, 0);
     queued_io::drive(&mut r);
-    assert_eq!(p.mailbox.ticket.load(Acquire), 2);
+    assert_eq!(p.submitted.ticket.get(), 2);
     assert_eq!(
-        p.mailbox.operation.load(Relaxed),
-        posix::POSIX_REQUEST_PREAD
+        p.submitted.operation.get(),
+        Some(posix::FileOp::Pread)
     );
-    assert_eq!(p.mailbox.fd.load(Relaxed), BACKEND);
-    assert_eq!(p.mailbox.offset.load(Relaxed), 23);
+    assert_eq!(p.submitted.fd.get(), BACKEND);
+    assert_eq!(p.submitted.offset.get(), 23);
     assert!(r.closed.is_empty());
     EFFECTS.with_borrow(|e| assert!(e.writes.is_empty()));
     queued_io::drive(&mut r);
@@ -551,10 +574,10 @@ fn declined_cache_lookup_retries_only_the_pinned_description() {
     queued_io::drive(&mut r);
     assert_eq!(r.results, [(1, 4)]);
     assert_eq!(r.closed, [BACKEND]);
-    assert_eq!(p.mailbox.consumed.load(Acquire), 0);
+    assert_eq!(p.submitted.consumed.get(), 0);
     EFFECTS.with_borrow(|e| {
         assert_eq!(e.writes, [(1, ADDRESS, vec![0x77; 4])]);
-        assert_eq!(e.notifications, [37, 36]);
+        assert_eq!(e.notifications, [37]);
     });
 }
 
@@ -607,7 +630,7 @@ fn later_unrelated_changes_cannot_revalidate_a_revoked_buffer() {
         p.posix(1, OS_RESPONSE_OK, 8);
         queued_io::drive(&mut r);
         assert_eq!(r.results, [(1, -(EFAULT as isize))]);
-        assert_eq!(p.mailbox.consumed_bytes.load(Relaxed), 0);
+        assert_eq!(p.submitted.consumed_bytes.get(), 0);
         EFFECTS.with_borrow(|e| assert!(e.writes.is_empty()));
     }
 }
@@ -665,10 +688,10 @@ fn replaced_mapping_is_never_a_target_for_a_delayed_read() {
         queued_io::drive(&mut r);
         assert_eq!(r.results, [(1, -(EFAULT as isize))]);
         assert_eq!(
-            p.mailbox.consumed.load(Acquire),
+            p.submitted.consumed.get(),
             Word::from(syscall == SYS_READ)
         );
-        assert_eq!(p.mailbox.consumed_bytes.load(Relaxed), 0);
+        assert_eq!(p.submitted.consumed_bytes.get(), 0);
         EFFECTS.with_borrow(|e| assert!(e.writes.is_empty()));
     }
 }
@@ -687,13 +710,13 @@ fn exit_exec_and_task_reuse_discard_old_completions_and_unblock_the_next_job() {
         }
         r.fd += 1;
         r.park(2, SYS_READ, 8);
-        assert_eq!(p.mailbox.ticket.load(Acquire), 0);
+        assert_eq!(p.submitted.ticket.get(), 0);
         assert!(r.closed.is_empty());
         p.cached(1, OS_RESPONSE_OK, 8);
         queued_io::drive(&mut r);
         assert_eq!(r.closed, [BACKEND]);
-        assert_eq!(p.mailbox.ticket.load(Acquire), 2);
-        assert_eq!(p.mailbox.fd.load(Relaxed), BACKEND + 1);
+        assert_eq!(p.submitted.ticket.get(), 2);
+        assert_eq!(p.submitted.fd.get(), BACKEND + 1);
         p.posix(2, OS_RESPONSE_OK, 5);
         queued_io::drive(&mut r);
         assert_eq!(r.results, [(2, 5)]);
@@ -717,8 +740,8 @@ fn cancelling_the_last_waiter_keeps_the_shared_fd_until_the_first_read_is_fenced
     r.tasks[0].exited = true;
     p.posix(1, OS_RESPONSE_OK, 8);
     queued_io::drive(&mut r);
-    assert_eq!(p.mailbox.consumed.load(Acquire), 1);
-    assert_eq!(p.mailbox.consumed_bytes.load(Relaxed), 0);
+    assert_eq!(p.submitted.consumed.get(), 1);
+    assert_eq!(p.submitted.consumed_bytes.get(), 0);
     assert_eq!(r.closed, [BACKEND]);
     assert!(r.results.is_empty());
     EFFECTS.with_borrow(|e| assert!(e.writes.is_empty() && e.resumes.is_empty()));
@@ -729,17 +752,17 @@ fn partial_read_returns_copied_bytes_on_a_later_error_or_signal() {
     for signal in [false, true] {
         let (mut r, p) = setup();
         r.park(1, SYS_READ, 13);
-        assert_eq!(p.mailbox.length.load(Relaxed), 8);
+        assert_eq!(p.submitted.length.get(), 8);
         r.tasks[0].signals.pending = Word::from(signal);
         p.posix(1, OS_RESPONSE_OK, 8);
         queued_io::drive(&mut r);
-        assert_eq!(p.mailbox.consumed.load(Acquire), 1);
-        assert_eq!(p.mailbox.consumed_bytes.load(Relaxed), 8);
+        assert_eq!(p.submitted.consumed.get(), 1);
+        assert_eq!(p.submitted.consumed_bytes.get(), 8);
         if signal {
-            assert_eq!(p.mailbox.ticket.load(Acquire), 1);
+            assert_eq!(p.submitted.ticket.get(), 1);
         } else {
-            assert_eq!(p.mailbox.ticket.load(Acquire), 2);
-            assert_eq!(p.mailbox.length.load(Relaxed), 5);
+            assert_eq!(p.submitted.ticket.get(), 2);
+            assert_eq!(p.submitted.length.get(), 5);
             p.posix(2, nanami_uapi::os::OS_RESPONSE_FATAL, 0);
             queued_io::drive(&mut r);
         }
@@ -759,7 +782,7 @@ fn signal_after_an_explicit_miss_can_interrupt_before_any_posix_transfer() {
     r.tasks[0].signals.pending = 1;
     p.cached(1, vfs::VFS_RESPONSE_FILE_READ_DECLINED, 0);
     queued_io::drive(&mut r);
-    assert_eq!(p.mailbox.ticket.load(Acquire), 0);
+    assert_eq!(p.submitted.ticket.get(), 0);
     assert!(!r.tasks[0].file_io_waiting);
     assert!(r.results.is_empty());
     EFFECTS.with_borrow(|e| {
@@ -779,7 +802,7 @@ fn watchdog_recovers_a_lost_cached_reply_without_resubmitting() {
     p.cached(1, OS_RESPONSE_OK, 6);
     r.expire();
     assert_eq!(r.results, [(1, 6)]);
-    assert_eq!(p.mailbox.ticket.load(Acquire), 0);
+    assert_eq!(p.submitted.ticket.get(), 0);
     EFFECTS.with_borrow(|e| {
         assert_eq!(e.probes, [EXT2]);
         assert_eq!(e.notifications, [37, 37]);
@@ -789,7 +812,7 @@ fn watchdog_recovers_a_lost_cached_reply_without_resubmitting() {
 
 #[test]
 fn dead_provider_future_ticket_and_overrun_quarantine_the_published_request() {
-    for cause in ["dead", "future", "overrun", "unfenced"] {
+    for cause in ["dead", "future", "overrun"] {
         let (mut r, p) = setup();
         EFFECTS.with_borrow_mut(|e| e.failed_notify = cause == "dead");
         r.park(1, SYS_PREAD64, 8);
@@ -804,7 +827,7 @@ fn dead_provider_future_ticket_and_overrun_quarantine_the_published_request() {
             }
             "future" => p.cached(2, OS_RESPONSE_OK, 8),
             "overrun" => p.cached(1, OS_RESPONSE_OK, 9),
-            _ => p.cached(1, posix::POSIX_RESPONSE_FILE_IO_UNFENCED, 0),
+            _ => unreachable!(),
         }
         queued_io::drive(&mut r);
         assert!(r.queued_file_io.delay_close(BACKEND));
@@ -818,7 +841,7 @@ fn dead_provider_future_ticket_and_overrun_quarantine_the_published_request() {
         assert!(r.closed.is_empty());
         assert_eq!(r.results, [(1, -5), (2, -5)]);
         assert_eq!(p.cache.header.0.submitted.load(Acquire), 1);
-        assert_eq!(p.mailbox.ticket.load(Acquire), 0);
+        assert_eq!(p.submitted.ticket.get(), 0);
         EFFECTS.with_borrow(|e| {
             assert!(e.writes.is_empty());
             assert_eq!(e.resumes, [101, 102]);
@@ -837,31 +860,58 @@ fn cache_errors_and_inconsistent_misses_never_retry_through_posix() {
         p.cached(1, status, bytes);
         queued_io::drive(&mut r);
         assert_eq!(r.results, [(1, -(EIO as isize))]);
-        assert_eq!(p.mailbox.ticket.load(Acquire), 0);
+        assert_eq!(p.submitted.ticket.get(), 0);
         EFFECTS.with_borrow(|e| assert!(e.writes.is_empty()));
     }
 }
 
 #[test]
-fn cached_successor_wakes_the_posix_cursor_owner_to_release_its_pin() {
+fn a_cached_successor_sees_the_previous_cursor_pin_already_released() {
     let (mut r, p) = setup();
     r.park(1, SYS_READ, 8);
     r.park(2, SYS_PREAD64, 8);
     assert_eq!(p.cache.header.0.submitted.load(Acquire), 0);
     p.posix(1, OS_RESPONSE_OK, 5);
     queued_io::drive(&mut r);
-    assert_eq!(p.mailbox.consumed.load(Acquire), 1);
-    assert_eq!(p.mailbox.consumed_bytes.load(Relaxed), 5);
+    assert_eq!(p.submitted.consumed.get(), 1);
+    assert_eq!(p.submitted.consumed_bytes.get(), 5);
     assert_eq!(p.cache.header.0.submitted.load(Acquire), 2);
-    EFFECTS.with_borrow(|e| assert_eq!(e.notifications, [36, 36, 37]));
+    EFFECTS.with_borrow(|e| assert_eq!(e.notifications, [37]));
     p.cached(2, OS_RESPONSE_OK, 6);
     queued_io::drive(&mut r);
     assert_eq!(r.results, [(1, 5), (2, 6)]);
-    assert_eq!(p.mailbox.consumed.load(Acquire), 1);
+    assert_eq!(p.submitted.consumed.get(), 1);
     EFFECTS.with_borrow(|e| {
         assert_eq!(
             e.writes,
             [(1, ADDRESS, vec![0x77; 5]), (2, ADDRESS, vec![0x55; 6]),]
         )
     });
+}
+
+#[test]
+fn synchronous_transfers_resume_without_self_notifications_or_an_extra_event() {
+    let (mut r, p) = setup();
+    p.immediate.set(true);
+    assert_eq!(r.start(1, SYS_READ, 13), EmulationAction::Park);
+    queued_io::drive(&mut r);
+    assert_eq!(r.results, [(1, 13)]);
+    assert_eq!(p.submitted.ticket.get(), 2);
+    assert_eq!(p.submitted.consumed.get(), 2);
+    assert_eq!(p.submitted.consumed_bytes.get(), 5);
+    assert!(!r.queued_file_io.has_work());
+    EFFECTS.with_borrow(|e| assert!(e.notifications.is_empty()));
+}
+
+#[test]
+fn an_unfenced_local_result_quarantines_the_borrowed_vfs_window() {
+    let (mut r, p) = setup();
+    r.park(1, SYS_READ, 8);
+    assert!(r.queued_file_io.delay_close(BACKEND));
+    p.result.set(Some((1, posix::FileResult::Unfenced)));
+    queued_io::drive(&mut r);
+    assert_eq!(r.results, [(1, -5)]);
+    assert!(r.queued_file_io.delay_close(BACKEND));
+    assert!(r.closed.is_empty());
+    assert_eq!(r.start(1, SYS_READ, 8), EmulationAction::Return(-(EIO as isize)));
 }

@@ -514,10 +514,10 @@ pub(super) fn try_read_current_shm(
         _ => return None,
     }
     // These readers inspect process records and format/copy into out;
-    // they never use posix_shm as scratch or issue guest-memory/clock IPC.
+    // they never use posix_scratch as scratch or issue guest-memory/clock IPC.
     // In particular cmdline must keep staging because it overwrites SHM.
-    let limit = len.min(4096).min(runtime.posix_shm_size);
-    let out = unsafe { core::slice::from_raw_parts_mut(runtime.posix_shm as *mut u8, limit) };
+    let limit = len.min(4096).min(runtime.posix_scratch_size);
+    let out = unsafe { core::slice::from_raw_parts_mut(runtime.posix_scratch as *mut u8, limit) };
     // End this exclusive SHM borrow on return, before caller copyout/IPC.
     Some(read(runtime, caller, value, offset, out))
 }

@@ -15,8 +15,8 @@ struct Runtime {
     private_shared: bool,
     readonly_only: bool,
     private_failure: Option<Word>,
-    posix_shm: usize,
-    posix_shm_size: usize,
+    posix_scratch: usize,
+    posix_scratch_size: usize,
     allowed: bool,
     denied: Option<usize>,
 }
@@ -108,9 +108,9 @@ mod guest_views {
     ) -> bool {
         CALLS.with(|calls| calls.set(calls.get() + 1));
         if bytes > MAX_CONTIGUOUS_READ_BYTES || destination
-            .checked_sub(runtime.posix_shm)
+            .checked_sub(runtime.posix_scratch)
             .and_then(|offset| offset.checked_add(bytes))
-            .is_none_or(|end| end > runtime.posix_shm_size)
+            .is_none_or(|end| end > runtime.posix_scratch_size)
         {
             return false;
         }
@@ -158,9 +158,9 @@ mod guest_views {
         bytes: usize,
     ) -> bool {
         if source
-            .checked_sub(runtime.posix_shm)
+            .checked_sub(runtime.posix_scratch)
             .and_then(|offset| offset.checked_add(bytes))
-            .is_none_or(|end| end > runtime.posix_shm_size)
+            .is_none_or(|end| end > runtime.posix_scratch_size)
         {
             return false;
         }
@@ -348,8 +348,8 @@ fn runtime(buffer: &mut [u8]) -> Runtime {
         private_shared: false,
         readonly_only: false,
         private_failure: None,
-        posix_shm: buffer.as_mut_ptr() as Word,
-        posix_shm_size: buffer.len(),
+        posix_scratch: buffer.as_mut_ptr() as Word,
+        posix_scratch_size: buffer.len(),
         allowed: true,
         denied: None,
     }
@@ -568,7 +568,7 @@ fn cached_writable_copy_skips_preparation_but_misses_and_permissions_do_not() {
                 guest_views::COW_PAGE.with(|cow| cow.set(Some(target & !4095)));
             }
             let result = if scratch {
-                copyout_from(&r, 7, target, r.posix_shm, 32)
+                copyout_from(&r, 7, target, r.posix_scratch, 32)
             } else { copyout_owned(&r, 7, target, &source) };
             assert_eq!(result, if cached { Ok(()) } else { Err(EFAULT) });
             assert_eq!(output, [if cached {37} else {0}; 32]);
@@ -592,7 +592,7 @@ fn quiescent_cold_non_cow_views_omit_preparation_for_owned_scratch_and_vectors()
             guest_views::WRITE_HIT.with(|hit|hit.set(true));
             let result=match kind {
                 0=>copyout_owned(&r,7,base,&source[..16]),
-                1=>copyout_from(&r,7,base,r.posix_shm,16),
+                1=>copyout_from(&r,7,base,r.posix_scratch,16),
                 _=>copyout_owned_many(&r,7,&[(base,&source[..8]),(base+8,&source[8..16])]),
             };
             let copied=enabled&&quiescent;
@@ -658,7 +658,7 @@ fn posix_write_copy_retains_exact_buffer_and_checked_fallbacks() {
         guest_views::HIT.with(|cached| cached.set(hit));
         guest_views::COPY_INPUT.with(|copy| copy.set(true));
         PERMISSION_CHECKS.with(|count| count.set(0));
-        assert_eq!(copyin_posix_write(&r,7,input.as_ptr() as Word,r.posix_shm+8,bytes),Ok(()));
+        assert_eq!(copyin_posix_write(&r,7,input.as_ptr() as Word,r.posix_scratch+8,bytes),Ok(()));
         println!("POSIX-WRITE-SIZE bytes={bytes} permissions={}",PERMISSION_CHECKS.with(|count|count.replace(0)));
         assert_eq!(&output[8..8+bytes],input.as_slice());
         assert!(output[..8].iter().chain(&output[8+bytes..]).all(|b|*b==0xab));
@@ -670,7 +670,7 @@ fn posix_write_copy_retains_exact_buffer_and_checked_fallbacks() {
     let mut output = [0xabu8; 32];
     let r = runtime(&mut output);
     TRANSPORT.with(|t| t.borrow_mut().fail=true);
-    assert_eq!(copyin_posix_write(&r,7,input.as_ptr() as Word,r.posix_shm,32),Err(EFAULT));
+    assert_eq!(copyin_posix_write(&r,7,input.as_ptr() as Word,r.posix_scratch,32),Err(EFAULT));
     assert_eq!(output,[0xab;32]);
 }
 
@@ -709,7 +709,7 @@ fn writable_view_is_behind_current_permissions_and_requires_an_owned_source() {
     guest_views::WRITE_HIT.with(|hit| hit.set(true));
     runtime.allowed = false;
     assert_eq!(
-        copyout_from(&runtime, 7, target, runtime.posix_shm, 16),
+        copyout_from(&runtime, 7, target, runtime.posix_scratch, 16),
         Err(EFAULT)
     );
     assert_eq!(copyout_owned(&runtime, 7, target, &[0xcc; 16]), Err(EFAULT));
@@ -717,7 +717,7 @@ fn writable_view_is_behind_current_permissions_and_requires_an_owned_source() {
     assert_eq!(guest, [0x55; 32]);
     runtime.allowed = true;
     assert_eq!(
-        copyout_from(&runtime, 7, target, runtime.posix_shm, 16),
+        copyout_from(&runtime, 7, target, runtime.posix_scratch, 16),
         Ok(())
     );
     assert_eq!(&guest[..16], &[0xab; 16]);
@@ -765,13 +765,13 @@ fn cached_copy_is_still_behind_current_personality_permissions() {
     guest_views::HIT.with(|hit| hit.set(true));
     runtime.allowed = false;
     assert_eq!(
-        copyin_into(&runtime, 7, 4096, runtime.posix_shm, 16),
+        copyin_into(&runtime, 7, 4096, runtime.posix_scratch, 16),
         Err(EFAULT)
     );
     guest_views::CALLS.with(|calls| assert_eq!(calls.get(), 0));
     runtime.allowed = true;
     assert_eq!(
-        copyin_into(&runtime, 7, 4096, runtime.posix_shm, 16),
+        copyin_into(&runtime, 7, 4096, runtime.posix_scratch, 16),
         Ok(())
     );
     guest_views::CALLS.with(|calls| assert_eq!(calls.get(), 1));
@@ -1189,8 +1189,8 @@ fn ordinary_shm_reads_and_writes_use_the_same_checked_helpers() {
     assert_eq!(guest, [11, 12, 13, 14]);
     TRANSPORT.with(|transport| {
         let transport = transport.borrow();
-        assert_eq!(transport.calls[0].3, runtime.posix_shm);
-        assert_eq!(transport.calls[1].3, runtime.posix_shm);
+        assert_eq!(transport.calls[0].3, runtime.posix_scratch);
+        assert_eq!(transport.calls[1].3, runtime.posix_scratch);
     });
 }
 
@@ -1324,7 +1324,7 @@ fn cow_copyout_prepares_scalar_owned_and_scratch_destinations_before_stores() {
         let mut output = [0x99u8; 16];
         let target = output.as_mut_ptr() as Word;
         if owned { copyout_owned(&r, 1, target, &scratch[..16]).unwrap(); }
-        else { copyout_from(&r, 1, target, r.posix_shm, 16).unwrap(); }
+        else { copyout_from(&r, 1, target, r.posix_scratch, 16).unwrap(); }
         assert_eq!(output, [0x42; 16]);
         private_memory::PREPARED.with(|p| assert_eq!(*p.borrow(), [(target, 16)]));
         output.fill(0x99);
@@ -1343,7 +1343,7 @@ fn readonly_alias_copyout_uses_the_checked_guard_and_keeps_permission_fault_pref
         r.private_failure = Some(base);
         guest_views::WRITE_HIT.with(|value| value.set(hit));
         copyout_owned(&r, 1, base, &scratch[..8]).unwrap();
-        copyout_from(&r, 1, base + 8, r.posix_shm, 8).unwrap();
+        copyout_from(&r, 1, base + 8, r.posix_scratch, 8).unwrap();
         assert_eq!(&output[..16], &[0x42; 16]);
         copyout_owned_many(&r, 1, &[(base, &[7; 8]), (base + 8, &[8; 8])]).unwrap();
         private_memory::INVALIDATIONS.with(|count| assert!(count.get() > 0));

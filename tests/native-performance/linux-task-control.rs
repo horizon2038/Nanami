@@ -62,7 +62,7 @@ struct Runtime {
     #[cfg(feature = "syscall-scope")]
     clock_reader: ClockReader,
     process: Process,
-    posix_shm: usize,
+    posix_scratch: usize,
     scratch: Box<[u8; 4096]>,
     captured: Option<LinuxSyscallContext>,
     parked: Option<(usize, usize, LinuxSyscallContext)>,
@@ -94,7 +94,7 @@ impl Runtime {
                 keep_capabilities: false,
                 child_subreaper: false,
             },
-            posix_shm: scratch.as_mut_ptr() as usize,
+            posix_scratch: scratch.as_mut_ptr() as usize,
             scratch,
             captured: None,
             parked: None,
@@ -134,7 +134,7 @@ fn read_target_memory(
         return Err(EFAULT);
     }
     unsafe {
-        std::ptr::copy_nonoverlapping(pointer as *const u8, runtime.posix_shm as *mut u8, bytes);
+        std::ptr::copy_nonoverlapping(pointer as *const u8, runtime.posix_scratch as *mut u8, bytes);
     }
     Ok(())
 }

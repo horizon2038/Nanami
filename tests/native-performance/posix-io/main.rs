@@ -1,4 +1,4 @@
-//! Run the production handlers/client helpers with only IPC and storage mocked.
+//! Run the production POSIX, VFS and Alter modules with boundary test doubles.
 #![allow(dead_code)]
 extern crate alloc;
 extern crate self as a9n_abi;
@@ -27,10 +27,8 @@ pub enum RequestError {
 }
 
 pub const PROCESS_SLOT_NOTIFICATION: Word = 3;
-pub use server::queue_tests::request_shared_memory;
 
 pub mod ipc {
-    pub use super::server::queue_tests::{notification_wait, preserve_interrupted_notification};
     use super::Word;
     pub fn process_slot_descriptor(slot: Word) -> Word {
         slot
@@ -109,15 +107,15 @@ fn record(call: Call) -> Result<Word, RequestError> {
             | vfs::VFS_REQUEST_FSTAT_GRANTED | vfs::VFS_REQUEST_READ_CURSOR_GRANTED | vfs::VFS_REQUEST_SEEK_CURSOR_GRANTED);
         let mut result = if granted {
             backend.granted_result.or(backend.result).unwrap_or(Ok(call.len))
-        } else if matches!(call.code, posix::POSIX_REQUEST_READ_DIRECT | posix::POSIX_REQUEST_PREAD_DIRECT) {
+        } else if matches!(call.code, posix::READ_DIRECT | posix::PREAD_DIRECT) {
             backend.read_direct_result.or(backend.result).unwrap_or(Ok(call.len))
         } else { backend.result.unwrap_or(Ok(call.len)) };
         let cursor_read = matches!(call.code, vfs::VFS_REQUEST_READ_CURSOR | vfs::VFS_REQUEST_READ_CURSOR_GRANTED
-            | posix::POSIX_REQUEST_READ | posix::POSIX_REQUEST_READ_DIRECT);
+            | posix::READ | posix::READ_DIRECT);
         let cursor_seek = matches!(call.code, vfs::VFS_REQUEST_SEEK_CURSOR | vfs::VFS_REQUEST_SEEK_CURSOR_GRANTED
-            | posix::POSIX_REQUEST_SEEK);
+            | posix::SEEK);
         if cursor_read || matches!(call.code, vfs::VFS_REQUEST_READ_GRANTED | vfs::VFS_REQUEST_READ | vfs::VFS_REQUEST_READ_DELEGATED | vfs::VFS_REQUEST_READ_STREAM
-            | posix::POSIX_REQUEST_PREAD_DIRECT | posix::POSIX_REQUEST_PREAD) {
+            | posix::PREAD_DIRECT | posix::PREAD) {
             let position = if cursor_read { backend.cursor_position } else { call.offset };
             if let Some(scripted) = backend.read_results.pop_front() {
                 result = scripted;
@@ -129,7 +127,7 @@ fn record(call: Call) -> Result<Word, RequestError> {
                     let output = if matches!(call.code,vfs::VFS_REQUEST_READ_CURSOR|vfs::VFS_REQUEST_READ|vfs::VFS_REQUEST_READ_STREAM)
                         && call.delegate == 0 && backend.vfs_control_target != 0 {
                         backend.vfs_control_target
-                    } else if matches!(call.code, posix::POSIX_REQUEST_PREAD | posix::POSIX_REQUEST_READ) { payload.control }
+                    } else if matches!(call.code, posix::PREAD | posix::READ) { payload.control }
                     else { payload.direct };
                     unsafe { std::ptr::copy_nonoverlapping(payload.bytes.as_ptr().add(position), (output + call.buffer) as *mut u8, bytes); }
                 }
@@ -190,7 +188,7 @@ pub fn call_port(
         | vfs::VFS_REQUEST_FILE_READ_NOTIFY | vfs::VFS_REQUEST_FILE_READ_SUBMIT
         | vfs::VFS_REQUEST_FILE_READ_COLLECT)
     {
-        return server::queue_tests::wire(_port, code, [fd, buffer, len, offset], words);
+        return library::queue_tests::wire(_port, code, [fd, buffer, len, offset], words);
     }
     if matches!(code, vfs::VFS_REQUEST_READ_CHANNEL_OPEN | vfs::VFS_REQUEST_READ_CHANNEL_ACCEPT
         | vfs::VFS_REQUEST_READ_CHANNEL_READ | vfs::VFS_REQUEST_READ_CHANNEL_RESET
@@ -200,34 +198,26 @@ pub fn call_port(
     }
     let positioned = matches!(
         code,
-        posix::POSIX_REQUEST_PREAD
-            | posix::POSIX_REQUEST_PREAD_DIRECT
-            | posix::POSIX_REQUEST_PREAD_VERSIONED
-            | posix::POSIX_REQUEST_PWRITE
-            | posix::POSIX_REQUEST_PWRITE_DIRECT
-            | vfs::VFS_REQUEST_READ_GRANTED
+        vfs::VFS_REQUEST_READ_GRANTED
             | vfs::VFS_REQUEST_READ_VERSIONED_GRANTED
             | vfs::VFS_REQUEST_READ_STREAM
             | vfs::VFS_REQUEST_READ_CURSOR
             | vfs::VFS_REQUEST_READ_CURSOR_GRANTED
     );
-    let synchronize = matches!(code, posix::POSIX_REQUEST_FSYNC | posix::POSIX_REQUEST_SYNC);
     assert_eq!(
         words,
         if matches!(
             code,
             vfs::VFS_REQUEST_CREATE | vfs::VFS_REQUEST_OPEN_COMPOUND | vfs::VFS_REQUEST_MKDIR
-            | vfs::VFS_REQUEST_FALLOCATE | posix::POSIX_REQUEST_FALLOCATE
-            | vfs::VFS_REQUEST_SYNC_RANGE | posix::POSIX_REQUEST_SYNC_RANGE
+            | vfs::VFS_REQUEST_FALLOCATE
+            | vfs::VFS_REQUEST_SYNC_RANGE
         ) {
             5
         } else if code == vfs::VFS_REQUEST_CLOSE {
             2
-        } else if synchronize {
-            2
         } else if matches!(
             code,
-            posix::POSIX_REQUEST_FTRUNCATE | vfs::VFS_REQUEST_FTRUNCATE | vfs::VFS_REQUEST_FSTAT_GRANTED
+            vfs::VFS_REQUEST_FTRUNCATE | vfs::VFS_REQUEST_FSTAT_GRANTED
         ) {
             3
         } else if positioned {
@@ -256,7 +246,7 @@ pub fn call_port(
         return Ok((OS_RESPONSE_OK, identity, metadata));
     }
     if code == vfs::VFS_REQUEST_READ_VERSIONED_GRANTED && reply.is_err() { return reply.map(|_| unreachable!()); }
-    let (bytes, verified) = if matches!(code, posix::POSIX_REQUEST_PREAD_VERSIONED | vfs::VFS_REQUEST_READ_VERSIONED_GRANTED) {
+    let (bytes, verified) = if matches!(code, vfs::VFS_REQUEST_READ_VERSIONED_GRANTED) {
         BACKEND.with(|b| b.borrow().verified_reply).unwrap_or(reply)
     } else { reply }?;
     Ok((OS_RESPONSE_OK, bytes, verified))
@@ -271,5 +261,5 @@ mod ext2;
 #[path = "linux-sync.rs"]
 mod linux_sync;
 pub mod posix;
-mod server;
+mod library;
 pub mod vfs;

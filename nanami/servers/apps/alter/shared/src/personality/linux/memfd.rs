@@ -168,9 +168,9 @@ pub(super) fn page(runtime: &Runtime, id: Word, index: Word) -> Result<Word, i32
     let address = if let Some(fd) = memory.backing {
         let offset = index * LINUX_PAGE_SIZE;
         if memory.seals & SEAL_WRITE == 0 {
-            posix::posix_map_write_page(runtime.posix_port, fd, offset, memory.size)
+            posix::posix_map_write_page(&runtime.posix, fd, offset, memory.size)
         } else {
-            posix::posix_map_read_page(runtime.posix_port, fd, offset)
+            posix::posix_map_read_page(&runtime.posix, fd, offset)
         }.map_err(map_request_error)?
     } else {
         nanami_runtime::request_memory_create(LINUX_PAGE_SIZE).map_err(map_request_error)?
@@ -266,7 +266,7 @@ pub(super) fn io(
                 let address = page(runtime, file.resource, current / LINUX_PAGE_SIZE)?;
                 unsafe {
                     ::core::ptr::copy_nonoverlapping(
-                        runtime.posix_shm as *const u8,
+                        runtime.posix_scratch as *const u8,
                         (address + in_page) as *mut u8,
                         chunk,
                     );
@@ -277,7 +277,7 @@ pub(super) fn io(
                     super::copyout_from(runtime, pid, target, address + in_page, chunk)?;
                 } else {
                     unsafe {
-                        ::core::ptr::write_bytes(runtime.posix_shm as *mut u8, 0, chunk);
+                        ::core::ptr::write_bytes(runtime.posix_scratch as *mut u8, 0, chunk);
                     }
                     write_target_memory(runtime, pid, target, chunk)?;
                 }
@@ -909,7 +909,7 @@ pub(super) fn sync_files(runtime: &Runtime, pid: Word, base: Word, bytes: Word) 
     for (id, mapping) in mappings(runtime, pid) {
         if mapping.shared && mapping.base < end && base < mapping.base + mapping.bytes {
             if let Some(fd) = object(runtime, id)?.backing {
-                posix::posix_fsync(runtime.posix_port, fd).map_err(map_request_error)?;
+                posix::posix_fsync(&runtime.posix, fd).map_err(map_request_error)?;
             }
         }
     }
@@ -988,7 +988,7 @@ pub(super) fn remap(
     // Keep the actual EOF for SIGBUS, even if the new VMA extends past it.
     if new_size > old_size {
         if let Some(fd) = object(runtime, id)?.backing {
-            let (_, size, _, _, _) = posix::posix_fstat(runtime.posix_port, fd)
+            let (_, size, _, _, _) = posix::posix_fstat(&runtime.posix, fd)
                 .map_err(map_request_error)?;
             object_mut(runtime, id)?.size = size;
         }
@@ -1601,7 +1601,7 @@ pub(super) fn collect(runtime: &mut Runtime, id: Word) {
             if let Ok(memory) = object_mut(runtime, id) {
                 memory.pages.get_mut().insert(index, 0);
             }
-            if posix::posix_unmap_read_page(runtime.posix_port, fd, index * LINUX_PAGE_SIZE)
+            if posix::posix_unmap_read_page(&runtime.posix, fd, index * LINUX_PAGE_SIZE)
                 .is_err()
             {
                 return;

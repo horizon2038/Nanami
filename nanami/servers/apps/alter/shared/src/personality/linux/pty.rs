@@ -321,7 +321,7 @@ pub(super) fn readv(
         if bytes == 0 {
             continue;
         }
-        if let Err(error) = super::copyout_from(runtime, pid, base, runtime.posix_shm + done, bytes)
+        if let Err(error) = super::copyout_from(runtime, pid, base, runtime.posix_scratch + done, bytes)
         {
             if done == 0 {
                 return Err(error);
@@ -380,8 +380,8 @@ fn read_to_scratch(
             return Err(EAGAIN);
         }
     }
-    let count = len.min(runtime.posix_shm_size).min(state::CAPACITY);
-    let target = unsafe { core::slice::from_raw_parts_mut(runtime.posix_shm as *mut u8, count) };
+    let count = len.min(runtime.posix_scratch_size).min(state::CAPACITY);
+    let target = unsafe { core::slice::from_raw_parts_mut(runtime.posix_scratch as *mut u8, count) };
     let bytes = pair.peek(master, target).map_err(errno)?;
     Ok(bytes)
 }
@@ -405,9 +405,9 @@ pub(super) fn write(
     if master && !pair.canonical() && pair.cc(state::VTIME) != 0 {
         refresh_clock(runtime)?;
     }
-    let count = len.min(runtime.posix_shm_size).min(state::CAPACITY);
+    let count = len.min(runtime.posix_scratch_size).min(state::CAPACITY);
     read_target_memory(runtime, pid, buffer, count)?;
-    let bytes = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, count) };
+    let bytes = unsafe { core::slice::from_raw_parts(runtime.posix_scratch as *const u8, count) };
     let (done, signals) = runtime
         .ptys
         .get_mut(file.resource)
@@ -574,7 +574,7 @@ pub(super) fn retry(
 
 fn read_i32(runtime: &mut Runtime, pid: Word, argument: Word) -> Result<i32, i32> {
     read_target_memory(runtime, pid, argument, 4)?;
-    Ok(unsafe { core::ptr::read_unaligned(runtime.posix_shm as *const i32) })
+    Ok(unsafe { core::ptr::read_unaligned(runtime.posix_scratch as *const i32) })
 }
 
 pub(super) fn ioctl(
@@ -674,7 +674,7 @@ pub(super) fn ioctl(
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     value.as_ptr(),
-                    runtime.posix_shm as *mut u8,
+                    runtime.posix_scratch as *mut u8,
                     value.len(),
                 );
             }
@@ -685,7 +685,7 @@ pub(super) fn ioctl(
             let mut value = [0; 36];
             unsafe {
                 core::ptr::copy_nonoverlapping(
-                    runtime.posix_shm as *const u8,
+                    runtime.posix_scratch as *const u8,
                     value.as_mut_ptr(),
                     36,
                 );
@@ -700,7 +700,7 @@ pub(super) fn ioctl(
             let value = runtime.ptys.get(file.resource).map_err(errno)?.winsize;
             for (index, item) in value.into_iter().enumerate() {
                 unsafe {
-                    write_u16(runtime.posix_shm + index * 2, item);
+                    write_u16(runtime.posix_scratch + index * 2, item);
                 }
             }
             write_target_memory(runtime, pid, argument, 8)?;
@@ -710,7 +710,7 @@ pub(super) fn ioctl(
             let mut value = [0u16; 4];
             for (index, item) in value.iter_mut().enumerate() {
                 *item = unsafe {
-                    core::ptr::read_unaligned((runtime.posix_shm + index * 2) as *const u16)
+                    core::ptr::read_unaligned((runtime.posix_scratch + index * 2) as *const u16)
                 };
             }
             let pair = runtime.ptys.get_mut(file.resource).map_err(errno)?;
@@ -844,13 +844,13 @@ pub(super) fn getdents(
         }
         let name = &name[start..];
         let size = (19 + name.len() + 1 + 7) & !7;
-        if out + size > count.min(runtime.posix_shm_size) {
+        if out + size > count.min(runtime.posix_scratch_size) {
             if out == 0 {
                 return Err(EINVAL);
             }
             break;
         }
-        let base = runtime.posix_shm + out;
+        let base = runtime.posix_scratch + out;
         unsafe {
             core::ptr::write_bytes(base as *mut u8, 0, size);
             write_u64(base, inode);

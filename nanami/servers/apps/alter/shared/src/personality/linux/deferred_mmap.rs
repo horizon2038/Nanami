@@ -187,7 +187,7 @@ pub(super) fn start(runtime: &mut Runtime, pid: Word, context: LinuxSyscallConte
         return None;
     }
     let (identity, size, kind, _, _) = mmap_stage!(runtime, FileStat, runtime.with_file_reader(file, |r|
-        r.file_reader.fstat(r.posix_port, file.posix_fd, posix::POSIX_STAT_INCLUDE_VERSION))).ok()?;
+        r.file_reader.fstat(&r.posix, file.posix_fd, posix::POSIX_STAT_INCLUDE_VERSION))).ok()?;
     if kind != posix::POSIX_FILE_TYPE_REGULAR || size <= SYNCHRONOUS_LIMIT {
         return None;
     }
@@ -374,7 +374,7 @@ fn advance_source_job(
     let result = (|| {
         if !fill.advance_with(runtime, advance)? { return Ok(None); }
         let current = mmap_stage!(runtime, FileStat, runtime.with_file_reader(job.file, |r|
-            r.file_reader.fstat(r.posix_port, job.file.posix_fd, posix::POSIX_STAT_INCLUDE_VERSION)))
+            r.file_reader.fstat(&r.posix, job.file.posix_fd, posix::POSIX_STAT_INCLUDE_VERSION)))
             .map_err(map_request_error)?;
         if current.0 != job.identity || current.1 != job.size
             || current.2 != posix::POSIX_FILE_TYPE_REGULAR { return Err(EIO); }

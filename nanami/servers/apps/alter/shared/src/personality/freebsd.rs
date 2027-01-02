@@ -535,7 +535,7 @@ fn sys_sysctl(runtime: &mut Runtime, pid: Word, context: LinuxSyscallContext) ->
     let mut index = 0usize;
     while index < name_len {
         mib[index] = unsafe {
-            ::core::ptr::read_unaligned((runtime.posix_shm as usize + index * 4) as *const u32)
+            ::core::ptr::read_unaligned((runtime.posix_scratch as usize + index * 4) as *const u32)
         };
         index += 1;
     }
@@ -655,12 +655,12 @@ fn write_sysctl_bytes(
     }
     let copy_len = ::core::cmp::min(old_len, bytes.len());
     unsafe {
-        ::core::ptr::copy_nonoverlapping(bytes.as_ptr(), runtime.posix_shm as *mut u8, copy_len);
+        ::core::ptr::copy_nonoverlapping(bytes.as_ptr(), runtime.posix_scratch as *mut u8, copy_len);
     }
     match nanami_runtime::request_process_memory_write(
         pid,
         old_ptr,
-        runtime.posix_shm,
+        runtime.posix_scratch,
         copy_len as Word,
     ) {
         Ok(()) => 0,
@@ -730,16 +730,16 @@ fn read_user_word(runtime: &mut Runtime, pid: Word, user_ptr: Word) -> Result<Wo
     if user_ptr == 0 {
         return Err(());
     }
-    nanami_runtime::request_process_memory_read(pid, user_ptr, runtime.posix_shm, 8)
+    nanami_runtime::request_process_memory_read(pid, user_ptr, runtime.posix_scratch, 8)
         .map_err(|_| ())?;
-    Ok(unsafe { ::core::ptr::read_unaligned(runtime.posix_shm as *const Word) })
+    Ok(unsafe { ::core::ptr::read_unaligned(runtime.posix_scratch as *const Word) })
 }
 
 fn read_user_bytes(runtime: &mut Runtime, pid: Word, user_ptr: Word, len: usize) -> Result<(), ()> {
     if user_ptr == 0 {
         return Err(());
     }
-    nanami_runtime::request_process_memory_read(pid, user_ptr, runtime.posix_shm, len as Word)
+    nanami_runtime::request_process_memory_read(pid, user_ptr, runtime.posix_scratch, len as Word)
         .map_err(|_| ())
 }
 
@@ -748,9 +748,9 @@ fn write_user_word(runtime: &mut Runtime, pid: Word, user_ptr: Word, value: Word
         return -FREEBSD_EFAULT;
     }
     unsafe {
-        ::core::ptr::write_unaligned(runtime.posix_shm as *mut Word, value);
+        ::core::ptr::write_unaligned(runtime.posix_scratch as *mut Word, value);
     }
-    match nanami_runtime::request_process_memory_write(pid, user_ptr, runtime.posix_shm, 8) {
+    match nanami_runtime::request_process_memory_write(pid, user_ptr, runtime.posix_scratch, 8) {
         Ok(()) => 0,
         Err(_) => -FREEBSD_EFAULT,
     }

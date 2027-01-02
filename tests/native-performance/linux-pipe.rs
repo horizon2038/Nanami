@@ -57,7 +57,7 @@ struct Runtime {
     pipe_storage: Option<Box<[u8; LINUX_PIPE_BYTES]>>,
     files: [LinuxFile; 4],
     scratch: Box<[u8; 8192]>,
-    posix_shm: Word,
+    posix_scratch: Word,
     copy_quantum: usize,
     readiness_changes: Word,
     pipe_wake_targets: Word,
@@ -69,13 +69,13 @@ impl Runtime {
     fn pipe(&self, id: Word) -> Option<Pipe> { if id == 0 { self.pipe } else { None } }
     fn new() -> Self {
         let mut scratch = Box::new([0; 8192]);
-        let posix_shm = scratch.as_mut_ptr() as Word;
+        let posix_scratch = scratch.as_mut_ptr() as Word;
         Self {
             pipe: None,
             pipe_storage: None,
             files: [LinuxFile::EMPTY; 4],
             scratch,
-            posix_shm,
+            posix_scratch,
             copy_quantum: 8192,
             readiness_changes: 0,
             pipe_wake_targets: 0,
@@ -141,7 +141,7 @@ fn read_target_memory(
         return Err(EFAULT);
     }
     unsafe {
-        core::ptr::copy_nonoverlapping(address as *const u8, runtime.posix_shm as *mut u8, bytes);
+        core::ptr::copy_nonoverlapping(address as *const u8, runtime.posix_scratch as *mut u8, bytes);
     }
     Ok(())
 }
@@ -155,7 +155,7 @@ fn write_target_memory(
         return Err(EFAULT);
     }
     unsafe {
-        core::ptr::copy_nonoverlapping(runtime.posix_shm as *const u8, address as *mut u8, bytes);
+        core::ptr::copy_nonoverlapping(runtime.posix_scratch as *const u8, address as *mut u8, bytes);
     }
     Ok(())
 }

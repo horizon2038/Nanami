@@ -1,5 +1,5 @@
 use super::{
-    map_unit, map_word, posix, read_register_value, write_guest_u32s, write_guest_u64,
+    map_word, read_register_value, write_guest_u32s, write_guest_u64,
     write_register_value, IdentityField, LinuxSyscallContext,
     Runtime, Word, ARCH_GET_FS, ARCH_SET_FS, EFAULT, EINVAL, EIO, ESRCH, REG_FS_BASE,
     SYS_PRLIMIT64,
@@ -274,5 +274,6 @@ pub(super) fn sys_kill(
         )?;
         return Ok(0);
     }
-    map_unit(posix::posix_kill(runtime.posix_port, target_pid, signal), 0)
+    // A Linux PID never authorizes signalling the native supervisor.
+    Err(ESRCH)
 }

@@ -66,7 +66,7 @@ pub(super) fn terminal_ioctl_for_id(
                     LINUX_TIOCSPGRP => {
                         read_target_memory(runtime, pid, argument, 4)?;
                         let group =
-                            unsafe { core::ptr::read_unaligned(runtime.posix_shm as *const i32) };
+                            unsafe { core::ptr::read_unaligned(runtime.posix_scratch as *const i32) };
                         if group < 0 {
                             return Err(EINVAL);
                         }

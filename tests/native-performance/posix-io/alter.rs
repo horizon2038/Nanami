@@ -3,10 +3,9 @@ use super::*;
 struct Runtime {
     file: Option<LinuxFile>,
     file_reader: file_reader::Reader,
-    rooted_channel: Channel,
-    posix_port: Word,
-    posix_shm: Word,
-    posix_shm_size: Word,
+    posix: posix::Posix,
+    posix_scratch: Word,
+    posix_scratch_size: Word,
     posix_direct_shm: Word,
     posix_direct_shm_size: Word,
 }
@@ -37,16 +36,6 @@ impl LinuxFile {
 }
 #[path = "../../../nanami/servers/apps/alter/shared/src/common/state/read_grant.rs"]
 mod read_grant;
-struct Channel {
-    port: Option<Word>,
-    connections: usize,
-}
-impl Channel {
-    fn port(&mut self, _: Word) -> Option<Word> {
-        self.connections += 1;
-        self.port
-    }
-}
 mod state {
     use super::*;
     mod file_reader {
@@ -59,10 +48,9 @@ fn runtime() -> Runtime {
     Runtime {
         file: None,
         file_reader: file_reader::Reader::EMPTY,
-        rooted_channel: Channel { port: Some(22), connections: 0 },
-        posix_port: 7,
-        posix_shm: 0x1000,
-        posix_shm_size: 65536,
+        posix: posix::Posix::new(),
+        posix_scratch: 0x1000,
+        posix_scratch_size: 65536,
         posix_direct_shm: 0x20000,
         posix_direct_shm_size: 65536,
     }
@@ -75,17 +63,17 @@ fn synchronous_reader_scopes_restore_the_outer_file_after_nested_errors() {
     BACKEND.with(|b| b.borrow_mut().stat_reply = Some((42,
         13 | (vfs::VFS_FILE_TYPE_REGULAR << vfs::VFS_STAT_TYPE_SHIFT))));
     let result = r.with_file_reader(LinuxFile::readonly(3, 71), |r| {
-        r.file_reader.fstat(7, 3, 0).unwrap();
+        r.file_reader.fstat(&r.posix, 3, 0).unwrap();
         let inner = r.with_file_reader(LinuxFile::readonly(4, 72), |r| {
-            r.file_reader.fstat(7, 4, 0).unwrap();
+            r.file_reader.fstat(&r.posix, 4, 0).unwrap();
             Err::<(), _>(5)
         });
         assert_eq!(inner, Err(5));
-        r.file_reader.fstat(7, 3, 0).unwrap();
+        r.file_reader.fstat(&r.posix, 3, 0).unwrap();
         Err::<(), _>(9)
     });
     assert_eq!(result, Err(9));
-    r.file_reader.fstat(7, 5, 0).unwrap();
+    r.file_reader.fstat(&r.posix, 5, 0).unwrap();
     BACKEND.with(|b| assert_eq!(b.borrow().calls.iter().map(|c| c.handle).collect::<Vec<_>>(),
         [71, 72, 71, 88]));
 }
@@ -96,17 +84,17 @@ fn a_reader_needs_both_a_live_file_grant_and_a_delegated_buffer_and_channel() {
     for (grant, buffer) in [(0, 0x20000), (71, 0)] {
         r.posix_direct_shm = buffer;
         r.with_file_reader(LinuxFile::readonly(3, grant), |r| {
-            r.file_reader.fstat(7, 3, 0).unwrap();
+            r.file_reader.fstat(&r.posix, 3, 0).unwrap();
         });
     }
-    assert_eq!(r.rooted_channel.connections, 0);
+    assert_eq!(r.posix.lookups.get(), 0);
     r.posix_direct_shm = 0x20000;
-    r.rooted_channel.port = None;
+    r.posix.port = 0;
     r.with_file_reader(LinuxFile::readonly(3, 71), |r| {
-        r.file_reader.fstat(7, 3, 0).unwrap();
+        r.file_reader.fstat(&r.posix, 3, 0).unwrap();
     });
-    assert_eq!(r.rooted_channel.connections, 1);
-    BACKEND.with(|b| assert!(b.borrow().calls.iter().all(|c| c.code == posix::POSIX_REQUEST_FSTAT)));
+    assert_eq!(r.posix.lookups.get(), 1);
+    BACKEND.with(|b| assert!(b.borrow().calls.iter().all(|c| c.code == posix::FSTAT)));
 }
 
 #[path = "positioned.rs"]
@@ -121,25 +109,26 @@ fn file_reader_uses_only_its_bound_fd_and_preserves_positioned_wire_arguments() 
     BACKEND.with(|b| assert_eq!(b.borrow().calls[0], Call { code: vfs::VFS_REQUEST_READ_GRANTED,
         handle: 71, offset: 123, len: 13, delegate: 0, buffer: 9 }));
     assert_eq!(r.pread_posix(4, 9, 13, 123), Ok((13, 0x20009)));
-    BACKEND.with(|b| assert_eq!(b.borrow().calls[1].code, posix::POSIX_REQUEST_PREAD_DIRECT));
+    BACKEND.with(|b| assert_eq!(b.borrow().calls[1].code, posix::PREAD_DIRECT));
 }
 
 #[test]
 fn file_reader_fstat_is_fresh_and_bad_grant_or_type_keeps_the_posix_route() {
-    let reader = file_reader::Reader::new(3, 71, 22); reset();
+    let r = runtime();
+    let reader = file_reader::Reader::new(3, 71, 22);
     for size in [13, 99] {
         BACKEND.with(|b| b.borrow_mut().stat_reply = Some((42, size | (vfs::VFS_FILE_TYPE_REGULAR << vfs::VFS_STAT_TYPE_SHIFT))));
-        assert_eq!(reader.fstat(7, 3, 2), Ok((42, size, posix::POSIX_FILE_TYPE_REGULAR, 0, 0)));
+        assert_eq!(reader.fstat(&r.posix, 3, 2), Ok((42, size, posix::POSIX_FILE_TYPE_REGULAR, 0, 0)));
     }
     let flags = posix::POSIX_STAT_INCLUDE_MODE | posix::POSIX_STAT_INCLUDE_LINKS
         | posix::POSIX_STAT_INCLUDE_ATTRIBUTES;
-    assert_eq!(reader.fstat_with_source(7, 3, flags),
+    assert_eq!(reader.fstat_with_source(&r.posix, 3, flags),
         Ok(((42, 99, posix::POSIX_FILE_TYPE_REGULAR, 0, 0), true)));
     BACKEND.with(|b| b.borrow_mut().stat_reply = Some((42, 0)));
-    assert_eq!(reader.fstat_with_source(7, 3, flags),
+    assert_eq!(reader.fstat_with_source(&r.posix, 3, flags),
         Ok(((91, 13, posix::POSIX_FILE_TYPE_REGULAR, 0, 0), false)));
-    assert_eq!(reader.fstat(7, 3, 2), Ok((91, 13, posix::POSIX_FILE_TYPE_REGULAR, 0, 0)));
-    BACKEND.with(|b| assert_eq!(b.borrow().calls.last().unwrap().code, posix::POSIX_REQUEST_FSTAT));
+    assert_eq!(reader.fstat(&r.posix, 3, 2), Ok((91, 13, posix::POSIX_FILE_TYPE_REGULAR, 0, 0)));
+    BACKEND.with(|b| assert_eq!(b.borrow().calls.last().unwrap().code, posix::FSTAT));
 }
 
 #[test]
@@ -150,7 +139,7 @@ fn expired_read_grants_retry_safely_and_versioned_replies_still_require_exact_id
         b.verified_reply=Some(Ok((4096, identity))); });
     assert_eq!(r.pread_versioned_image(3,4096,identity),Ok(Some(0x20000)));
     BACKEND.with(|b| assert_eq!(b.borrow().calls.iter().map(|c|c.code).collect::<Vec<_>>(),
-        [vfs::VFS_REQUEST_READ_VERSIONED_GRANTED,posix::POSIX_REQUEST_PREAD_VERSIONED]));
+        [vfs::VFS_REQUEST_READ_VERSIONED_GRANTED,posix::PREAD_VERSIONED]));
     reset();
     BACKEND.with(|b| b.borrow_mut().verified_reply=Some(Ok((4095,identity))));
     assert_eq!(r.pread_versioned_image(3,4096,identity),Err(RequestError::Protocol));
@@ -164,11 +153,11 @@ fn negotiated_buffer_selects_direct_write_and_pwrite() {
     assert_eq!(runtime.write_posix(3, 4, 13, Some(123)), Ok(13));
     BACKEND.with(|backend| {
         let backend = backend.borrow();
-        assert_eq!(backend.calls[0].code, posix::POSIX_REQUEST_WRITE_DIRECT);
+        assert_eq!(backend.calls[0].code, posix::WRITE_DIRECT);
         assert_eq!(
             backend.calls[1],
             Call {
-                code: posix::POSIX_REQUEST_PWRITE_DIRECT,
+                code: posix::PWRITE_DIRECT,
                 handle: 3,
                 offset: 123,
                 len: 13,
@@ -191,8 +180,8 @@ fn missing_buffer_uses_conventional_route_with_existing_capacity() {
         assert_eq!(runtime.write_posix(3, 1, 28, Some(5)), Ok(28));
         BACKEND.with(|backend| {
             let backend = backend.borrow();
-            assert_eq!(backend.calls[0].code, posix::POSIX_REQUEST_WRITE);
-            assert_eq!(backend.calls[1].code, posix::POSIX_REQUEST_PWRITE);
+            assert_eq!(backend.calls[0].code, posix::WRITE);
+            assert_eq!(backend.calls[1].code, posix::PWRITE);
         });
     }
 }
@@ -213,7 +202,7 @@ fn failed_direct_write_is_not_retried_or_replayed() {
 }
 
 #[test]
-fn write_range_is_checked_before_ipc() {
+fn write_range_is_checked_before_file_io() {
     let runtime = runtime();
     for (offset, len) in [(65536, 1), (usize::MAX, 2)] {
         assert_eq!(
@@ -252,7 +241,7 @@ fn versioned_image_reads_require_a_full_reply_with_the_expected_identity() {
         BACKEND.with(|b| b.borrow_mut().verified_reply = Some(reply));
         assert_eq!(runtime.pread_versioned_image(3, 4096, identity), expected);
         BACKEND.with(|b| assert_eq!(b.borrow().calls.as_slice(), &[Call {
-            code: posix::POSIX_REQUEST_PREAD_VERSIONED, handle: 3, offset: identity,
+            code: posix::PREAD_VERSIONED, handle: 3, offset: identity,
             len: 4096, delegate: 0, buffer: 0,
         }]));
     }
@@ -275,8 +264,8 @@ fn failed_large_positioned_read_falls_back_with_bounded_length_and_same_offset()
             } else {
                 assert_eq!(result,Ok((65536-out,0x1000+out)));
                 BACKEND.with(|b| {let b=b.borrow();assert_eq!(b.calls.len(),2);
-                    assert_eq!(b.calls[0].code,posix::POSIX_REQUEST_PREAD_DIRECT);
-                    assert_eq!(b.calls[1].code,posix::POSIX_REQUEST_PREAD);
+                    assert_eq!(b.calls[0].code,posix::PREAD_DIRECT);
+                    assert_eq!(b.calls[1].code,posix::PREAD);
                     assert_eq!((b.calls[0].offset,b.calls[1].offset),(123,123));
                     assert_eq!((b.calls[1].buffer,b.calls[1].len),(out,65536-out));});
             }

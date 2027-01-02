@@ -3,7 +3,8 @@
 //! scope. Negotiated cursor grants share the VFS-owned sequential position;
 //! all other descriptions retain POSIX offset translation.
 use nanami_runtime::{RequestError, Word};
-use nanami_client::{posix, vfs};
+use nanami_client::vfs;
+use crate::posix;
 
 #[derive(Clone, Copy)]
 pub struct Reader { fd: Word, token: Word, port: Word, cursor: bool }
@@ -45,13 +46,13 @@ impl Reader {
             self.trace("versioned", result.is_ok()); result
         })
     }
-    pub fn fstat(&self, posix_port: Word, fd: Word, flags: Word) -> Result<(Word, Word, Word, Word, Word), RequestError> {
-        self.fstat_with_source(posix_port, fd, flags).map(|(stat, _)| stat)
+    pub fn fstat(&self, posix: &posix::Posix, fd: Word, flags: Word) -> Result<(Word, Word, Word, Word, Word), RequestError> {
+        self.fstat_with_source(posix, fd, flags).map(|(stat, _)| stat)
     }
 
     /// The boolean identifies the actual reply window, including fallback
     /// after a revoked grant. The caller must read it before another RPC.
-    pub fn fstat_with_source(&self, posix_port: Word, fd: Word, flags: Word)
+    pub fn fstat_with_source(&self, posix: &posix::Posix, fd: Word, flags: Word)
         -> Result<((Word, Word, Word, Word, Word), bool), RequestError>
     {
         if self.matches(fd) {
@@ -65,7 +66,7 @@ impl Reader {
                 }
             }
         }
-        posix::posix_fstat_flags(posix_port, fd, flags).map(|stat| (stat, false))
+        posix::posix_fstat_flags(posix, fd, flags).map(|stat| (stat, false))
     }
 }
 

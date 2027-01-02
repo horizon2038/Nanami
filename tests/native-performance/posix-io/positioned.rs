@@ -77,7 +77,7 @@ fn virtual_pread_routes_the_full_subject_and_offset_without_a_posix_request() {
     assert_eq!(production::sys_positioned_io(&mut r, 1, 3, 4096, 17, 53, false), Ok(11));
     assert_eq!(production::sys_positioned_io(&mut r, 1, 3, 4096, 17, 53, true), Err(ESPIPE));
     assert_eq!(r.file.unwrap().offset, 37);
-    assert_eq!(r.rooted_channel.connections, 0);
+    assert_eq!(r.posix.lookups.get(), 0);
     BACKEND.with(|b| assert!(b.borrow().calls.is_empty()));
 }
 
@@ -85,12 +85,12 @@ fn setup(bytes: usize) -> (Runtime, Vec<u8>, Vec<u8>, Vec<u8>) {
     let mut r = runtime();
     let mut control = vec![0xa5; 65536];
     let mut direct = control.clone();
-    r.posix_shm = control.as_mut_ptr() as Word;
+    r.posix_scratch = control.as_mut_ptr() as Word;
     r.posix_direct_shm = direct.as_mut_ptr() as Word;
     r.file = Some(LinuxFile::readonly(9, 71));
     let data: Vec<_> = (0..bytes).map(|index| index.wrapping_mul(29) as u8).collect();
     BACKEND.with(|b| b.borrow_mut().read_payload = Some(ReadPayload {
-        bytes: data.clone(), control: r.posix_shm, direct: r.posix_direct_shm,
+        bytes: data.clone(), control: r.posix_scratch, direct: r.posix_direct_shm,
     }));
     (r, control, direct, data)
 }
@@ -103,7 +103,7 @@ fn positioned_syscall_uses_one_granted_rpc_per_chunk_and_leaves_sequential_curso
     assert_eq!(production::sys_positioned_io(&mut r, 1, 3, guest.as_mut_ptr() as Word + 1, 70000, 123, false), Ok(70000));
     assert_eq!(&guest[1..70001], &data[123..70123]);
     assert_eq!((guest[0], guest[70001]), (0xa5, 0xa5));
-    assert_eq!(r.rooted_channel.connections, 1);
+    assert_eq!(r.posix.lookups.get(), 1);
     BACKEND.with(|b| {
         let b = b.borrow();
         assert_eq!(b.calls.len(), 2);
@@ -128,9 +128,9 @@ fn expired_grant_and_legacy_file_retry_at_the_same_position_without_new_authorit
             let b = b.borrow();
             assert_eq!(b.calls.len(), if grant == 0 { 1 } else { 2 });
             assert!(b.calls.iter().all(|c| c.offset == 37));
-            assert_eq!(b.calls.last().unwrap().code, posix::POSIX_REQUEST_PREAD_DIRECT);
+            assert_eq!(b.calls.last().unwrap().code, posix::PREAD_DIRECT);
         });
-        assert_eq!(r.rooted_channel.connections, usize::from(grant != 0));
+        assert_eq!(r.posix.lookups.get(), usize::from(grant != 0));
     }
 }
 
@@ -163,7 +163,7 @@ fn invalid_positioned_io_never_connects_or_calls_the_provider() {
     ] {
         assert_eq!(production::sys_positioned_io(&mut r, 1, fd, buffer, bytes, offset, write), Err(error));
     }
-    assert_eq!(r.rooted_channel.connections, 0);
+    assert_eq!(r.posix.lookups.get(), 0);
     BACKEND.with(|b| assert!(b.borrow().calls.is_empty()));
 }
 
@@ -174,11 +174,11 @@ fn pwrite_retains_the_mutating_posix_route_and_never_uses_a_read_grant() {
     let guest = [7u8; 13];
     assert_eq!(production::sys_positioned_io(&mut r, 1, 3, guest.as_ptr() as Word, guest.len(), 29, true), Ok(13));
     assert_eq!(&direct[..13], &guest);
-    assert_eq!(r.rooted_channel.connections, 0);
+    assert_eq!(r.posix.lookups.get(), 0);
     BACKEND.with(|b| {
         let b = b.borrow();
         assert_eq!(b.calls.len(), 1);
-        assert_eq!((b.calls[0].code, b.calls[0].handle, b.calls[0].offset), (posix::POSIX_REQUEST_PWRITE_DIRECT, 9, 29));
+        assert_eq!((b.calls[0].code, b.calls[0].handle, b.calls[0].offset), (posix::PWRITE_DIRECT, 9, 29));
     });
 }
 

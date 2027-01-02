@@ -88,7 +88,7 @@ pub(super) fn control(
             return Err(EFAULT);
         }
         read_target_memory(runtime, pid, event, EVENT_BYTES).map_err(|_| EFAULT)?;
-        let events = unsafe { (runtime.posix_shm as *const u32).read_unaligned() };
+        let events = unsafe { (runtime.posix_scratch as *const u32).read_unaligned() };
         // Other providers remain level-triggered until they publish real
         // edge events. Exclusive wakeups are not implemented.
         if events & (1 << 28) != 0
@@ -97,7 +97,7 @@ pub(super) fn control(
             return Err(EOPNOTSUPP);
         }
         let offset = EVENT_BYTES - 8;
-        let data = unsafe { ((runtime.posix_shm + offset) as *const u64).read_unaligned() };
+        let data = unsafe { ((runtime.posix_scratch + offset) as *const u64).read_unaligned() };
         (events, data)
     };
     let terminal = runtime.terminal_id(pid).unwrap_or(0);
@@ -353,7 +353,7 @@ pub(super) fn complete(
     let count = object(runtime, id)?.watches.len();
     let max = (context.args[2] as usize)
         .min(EVENT_BATCH)
-        .min(runtime.posix_shm_size / EVENT_BYTES);
+        .min(runtime.posix_scratch_size / EVENT_BYTES);
     if max == 0 {
         return Err(EINVAL);
     }

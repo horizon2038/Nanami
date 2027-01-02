@@ -6,8 +6,8 @@ impl Runtime {
             (self.posix_direct_shm, self.posix_direct_shm_size.min(crate::abi::ALTER_DEFAULT_SHM_BYTES))
         } else {
             (
-                self.posix_shm,
-                self.posix_shm_size
+                self.posix_scratch,
+                self.posix_scratch_size
                     .saturating_sub(crate::abi::ALTER_IO_OFFSET),
             )
         }
@@ -32,15 +32,15 @@ impl Runtime {
         // Do not retry a failed write through another route: it may have committed data.
         match (direct, offset) {
             (true, Some(offset)) => {
-                nanami_client::posix::posix_pwrite_direct(self.posix_port, fd, input, len, offset)
+                crate::posix::posix_pwrite_direct(&self.posix, fd, input, len, offset)
             }
             (true, None) => {
-                nanami_client::posix::posix_write_direct(self.posix_port, fd, input, len)
+                crate::posix::posix_write_direct(&self.posix, fd, input, len)
             }
             (false, Some(offset)) => {
-                nanami_client::posix::posix_pwrite(self.posix_port, fd, input, len, offset)
+                crate::posix::posix_pwrite(&self.posix, fd, input, len, offset)
             }
-            (false, None) => nanami_client::posix::posix_write(self.posix_port, fd, input, len),
+            (false, None) => crate::posix::posix_write(&self.posix, fd, input, len),
         }
     }
 
@@ -48,7 +48,7 @@ impl Runtime {
         if self.posix_direct_shm != 0 && self.posix_direct_shm_size != 0 {
             self.posix_direct_shm_size.min(crate::abi::ALTER_DEFAULT_SHM_BYTES)
         } else {
-            self.posix_shm_size
+            self.posix_scratch_size
         }
     }
 
@@ -57,7 +57,7 @@ impl Runtime {
     pub fn posix_image_read_buffer_size(&self) -> Word {
         if self.posix_direct_shm != 0 && self.posix_direct_shm_size != 0 {
             self.posix_direct_shm_size
-        } else { self.posix_shm_size }
+        } else { self.posix_scratch_size }
     }
 
     pub fn pread_versioned_image(
@@ -70,7 +70,7 @@ impl Runtime {
         }
         let direct = self.file_reader.versioned(fd, size, identity);
         let result = direct.and_then(Result::ok).map(Ok).unwrap_or_else(||
-            nanami_client::posix::posix_pread_versioned(self.posix_port, fd, size, identity));
+            crate::posix::posix_pread_versioned(&self.posix, fd, size, identity));
         match result {
             Ok((bytes, verified)) if bytes == size && verified == identity => Ok(Some(self.posix_direct_shm)),
             Ok(_) => Err(RequestError::Protocol),
@@ -99,7 +99,7 @@ impl Runtime {
                     Err(_) => {},
                 }
             }
-            match nanami_client::posix::posix_read_direct(self.posix_port, fd, out_offset, len) {
+            match crate::posix::posix_read_direct(&self.posix, fd, out_offset, len) {
                 Ok(bytes) => return Ok((bytes, self.posix_direct_shm + out_offset)),
                 Err(error) if self.file_reader.cursor_for(fd)
                     && !cursor_request_rejected(&error) => return Err(error),
@@ -108,8 +108,8 @@ impl Runtime {
                 Err(_) => {}
             }
         }
-        let bytes = nanami_client::posix::posix_read(self.posix_port, fd, out_offset, len)?;
-        Ok((bytes, self.posix_shm + out_offset))
+        let bytes = crate::posix::posix_read(&self.posix, fd, out_offset, len)?;
+        Ok((bytes, self.posix_scratch + out_offset))
     }
 
     pub fn seek_posix(&self, fd: Word, offset: Word, whence: Word) -> Result<Word, RequestError> {
@@ -120,7 +120,7 @@ impl Runtime {
                 Err(_) => {},
             }
         }
-        nanami_client::posix::posix_seek(self.posix_port, fd, offset, whence)
+        crate::posix::posix_seek(&self.posix, fd, offset, whence)
     }
 
     pub fn pread_posix(
@@ -139,7 +139,7 @@ impl Runtime {
         {
             let result = self.file_reader.pread(fd, out, len, offset)
                 .and_then(Result::ok).map(Ok).unwrap_or_else(||
-                    nanami_client::posix::posix_pread_direct(self.posix_port, fd, out, len, offset));
+                    crate::posix::posix_pread_direct(&self.posix, fd, out, len, offset));
             if let Ok(bytes) = result {
                 return Ok((bytes, self.posix_direct_shm + out));
             }
@@ -147,13 +147,13 @@ impl Runtime {
             // window on fallback. The caller resumes successful short reads;
             // the same positioned offset makes a failed direct read safe to
             // retry without advancing the descriptor or using partial bytes.
-            fallback_len = self.posix_shm_size.checked_sub(out)
+            fallback_len = self.posix_scratch_size.checked_sub(out)
                 .map(|capacity| len.min(capacity))
                 .filter(|&bytes| bytes != 0 || len == 0)
                 .ok_or(RequestError::InvalidArgument)?;
         }
-        let bytes = nanami_client::posix::posix_pread(self.posix_port, fd, out, fallback_len, offset)?;
-        Ok((bytes, self.posix_shm + out))
+        let bytes = crate::posix::posix_pread(&self.posix, fd, out, fallback_len, offset)?;
+        Ok((bytes, self.posix_scratch + out))
     }
 }
 

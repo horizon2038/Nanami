@@ -371,7 +371,7 @@ pub(super) fn sys_readv(
 
 pub(super) fn bounded_len(runtime: &Runtime, len: Word) -> Result<Word, i32> {
     let limit = runtime
-        .posix_shm_size
+        .posix_scratch_size
         .saturating_sub(ALTER_IO_OFFSET as Word)
         .max(1);
     Ok(::core::cmp::min(len, limit))

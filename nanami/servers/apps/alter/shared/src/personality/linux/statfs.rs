@@ -100,7 +100,7 @@ pub(super) fn fstatfs(
 ) -> Result<Word, i32> {
     let file = runtime.linux_file(pid, fd).ok_or(EBADF)?;
     let stats = if file.has_posix_backend() {
-        posix::posix_fstatfs(runtime.posix_port, file.posix_fd, runtime.posix_shm)
+        posix::posix_fstatfs(&runtime.posix, file.posix_fd)
             .map_err(map_request_error)?
     } else {
         match file.kind {
@@ -139,16 +139,16 @@ pub(super) fn statfs(
     output: Word,
 ) -> Result<Word, i32> {
     let len = resolve_path(runtime, pid, path)?;
-    if is_linux_virtual_path(runtime.posix_shm, len) {
+    if is_linux_virtual_path(runtime.posix_scratch, len) {
         let node = current_virtual_node(runtime, pid, len).ok_or(ENOENT)?;
         return write(runtime, pid, output, node_stats(node));
     }
     let len = translate_guest_path_for_vfs(runtime, pid, len)?;
     // A temporary backend handle, not a guest FD: statfs must still work
     // when every entry in the guest's descriptor table is occupied.
-    let fd = posix::posix_open(runtime.posix_port, 0, len, 0).map_err(map_path_request_error)?;
+    let fd = posix::posix_open(&runtime.posix, 0, len, 0).map_err(map_path_request_error)?;
     let result =
-        posix::posix_fstatfs(runtime.posix_port, fd, runtime.posix_shm).map_err(map_request_error);
-    let _ = posix::posix_close(runtime.posix_port, fd);
+        posix::posix_fstatfs(&runtime.posix, fd).map_err(map_request_error);
+    let _ = posix::posix_close(&runtime.posix, fd);
     write(runtime, pid, output, result?)
 }

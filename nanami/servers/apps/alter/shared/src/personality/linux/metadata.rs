@@ -33,7 +33,7 @@ pub(super) fn xattr(runtime: &mut Runtime, pid: Word, call: super::LinuxSyscallC
     }
     if set && size != 0 {
         if size > 65536 { return Err(super::E2BIG); }
-        if size > runtime.posix_shm_size { return Err(EFAULT); }
+        if size > runtime.posix_scratch_size { return Err(EFAULT); }
         super::read_target_memory(runtime, pid, value, size)?;
     }
     if matches!(op, SYS_FSETXATTR | SYS_FGETXATTR | SYS_FLISTXATTR | SYS_FREMOVEXATTR) {
@@ -93,7 +93,7 @@ pub(super) fn sys_newfstatat(
         }
         // An empty path with AT_FDCWD designates the current directory.
         unsafe {
-            *(runtime.posix_shm as *mut u8) = b'.';
+            *(runtime.posix_scratch as *mut u8) = b'.';
         }
     }
     let (stat, attributes) = super::namespace::stat_with_attributes(runtime, pid, dirfd, raw_len.max(1), flags & 0x100 == 0)?;
@@ -203,7 +203,7 @@ fn lookup_metadata(
 ) -> Result<((Word, Word, Word, Word, Word), Option<StatAttributes>), i32> {
     if raw_len == 0 && flags & LINUX_AT_EMPTY_PATH != 0 {
         if is_at_fdcwd(dirfd) {
-            unsafe { *(runtime.posix_shm as *mut u8) = b'.' };
+            unsafe { *(runtime.posix_scratch as *mut u8) = b'.' };
             return super::namespace::stat_with_attributes(runtime, pid, dirfd, 1, true);
         }
         let file = runtime.linux_file(pid, dirfd).ok_or(EBADF)?;
@@ -281,14 +281,14 @@ pub(super) fn stat_resolved_path(
         // A missing final inode still has its canonical pathname. Preserve
         // the resolver/hosts fallback without another filesystem request.
         let path =
-            unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, resolved.bytes) };
+            unsafe { core::slice::from_raw_parts(runtime.posix_scratch as *const u8, resolved.bytes) };
         if let Some(node) = virtual_fs::fallback_file(path) {
             return virtual_node_stat_from_node(runtime, pid, node).map(|stat| (stat, None));
         }
         return Err(ENOENT);
     }
     // Personality-owned /dev, /proc and /sys never request disk metadata.
-    let path = unsafe { core::slice::from_raw_parts(runtime.posix_shm as *const u8, resolved.bytes) };
+    let path = unsafe { core::slice::from_raw_parts(runtime.posix_scratch as *const u8, resolved.bytes) };
     if super::pty::number(path).is_some() {
         return slave_metadata(runtime, super::pty::path_id(runtime, pid, path)?);
     }
@@ -320,7 +320,7 @@ fn stat_current_path_with_follow(
     follow: bool,
 ) -> Result<(Word, Word, Word, Word, Word), i32> {
     let path =
-        unsafe { ::core::slice::from_raw_parts(runtime.posix_shm as *const u8, len as usize) };
+        unsafe { ::core::slice::from_raw_parts(runtime.posix_scratch as *const u8, len as usize) };
     if super::pty::number(path).is_some() {
         let id = super::pty::path_id(runtime, pid, path)?;
         return super::pty::stat(runtime, id, false);
@@ -339,14 +339,14 @@ fn stat_current_path_with_follow(
             return virtual_node_stat_from_node(runtime, pid, node);
         }
     }
-    if is_linux_virtual_path(runtime.posix_shm, len) {
+    if is_linux_virtual_path(runtime.posix_scratch, len) {
         return Err(ENOENT);
     }
     let fallback = virtual_fs::fallback_file(path);
     let vfs_len = translate_guest_path_for_vfs(runtime, pid, len)?;
     match (
         posix::posix_stat_flags(
-            runtime.posix_port,
+            &runtime.posix,
             0,
             vfs_len,
             posix::POSIX_STAT_INCLUDE_MODE | posix::POSIX_STAT_INCLUDE_LINKS,
@@ -427,24 +427,24 @@ fn posix_fd_stat(
 ) -> Result<((Word, Word, Word, Word, Word), Option<StatAttributes>), i32> {
     runtime.with_file_reader(file, |runtime| {
         let bytes = core::mem::size_of::<StatAttributes>();
-        if runtime.posix_shm_size < bytes
+        if runtime.posix_scratch_size < bytes
             || (runtime.posix_direct_shm != 0 && runtime.posix_direct_shm_size < bytes)
         {
             return Err(super::EIO);
         }
         // Only the synchronous prefix is used. Pending I/O owns the suffix.
         unsafe {
-            core::ptr::write_bytes(runtime.posix_shm as *mut u8, 0, bytes);
+            core::ptr::write_bytes(runtime.posix_scratch as *mut u8, 0, bytes);
             if file.posix_read_grant() != 0 && runtime.posix_direct_shm != 0 {
                 core::ptr::write_bytes(runtime.posix_direct_shm as *mut u8, 0, bytes);
             }
         }
         let (stat, direct) = runtime.file_reader.fstat_with_source(
-            runtime.posix_port, file.posix_fd,
+            &runtime.posix, file.posix_fd,
             posix::POSIX_STAT_INCLUDE_MODE | posix::POSIX_STAT_INCLUDE_LINKS
                 | posix::POSIX_STAT_INCLUDE_ATTRIBUTES,
         ).map_err(map_request_error)?;
-        let source = if direct { runtime.posix_direct_shm } else { runtime.posix_shm };
+        let source = if direct { runtime.posix_direct_shm } else { runtime.posix_scratch };
         let a = unsafe { core::ptr::read_unaligned(source as *const StatAttributes) };
         if a == StatAttributes::default() {
             return Ok((stat, None));

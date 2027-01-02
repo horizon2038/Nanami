@@ -108,9 +108,9 @@ struct Process {
     rootfs: Rootfs,
 }
 struct Runtime {
-    posix_port: Word,
-    posix_shm: Word,
-    posix_shm_size: Word,
+    posix: Word,
+    posix_scratch: Word,
+    posix_scratch_size: Word,
     process: Process,
     file: LinuxFile,
     copy_error: Option<i32>,
@@ -143,7 +143,7 @@ thread_local! {
 mod posix {
     use super::*;
     pub use nanami_uapi::posix::*;
-    pub fn posix_seek(_: Word, _: Word, offset: Word, whence: Word) -> Result<Word, RequestError> {
+    pub fn posix_seek(_: &Word, _: Word, offset: Word, whence: Word) -> Result<Word, RequestError> {
         BACKEND.with(|backend| {
             let mut backend = backend.borrow_mut();
             backend.seeks += 1;
@@ -156,7 +156,7 @@ mod posix {
         })
     }
     pub fn posix_read_dir(
-        _: Word,
+        _: &Word,
         _: Word,
         count: Word,
         offset: Word,
@@ -187,7 +187,7 @@ mod posix {
         })
     }
     pub fn posix_read_dir_biased(
-        port: Word, fd: Word, count: Word, offset: Word, bias: Word,
+        port: &Word, fd: Word, count: Word, offset: Word, bias: Word,
     ) -> Result<(Word, Word), RequestError> {
         BACKEND.with(|backend| {
             let mut backend = backend.borrow_mut();
@@ -234,7 +234,7 @@ fn write_target_memory(
     }
     unsafe {
         std::ptr::copy_nonoverlapping(
-            runtime.posix_shm as *const u8,
+            runtime.posix_scratch as *const u8,
             destination as *mut u8,
             count,
         );
@@ -257,9 +257,9 @@ fn fixture(private_root: bool, names: Vec<&str>) -> Runtime {
         }
     });
     Runtime {
-        posix_port: 1,
-        posix_shm: shm,
-        posix_shm_size: buffer.len(),
+        posix: 1,
+        posix_scratch: shm,
+        posix_scratch_size: buffer.len(),
         process: Process {
             rootfs: Rootfs {
                 root_len: usize::from(private_root),
@@ -397,12 +397,12 @@ fn root_cookie_rewind_and_dup_keep_the_same_stream_for_both_profiles() {
         let first = read(&mut runtime, 0, 32);
         assert_eq!(first[0].0, "dev");
         assert_eq!(read(&mut runtime, 1, 32)[0].0, "proc");
-        posix::posix_seek(1, 4, first[0].2, posix::POSIX_SEEK_SET).unwrap();
+        posix::posix_seek(&1, 4, first[0].2, posix::POSIX_SEEK_SET).unwrap();
         assert_eq!(read(&mut runtime, 0, 32)[0].0, "proc");
-        posix::posix_seek(1, 4, 0, posix::POSIX_SEEK_SET).unwrap();
+        posix::posix_seek(&1, 4, 0, posix::POSIX_SEEK_SET).unwrap();
         let expected = all(&mut runtime);
         for (index, entry) in expected.iter().enumerate() {
-            posix::posix_seek(1, 4, entry.2, posix::POSIX_SEEK_SET).unwrap();
+            posix::posix_seek(&1, 4, entry.2, posix::POSIX_SEEK_SET).unwrap();
             assert_eq!(all(&mut runtime), expected[index + 1..]);
         }
     }
@@ -473,7 +473,7 @@ fn maximum_length_directory_names_and_short_buffers_preserve_every_cookie() {
     BACKEND.with(|backend| assert_eq!(backend.borrow().cursor, 117));
     let next = read(&mut runtime, 1, 280);
     assert_eq!(next, vec![(names[117].clone(), 217, 118)]);
-    posix::posix_seek(1, 4, first[10].2, posix::POSIX_SEEK_SET).unwrap();
+    posix::posix_seek(&1, 4, first[10].2, posix::POSIX_SEEK_SET).unwrap();
     assert_eq!(read(&mut runtime, 0, 280)[0].0, names[11]);
 }
 
@@ -528,10 +528,10 @@ fn large_root_batches_keep_overlay_shadowing_and_seek_cookies() {
     let first = read(&mut runtime, 1, 32768);
     assert_eq!(first.len(), 114);
     assert_eq!(first.last().unwrap().2, 119);
-    posix::posix_seek(1, 4, first[50].2, posix::POSIX_SEEK_SET).unwrap();
+    posix::posix_seek(&1, 4, first[50].2, posix::POSIX_SEEK_SET).unwrap();
     assert_eq!(read(&mut runtime, 0, 32)[0], first[51]);
     // Return to the batch boundary whose last backing record was shadowed.
-    posix::posix_seek(1, 4, 120, posix::POSIX_SEEK_SET).unwrap();
+    posix::posix_seek(&1, 4, 120, posix::POSIX_SEEK_SET).unwrap();
     assert_eq!(read(&mut runtime, 1, 32768)[0].0, names[117]);
 }
 
@@ -540,8 +540,8 @@ fn oversized_guest_count_still_obeys_the_actual_shared_memory_extent() {
     let names = ["a".repeat(255), "b".repeat(255), "c".repeat(255)];
     let mut runtime = fixture(true, names.iter().map(String::as_str).collect());
     runtime.file.kind = LinuxFileKind::Posix;
-    runtime.posix_shm_size = ALTER_IO_OFFSET + 2 * vfs::VFS_DIRECTORY_ENTRY_RECORD_BYTES;
-    let end = runtime.posix_shm_size;
+    runtime.posix_scratch_size = ALTER_IO_OFFSET + 2 * vfs::VFS_DIRECTORY_ENTRY_RECORD_BYTES;
+    let end = runtime.posix_scratch_size;
     runtime._buffer[end..].fill(0xa5);
     let mut output = [0xa5u8; 4096];
     let copied =

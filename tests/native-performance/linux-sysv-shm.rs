@@ -97,7 +97,7 @@ struct Process {
 struct Runtime {
     poll_objects: poll_objects::Objects,
     managed: Vec<Process>,
-    posix_shm: Word,
+    posix_scratch: Word,
     scratch: Box<[u8; 4096]>,
     next_address: Word,
     vm_queries: core::cell::Cell<usize>,
@@ -132,7 +132,7 @@ impl Runtime {
                     exited: false,
                 },
             ],
-            posix_shm: scratch.as_mut_ptr() as Word,
+            posix_scratch: scratch.as_mut_ptr() as Word,
             scratch,
             next_address: LINUX_VIRTUAL_RESERVATION_BASE,
             vm_queries: core::cell::Cell::new(0),
@@ -162,7 +162,7 @@ fn read_target_memory(runtime: &Runtime, _: Word, source: Word, bytes: Word) -> 
         return Err(EFAULT);
     }
     unsafe {
-        std::ptr::copy_nonoverlapping(source as *const u8, runtime.posix_shm as *mut u8, bytes);
+        std::ptr::copy_nonoverlapping(source as *const u8, runtime.posix_scratch as *mut u8, bytes);
     }
     Ok(())
 }

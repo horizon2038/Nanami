@@ -10,14 +10,14 @@ pub(super) fn read_bounded(runtime: &mut Runtime, pid: Word, user_ptr: Word, lim
     if user_ptr == 0 {
         return Err(EFAULT);
     }
-    let max = ::core::cmp::min(runtime.posix_shm_size as usize, limit);
+    let max = ::core::cmp::min(runtime.posix_scratch_size as usize, limit);
     let mut copied = 0usize;
     while copied < max {
         let source = user_ptr.checked_add(copied as Word).ok_or(EFAULT)?;
         let page_remaining = (LINUX_PAGE_SIZE - (source & (LINUX_PAGE_SIZE - 1))) as usize;
         // Most paths terminate near the start: avoid copying an entire page.
         let chunk = ::core::cmp::min(max - copied, page_remaining).min(128.max(copied));
-        let output = runtime.posix_shm + copied;
+        let output = runtime.posix_scratch + copied;
         let cached = super::guest_views::inspect_cached(runtime, pid, source, chunk, |local| {
             if !runtime.memory_access_allowed(pid, source, chunk, 1) {
                 return Err(EFAULT);

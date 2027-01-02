@@ -339,7 +339,13 @@ fn block_requests_cannot_escape_root_or_overflow_dma() {
         assert_eq!(wire::block_range(4096, 100, block, count), None);
     }
     assert_eq!(wire::block_range(u64::MAX, 100, 1, 1), None);
-    assert_eq!(wire::block_range(4096, 4096, 0, 65), None);
+    let max = wire::MAX_DATA_BYTES / 1024;
+    assert_eq!(
+        wire::block_range(4096, 4096, 0, max),
+        Some((4096, wire::MAX_DATA_BYTES))
+    );
+    assert_eq!(wire::block_range(4096, 4096, 0, max + 1), None);
+    assert_eq!(wire::block_range(u64::MAX, 100, 0, 1), None);
 }
 
 #[test]

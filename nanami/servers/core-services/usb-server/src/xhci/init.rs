@@ -86,6 +86,8 @@ impl Controller {
             maintenance_started: false,
             wait_profile: Default::default(),
             dma,
+            address64,
+            xhci_1: (cap >> 16) >= 0x0100,
             _scratch: scratch,
             command_ring: unsafe { Producer::new(dma.physical_at(0x1000), dma.virtual_at(0x1000)) },
             events: unsafe { events::Events::new(dma.physical_at(0x2000), dma.virtual_at(0x2000)) },

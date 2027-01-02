@@ -2,6 +2,8 @@
 
 // A single normal xHCI TRB can cover this when its buffer is 64-KiB aligned.
 pub const DATA_BYTES: usize = 0x10000;
+// Negotiated only for the selected SuperSpeed root.
+pub const MAX_DATA_BYTES: usize = 1024 * 1024;
 
 pub const REQUEST_SENSE: u8 = 0x03;
 pub const MODE_SENSE_6: u8 = 0x1a;
@@ -261,8 +263,10 @@ pub fn block_range(first: u64, sectors: u64, block: usize, count: usize) -> Opti
     let relative = (block as u64).checked_mul(2)?;
     let length = (count as u64).checked_mul(2)?;
     let bytes = count.checked_mul(1024)?;
-    if count == 0 || bytes > DATA_BYTES || relative.checked_add(length)? > sectors {
+    if count == 0 || bytes > MAX_DATA_BYTES || relative.checked_add(length)? > sectors {
         return None;
     }
-    Some((first.checked_add(relative)?, bytes))
+    let lba = first.checked_add(relative)?;
+    lba.checked_add(length - 1)?;
+    Some((lba, bytes))
 }

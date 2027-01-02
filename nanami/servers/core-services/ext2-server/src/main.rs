@@ -73,7 +73,7 @@ const SLOT_SERVICE_PORT: Word = 20;
 const SLOT_BLOCK_DEVICE: Word = 23;
 const SLOT_TIMER_SERVICE: Word = 24;
 // Ask the provider for its default; geometry validation and every transfer
-// use the returned capacity. USB/virtio keep their existing 64-KiB windows.
+// use the returned capacity, including negotiated SuperSpeed USB windows.
 const BLOCK_SHM_BYTES: Word = 0;
 const BLOCK_READ_RETRY_LIMIT: usize = 4;
 const MAX_SESSIONS: usize = 16;

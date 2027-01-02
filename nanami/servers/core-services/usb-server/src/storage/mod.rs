@@ -24,6 +24,58 @@ struct Session {
     bytes: Word,
 }
 
+impl Session {
+    fn attach(
+        request: ServiceRequest,
+        root: &Root,
+        controller: &mut Controller,
+        input: &mut Input,
+    ) -> Result<Self, RequestError> {
+        let pid = request.identifier;
+        if pid == 0 || request.arg1 > BLOCK_DEVICE_DEFAULT_SHM_BYTES {
+            return Err(RequestError::InvalidArgument);
+        }
+        let mut bytes = if request.arg1 != 0 {
+            request.arg1
+        } else if root.partition.sector_count >= (mass_storage::MAX_DATA_BYTES / 512) as u64 {
+            controller.prepare_root_io(root.disk)
+        } else {
+            BLOCK_DEVICE_DEFAULT_SHM_BYTES
+        };
+        let (local, peer) = match nanami_runtime::request_shared_memory(pid, bytes) {
+            Err(_) if bytes > BLOCK_DEVICE_DEFAULT_SHM_BYTES => {
+                bytes = BLOCK_DEVICE_DEFAULT_SHM_BYTES;
+                nanami_runtime::request_shared_memory(pid, bytes)?
+            }
+            result => result?,
+        };
+        if bytes > BLOCK_DEVICE_DEFAULT_SHM_BYTES {
+            // Validate the command length with an in-partition READ before
+            // allowing large writes. A clean rejection/short read can use
+            // the original limit. A failed transport cannot be reused.
+            let (cdb, len) =
+                mass_storage::read_write(root.partition.first_lba, (bytes / 512) as u32, false)
+                    .map_err(|_| RequestError::InvalidArgument)?;
+            let data = unsafe { core::slice::from_raw_parts_mut(local as *mut u8, bytes) };
+            let read = scsi::execute(controller, root.disk, &cdb[..len], data, true, input);
+            data.fill(0);
+            if !matches!(read, Ok(n) if n == bytes) {
+                if !controller.disk_present(root.disk) {
+                    return Err(RequestError::Transport);
+                }
+                bytes = BLOCK_DEVICE_DEFAULT_SHM_BYTES;
+            }
+        }
+        nanami_runtime::println!("[usb-server] root I/O window bytes={}", bytes);
+        Ok(Self {
+            pid,
+            local,
+            peer,
+            bytes,
+        })
+    }
+}
+
 pub struct Storage {
     root: Option<Root>,
     session: Option<Session>,
@@ -79,31 +131,20 @@ impl Storage {
                     (root.partition.sector_count / 2) as Word,
                 )),
                 BLOCK_DEVICE_CONTROL_ATTACH_SHARED_MEMORY => {
-                    let bytes = if request.arg1 == 0 {
-                        BLOCK_DEVICE_DEFAULT_SHM_BYTES
-                    } else {
-                        request.arg1
-                    };
-                    if bytes == 0 || bytes > BLOCK_DEVICE_DEFAULT_SHM_BYTES {
-                        return Err(RequestError::InvalidArgument);
-                    }
                     if let Some(session) = &self.session {
-                        if session.pid != request.identifier || session.bytes != bytes {
+                        if session.pid != request.identifier
+                            || (request.arg1 != 0 && session.bytes != request.arg1)
+                        {
                             return Err(RequestError::Status(
                                 nanami_runtime::OS_RESPONSE_PERMISSION_DENIED,
                             ));
                         }
                         return Ok((session.peer, session.bytes));
                     }
-                    let (local, peer) =
-                        nanami_runtime::request_shared_memory(request.identifier, bytes)?;
-                    self.session = Some(Session {
-                        pid: request.identifier,
-                        local,
-                        peer,
-                        bytes,
-                    });
-                    Ok((peer, bytes))
+                    let session = Session::attach(request, root, controller, input)?;
+                    let response = (session.peer, session.bytes);
+                    self.session = Some(session);
+                    Ok(response)
                 }
                 _ => Err(RequestError::InvalidArgument),
             };

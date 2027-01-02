@@ -13,6 +13,10 @@ mod usb {
     pub(crate) use crate::hid;
 }
 
+#[path = "../../../nanami/servers/core-services/usb-server/src/xhci/bulk_td.rs"]
+mod bulk_td;
+#[path = "bulk-td.rs"]
+mod bulk_tests;
 #[path = "../../../nanami/servers/core-services/usb-server/src/xhci/capabilities.rs"]
 mod capabilities;
 #[path = "capability-tests.rs"]

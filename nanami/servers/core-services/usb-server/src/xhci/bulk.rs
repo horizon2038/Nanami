@@ -3,6 +3,7 @@ use crate::usb::mass_storage::Interface;
 
 pub(super) struct BulkEndpoint {
     pub address: u8,
+    packet: u16,
     pub ring: Producer,
     pub halted: bool,
 }
@@ -62,6 +63,7 @@ impl Controller {
             );
             endpoints.push(BulkEndpoint {
                 address: endpoint.address,
+                packet: endpoint.packet,
                 ring: unsafe {
                     Producer::new(
                         device.dma.physical_at(offset),
@@ -73,7 +75,7 @@ impl Controller {
         }
         // A 64-KiB-aligned buffer cannot cross the xHCI 64-KiB TRB boundary.
         // Reserve alignment slack per slot; the controller allocation need only
-        // be page-aligned. One normal TRB suffices for each BOT stage.
+        // be page-aligned. Only the selected root can grow this buffer.
         let data_bytes = crate::usb::mass_storage::DATA_BYTES;
         let data_physical = (device.dma.physical_at(BULK_BASE + 0x3000) + data_bytes as u64 - 1)
             & !(data_bytes as u64 - 1);
@@ -148,17 +150,15 @@ impl Controller {
         if !self.running || endpoint.halted {
             return Err(RequestError::Transport);
         }
-        if len == 0 || len > buffer.bytes || (buffer.physical & 0xffff) + len as u64 > 0x10000 {
+        if len > buffer.bytes {
             return Err(RequestError::InvalidArgument);
         }
-        let pointer = endpoint
-            .ring
-            .submit(&[Trb {
-                parameter: buffer.physical,
-                status: len as u32,
-                control: (1 << 10) | IOC | (1 << 2),
-            }])
-            .ok_or(RequestError::Protocol)?;
+        // One extra TRB covers a DMA allocation starting inside a 64-KiB region.
+        const TRBS: usize = crate::usb::mass_storage::MAX_DATA_BYTES / bulk_td::BOUNDARY + 1;
+        let mut trbs = [Trb::default(); TRBS];
+        let td = bulk_td::prepare(&mut trbs, buffer.physical, len, endpoint.packet as usize)
+            .ok_or(RequestError::InvalidArgument)?;
+        let pointer = endpoint.ring.submit(td).ok_or(RequestError::Protocol)?;
         io_trace!(
             "bulk begin slot={} ep={} trb={:#x} bytes={}",
             slot,
@@ -187,24 +187,23 @@ impl Controller {
         };
         self.wait_bulk_completion(5000, input, target, |this, input, event| {
             if event.kind() == 32 && event.slot() == slot && event.endpoint() == endpoint.dci() {
-                if event.parameter & !15 != pointer {
+                let Some(index) = endpoint.ring.pending_index(event.parameter & !15) else {
                     this.fail(input);
                     return Err(RequestError::Protocol);
-                }
+                };
                 if event.code() == 6 {
                     endpoint.halted = true;
                     return Err(RequestError::Unsupported); // Caller clears the halt before reuse.
                 }
-                let residual = (event.status & 0xffffff) as usize;
-                if matches!(event.code(), 1 | 13) && residual <= len {
+                if let Some(bytes) = bulk_td::transferred(td, index, event) {
                     endpoint.ring.complete();
                     io_trace!(
                         "bulk end slot={} ep={} bytes={}",
                         slot,
                         endpoint.dci(),
-                        len - residual
+                        bytes
                     );
-                    return Ok(Some(len - residual));
+                    return Ok(Some(bytes));
                 }
                 nanami_runtime::println!(
                     "[usb-server] bulk slot={} ep={} code={}",

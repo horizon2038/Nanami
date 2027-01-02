@@ -1,4 +1,5 @@
 mod bulk;
+mod bulk_td;
 mod capabilities;
 mod control_recovery;
 mod dma;
@@ -78,6 +79,8 @@ pub struct Controller {
     maintenance_started: bool,
     wait_profile: wait::WaitProfile,
     dma: Dma,
+    address64: bool,
+    xhci_1: bool,
     _scratch: Option<Dma>,
     command_ring: Producer,
     events: events::Events,

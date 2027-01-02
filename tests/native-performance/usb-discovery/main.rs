@@ -36,10 +36,19 @@ pub mod ipc {
         pub arg2: usize,
     }
 }
+thread_local! {
+    static SHM: RefCell<Vec<u8>> = RefCell::default();
+    static FAIL_LARGE: std::cell::Cell<bool> = std::cell::Cell::new(false);
+}
 pub fn request_shared_memory(pid: Word, bytes: Word) -> Result<(Word, Word), RequestError> {
-    assert_eq!((pid, bytes), (3, block::BLOCK_DEVICE_DEFAULT_SHM_BYTES));
-    // Flush tests need a session, but never dereference shared memory.
-    Ok((0x10000000, 0x20000000))
+    assert_eq!(pid, 3);
+    if bytes > block::BLOCK_DEVICE_DEFAULT_SHM_BYTES && FAIL_LARGE.get() {
+        return Err(RequestError::Transport);
+    }
+    SHM.with_borrow_mut(|mem| {
+        mem.resize(bytes, 0);
+        Ok((mem.as_mut_ptr() as Word, 0x20000000))
+    })
 }
 fn delay(_: Word, _: Word) -> Result<(), RequestError> {
     Ok(())

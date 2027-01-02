@@ -312,3 +312,148 @@ fn unavailable_optional_sense_keeps_cache_unknown_and_flush_required() {
     assert_eq!(flush(&mut storage, &mut controllers), OS_RESPONSE_OK);
     assert_eq!(controllers[0].opcodes, [mass_storage::SYNCHRONIZE_CACHE_10]);
 }
+
+fn attach_window(
+    storage: &mut Storage,
+    controllers: &mut [Controller],
+    bytes: usize,
+) -> (Word, Word, Word) {
+    storage.request(
+        ipc::ServiceRequest {
+            identifier: 3,
+            code: block::BLOCK_DEVICE_REQUEST_CONTROL,
+            arg0: block::BLOCK_DEVICE_CONTROL_ATTACH_SHARED_MEMORY,
+            arg1: bytes,
+            arg2: 0,
+        },
+        controllers,
+        &mut Input,
+    )
+}
+
+fn root_io(
+    storage: &mut Storage,
+    controllers: &mut [Controller],
+    write: bool,
+    blocks: usize,
+    offset: usize,
+) -> (Word, Word, Word) {
+    storage.request(
+        ipc::ServiceRequest {
+            identifier: 3,
+            code: if write {
+                block::BLOCK_DEVICE_REQUEST_WRITE
+            } else {
+                block::BLOCK_DEVICE_REQUEST_READ
+            },
+            arg0: 0,
+            arg1: blocks,
+            arg2: offset,
+        },
+        controllers,
+        &mut Input,
+    )
+}
+
+#[test]
+fn superspeed_checks_one_read_before_large_io_and_retains_window_bounds() {
+    let (mut storage, mut controllers) = mounted(Controller {
+        large: true,
+        ..Default::default()
+    });
+    let bytes = mass_storage::MAX_DATA_BYTES;
+    let blocks = bytes / 1024;
+    assert_eq!(
+        attach_window(&mut storage, &mut controllers, 0),
+        (OS_RESPONSE_OK, 0x20000000, bytes)
+    );
+    SHM.with_borrow(|mem| assert!(mem.iter().all(|&byte| byte == 0)));
+    for offset in [1, usize::MAX] {
+        assert_eq!(
+            root_io(&mut storage, &mut controllers, false, blocks, offset).0,
+            OS_RESPONSE_INVALID_ARGUMENT
+        );
+    }
+    assert_eq!(
+        root_io(&mut storage, &mut controllers, true, blocks + 1, 0).0,
+        OS_RESPONSE_INVALID_ARGUMENT
+    );
+    assert!(controllers[0].opcodes.is_empty());
+    for write in [false, true] {
+        assert_eq!(
+            root_io(&mut storage, &mut controllers, write, blocks, 0),
+            (OS_RESPONSE_OK, bytes, 0)
+        );
+    }
+    assert_eq!(controllers[0].opcodes, [0x28, 0x2a]);
+    controllers[0].fail_write = true;
+    assert_ne!(
+        root_io(&mut storage, &mut controllers, true, blocks, 0).0,
+        OS_RESPONSE_OK
+    );
+    assert_eq!(
+        controllers[0].opcodes,
+        [0x28, 0x2a, 0x2a, mass_storage::REQUEST_SENSE]
+    );
+}
+
+#[test]
+fn short_or_rejected_read_and_allocation_failure_limit_future_writes() {
+    for failure in 0..3 {
+        FAIL_LARGE.set(failure == 2);
+        let (mut storage, mut controllers) = mounted(Controller {
+            large: true,
+            short_read: failure == 0,
+            reject_read: failure == 1,
+            ..Default::default()
+        });
+        FAIL_LARGE.set(false);
+        let old = block::BLOCK_DEVICE_DEFAULT_SHM_BYTES;
+        assert_eq!(
+            attach_window(&mut storage, &mut controllers, 0),
+            (OS_RESPONSE_OK, 0x20000000, old)
+        );
+        assert_eq!(
+            root_io(&mut storage, &mut controllers, true, old / 1024 + 1, 0).0,
+            OS_RESPONSE_INVALID_ARGUMENT
+        );
+        assert!(controllers[0].opcodes.is_empty());
+    }
+}
+
+#[test]
+fn failed_transport_during_read_probe_never_enables_writes() {
+    let (mut storage, mut controllers) = setup();
+    controllers[0].large = true;
+    controllers[0].fail_read = true;
+    controllers[0].attach();
+    storage.poll(&mut controllers, &mut Input, 24).unwrap();
+    controllers[0].opcodes.clear();
+    assert_ne!(
+        attach_window(&mut storage, &mut controllers, 0).0,
+        OS_RESPONSE_OK
+    );
+    assert_ne!(
+        root_io(&mut storage, &mut controllers, true, 1, 0).0,
+        OS_RESPONSE_OK
+    );
+    assert_eq!(controllers[0].opcodes, [0x28]);
+}
+
+#[test]
+fn explicit_small_window_needs_no_extra_scsi_commands() {
+    let (mut storage, mut controllers) = setup();
+    controllers[0].large = true;
+    controllers[0].attach();
+    storage.poll(&mut controllers, &mut Input, 24).unwrap();
+    controllers[0].opcodes.clear();
+    assert_eq!(
+        attach_window(&mut storage, &mut controllers, 4096),
+        (OS_RESPONSE_OK, 0x20000000, 4096)
+    );
+    assert_eq!(
+        root_io(&mut storage, &mut controllers, false, 5, 0).0,
+        OS_RESPONSE_INVALID_ARGUMENT
+    );
+    assert!(controllers[0].opcodes.is_empty());
+}

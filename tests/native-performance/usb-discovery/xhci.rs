@@ -11,6 +11,11 @@ pub struct Controller {
     pub(super) disks: Vec<Disk>,
     pub(super) changed: bool,
     pub failed: bool,
+    pub large: bool,
+    pub short_read: bool,
+    pub reject_read: bool,
+    pub fail_read: bool,
+    pub fail_write: bool,
     pub add_during_probe: bool,
     pub remove_during_probe: bool,
     pub scans: usize,
@@ -56,6 +61,13 @@ impl Controller {
             Ok(self.disks.clone())
         }
     }
+    pub fn prepare_root_io(&mut self, _: Disk) -> usize {
+        if self.large {
+            super::mass_storage::MAX_DATA_BYTES
+        } else {
+            super::mass_storage::DATA_BYTES
+        }
+    }
     pub fn disk_present(&self, disk: Disk) -> bool {
         !self.failed && self.disks.contains(&disk)
     }
@@ -67,7 +79,10 @@ impl Controller {
         input: bool,
         _: &mut Input,
     ) -> Result<(bool, usize), RequestError> {
-        assert_eq!(input, cdb[0] != super::mass_storage::SYNCHRONIZE_CACHE_10);
+        assert_eq!(
+            input,
+            !matches!(cdb[0], super::mass_storage::SYNCHRONIZE_CACHE_10 | 0x2a)
+        );
         self.commands += 1;
         self.opcodes.push(cdb[0]);
         if !self.disk_present(disk) {
@@ -125,8 +140,34 @@ impl Controller {
                 data[..4].copy_from_slice(&4095u32.to_be_bytes());
                 data[4..].copy_from_slice(&512u32.to_be_bytes());
             }
-            0x28 => {
+            0x28 | 0x2a => {
                 let lba = u32::from_be_bytes(cdb[2..6].try_into().unwrap());
+                if lba >= 34 {
+                    let sectors = u16::from_be_bytes(cdb[7..9].try_into().unwrap());
+                    assert_eq!(sectors as usize * 512, data.len());
+                    assert!(lba + u32::from(sectors) <= 4001);
+                    if input {
+                        if self.fail_read {
+                            self.failed = true;
+                            return Err(RequestError::Transport);
+                        }
+                        if self.reject_read {
+                            self.sense = fixed_sense(5, 0x24, 0);
+                            return Ok((false, 0));
+                        }
+                        data.fill(0xab);
+                        if self.short_read {
+                            return Ok((true, data.len() - 512));
+                        }
+                    } else if self.fail_write {
+                        self.sense = fixed_sense(3, 0x0c, 0);
+                        return Ok((false, 0));
+                    } else {
+                        assert!(data.iter().all(|&b| b == 0xab));
+                    }
+                    return Ok((true, data.len()));
+                }
+                assert!(input);
                 let (header, entries) = gpt();
                 data.copy_from_slice(match lba {
                     1 => &header,

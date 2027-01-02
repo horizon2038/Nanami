@@ -153,41 +153,47 @@ impl Channel {
 impl Storage {
     /// Run only after replying with the ticket, before the next receive.
     /// Keep the result until collection even if the wakeup is lost.
-    pub fn complete_writeback(&mut self, controllers: &mut [Controller], input: &mut Input) {
+    /// Return successful transfer bytes for profiling, never a ticket.
+    pub fn complete_writeback(
+        &mut self,
+        controllers: &mut [Controller],
+        input: &mut Input,
+    ) -> Word {
         let Some(session) = self.session.as_mut() else {
-            return;
+            return 0;
         };
         let State::Submitted(command) = session.writeback.state else {
-            return;
+            return 0;
         };
-        session.writeback.state = State::Complete(
-            self.root
-                .as_ref()
-                .ok_or(RequestError::Transport)
-                .and_then(|root| {
-                    let controller = &mut controllers[root.controller];
-                    match command {
-                        Command::Flush => synchronize(root, controller, input).map(|()| 0),
-                        Command::Write {
-                            lba,
-                            address,
-                            bytes,
-                        } => {
-                            // The offset and length were checked at submission. The
-                            // owner holds the mapping stable through collection.
-                            let data = unsafe {
-                                core::slice::from_raw_parts_mut(address as *mut u8, bytes)
-                            };
-                            root.transfer(controller, input, lba, data, true)
-                        }
+        let result = self
+            .root
+            .as_ref()
+            .ok_or(RequestError::Transport)
+            .and_then(|root| {
+                let controller = &mut controllers[root.controller];
+                match command {
+                    Command::Flush => synchronize(root, controller, input).map(|()| 0),
+                    Command::Write {
+                        lba,
+                        address,
+                        bytes,
+                    } => {
+                        // The offset and length were checked at submission. The
+                        // owner holds the mapping stable through collection.
+                        let data =
+                            unsafe { core::slice::from_raw_parts_mut(address as *mut u8, bytes) };
+                        root.transfer(controller, input, lba, data, true)
                     }
-                }),
-        );
+                }
+            });
+        let bytes = result.as_ref().copied().unwrap_or(0);
+        session.writeback.state = State::Complete(result);
         if let Err(error) =
             ipc::notification_notify(ipc::process_slot_descriptor(SLOT_WRITEBACK_NOTIFY))
         {
             nanami_runtime::println!("[usb-server] writeback notification failed: {}", error);
         }
+        bytes
     }
 }
 

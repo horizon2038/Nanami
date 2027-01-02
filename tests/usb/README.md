@@ -6,6 +6,33 @@ support, and USB 2.0/3.x SCSI Bulk-Only Transport storage.
 Composite interfaces are parsed independently. Limits are four controllers,
 sixteen slots per controller and four HID interfaces per device.
 
+## Measuring storage on Debian
+
+Inside Debian, run one or both sets of checks. Choose a regular file of at
+least 64 MiB on the USB filesystem for `--source`. The second sequential
+read needs a total of 76 MiB. The script opens this file read-only.
+`--directory` opts into about 50 MiB of temporary writes, readback checks,
+256 small file creations, 40 synchronous appends and a cached-read latency
+sample during periodic writeback. Allow 64 MiB free. Use a directory on
+the same filesystem with write permission for the current user.
+
+```sh
+python3 storage-bench.py --source /usr/lib/chromium/chromium --directory .
+```
+
+Copy [storage-bench.py](storage-bench.py) into the guest before running it.
+Omit `--directory` to skip all writes. Compare runs after a fresh boot with
+the same source and USB port. The results include guest scheduling, file
+caches and filesystem work. The cached-read sample measures each
+`pread` plus `fstat`, excluding the sleep between samples. Readback checks
+can hit cache. Use a reboot with a persistent test disk to check durability.
+
+Look for `xHCI MSI enabled` or `xHCI MSI-X enabled` in the serial log,
+`root I/O window bytes=1048576` on a negotiated SuperSpeed root, and
+`asynchronous FLUSH enabled writeback-window=2097152` on ext2. A 65536-byte
+window remains valid on USB 2, older controllers or a cleanly rejected
+large read. Unknown write-cache state still requires a real FLUSH.
+
 ## Run
 
 ```sh
@@ -60,14 +87,14 @@ See [physical capability management](../../nanami/src/nanami_core/memory/README.
 - Command/control/bulk completions share an IRQ-or-deadline wait. Short
   transfers use bounded active polling without timer RPCs. Slower transfers
   unmask the IRQ and recheck the ring before waiting on the bound notification;
-  their absolute timeout is not extended by unrelated notifications. Polling-only
-  controllers use one-shot checks before maintenance is registered. Debounce/reset delays still use a private
-  notification so IRQs and periodic maintenance cannot shorten them.
-  Deadline expiry is followed by a final bounded event drain: a completion that
-  arrived during the clock RPC is not discarded. Initial enumeration exercises
-  the same path with interrupt delivery disabled and one-shot polling alarms.
-  Normal operation uses the independent 10-ms maintenance notification for
-  timeout checks, avoiding a per-transfer alarm arm/cancel pair. Driver Manager
+  unrelated notifications leave the absolute timeout unchanged. Debounce and
+  reset use a private notification to protect their delay intervals. A final
+  bounded drain catches events that arrived during the clock RPC. Initial
+  enumeration uses one-shot polling alarms with interrupt delivery disabled.
+  Once the controller delivers an IRQ, the independent 10-ms maintenance
+  notification covers timeout checks without per-transfer timer calls.
+  Polling-only and silent controllers use short one-shots while blocked,
+  starting at 500 us and backing off to maintenance after 64 ms. Driver Manager
   permits only its selected USB PID to obtain an HPET counter view. USB reads a
   running 64-bit counter in the timer owner's nanosecond epoch; it never writes
   HPET configuration, comparators or counter registers, and owns no HPET IRQ.
@@ -131,12 +158,13 @@ image is clean. No physical disk was modified by these checks.
 
 ## Completion waits and IPC latency
 
-The driver now rearms its IRQ on synchronous completion, including fast
-completions, instead of relying on a later HID/maintenance event. With a usable
-local HPET view and registered maintenance, even a slow normal transfer performs
-no clock/alarm/cancel RPCs. Initial enumeration retains its 1-ms polling alarms;
-debounce/reset delays retain the separate delay notification. Scheduling policy,
-process affinities, quantum accounting, and A9N are unchanged.
+The driver requests MSI or MSI-X on eligible xHCI controllers. INTx and
+polling remain available. It rearms the IRQ before sleeping and at the end
+of each BOT command, including fast and failed completions. A controller
+that has delivered its IRQ can use a local HPET view and registered
+maintenance without per-transfer clock, alarm or cancellation RPCs.
+Initial enumeration retains its 1-ms polling alarms. Scheduling policy,
+process affinities, quantum accounting and A9N are unchanged.
 
 Low-volume diagnostics (not per-TRB serial logging):
 
@@ -147,10 +175,12 @@ NANAMI_USB_WAIT_TRACE=1 cargo xtask build --rebuild-rootfs \
 ```
 
 `completion clock=local-hpet` confirms the fast clock. Every 500 consumed
-maintenance notifications, `usb.io` reports successful read/write bytes, time
-inside the USB request handler and the actual local-clock sample interval;
-`usb.wait` reports completion counts, IRQ/timer wakes, empty wakes, time asleep,
-and time preparing waits. Totals use microseconds. They include scheduling delay
+maintenance notifications, `usb.io` reports completed read/write counts and
+bytes, service time including periodic writes, and the local-clock sample
+interval. FLUSH requests and time are counted separately, including
+write-through requests that complete immediately. `usb.wait` reports
+completion counts, IRQ/timer wakes, empty wakes, time asleep and time
+preparing waits. Time fields use microseconds. They include scheduling delay
 while the driver is blocked, not device-only wire time. They do **not** measure
 IPC queue time before the driver receives a request or the VFS caller's wakeup
 after the reply. Nested timeout-recovery commands are included in completion
@@ -161,6 +191,8 @@ five wall-clock seconds. The counters are reset after each sample.
 ```sh
 cargo test --locked --offline --manifest-path tests/native-performance/Cargo.toml \
   --test usb-completion --test usb-control-recovery --test usb-service \
+  --test usb-discovery --test usb-storage --test usb-irq --test usb-pci \
+  --test ext2-async-read --test storage \
   --test hpet --test timer-wait --test ipc-notifications -- --test-threads=1
 ```
 
@@ -833,6 +865,26 @@ the reported hardware's `irq=false`, and do not reproduce its SMI behavior.
 The polling-only regression setup below covers the software fallback separately.
 
 ## Tests
+
+### USB root transfers and IRQ selection
+
+The default session on a SuperSpeed root attached to an xHCI 1.0 or newer
+controller first probes a 1 MiB READ inside the selected partition.
+It uses a separate DMA allocation for that disk. Chained TRBs split each
+transfer at 64 KiB boundaries. An allocation failure, short read or clean
+refusal retains the smaller limit. A transport failure still disables the
+disk, and a failed write is never retried. Explicitly sized sessions keep
+their requested size.
+
+Use `--usb-irq` to restrict QEMU's advertised message interrupts in the
+HID and storage smoke test. The default is `auto`. Check the serial log
+for the selected route. These commands use snapshots of a native image.
+
+```sh
+python3 tests/usb/qemu-hid.py --image "$IMAGE" --usb-storage --accel kvm --usb-irq msix
+python3 tests/usb/qemu-hid.py --image "$IMAGE" --usb-storage --accel kvm --usb-irq msi --high-mmio
+python3 tests/usb/qemu-hid.py --image "$IMAGE" --usb-storage --accel kvm --usb-irq intx --usb2
+```
 
 ### Larger bounded storage batches (2026-10-11)
 

@@ -49,9 +49,7 @@ pub fn serve(
     };
     let mut trace_started = sample_clock(controllers);
     nanami_runtime::diagnostics::clock_info("usb");
-    let mut trace_bytes = 0u64;
-    let mut trace_service_ns = 0u64;
-    let mut trace_service_max_ns = 0u64;
+    let mut io = IoProfile::default();
     nanami_runtime::println!("[usb-server] online controllers={}", controllers.len());
     maintain(controllers, input, storage, timer)?;
     loop {
@@ -81,15 +79,13 @@ pub fn serve(
                     nanami_runtime::println!("[usb.request] request code={:#x}", request.code);
                 }
                 io_trace!("request code={:#x}", request.code);
-                let is_io = matches!(
-                    request.code,
-                    nanami_client::block::BLOCK_DEVICE_REQUEST_READ
-                        | nanami_client::block::BLOCK_DEVICE_REQUEST_WRITE
-                );
+                use nanami_client::block::{
+                    BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH, BLOCK_DEVICE_REQUEST_SUBMIT_WRITE,
+                };
+                let code = request.code;
                 let writeback = matches!(
-                    request.code,
-                    nanami_client::block::BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH
-                        | nanami_client::block::BLOCK_DEVICE_REQUEST_SUBMIT_WRITE
+                    code,
+                    BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH | BLOCK_DEVICE_REQUEST_SUBMIT_WRITE
                 );
                 let before = sample_clock(controllers);
                 let reply = match request.code {
@@ -103,22 +99,27 @@ pub fn serve(
                     }
                     _ => storage.request(request, controllers, input),
                 };
-                if profile && is_io && reply.0 == nanami_runtime::OS_RESPONSE_OK {
-                    trace_bytes += reply.1 as u64;
-                    if let (Some(before), Some(after)) = (before, sample_clock(controllers)) {
-                        let elapsed = after.saturating_sub(before) as u64;
-                        trace_service_ns += elapsed;
-                        trace_service_max_ns = trace_service_max_ns.max(elapsed);
-                    }
-                }
-                if writeback && reply.0 == nanami_runtime::OS_RESPONSE_OK && reply.2 == 0 {
+                let success = reply.0 == nanami_runtime::OS_RESPONSE_OK;
+                let transferred = if writeback && success && reply.2 == 0 {
                     // Only the ticket is ready. No later disk request may
                     // overtake this command, even if the reply is lost.
                     let sent = nanami_runtime::ipc::service_reply(port, reply.0, reply.1, reply.2);
-                    storage.complete_writeback(controllers, input);
+                    let bytes = storage.complete_writeback(controllers, input);
                     sent?;
+                    bytes
                 } else {
                     pending = Some(reply);
+                    if writeback {
+                        0
+                    } else {
+                        reply.1
+                    }
+                };
+                if profile && success {
+                    let elapsed = before
+                        .zip(sample_clock(controllers))
+                        .map_or(0, |(start, end)| end.saturating_sub(start) as u64);
+                    io.record(code, transferred, elapsed);
                 }
                 // Bulk I/O also dispatches HID completions. This notification
                 // is non-blocking; only service connection belongs to maintain.
@@ -171,13 +172,7 @@ pub fn serve(
                             let elapsed = trace_started
                                 .zip(sample_clock(controllers))
                                 .map_or(0, |(before, after)| after.saturating_sub(before));
-                            nanami_runtime::println!(
-                                "[usb.io] bytes={} service-us={} max-service-us={} sample-us={}",
-                                trace_bytes,
-                                trace_service_ns / 1000,
-                                trace_service_max_ns / 1000,
-                                elapsed / 1000
-                            );
+                            io.print(elapsed);
                             for controller in controllers.iter_mut() {
                                 controller.print_wait_profile();
                             }
@@ -189,9 +184,7 @@ pub fn serve(
                         }
                         trace_requests = 0;
                         trace_irqs = 0;
-                        trace_bytes = 0;
-                        trace_service_ns = 0;
-                        trace_service_max_ns = 0;
+                        io = IoProfile::default();
                         trace_started = sample_clock(controllers);
                     }
                 }
@@ -225,4 +218,60 @@ fn maintain(
     input.flush();
     io_trace!("maintenance end");
     Ok(())
+}
+
+#[derive(Default)]
+struct IoProfile {
+    reads: u64,
+    writes: u64,
+    bytes: u64,
+    service_ns: u64,
+    max_service_ns: u64,
+    flushes: u64,
+    flush_ns: u64,
+}
+
+impl IoProfile {
+    fn record(&mut self, code: Word, bytes: Word, elapsed: u64) {
+        use nanami_client::block::*;
+        match code {
+            BLOCK_DEVICE_REQUEST_FLUSH | BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH => {
+                self.flushes += 1;
+                self.flush_ns += elapsed;
+                return;
+            }
+            BLOCK_DEVICE_REQUEST_READ if bytes != 0 => self.reads += 1,
+            BLOCK_DEVICE_REQUEST_WRITE | BLOCK_DEVICE_REQUEST_SUBMIT_WRITE if bytes != 0 => {
+                self.writes += 1;
+            }
+            _ => return,
+        }
+        self.bytes += bytes as u64;
+        self.service_ns += elapsed;
+        self.max_service_ns = self.max_service_ns.max(elapsed);
+    }
+
+    fn print(&self, elapsed: Word) {
+        nanami_runtime::println!(
+            "[usb.io] bytes={} service-us={} max-service-us={} sample-us={} reads={} writes={} flushes={} flush-us={}",
+            self.bytes, self.service_ns / 1000, self.max_service_ns / 1000, elapsed / 1000,
+            self.reads, self.writes, self.flushes, self.flush_ns / 1000
+        );
+    }
+}
+
+#[test]
+fn profile_counts_successful_commands_and_keeps_barriers_separate() {
+    use nanami_client::block::*;
+    let mut io = IoProfile::default();
+    io.record(BLOCK_DEVICE_REQUEST_READ, 4096, 5);
+    io.record(BLOCK_DEVICE_REQUEST_WRITE, 8192, 7);
+    io.record(BLOCK_DEVICE_REQUEST_SUBMIT_WRITE, 16384, 11);
+    io.record(BLOCK_DEVICE_REQUEST_SUBMIT_WRITE, 0, 27);
+    io.record(BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH, 0, 5000);
+    io.record(BLOCK_DEVICE_REQUEST_FLUSH, 0, 4000);
+    io.record(Word::MAX, 1, 2000);
+    assert_eq!((io.reads, io.writes, io.bytes), (1, 2, 28672));
+    assert_eq!((io.service_ns, io.max_service_ns), (23, 11));
+    assert_eq!((io.flushes, io.flush_ns), (2, 9000));
 }

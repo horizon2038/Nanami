@@ -709,8 +709,8 @@ fn periodic_writes_validate_both_windows_and_share_one_ticket_with_flush() {
     for request in [submit(), write_at(0), open_writes()] {
         assert_ne!(s.request(request, &mut c, &mut Input).0, OS_RESPONSE_OK);
     }
-    s.complete_writeback(&mut c, &mut Input);
-    s.complete_writeback(&mut c, &mut Input);
+    assert_eq!(s.complete_writeback(&mut c, &mut Input), 4096);
+    assert_eq!(s.complete_writeback(&mut c, &mut Input), 0);
     assert_eq!(c[0].opcodes, [0x2a]);
     assert_eq!(NOTIFIED.get(), 1);
     SHM.with_borrow(|mem| assert!(mem.iter().all(|&x| x == 0)));
@@ -762,7 +762,7 @@ fn failed_periodic_write_is_reported_once_even_if_the_notification_is_lost() {
     let (ok, ticket, _) = s.request(write_at(0), &mut c, &mut Input);
     assert_eq!(ok, OS_RESPONSE_OK);
     LOSE_WAKE.set(true);
-    s.complete_writeback(&mut c, &mut Input);
+    assert_eq!(s.complete_writeback(&mut c, &mut Input), 0);
     LOSE_WAKE.set(false);
     assert_eq!(
         s.request(collect(ticket), &mut c, &mut Input).0,

@@ -82,6 +82,7 @@ pub mod block {
     pub const BLOCK_DEVICE_REQUEST_WRITE: usize = 3;
     pub const BLOCK_DEVICE_REQUEST_SUBMIT_FLUSH: usize = 4;
     pub const BLOCK_DEVICE_REQUEST_SUBMIT_WRITE: usize = 5;
+    pub const BLOCK_DEVICE_REQUEST_FLUSH: usize = 6;
 }
 pub mod timer {
     use super::*;
@@ -222,7 +223,7 @@ pub mod storage {
     use super::*;
     pub struct Storage;
     impl Storage {
-        pub fn complete_writeback(&mut self, _: &mut [xhci::Controller], _: &mut input::Input) {
+        pub fn complete_writeback(&mut self, _: &mut [xhci::Controller], _: &mut input::Input) -> Word {
             STATE.with_borrow_mut(|s| {
                 assert!(
                     !s.pending_reply,
@@ -231,6 +232,7 @@ pub mod storage {
                 assert_eq!(s.received, 1, "a later request overtook the command");
                 s.completed_commands += 1;
             });
+            4096
         }
         pub fn poll(
             &mut self,

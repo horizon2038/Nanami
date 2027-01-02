@@ -16,6 +16,20 @@ use super::constants::{
     VFS_STAT_SIZE_MASK, VFS_STAT_TYPE_SHIFT,
 };
 
+pub fn vfs_flock(
+    port: CapabilityDescriptor, handle: Word, operation: Word, wake: bool,
+) -> Result<bool, RequestError> {
+    let (status, result, reserved) = call_port(
+        port, super::VFS_REQUEST_FLOCK, handle, operation, wake as Word, 0, 4,
+    )?;
+    if status != OS_RESPONSE_OK { return Err(RequestError::Status(status)); }
+    match (result, reserved) {
+        (0, 0) if operation != super::VFS_FLOCK_UNLOCK => Ok(false),
+        (1, 0) => Ok(true),
+        _ => Err(RequestError::Protocol),
+    }
+}
+
 pub fn vfs_attach_cached_read(port: CapabilityDescriptor, slot: Word) -> Result<Word, RequestError> {
     let (status, view, bytes) = call_port(
         port, super::VFS_REQUEST_ATTACH_CACHED_READ, slot, 0, 0, 0, 2,

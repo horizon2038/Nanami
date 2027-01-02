@@ -147,7 +147,7 @@ pub mod input {
     pub const INPUT_NOTIFICATION_IDENTIFIER: usize = 1 << 19;
 }
 pub mod vfs {
-    pub use nanami_uapi::vfs::watch;
+    pub use nanami_uapi::vfs::{watch, VFS_FLOCK_NOTIFICATION};
 }
 pub mod posix {
     pub fn posix_fstat(_: &Posix, fd: usize)

@@ -102,8 +102,8 @@ fn uncertain_provider_replies_do_not_replay_or_replace_the_provider_position() {
 }
 
 #[test]
-fn cursor_flag_fits_the_existing_open_description_layout() {
-    assert_eq!(std::mem::size_of::<OpenFile>(), 7 * std::mem::size_of::<Word>());
+fn cursor_and_lock_flags_fit_in_the_compact_open_description() {
+    assert_eq!(std::mem::size_of::<OpenFile>(), 5 * std::mem::size_of::<Word>());
 }
 
 #[test]

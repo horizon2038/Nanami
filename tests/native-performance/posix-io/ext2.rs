@@ -3,6 +3,12 @@ use ipc::ServiceRequest;
 
 const EXT2_S_IFREG: u16 = 0x8000;
 const MAX_HANDLES: usize = 512;
+const MAX_SESSIONS: usize = 16;
+#[path = "../../../nanami/servers/core-services/ext2-server/src/flock.rs"]
+mod flock;
+#[path = "ext2_flock.rs"]
+mod flock_tests;
+pub(super) use flock_tests::{flock_wire, flock_closed, reset_flocks};
 mod watch {
     pub(super) fn file_event(_: &mut super::Ext2Runtime, _: usize, _: u32) {}
     pub(super) fn closed(_: &mut super::Ext2Runtime, _: usize) {}
@@ -65,6 +71,8 @@ impl MappedPages {
     fn pins(&self, _: u32) -> bool { self.0 }
 }
 struct Ext2Runtime {
+    sessions: [ClientSession; MAX_SESSIONS],
+    flocks: flock::Locks,
     read_channels: read_channels::Channels,
     next_read_grant: Word,
     handles: [FileHandle; MAX_HANDLES],
@@ -243,6 +251,8 @@ fn runtime(input: &[u8]) -> Ext2Runtime {
         mode: EXT2_S_IFREG, read_grant: read_grants::Grant::EMPTY, cursor: None, sequential_reads: 0, stream_end: 0,
     };
     Ext2Runtime {
+        sessions: [ClientSession { active: false, pid: 0, shm_local: 0, shm_size: 0 }; MAX_SESSIONS],
+        flocks: flock::Locks::new(),
         read_channels: read_channels::Channels::new(),
         next_read_grant: 1,
         handles,

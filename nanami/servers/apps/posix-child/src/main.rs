@@ -28,6 +28,23 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
     if unsafe { core::slice::from_raw_parts(shm as *const u8, bytes) } != EXPECTED {
         posix::posix_exit(4);
     }
+    // This path now names a different file. The parent's description
+    // holds an exclusive lock until it sees our one-byte marker.
+    const PATH: &[u8] = b"/posix-inherit.txt";
+    unsafe { core::ptr::copy_nonoverlapping(PATH.as_ptr(), shm as *mut u8, PATH.len()) };
+    let fd = posix::posix_open(&context, 0, PATH.len(), posix::POSIX_O_WRITABLE)?;
+    if posix::posix_flock(&context, fd, posix::POSIX_FLOCK_SHARED, true)?
+        || posix::posix_write(&context, fd, 0, 1)? != 1
+    {
+        posix::posix_exit(5);
+    }
+    let port = nanami_runtime::ipc::process_slot_descriptor(nanami_runtime::PROCESS_SLOT_NOTIFICATION);
+    if nanami_runtime::ipc::notification_wait(port)? & posix::POSIX_FLOCK_NOTIFICATION == 0
+        || !posix::posix_flock(&context, fd, posix::POSIX_FLOCK_SHARED, false)?
+    {
+        posix::posix_exit(6);
+    }
+    posix::posix_close(&context, fd)?;
     posix::posix_exit(0)
 }
 

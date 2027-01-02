@@ -37,6 +37,7 @@ mod file_io;
 use file_io::*;
 mod read_grants;
 mod sessions;
+mod flock;
 mod read_channels;
 mod directory;
 use directory::{parse_directory_entry, read_directory};
@@ -273,6 +274,7 @@ struct Ext2Runtime {
     read_channels: read_channels::Channels,
     async_read: async_read::Reads,
     watches: watch::State,
+    flocks: flock::Locks,
     block_port: Word,
     block_shm: Word,
     read_view: Word,
@@ -368,6 +370,7 @@ fn nanami_main() -> nanami_runtime::NanamiResult {
         mapped_pages: mapped_pages::Pages::new(),
         file_versions: file_versions::Versions::new(),
         watches: watch::State::new(),
+        flocks: flock::Locks::new(),
     };
     mount_ext2(&mut runtime).map_err(|e| log_error("[ext2-server] mount failed: ", e))?;
     runtime.block_shm_size = runtime.block_cache.reserve_transfer(offered);
@@ -588,6 +591,7 @@ fn handle_request(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, 
         nanami_client::vfs::VFS_REQUEST_STAT => handle_stat(request, runtime),
         nanami_client::vfs::VFS_REQUEST_CLOSE => handle_close(request, runtime),
         nanami_client::vfs::VFS_REQUEST_READ_DIR => handle_read_dir(request, runtime),
+        nanami_client::vfs::VFS_REQUEST_FLOCK => flock::handle(request, runtime),
         nanami_client::vfs::VFS_REQUEST_FSTAT => handle_fstat(request, runtime),
         nanami_client::vfs::VFS_REQUEST_FSTATFS => handle_fstatfs(request, runtime),
         nanami_client::vfs::VFS_REQUEST_CREATE => handle_create(request, runtime, false),
@@ -629,6 +633,7 @@ fn handle_control(request: ServiceRequest, runtime: &mut Ext2Runtime) -> (Word, 
             };
             if previous.active {
                 if previous.pid != request.identifier {
+                    runtime.flocks.detach(index);
                     for handle in 0..runtime.handles.len() {
                         if runtime.handles[handle].active && runtime.handles[handle].owner_pid == previous.pid {
                             let _ = file_io::close(runtime, previous.pid, handle);

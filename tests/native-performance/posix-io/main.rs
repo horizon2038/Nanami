@@ -166,6 +166,13 @@ pub fn call_port(
     offset: Word,
     words: Word,
 ) -> Result<(Word, Word, Word), RequestError> {
+    if code == vfs::VFS_REQUEST_FLOCK {
+        assert_eq!((words, offset), (4, 0));
+        return ext2::flock_wire(fd, buffer, len);
+    }
+    if code == vfs::VFS_REQUEST_CLOSE {
+        ext2::flock_closed(fd);
+    }
     if code == vfs::VFS_REQUEST_CONTROL && fd == vfs::VFS_CONTROL_FEATURES {
         assert_eq!((words, buffer, len, offset), (2, 0, 0, 0));
         return Ok((OS_RESPONSE_OK, vfs::VFS_FEATURE_APPEND, 0));

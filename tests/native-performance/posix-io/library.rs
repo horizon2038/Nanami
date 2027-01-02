@@ -28,11 +28,12 @@ mod sync;
 #[path = "../../../nanami/servers/libs/nanami-posix/src/truncate.rs"]
 mod truncate;
 
-fn flock(runtime: &mut Runtime, fd: Word, operation: Word) -> Word {
-    flock::flock(runtime, fd, operation).0
+fn flock(runtime: &mut Runtime, fd: Word, operation: Word) -> Result<bool, RequestError> {
+    flock::flock(runtime, fd, operation, true)
 }
 
 fn contended_runtime() -> Runtime {
+    ext2::reset_flocks();
     let mut runtime = runtime();
     runtime.open_files[1] = OpenFile {
         ref_count: 1,
@@ -51,28 +52,28 @@ fn flock_uses_open_descriptions_and_not_descriptor_or_process_numbers() {
     let mut runtime = contended_runtime();
     assert_eq!(
         flock(&mut runtime, 3, POSIX_FLOCK_EXCLUSIVE),
-        OS_RESPONSE_OK
+        Ok(true)
     );
     assert_eq!(
         flock(&mut runtime, 4, POSIX_FLOCK_EXCLUSIVE),
-        OS_RESPONSE_OK
+        Ok(true)
     );
     assert_eq!(
         flock(&mut runtime, 5, POSIX_FLOCK_SHARED),
-        POSIX_FLOCK_WOULD_BLOCK
+        Ok(false)
     );
-    assert_eq!(flock(&mut runtime, 4, POSIX_FLOCK_UNLOCK), OS_RESPONSE_OK);
-    assert_eq!(flock(&mut runtime, 5, POSIX_FLOCK_SHARED), OS_RESPONSE_OK);
-    assert_eq!(flock(&mut runtime, 3, POSIX_FLOCK_SHARED), OS_RESPONSE_OK);
+    assert_eq!(flock(&mut runtime, 4, POSIX_FLOCK_UNLOCK), Ok(true));
+    assert_eq!(flock(&mut runtime, 5, POSIX_FLOCK_SHARED), Ok(true));
+    assert_eq!(flock(&mut runtime, 3, POSIX_FLOCK_SHARED), Ok(true));
     assert_eq!(
         flock(&mut runtime, 3, POSIX_FLOCK_EXCLUSIVE),
-        POSIX_FLOCK_WOULD_BLOCK
+        Ok(false)
     );
     // Linux upgrades release the old lock before trying the new one.
     assert_eq!(runtime.open_files[0].lock, 0);
     assert_eq!(
         flock(&mut runtime, 5, POSIX_FLOCK_EXCLUSIVE),
-        OS_RESPONSE_OK
+        Ok(true)
     );
 }
 
@@ -81,7 +82,7 @@ fn flock_releases_only_on_final_close_and_wakes_the_event_loop() {
     let mut runtime = contended_runtime();
     assert_eq!(
         flock(&mut runtime, 3, POSIX_FLOCK_EXCLUSIVE),
-        OS_RESPONSE_OK
+        Ok(true)
     );
     assert_eq!(
         fd::close(&mut runtime, 3).0,
@@ -89,7 +90,7 @@ fn flock_releases_only_on_final_close_and_wakes_the_event_loop() {
     );
     assert_eq!(
         flock(&mut runtime, 5, POSIX_FLOCK_EXCLUSIVE),
-        POSIX_FLOCK_WOULD_BLOCK
+        Ok(false)
     );
     assert!(!runtime.locks_changed);
     assert_eq!(
@@ -99,7 +100,7 @@ fn flock_releases_only_on_final_close_and_wakes_the_event_loop() {
     assert!(runtime.locks_changed);
     assert_eq!(
         flock(&mut runtime, 5, POSIX_FLOCK_EXCLUSIVE),
-        OS_RESPONSE_OK
+        Ok(true)
     );
 }
 
@@ -108,19 +109,31 @@ fn flock_validates_operations_and_does_not_wake_on_contention() {
     let mut runtime = contended_runtime();
     assert_eq!(
         flock(&mut runtime, 99, POSIX_FLOCK_EXCLUSIVE),
-        OS_RESPONSE_INVALID_DESCRIPTOR
+        Err(RequestError::Status(OS_RESPONSE_INVALID_DESCRIPTOR))
     );
-    assert_eq!(flock(&mut runtime, 3, 3), OS_RESPONSE_INVALID_ARGUMENT);
+    assert_eq!(flock(&mut runtime, 3, 3), Err(RequestError::Status(OS_RESPONSE_INVALID_ARGUMENT)));
     assert_eq!(
         flock(&mut runtime, 3, POSIX_FLOCK_EXCLUSIVE),
-        OS_RESPONSE_OK
+        Ok(true)
     );
     assert_eq!(
-        flock::flock(&mut runtime, 5, POSIX_FLOCK_EXCLUSIVE)
-        .0,
-        POSIX_FLOCK_WOULD_BLOCK
+        flock(&mut runtime, 5, POSIX_FLOCK_EXCLUSIVE),
+        Ok(false)
     );
     assert!(!runtime.locks_changed);
+}
+
+#[test]
+fn uncertain_flock_replies_never_leave_an_authoritative_cached_mode() {
+    let mut runtime = contended_runtime();
+    assert_eq!(flock(&mut runtime, 3, POSIX_FLOCK_EXCLUSIVE), Ok(true));
+    BACKEND.with_borrow_mut(|backend| backend.result = Some(Err(RequestError::Transport)));
+    // The same mode through an alias is already held locally.
+    assert_eq!(flock(&mut runtime, 4, POSIX_FLOCK_EXCLUSIVE), Ok(true));
+    assert_eq!(flock(&mut runtime, 4, POSIX_FLOCK_UNLOCK), Err(RequestError::Transport));
+    BACKEND.with_borrow_mut(|backend| backend.result = None);
+    assert_eq!(flock(&mut runtime, 5, POSIX_FLOCK_SHARED), Ok(true));
+    assert_eq!(flock(&mut runtime, 3, POSIX_FLOCK_EXCLUSIVE), Ok(false));
 }
 
 #[test]
@@ -314,7 +327,6 @@ fn runtime() -> Runtime {
         status_flags: 0,
         vfs_handle: 9,
         ref_count: 2,
-        lock_inode: 0,
         lock: 0,
     };
     runtime

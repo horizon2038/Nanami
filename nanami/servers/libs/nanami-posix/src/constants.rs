@@ -3,10 +3,10 @@ use nanami_uapi::Word;
 
 pub const POSIX_FILE_IO_CAPACITY: Word = 8 * 1024 * 1024;
 pub const POSIX_ROOTED_READ_STATUS: Word = POSIX_O_APPEND | POSIX_O_NONBLOCK | POSIX_O_SYNC;
-pub const POSIX_FLOCK_SHARED: Word = 1;
-pub const POSIX_FLOCK_EXCLUSIVE: Word = 2;
-pub const POSIX_FLOCK_UNLOCK: Word = 8;
-pub const POSIX_FLOCK_WOULD_BLOCK: Word = 0xa13d_0001;
+pub const POSIX_FLOCK_NOTIFICATION: Word = nanami_uapi::vfs::VFS_FLOCK_NOTIFICATION;
+pub const POSIX_FLOCK_SHARED: Word = nanami_uapi::vfs::VFS_FLOCK_SHARED;
+pub const POSIX_FLOCK_EXCLUSIVE: Word = nanami_uapi::vfs::VFS_FLOCK_EXCLUSIVE;
+pub const POSIX_FLOCK_UNLOCK: Word = nanami_uapi::vfs::VFS_FLOCK_UNLOCK;
 pub const POSIX_MODE_PRESENT: Word = 1 << 16;
 /// STAT arg2 / FSTAT arg1: detail0 contains (mode << 32) | inode.
 pub const POSIX_STAT_INCLUDE_MODE: Word = 1;

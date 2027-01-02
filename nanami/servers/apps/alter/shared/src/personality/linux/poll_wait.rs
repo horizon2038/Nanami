@@ -603,7 +603,11 @@ pub fn handle_readiness_notification(runtime: &mut Runtime, identifier: Word) {
     if identifier & nanami_client::vfs::watch::NOTIFICATION != 0 {
         super::inotify::drain(runtime);
     }
-    let sources = (if identifier & nanami_client::terminal::TERMINAL_NOTIFICATION_INPUT != 0 {
+    let sources = (if identifier & nanami_client::vfs::VFS_FLOCK_NOTIFICATION != 0 {
+        READY_FLOCK
+    } else {
+        0
+    }) | (if identifier & nanami_client::terminal::TERMINAL_NOTIFICATION_INPUT != 0 {
         READY_TERMINAL
     } else {
         0

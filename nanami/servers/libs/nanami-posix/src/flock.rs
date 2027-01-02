@@ -1,61 +1,56 @@
 //! Advisory locks belong to open descriptions, including dup/fork aliases.
-use super::constants::*;
-use super::{io::map_request_error_to_status, state::*};
-use nanami_runtime::Word;
+use super::{constants::*, state::*};
+use nanami_runtime::{RequestError, Word};
 
 pub(crate) fn notify(runtime: &mut Runtime) {
     runtime.locks_changed = true;
 }
 
-pub(crate) fn flock(runtime: &mut Runtime, fd: Word, op: Word) -> (Word, Word, Word) {
-    if !runtime
+pub(crate) fn flock(
+    runtime: &mut Runtime,
+    fd: Word,
+    op: Word,
+    wake: bool,
+) -> Result<bool, RequestError> {
+    let descriptor = runtime
         .session
         .fds
         .get(fd)
-        .is_some_and(|entry| entry.active)
-    {
-        return (nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR, 0, 0);
-    }
+        .filter(|entry| entry.active)
+        .ok_or(RequestError::Status(
+            nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR,
+        ))?;
     if !matches!(
         op,
         POSIX_FLOCK_SHARED | POSIX_FLOCK_EXCLUSIVE | POSIX_FLOCK_UNLOCK
     ) {
-        return (nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT, 0, 0);
+        return Err(RequestError::Status(
+            nanami_runtime::OS_RESPONSE_INVALID_ARGUMENT,
+        ));
     }
-    let index = runtime.session.fds[fd].open_file;
-    if !matches!(
-        runtime.open_files[index].kind,
-        FdKind::Regular | FdKind::Directory
-    ) {
-        return (nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION, 0, 0);
+    let file = &mut runtime.open_files[descriptor.open_file];
+    if !matches!(file.kind, FdKind::Regular | FdKind::Directory) {
+        return Err(RequestError::Status(
+            nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION,
+        ));
     }
-    if runtime.open_files[index].lock == op {
-        return (nanami_runtime::OS_RESPONSE_OK, 0, 0);
+    let wanted = if op == POSIX_FLOCK_UNLOCK {
+        0
+    } else {
+        op as u8
+    };
+    if file.lock == wanted {
+        return Ok(true);
     }
-    if runtime.open_files[index].lock != 0 {
-        runtime.open_files[index].lock = 0;
+    let previous = file.lock;
+    let result = nanami_client::vfs::vfs_flock(runtime.vfs_port, file.vfs_handle, op, wake);
+    file.lock = match result {
+        Ok(true) => wanted,
+        Ok(false) => 0,    // A failed conversion relinquishes the old lock.
+        Err(_) => u8::MAX, // The provider may already have applied the change.
+    };
+    if previous != 0 {
         notify(runtime);
     }
-    if op == POSIX_FLOCK_UNLOCK {
-        return (nanami_runtime::OS_RESPONSE_OK, 0, 0);
-    }
-    if runtime.open_files[index].lock_inode == 0 {
-        match nanami_client::vfs::vfs_fstat(runtime.vfs_port, runtime.open_files[index].vfs_handle)
-        {
-            Ok((inode, _, _)) => runtime.open_files[index].lock_inode = inode,
-            Err(error) => return (map_request_error_to_status(error), 0, 0),
-        }
-    }
-    let inode = runtime.open_files[index].lock_inode;
-    if runtime.open_files.iter().enumerate().any(|(other, file)| {
-        other != index
-            && file.active
-            && file.lock_inode == inode
-            && file.lock != 0
-            && (op == POSIX_FLOCK_EXCLUSIVE || file.lock == POSIX_FLOCK_EXCLUSIVE)
-    }) {
-        return (POSIX_FLOCK_WOULD_BLOCK, 0, 0);
-    }
-    runtime.open_files[index].lock = op;
-    (nanami_runtime::OS_RESPONSE_OK, 0, 0)
+    result
 }

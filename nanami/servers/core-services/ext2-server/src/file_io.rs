@@ -211,6 +211,7 @@ pub(super) fn close(runtime: &mut Ext2Runtime, owner: Word, handle: usize) -> (W
         && runtime.handles[handle].owner_pid == owner
     {
         let file = runtime.handles[handle];
+        runtime.flocks.release(handle);
         super::watch::closed(runtime, handle);
         if matches!(
             file.mode & EXT2_S_IFMT,

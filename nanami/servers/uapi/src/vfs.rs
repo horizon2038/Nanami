@@ -34,6 +34,13 @@ pub const VFS_REQUEST_READ_STREAM: Word = 0x913f;
 /// revokes that token and returns the last position to the owner.
 pub const VFS_REQUEST_LEND_READ_CURSOR: Word = 0x9140;
 pub const VFS_REQUEST_RECLAIM_READ_CURSOR: Word = 0x9141;
+/// Owned handle, advisory lock operation, request a wake on external contention.
+/// A successful reply carries 1 for acquired/unlocked or 0 for contention.
+pub const VFS_REQUEST_FLOCK: Word = 0x9142;
+pub const VFS_FLOCK_SHARED: Word = 1;
+pub const VFS_FLOCK_EXCLUSIVE: Word = 2;
+pub const VFS_FLOCK_UNLOCK: Word = 8;
+pub const VFS_FLOCK_NOTIFICATION: Word = 1 << 45;
 pub const VFS_REQUEST_FSYNC: Word = 0x9111;
 pub const VFS_REQUEST_SYNC: Word = 0x9112;
 pub const VFS_REQUEST_FTRUNCATE: Word = 0x9113;

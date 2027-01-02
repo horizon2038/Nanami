@@ -138,7 +138,6 @@ fn alloc_open_file(runtime: &mut Runtime, kind: FdKind, vfs_handle: Word) -> Opt
         status_flags: 0,
         vfs_handle,
         ref_count: 1,
-        lock_inode: 0,
         lock: 0,
         cursor_busy: false,
     };

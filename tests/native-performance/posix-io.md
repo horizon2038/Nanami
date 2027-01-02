@@ -34,7 +34,10 @@ the live descriptor table or mutable file state back to Alter.
   write.
 - The native shell's `posixtest` starts a child with a read-only regular
   file. VFS lends its cursor to the child PID. The test checks inheritance
-  after unlink, close-on-exec and the parent's position after wait. Repeat
+  after unlink, close-on-exec and the parent's position after wait. The
+  child opens a replacement file under the original name and requests a
+  shared lock. It must see the parent's exclusive lock, receive a VFS
+  notification on the parent's final close and then acquire the lock. Repeat
   more than 16 times to exercise recycling of exited VFS peers. Guest fork
   and exec use the personality's descriptor tables.
 

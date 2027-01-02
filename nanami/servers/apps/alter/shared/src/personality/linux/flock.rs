@@ -15,7 +15,7 @@ pub(super) fn lock(
     if !file.has_posix_backend() {
         return Err(EOPNOTSUPP);
     }
-    if !posix::posix_flock(&runtime.posix, file.posix_fd, op).map_err(
+    if !posix::posix_flock(&runtime.posix, file.posix_fd, op, operation & 4 == 0).map_err(
         |error| match error {
             RequestError::Status(nanami_runtime::OS_RESPONSE_INVALID_DESCRIPTOR) => EBADF,
             RequestError::Status(nanami_runtime::OS_RESPONSE_ILLEGAL_OPERATION) => EOPNOTSUPP,

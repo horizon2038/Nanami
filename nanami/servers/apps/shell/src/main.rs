@@ -1028,12 +1028,29 @@ impl Shell {
                 return Err(RequestError::Protocol);
             }
             posix::posix_close(posix, duplicate)?;
+            // Recreate the name with a different inode. The child can only
+            // read the original contents through the inherited cursor.
+            write_shm_bytes(shm, 0, path);
+            let lock = posix::posix_open(posix, 0, path.len(),
+                posix::POSIX_O_CREAT | posix::POSIX_O_TRUNC | posix::POSIX_O_WRITABLE)?;
+            posix::posix_fcntl_setfd(posix, lock, posix::POSIX_FD_CLOEXEC)?;
+            if !posix::posix_flock(posix, lock, posix::POSIX_FLOCK_EXCLUSIVE, false)? {
+                return Err(RequestError::Protocol);
+            }
+            let mut locked = true;
             let mut child = posix.spawn_readonly(b"/bin/posix-child", SLOT_POSIX_TEST_CHILD)?;
             let _ = nanami_client::registry::connect_timer_service(SLOT_POSIX_TEST_TIMER_SERVICE);
             let timer = nanami_runtime::ipc::process_slot_descriptor(SLOT_POSIX_TEST_TIMER_SERVICE);
             for _ in 0..200 {
+                // The child writes a byte after registering for an unlock.
+                if locked && posix::posix_fstat(posix, lock)?.1 == 1 {
+                    write_shm_bytes(shm, 0, path);
+                    posix::posix_unlink(posix, 0, path.len())?;
+                    posix::posix_close(posix, lock)?;
+                    locked = false;
+                }
                 if let Some(status) = child.try_wait()? {
-                    if status != 0 || posix::posix_seek(posix, cloexec, 0, posix::POSIX_SEEK_CUR)? != total {
+                    if locked || status != 0 || posix::posix_seek(posix, cloexec, 0, posix::POSIX_SEEK_CUR)? != total {
                         return Err(RequestError::Protocol);
                     }
                     posix::posix_close(posix, cloexec)?;
@@ -1048,7 +1065,7 @@ impl Shell {
             self.push_posix_error(b"posixtest: spawn/inherit failed ", error);
             return false;
         }
-        self.push_line_bytes(b"posixtest: spawn/wait/fd inherit/fcntl ok");
+        self.push_line_bytes(b"posixtest: spawn/wait/fd inherit/fcntl/flock ok");
         true
     }
 

@@ -623,14 +623,10 @@ pub fn posix_fstatfs(posix: &Posix, fd: Word) -> Result<vfs::FilesystemStats, Re
     Ok(unsafe { core::ptr::read_unaligned(s.session.shm_local as *const vfs::FilesystemStats) })
 }
 
-/// Lock contention is reported to the caller, which may park a guest and
-/// check for releases using Posix::take_lock_change.
-pub fn posix_flock(posix: &Posix, fd: Word, op: Word) -> Result<bool, RequestError> {
-    let result = flock::flock(&mut posix.state.borrow_mut(), fd, op);
-    if result.0 == POSIX_FLOCK_WOULD_BLOCK {
-        return Ok(false);
-    }
-    done(result).map(|()| true)
+/// On contention, a blocking caller checks local releases with
+/// Posix::take_lock_change and external ones via VFS_FLOCK_NOTIFICATION.
+pub fn posix_flock(posix: &Posix, fd: Word, op: Word, wake: bool) -> Result<bool, RequestError> {
+    flock::flock(&mut posix.state.borrow_mut(), fd, op, wake)
 }
 
 pub fn posix_path_request(posix: &Posix, descriptor: Word) -> Result<(Word, Word), PathError> {

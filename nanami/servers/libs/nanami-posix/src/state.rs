@@ -117,8 +117,7 @@ pub(crate) struct OpenFile {
     pub(crate) status_flags: Word,
     pub(crate) vfs_handle: Word,
     pub(crate) ref_count: Word,
-    pub(crate) lock_inode: Word,
-    pub(crate) lock: Word,
+    pub(crate) lock: u8,
     pub(crate) cursor_busy: bool,
 }
 
@@ -131,7 +130,6 @@ impl OpenFile {
         status_flags: 0,
         vfs_handle: 0,
         ref_count: 0,
-        lock_inode: 0,
         lock: 0,
         cursor_busy: false,
     };

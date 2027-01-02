@@ -42,6 +42,32 @@ mod guest_memory {
 mod production;
 
 #[test]
+fn regular_io_reports_each_completed_window_once_across_late_errors() {
+    const WINDOW: Word = 65536;
+    for failure in [0, 1, 14, 15] {
+        for error in [Err(EFAULT), Err(EIO), Ok(WINDOW + 1), Ok(731), Ok(0)] {
+            let mut calls = 0;
+            let actual = production::transfer_windows(16 * WINDOW, WINDOW, |offset, chunk| {
+                assert_eq!((offset, chunk), (calls * WINDOW, WINDOW));
+                calls += 1;
+                if calls == failure + 1 { error } else { Ok(chunk) }
+            });
+            let prefix = failure * WINDOW;
+            let expected = match error {
+                Ok(bytes) if bytes <= WINDOW => Ok(prefix + bytes),
+                _ if prefix != 0 => Ok(prefix),
+                Err(errno) => Err(errno),
+                _ => Err(EIO),
+            };
+            assert_eq!(actual, expected);
+            assert_eq!(calls, failure + 1);
+        }
+    }
+    assert_eq!(production::transfer_windows(0, 0, |_, _| unreachable!()), Ok(0));
+    assert_eq!(production::transfer_windows(1, 0, |_, _| unreachable!()), Err(EIO));
+}
+
+#[test]
 fn virtual_pread_routes_the_full_subject_and_offset_without_a_posix_request() {
     let (mut r, _control, _direct, _) = setup(200);
     let f = r.file.as_mut().unwrap();

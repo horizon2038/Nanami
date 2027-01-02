@@ -60,17 +60,13 @@ fn transfer(
     offset: Word,
     write: bool,
 ) -> Result<Word, i32> {
-    let mut done = 0;
-    while done < len {
-        let chunk = (len - done).min(if write {
-            runtime.posix_write_buffer().1
-        } else {
-            runtime.posix_read_buffer_size()
-        });
-        if chunk == 0 {
-            return if done != 0 { Ok(done) } else { Err(EIO) };
-        }
-        let result = if write {
+    let capacity = if write {
+        runtime.posix_write_buffer().1
+    } else {
+        runtime.posix_read_buffer_size()
+    };
+    transfer_windows(len, capacity, |done, chunk| {
+        if write {
             super::guest_memory::copyin_posix_write(
                 runtime,
                 pid,
@@ -96,8 +92,25 @@ fn transfer(
                     }
                     Ok(bytes)
                 })
-        };
-        match result {
+        }
+    })
+}
+
+/// A regular write can span several POSIX requests, just like pread/pwrite.
+/// Each successful window has already committed its byte count. Never lose
+/// that prefix or retry an ambiguous window when a later request fails.
+pub(super) fn transfer_windows(
+    len: Word,
+    capacity: Word,
+    mut transfer: impl FnMut(Word, Word) -> Result<Word, i32>,
+) -> Result<Word, i32> {
+    if len != 0 && capacity == 0 {
+        return Err(EIO);
+    }
+    let mut done = 0;
+    while done < len {
+        let chunk = (len - done).min(capacity);
+        match transfer(done, chunk) {
             Ok(bytes) if bytes <= chunk => {
                 done += bytes;
                 if bytes < chunk {

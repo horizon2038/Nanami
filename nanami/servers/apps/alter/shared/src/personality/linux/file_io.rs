@@ -230,24 +230,15 @@ pub(super) fn sys_write(
         }
         LinuxFileKind::Empty => return Err(EBADF),
     }
-    let mut done = 0;
-    while done < len {
-        let (destination, capacity) = runtime.posix_write_buffer();
-        let chunk = (len - done).min(capacity);
-        if chunk == 0 {
-            return Err(EIO);
-        }
+    let (destination, capacity) = runtime.posix_write_buffer();
+    super::positioned_io::transfer_windows(len, capacity, |done, chunk| {
+        let source = user_buffer.checked_add(done).ok_or(EFAULT)?;
         io_stage!(runtime, WriteCopy, super::guest_memory::copyin_posix_write(
-            runtime, pid, user_buffer + done, destination, chunk,
+            runtime, pid, source, destination, chunk,
         ))?;
-        let written = io_stage!(runtime, WritePosix, runtime.write_posix(file.posix_fd, 0, chunk, None))
-            .map_err(map_request_error)?;
-        done += written;
-        if written == 0 || written < chunk {
-            break;
-        }
-    }
-    Ok(done)
+        io_stage!(runtime, WritePosix, runtime.write_posix(file.posix_fd, 0, chunk, None))
+            .map_err(map_request_error)
+    })
 }
 
 pub(super) fn sys_writev(
